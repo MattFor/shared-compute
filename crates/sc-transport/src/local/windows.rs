@@ -87,7 +87,8 @@ impl Listener {
 		std::fs::write(&tmp, format!("{name}\n{}\n", hex(&secret)))?;
 		std::fs::rename(&tmp, p)?;
 		let held = std::fs::File::open(p)?;
-		held.try_lock_shared().map_err(io::Error::from)?;
+		// Blocking: a client checking the file holds its exclusive lock only for a moment.
+		held.lock_shared()?;
 		Ok(Self {
 			name,
 			secret,
