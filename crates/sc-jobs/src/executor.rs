@@ -323,7 +323,8 @@ fn validate(spec: &JobSpec) -> Result<(), String> {
 			|| !spec
 				.workspace
 				.chars()
-				.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+				.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+			|| !sc_config::os::safe_part(&spec.workspace))
 	{
 		return Err("bad workspace key".into());
 	}

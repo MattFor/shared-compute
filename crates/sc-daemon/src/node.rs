@@ -150,9 +150,15 @@ fn peer_addr(p: &PeerConfig) -> Option<String> {
 }
 
 /// A single file name from the wire: no folders, nothing that walks up, no control characters or newlines (it is
-/// shown to agents).
+/// shown to agents), and on Windows nothing it reads specially (`\`, `:`, device names; see `os::safe_part`).
 fn plain_name(s: &str) -> bool {
-	!s.is_empty() && s.len() <= 255 && s != "." && s != ".." && !s.contains('/') && !s.chars().any(char::is_control)
+	!s.is_empty()
+		&& s.len() <= 255
+		&& s != "."
+		&& s != ".."
+		&& !s.contains('/')
+		&& !s.chars().any(char::is_control)
+		&& sc_config::os::safe_part(s)
 }
 
 impl Node {
@@ -878,6 +884,11 @@ mod tests {
 		assert!(plain_name("photo.png") && plain_name(".hidden"));
 		for bad in ["", ".", "..", "a/b", "../x", "a\0b", "a\nb.png", "x\r", "\u{1b}[2J"] {
 			assert!(!plain_name(bad), "{bad:?}");
+		}
+		if cfg!(windows) {
+			for bad in [r"..\..\config\identity.key", "a:b", "NUL", "photo.png."] {
+				assert!(!plain_name(bad), "{bad:?}");
+			}
 		}
 		let a = |name: &str| AttachmentRef {
 			drop: Some(MsgId([1; 16])),
