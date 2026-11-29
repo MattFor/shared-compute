@@ -314,10 +314,17 @@ fn xauthority_entries() {
 #[test]
 fn macos_presence_load_and_os() {
 	let home = tempfile::tempdir().unwrap();
-	let p = Prober::new(&Config::default(), &Paths::from_home(home.path()), "/usr/bin:/bin:/usr/sbin:/sbin");
+	let p = Prober::new(
+		&Config::default(),
+		&Paths::from_home(home.path()),
+		"/usr/bin:/bin:/usr/sbin:/sbin",
+	);
 	assert!(p.presence().idle_ms.is_some(), "ioreg gives the idle time");
 	let l = p.load();
-	assert!(l.mem_total_mb > 0 && l.mem_avail_mb <= l.mem_total_mb && l.disk_free_mb > 0, "{l:?}");
+	assert!(
+		l.mem_total_mb > 0 && l.mem_avail_mb <= l.mem_total_mb && l.disk_free_mb > 0,
+		"{l:?}"
+	);
 	let caps = p.caps();
 	let os = find(&caps, "os/macos");
 	assert!(os.version.is_some() && os.attrs.contains_key("build"), "{os:?}");
