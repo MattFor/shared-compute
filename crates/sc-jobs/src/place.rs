@@ -70,7 +70,24 @@ fn score(
 					c.notes.push(format!("{r} must be started first -20"));
 				}
 			}
-			c.runner = best_runner(&i.caps, needs).map(|cap| cap.id.clone());
+			let runner = best_runner(&i.caps, needs);
+			c.runner = runner.map(|cap| cap.id.clone());
+			// A sandboxed job needs a sandbox there, or a runner that is one.
+			if req.sandbox {
+				match runner {
+					Some(r) if r.attrs.get("sandbox_ok").is_none_or(|v| v != "true") => {
+						exclude(&mut c, format!("{} is not sandbox_ok (sandboxed job)", r.id))
+					}
+					None if !i
+						.caps
+						.iter()
+						.any(|x| x.id.starts_with("sandbox/") && x.state == CapState::Ready) =>
+					{
+						exclude(&mut c, "offers no sandbox (sandboxed job)".into())
+					}
+					_ => {}
+				}
+			}
 		}
 	}
 	if !is_self && !n.online {
@@ -210,12 +227,17 @@ pub fn best_runner<'a>(caps: &'a [Capability], needs: &[Requirement]) -> Option<
 	best.map(|(c, _)| c)
 }
 
-/// A declared capability as placement sees it (state left `Ready`: the executor probes it itself).
+/// A declared capability as placement sees it (state left `Ready`: the executor probes it itself), with
+/// `sandbox_ok=true` among its attributes when set, as sc-caps advertises it.
 pub(crate) fn declared(c: &CapabilityConfig) -> Capability {
+	let mut attrs = c.attrs.clone();
+	if c.sandbox_ok {
+		attrs.insert("sandbox_ok".into(), "true".into());
+	}
 	Capability {
 		id: c.id.clone(),
 		version: c.version.clone(),
-		attrs: c.attrs.clone(),
+		attrs,
 		description: c.description.clone(),
 		runner: c.runner.is_some(),
 		exclusive: c.exclusive,
@@ -511,6 +533,62 @@ mod tests {
 			&|_| false,
 		);
 		assert_eq!(c[0].score, 8.0 - 40.0 / 5.0 / 2.0);
+	}
+
+	#[test]
+	fn sandboxed_jobs_go_only_where_a_sandbox_is() {
+		let mut vm = cap("vm/test", true, CapState::Ready);
+		let mut safe_vm = cap("vm/safe", true, CapState::Ready);
+		safe_vm.attrs.insert("sandbox_ok".into(), "true".into());
+		let nodes = vec![
+			node("plain", 8, vec![cap("os/linux", false, CapState::Ready)]),
+			node("bwrap", 4, vec![cap("sandbox/bwrap", false, CapState::Ready)]),
+			node("broken", 16, vec![cap("sandbox/podman", false, CapState::Down)]),
+			node(
+				"vms",
+				2,
+				vec![cap("sandbox/bwrap", false, CapState::Ready), vm.clone(), safe_vm],
+			),
+		];
+		let sandboxed = |needs: &[&str]| RunRequest {
+			sandbox: true,
+			..req(needs)
+		};
+		let c = place(&nodes, "me", &sandboxed(&[]), 0.0, &|_| false);
+		let ok: Vec<&str> = c.iter().filter(|c| c.eligible).map(|c| c.node.as_str()).collect();
+		assert_eq!(ok, ["bwrap", "vms"]);
+		assert!(
+			get(&c, "plain")
+				.notes
+				.iter()
+				.any(|n| n == "offers no sandbox (sandboxed job)")
+		);
+		assert!(!get(&c, "broken").eligible, "a sandbox that is down does not count");
+		assert!(
+			place(&nodes, "me", &req(&[]), 0.0, &|_| false)[0].node == "broken",
+			"only sandboxed jobs care"
+		);
+
+		// Through a runner, its own sandbox_ok decides, whatever else the node offers.
+		let c = place(&nodes, "me", &sandboxed(&["vm/test"]), 0.0, &|_| false);
+		assert!(c.iter().all(|c| !c.eligible));
+		assert!(
+			get(&c, "vms")
+				.notes
+				.iter()
+				.any(|n| n.starts_with("vm/test is not sandbox_ok"))
+		);
+		let c = place(&nodes, "me", &sandboxed(&["vm/safe"]), 0.0, &|_| false);
+		assert!(get(&c, "vms").eligible);
+		vm.attrs.insert("sandbox_ok".into(), "true".into());
+		let c = place(
+			&[node("bare", 2, vec![vm])],
+			"me",
+			&sandboxed(&["vm/test"]),
+			0.0,
+			&|_| false,
+		);
+		assert!(c[0].eligible, "a sandbox_ok runner needs no sandbox/... beside it");
 	}
 
 	#[test]
