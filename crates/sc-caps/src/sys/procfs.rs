@@ -1,0 +1,84 @@
+//! Linux and Android: `/proc`, `/sys`, X11 and the login shell.
+
+use super::{Sample, Slow};
+use sc_proto::Capability;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Load sampling; nothing to keep between samples here.
+#[derive(Default)]
+pub(crate) struct Sampler;
+
+impl Sampler {
+	/// `/proc/loadavg` and `/proc/meminfo`.
+	pub(crate) fn sample(&mut self) -> Sample {
+		let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+		let (mem_total_mb, mem_avail_mb) = crate::parse_meminfo(&read("/proc/meminfo"));
+		Sample {
+			load1: read("/proc/loadavg")
+				.split_whitespace()
+				.next()
+				.and_then(|x| x.parse().ok())
+				.unwrap_or(0.0),
+			mem_total_mb,
+			mem_avail_mb,
+		}
+	}
+}
+
+/// Any battery discharging, from `/sys/class/power_supply` (cheap: read on every sample).
+pub(crate) fn on_battery(_slow: Option<bool>) -> bool {
+	crate::on_battery(Path::new("/sys/class/power_supply"))
+}
+
+/// `cpu/<vendor>` from `/proc/cpuinfo`.
+pub(crate) fn cpu() -> Option<Capability> {
+	crate::parse_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default())
+}
+
+/// Nothing to add to `os/linux`.
+pub(crate) fn os_details(_c: &mut Capability) {}
+
+/// AMD, Intel (and NVIDIA without `nvidia-smi`) GPUs from `/sys/class/drm`, named by `rocm-smi` when it is there.
+pub(crate) async fn slow(path_env: &str, have_nvidia: bool) -> Slow {
+	let mut drm = crate::drm_gpus(Path::new("/sys/class/drm"), have_nvidia);
+	if drm.iter().any(|(_, c)| c.id.starts_with("gpu/amd/"))
+		&& let Some(prog) = crate::which("rocm-smi", path_env)
+		&& let Some(o) = crate::run(&prog, &["--showproductname", "--json"], Some(path_env), &[]).await
+	{
+		crate::name_amd_cards(&mut drm, &o.stdout);
+	}
+	Slow {
+		gpus: drm.into_iter().map(|(_, c)| c).collect(),
+		on_battery: None,
+	}
+}
+
+/// No idle source but X11 and a command here.
+pub(crate) fn idle_ms(_path_env: &str) -> Option<u64> {
+	None
+}
+
+/// The login shell's `PATH` (`$SHELL -lc`, 5 s at most).
+pub(crate) async fn login_path() -> Option<String> {
+	crate::login_shell_path().await
+}
+
+/// The desktop session's `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY` and
+/// `XDG_RUNTIME_DIR`, from the oldest process of this user that has `DISPLAY` or `WAYLAND_DISPLAY`; empty when
+/// there is none.
+pub(crate) fn desktop_env() -> BTreeMap<String, String> {
+	use std::os::unix::fs::MetadataExt;
+	let uid = rustix::process::getuid().as_raw();
+	let mut pids: Vec<u32> = std::fs::read_dir("/proc")
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter_map(|e| e.file_name().to_str()?.parse().ok())
+		.collect();
+	pids.sort_unstable();
+	pids.into_iter()
+		.filter(|p| std::fs::metadata(format!("/proc/{p}")).is_ok_and(|m| m.uid() == uid))
+		.find_map(|p| crate::presence::desktop_env_from(&std::fs::read(format!("/proc/{p}/environ")).ok()?))
+		.unwrap_or_default()
+}

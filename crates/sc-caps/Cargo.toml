@@ -15,8 +15,13 @@ sc-config.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 x11rb.workspace = true
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+sysinfo.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -275,9 +275,9 @@ fn presence_parsing() {
 	assert_eq!(presence::parse_idle("1234\n"), Some(1234));
 	assert_eq!(presence::parse_idle("1500.7 ms"), Some(1500));
 	assert_eq!(presence::parse_idle("idle"), None);
-	assert_eq!(presence::wm_class(b"term\0Term-Class\0").as_deref(), Some("term-class"));
-	assert_eq!(presence::wm_class(b"only\0").as_deref(), Some("only"));
-	assert_eq!(presence::wm_class(b""), None);
+	assert_eq!(x11::wm_class(b"term\0Term-Class\0").as_deref(), Some("term-class"));
+	assert_eq!(x11::wm_class(b"only\0").as_deref(), Some("only"));
+	assert_eq!(x11::wm_class(b""), None);
 }
 
 #[test]
@@ -294,18 +294,18 @@ fn xauthority_entries() {
 	file.extend(entry(256, b"this-host", b"0", b"MIT-MAGIC-COOKIE-1", b"zero"));
 	file.extend(entry(256, b"this-host", b"1", b"XDM-AUTHORIZATION-1", b"other"));
 	file.extend(entry(256, b"this-host", b"1", b"MIT-MAGIC-COOKIE-1", b"right"));
-	let got = presence::xauth_cookie(&file, Family::LOCAL, b"this-host", 1).unwrap();
+	let got = x11::xauth_cookie(&file, Family::LOCAL, b"this-host", 1).unwrap();
 	assert_eq!(got, (b"MIT-MAGIC-COOKIE-1".to_vec(), b"right".to_vec()));
-	assert!(presence::xauth_cookie(&file, Family::LOCAL, b"this-host", 2).is_none());
+	assert!(x11::xauth_cookie(&file, Family::LOCAL, b"this-host", 2).is_none());
 	let wild = entry(65535, b"", b"", b"MIT-MAGIC-COOKIE-1", b"any");
 	assert_eq!(
-		presence::xauth_cookie(&wild, Family::INTERNET, b"\x7f\0\0\x01", 5)
+		x11::xauth_cookie(&wild, Family::INTERNET, b"\x7f\0\0\x01", 5)
 			.unwrap()
 			.1,
 		b"any"
 	);
 	assert!(
-		presence::xauth_cookie(&file[..file.len() - 2], Family::LOCAL, b"this-host", 1).is_none(),
+		x11::xauth_cookie(&file[..file.len() - 2], Family::LOCAL, b"this-host", 1).is_none(),
 		"truncated"
 	);
 }

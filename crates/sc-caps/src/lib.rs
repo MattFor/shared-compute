@@ -2,7 +2,7 @@
 //! declared capabilities from the config (with their probes), load sampling, presence, and the PATH probes and
 //! jobs use.
 
-use sc_config::{Config, Paths};
+use sc_config::{Config, Paths, os};
 use sc_proto::{CapState, Capability, Load, Presence};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,10 +11,22 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 mod net;
+mod parse;
 mod presence;
+mod sys;
+#[cfg(unix)]
+mod x11;
+#[cfg(windows)]
+#[path = "x11_none.rs"]
+mod x11;
 
 pub use net::{classify_path, net_info};
-pub use presence::find_desktop_env;
+
+/// The desktop session's variables (`DISPLAY` and friends on Linux) when the daemon itself has none; empty when
+/// there is no session, and always on macOS and Windows, which need none passed on.
+pub fn find_desktop_env() -> BTreeMap<String, String> {
+	sys::desktop_env()
+}
 
 /// How long one probe may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,7 +39,10 @@ pub struct Prober {
 	path_env: String,
 	cached: Vec<Capability>,
 	desktop: BTreeMap<String, String>,
-	x11: Mutex<Option<presence::X11>>,
+	x11: Mutex<Option<x11::X11>>,
+	sampler: Mutex<sys::Sampler>,
+	/// The battery as the last `refresh` read it, where it is not read on every sample.
+	slow_battery: Option<bool>,
 }
 
 impl Prober {
@@ -40,6 +55,8 @@ impl Prober {
 			cached: Vec::new(),
 			desktop: BTreeMap::new(),
 			x11: Mutex::new(None),
+			sampler: Mutex::default(),
+			slow_battery: None,
 		}
 	}
 
@@ -48,7 +65,7 @@ impl Prober {
 	pub async fn refresh(&mut self) -> Vec<Capability> {
 		let mut set = tokio::task::JoinSet::new();
 		let path = self.path_env.clone();
-		set.spawn(gpus(path.clone()));
+		let gpus = tokio::spawn(gpus(path.clone()));
 		for tool in self.cfg.jobs.probe_tools.clone() {
 			set.spawn(tool_cap(path.clone(), tool));
 		}
@@ -61,6 +78,9 @@ impl Prober {
 		while let Some(r) = set.join_next().await {
 			caps.extend(r.unwrap_or_default());
 		}
+		let (gpu_caps, battery) = gpus.await.unwrap_or_default();
+		caps.extend(gpu_caps);
+		self.slow_battery = battery;
 		// Declared ones last: they replace a built-in capability with the same id.
 		let mut set = tokio::task::JoinSet::new();
 		for (i, c) in self.cfg.capabilities.iter().cloned().enumerate() {
@@ -85,22 +105,18 @@ impl Prober {
 		all.into_values().collect()
 	}
 
-	/// Current load: CPUs, load average, memory, free disk in the workspace folder, battery, weight.
+	/// Current load: CPUs, load average (on Windows the busy share of the CPUs instead), memory, free disk in the
+	/// workspace folder, battery, weight.
 	#[allow(clippy::needless_update)] // Load may gain fields
 	pub fn load(&self) -> Load {
-		let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-		let (mem_total_mb, mem_avail_mb) = parse_meminfo(&read("/proc/meminfo"));
+		let s = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).sample();
 		Load {
 			cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
-			load1: read("/proc/loadavg")
-				.split_whitespace()
-				.next()
-				.and_then(|x| x.parse().ok())
-				.unwrap_or(0.0),
-			mem_total_mb,
-			mem_avail_mb,
+			load1: s.load1,
+			mem_total_mb: s.mem_total_mb,
+			mem_avail_mb: s.mem_avail_mb,
 			disk_free_mb: disk_free_mb(&self.workdir),
-			on_battery: on_battery(Path::new("/sys/class/power_supply")),
+			on_battery: sys::on_battery(self.slow_battery),
 			weight: self.cfg.jobs.weight,
 			..Default::default()
 		}
@@ -111,6 +127,7 @@ impl Prober {
 		let p = &self.cfg.presence;
 		let (idle_ms, focus) = match p.source.as_str() {
 			"x11" => self.x11_presence(),
+			"ioreg" => (sys::idle_ms(&self.path_env), None),
 			"command" => (
 				presence::idle_from_command(&p.idle_command, &self.path_env, &self.desktop),
 				None,
@@ -156,9 +173,9 @@ impl Prober {
 		// One retry on a fresh connection: the X server may have restarted since the last call.
 		for _ in 0..2 {
 			if x.is_none() {
-				*x = presence::X11::open(&display, xauth.as_deref());
+				*x = x11::X11::open(&display, xauth.as_deref());
 			}
-			match x.as_ref().map(presence::X11::query) {
+			match x.as_ref().map(x11::X11::query) {
 				Some(Some((idle, focus))) => return (Some(idle), focus),
 				Some(None) => *x = None,
 				None => break,
@@ -167,17 +184,16 @@ impl Prober {
 		(None, None)
 	}
 
-	/// OS, architecture, CPU and display: read on every call.
+	/// OS (with its version where the OS says), architecture, CPU and display: read on every call.
 	fn static_caps(&self) -> Vec<Capability> {
 		let (os, arch) = os_arch();
 		let mut os_cap = cap(&format!("os/{os}"), "operating system");
 		if os == "linux" && android_kernel() {
 			os_cap.attrs.insert("kernel".into(), "android".into());
 		}
+		sys::os_details(&mut os_cap);
 		let mut caps = vec![os_cap, cap(&format!("arch/{arch}"), "CPU architecture")];
-		caps.extend(parse_cpuinfo(
-			&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
-		));
+		caps.extend(sys::cpu());
 		if x11_socket_exists(self.desktop_var("DISPLAY").as_deref(), Path::new("/tmp/.X11-unix")) {
 			caps.push(cap("display/x11", "X11 display"));
 		}
@@ -200,7 +216,7 @@ pub fn os_arch() -> (String, String) {
 
 /// The OS host name.
 pub fn hostname() -> String {
-	rustix::system::uname().nodename().to_string_lossy().into_owned()
+	os::hostname()
 }
 
 /// The PATH for probes and jobs (see DESIGN.md, PATH).
@@ -208,44 +224,49 @@ pub async fn resolve_path(cfg: &Config) -> String {
 	if !cfg.env.path.is_empty() {
 		return cfg.env.path.clone();
 	}
+	merge_path(
+		sys::login_path().await.as_deref(),
+		sc_config::home_dir().ok().as_deref(),
+		&std::env::var("PATH").unwrap_or_default(),
+	)
+}
+
+/// The user's login shell's PATH (`$SHELL -lc`), on Unix.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) async fn login_shell_path() -> Option<String> {
 	let shell = std::env::var("SHELL")
 		.ok()
 		.filter(|s| !s.is_empty())
 		.map_or_else(|| sh(&std::env::var("PATH").unwrap_or_default()), PathBuf::from);
 	// The marker skips anything a login profile prints before the PATH.
 	let script = "printf '\\n__sc_path__=%s' \"$PATH\"";
-	let login = run(&shell, &["-lc", script], None, &[]).await.and_then(|o| {
+	run(&shell, &["-lc", script], None, &[]).await.and_then(|o| {
 		o.stdout
 			.rsplit_once("__sc_path__=")
 			.map(|(_, p)| p.trim_end().to_string())
-	});
-	merge_path(
-		login.as_deref(),
-		sc_config::home_dir().ok().as_deref(),
-		&std::env::var("PATH").unwrap_or_default(),
-	)
+	})
 }
 
 /// The login shell's PATH, then `~/.local/bin` and `~/.cargo/bin` when they exist, then our own; no repeats.
 fn merge_path(login: Option<&str>, home: Option<&Path>, own: &str) -> String {
 	let extra: Vec<String> = home
 		.into_iter()
-		.flat_map(|h| [h.join(".local/bin"), h.join(".cargo/bin")])
+		.flat_map(|h| [h.join(".local").join("bin"), h.join(".cargo").join("bin")])
 		.filter(|d| d.is_dir())
 		.map(|d| d.to_string_lossy().into_owned())
 		.collect();
 	let mut out: Vec<&str> = Vec::new();
 	for d in login
 		.unwrap_or("")
-		.split(':')
+		.split(os::PATH_SEP)
 		.chain(extra.iter().map(String::as_str))
-		.chain(own.split(':'))
+		.chain(own.split(os::PATH_SEP))
 	{
 		if !d.is_empty() && !out.contains(&d) {
 			out.push(d);
 		}
 	}
-	out.join(":")
+	out.join(os::PATH_SEP)
 }
 
 /// Lowercase, every run of other characters turned into one `-`.
@@ -288,6 +309,7 @@ fn os_name(target_os: &'static str, android_kernel: bool, linux_userland: bool) 
 }
 
 /// `cpu/<vendor>` with `cores` and `model` from `/proc/cpuinfo`.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn parse_cpuinfo(text: &str) -> Option<Capability> {
 	let field = |k: &str| {
 		text.lines()
@@ -334,6 +356,7 @@ fn parse_cpuinfo(text: &str) -> Option<Capability> {
 }
 
 /// `(MemTotal, MemAvailable)` in MB.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn parse_meminfo(text: &str) -> (u64, u64) {
 	let kb = |k: &str| {
 		text.lines()
@@ -348,11 +371,12 @@ fn parse_meminfo(text: &str) -> (u64, u64) {
 fn disk_free_mb(dir: &Path) -> u64 {
 	dir.ancestors()
 		.find(|d| d.exists())
-		.and_then(|d| rustix::fs::statvfs(d).ok())
-		.map_or(0, |s| s.f_bavail.saturating_mul(s.f_frsize) / (1024 * 1024))
+		.and_then(os::free_disk)
+		.map_or(0, |b| b / (1024 * 1024))
 }
 
 /// Any battery discharging under `root` (`/sys/class/power_supply`).
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn on_battery(root: &Path) -> bool {
 	let Ok(rd) = std::fs::read_dir(root) else { return false };
 	rd.flatten().any(|e| {
@@ -397,15 +421,7 @@ fn first_version(text: &str) -> Option<String> {
 
 /// An executable named `name` in `path_env`.
 fn which(name: &str, path_env: &str) -> Option<PathBuf> {
-	use std::os::unix::fs::PermissionsExt;
-	if name.contains('/') {
-		return None;
-	}
-	path_env
-		.split(':')
-		.filter(|d| !d.is_empty())
-		.map(|d| Path::new(d).join(name))
-		.find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+	os::which(name, path_env)
 }
 
 struct Output {
@@ -417,13 +433,35 @@ struct Output {
 /// Run a program with `PATH` set (when given) and a 5 s limit; `None` when it could not run or timed out. A timed
 /// out probe is killed with its whole process group.
 async fn run(prog: &Path, args: &[&str], path_env: Option<&str>, env: &[(&str, &str)]) -> Option<Output> {
-	let mut cmd = tokio::process::Command::new(prog);
-	cmd.args(args)
-		.stdin(Stdio::null())
+	run_for(prog, args, path_env, env, PROBE_TIMEOUT).await
+}
+
+/// `run` with another time limit.
+async fn run_for(
+	prog: &Path,
+	args: &[&str],
+	path_env: Option<&str>,
+	env: &[(&str, &str)],
+	limit: Duration,
+) -> Option<Output> {
+	let mut cmd = std::process::Command::new(prog);
+	cmd.args(args);
+	run_cmd(cmd, path_env, env, limit).await
+}
+
+/// Run a command (see `run`).
+async fn run_cmd(
+	mut std_cmd: std::process::Command,
+	path_env: Option<&str>,
+	env: &[(&str, &str)],
+	limit: Duration,
+) -> Option<Output> {
+	os::own_group(&mut std_cmd);
+	let mut cmd = tokio::process::Command::from(std_cmd);
+	cmd.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
-		.kill_on_drop(true)
-		.process_group(0);
+		.kill_on_drop(true);
 	if let Some(p) = path_env {
 		cmd.env("PATH", p);
 	}
@@ -440,7 +478,7 @@ async fn run(prog: &Path, args: &[&str], path_env: Option<&str>, env: &[(&str, &
 		}
 	};
 	let pid = child.id();
-	match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
+	match tokio::time::timeout(limit, child.wait_with_output()).await {
 		Ok(Ok(o)) => Some(Output {
 			ok: o.status.success(),
 			stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -448,8 +486,8 @@ async fn run(prog: &Path, args: &[&str], path_env: Option<&str>, env: &[(&str, &
 		}),
 		Ok(Err(_)) => None,
 		Err(_) => {
-			if let Some(pid) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
-				let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+			if let Some(pid) = pid {
+				os::kill_tree(pid);
 			}
 			None
 		}
@@ -465,16 +503,25 @@ pub(crate) fn run_sync(
 	env: &[(&str, &str)],
 	limit: Duration,
 ) -> Option<String> {
-	use std::io::Read;
-	use std::os::unix::process::CommandExt;
 	let mut cmd = std::process::Command::new(prog);
-	cmd.args(args)
-		.env("PATH", path_env)
+	cmd.args(args);
+	run_sync_cmd(cmd, path_env, env, limit)
+}
+
+/// Run a command to completion (see `run_sync`).
+pub(crate) fn run_sync_cmd(
+	mut cmd: std::process::Command,
+	path_env: &str,
+	env: &[(&str, &str)],
+	limit: Duration,
+) -> Option<String> {
+	use std::io::Read;
+	cmd.env("PATH", path_env)
 		.envs(env.iter().copied())
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.process_group(0);
+		.stderr(Stdio::null());
+	os::own_group(&mut cmd);
 	let mut tries = 0;
 	let mut child = loop {
 		match cmd.spawn() {
@@ -499,9 +546,7 @@ pub(crate) fn run_sync(
 			Ok(Some(s)) => break s,
 			Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
 			_ => {
-				if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
-					let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-				}
+				os::kill_tree(child.id());
 				let _ = child.wait();
 				return None;
 			}
@@ -570,6 +615,10 @@ fn parse_ollama_list(text: &str) -> Vec<Capability> {
 pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Vec<Capability> {
 	use sc_config::SandboxBackend as B;
 	let mut caps = Vec::new();
+	// bubblewrap is Linux only; podman runs in a VM on macOS and Windows, which jobs here do not use (yet).
+	if cfg!(any(target_os = "macos", windows)) {
+		return caps;
+	}
 	let bwrap = [
 		"--unshare-all",
 		"--die-with-parent",
@@ -609,7 +658,7 @@ pub(crate) fn sh(path_env: &str) -> PathBuf {
 async fn declared_cap(path_env: String, c: sc_config::CapabilityConfig, i: usize) -> (usize, Capability) {
 	let state = match &c.probe {
 		None => CapState::Ready,
-		Some(probe) => match run(&sh(&path_env), &["-c", probe], Some(&path_env), &[]).await {
+		Some(probe) => match run_cmd(os::shell(&sh(&path_env), probe), Some(&path_env), &[], PROBE_TIMEOUT).await {
 			Some(o) if o.ok => CapState::Ready,
 			_ if c.runner.as_ref().is_some_and(|r| r.start.is_some()) => CapState::Startable,
 			_ => CapState::Down,
@@ -632,8 +681,9 @@ async fn declared_cap(path_env: String, c: sc_config::CapabilityConfig, i: usize
 	(i, cap)
 }
 
-/// NVIDIA GPUs from `nvidia-smi` (and `gpu/cuda` when `nvcc` exists), AMD and Intel ones from sysfs.
-async fn gpus(path_env: String) -> Vec<Capability> {
+/// NVIDIA GPUs from `nvidia-smi` (and `gpu/cuda` when `nvcc` exists), the others from what the OS lists (see
+/// `sys::slow`), with the battery state when the OS gives it there.
+async fn gpus(path_env: String) -> (Vec<Capability>, Option<bool>) {
 	let mut caps = Vec::new();
 	if let Some(prog) = which("nvidia-smi", &path_env) {
 		let q = "--query-gpu=name,memory.total,memory.used,utilization.gpu,driver_version";
@@ -651,15 +701,9 @@ async fn gpus(path_env: String) -> Vec<Capability> {
 		caps.push(c);
 	}
 	let have_nvidia = caps.iter().any(|c| c.id.starts_with("gpu/nvidia/"));
-	let mut drm = drm_gpus(Path::new("/sys/class/drm"), have_nvidia);
-	if drm.iter().any(|(_, c)| c.id.starts_with("gpu/amd/"))
-		&& let Some(prog) = which("rocm-smi", &path_env)
-		&& let Some(o) = run(&prog, &["--showproductname", "--json"], Some(&path_env), &[]).await
-	{
-		name_amd_cards(&mut drm, &o.stdout);
-	}
-	caps.extend(drm.into_iter().map(|(_, c)| c));
-	caps
+	let slow = sys::slow(&path_env, have_nvidia).await;
+	caps.extend(slow.gpus);
+	(caps, slow.on_battery)
 }
 
 /// Identical cards share one capability with a `count` attribute.
@@ -708,6 +752,7 @@ fn parse_nvidia_smi(csv: &str) -> Vec<Capability> {
 
 /// GPUs under `root` (`/sys/class/drm`) by PCI vendor: AMD, Intel, and NVIDIA unless `nvidia-smi` already listed
 /// them. Each comes with its card name (`card0`) for `rocm-smi` naming.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn drm_gpus(root: &Path, skip_nvidia: bool) -> Vec<(String, Capability)> {
 	let mut cards: Vec<(String, PathBuf)> = std::fs::read_dir(root)
 		.into_iter()
@@ -758,6 +803,7 @@ fn drm_gpus(root: &Path, skip_nvidia: bool) -> Vec<(String, Capability)> {
 }
 
 /// Add `name` from `rocm-smi --showproductname --json` (`{"card0": {"Card Series": ...}}`).
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn name_amd_cards(cards: &mut [(String, Capability)], json: &str) {
 	let Ok(serde_json::Value::Object(v)) = serde_json::from_str::<serde_json::Value>(json) else {
 		return;
@@ -775,5 +821,7 @@ fn name_amd_cards(cards: &mut [(String, Capability)], json: &str) {
 	}
 }
 
+// Fake tools are shell scripts and fake `/proc` and `/sys` trees: Unix only. `parse` has its own tests.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;
