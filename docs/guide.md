@@ -1,6 +1,6 @@
 # Guide
 
-Setting up, using and removing shared-compute. Every config key: [config.md](config.md). Agents: [agents.md](agents.md). What is protected and how: [security.md](security.md).
+Every config key is in [config.md](config.md) and the security model in [security.md](security.md). [agents.md](agents.md) shows how each agent is set up.
 
 ## Install
 
