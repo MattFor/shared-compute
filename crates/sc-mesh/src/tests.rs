@@ -188,8 +188,13 @@ impl Raw {
 
 	/// Noise `XX` as the initiator; `bad_binding` signs the wrong handshake hash. `Err` carries the verdict.
 	async fn handshake(id: &Arc<Identity>, to: &T, bad_binding: bool) -> Result<Self, String> {
+		Self::handshake_as(id, to, bad_binding, id.name.clone()).await
+	}
+
+	/// A handshake whose transport claims `claimed` (empty: none, as a TCP listener's).
+	async fn handshake_as(id: &Arc<Identity>, to: &T, bad_binding: bool, claimed: String) -> Result<Self, String> {
 		let (mine, theirs) = memory_pair("raw");
-		to.mesh.accept(theirs, id.name.clone());
+		to.mesh.accept(theirs, claimed);
 		let Conn {
 			mut reader,
 			writer: mut w,
@@ -637,6 +642,36 @@ async fn a_wrong_identity_binding_is_refused() {
 	assert!(
 		Raw::handshake(&ix, &m, false).await.is_ok(),
 		"the right binding is accepted"
+	);
+}
+
+#[tokio::test]
+async fn an_unnamed_dialer_cannot_tell_known_names_from_unknown_ones() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]));
+	let unnamed = |id: Arc<Identity>| {
+		let m = &m;
+		async move {
+			Raw::handshake_as(&id, m, false, String::new())
+				.await
+				.err()
+				.unwrap_or_default()
+		}
+	};
+	// A stranger trying the known name x and a name nobody has hears the same.
+	let (known, nobody) = (unnamed(ident("x")).await, unnamed(ident("nobody")).await);
+	assert!(known.contains("unknown"), "{known}");
+	assert_eq!(known, nobody, "the verdict tells which names are known");
+	// x's own key claiming another name is refused whatever that name is.
+	let renamed = Arc::new(Identity::from_seed_hex("y", &ix.seed_hex()).unwrap());
+	assert!(unnamed(renamed).await.contains("auth"));
+	assert!(unnamed(ix.clone()).await.is_empty(), "x itself gets in");
+	// A transport that names the dialer (`link --from x`) still tells it its key contradicts.
+	assert!(
+		Raw::handshake(&ident("x"), &m, false)
+			.await
+			.err()
+			.is_some_and(|v| v.contains("auth"))
 	);
 }
 

@@ -287,6 +287,16 @@ fn clip(s: &str) -> String {
 }
 
 impl State {
+	/// The name a config peer or an introduced node holds `key` under.
+	fn name_of_key(&self, key: &PublicKey) -> Option<&str> {
+		self.cfg.peer_by_key(key).map(|p| p.name.as_str()).or_else(|| {
+			self.introduced
+				.iter()
+				.find(|(_, i)| i.key == *key)
+				.map(|(n, _)| n.as_str())
+		})
+	}
+
 	fn key_of(&self, name: &str) -> Option<PublicKey> {
 		self.cfg
 			.peer(name)
@@ -1613,8 +1623,20 @@ impl Mesh {
 		if name == self.me() || expect.is_some_and(|e| e != name) {
 			return Err(HsError::Rejected(format!("{} is not the name expected", shown(&name))));
 		}
-		match self.st().key_of(&name) {
+		let st = self.st();
+		// A known key under another name contradicts any name it claims: that verdict says nothing about the name.
+		if let Some(other) = st.name_of_key(&key).filter(|n| *n != name) {
+			return Err(HsError::Rejected(format!(
+				"{} is known here as {}",
+				shown(&name),
+				shown(other)
+			)));
+		}
+		match st.key_of(&name) {
 			Some(k) if k == key => Ok((name, key)),
+			// To a key it does not know, a name another key holds must look like a name nobody holds, or anyone
+			// reaching a listener could test which names exist here; a transport that named the peer vouches for it.
+			Some(_) if expect.is_none() => Err(HsError::Unknown(format!("{} presented another key", shown(&name)))),
 			Some(_) => Err(HsError::Rejected(format!("{} presented another key", shown(&name)))),
 			None => Err(HsError::Unknown(format!("{} is not known here", shown(&name)))),
 		}

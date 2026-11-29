@@ -76,7 +76,11 @@ configured peer, or introduced), the signature verifies, and the name a transpor
 matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A dialer
 whose key contradicts what the far side knows stops dialing that peer until its config changes or
 `shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side; a
-key the far side merely does not know yet (an introduction still on its way) is retried with backoff.
+key the far side merely does not know yet (an introduction still on its way) is retried with backoff. The verdict
+"contradicts" goes only to a dialer the far side can place: one whose key it knows (under another name, whatever
+name it claims) or one a transport named (`link --from NAME`). A key it does not know, on a `[listen]` port, hears
+"not known" whether or not another key holds the name it claims, so nobody can test which names exist there; such a
+dialer keeps retrying with backoff, and the far side's log says why.
 
 ## Routing
 
