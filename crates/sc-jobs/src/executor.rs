@@ -427,9 +427,16 @@ async fn job_task(
 	.await;
 }
 
+/// The record of the paths synced into workspace `ws`: beside it (`<origin>/<key>.manifest.json`, next to the hash
+/// cache), where no job running in the workspace can replace it.
+fn record_of(ws: &Path) -> PathBuf {
+	let key = ws.file_name().unwrap_or_default().to_string_lossy();
+	ws.with_file_name(format!("{key}.manifest.json"))
+}
+
 /// Remove least recently used workspaces (`<workdir>/<origin>/<key>/`, last used when their manifest record was
-/// last written) until the rest fit in `max` bytes. A workspace is removed, with its hash cache, only while `claim`
-/// holds it, so never one in use. Returns the removed folders.
+/// last written) until the rest fit in `max` bytes. A workspace is removed, with its hash cache and record, only
+/// while `claim` holds it, so never one in use. Returns the removed folders.
 pub(crate) fn evict<G>(workdir: &Path, max: u64, claim: &dyn Fn(&Path) -> Option<G>) -> Vec<PathBuf> {
 	let dirs = |p: &Path| -> Vec<PathBuf> {
 		fs::read_dir(p)
@@ -444,7 +451,7 @@ pub(crate) fn evict<G>(workdir: &Path, max: u64, claim: &dyn Fn(&Path) -> Option
 		.iter()
 		.flat_map(|o| dirs(o))
 		.map(|ws| {
-			let used = fs::symlink_metadata(ws.join(MANIFEST_FILE))
+			let used = fs::symlink_metadata(record_of(&ws))
 				.or_else(|_| fs::symlink_metadata(&ws))
 				.and_then(|m| m.modified())
 				.unwrap_or(std::time::UNIX_EPOCH);
@@ -463,6 +470,7 @@ pub(crate) fn evict<G>(workdir: &Path, max: u64, claim: &dyn Fn(&Path) -> Option
 			if let (Some(parent), Some(key)) = (ws.parent(), ws.file_name()) {
 				let _ = fs::remove_file(parent.join(format!("{}.hashes.jsonl", key.to_string_lossy())));
 			}
+			let _ = fs::remove_file(record_of(&ws));
 			total = total.saturating_sub(size);
 			removed.push(ws);
 		}
@@ -716,11 +724,17 @@ async fn sync_in(
 	kill: &mut KillRx,
 	sink: &mut Sink,
 ) -> Result<(), End> {
-	let record = root.join(MANIFEST_FILE);
-	let old: Vec<String> = fs::read(&record)
-		.ok()
-		.and_then(|b| serde_json::from_slice(&b).ok())
-		.unwrap_or_default();
+	let record = record_of(root);
+	// Older versions kept the record inside the workspace, where a job can swap it for a link: it is read (never
+	// through a link) only until the record beside the workspace exists, and removed (a link itself, not its target).
+	let legacy = root.join(MANIFEST_FILE);
+	let read = |p: &Path| -> Option<Vec<String>> {
+		let mut b = Vec::new();
+		std::io::Read::read_to_end(&mut fsx::open_nofollow(p).ok()?, &mut b).ok()?;
+		serde_json::from_slice(&b).ok()
+	};
+	let old = read(&record).or_else(|| read(&legacy)).unwrap_or_default();
+	let _ = fs::remove_file(&legacy);
 	let new: HashSet<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
 	for p in old.iter().filter(|p| !new.contains(p.as_str())) {
 		if let Some(abs) = fsx::existing(root, p)
@@ -763,7 +777,10 @@ async fn sync_in(
 		}
 	}
 	let paths: Vec<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
-	fs::write(&record, serde_json::to_vec(&paths).map_err(fail)?).map_err(fail)?;
+	let mut tmp =
+		tempfile::NamedTempFile::new_in(record.parent().ok_or_else(|| fail("no workspace folder"))?).map_err(fail)?;
+	std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&paths).map_err(fail)?).map_err(fail)?;
+	tmp.persist(&record).map_err(fail)?;
 	sink.send(JobMsg::Accepted { cached_files: cached }).await;
 	if no_links > 0 {
 		let note = format!(

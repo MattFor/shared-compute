@@ -319,6 +319,34 @@ async fn second_run_sends_only_changes_and_keeps_build_output() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_cannot_make_the_next_sync_write_through_a_link() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(n.home.path(), "outside.txt", "mine\n");
+	write(&n.root, "a.txt", "a\n");
+	let outside = n.home.path().join("outside.txt");
+	// Where older versions kept the workspace record, the job leaves links: to a file outside, then up the tree.
+	for target in [outside.display().to_string(), "../../..".into()] {
+		let (r, evs) = n
+			.run(n.req(&format!("ln -sfn {target} {}", crate::fsx::MANIFEST_FILE)))
+			.await;
+		r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+		let (r, evs) = n.run(n.req("cat a.txt")).await;
+		r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+		assert_eq!(output(&evs, Stream::Stdout), "a\n");
+		assert_eq!(read(n.home.path(), "outside.txt"), "mine\n", "written through the link");
+		assert!(
+			fs::symlink_metadata(n.ws().join(crate::fsx::MANIFEST_FILE)).is_err(),
+			"the link is gone"
+		);
+	}
+	let record = n
+		.ws()
+		.with_file_name(format!("{}.manifest.json", workspace_key("alpha", &n.root)));
+	assert_eq!(fs::read_to_string(record).unwrap(), "[\"a.txt\"]");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn artefacts_outputs_links_and_local_changes() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
 	write(&n.root, ".gitignore", "target/\n");
@@ -850,11 +878,11 @@ fn least_recently_used_workspaces_go_first_never_one_in_use() {
 	for (i, ws) in ["a", "b", "c", "d"].iter().enumerate() {
 		let p = d.path().join("origin").join(ws);
 		write(&p, "f", "0123456789");
-		write(&p, crate::fsx::MANIFEST_FILE, "");
+		write(d.path(), &format!("origin/{ws}.manifest.json"), "");
 		let t = std::time::SystemTime::now() - day * (10 - i as u32);
 		fs::File::options()
 			.write(true)
-			.open(p.join(crate::fsx::MANIFEST_FILE))
+			.open(d.path().join(format!("origin/{ws}.manifest.json")))
 			.unwrap()
 			.set_modified(t)
 			.unwrap();
@@ -870,7 +898,7 @@ fn least_recently_used_workspaces_go_first_never_one_in_use() {
 	assert_eq!(names, ["b", "c"]);
 	let left = |n: &str| d.path().join("origin").join(n).exists();
 	assert!(left("a") && left("d") && left(".scratch-x") && !left("b") && !left("c.hashes.jsonl"));
-	assert!(left("d.hashes.jsonl"));
+	assert!(left("d.hashes.jsonl") && left("d.manifest.json") && !left("c.manifest.json"));
 	assert!(
 		crate::executor::evict(d.path(), 25, &claim).is_empty(),
 		"under the limit"

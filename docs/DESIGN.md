@@ -347,10 +347,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   unknown 10. A big upload over Wi-Fi or a relay thus loses to a smaller machine on cable, while a cached workspace
   hardly pays. `notes` show the path and its cost (`lan/ethernet 100 MB/s: -2.8`). The origin itself competes like
   any other node (no transfer). The best score wins; on `Rejected` the next one is tried.
-- **Workspace sync**: the executor keeps `ws/<origin>/<workspace>/` between jobs, with a `.shared-compute-manifest`
-  of what was synced. It asks only for files it lacks or that changed, deletes files that left the manifest, and
-  never touches anything the manifest never listed (build output such as `target/` survives between jobs: an
-  incremental build stays incremental). The manifest honours `.gitignore`, `.ignore` and `.shared-compute-ignore`.
+- **Workspace sync**: the executor keeps `ws/<origin>/<workspace>/` between jobs, with a record of what was synced
+  beside it (`ws/<origin>/<workspace>.manifest.json`, written by rename, where no job can reach it). It asks only
+  for files it lacks or that changed, deletes files that left the manifest, and never touches anything the manifest
+  never listed (build output such as `target/` survives between jobs: an incremental build stays incremental). The manifest honours `.gitignore`, `.ignore` and `.shared-compute-ignore`.
   Hashes are SHA-256; the origin caches them by `(path, size, mtime)`.
 - **Runners**: a declared capability may carry a `runner`, a set of shell command templates that move the job into
   another environment (a VM, a container, a device) and back:

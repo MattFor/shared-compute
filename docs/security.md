@@ -161,7 +161,8 @@ What a sandboxed job cannot do:
   the programs that start the sandbox run in `/`.
 - Outlive a cancel, a timeout or a lost origin: the pid namespace (podman: `podman rm --force`) takes every process.
 - Leave something the daemon follows afterwards: symlinks in the workspace are copied as links or removed, never
-  followed, and its forged records only delete inside it.
+  followed, and the record of what was synced into the workspace lies beside it, out of the job's reach (a file
+  or link left where older versions kept it is removed, never followed).
 
 What it does not cover:
 - The kernel: namespaces share this machine's kernel, so a kernel exploit escapes any of them. Keep the kernel
