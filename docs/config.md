@@ -184,7 +184,8 @@ other peers, its sessions (unless `share_sessions`) or its presence, and what th
 | `sandbox` | boolean | `true` | Jobs from its peers run in the sandboxed job runner (see `[sandbox]`), whatever they ask for. |
 | `share_sessions` | boolean | `false` | Its peers see this node's agent sessions. |
 
-`invite` and `join` make a group with these defaults when the config has none of that name. To give a group more
+`invite` and `join` make a group with these defaults when the config has none of that name (`join` joins an existing
+group only when named with `--group`; otherwise it makes a new one named after the inviter). To give a group more
 (`allow = ["message", "introduce", "jobs"]`, `send = ["jobs"]`), edit it and restart the daemon
 (`shared-compute daemon --stop`); its peers follow unless their own `allow` or `send` narrows them.
 

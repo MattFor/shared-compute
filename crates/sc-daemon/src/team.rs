@@ -245,38 +245,44 @@ fn taken(name: &str) -> String {
 	format!("the name {name} is already taken here: join again with another name (`join --name NAME` on a new node)")
 }
 
+/// Every node a mesh knows (`nodes`), by name and key: config peers, introduced nodes and itself.
+fn known(nodes: Vec<sc_proto::api::NodeStatus>) -> Vec<(String, Vec<u8>)> {
+	nodes.into_iter().map(|n| (n.info.name, n.info.key)).collect()
+}
+
 /// Why `name` with `key` cannot become a peer in `group` here, if it cannot. The name must be new, or already a
-/// peer in that same group with that key (a repeated join): never this node, another key, or a peer outside the
-/// group, whose entry a join would otherwise overwrite.
-fn clash(cfg: &Config, name: &str, key: &PublicKey, group: &str) -> Option<String> {
+/// peer in that same group with that key (a repeated join): never this node, another key, a peer outside the group
+/// (whose entry a join would otherwise overwrite), or a node this node knows otherwise (`known`, introduced ones
+/// included); nor may the key be known under another name. Names are unique in the whole mesh.
+fn clash(cfg: &Config, known: &[(String, Vec<u8>)], name: &str, key: &PublicKey, group: &str) -> Option<String> {
 	if !is_name(name) || name.len() > 64 || !is_name(group) {
 		return Some("names must be lowercase kebab-case".into());
 	}
-	match cfg.peer(name) {
+	let why = match cfg.peer(name) {
 		_ if name == cfg.name => Some(taken(name)),
 		Some(p) if p.key != *key => Some(taken(name)),
 		Some(p) if p.group.as_deref() != Some(group) => Some(format!(
-			"{name} is already a peer here outside group {group}: nothing to join"
+			"{name} is already a peer here outside group {group}: nothing to join (`join --group NAME` names its group)"
 		)),
-		_ if cfg.peer_by_key(key).is_some_and(|p| p.name != name) => {
-			Some("this node already knows that key under another name".into())
-		}
-		_ => None,
-	}
+		Some(_) => None,
+		None => match known.iter().find(|(n, _)| n == name) {
+			Some((_, k)) if k[..] == key.0[..] => Some(format!("{name} is already known here: nothing to join")),
+			Some(_) => Some(taken(name)),
+			None => None,
+		},
+	};
+	why.or_else(|| {
+		let elsewhere = cfg.peer_by_key(key).is_some_and(|p| p.name != name)
+			|| known.iter().any(|(n, k)| k[..] == key.0[..] && n != name);
+		elsewhere.then(|| "this node already knows that key under another name".into())
+	})
 }
 
-/// A joiner's key, unless its name clashes with this node's config or with a node it knows: names are unique in
-/// the whole mesh.
+/// A joiner's key, unless its name or key clashes with this node's config or a node it knows.
 fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<PublicKey, String> {
 	let key = PublicKey::from_slice(&card.key).map_err(|_| "a malformed key".to_string())?;
-	let cfg = node.cfg();
-	if let Some(why) = clash(&cfg, &card.name, &key, group) {
-		return Err(why);
-	}
-	let known = node.mesh.nodes().into_iter().find(|n| n.info.name == card.name);
-	match known.filter(|_| cfg.peer(&card.name).is_none()) {
-		Some(n) if n.info.key == key.0 => Err(format!("{} is already known here: nothing to join", card.name)),
-		Some(_) => Err(taken(&card.name)),
+	match clash(&node.cfg(), &known(node.mesh.nodes()), &card.name, &key, group) {
+		Some(why) => Err(why),
 		None => Ok(key),
 	}
 }
@@ -296,12 +302,21 @@ fn member(paths: &Paths, group: &str, name: &str, key: PublicKey, tcp: Option<St
 	})
 }
 
-/// Where to dial a listener announced as `tcp`, seen from `ip`: an unspecified host becomes `ip`.
+/// Where to dial a listener the joiner announced as `tcp`, its join having come from `ip`: an unspecified host
+/// becomes `ip`; any other host only on `ip`'s own network, so a joiner cannot point this node at a machine
+/// elsewhere. `None`: this node does not dial; the joiner dials it.
 fn dial_addr(tcp: &str, ip: IpAddr) -> Option<String> {
-	match tcp.parse::<SocketAddr>() {
-		Ok(a) if a.ip().is_unspecified() => Some(SocketAddr::new(ip, a.port()).to_string()),
-		Ok(a) => Some(a.to_string()),
-		Err(_) => None,
+	let a = tcp.parse::<SocketAddr>().ok()?;
+	let host = if a.ip().is_unspecified() { ip } else { a.ip() };
+	same_net(host, ip).then(|| SocketAddr::new(host, a.port()).to_string())
+}
+
+/// Whether `a` and `b` share a /24 (IPv4) or a /64 (IPv6).
+fn same_net(a: IpAddr, b: IpAddr) -> bool {
+	match (a.to_canonical(), b.to_canonical()) {
+		(IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+		(IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
+		_ => false,
 	}
 }
 
@@ -383,16 +398,28 @@ pub struct Joined {
 	pub node: String,
 	/// The inviter, now a peer here.
 	pub peer: String,
-	/// The group it is in.
+	/// The group it is in here.
 	pub group: String,
+	/// The inviter's name for its own group.
+	pub suggested: String,
 }
 
 /// Join an invite. A machine with no config yet is set up first (named `name`, else after its host name). The
 /// inviter is found at `at` (`host:port`) or on the local network, the code is checked by SPAKE2, and each side adds
-/// the other as a peer in the group with the group's rights (a group this node lacks is made with the defaults).
-/// The daemon is not touched: the caller reloads it.
-pub async fn join(paths: &Paths, code: &str, at: Option<&str>, name: Option<&str>) -> Result<Joined> {
+/// the other as a peer in a group of its own choosing, with that group's rights. Here that is `group` (an existing
+/// group only when named here), else a new group named after the inviter; a new group gets the defaults. The
+/// inviter's name for its group is only shown. The daemon is not touched: the caller reloads it.
+pub async fn join(
+	paths: &Paths,
+	code: &str,
+	at: Option<&str>,
+	name: Option<&str>,
+	group: Option<&str>,
+) -> Result<Joined> {
 	let (slot, code) = invite::parse_code(code)?;
+	if let Some(g) = group.filter(|g| !is_name(g)) {
+		bail!("group name {g:?} must be lowercase kebab-case")
+	}
 	let cfg = if paths.config_file().exists() {
 		let c = Config::load(paths)?;
 		if let Some(n) = name.filter(|n| *n != c.name) {
@@ -435,29 +462,70 @@ pub async fn join(paths: &Paths, code: &str, at: Option<&str>, name: Option<&str
 		// A port the system picks is unknown here: then the inviter does not dial this node, it dials the inviter.
 		tcp: cfg.listen.tcp.first().filter(|t| !t.ends_with(":0")).cloned(),
 	};
-	tokio::time::timeout(JOIN_TIME, joiner_out(paths, &cfg, s, &code, card, seen))
+	// What this node's running daemon knows (introduced nodes live only there); nothing more when none runs.
+	let known = match sc_client::Client::connect(paths, false, Duration::ZERO).await {
+		Ok(mut c) => match c.request(&sc_proto::api::ApiRequest::Nodes).await {
+			Ok(sc_proto::api::ApiResponse::Nodes { nodes }) => known(nodes),
+			_ => bail!("this node's daemon did not list the nodes it knows"),
+		},
+		Err(_) => Vec::new(),
+	};
+	let mine = Mine {
+		cfg: &cfg,
+		known: &known,
+		group,
+	};
+	tokio::time::timeout(JOIN_TIME, joiner_out(paths, mine, s, &code, card, seen))
 		.await
 		.map_err(|_| anyhow!("the join timed out"))?
 }
 
+/// The joiner's side of the choice: its config, the nodes it knows, and the group it named.
+struct Mine<'a> {
+	cfg: &'a Config,
+	known: &'a [(String, Vec<u8>)],
+	group: Option<&'a str>,
+}
+
+/// A group named after `inviter` that this config does not have yet (`inviter`, `inviter-2`, ...).
+fn fresh_group(cfg: &Config, inviter: &str) -> String {
+	(1..)
+		.map(|i| {
+			if i == 1 {
+				inviter.to_string()
+			} else {
+				format!("{inviter}-{i}")
+			}
+		})
+		.find(|g| cfg.group(g).is_none())
+		.unwrap_or_default()
+}
+
 async fn joiner_out(
 	paths: &Paths,
-	cfg: &Config,
+	mine: Mine<'_>,
 	s: TcpStream,
 	code: &str,
 	card: Card,
 	seen: SocketAddr,
 ) -> Result<Joined> {
+	let cfg = mine.cfg;
 	let mut ch = invite::join(s, code).await?;
 	ch.send(&Msg::Hello(card)).await?;
-	let (theirs, group) = match ch.recv().await {
+	let (theirs, suggested) = match ch.recv().await {
 		Ok(Msg::Welcome { card, group }) => (card, group),
 		Ok(Msg::Refused { reason }) => bail!("the inviter refused: {}", reason.chars().take(300).collect::<String>()),
 		Ok(_) => bail!("unexpected answer from the inviter"),
 		Err(_) => bail!("the code is wrong, or the invite was closed or expired"),
 	};
 	let key = PublicKey::from_slice(&theirs.key).context("the inviter sent a malformed key")?;
-	if let Some(reason) = clash(cfg, &theirs.name, &key, &group) {
+	// Never the inviter's choice: an existing group only when named here, so unrelated teams never merge.
+	let group = match mine.group {
+		Some(g) => g.to_string(),
+		None if is_name(&theirs.name) => fresh_group(cfg, &theirs.name),
+		None => String::new(),
+	};
+	if let Some(reason) = clash(cfg, mine.known, &theirs.name, &key, &group) {
 		let reason = format!("the inviter: {reason}");
 		ch.send(&Msg::Refused { reason: reason.clone() }).await?;
 		bail!("{reason}")
@@ -479,6 +547,7 @@ async fn joiner_out(
 		node: cfg.name.clone(),
 		peer: theirs.name,
 		group,
+		suggested: if is_name(&suggested) { suggested } else { String::new() },
 	})
 }
 
@@ -491,8 +560,48 @@ mod tests {
 		let ip: IpAddr = "192.0.2.7".parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
 		assert_eq!(dial_addr("0.0.0.0:7810", ip).as_deref(), Some("192.0.2.7:7810"));
 		assert_eq!(dial_addr("[::]:7810", ip).as_deref(), Some("192.0.2.7:7810"));
-		assert_eq!(dial_addr("10.0.0.2:7000", ip).as_deref(), Some("10.0.0.2:7000"));
+		assert_eq!(dial_addr("192.0.2.9:7000", ip).as_deref(), Some("192.0.2.9:7000"));
+		assert_eq!(
+			dial_addr("10.0.0.2:7000", ip),
+			None,
+			"never a host off the join's network"
+		);
+		assert_eq!(dial_addr("127.0.0.1:22", ip), None);
 		assert_eq!(dial_addr("nonsense", ip), None);
+		let v6: IpAddr = "2001:db8:1:2::7".parse().unwrap_or(ip);
+		assert_eq!(
+			dial_addr("[2001:db8:1:2::9]:7810", v6).as_deref(),
+			Some("[2001:db8:1:2::9]:7810")
+		);
+		assert_eq!(dial_addr("[2001:db8:1:3::9]:7810", v6), None);
+	}
+
+	#[test]
+	fn names_and_keys_clash_with_known_nodes_too() {
+		let cfg = Config {
+			name: "me".into(),
+			groups: vec![GroupConfig {
+				name: "team".into(),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let (k1, k2) = (
+			sc_proto::Identity::generate("x").public(),
+			sc_proto::Identity::generate("y").public(),
+		);
+		let known = vec![("x".to_string(), k1.0.to_vec())];
+		assert!(clash(&cfg, &known, "x", &k2, "team").is_some_and(|w| w.contains("taken")));
+		assert!(clash(&cfg, &known, "x", &k1, "team").is_some_and(|w| w.contains("already known")));
+		assert!(clash(&cfg, &known, "y", &k1, "team").is_some_and(|w| w.contains("another name")));
+		assert!(clash(&cfg, &known, "me", &k2, "team").is_some());
+		assert_eq!(clash(&cfg, &known, "y", &k2, "team"), None);
+		assert_eq!(fresh_group(&cfg, "x"), "x");
+		assert_eq!(
+			fresh_group(&cfg, "team"),
+			"team-2",
+			"never an existing group unless named"
+		);
 	}
 
 	#[test]

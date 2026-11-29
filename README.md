@@ -94,10 +94,11 @@ On the other machine, set up or not:
 shared-compute join 7-crystal-orbit          # finds the inviter on the local network; or add --at HOST:7810
 ```
 
-Both sides check the code without sending it (SPAKE2), then add each other as peers in the group. A new group may
-send messages and introduce its members to each other; give it more in its `[[group]]` table (`jobs`, `send`). A name
-already taken in the inviter's mesh is refused: join again with `--name`. `shared-compute group ls` shows groups,
-`group leave hack` removes one with its peers and keys. `[discovery] mdns = true` also lets known peers on the
+Both sides check the code without sending it (SPAKE2), then add each other as peers in a group: the inviter in
+`hack`, the joiner in a new group named after the inviter, or in the group it names with `join --group NAME` (the only
+way into a group it already has). A new group may send messages and introduce its members to each other; give it more
+in its `[[group]]` table (`jobs`, `send`). A name already taken in the inviter's mesh is refused: join again with
+`--name`. `shared-compute group ls` shows groups, `group leave NAME` removes one with its peers and keys. `[discovery] mdns = true` also lets known peers on the
 same network link directly instead of over ssh.
 
 ### Messaging between agents

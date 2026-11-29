@@ -210,7 +210,9 @@ What a group peer can never learn or do through this node:
 - Clear the sandbox: with `sandbox = true` (the default), the executing daemon marks every job from the group's
   peers sandboxed, whatever the job asked for.
 - Gain rights from the pairing: `join` exchanges only names, keys and a dial address; each side gives the other the
-  rights its own `[[group]]` says (a joiner that lacks the group makes it with `message` and `introduce` only).
+  rights its own `[[group]]` says. The joiner picks that group itself (`--group`, else a new one named after the
+  inviter, made with `message` and `introduce` only), so an inviter cannot put itself into a group the joiner
+  already has, nor bridge two teams there.
 
 What it still sees: this node's name, key, capabilities, load and hostname, and this node's own chat broadcasts. Leave a
 group (`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
@@ -227,8 +229,12 @@ The listener:
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default), runs one exchange at a
   time, closes after its first joiner or after three wrong codes, and with a wrong code neither side sends anything
   about itself. Read the code out loud or show it; do not post it where strangers read.
-- A joiner's name must be new to the inviter's mesh, so it can never pose as one of the owner's machines, and a join
-  never rewrites an existing peer (one of the owner's machines joining by mistake is refused, its entry untouched).
+- A joiner's name must be new to the inviter's mesh (config peers and introduced nodes alike), and its key unknown
+  under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
+  (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter
+  the same way against what it knows.
+- The inviter dials the joiner's announced listener only when it lies on the network the join came from, so a
+  joiner cannot make it connect to another machine.
 - mDNS records only ever add a first address to try for a configured peer, checked against its key fingerprint; a
   spoofed record costs one failed dial and is skipped for 5 minutes.
 

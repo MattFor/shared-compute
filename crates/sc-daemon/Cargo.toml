@@ -20,6 +20,7 @@ sc-jobs.workspace = true
 sc-stash.workspace = true
 sc-tunnel.workspace = true
 sc-mesh.workspace = true
+sc-client.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
@@ -34,7 +35,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-sc-client.workspace = true
 
 [lints]
 workspace = true

@@ -582,10 +582,10 @@ a join. `status` shows the bound addresses. Listeners are bound at start: changi
 after its first joiner, its time (10 s to 24 h), three wrong codes, or when the `invite` command ends. A group the
 config lacks is made with the defaults above.
 
-`join CODE [--at HOST:PORT] [--name NAME]` runs in the CLI. It makes a node when there is no config yet (named
-`--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised address,
-private IPv4 first, never loopback) and speaks over one TCP connection, every message after the magic prefixed with
-its length (4 bytes, big-endian, at most 4 KiB):
+`join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
+yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
+address, private IPv4 first, never loopback) and speaks over one TCP connection, every message after the magic
+prefixed with its length (4 bytes, big-endian, at most 4 KiB):
 
 ```text
 joiner -> inviter   "SCJ1", slot (u16, big-endian) || SPAKE2 message
@@ -605,14 +605,18 @@ inviter -> joiner   Done | Refused { reason }
 - Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
   with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
   there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer
-  outside the invite's group or through an introduction, is refused too (only a repeated join of a peer of that same
-  group goes through). The joiner refuses an inviter that clashes with its own peers the same way. Nothing is saved
-  before `Confirm`.
-- Then each side adds the other as a `[[peer]]` in the group, with the group's rights from its **own** config (no
-  rights cross the wire; a joiner without the group gets the defaults) and `dial = { tcp }`: the joiner the address it
-  reached, the inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came
-  from (none when the joiner has no listener on a fixed port: it dials the inviter). The inviter's daemon reloads at
-  once; `join` reloads the joiner's, starting it when it is not running.
+  outside the invite's group or through an introduction, is refused too, and so is a key known under another name
+  (only a repeated join of a peer of that same group goes through). The joiner refuses an inviter that clashes with
+  its own peers or the nodes its running daemon knows the same way. Nothing is saved before `Confirm`.
+- Each side chooses its own group: the inviter the invite's, the joiner `--group NAME`, else a new group named after
+  the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, so two
+  teams that both call themselves `team` never merge on a joiner; `Welcome.group` is shown, nothing more.
+- Then each side adds the other as a `[[peer]]` in its group, with the group's rights from its **own** config (no
+  rights cross the wire; a new group gets the defaults) and `dial = { tcp }`: the joiner the address it reached, the
+  inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came from, and
+  only on that address's network (the same /24, or /64 for IPv6), so a joiner cannot point the inviter at another
+  machine (none otherwise, or when the joiner has no listener on a fixed port: it dials the inviter). The inviter's
+  daemon reloads at once; `join` reloads the joiner's, starting it when it is not running.
 
 ### Discovery
 
@@ -889,7 +893,7 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [
 shared-compute join-line                           prints `shared-compute peer add NAME ed25519:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
 shared-compute invite [--group NAME] [--ttl 10m]   prints a one-time code into group NAME (default team), waits
-shared-compute join CODE [--at HOST:PORT] [--name NAME]   joins with a code (sets a new machine up first)
+shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
 shared-compute group ls | leave NAME               groups; leaving removes the group's peers and their keys
 shared-compute status | nodes | caps [NEEDS...] | where NEEDS...
 shared-compute sessions [--all]                    live sessions on every node

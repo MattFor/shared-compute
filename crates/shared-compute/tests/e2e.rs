@@ -1181,8 +1181,11 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	// Its daemon starts with the join.
 	let joined = finish(e.command(&["join", &code, "--at", &at, "--name", "e"], true), "", WAIT);
 	assert_eq!(joined.code, Some(0), "{}{}", joined.stdout, joined.stderr);
+	// The joiner names its own group: after the inviter, never the inviter's choice.
 	assert!(
-		joined.stderr.contains("joined group hack through a"),
+		joined
+			.stderr
+			.contains("joined group a through a (its group hack there)"),
 		"{}",
 		joined.stderr
 	);
@@ -1203,7 +1206,7 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	}
 	let groups = e.ok(&["group", "ls"]).stdout;
 	assert!(
-		groups.contains("hack") && groups.contains("message,introduce"),
+		groups.lines().any(|l| l.starts_with("a ")) && !groups.contains("hack") && groups.contains("message,introduce"),
 		"{groups}"
 	);
 	let peers = a.ok(&["peer", "ls"]).stdout;
@@ -1213,7 +1216,7 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	);
 
 	// Leaving drops the inviter and its key on the guest's side.
-	e.ok(&["group", "leave", "hack"]);
+	e.ok(&["group", "leave", "a"]);
 	assert!(!e.ok(&["peer", "ls"]).stdout.contains("a "));
 	until("a to lose its link to e", || !a.links().contains(&"e".to_string()));
 }

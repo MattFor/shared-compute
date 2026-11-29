@@ -39,7 +39,8 @@ enum Cmd {
 	Peer(PeerCmd),
 	/// Print a one-time code that lets another machine join a group here, and wait for it.
 	Invite {
-		/// Group the joiner goes into (made with safe defaults when the config has none).
+		/// Group the joiner goes into here (made with safe defaults when the config has none); the joiner picks
+		/// its own group for this node.
 		#[arg(long, default_value = "team")]
 		group: String,
 		/// How long the code works: 90s, 10m, 2h (plain numbers are seconds).
@@ -56,6 +57,10 @@ enum Cmd {
 		/// Name for a new node (default: the host name).
 		#[arg(long)]
 		name: Option<String>,
+		/// Group the inviter goes into here; an existing group only this way (default: a new group named after the
+		/// inviter).
+		#[arg(long)]
+		group: Option<String>,
 	},
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
@@ -480,13 +485,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Peer(p) => return peer(&paths, p).await,
 		Cmd::Invite { group, ttl } => return invite(&paths, group, ttl).await,
-		Cmd::Join { code, at, name } => {
-			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref()).await?;
+		Cmd::Join { code, at, name, group } => {
+			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
 			let cfg = Config::load(&paths)?;
 			let g = cfg.group(&j.group).context("the group vanished")?;
 			let list = |v: Vec<String>| if v.is_empty() { "nothing".into() } else { v.join(",") };
+			let theirs = if j.suggested.is_empty() || j.suggested == j.group {
+				String::new()
+			} else {
+				format!(" (its group {} there)", j.suggested)
+			};
 			eprintln!(
-				"{} joined group {} through {}: it may {} here, this node sends it {}{}",
+				"{} joined group {} through {}{theirs}: it may {} here, this node sends it {}{}",
 				j.node,
 				j.group,
 				j.peer,
@@ -1001,13 +1011,18 @@ mod tests {
 			panic!()
 		};
 		assert_eq!((group.as_str(), ttl), ("team", 600));
-		let Cmd::Join { code, at, name } = parse(&["join", "7-crystal-orbit", "--at", "10.0.0.2:7810"]).cmd else {
+		let Cmd::Join { code, at, name, group } = parse(&["join", "7-crystal-orbit", "--at", "10.0.0.2:7810"]).cmd
+		else {
 			panic!()
 		};
 		assert_eq!(
-			(code.as_str(), at.as_deref(), name),
-			("7-crystal-orbit", Some("10.0.0.2:7810"), None)
+			(code.as_str(), at.as_deref(), name, group),
+			("7-crystal-orbit", Some("10.0.0.2:7810"), None, None)
 		);
+		let Cmd::Join { group, .. } = parse(&["join", "7-crystal-orbit", "--group", "hack"]).cmd else {
+			panic!()
+		};
+		assert_eq!(group.as_deref(), Some("hack"));
 		let Cmd::Peer(PeerCmd::Add(a)) = parse(&["peer", "add", "x", "ed25519:k", "--group", "hack"]).cmd else {
 			panic!()
 		};

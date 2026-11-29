@@ -691,7 +691,13 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	ca.listen.tcp = vec!["127.0.0.1:0".into()];
 	ca.save(&a.paths).unwrap();
 	c.config(vec![a.peer(&[Message], true)]).save(&c.paths).unwrap();
-	b.config(vec![]).save(&b.paths).unwrap();
+	// b already has a team of its own under the same name as a's.
+	let mut cb = b.config(vec![]);
+	cb.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	cb.save(&b.paths).unwrap();
 	let (ta, tc, tb) = (a.start().await, c.start().await, b.start().await);
 	a.ask(ApiRequest::Register {
 		session: session("a", "s-a"),
@@ -701,40 +707,48 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let at = listening(&a).await;
 
 	let (code, mut waiting) = invite(&a, "team").await;
-	let err = sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None)
+	let err = sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None, None)
 		.await
 		.unwrap_err();
 	assert!(err.to_string().contains("code is wrong"), "{err:#}");
 	// A name already taken in a's mesh is refused, and nothing is saved on either side.
 	let imposter = Home::new("c");
 	imposter.config(vec![]).save(&imposter.paths).unwrap();
-	let err = sc_daemon::join(&imposter.paths, &code, Some(&at), None)
+	let err = sc_daemon::join(&imposter.paths, &code, Some(&at), None, None)
 		.await
 		.unwrap_err();
 	assert!(format!("{err:#}").contains("--name"), "{err:#}");
 	assert!(Config::load(&imposter.paths).unwrap().peers.is_empty());
 	// One of a's own machines joining by mistake keeps both entries as they were.
 	let (before_a, before_c) = (Config::load(&a.paths).unwrap(), Config::load(&c.paths).unwrap());
-	let err = sc_daemon::join(&c.paths, &code, Some(&at), None).await.unwrap_err();
+	let err = sc_daemon::join(&c.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
 	assert!(format!("{err:#}").contains("outside group team"), "{err:#}");
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
 	assert_eq!(Config::load(&c.paths).unwrap(), before_c);
 	assert_eq!(before_a.peers.len(), 1);
 
-	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None).await.unwrap();
-	assert_eq!((joined.peer.as_str(), joined.group.as_str()), ("a", "team"));
+	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	assert_eq!(
+		(joined.peer.as_str(), joined.group.as_str(), joined.suggested.as_str()),
+		("a", "a", "team"),
+		"b names its own group, never merging a into its team"
+	);
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name } if name == "b"));
-	let err = sc_daemon::join(&b.paths, &code, Some(&at), None).await.unwrap_err();
+	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
 	assert!(
 		err.to_string().contains("no open invite"),
 		"an invite is single-use: {err:#}"
 	);
-	for (h, other) in [(&a, "b"), (&b, "a")] {
+	for (h, other, group) in [(&a, "b", "team"), (&b, "a", "a")] {
 		let cfg = Config::load(&h.paths).unwrap();
 		let p = cfg.peer(other).unwrap();
-		assert_eq!(p.group.as_deref(), Some("team"));
+		assert_eq!(p.group.as_deref(), Some(group));
 		assert_eq!(p.allow, [Message, Introduce], "the group's default rights");
-		assert!(p.send.is_empty() && cfg.group("team").unwrap().sandbox);
+		assert!(p.send.is_empty() && cfg.group(group).unwrap().sandbox);
 	}
 	assert!(matches!(
 		Config::load(&b.paths).unwrap().peer("a").unwrap().dial,
@@ -759,7 +773,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 
 	// Leaving the team removes its peers here; a stops seeing b.
 	assert_eq!(
-		Config::remove_group(&b.paths, "team").unwrap(),
+		Config::remove_group(&b.paths, "a").unwrap(),
 		Some(vec!["a".to_string()])
 	);
 	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
@@ -768,7 +782,24 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		async || matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(s) if s.links.iter().all(|l| l.peer != "b")),
 	)
 	.await;
-	assert!(nodes(&b).await.len() == 1 && Config::load(&b.paths).unwrap().groups.is_empty());
+	assert!(nodes(&b).await.len() == 1);
+	let left: Vec<String> = Config::load(&b.paths)
+		.unwrap()
+		.groups
+		.into_iter()
+		.map(|g| g.name)
+		.collect();
+	assert_eq!(left, ["team"]);
+	// Into an existing group only when b names it.
+	let (code, _waiting) = invite(&a, "team").await;
+	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, Some("team"))
+		.await
+		.unwrap();
+	assert_eq!(joined.group, "team");
+	assert_eq!(
+		Config::load(&b.paths).unwrap().peer("a").unwrap().group.as_deref(),
+		Some("team")
+	);
 	for h in [&a, &b, &c] {
 		h.ask(ApiRequest::Shutdown).await;
 	}
@@ -789,14 +820,18 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 	let at = listening(&a).await;
 	let (code, mut waiting) = invite(&a, "team").await;
 	for _ in 0..3 {
-		assert!(sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None).await.is_err());
+		assert!(
+			sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None, None)
+				.await
+				.is_err()
+		);
 	}
 	match ended(&mut waiting).await {
 		ApiResponse::Error { message } => assert!(message.contains("3 wrong codes"), "{message}"),
 		other => panic!("{other:?}"),
 	}
 	assert!(
-		sc_daemon::join(&b.paths, &code, Some(&at), None).await.is_err(),
+		sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.is_err(),
 		"closed for good"
 	);
 	assert!(Config::load(&a.paths).unwrap().peers.is_empty() && Config::load(&b.paths).unwrap().peers.is_empty());
