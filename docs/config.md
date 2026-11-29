@@ -161,7 +161,7 @@ start: restart the daemon after changing them.
 |---|---|---|---|
 | `tcp` | list of strings | `[]` | `host:port` addresses to listen on, such as `0.0.0.0:7810` (every interface) or a LAN address; empty listens nowhere. Never a public address. |
 | `handshakes_per_minute` | integer | `30` | New connections taken from one source address per minute; more are closed at once. |
-| `max_pending` | integer | `32` | Connections that have not finished their handshake at once, from all addresses together. |
+| `max_pending` | integer | `32` | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
 
 ## `[discovery]`
 

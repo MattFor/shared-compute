@@ -232,12 +232,14 @@ The listener:
   can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
   answered to an unknown key.
 - Before any handshake: `listen.handshakes_per_minute` new connections per source address (more are closed at
-  once), `listen.max_pending` unauthenticated connections in all, 5 s to send the first bytes and 20 s to finish the
-  handshake.
+  once), `listen.max_pending` unauthenticated connections in all and 4 per source, 3 s to send the first bytes and
+  10 s to finish the handshake (or, for a join, to prove the code). An IPv6 source counts by its /64, which one host
+  can fill with addresses.
 - Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default), runs one exchange at a
-  time, closes after its first joiner or after three wrong codes, and with a wrong code neither side sends anything
-  about itself. Read the code out loud or show it; do not post it where strangers read.
+  time, closes after its first joiner or after three failed attempts (a wrong code, or an exchange that stops before
+  proving the code, so nobody can hold the invite by starting exchanges and going quiet), and with a wrong code
+  neither side sends anything about itself. Read the code out loud or show it; do not post it where strangers read.
 - A joiner's name must be new to the inviter's mesh (config peers and introduced nodes alike), and its key unknown
   under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter

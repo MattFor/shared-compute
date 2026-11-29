@@ -570,16 +570,17 @@ With no `[[group]]` every node is in one scope, and nothing above changes what a
 
 `[listen] tcp = ["0.0.0.0:7810"]` takes raw mesh links over TCP, with the same Noise `XX` handshake and trust checks
 as `link.sock` (and no transport claim). Before the handshake: at most `handshakes_per_minute` (30) new connections
-from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, each slot
-freed when its handshake ends; a connection that sends no 4 bytes within 5 s is closed. One that opens with `SCJ1` is
-a join. `status` shows the bound addresses. Listeners are bound at start: changing `[listen]` needs a restart.
+from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, 4 per
+source (an IPv6 source is its /64), each slot freed when its handshake ends; a connection that sends no 4 bytes
+within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
+`SCJ1` is a join. `status` shows the bound addresses. Listeners are bound at start: changing `[listen]` needs a restart.
 
 ### Invite and join
 
 `invite [--group NAME] [--ttl 10m]` asks the daemon (`ApiRequest::Invite`) for a code `SLOT-WORD-WORD`, such as
 `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two words from a fixed list of 256
 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`, TXT `invite=SLOT`) and closes
-after its first joiner, its time (10 s to 24 h), three wrong codes, or when the `invite` command ends. A group the
+after its first joiner, its time (10 s to 24 h), three failed attempts, or when the `invite` command ends. A group the
 config lacks is made with the defaults above.
 
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
@@ -600,8 +601,10 @@ inviter -> joiner   Done | Refused { reason }
 ```
 
 - The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
-  side having sent anything about itself, and the invite counts a failure. One exchange runs per invite at a time,
-  so parallel guesses cannot outrun the count; each guess is one connection (rate-limited) at 1 in 65,536.
+  side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
+  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time, so parallel
+  guesses cannot outrun the count, and silence cannot hold it; each guess is one connection (rate-limited) at 1 in
+  65,536.
 - Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
   with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
   there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer

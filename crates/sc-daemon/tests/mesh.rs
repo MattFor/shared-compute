@@ -903,7 +903,12 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 	let ta = a.start().await;
 	let at = listening(&a).await;
 	let (code, mut waiting) = invite(&a, "team").await;
-	for _ in 0..3 {
+	// Someone who sends a valid first message and then nothing holds the invite only briefly, and that counts.
+	let s = tokio::net::TcpStream::connect(&at).await.unwrap();
+	let mut stalled = sc_mesh::invite::join(s, &wrong(&code)).await.unwrap();
+	assert!(stalled.recv().await.is_err(), "the inviter hangs up");
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	for _ in 0..2 {
 		assert!(
 			sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None, None)
 				.await
@@ -911,7 +916,7 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 		);
 	}
 	match ended(&mut waiting).await {
-		ApiResponse::Error { message } => assert!(message.contains("3 wrong codes"), "{message}"),
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
 		other => panic!("{other:?}"),
 	}
 	assert!(

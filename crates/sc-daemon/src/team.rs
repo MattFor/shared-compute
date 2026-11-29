@@ -20,11 +20,15 @@ use tracing::{debug, info, warn};
 
 /// The rate limit's window.
 const MINUTE: Duration = Duration::from_secs(60);
+/// Unauthenticated connections one source may hold at once.
+const PENDING_PER_SOURCE: u32 = 4;
 /// A connection must show what it is within this long.
-const FIRST_BYTES: Duration = Duration::from_secs(5);
+const FIRST_BYTES: Duration = Duration::from_secs(3);
+/// A joiner must prove the code (its first sealed message) within this long.
+const JOIN_HELLO: Duration = Duration::from_secs(10);
 /// A whole join exchange.
 const JOIN_TIME: Duration = Duration::from_secs(30);
-/// Wrong codes that close an invite.
+/// Failed attempts (a wrong code, or an exchange that never proved one) that close an invite.
 const MAX_FAILURES: u32 = 3;
 /// Shortest and longest invite.
 const TTL_RANGE: (u64, u64) = (10, 24 * 3600);
@@ -46,30 +50,64 @@ pub(crate) struct OpenInvite {
 	mdns: Option<String>,
 }
 
-/// New connections per source address and the slots for connections still unauthenticated.
+/// New connections per source and the slots for connections still unauthenticated, in all and per source.
 pub(crate) struct Gate {
 	seen: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+	held: Mutex<HashMap<IpAddr, u32>>,
 	pending: Arc<Semaphore>,
 	per_minute: u32,
+}
+
+/// One unauthenticated connection's slot, given back when dropped.
+pub(crate) struct Slot {
+	_all: OwnedSemaphorePermit,
+	gate: Arc<Gate>,
+	source: IpAddr,
+}
+
+impl Drop for Slot {
+	fn drop(&mut self) {
+		let mut held = lock(&self.gate.held);
+		if let Some(n) = held.get_mut(&self.source) {
+			*n -= 1;
+			if *n == 0 {
+				held.remove(&self.source);
+			}
+		}
+	}
+}
+
+/// What a connection from `ip` counts against: its address; for IPv6 its /64, which one host can fill.
+fn source(ip: IpAddr) -> IpAddr {
+	match ip.to_canonical() {
+		IpAddr::V6(v6) => {
+			let s = v6.segments();
+			IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
+		}
+		v4 => v4,
+	}
 }
 
 impl Gate {
 	pub fn new(cfg: &Config) -> Arc<Self> {
 		Arc::new(Self {
 			seen: Mutex::default(),
+			held: Mutex::default(),
 			pending: Arc::new(Semaphore::new(cfg.listen.max_pending.max(1) as usize)),
 			per_minute: cfg.listen.handshakes_per_minute,
 		})
 	}
 
-	/// A slot for a new connection from `ip`, or `None` when that address used up its minute or every slot is taken.
-	fn admit(&self, ip: IpAddr) -> Option<OwnedSemaphorePermit> {
+	/// A slot for a new connection from `ip`, or `None` when its source used up its minute or holds
+	/// [`PENDING_PER_SOURCE`] unauthenticated connections, or every slot is taken.
+	fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
+		let source = source(ip);
 		{
 			let mut seen = lock(&self.seen);
 			if seen.len() > 4096 {
 				seen.retain(|_, (t, _)| t.elapsed() < MINUTE);
 			}
-			let w = seen.entry(ip).or_insert((Instant::now(), 0));
+			let w = seen.entry(source).or_insert((Instant::now(), 0));
 			if w.0.elapsed() >= MINUTE {
 				*w = (Instant::now(), 0);
 			}
@@ -78,7 +116,18 @@ impl Gate {
 			}
 			w.1 += 1;
 		}
-		self.pending.clone().try_acquire_owned().ok()
+		let all = self.pending.clone().try_acquire_owned().ok()?;
+		let mut held = lock(&self.held);
+		let n = held.entry(source).or_insert(0);
+		if *n >= PENDING_PER_SOURCE {
+			return None;
+		}
+		*n += 1;
+		Some(Slot {
+			_all: all,
+			gate: self.clone(),
+			source,
+		})
 	}
 }
 
@@ -147,39 +196,55 @@ async fn first_bytes(s: &TcpStream) -> Option<[u8; 4]> {
 	}
 }
 
-/// Clears an invite's `busy` when its exchange ends, however it ends.
-struct Busy<'a>(&'a Node, u16);
+/// An invite's one running exchange: clears `busy` when it ends, however it ends, and counts a failed attempt
+/// unless the joiner proved the code, so a valid SPAKE2 message followed by silence cannot hold the invite.
+struct Busy<'a> {
+	node: &'a Node,
+	slot: u16,
+	proven: bool,
+}
 
 impl Drop for Busy<'_> {
 	fn drop(&mut self) {
-		if let Some(i) = lock(&self.0.invites).get_mut(&self.1) {
+		if let Some(i) = lock(&self.node.invites).get_mut(&self.slot) {
 			i.busy = false;
+		}
+		if !self.proven {
+			fail(self.node, self.slot);
 		}
 	}
 }
 
 /// One join on the inviter's side.
 async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
-	let mut taken = None;
-	let ch = invite::accept(s, |slot| {
-		let mut all = lock(&node.invites);
-		let i = all.get_mut(&slot).filter(|i| !i.busy)?;
-		i.busy = true;
-		taken = Some(slot);
-		Some(i.code.clone())
+	let mut busy = None;
+	let first = tokio::time::timeout(JOIN_HELLO, async {
+		let mut ch = invite::accept(s, |slot| {
+			let mut all = lock(&node.invites);
+			let i = all.get_mut(&slot).filter(|i| !i.busy)?;
+			i.busy = true;
+			busy = Some(Busy {
+				node,
+				slot,
+				proven: false,
+			});
+			Some(i.code.clone())
+		})
+		.await?;
+		let msg = ch.recv().await;
+		anyhow::Ok((ch, msg))
 	})
 	.await;
-	let _busy = taken.map(|slot| Busy(node, slot));
-	let (mut ch, slot) = (ch?, taken.context("no slot")?);
-	let card = match ch.recv().await {
-		Ok(Msg::Hello(card)) => card,
-		Ok(_) => bail!("unexpected message"),
-		Err(e) if e.downcast_ref::<WrongCode>().is_some() => {
-			fail(node, slot);
-			bail!("wrong code from {from}")
-		}
-		Err(e) => return Err(e),
+	let (mut ch, card) = match first {
+		Ok(Ok((ch, Ok(Msg::Hello(card))))) => (ch, card),
+		Ok(Ok((_, Ok(_)))) => bail!("unexpected message"),
+		Ok(Ok((_, Err(e)))) if e.downcast_ref::<WrongCode>().is_some() => bail!("wrong code from {from}"),
+		Ok(Ok((_, Err(e)))) | Ok(Err(e)) => return Err(e),
+		Err(_) => bail!("no word within {} s", JOIN_HELLO.as_secs()),
 	};
+	let busy = busy.as_mut().context("no slot")?;
+	busy.proven = true;
+	let slot = busy.slot;
 	let group = lock(&node.invites)
 		.get(&slot)
 		.map(|i| i.group.clone())
@@ -226,7 +291,7 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 	Ok(())
 }
 
-/// A wrong code: the third closes the invite.
+/// A failed attempt: the third closes the invite.
 fn fail(node: &Node, slot: u16) {
 	let closing = lock(&node.invites).get_mut(&slot).is_some_and(|i| {
 		i.failures += 1;
@@ -236,7 +301,9 @@ fn fail(node: &Node, slot: u16) {
 		close(
 			node,
 			slot,
-			Err(format!("{MAX_FAILURES} wrong codes: the invite is closed")),
+			Err(format!(
+				"{MAX_FAILURES} failed attempts (wrong codes or exchanges cut short): the invite is closed"
+			)),
 		);
 	}
 }

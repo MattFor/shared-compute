@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// Most frames waiting on one link.
@@ -33,6 +33,8 @@ const QUEUE_HARD_BYTES: usize = 4 * QUEUE_BYTES;
 const PING_EVERY: Duration = Duration::from_secs(15);
 const SILENCE_MS: u64 = 45_000;
 const HANDSHAKE: Duration = Duration::from_secs(20);
+/// The same for a connection from a listener open to the network: nobody known holds it yet.
+const PENDING_HANDSHAKE: Duration = Duration::from_secs(10);
 const INFO_EVERY: Duration = Duration::from_secs(600);
 /// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
 const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
@@ -1091,12 +1093,13 @@ impl Mesh {
 		});
 	}
 
-	/// Take an incoming link from a listener open to the network: `pending` (a slot among the connections still
-	/// unauthenticated) is released once the handshake is over, whatever its outcome.
-	pub fn accept_pending(&self, conn: Conn, pending: OwnedSemaphorePermit) {
+	/// Take an incoming link from a listener open to the network: `pending` (its slot among the connections still
+	/// unauthenticated) is dropped once the handshake is over, whatever its outcome, which has less time than
+	/// other links' handshakes.
+	pub fn accept_pending(&self, conn: Conn, pending: impl Send + 'static) {
 		let m = self.clone();
 		tokio::spawn(async move {
-			m.run_link(conn, None, false, Some(pending)).await;
+			m.run_link(conn, None, false, Some(Box::new(pending))).await;
 		});
 	}
 
@@ -1648,13 +1651,7 @@ impl Mesh {
 	}
 
 	/// One link from handshake to close. Returns how it ended. `pending` is released when the handshake is over.
-	async fn run_link(
-		&self,
-		conn: Conn,
-		expect: Option<String>,
-		dialed: bool,
-		pending: Option<OwnedSemaphorePermit>,
-	) -> End {
+	async fn run_link(&self, conn: Conn, expect: Option<String>, dialed: bool, pending: Option<Box<dyn Send>>) -> End {
 		let Conn {
 			mut reader,
 			mut writer,
@@ -1663,7 +1660,11 @@ impl Mesh {
 			stderr_tail,
 		} = conn;
 		let hs = tokio::time::timeout(
-			HANDSHAKE,
+			if pending.is_some() {
+				PENDING_HANDSHAKE
+			} else {
+				HANDSHAKE
+			},
 			self.handshake(&mut reader, &mut writer, expect.as_deref(), dialed),
 		)
 		.await;
