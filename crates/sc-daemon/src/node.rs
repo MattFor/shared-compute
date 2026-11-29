@@ -450,8 +450,14 @@ impl Node {
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
 			kind::CHAT => match from_cbor::<Chat>(&body) {
-				Ok(chat) if self.chat_fits(&from, &chat, body.len()) => self.deliver_chat(&from, id, chat, None),
-				Ok(_) => debug!(from = %from, "dropped a chat over the limits"),
+				Ok(chat) => {
+					self.node_receipt(&from, id, &chat);
+					if self.chat_fits(&from, &chat, body.len()) {
+						self.deliver_chat(&from, id, chat, None)
+					} else {
+						debug!(from = %from, "dropped a chat over the limits")
+					}
+				}
 				Err(e) => debug!(from = %from, "unreadable chat: {e}"),
 			},
 			kind::CHAT_RECEIPT => {
@@ -577,20 +583,6 @@ impl Node {
 		if chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
 			return;
 		}
-		// A group that does not see this node's sessions hears one receipt for the node as a whole, sent before
-		// matching, so its targets cannot probe for sessions; `receipt` keeps the per-session ones from it.
-		if self.hides_sessions(from) {
-			let r = ChatReceipt {
-				msg_id: id,
-				session: SessionAddr {
-					node: self.me.clone(),
-					agent: String::new(),
-					id: String::new(),
-				},
-				state: ReceiptState::Delivered,
-			};
-			self.send_bg(from, kind::CHAT_RECEIPT, &r, false);
-		}
 		let matched: Vec<SessionAddr> = self
 			.sessions()
 			.iter()
@@ -655,6 +647,25 @@ impl Node {
 		if to != self.me && !self.hides_sessions(to) {
 			self.send_bg(to, kind::CHAT_RECEIPT, &r, false);
 		}
+	}
+
+	/// A group that does not see this node's sessions hears one receipt for the node as a whole for each chat that
+	/// arrives for it, sent before the limits and the matching (whether a chat is kept depends on both), so its
+	/// targets cannot probe for sessions; `receipt` keeps the per-session ones from it.
+	fn node_receipt(&self, from: &str, id: MsgId, chat: &Chat) {
+		if !self.hides_sessions(from) || chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
+			return;
+		}
+		let r = ChatReceipt {
+			msg_id: id,
+			session: SessionAddr {
+				node: self.me.clone(),
+				agent: String::new(),
+				id: String::new(),
+			},
+			state: ReceiptState::Delivered,
+		};
+		self.send_bg(from, kind::CHAT_RECEIPT, &r, false);
 	}
 
 	/// Whether `node` is in a group that does not see this node's sessions (no `share_sessions`).

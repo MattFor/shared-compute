@@ -681,6 +681,8 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let mut ca = a.config(vec![c.peer(&[Message], false)]);
 	ca.listen.tcp = vec!["127.0.0.1:0".into()];
 	ca.notify.command = notice_cmd(&NOTICE_KEYS, &a.path("notice.txt"));
+	// b's third chat finds two unread and is dropped: it must get the same receipt as the others.
+	ca.limits.unread_per_node = 2;
 	ca.save(&a.paths).unwrap();
 	c.config(vec![a.peer(&[Message], true)]).save(&c.paths).unwrap();
 	// b already has a team of its own under the same name as a's.
@@ -778,17 +780,6 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		let ApiResponse::Sent { id } = r else { panic!("{r:?}") };
 		sent.push(id);
 	}
-	let read = a
-		.ask(ApiRequest::Inbox {
-			session: Some(addr("a", "s-a")),
-			ack: true,
-			wait_s: Some(20),
-		})
-		.await;
-	assert!(
-		matches!(read, ApiResponse::Messages { ref messages } if !messages.is_empty()),
-		"{read:?}"
-	);
 	let node_a = SessionAddr {
 		node: "a".into(),
 		agent: String::new(),
@@ -810,6 +801,18 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 			.all(|id| events.iter().any(|e| e.id == *id && e.delivered == [node_a.clone()]))
 	})
 	.await;
+	// Only now does a's session read (the third chat was dropped meanwhile): still no read receipt.
+	let read = a
+		.ask(ApiRequest::Inbox {
+			session: Some(addr("a", "s-a")),
+			ack: true,
+			wait_s: Some(20),
+		})
+		.await;
+	assert!(
+		matches!(read, ApiResponse::Messages { ref messages } if !messages.is_empty()),
+		"{read:?}"
+	);
 	tokio::time::sleep(Duration::from_secs(1)).await;
 	for e in traffic().await.iter().filter(|e| sent.contains(&e.id)) {
 		assert!(e.delivered == [node_a.clone()] && e.read.is_empty(), "{e:?}");

@@ -214,8 +214,8 @@ What a group peer can never learn or do through this node:
   and broadcasts of nodes outside the group are never relayed to it, unicasts are relayed only between nodes of one
   group, and this node's presence touches (which say where its person sits) stay in the owner's mesh.
 - Find this node's sessions through its chats: without `share_sessions`, each chat it sends here gets one
-  `Delivered` receipt for the node as a whole, sent whether or not the chat's target matched a session, and no
-  per-session or `Read` receipts.
+  `Delivered` receipt for the node as a whole, sent on arrival whether or not the chat's target matched a session
+  and whether or not `[limits]` let it be kept, and no per-session or `Read` receipts.
 - Inject traffic from outside its group: an envelope is taken from a link only when its origin is in that link's
   scope, so a group peer cannot pass on (or replay) what it got elsewhere, and the owner's machines never hear the
   group through a machine that is in it too.
