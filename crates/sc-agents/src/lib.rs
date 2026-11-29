@@ -136,6 +136,8 @@ pub(crate) trait Procs {
 	fn read(&self, pid: u32) -> Option<ProcInfo>;
 	/// `key` from the environment process `pid` started with.
 	fn env_var(&self, pid: u32, key: &str) -> Option<String>;
+	/// The user this process runs as, as [`ProcInfo::user`] gives it.
+	fn me(&self) -> Option<String>;
 }
 
 /// A proc file system at a path (on macOS and Windows only the tests' fake ones).
@@ -152,6 +154,17 @@ impl Procs for ProcFs<'_> {
 	fn env_var(&self, pid: u32, key: &str) -> Option<String> {
 		environ_var(self.0, pid, key)
 	}
+	fn me(&self) -> Option<String> {
+		uid_of(&self.0.join("self"))
+	}
+}
+
+/// The real uid in `status` of the proc folder `dir`.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn uid_of(dir: &Path) -> Option<String> {
+	let status = std::fs::read_to_string(dir.join("status")).ok()?;
+	let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+	ids.split_whitespace().next().map(String::from)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -209,6 +222,8 @@ pub struct ProcInfo {
 	pub cwd: PathBuf,
 	/// Start time.
 	pub started_ms: Option<u64>,
+	/// The user it runs as: its real uid (on Windows the account's SID); `None` when unreadable.
+	pub user: Option<String>,
 }
 
 impl ProcInfo {
@@ -242,6 +257,7 @@ impl ProcInfo {
 			cmdline: argv.join(" "),
 			cwd: std::fs::read_link(dir.join("cwd")).unwrap_or_default(),
 			started_ms,
+			user: uid_of(&dir),
 		})
 	}
 }
@@ -278,10 +294,13 @@ fn environ_var(root: &Path, pid: u32, key: &str) -> Option<String> {
 	})
 }
 
-/// Sessions of the live processes `a` owns; each session id once.
+/// Sessions of the live processes `a` owns that run as this user (another user's agents are not this node's to
+/// announce, and their session files are not in this home); each session id once.
 fn discover_in(a: &dyn AgentAdapter, home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
 	let mut out: Vec<SessionInfo> = Vec::new();
-	for p in procs.pids().into_iter().filter_map(|pid| procs.read(pid)) {
+	let Some(me) = procs.me() else { return out };
+	let mine = |p: &ProcInfo| p.user.as_ref() == Some(&me);
+	for p in procs.pids().into_iter().filter_map(|pid| procs.read(pid)).filter(mine) {
 		if a.owns(&p)
 			&& let Some(s) = a.session_of_proc(&p, home)
 			&& !out.iter().any(|x| x.id == s.id)

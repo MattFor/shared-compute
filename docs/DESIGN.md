@@ -62,7 +62,7 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-store` | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records | sc-proto, sc-config |
 | `sc-transport` | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes) | sc-proto, sc-config |
 | `sc-caps` | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS | sc-proto, sc-config |
-| `sc-agents` | agent adapters: live session discovery, "which session am I", hook input/output per agent | sc-proto, sc-config |
+| `sc-agents` | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent | sc-proto, sc-config |
 | `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
 | `sc-stash` | holding files for other nodes and keeping this node's stash records; verified transfers both ways | sc-proto, sc-config, sc-store |
 | `sc-tunnel` | TCP forwards across the mesh, both ends, with the target allow-list | sc-proto, sc-config |

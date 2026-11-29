@@ -198,12 +198,15 @@ impl Fake {
 		std::fs::create_dir_all(&proc).unwrap();
 		std::fs::create_dir_all(&home).unwrap();
 		std::fs::write(proc.join("stat"), "cpu 1 2 3\nbtime 1000\n").unwrap();
+		std::fs::create_dir_all(proc.join("self")).unwrap();
+		std::fs::write(proc.join("self/status"), uid_line(1000)).unwrap();
 		Self { _dir: dir, proc, home }
 	}
 
 	fn process(&self, pid: u32, ppid: u32, comm: &str, argv: &[&str], cwd: &str, env: &[(&str, &str)]) {
 		let d = self.proc.join(pid.to_string());
 		std::fs::create_dir_all(&d).unwrap();
+		std::fs::write(d.join("status"), uid_line(1000)).unwrap();
 		// Field 22 (start time, in ticks) is 500: 5 s after boot.
 		let rest = (5..=21).map(|_| "0").collect::<Vec<_>>().join(" ");
 		std::fs::write(d.join("stat"), format!("{pid} ({comm}) S {ppid} {rest} 500 0 0\n")).unwrap();
@@ -234,6 +237,32 @@ impl Fake {
 			.map(|s| s.id)
 			.collect()
 	}
+}
+
+/// A `status` file's `Uid:` line (real, effective, saved, file system).
+#[cfg(unix)]
+fn uid_line(uid: u32) -> String {
+	format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+}
+
+#[cfg(unix)]
+#[test]
+fn another_users_agents_are_no_sessions_here() {
+	let f = Fake::new();
+	for (pid, cwd) in [(100, "/work/a"), (200, "/work/b")] {
+		f.process(pid, 1, "claude", &["claude"], cwd, &[]);
+		f.file(
+			&format!(".claude/sessions/{pid}.json"),
+			&format!(r#"{{"pid":{pid},"sessionId":"c-{pid}","cwd":"{cwd}"}}"#),
+		);
+	}
+	std::fs::write(f.proc.join("200/status"), uid_line(1001)).unwrap();
+	assert_eq!(f.ids("claude"), ["c-100"]);
+	std::fs::remove_file(f.proc.join("self/status")).unwrap();
+	assert!(
+		f.ids("claude").is_empty(),
+		"without knowing who this is, nothing counts"
+	);
 }
 
 #[cfg(unix)]

@@ -11,6 +11,7 @@ fn kind() -> ProcessRefreshKind {
 		.with_cmd(UpdateKind::OnlyIfNotSet)
 		.with_cwd(UpdateKind::Always)
 		.with_exe(UpdateKind::OnlyIfNotSet)
+		.with_user(UpdateKind::OnlyIfNotSet)
 }
 
 /// A snapshot of the process list, refreshed per process where asked.
@@ -63,7 +64,12 @@ impl Procs for Table {
 			cmdline: argv.join(" "),
 			cwd: p.cwd().map(PathBuf::from).unwrap_or_default(),
 			started_ms: Some(p.start_time() * 1000).filter(|t| *t > 0),
+			user: p.user_id().map(|u| format!("{u:?}")),
 		})
+	}
+
+	fn me(&self) -> Option<String> {
+		self.read(sysinfo::get_current_pid().ok()?.as_u32())?.user
 	}
 
 	fn env_var(&self, pid: u32, key: &str) -> Option<String> {
