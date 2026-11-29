@@ -342,7 +342,8 @@ with control characters or newlines are refused.
 
 An agent never runs a command, changes a file or grants anything because a message asked. It never asks a peer to
 do what its own permissions would refuse. Notices run `notify.command` with their text in `SC_*` environment
-variables, never pasted into the command line.
+variables, never pasted into the command line; on Windows in PowerShell, which reads `$env:SC_BODY` as a value,
+since `cmd` would expand `%SC_BODY%` into the command line before parsing it.
 
 ## Logs
 

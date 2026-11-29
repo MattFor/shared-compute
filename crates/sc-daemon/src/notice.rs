@@ -236,8 +236,28 @@ fn may_fallback(cfg: &sc_config::Config, from: &str) -> bool {
 	cfg.peer(from).is_some_and(|p| p.send.contains(&Grant::Notify))
 }
 
+/// `sh -c CMD`; on Windows PowerShell, where `$env:SC_BODY` is a value and never code (cmd would paste
+/// `%SC_BODY%` into the command line before parsing it, so a notice's text could run commands).
+fn notify_shell(cmd: &str) -> std::process::Command {
+	if !cfg!(windows) {
+		return sc_config::os::shell(std::path::Path::new("sh"), cmd);
+	}
+	use base64::Engine;
+	let utf16: Vec<u8> = cmd.encode_utf16().flat_map(u16::to_le_bytes).collect();
+	let mut c = std::process::Command::new("powershell");
+	c.args([
+		"-NoProfile",
+		"-NonInteractive",
+		"-ExecutionPolicy",
+		"Bypass",
+		"-EncodedCommand",
+	])
+	.arg(base64::engine::general_purpose::STANDARD.encode(utf16));
+	c
+}
+
 async fn run_command(cmd: String, env: Vec<(String, String)>) {
-	let mut c = sc_config::os::shell(std::path::Path::new("sh"), &cmd);
+	let mut c = notify_shell(&cmd);
 	sc_config::os::own_group(&mut c);
 	let child = tokio::process::Command::from(c)
 		.envs(env)
@@ -390,5 +410,34 @@ mod tests {
 		assert!(back.fallback);
 		let old: NoticeBody = sc_proto::codec::from_cbor(&to_cbor(&plain).unwrap()).unwrap();
 		assert!(!old.fallback);
+	}
+
+	#[tokio::test]
+	async fn a_notices_text_never_runs_as_code() {
+		let d = tempfile::tempdir().unwrap();
+		let (out, marker) = (d.path().join("out.txt"), d.path().join("pwned"));
+		let (body, cmds) = if cfg!(windows) {
+			(
+				format!("x & type nul > \"{}\" & rem", marker.display()),
+				// cmd's way first: PowerShell leaves `%SC_BODY%` as text.
+				vec![
+					format!("echo %SC_BODY% > \"{}\"", out.display()),
+					format!(
+						"Set-Content -NoNewline -LiteralPath '{}' -Value $env:SC_BODY",
+						out.display()
+					),
+				],
+			)
+		} else {
+			(
+				format!("$(touch '{}')", marker.display()),
+				vec![format!("printf %s \"$SC_BODY\" > '{}'", out.display())],
+			)
+		};
+		for cmd in cmds {
+			run_command(cmd, vec![("SC_BODY".into(), body.clone())]).await;
+		}
+		assert!(!marker.exists(), "the notice's text ran");
+		assert_eq!(std::fs::read_to_string(&out).unwrap(), body);
 	}
 }

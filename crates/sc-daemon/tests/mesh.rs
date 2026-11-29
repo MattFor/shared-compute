@@ -127,36 +127,27 @@ async fn sees(from: &Home, node: &str, ok: impl Fn(&NodeInfo) -> bool) {
 }
 
 /// Until the notice file `p`, written by `notice_cmd(keys, p)`, holds `want` (the values joined by `|`).
-async fn file_says(p: &Path, keys: &[&str], want: &str) {
+async fn file_says(p: &Path, _keys: &[&str], want: &str) {
 	until(&format!("{} to hold {want:?}", p.display()), async || {
-		std::fs::read_to_string(p).is_ok_and(|s| notice_text(keys, &s) == want)
+		std::fs::read_to_string(p).is_ok_and(|s| s == want)
 	})
 	.await;
 }
 
-/// A notify command writing the `SC_*` values `keys` into `file`: joined by `|` with `printf` on Unix; on Windows
-/// `set SC_` lists them (cmd drops empty variables), which `notice_text` joins the same way.
+/// A notify command writing the `SC_*` values `keys` into `file`, joined by `|`: `printf` on Unix, PowerShell
+/// (which runs notify commands there) on Windows.
 fn notice_cmd(keys: &[&str], file: &Path) -> String {
 	if cfg!(windows) {
-		return format!("set SC_> \"{}\"", file.display());
+		let vars: Vec<String> = keys.iter().map(|k| format!("$env:SC_{k}")).collect();
+		return format!(
+			"Set-Content -NoNewline -LiteralPath '{}' -Value (@({}) -join '|')",
+			file.display(),
+			vars.join(",")
+		);
 	}
 	let fmt = vec!["%s"; keys.len()].join("|");
 	let vars: Vec<String> = keys.iter().map(|k| format!("\"$SC_{k}\"")).collect();
 	format!("printf '{fmt}' {} > '{}'", vars.join(" "), file.display())
-}
-
-/// What a file from `notice_cmd(keys, ..)` says, as the values joined by `|`.
-fn notice_text(keys: &[&str], raw: &str) -> String {
-	if cfg!(unix) {
-		return raw.to_string();
-	}
-	let var = |k: &&str| {
-		raw.lines()
-			.find_map(|l| l.strip_prefix(&format!("SC_{k}=")))
-			.unwrap_or("")
-			.to_string()
-	};
-	keys.iter().map(var).collect::<Vec<_>>().join("|")
 }
 
 const NOTICE_KEYS: [&str; 5] = ["TOPIC", "TITLE", "BODY", "URGENCY", "FROM"];

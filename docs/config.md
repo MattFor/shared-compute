@@ -119,7 +119,15 @@ only by the daemon's user.
 
 Both commands run with the notice in environment variables, never pasted into the command text: `SC_TOPIC`,
 `SC_TITLE`, `SC_BODY`, `SC_URGENCY`, `SC_ICON`, `SC_FROM`, `SC_SESSION`, `SC_CWD`, `SC_ACTION` (what clicking it
-should open, from `notify --action`).
+should open, from `notify --action`). On Unix they run in `sh -c`: quote the values (`"$SC_BODY"`). On Windows they
+run in Windows PowerShell (`powershell -NoProfile -EncodedCommand`), not `cmd`, because `cmd` pastes `%SC_BODY%`
+into the command line before parsing it, so a notice's text could run commands. Read the values as `$env:SC_BODY`
+(`%SC_BODY%` is plain text there), and never hand them to `Invoke-Expression`, `cmd /c` or `Start-Process` arguments
+built as one string:
+
+```toml
+command = 'Add-Content -LiteralPath "$HOME\notices.log" -Value ($env:SC_TITLE + ": " + $env:SC_BODY)'
+```
 
 ## `[limits]`
 

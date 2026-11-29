@@ -204,7 +204,8 @@ pub(crate) fn exe_candidates(name: &str) -> Vec<String> {
 	EXE_SUFFIXES.iter().map(|s| format!("{name}{s}")).collect()
 }
 
-/// `cmd /D /S /C "TEXT"`: how configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) run.
+/// `cmd /D /S /C "TEXT"`: how configured commands (probes, runners, `wake`, `daemon.spawn`) run; notify commands
+/// run in PowerShell instead (sc-daemon's `notice`), where a notice's values cannot become code.
 /// The text goes to `cmd` exactly as written (`/S` strips only the outer quotes); `sh` is for Unix.
 pub fn shell(_sh: &Path, text: &str) -> std::process::Command {
 	let mut c = std::process::Command::new("cmd");
