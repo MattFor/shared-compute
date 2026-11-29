@@ -1120,7 +1120,7 @@ name = "sc-mesh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hex",
  "sc-config",
  "sc-proto",
@@ -1141,7 +1141,7 @@ dependencies = [
  "brotli",
  "ciborium",
  "ed25519-dalek",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hex",
  "hkdf",
  "hpke",
