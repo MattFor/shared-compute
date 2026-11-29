@@ -36,6 +36,10 @@ pub(crate) fn mode(
 	flagged: bool,
 	runner: Option<&CapabilityConfig>,
 ) -> Result<Mode, String> {
+	// A flagged job (a group member's) must be sandboxed: a node that never sandboxes refuses it, never runs it plainly.
+	if flagged && cfg.jobs.sandbox == sc_config::SandboxMode::Never {
+		return Err("this node never runs sandboxed jobs, and this job must be sandboxed".into());
+	}
 	if !cfg.jobs.sandbox.applies(flagged) {
 		return Ok(Mode::Plain);
 	}

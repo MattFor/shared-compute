@@ -243,10 +243,8 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	);
 	let mut never = cfg("beta", 2);
 	never.jobs.sandbox = SandboxMode::Never;
-	assert!(
-		exec(never).check("alpha", &flagged, &[]).is_ok(),
-		"never: flagged jobs run like any other"
-	);
+	let e = exec(never).check("alpha", &flagged, &[]).unwrap_err();
+	assert!(e.contains("never runs sandboxed jobs"), "never: a flagged job is refused, not run plainly: {e}");
 
 	// Runners: only a sandbox_ok one, and never one that pastes {cmd} into a shell here.
 	let vm = |ok: bool, run: &str| {

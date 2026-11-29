@@ -41,7 +41,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
 | `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
 | `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
-| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (none: flagged jobs run like any other). An unknown value is a config error. |
+| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.

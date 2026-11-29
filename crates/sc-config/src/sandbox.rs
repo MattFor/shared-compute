@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
-	/// None, not even jobs flagged `sandbox` (they run like any other job).
+	/// No sandbox: unflagged jobs run plainly and jobs flagged `sandbox` are refused, never run unsandboxed.
 	Never,
 	/// Jobs flagged `sandbox` (from group peers, or asked for by their origin).
 	#[default]
