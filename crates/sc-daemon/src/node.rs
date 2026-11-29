@@ -145,9 +145,10 @@ fn peer_addr(p: &PeerConfig) -> Option<String> {
 	})
 }
 
-/// A single file name from the wire: no folders, nothing that walks up.
+/// A single file name from the wire: no folders, nothing that walks up, no control characters or newlines (it is
+/// shown to agents).
 fn plain_name(s: &str) -> bool {
-	!s.is_empty() && s.len() <= 255 && s != "." && s != ".." && !s.contains(['/', '\0'])
+	!s.is_empty() && s.len() <= 255 && s != "." && s != ".." && !s.contains('/') && !s.chars().any(char::is_control)
 }
 
 impl Node {
@@ -857,7 +858,7 @@ mod tests {
 	#[test]
 	fn plain_names_only() {
 		assert!(plain_name("photo.png") && plain_name(".hidden"));
-		for bad in ["", ".", "..", "a/b", "../x", "a\0b"] {
+		for bad in ["", ".", "..", "a/b", "../x", "a\0b", "a\nb.png", "x\r", "\u{1b}[2J"] {
 			assert!(!plain_name(bad), "{bad:?}");
 		}
 	}

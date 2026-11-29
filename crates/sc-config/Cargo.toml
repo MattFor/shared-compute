@@ -16,6 +16,7 @@ serde.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 hex.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

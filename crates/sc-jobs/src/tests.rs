@@ -253,6 +253,16 @@ async fn remote_job_output_exit_code_and_clean_env() {
 		matches!(&evs[0], JobEvent::Placed { node, .. } if node == "beta"),
 		"{evs:?}"
 	);
+	let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p).unwrap().permissions()) & 0o777;
+	let ws = n.ws();
+	for d in [
+		ws.as_path(),
+		ws.parent().unwrap(),
+		n.beta.workspaces().as_path(),
+		n.beta.cache_dir.as_path(),
+	] {
+		assert_eq!(mode(d), 0o700, "{d:?} is open to other users");
+	}
 	let out = output(&evs, Stream::Stdout);
 	assert!(out.starts_with("hello\nbar 1 -j1 "), "{out}");
 	assert!(
@@ -634,6 +644,17 @@ async fn runner_stages_run_in_order_with_placeholders() {
 		]
 	);
 
+	// A folder name a stage's shell would run is refused before any stage sees it; outside runners it is fine.
+	let evil = n.root.join("a$(touch pwned) b");
+	write(&evil, "f", "");
+	let mut bad = req.clone();
+	bad.cwd = evil.to_string_lossy().into();
+	let (r, _) = n.run(bad.clone()).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("runner cannot take"));
+	assert!(!n.ws().join("pwned").exists() && !n.ws().join("sub/pwned").exists());
+	bad.needs.clear();
+	n.run(bad).await.0.unwrap();
+
 	n.exec.stop_idle_runners().await;
 	assert_eq!(fs::read_to_string(&*log).unwrap().lines().last(), Some("stop"));
 	let (r, evs) = n.run(req).await;
@@ -781,6 +802,10 @@ async fn keep_remote_stashes_on_the_executor() {
 	assert!(!dl.join("out.bin").exists());
 	let item = n.beta.stash_dir().join("alpha").join(&entry.id);
 	assert_eq!(read(&item, "files/out.bin"), "data\n");
+	for d in [item.join("files"), item.clone(), n.beta.stash_dir()] {
+		let m = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&d).unwrap().permissions());
+		assert_eq!(m & 0o777, 0o700, "{d:?}");
+	}
 	let meta: serde_json::Value = serde_json::from_str(&read(&item, "meta.json")).unwrap();
 	assert_eq!(meta["entry"]["id"], entry.id.as_str());
 	assert_eq!(meta["files"][0]["path"], "out.bin");
@@ -788,6 +813,41 @@ async fn keep_remote_stashes_on_the_executor() {
 		fs::read_dir(n.beta.workspaces().join("alpha")).unwrap().count(),
 		0,
 		"scratch removed"
+	);
+}
+
+#[test]
+fn least_recently_used_workspaces_go_first_never_one_in_use() {
+	let d = tempfile::tempdir().unwrap();
+	let day = Duration::from_secs(86_400);
+	// Oldest first: a (in use), b, c, d; 10 bytes each.
+	for (i, ws) in ["a", "b", "c", "d"].iter().enumerate() {
+		let p = d.path().join("origin").join(ws);
+		write(&p, "f", "0123456789");
+		write(&p, crate::fsx::MANIFEST_FILE, "");
+		let t = std::time::SystemTime::now() - day * (10 - i as u32);
+		fs::File::options()
+			.write(true)
+			.open(p.join(crate::fsx::MANIFEST_FILE))
+			.unwrap()
+			.set_modified(t)
+			.unwrap();
+		write(d.path(), &format!("origin/{ws}.hashes.jsonl"), "");
+	}
+	write(d.path(), "origin/.scratch-x/big", &"x".repeat(1000));
+	let claim = |p: &Path| (!p.ends_with("a")).then_some(());
+	let gone = crate::executor::evict(d.path(), 25, &claim);
+	let names: Vec<_> = gone
+		.iter()
+		.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+		.collect();
+	assert_eq!(names, ["b", "c"]);
+	let left = |n: &str| d.path().join("origin").join(n).exists();
+	assert!(left("a") && left("d") && left(".scratch-x") && !left("b") && !left("c.hashes.jsonl"));
+	assert!(left("d.hashes.jsonl"));
+	assert!(
+		crate::executor::evict(d.path(), 25, &claim).is_empty(),
+		"under the limit"
 	);
 }
 

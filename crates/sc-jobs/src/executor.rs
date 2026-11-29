@@ -406,6 +406,77 @@ async fn job_task(
 		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
 	}
 	lock(&s.st).jobs.remove(&job);
+	// After the answer went out: the origin does not wait for this.
+	let s2 = s.clone();
+	let _ = tokio::task::spawn_blocking(move || {
+		let max = s2.cfg.jobs.workspace_max_gb.saturating_mul(1 << 30);
+		let claim = |p: &Path| {
+			named_lock(&mut lock(&s2.st).workspaces, p.to_path_buf())
+				.try_lock_owned()
+				.ok()
+		};
+		for p in evict(&s2.cfg.workdir(&s2.paths), max, &claim) {
+			tracing::info!("removed workspace {} (jobs.workspace_max_gb)", p.display());
+		}
+	})
+	.await;
+}
+
+/// Remove least recently used workspaces (`<workdir>/<origin>/<key>/`, last used when their manifest record was
+/// last written) until the rest fit in `max` bytes. A workspace is removed, with its hash cache, only while `claim`
+/// holds it, so never one in use. Returns the removed folders.
+pub(crate) fn evict<G>(workdir: &Path, max: u64, claim: &dyn Fn(&Path) -> Option<G>) -> Vec<PathBuf> {
+	let dirs = |p: &Path| -> Vec<PathBuf> {
+		fs::read_dir(p)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.'))
+			.map(|e| e.path())
+			.collect()
+	};
+	let mut all: Vec<(std::time::SystemTime, u64, PathBuf)> = dirs(workdir)
+		.iter()
+		.flat_map(|o| dirs(o))
+		.map(|ws| {
+			let used = fs::symlink_metadata(ws.join(MANIFEST_FILE))
+				.or_else(|_| fs::symlink_metadata(&ws))
+				.and_then(|m| m.modified())
+				.unwrap_or(std::time::UNIX_EPOCH);
+			(used, du(&ws), ws)
+		})
+		.collect();
+	let mut total: u64 = all.iter().map(|(_, size, _)| size).sum();
+	all.sort();
+	let mut removed = Vec::new();
+	for (_, size, ws) in all {
+		if total <= max {
+			break;
+		}
+		let Some(_held) = claim(&ws) else { continue };
+		if fs::remove_dir_all(&ws).is_ok() {
+			if let (Some(parent), Some(key)) = (ws.parent(), ws.file_name()) {
+				let _ = fs::remove_file(parent.join(format!("{}.hashes.jsonl", key.to_string_lossy())));
+			}
+			total = total.saturating_sub(size);
+			removed.push(ws);
+		}
+	}
+	removed
+}
+
+/// Bytes in the files under `p`, links not followed.
+fn du(p: &Path) -> u64 {
+	fs::read_dir(p)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| match e.metadata() {
+			Ok(m) if m.is_dir() => du(&e.path()),
+			Ok(m) => m.len(),
+			Err(_) => 0,
+		})
+		.sum()
 }
 
 fn time_limit(cfg: &Config, spec: &JobSpec) -> u64 {
@@ -498,9 +569,13 @@ async fn run_job(
 	} else {
 		(base.join(&spec.workspace), Scratch(None))
 	};
-	fs::create_dir_all(&root).map_err(|e| fail(format!("creating the workspace: {e}")))?;
+	// Locked before it is made, so eviction never removes a folder a job is about to use.
 	let ws_lock = named_lock(&mut lock(&s.st).workspaces, root.clone());
 	let _ws = or_kill(&mut kill, ws_lock.lock_owned()).await?;
+	fsx::private_dir(&root)
+		.and_then(|()| fsx::private_dir(&base))
+		.and_then(|()| fsx::private_dir(&s.cfg.workdir(&s.paths)))
+		.map_err(|e| fail(format!("creating the workspace: {e}")))?;
 	let mut hashes = if spec.no_inputs {
 		HashCache::memory()
 	} else {
@@ -778,7 +853,9 @@ fn keep(s: &Shared, origin: &str, job: JobId, root: &Path, files: &[FileEntry], 
 	let id = MsgId::random().to_string();
 	let item = dir.join(origin).join(&id);
 	let fdir = item.join("files");
-	fs::create_dir_all(&fdir)?;
+	for d in [&fdir, &item, &dir.join(origin), &dir] {
+		fsx::private_dir(d)?;
+	}
 	for e in files {
 		let dst = fsx::prepare(&fdir, &e.path)?;
 		let src = root.join(&e.path);

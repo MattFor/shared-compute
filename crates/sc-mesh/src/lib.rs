@@ -10,8 +10,8 @@ use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message, x25519_public};
 use sc_proto::sign::open;
 use sc_proto::{
-	Dest, E2eAck, Envelope, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MsgId,
-	NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, kind, now_ms,
+	Dest, E2eAck, Envelope, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL,
+	MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -1598,7 +1598,7 @@ impl Mesh {
 	}
 
 	async fn on_envelope(&self, link: u64, env: Envelope) {
-		if env.ttl == 0 {
+		if env.ttl == 0 || env.ttl > MAX_TTL {
 			return;
 		}
 		let s = match open(&env) {
@@ -1959,6 +1959,7 @@ impl Mesh {
 				Err(e) => warn!("prekey rotation failed: {e}"),
 			}
 			self.flush_outbox(None).await;
+			self.inner.store.sync();
 			let events = {
 				let mut st = self.st();
 				if st.intro_expired(now_ms()) {

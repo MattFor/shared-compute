@@ -97,6 +97,13 @@ pub fn make_dir(root: &Path, rel: &str) -> Result<PathBuf> {
 	dirs(root, &parts, true)?.context("folder vanished")
 }
 
+/// Make folder `p` (and missing parents) mode 700, and make it 700 if it was there already.
+pub fn private_dir(p: &Path) -> io::Result<()> {
+	use std::os::unix::fs::DirBuilderExt;
+	fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+	fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+}
+
 /// Open a file for reading without following a symlink in its last component.
 pub fn open_nofollow(p: &Path) -> io::Result<fs::File> {
 	fs::OpenOptions::new()

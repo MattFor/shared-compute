@@ -14,6 +14,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Seen ids are kept a day longer than an envelope stays acceptable.
 pub const SEEN_KEEP_MS: u64 = MAX_AGE_MS + 24 * 3600 * 1000;
@@ -137,10 +138,18 @@ enum OutLine {
 
 struct Files {
 	seen: File,
+	/// Lines appended to `seen` since its last fsync, and when that was.
+	seen_unsynced: usize,
+	seen_synced: Instant,
 	inbox: File,
 	outbox: File,
 	jobs: File,
 }
+
+/// `seen.jsonl` is fsynced after this many new lines, or on the next line or [`Store::sync`] a second after the last
+/// fsync: a crash loses at most that window of replay protection.
+const SEEN_SYNC_LINES: usize = 64;
+const SEEN_SYNC_EVERY: Duration = Duration::from_secs(1);
 
 struct Inner {
 	seen: Seen,
@@ -218,6 +227,8 @@ impl Store {
 		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
 		let files = Files {
 			seen: rewrite(&paths.seen(), seen.lines())?,
+			seen_unsynced: 0,
+			seen_synced: Instant::now(),
 			inbox: rewrite(&paths.inbox(), inbox.iter())?,
 			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
 			jobs: rewrite(&paths.jobs(), jobs.iter())?,
@@ -266,8 +277,20 @@ impl Store {
 			};
 			// ponytail: a failed write only weakens replay protection across a restart; the caller has no use for it.
 			let _ = append(&mut inner.files.seen, &line);
+			inner.files.seen_unsynced += 1;
+			if inner.files.seen_unsynced >= SEEN_SYNC_LINES || inner.files.seen_synced.elapsed() >= SEEN_SYNC_EVERY {
+				inner.files.sync_seen();
+			}
 		}
 		new
+	}
+
+	/// Fsync seen ids appended since the last fsync (the mesh calls this every second).
+	pub fn sync(&self) {
+		let mut g = self.lock();
+		if g.files.seen_unsynced > 0 {
+			g.files.sync_seen();
+		}
 	}
 
 	/// Keep a message for local sessions.
@@ -414,10 +437,18 @@ impl Store {
 		}
 		let p = &self.paths;
 		inner.files.seen = rewrite(&p.seen(), inner.seen.lines())?;
+		(inner.files.seen_unsynced, inner.files.seen_synced) = (0, Instant::now());
 		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
 		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
 		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
 		Ok(())
+	}
+}
+
+impl Files {
+	fn sync_seen(&mut self) {
+		let _ = self.seen.sync_data();
+		(self.seen_unsynced, self.seen_synced) = (0, Instant::now());
 	}
 }
 
@@ -583,6 +614,25 @@ mod tests {
 		let s = Store::open(&p).unwrap();
 		assert!(!s.seen_insert(theirs, now_ms(), "honest"), "origins survive a restart");
 		assert!(!s.seen_insert(flood[0], now_ms(), "noisy"));
+	}
+
+	#[test]
+	fn seen_ids_are_fsynced_in_batches_and_on_demand() {
+		let (_d, _p, s) = store();
+		let unsynced = |s: &Store| s.lock().files.seen_unsynced;
+		for _ in 0..SEEN_SYNC_LINES - 1 {
+			s.seen_insert(MsgId::random(), now_ms(), "b");
+		}
+		assert_eq!(unsynced(&s), SEEN_SYNC_LINES - 1);
+		s.seen_insert(MsgId::random(), now_ms(), "b");
+		assert_eq!(unsynced(&s), 0, "a full batch is synced");
+		s.seen_insert(MsgId::random(), now_ms(), "b");
+		s.lock().files.seen_synced -= SEEN_SYNC_EVERY;
+		s.seen_insert(MsgId::random(), now_ms(), "b");
+		assert_eq!(unsynced(&s), 0, "an old batch is synced on the next line");
+		s.seen_insert(MsgId::random(), now_ms(), "b");
+		s.sync();
+		assert_eq!(unsynced(&s), 0);
 	}
 
 	#[test]

@@ -20,6 +20,10 @@ impl Client {
 	/// Connect, starting the daemon first when allowed and needed (waits up to `wait` for its socket).
 	pub async fn connect(paths: &Paths, autostart: bool, wait: Duration) -> Result<Self> {
 		let sock = paths.socket();
+		// Whoever owns the socket answers as the daemon: only this user's.
+		if std::fs::symlink_metadata(&sock).is_ok() {
+			sc_config::check_owned(&sock, None).context("refusing the daemon socket")?;
+		}
 		let first = match UnixStream::connect(&sock).await {
 			Ok(s) => return Ok(Self::new(s)),
 			Err(e) => e,

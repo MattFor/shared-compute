@@ -100,10 +100,15 @@ fn load_config(paths: &Paths) -> Result<Config> {
 	Config::load(paths)
 }
 
+/// Listen on a socket that is private from birth: made under umask 077, never reachable by another user before a
+/// chmod. The umask is the whole process's, so it is put back at once (job children must not inherit it).
 fn bind(p: &Path) -> Result<UnixListener> {
 	use std::os::unix::fs::PermissionsExt;
 	let _ = std::fs::remove_file(p);
-	let l = UnixListener::bind(p).with_context(|| format!("listening on {}", p.display()))?;
+	let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+	let l = UnixListener::bind(p);
+	rustix::process::umask(old);
+	let l = l.with_context(|| format!("listening on {}", p.display()))?;
 	std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
 	Ok(l)
 }

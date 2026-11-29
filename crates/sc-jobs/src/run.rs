@@ -381,6 +381,13 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		.await;
 		return Ok(());
 	};
+	// `{cwd}` goes into stage text as it is: only characters no shell reads specially.
+	if !runner_safe(j.cwd) {
+		return Err(Stop::Fail(format!(
+			"cwd {:?} has characters a runner cannot take (only A-Z a-z 0-9 . _ - /)",
+			j.cwd
+		)));
+	}
 	let cmd = j.shell.map_or_else(|| j.argv.join(" "), str::to_string);
 	let sh_text = match j.shell {
 		Some(s) => s.to_string(),
@@ -425,6 +432,16 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		must("sync_out", st.run("sync_out", s, sink, kill).await?)?;
 	}
 	Ok(())
+}
+
+/// A relative path whose segments are only `[A-Za-z0-9._-]` (empty: the root).
+fn runner_safe(cwd: &str) -> bool {
+	cwd.is_empty()
+		|| cwd.split('/').all(|s| {
+			!s.is_empty()
+				&& s.chars()
+					.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+		})
 }
 
 fn must(name: &str, (code, signal): (Option<i32>, Option<i32>)) -> Result<(), Stop> {

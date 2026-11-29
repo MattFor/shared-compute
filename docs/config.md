@@ -40,7 +40,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `max_runtime_s` | integer | `21600` | Hard ceiling on any job, in seconds. |
 | `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
 | `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
-| `workspace_max_gb` | integer | `50` | Workspaces beyond this total size are removed, least recently used first. |
+| `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
@@ -122,7 +122,7 @@ arrived and was refused, it was not lost).
 |---|---|---|---|
 | `spawn` | string | `""` | Shell command that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`). |
 | `log` | string | `""` | Log filter (`info`, `debug`, `sc_mesh=trace`, ...); empty keeps the daemon's default. |
-| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. |
+| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700; refused when another user owns it), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. |
 
 ## `[env]`
 
@@ -203,8 +203,10 @@ Declared capabilities: VMs, devices, anything a built-in probe cannot find.
 | `stop_idle_min` | integer | none | Run `stop` after this many idle minutes. |
 
 Placeholders in every stage: `{workdir}` (absolute workspace path on this node), `{name}` (a short slug unique to the
-workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated), `{cmd}` (the command as one string),
-`{cmd_sh}` (the command quoted for POSIX `sh -c`).
+workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated; only `A-Z a-z 0-9 . _ -` in each part,
+a job in any other folder is refused), `{cmd}` (the command as one string, unquoted), `{cmd_sh}` (the command quoted
+as one word for POSIX `sh -c`). Stages run through `sh -c`, so `{cmd}` is shell text from the job's origin: pass the
+command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool) and never put `{cmd}` inside quotes.
 
 ## Files
 
@@ -219,4 +221,4 @@ workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated), `
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere).
-- cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`.
+- cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`; mode 700.

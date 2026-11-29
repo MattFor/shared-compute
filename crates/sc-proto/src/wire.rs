@@ -144,6 +144,9 @@ pub struct LinkHello {
 
 /// Default hop limit.
 pub const DEFAULT_TTL: u8 = 8;
+/// An envelope claiming more hops than this is dropped: `ttl` is unsigned, and nobody sends more than
+/// [`DEFAULT_TTL`].
+pub const MAX_TTL: u8 = 16;
 /// Largest frame accepted on a link.
 pub const MAX_FRAME: usize = 1 << 20;
 /// Blob chunk size for job data.

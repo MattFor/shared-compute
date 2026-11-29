@@ -874,6 +874,29 @@ async fn ttl_runs_out_at_a_relay() {
 	x.send(&sealed_at(&ix, &c, MsgId::random(), kind::CHAT, b"2", now_ms(), 2))
 		.await;
 	assert_eq!(delivery(&mut c).await.body, b"2");
+	// The hop count is unsigned: a relay drops one over MAX_TTL, so nobody can make an envelope live longer.
+	x.send(&sealed_at(
+		&ix,
+		&c,
+		MsgId::random(),
+		kind::CHAT,
+		b"far",
+		now_ms(),
+		MAX_TTL + 1,
+	))
+	.await;
+	assert!(quiet(&mut c, 300).await, "a ttl over the cap is dropped");
+	x.send(&sealed_at(
+		&ix,
+		&c,
+		MsgId::random(),
+		kind::CHAT,
+		b"16",
+		now_ms(),
+		MAX_TTL,
+	))
+	.await;
+	assert_eq!(delivery(&mut c).await.body, b"16");
 }
 
 #[tokio::test]

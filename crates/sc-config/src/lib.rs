@@ -64,15 +64,13 @@ impl Paths {
 		}
 	}
 
-	/// Create the folders (state, config and socket folders mode 700).
+	/// Create the folders (all four mode 700), and refuse a socket folder this user does not own.
 	pub fn ensure(&self) -> Result<()> {
 		for d in [&self.config_dir, &self.state_dir, &self.cache_dir, &self.run_dir] {
 			std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-		}
-		for d in [&self.config_dir, &self.state_dir, &self.run_dir] {
 			set_mode(d, 0o700)?;
 		}
-		Ok(())
+		check_owned(&self.run_dir, None).context("the socket folder")
 	}
 
 	/// `config.toml`.
@@ -147,6 +145,24 @@ pub fn home_dir() -> Result<PathBuf> {
 		.filter(|h| !h.is_empty())
 		.map(PathBuf::from)
 		.ok_or_else(|| anyhow!("HOME is not set"))
+}
+
+/// Refuse `p` unless user `uid` (default: this process's) owns it, it is not a symlink, and, for a folder, nobody
+/// else may write in it: a socket, or a socket folder, someone else controls could stand in for the daemon.
+pub fn check_owned(p: &Path, uid: Option<u32>) -> Result<()> {
+	use std::os::unix::fs::MetadataExt;
+	let m = std::fs::symlink_metadata(p).with_context(|| format!("reading {}", p.display()))?;
+	let me = uid.unwrap_or_else(|| rustix::process::geteuid().as_raw());
+	if m.file_type().is_symlink() {
+		bail!("{} is a symlink", p.display())
+	}
+	if m.uid() != me {
+		bail!("{} belongs to uid {}, not to this user ({me})", p.display(), m.uid())
+	}
+	if m.is_dir() && m.mode() & 0o022 != 0 {
+		bail!("{} is writable by other users", p.display())
+	}
+	Ok(())
 }
 
 fn set_mode(p: &Path, mode: u32) -> Result<()> {
@@ -809,6 +825,36 @@ mod tests {
 		assert_eq!(p.link_socket(), short.join("link.sock"));
 		assert_eq!(p.log(), p.state_dir.join("daemon.log"), "only the sockets move");
 		assert_eq!(Config::load(&p).unwrap().daemon.socket_dir, short.display().to_string());
+	}
+
+	#[test]
+	fn folders_are_private_and_owned() {
+		use std::os::unix::fs::PermissionsExt;
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		p.ensure().unwrap();
+		for dir in [&p.config_dir, &p.state_dir, &p.cache_dir, &p.run_dir] {
+			assert_eq!(
+				std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+				0o700,
+				"{dir:?}"
+			);
+		}
+		let me = rustix::process::geteuid().as_raw();
+		assert!(check_owned(&p.run_dir, None).is_ok());
+		let err = check_owned(&p.run_dir, Some(me + 1)).unwrap_err().to_string();
+		assert!(err.contains("not to this user"), "{err}");
+		let open = d.path().join("open");
+		std::fs::create_dir(&open).unwrap();
+		set_mode(&open, 0o777).unwrap();
+		assert!(
+			check_owned(&open, None)
+				.unwrap_err()
+				.to_string()
+				.contains("writable by other users")
+		);
+		std::os::unix::fs::symlink(&p.run_dir, d.path().join("link")).unwrap();
+		assert!(check_owned(&d.path().join("link"), None).is_err());
 	}
 
 	#[test]
