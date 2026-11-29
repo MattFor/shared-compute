@@ -4,7 +4,7 @@
 //! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
 
 use anyhow::{Result, anyhow, bail};
-use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, GroupConfig, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message, x25519_public};
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// Most frames waiting on one link.
@@ -54,6 +54,8 @@ const SEAL_MARGIN: usize = 1024;
 /// A node an introducer stops listing stays known this long: a restarted introducer may gossip before it knows
 /// its peers again.
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
+/// A LAN address that failed is skipped this long (the configured dial is used meanwhile).
+const LAN_RETRY: Duration = Duration::from_secs(300);
 const ALL: [Permission; 5] = [
 	Permission::Message,
 	Permission::Jobs,
@@ -75,6 +77,8 @@ pub struct Delivery {
 	pub body: Vec<u8>,
 	/// What the origin may do here (from config or introduction).
 	pub allow: Vec<sc_config::Permission>,
+	/// The origin is in a `[[group]]` with `sandbox = true`: its jobs run sandboxed.
+	pub sandbox: bool,
 }
 
 /// Something the daemon may want to react to.
@@ -110,6 +114,16 @@ struct Inner {
 	prekeys: Mutex<prekeys::Prekeys>,
 	/// Path facts the daemon knows better (metered, relayed), by node.
 	hints: Mutex<BTreeMap<String, PathInfo>>,
+	/// Peers found on the local network.
+	lan: Mutex<Lan>,
+}
+
+/// Addresses of peers found on the local network (mDNS), tried before their configured dial.
+#[derive(Default)]
+struct Lan {
+	addrs: BTreeMap<String, String>,
+	/// When a peer's LAN address last failed.
+	failed: BTreeMap<String, Instant>,
 }
 
 struct State {
@@ -126,8 +140,9 @@ struct State {
 	reachable: BTreeSet<String>,
 	dials: BTreeMap<String, Dialer>,
 	self_info: NodeInfo,
-	self_norm: Option<NodeInfo>,
-	self_env: Option<Envelope>,
+	/// This node's `NodeInfo` as each scope sees it (see [`State::scopes`]), normalized and signed.
+	self_norms: BTreeMap<Option<String>, NodeInfo>,
+	self_envs: BTreeMap<Option<String>, Envelope>,
 	self_seq: u64,
 }
 
@@ -186,11 +201,23 @@ struct Intro {
 	by: String,
 	/// Local time its introducers stopped listing it, while it is kept for [`INTRO_GRACE_MS`].
 	gone_ms: Option<u64>,
+	/// The introducer's group: an introduced node is in the same scope as the node that vouched for it.
+	group: Option<String>,
+}
+
+/// Which links a flood reaches.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+	/// Every link (this node's own chat broadcasts).
+	All,
+	/// Links to nodes of one scope (`None`: this node's own mesh, outside every group).
+	Scope(Option<&'a str>),
 }
 
 struct Dialer {
 	gen_: u64,
-	spec: DialSpec,
+	/// The configured dial; `None` for a peer dialed only at its LAN address.
+	spec: Option<DialSpec>,
 	key: PublicKey,
 	stopped: bool,
 	error: Option<String>,
@@ -267,21 +294,85 @@ impl State {
 			.or_else(|| self.introduced.get(name).map(|i| i.key))
 	}
 
-	fn allow_of(&self, name: &str) -> Vec<Permission> {
+	/// The group `name` is in here, `None` for this node's own mesh: a config peer's `group`, or for an introduced
+	/// node its introducer's. Nodes of one scope never learn about nodes of another through this node.
+	fn scope_of(&self, name: &str) -> Option<&str> {
 		match self.cfg.peer(name) {
-			Some(p) => p.allow.clone(),
-			None if self.introduced.contains_key(name) => self.cfg.policy.introduced_allow.clone(),
-			None => Vec::new(),
+			Some(p) => p.group.as_deref(),
+			None => self.introduced.get(name).and_then(|i| i.group.as_deref()),
 		}
 	}
 
-	/// What this node may send to `name`: its peer entry's `send`, `policy.introduced_send` for an introduced node.
-	fn send_of(&self, name: &str) -> Vec<Grant> {
-		match self.cfg.peer(name) {
-			Some(p) => p.send.clone(),
-			None if self.introduced.contains_key(name) => self.cfg.policy.introduced_send.clone(),
-			None => Vec::new(),
+	/// Every scope this node gossips to: its own mesh and each group.
+	fn scopes(&self) -> Vec<Option<String>> {
+		std::iter::once(None)
+			.chain(self.cfg.groups.iter().map(|g| Some(g.name.clone())))
+			.collect()
+	}
+
+	/// `list` narrowed to what group `g` has (nothing for a group the config no longer lists); all of it outside
+	/// groups.
+	fn within<T: PartialEq + Clone>(&self, g: Option<&str>, list: &[T], of: fn(&GroupConfig) -> &Vec<T>) -> Vec<T> {
+		match g {
+			None => list.to_vec(),
+			Some(g) => self
+				.cfg
+				.group(g)
+				.map(|g| list.iter().filter(|x| of(g).contains(x)).cloned().collect())
+				.unwrap_or_default(),
 		}
+	}
+
+	/// What `name` may do here: its peer entry's `allow` (already narrowed to its group's), or for an introduced
+	/// node `policy.introduced_allow` narrowed to its group's `allow`.
+	fn allow_of(&self, name: &str) -> Vec<Permission> {
+		match (self.cfg.peer(name), self.introduced.get(name)) {
+			(Some(p), _) => p.allow.clone(),
+			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_allow, |g| &g.allow),
+			(None, None) => Vec::new(),
+		}
+	}
+
+	/// What this node may send to `name`: its peer entry's `send`, `policy.introduced_send` (narrowed to the
+	/// group's `send`) for an introduced node.
+	fn send_of(&self, name: &str) -> Vec<Grant> {
+		match (self.cfg.peer(name), self.introduced.get(name)) {
+			(Some(p), _) => p.send.clone(),
+			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_send, |g| &g.send),
+			(None, None) => Vec::new(),
+		}
+	}
+
+	/// Whether jobs from `name` run sandboxed here (its group says so).
+	fn sandboxed(&self, name: &str) -> bool {
+		self.scope_of(name)
+			.and_then(|g| self.cfg.group(g))
+			.is_some_and(|g| g.sandbox)
+	}
+
+	/// This node's `NodeInfo` as nodes of `scope` see it: only nodes of that scope in `links`, `peers`,
+	/// `accepts_jobs_from` and `stash_from`, and no sessions for a group that does not share them.
+	fn scoped_info(&self, info: &NodeInfo, scope: Option<&str>) -> NodeInfo {
+		let mine = |n: &String| self.scope_of(n) == scope;
+		let mut v = info.clone();
+		v.links.retain(mine);
+		v.peers.retain(|p| mine(&p.name));
+		v.accepts_jobs_from.retain(|n| n == "*" || mine(n));
+		v.stash_from.retain(|n| n == "*" || mine(n));
+		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
+			v.sessions.clear();
+		}
+		v
+	}
+
+	/// This node's `Heartbeat` as nodes of `scope` see it: links of that scope only, and no presence for a group.
+	fn scoped_heartbeat(&self, hb: &Heartbeat, scope: Option<&str>) -> Heartbeat {
+		let mut v = hb.clone();
+		v.links.retain(|n| self.scope_of(n) == scope);
+		if scope.is_some() {
+			v.presence = Presence::default();
+		}
+		v
 	}
 
 	fn link_to(&self, peer: &str) -> Option<&Link> {
@@ -363,10 +454,12 @@ impl State {
 				};
 				let relays = r.relays + u32::from(self.cfg.peer(x).is_none());
 				for y in &node.links {
+					// A path never leaves the scope it starts in: relays drop what crosses scopes.
 					if y == me
 						|| routes.contains_key(y)
 						|| banned.contains(y)
 						|| self.key_of(y).is_none()
+						|| self.scope_of(y) != self.scope_of(x)
 						|| !self.lists(y, x)
 					{
 						continue;
@@ -413,43 +506,67 @@ impl State {
 		ev
 	}
 
+	/// Whether an introduced node in group `g` (`None`: outside groups) may introduce others.
+	fn introduced_may_introduce(&self, g: Option<&str>) -> bool {
+		self.within(g, &self.cfg.policy.introduced_allow, |g| &g.allow)
+			.contains(&Permission::Introduce)
+	}
+
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
 	/// introduced introducer counts when the policy allows it), forget nodes no longer known, close their links.
+	/// An introduced node joins its introducer's scope. Introducers outside groups go first, so a group peer cannot
+	/// take a name this node's own mesh vouches for.
 	fn recompute_trust(&mut self, me: &str) {
 		let now = now_ms();
 		let mut intro: BTreeMap<String, Intro> = BTreeMap::new();
-		loop {
-			let mut added = false;
-			for (name, node) in &self.nodes {
-				let (known, may) = match self.cfg.peer(name) {
-					Some(p) => (Some(p.key), p.may(Permission::Introduce)),
-					None => (
-						intro.get(name).map(|i| i.key),
-						self.cfg.policy.introduced_allow.contains(&Permission::Introduce),
-					),
-				};
-				let Some(info) = node.info.as_ref().filter(|_| may && known == Some(node.key)) else {
-					continue;
-				};
-				for p in &info.peers {
-					if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
+		for groups in [false, true] {
+			loop {
+				let mut added = false;
+				for (name, node) in &self.nodes {
+					let (known, may, group) = match (self.cfg.peer(name), intro.get(name)) {
+						(Some(p), _) => (Some(p.key), p.may(Permission::Introduce), p.group.clone()),
+						(None, Some(i)) => (
+							Some(i.key),
+							self.introduced_may_introduce(i.group.as_deref()),
+							i.group.clone(),
+						),
+						(None, None) => continue,
+					};
+					if group.is_some() != groups {
 						continue;
 					}
-					if let (false, Ok(key)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
-						let by = name.clone();
-						intro.insert(p.name.clone(), Intro { key, by, gone_ms: None });
-						added = true;
+					let Some(info) = node.info.as_ref().filter(|_| may && known == Some(node.key)) else {
+						continue;
+					};
+					for p in &info.peers {
+						if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
+							continue;
+						}
+						if let (false, Ok(key)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
+							let (by, group) = (name.clone(), group.clone());
+							intro.insert(
+								p.name.clone(),
+								Intro {
+									key,
+									by,
+									gone_ms: None,
+									group,
+								},
+							);
+							added = true;
+						}
 					}
 				}
-			}
-			if !added {
-				break;
+				if !added {
+					break;
+				}
 			}
 		}
 		// Kept a while after its introducer stops listing it, unless the config took that introducer away.
-		let may_introduce = |n: &str| match self.cfg.peer(n) {
-			Some(p) => p.may(Permission::Introduce),
-			None => intro.contains_key(n) && self.cfg.policy.introduced_allow.contains(&Permission::Introduce),
+		let may_introduce = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
+			(Some(p), _) => p.may(Permission::Introduce),
+			(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()),
+			(None, None) => false,
 		};
 		let kept: Vec<(String, Intro)> = self
 			.introduced
@@ -804,8 +921,8 @@ impl Mesh {
 				key: identity.public().0.to_vec(),
 				..Default::default()
 			},
-			self_norm: None,
-			self_env: None,
+			self_norms: BTreeMap::new(),
+			self_envs: BTreeMap::new(),
 			self_seq: 0,
 		};
 		let mesh = Self {
@@ -824,6 +941,7 @@ impl Mesh {
 				next_id: AtomicU64::new(1),
 				prekeys: Mutex::new(prekeys),
 				hints: Mutex::default(),
+				lan: Mutex::default(),
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
@@ -854,6 +972,7 @@ impl Mesh {
 				kind,
 				body,
 				allow: ALL.to_vec(),
+				sandbox: false,
 			};
 			self.inner
 				.events
@@ -866,7 +985,13 @@ impl Mesh {
 			Dest::Broadcast if !broadcast_kind(kind) => bail!("kind {kind} is never broadcast"),
 			Dest::Broadcast => {
 				let env = self.inner.identity.reseal(id, to.clone(), kind, body)?;
-				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind))
+				// A touch names the node a person sits at: groups never see this node's other machines.
+				let reach = if kind == kind::PRESENCE_TOUCH {
+					Reach::Scope(None)
+				} else {
+					Reach::All
+				};
+				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind), reach)
 					.await;
 			}
 			// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
@@ -949,7 +1074,16 @@ impl Mesh {
 		let m = self.clone();
 		tokio::spawn(async move {
 			let claimed = (!claimed.is_empty()).then_some(claimed);
-			m.run_link(conn, claimed, false).await;
+			m.run_link(conn, claimed, false, None).await;
+		});
+	}
+
+	/// Take an incoming link from a listener open to the network: `pending` (a slot among the connections still
+	/// unauthenticated) is released once the handshake is over, whatever its outcome.
+	pub fn accept_pending(&self, conn: Conn, pending: OwnedSemaphorePermit) {
+		let m = self.clone();
+		tokio::spawn(async move {
+			m.run_link(conn, None, false, Some(pending)).await;
 		});
 	}
 
@@ -958,7 +1092,7 @@ impl Mesh {
 	pub fn attach_dialed(&self, conn: Conn, peer: String) {
 		let m = self.clone();
 		tokio::spawn(async move {
-			if let End::Rejected(why) = m.run_link(conn, Some(peer.clone()), true).await
+			if let End::Rejected(why) = m.run_link(conn, Some(peer.clone()), true, None).await
 				&& let Some(d) = m.st().dials.get_mut(&peer)
 			{
 				d.stopped = true;
@@ -1143,6 +1277,8 @@ impl Mesh {
 			self.sync_dialers(&mut st);
 			st.recompute(self.me())
 		};
+		// Groups may have changed what each scope is told.
+		self.inner.links_changed.notify_one();
 		let m = self.clone();
 		tokio::spawn(async move { m.emit(events).await });
 	}
@@ -1162,13 +1298,50 @@ impl Mesh {
 		.await;
 	}
 
-	/// Make the dial loops match the config: start new ones, re-arm changed ones, let removed ones end.
+	/// Peers found on the local network (name to `host:port` of their TCP listener). Each is dialed there before
+	/// its configured `dial`, or there only when it has none; a failure there falls back to the configured dial.
+	pub fn set_lan_addrs(&self, addrs: BTreeMap<String, String>) {
+		let changed: Vec<String> = {
+			let mut lan = self.lan();
+			let changed = addrs
+				.iter()
+				.filter(|(n, a)| lan.addrs.get(*n) != Some(*a))
+				.map(|(n, _)| n.clone())
+				.collect();
+			lan.failed.retain(|n, _| addrs.contains_key(n));
+			lan.addrs = addrs;
+			changed
+		};
+		let mut st = self.st();
+		self.sync_dialers(&mut st);
+		for n in changed {
+			if let Some(d) = st.dials.get(&n) {
+				d.wake.notify_one();
+			}
+		}
+	}
+
+	fn lan(&self) -> MutexGuard<'_, Lan> {
+		self.inner.lan.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// `peer`'s LAN address, unless it failed within [`LAN_RETRY`].
+	fn lan_addr(&self, peer: &str) -> Option<String> {
+		let lan = self.lan();
+		let failed = lan.failed.get(peer).is_some_and(|t| t.elapsed() < LAN_RETRY);
+		lan.addrs.get(peer).filter(|_| !failed).cloned()
+	}
+
+	/// Make the dial loops match the config and the LAN addresses: start new ones, re-arm changed ones, let removed
+	/// ones end.
 	fn sync_dialers(&self, st: &mut State) {
-		let wanted: BTreeMap<String, (DialSpec, PublicKey)> = st
+		let lan: BTreeSet<String> = self.lan().addrs.keys().cloned().collect();
+		let wanted: BTreeMap<String, (Option<DialSpec>, PublicKey)> = st
 			.cfg
 			.peers
 			.iter()
-			.filter_map(|p| p.dial.clone().map(|d| (p.name.clone(), (d, p.key))))
+			.filter(|p| p.dial.is_some() || lan.contains(&p.name))
+			.map(|p| (p.name.clone(), (p.dial.clone(), p.key)))
 			.collect();
 		st.dials.retain(|name, d| {
 			let keep = wanted.contains_key(name);
@@ -1217,7 +1390,8 @@ impl Mesh {
 				};
 				(d.spec.clone(), d.wake.clone(), d.stopped || st.link_to(&name).is_some())
 			};
-			if idle {
+			let lan = self.lan_addr(&name);
+			if idle || (spec.is_none() && lan.is_none()) {
 				tokio::select! {
 					_ = wake.notified() => {}
 					_ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -1230,17 +1404,46 @@ impl Mesh {
 				("peer", name.as_str()),
 				("config", config_dir.as_str()),
 			];
-			let end = match sc_transport::dial(&spec, &vars).await {
-				Err(DialError::Auth(m)) => End::Rejected(m),
-				Err(e) => End::Failed(e.to_string()),
-				Ok(conn) => {
-					let t = Instant::now();
-					let end = self.run_link(conn, Some(name.clone()), true).await;
-					if t.elapsed() >= STABLE {
-						backoff.reset();
+			let mut end = None;
+			if let Some(addr) = lan {
+				end = match sc_transport::dial(&DialSpec::Tcp(addr.clone()), &vars).await {
+					Ok(conn) => {
+						let t = Instant::now();
+						let e = self.run_link(conn, Some(name.clone()), true, None).await;
+						if t.elapsed() >= STABLE {
+							backoff.reset();
+						}
+						match e {
+							End::Closed(m) => Some(End::Closed(m)),
+							// What the LAN says is a hint: a wrong key or a failure there never stops the dial.
+							End::Rejected(m) | End::Failed(m) => {
+								self.lan().failed.insert(name.clone(), Instant::now());
+								Some(End::Failed(format!("{addr} (found on the local network): {m}")))
+							}
+						}
 					}
-					end
-				}
+					Err(e) => {
+						debug!(peer = %name, "local network dial failed: {e}");
+						self.lan().failed.insert(name.clone(), Instant::now());
+						spec.is_none().then(|| End::Failed(e.to_string()))
+					}
+				};
+			}
+			let end = match (end, spec) {
+				(Some(e), _) => e,
+				(None, None) => End::Failed("no dial".into()),
+				(None, Some(spec)) => match sc_transport::dial(&spec, &vars).await {
+					Err(DialError::Auth(m)) => End::Rejected(m),
+					Err(e) => End::Failed(e.to_string()),
+					Ok(conn) => {
+						let t = Instant::now();
+						let end = self.run_link(conn, Some(name.clone()), true, None).await;
+						if t.elapsed() >= STABLE {
+							backoff.reset();
+						}
+						end
+					}
+				},
 			};
 			{
 				let mut st = self.st();
@@ -1414,8 +1617,14 @@ impl Mesh {
 		}
 	}
 
-	/// One link from handshake to close. Returns how it ended.
-	async fn run_link(&self, conn: Conn, expect: Option<String>, dialed: bool) -> End {
+	/// One link from handshake to close. Returns how it ended. `pending` is released when the handshake is over.
+	async fn run_link(
+		&self,
+		conn: Conn,
+		expect: Option<String>,
+		dialed: bool,
+		pending: Option<OwnedSemaphorePermit>,
+	) -> End {
 		let Conn {
 			mut reader,
 			mut writer,
@@ -1423,14 +1632,19 @@ impl Mesh {
 			child,
 			stderr_tail,
 		} = conn;
-		let hs = self.handshake(&mut reader, &mut writer, expect.as_deref(), dialed);
+		let hs = tokio::time::timeout(
+			HANDSHAKE,
+			self.handshake(&mut reader, &mut writer, expect.as_deref(), dialed),
+		)
+		.await;
+		drop(pending);
 		let Secured {
 			peer,
 			key,
 			noise,
 			sent,
 			mut received,
-		} = match tokio::time::timeout(HANDSHAKE, hs).await {
+		} = match hs {
 			Ok(Ok(p)) => p,
 			Ok(Err(HsError::Rejected(m))) => {
 				warn!(link = %label, "link refused: {m}");
@@ -1491,15 +1705,17 @@ impl Mesh {
 					},
 				);
 				// Our own NodeInfo first, then the others in introduction order, so the introductions in each
-				// precede the nodes they introduce: a node not known yet would drop its NodeInfo.
-				if let Some(e) = st.self_env.clone() {
+				// precede the nodes they introduce: a node not known yet would drop its NodeInfo. All of it as
+				// the peer's scope sees it.
+				let scope = st.scope_of(&peer).map(str::to_string);
+				if let Some(e) = st.self_envs.get(&scope).cloned() {
 					let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Control);
 				}
 				for n in st.intro_order(self.me()) {
 					if let Some(e) = st
 						.nodes
 						.get(&n)
-						.filter(|node| n != peer && st.online(node, since_ms))
+						.filter(|node| n != peer && st.online(node, since_ms) && st.scope_of(&n) == scope.as_deref())
 						.and_then(|node| node.info_env.clone())
 					{
 						let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Gossip);
@@ -1612,11 +1828,19 @@ impl Mesh {
 			return;
 		}
 		let now = now_ms();
-		let allow = {
+		// Only from a node of the link's own scope: a group peer cannot pass on traffic of nodes outside its group,
+		// nor this node's own mesh hear a group through another of its machines.
+		let known = {
 			let st = self.st();
-			(st.key_of(&s.from) == Some(PublicKey(s.key))).then(|| st.allow_of(&s.from))
+			let link_scope = st.links.get(&link).map(|l| st.scope_of(&l.peer));
+			let ok = st.key_of(&s.from) == Some(PublicKey(s.key)) && link_scope == Some(st.scope_of(&s.from));
+			let to_scope = match &s.to {
+				Dest::Node(n) if n != self.me() => st.key_of(n).map(|_| st.scope_of(n) == st.scope_of(&s.from)),
+				_ => Some(true),
+			};
+			ok.then(|| (st.allow_of(&s.from), st.sandboxed(&s.from), to_scope == Some(true)))
 		};
-		let Some(allow) = allow.filter(|a| a.contains(&Permission::Message)) else {
+		let Some((allow, sandbox, same_scope)) = known.filter(|(a, _, _)| a.contains(&Permission::Message)) else {
 			debug!(from = %shown(&s.from), "dropped an envelope from an unknown or unpermitted node");
 			return;
 		};
@@ -1630,6 +1854,9 @@ impl Mesh {
 			if s.kind != kind::SEALED {
 				return debug!(from = %s.from, "dropped an unsealed unicast to relay");
 			}
+			if !same_scope {
+				return debug!(from = %s.from, "dropped a unicast to a node of another scope or none");
+			}
 			// Relays keep no ids: an origin re-sends with the same id, and an earlier copy may have died here.
 			self.forward(n, env, s.kind).await;
 			return;
@@ -1641,7 +1868,7 @@ impl Mesh {
 			}
 			let Some(events) = self.on_gossip(&s, &env) else { return };
 			self.emit(events).await;
-			self.flood(env, Some(link), Class::Gossip).await;
+			self.flood(env, Some(link), Class::Gossip, &s.from).await;
 			return;
 		}
 		// Opened before the duplicate check, so a copy sealed to a prekey we lack cannot hide its re-sealed resend.
@@ -1666,7 +1893,7 @@ impl Mesh {
 			return;
 		}
 		if !to_me {
-			self.flood(env, Some(link), class_of(k)).await;
+			self.flood(env, Some(link), class_of(k), &s.from).await;
 		}
 		if k == kind::E2E_ACK {
 			if to_me && let Ok(a) = from_cbor::<E2eAck>(&body) {
@@ -1683,6 +1910,7 @@ impl Mesh {
 			kind: k,
 			body,
 			allow,
+			sandbox,
 		};
 		let _ = self.inner.events.send(MeshEvent::Delivery(d)).await;
 	}
@@ -1802,24 +2030,33 @@ impl Mesh {
 		}
 	}
 
-	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class) {
+	/// Pass a broadcast from `origin` on to the links of its scope.
+	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class, origin: &str) {
 		if env.ttl <= 1 {
 			return;
 		}
 		env.ttl -= 1;
+		let scope = self.st().scope_of(origin).map(str::to_string);
 		if let Ok(b) = encode(&Frame::Envelope(env)) {
-			self.flood_bytes(b, except, class).await;
+			self.flood_bytes(b, except, class, Reach::Scope(scope.as_deref())).await;
 		}
 	}
 
-	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class) {
-		let qs: Vec<Arc<Queue>> = self
-			.st()
-			.links
-			.iter()
-			.filter(|(i, _)| Some(**i) != except)
-			.map(|(_, l)| l.queue.clone())
-			.collect();
+	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class, reach: Reach<'_>) {
+		let qs: Vec<Arc<Queue>> = {
+			let st = self.st();
+			st.links
+				.iter()
+				.filter(|(i, l)| {
+					Some(**i) != except
+						&& match reach {
+							Reach::All => true,
+							Reach::Scope(s) => st.scope_of(&l.peer) == s,
+						}
+				})
+				.map(|(_, l)| l.queue.clone())
+				.collect()
+		};
 		for q in qs {
 			let _ = q.push(b.clone(), class).await;
 		}
@@ -1899,11 +2136,19 @@ impl Mesh {
 		if info.software.is_empty() {
 			info.software = SOFTWARE.into();
 		}
-		let env = {
+		// One signed copy per scope, each sent only to that scope's links.
+		let envs = {
 			let mut st = self.st();
 			info.links = st.link_names();
-			let norm = normalize(&info);
-			let changed = st.self_norm.as_ref() != Some(&norm);
+			let norms: BTreeMap<Option<String>, NodeInfo> = st
+				.scopes()
+				.into_iter()
+				.map(|s| {
+					let v = normalize(&st.scoped_info(&info, s.as_deref()));
+					(s, v)
+				})
+				.collect();
+			let changed = st.self_norms != norms;
 			if !changed && !force {
 				return;
 			}
@@ -1912,26 +2157,46 @@ impl Mesh {
 				st.self_seq = (st.self_seq + 1).max(now_ms());
 			}
 			(info.seq, info.ts_ms) = (st.self_seq, now_ms());
-			let env = to_cbor(&info).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::NODE_INFO, b));
-			let Ok(env) = env else { return };
-			(st.self_info, st.self_norm, st.self_env) = (info, Some(norm), Some(env.clone()));
-			env
+			let mut envs = BTreeMap::new();
+			for s in norms.keys() {
+				let v = st.scoped_info(&info, s.as_deref());
+				let env = to_cbor(&v).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::NODE_INFO, b));
+				let Ok(env) = env else { return };
+				envs.insert(s.clone(), env);
+			}
+			(st.self_info, st.self_norms, st.self_envs) = (info, norms, envs.clone());
+			envs
 		};
-		match encode(&Frame::Envelope(env)) {
-			Ok(b) => self.flood_bytes(b, None, Class::Gossip).await,
-			Err(e) => warn!("cannot gossip this node's info: {e}"),
+		for (scope, env) in envs {
+			match encode(&Frame::Envelope(env)) {
+				Ok(b) => {
+					self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()))
+						.await;
+				}
+				Err(e) => warn!("cannot gossip this node's info: {e}"),
+			}
 		}
 	}
 
 	async fn broadcast_heartbeat(&self) {
 		let mut hb = self.inner.heartbeat.borrow().clone();
-		{
+		let scoped: Vec<(Option<String>, Heartbeat)> = {
 			let st = self.st();
 			(hb.seq, hb.links) = (st.self_seq, st.link_names());
-		}
-		let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
-		if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
-			self.flood_bytes(b, None, Class::Gossip).await;
+			st.scopes()
+				.into_iter()
+				.map(|s| {
+					let v = st.scoped_heartbeat(&hb, s.as_deref());
+					(s, v)
+				})
+				.collect()
+		};
+		for (scope, hb) in scoped {
+			let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
+			if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
+				self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()))
+					.await;
+			}
 		}
 	}
 
@@ -1976,6 +2241,7 @@ impl Mesh {
 	}
 }
 
+pub mod invite;
 mod link;
 mod prekeys;
 #[cfg(test)]

@@ -61,6 +61,11 @@ hkdf = "0.12"
 # End-to-end compression (DESIGN.md, Compression), both pure Rust.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 brotli = { version = "9", default-features = false, features = ["std"] }
+# Invite codes (DESIGN.md, Invite and join): a PAKE over the short code, then an AEAD keyed from it; both pure Rust.
+spake2 = "0.4"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# LAN discovery (DESIGN.md, Discovery): pure Rust, its own thread, no async runtime.
+mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

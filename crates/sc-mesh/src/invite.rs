@@ -1,0 +1,302 @@
+//! Invite codes and the join exchange (DESIGN.md, Invite and join).
+//!
+//! The joiner connects to the inviter's TCP listener and sends [`MAGIC`] (which can never be a Noise length
+//! prefix, so the listener tells the two apart), then the code's slot and its SPAKE2 message; the inviter answers
+//! with its own. Both derive one ChaCha20-Poly1305 key per direction from the SPAKE2 output and the transcript.
+//! The joiner speaks first under that key: with a wrong code the inviter's decryption fails, and neither side has
+//! sent anything about itself.
+
+use anyhow::{Context, Result, anyhow, bail};
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// The first bytes of a join connection.
+pub const MAGIC: [u8; 4] = *b"SCJ1";
+/// Largest message either side sends.
+const MAX_MSG: usize = 4096;
+const CONTEXT: &[u8] = b"shared-compute invite v1";
+
+/// The words a code is made of: two of them give 16 bits, plenty for a code that is single-use, short-lived and
+/// allows three wrong guesses.
+pub const WORDS: [&str; 256] = [
+	"acorn", "amber", "anchor", "apple", "arrow", "aspen", "atlas", "autumn", "badge", "bamboo", "banjo", "barley",
+	"basil", "beacon", "berry", "birch", "bison", "blossom", "bloom", "bramble", "breeze", "brick", "bridge", "brook",
+	"cabin", "cactus", "camel", "candle", "canyon", "carbon", "cedar", "cello", "chalk", "cherry", "cider", "cinder",
+	"citrus", "clay", "cliff", "clover", "cobalt", "comet", "copper", "coral", "cotton", "crane", "crater", "crystal",
+	"cypress", "daisy", "delta", "desert", "dolphin", "dune", "eagle", "echo", "ember", "emerald", "falcon", "fern",
+	"fiddle", "field", "fig", "finch", "fjord", "flame", "flint", "forest", "fossil", "fox", "frost", "galaxy",
+	"garden", "garnet", "geyser", "ginger", "glacier", "granite", "grape", "gravel", "harbor", "hazel", "heron",
+	"hickory", "honey", "horizon", "iris", "island", "ivory", "ivy", "jade", "jasmine", "jasper", "juniper", "kayak",
+	"kelp", "kettle", "kiwi", "lagoon", "lantern", "larch", "lava", "lemon", "lilac", "lily", "linen", "lotus",
+	"lunar", "magnet", "mango", "maple", "marble", "meadow", "mesa", "meteor", "mint", "mist", "moss", "nectar",
+	"nebula", "nickel", "nutmeg", "oak", "oasis", "ocean", "olive", "onyx", "opal", "orbit", "orchid", "otter", "owl",
+	"oyster", "palm", "panda", "paper", "pebble", "pepper", "pine", "planet", "plum", "pollen", "poplar", "prairie",
+	"quartz", "quill", "rain", "raven", "reef", "ridge", "river", "robin", "rocket", "rose", "ruby", "saffron", "sage",
+	"salmon", "sand", "sapphire", "shell", "sierra", "silver", "slate", "snow", "sparrow", "spruce", "star", "stone",
+	"storm", "summit", "sun", "swan", "tango", "thistle", "thunder", "tide", "tiger", "timber", "topaz", "tulip",
+	"tundra", "valley", "velvet", "violet", "walnut", "willow", "wind", "winter", "wolf", "yarrow", "zephyr", "acre",
+	"alpine", "anvil", "aurora", "axle", "bagel", "ballad", "banner", "beetle", "bell", "blaze", "bolt", "branch",
+	"bronze", "cable", "canoe", "cargo", "cascade", "castle", "chime", "cloud", "compass", "cove", "cricket", "dawn",
+	"drum", "dusk", "feather", "ferry", "flute", "forge", "galley", "gate", "glow", "harp", "hawk", "hill", "hollow",
+	"jungle", "kite", "lake", "lark", "ledge", "lime", "lynx", "mantle", "marsh", "mill", "moon", "nest", "noon",
+	"north", "oat", "pearl", "pilot", "pond", "puzzle", "radar", "ripple", "saddle", "sail", "signal", "spark",
+	"spiral",
+];
+
+/// A new code for rendezvous slot `slot`, such as `7-crystal-orbit`.
+pub fn new_code(slot: u16) -> Result<String> {
+	let mut b = [0u8; 2];
+	getrandom::getrandom(&mut b).map_err(|e| anyhow!("no randomness: {e}"))?;
+	Ok(format!(
+		"{slot}-{}-{}",
+		WORDS[usize::from(b[0])],
+		WORDS[usize::from(b[1])]
+	))
+}
+
+/// A code's slot and its canonical form (lowercase, words joined by `-`; spaces work too).
+pub fn parse_code(s: &str) -> Result<(u16, String)> {
+	let lower = s.trim().to_lowercase();
+	let mut parts = lower.split(['-', ' ']).filter(|p| !p.is_empty());
+	let slot = parts.next().and_then(|p| p.parse::<u16>().ok());
+	let words: Vec<&str> = parts.collect();
+	match slot {
+		Some(slot) if words.len() == 2 && words.iter().all(|w| WORDS.contains(w)) => {
+			Ok((slot, format!("{slot}-{}-{}", words[0], words[1])))
+		}
+		_ => bail!("{s:?} is not an invite code like 7-crystal-orbit"),
+	}
+}
+
+/// Who one side is, sent only under the key the code confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+	/// Node name.
+	pub name: String,
+	/// Identity key.
+	#[serde(with = "serde_bytes")]
+	pub key: [u8; 32],
+	/// Its TCP listener (`host:port`; an unspecified host means "the address you reached me from"), if it has one.
+	pub tcp: Option<String>,
+}
+
+/// One message of the exchange after the PAKE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Msg {
+	/// joiner to inviter: who it is.
+	Hello(Card),
+	/// inviter to joiner: who it is, and the group the joiner goes into.
+	Welcome {
+		/// The inviter.
+		card: Card,
+		/// Group name.
+		group: String,
+	},
+	/// Either way: no, and why (a name already taken).
+	Refused {
+		/// Why.
+		reason: String,
+	},
+	/// joiner to inviter: it takes the inviter as a peer.
+	Confirm,
+	/// inviter to joiner: the joiner is saved as a peer.
+	Done,
+}
+
+/// The inviter could not decrypt the joiner's first message: the codes differ.
+#[derive(Debug)]
+pub struct WrongCode;
+
+impl std::fmt::Display for WrongCode {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("the code does not match")
+	}
+}
+
+impl std::error::Error for WrongCode {}
+
+async fn write_msg<S: AsyncWrite + Unpin>(s: &mut S, b: &[u8]) -> Result<()> {
+	let n = u32::try_from(b.len())
+		.ok()
+		.filter(|n| *n as usize <= MAX_MSG)
+		.context("message too long")?;
+	s.write_all(&n.to_be_bytes()).await?;
+	s.write_all(b).await?;
+	s.flush().await?;
+	Ok(())
+}
+
+async fn read_msg<S: AsyncRead + Unpin>(s: &mut S) -> Result<Vec<u8>> {
+	let mut n = [0u8; 4];
+	s.read_exact(&mut n).await?;
+	let n = u32::from_be_bytes(n) as usize;
+	if n > MAX_MSG {
+		bail!("message too long")
+	}
+	let mut b = vec![0u8; n];
+	s.read_exact(&mut b).await?;
+	Ok(b)
+}
+
+/// A connection keyed by a matching code.
+pub struct Channel<S> {
+	s: S,
+	tx: ChaCha20Poly1305,
+	rx: ChaCha20Poly1305,
+	sent: u64,
+	got: u64,
+}
+
+fn nonce(n: u64) -> Nonce {
+	let mut b = [0u8; 12];
+	b[4..].copy_from_slice(&n.to_be_bytes());
+	b.into()
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
+	fn new(s: S, key: &[u8], slot: u16, joiner_msg: &[u8], inviter_msg: &[u8], inviter: bool) -> Result<Self> {
+		let mut h = Sha256::new();
+		for part in [CONTEXT, &slot.to_be_bytes(), joiner_msg, inviter_msg] {
+			h.update((part.len() as u32).to_be_bytes());
+			h.update(part);
+		}
+		let hk = hkdf::Hkdf::<Sha256>::new(Some(&h.finalize()), key);
+		let mut keys = [[0u8; 32]; 2];
+		for (k, info) in keys.iter_mut().zip([&b"joiner to inviter"[..], b"inviter to joiner"]) {
+			hk.expand(info, k).map_err(|_| anyhow!("key derivation failed"))?;
+		}
+		let [j2i, i2j] = keys.map(|k| ChaCha20Poly1305::new(Key::from_slice(&k)));
+		let (tx, rx) = if inviter { (i2j, j2i) } else { (j2i, i2j) };
+		Ok(Self {
+			s,
+			tx,
+			rx,
+			sent: 0,
+			got: 0,
+		})
+	}
+
+	/// Seal and send one message.
+	pub async fn send(&mut self, m: &Msg) -> Result<()> {
+		let plain = sc_proto::codec::to_cbor(m)?;
+		let ct = self
+			.tx
+			.encrypt(&nonce(self.sent), plain.as_slice())
+			.map_err(|_| anyhow!("encryption failed"))?;
+		self.sent += 1;
+		write_msg(&mut self.s, &ct).await
+	}
+
+	/// The next message. A message that does not decrypt is a [`WrongCode`] error.
+	pub async fn recv(&mut self) -> Result<Msg> {
+		let ct = read_msg(&mut self.s).await?;
+		let plain = self
+			.rx
+			.decrypt(&nonce(self.got), ct.as_slice())
+			.map_err(|_| WrongCode)?;
+		self.got += 1;
+		sc_proto::codec::from_cbor(&plain)
+	}
+}
+
+fn spake(code: &str) -> (Spake2<Ed25519Group>, Vec<u8>) {
+	Spake2::<Ed25519Group>::start_symmetric(&Password::new(code.as_bytes()), &Identity::new(CONTEXT))
+}
+
+/// The joiner's side: send the magic, the slot and our SPAKE2 message, read the inviter's.
+pub async fn join<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, code: &str) -> Result<Channel<S>> {
+	let (slot, code) = parse_code(code)?;
+	let (state, mine) = spake(&code);
+	s.write_all(&MAGIC).await?;
+	write_msg(&mut s, &[&slot.to_be_bytes()[..], &mine].concat()).await?;
+	let theirs = read_msg(&mut s)
+		.await
+		.context("the inviter has no open invite with this number")?;
+	let key = state
+		.finish(&theirs)
+		.map_err(|_| anyhow!("the inviter's answer is malformed"))?;
+	Channel::new(s, &key, slot, &mine, &theirs, false)
+}
+
+/// The inviter's side, from the first byte: `code_for` gives the open code for a slot, or `None` to hang up.
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+	mut s: S,
+	code_for: impl FnOnce(u16) -> Option<String>,
+) -> Result<Channel<S>> {
+	let mut magic = [0u8; 4];
+	s.read_exact(&mut magic).await?;
+	if magic != MAGIC {
+		bail!("not a join")
+	}
+	let first = read_msg(&mut s).await?;
+	let (slot, theirs) = first.split_first_chunk::<2>().context("no slot")?;
+	let slot = u16::from_be_bytes(*slot);
+	let code = code_for(slot).with_context(|| format!("no open invite {slot}"))?;
+	let (state, mine) = spake(&code);
+	write_msg(&mut s, &mine).await?;
+	let key = state.finish(theirs).map_err(|_| anyhow!("malformed join message"))?;
+	Channel::new(s, &key, slot, theirs, &mine, true)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn codes() {
+		let set: std::collections::BTreeSet<&str> = WORDS.iter().copied().collect();
+		assert_eq!(set.len(), 256, "the words are distinct");
+		assert!(WORDS.iter().all(|w| w.chars().all(|c| c.is_ascii_lowercase())));
+		let c = new_code(7).unwrap();
+		assert_eq!(parse_code(&c).unwrap(), (7, c.clone()));
+		assert_eq!(parse_code(" 7 Crystal orbit ").unwrap(), (7, "7-crystal-orbit".into()));
+		for bad in [
+			"",
+			"7",
+			"7-crystal",
+			"x-crystal-orbit",
+			"7-crystal-orbit-oak",
+			"7-crystal-nope",
+			"70000-oak-fig",
+		] {
+			assert!(parse_code(bad).is_err(), "{bad:?}");
+		}
+	}
+
+	async fn pair(inviter_code: &'static str, joiner_code: &'static str) -> (Result<Msg>, Result<Msg>) {
+		let (a, b) = tokio::io::duplex(1 << 16);
+		let inviter = tokio::spawn(async move {
+			let mut c = accept(a, |slot| (slot == 7).then(|| inviter_code.to_string())).await?;
+			let m = c.recv().await?;
+			c.send(&Msg::Done).await?;
+			Ok::<_, anyhow::Error>(m)
+		});
+		let hello = Msg::Hello(Card {
+			name: "beta".into(),
+			key: [9; 32],
+			tcp: None,
+		});
+		let mut j = join(b, joiner_code).await.unwrap();
+		j.send(&hello).await.unwrap();
+		let answer = j.recv().await;
+		(inviter.await.unwrap(), answer)
+	}
+
+	#[tokio::test]
+	async fn matching_codes_talk_and_wrong_ones_learn_nothing() {
+		let (got, answer) = pair("7-crystal-orbit", "7-crystal-orbit").await;
+		assert!(matches!(got.unwrap(), Msg::Hello(c) if c.name == "beta"));
+		assert_eq!(answer.unwrap(), Msg::Done);
+		let (got, answer) = pair("7-crystal-orbit", "7-crystal-otter").await;
+		assert!(got.unwrap_err().downcast_ref::<WrongCode>().is_some());
+		assert!(answer.is_err(), "the inviter hangs up without a word");
+		let (a, b) = tokio::io::duplex(1 << 16);
+		let none = tokio::spawn(async move { accept(a, |_| None).await.err() });
+		assert!(join(b, "8-crystal-orbit").await.is_err(), "no invite in that slot");
+		assert!(none.await.unwrap().is_some());
+	}
+}

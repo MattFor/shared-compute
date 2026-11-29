@@ -434,6 +434,7 @@ impl Node {
 			kind,
 			body,
 			allow,
+			sandbox,
 		} = d;
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
@@ -451,7 +452,7 @@ impl Node {
 			}
 			kind::JOB => {
 				if let Ok(f) = from_cbor::<JobFrame>(&body) {
-					self.deliver_job(&from, may(Permission::Jobs), f);
+					self.deliver_job(&from, may(Permission::Jobs), sandbox, f);
 				}
 			}
 			kind::STASH => {
@@ -526,8 +527,10 @@ impl Node {
 			)
 	}
 
-	fn deliver_job(&self, from: &str, may_run: bool, f: JobFrame) {
-		if let JobMsg::Submit(spec) = &f.msg {
+	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says.
+	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, mut f: JobFrame) {
+		if let JobMsg::Submit(spec) = &mut f.msg {
+			spec.sandbox |= sandbox;
 			let verdict = if may_run {
 				self.executor.check(from, spec, &self.caps())
 			} else {

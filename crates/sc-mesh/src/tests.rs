@@ -1211,3 +1211,230 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	assert!(none > body.len(), "off: sent as it is");
 	drop(b);
 }
+
+/// What a raw peer heard within `ms`.
+async fn heard(r: &mut Raw, ms: u64) -> Vec<Signed> {
+	let mut out = Vec::new();
+	let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+		while let Some((s, _)) = r.rx.recv().await {
+			out.push(s);
+		}
+	})
+	.await;
+	out
+}
+
+#[tokio::test]
+async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
+	use sc_proto::SessionInfo;
+	// o is the node under test: p is its own other machine (which vouches for q), aaa a group peer.
+	let (io, ip, iq, ig, iz) = (ident("o"), ident("p"), ident("q"), ident("aaa"), ident("zed"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = cfg(&io, vec![peer(&ip, &intro), peer(&ig, &[])]);
+	co.peers[1].group = Some("team".into());
+	co.peers[1].allow = vec![Permission::Message, Permission::Introduce, Permission::Jobs];
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Permission::Message, Permission::Introduce, Permission::Jobs],
+		..Default::default()
+	}];
+	co.mesh.gossip_s = 1;
+	let mut o = start(&io, co);
+	let mut cp = cfg(&ip, vec![peer(&io, &[Permission::Message])]);
+	// p's heartbeats keep crossing o while the group peer listens.
+	cp.mesh.gossip_s = 1;
+	let mut p = start(&ip, cp);
+	let session = |node: &str| SessionInfo {
+		node: node.into(),
+		agent: "tester".into(),
+		id: "1".into(),
+		..Default::default()
+	};
+	o.local.send_replace(NodeInfo {
+		sessions: vec![session("o")],
+		accepts_jobs_from: vec!["p".into(), "aaa".into()],
+		..vouch(&[&ip, &ig])
+	});
+	o.hb.send_replace(Heartbeat {
+		presence: Presence {
+			focus: Some("terminal".into()),
+			..Default::default()
+		},
+		..Default::default()
+	});
+	p.local.send_replace(NodeInfo {
+		sessions: vec![session("p")],
+		..vouch(&[&iq])
+	});
+	link(&o, &p);
+	until("o learns q from p", || o.mesh.st().introduced.contains_key("q")).await;
+
+	let mut g = Raw::connect(&ig, &o).await;
+	// The group peer vouches for its own zed, and for q and p under keys of its own.
+	let fake = ident("q");
+	let mut info = vouch(&[&iz, &fake, &ident("p")]);
+	(info.name, info.key, info.links) = ("aaa".into(), ig.public().0.to_vec(), vec!["o".into()]);
+	info.prekeys = vec![PreKey::new(&ig, &g.secret, now_ms()).unwrap()];
+	g.send(
+		&ig.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(&info).unwrap())
+			.unwrap(),
+	)
+	.await;
+	until("o learns zed from aaa", || o.mesh.st().introduced.contains_key("zed")).await;
+	{
+		let st = o.mesh.st();
+		assert_eq!(st.introduced["q"].key, iq.public(), "o's own introducer keeps its name");
+		assert_eq!(st.scope_of("q"), None);
+		assert_eq!(
+			st.scope_of("zed"),
+			Some("team"),
+			"an introduced node joins its introducer's group"
+		);
+		assert_eq!(
+			st.allow_of("zed"),
+			[Permission::Message],
+			"introduced_allow, within the group's"
+		);
+		assert_eq!(
+			st.key_of("p"),
+			Some(ip.public()),
+			"a group peer cannot rename o's own machines"
+		);
+	}
+
+	// q's chat passed on by the group peer is dropped; o's own chat reaches the group, its presence touch does not.
+	let mut chat = MsgId::random();
+	g.send(&env_at(&iq, chat, Dest::Broadcast, kind::CHAT, b"from q", now_ms(), 4))
+		.await;
+	assert!(
+		quiet(&mut o, 300).await,
+		"a group peer cannot pass on traffic from outside its group"
+	);
+	o.mesh
+		.send(
+			Dest::Broadcast,
+			kind::PRESENCE_TOUCH,
+			to_cbor(&sc_proto::PresenceTouch {
+				node: "p".into(),
+				ts_ms: now_ms(),
+			})
+			.unwrap(),
+			false,
+		)
+		.await
+		.unwrap();
+	chat = o
+		.mesh
+		.send(Dest::Broadcast, kind::CHAT, b"hi all".to_vec(), false)
+		.await
+		.unwrap();
+	let got = heard(&mut g, 2500).await;
+	let origins: BTreeSet<&str> = got.iter().map(|s| s.from.as_str()).collect();
+	assert_eq!(origins, BTreeSet::from(["o"]), "only o itself, never p or q");
+	assert!(got.iter().any(|s| s.id == chat));
+	assert!(got.iter().all(|s| s.kind != kind::PRESENCE_TOUCH));
+	let info: NodeInfo = got
+		.iter()
+		.rev()
+		.find(|s| s.kind == kind::NODE_INFO)
+		.map(|s| from_cbor(&s.body).unwrap())
+		.expect("o's NodeInfo");
+	assert!(info.sessions.is_empty(), "no sessions without share_sessions");
+	assert_eq!(info.peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["aaa"]);
+	assert_eq!(
+		(info.links, info.accepts_jobs_from),
+		(vec!["aaa".to_string()], vec!["aaa".to_string()])
+	);
+	let hb: Heartbeat = got
+		.iter()
+		.rev()
+		.find(|s| s.kind == kind::HEARTBEAT)
+		.map(|s| from_cbor(&s.body).unwrap())
+		.expect("o's heartbeat");
+	assert_eq!((hb.links, hb.presence), (vec!["aaa".to_string()], Presence::default()));
+
+	// p hears o's own view: no group peer in it, and nothing from the group.
+	until("p sees o's newest info", || {
+		p.mesh
+			.nodes()
+			.iter()
+			.any(|n| n.info.name == "o" && n.info.links == ["p"] && !n.info.sessions.is_empty())
+	})
+	.await;
+	let on = p.mesh.nodes().into_iter().find(|n| n.info.name == "o").unwrap();
+	assert_eq!(on.info.peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["p"]);
+	assert!(
+		p.mesh
+			.nodes()
+			.iter()
+			.all(|n| n.info.name != "aaa" && n.info.name != "zed")
+	);
+	while let Ok(ev) = p.rx.try_recv() {
+		if let MeshEvent::Delivery(d) = ev {
+			assert_ne!(d.from, "aaa", "nothing of the group reaches p");
+		}
+	}
+
+	// A job-capable group peer's traffic is flagged for the sandbox; o's own machines' is not.
+	g.send(&sealed(&ig, &o, kind::CHAT, b"x")).await;
+	let d = delivery(&mut o).await;
+	assert!(d.from == "aaa" && d.sandbox && d.allow.contains(&Permission::Jobs));
+	p.mesh
+		.send(Dest::Node("o".into()), kind::CHAT, b"y".to_vec(), false)
+		.await
+		.unwrap();
+	let d = delivery(&mut o).await;
+	assert!(d.from == "p" && !d.sandbox);
+}
+
+/// A TCP listener whose connections `m` takes as links; its address.
+async fn tcp_for(m: &Mesh) -> String {
+	let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = l.local_addr().unwrap().to_string();
+	let m = m.clone();
+	tokio::spawn(async move {
+		while let Ok((s, _)) = l.accept().await {
+			let (r, w) = s.into_split();
+			m.accept(from_halves(Box::new(r), Box::new(w), "tcp"), String::new());
+		}
+	});
+	addr
+}
+
+#[tokio::test]
+async fn lan_addresses_come_first_and_a_spoofed_one_falls_back_to_the_dial() {
+	let (ia, ib, ic, ifake) = (ident("a"), ident("b"), ident("c"), ident("a"));
+	let m = [Permission::Message];
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &m)]));
+	let c = start(&ic, cfg(&ic, vec![peer(&ib, &m)]));
+	// Someone on the LAN answers as "a" with a key of its own.
+	let fake = start(&ifake, cfg(&ifake, vec![peer(&ib, &m)]));
+	let (at_a, at_c, at_fake) = (
+		tcp_for(&a.mesh).await,
+		tcp_for(&c.mesh).await,
+		tcp_for(&fake.mesh).await,
+	);
+	// Neither a nor c has a dial of its own yet: only their LAN addresses reach them.
+	let b = start(&ib, cfg(&ib, vec![peer(&ia, &m), peer(&ic, &m)]));
+	b.mesh
+		.set_lan_addrs(BTreeMap::from([("a".to_string(), at_fake), ("c".to_string(), at_c)]));
+	until("b links to c at its LAN address", || b.mesh.st().link_to("c").is_some()).await;
+	until("b's LAN dial to the spoofer fails", || {
+		b.mesh.st().dials.get("a").is_some_and(|d| d.error.is_some())
+	})
+	.await;
+	let (stopped, err) = {
+		let st = b.mesh.st();
+		(st.dials["a"].stopped, st.dials["a"].error.clone().unwrap_or_default())
+	};
+	assert!(
+		err.contains("found on the local network") && err.contains("another key"),
+		"{err}"
+	);
+	assert!(!stopped, "a wrong key on the LAN never stops the dialer");
+	let mut pa = peer(&ia, &m);
+	pa.dial = Some(DialSpec::Tcp(at_a));
+	b.mesh.reload(Arc::new(cfg(&ib, vec![pa, peer(&ic, &m)])));
+	until("b falls back to a's own dial", || b.mesh.st().link_to("a").is_some()).await;
+	assert_eq!(b.mesh.st().link_to("a").unwrap().key, ia.public());
+}
