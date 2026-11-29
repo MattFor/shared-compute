@@ -310,6 +310,20 @@ fn xauthority_entries() {
 	);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_presence_load_and_os() {
+	let home = tempfile::tempdir().unwrap();
+	let p = Prober::new(&Config::default(), &Paths::from_home(home.path()), "/usr/bin:/bin:/usr/sbin:/sbin");
+	assert!(p.presence().idle_ms.is_some(), "ioreg gives the idle time");
+	let l = p.load();
+	assert!(l.mem_total_mb > 0 && l.mem_avail_mb <= l.mem_total_mb && l.disk_free_mb > 0, "{l:?}");
+	let caps = p.caps();
+	let os = find(&caps, "os/macos");
+	assert!(os.version.is_some() && os.attrs.contains_key("build"), "{os:?}");
+	assert!(caps.iter().any(|c| c.id.starts_with("cpu/")), "{caps:?}");
+}
+
 #[test]
 fn presence_from_command() {
 	let home = tempfile::tempdir().unwrap();
@@ -350,7 +364,9 @@ fn presence_from_command() {
 #[test]
 fn x11_without_display_is_unknown() {
 	let home = tempfile::tempdir().unwrap();
-	let mut p = Prober::new(&Config::default(), &Paths::from_home(home.path()), "");
+	let mut cfg = Config::default();
+	cfg.presence.source = "x11".into();
+	let mut p = Prober::new(&cfg, &Paths::from_home(home.path()), "");
 	p.set_desktop_env(BTreeMap::from([("DISPLAY".to_string(), "unix:9999".to_string())]));
 	assert_eq!(p.presence().idle_ms, None, "no X server on display 9999");
 }
