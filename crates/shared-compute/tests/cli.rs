@@ -1,5 +1,5 @@
-//! The CLI and the MCP server against a fake daemon: a unix socket answering canned `ApiResponse` lines, so these
-//! tests need neither the real daemon nor a mesh.
+//! The CLI and the MCP server against a fake daemon: a local socket (a named pipe on Windows) answering canned
+//! `ApiResponse` lines, so these tests need neither the real daemon nor a mesh.
 
 #![allow(clippy::unwrap_used, missing_docs)]
 
@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 fn home(extra_config: &str) -> tempfile::TempDir {
 	// Unix socket paths are limited to about 108 bytes.
 	let tmp = std::env::temp_dir();
-	let base = if tmp.as_os_str().len() > 60 {
+	let base = if cfg!(unix) && tmp.as_os_str().len() > 60 {
 		PathBuf::from("/tmp")
 	} else {
 		tmp
@@ -51,21 +51,22 @@ impl Fake {
 /// A daemon that answers every request line with `handler`'s responses, recording the requests.
 fn fake(extra_config: &str, handler: impl Fn(&ApiRequest) -> Vec<ApiResponse> + Send + Sync + 'static) -> Fake {
 	let home = home(extra_config);
-	let l = std::os::unix::net::UnixListener::bind(home.path().join("state/daemon.sock")).unwrap();
-	l.set_nonblocking(true).unwrap();
+	let sock = home.path().join("state/daemon.sock");
 	let seen = Arc::new(Mutex::new(Vec::new()));
 	let (log, handler) = (seen.clone(), Arc::new(handler));
+	let (ready, bound) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
 		let rt = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
 			.unwrap();
 		rt.block_on(async move {
-			let l = tokio::net::UnixListener::from_std(l).unwrap();
-			while let Ok((s, _)) = l.accept().await {
+			let mut l = sc_transport::local::Listener::bind(&sock).unwrap();
+			ready.send(()).unwrap();
+			while let Ok(s) = l.accept().await {
 				let (log, handler) = (log.clone(), handler.clone());
 				tokio::spawn(async move {
-					let (r, mut w) = s.into_split();
+					let (r, mut w) = sc_transport::local::split(s);
 					let mut lines = BufReader::new(r).lines();
 					while let Ok(Some(line)) = lines.next_line().await {
 						let req: ApiRequest = serde_json::from_str(&line).unwrap();
@@ -83,6 +84,7 @@ fn fake(extra_config: &str, handler: impl Fn(&ApiRequest) -> Vec<ApiResponse> + 
 			}
 		});
 	});
+	bound.recv().unwrap();
 	Fake { home, seen }
 }
 
@@ -92,6 +94,7 @@ fn sc(home: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
 		.env("SHARED_COMPUTE_HOME", home)
 		.env("SHARED_COMPUTE_NO_AUTOSTART", "1")
 		.env("HOME", home)
+		.env("USERPROFILE", home)
 		.env("GIT_CEILING_DIRECTORIES", home.parent().unwrap())
 		.env_remove("SSH_CONNECTION")
 		.env_remove("SSH_CLIENT")

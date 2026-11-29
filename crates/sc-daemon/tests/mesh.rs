@@ -58,6 +58,8 @@ impl Home {
 		c.mesh.gossip_s = 1;
 		c.env.path = std::env::var("PATH").unwrap_or_default();
 		c.jobs.probe_tools = vec![];
+		// The jobs here are POSIX shell text: on Windows Git for Windows' sh runs them.
+		c.jobs.shell = sc_config::JobShell::Sh;
 		c.stash.min_free_gb = 0;
 		c.presence.source = "none".into();
 		// Not the machine's own uplink: the test checks who is metered.
@@ -219,7 +221,7 @@ async fn three_nodes_end_to_end() {
 		.unwrap();
 	assert!(matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(_)));
 	// A malformed line gets an error and the connection stays usable.
-	let mut raw = tokio::io::BufReader::new(tokio::net::UnixStream::connect(a.paths.socket()).await.unwrap());
+	let mut raw = tokio::io::BufReader::new(sc_transport::local::connect(&a.paths.socket()).await.unwrap());
 	raw.get_mut()
 		.write_all(b"not json\n{\"op\":\"status\"}\n")
 		.await

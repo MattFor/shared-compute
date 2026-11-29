@@ -36,6 +36,9 @@ tempfile.workspace = true
 toml.workspace = true
 globset.workspace = true
 
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+sysinfo.workspace = true
+
 [lints]
 workspace = true
 

@@ -46,9 +46,17 @@ struct Node {
 impl Node {
 	fn command(&self, args: &[&str], autostart: bool) -> Command {
 		let mut c = Command::new(BIN);
-		c.args(args)
-			.env_clear()
-			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
+		c.args(args).env_clear();
+		if cfg!(windows) {
+			// Without these Windows programs cannot start; the user's home is USERPROFILE there.
+			for k in sc_config::os::KEEP_ENV {
+				if let Some(v) = std::env::var_os(k) {
+					c.env(k, v);
+				}
+			}
+			c.env("USERPROFILE", &self.home);
+		}
+		c.env("PATH", std::env::var_os("PATH").unwrap_or_default())
 			.env("HOME", &self.home)
 			.env("SHARED_COMPUTE_HOME", &self.home)
 			.env("GIT_CEILING_DIRECTORIES", self.home.parent().unwrap())
@@ -165,11 +173,31 @@ fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
 }
 
 fn kill(pid: u32) {
-	let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+	if cfg!(windows) {
+		let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+	} else {
+		let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+	}
 }
 
 /// Processes whose environment names this home: found by environment, never by command line, so a real
 /// daemon on this machine is never touched.
+#[cfg(any(target_os = "macos", windows))]
+fn procs(home: &Path) -> Vec<u32> {
+	let want = format!("SHARED_COMPUTE_HOME={}", home.display());
+	let mut s = sysinfo::System::new();
+	let kind = sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always);
+	s.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+	s.processes()
+		.iter()
+		.filter(|(_, p)| p.environ().iter().any(|e| e.to_string_lossy() == want))
+		.map(|(pid, _)| pid.as_u32())
+		.collect()
+}
+
+/// Processes whose environment names this home: found by environment, never by command line, so a real
+/// daemon on this machine is never touched.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn procs(home: &Path) -> Vec<u32> {
 	let want = format!("SHARED_COMPUTE_HOME={}", home.display());
 	let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -221,7 +249,7 @@ impl Mesh {
 	fn new(tweak: impl Fn(&Node, &mut Config)) -> Self {
 		// Unix socket paths are limited to about 108 bytes.
 		let tmp = std::env::temp_dir();
-		let base = if tmp.as_os_str().len() > 40 {
+		let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
 			PathBuf::from("/tmp")
 		} else {
 			tmp
@@ -244,15 +272,7 @@ impl Mesh {
 			assert_eq!(w[..4], ["shared-compute", "peer", "add", n.name], "{line}");
 			keys.insert(n.name, w[4].to_string());
 		}
-		let link = |to: &str| {
-			let h = m.node(to).home.display().to_string();
-			format!(
-				"env {} {} {} link --from {{self}}",
-				q(&format!("SHARED_COMPUTE_HOME={h}")),
-				q(&format!("HOME={h}")),
-				q(BIN)
-			)
-		};
+		let link = |to: &str| link_command(m.node(to));
 		let sock = m.node("c").path("state/link.sock").display().to_string();
 		let add = |on: &str, peer: &str, allow: &str, dial: &[&str]| {
 			let mut a = vec!["peer", "add", peer, keys[peer].as_str(), "--allow", allow];
@@ -267,7 +287,7 @@ impl Mesh {
 		add("d", "b", "message,introduce", &[]);
 		add("d", "c", "message", &["--exec", &link("c")]);
 		let ls = m.node("d").ok(&["peer", "ls"]).stdout;
-		assert!(ls.contains("exec: env") && ls.contains("message,introduce"), "{ls}");
+		assert!(ls.contains("exec: ") && ls.contains("message,introduce"), "{ls}");
 
 		// Dialed nodes first (a refused dial costs a backoff), and c must have b's introductions before d dials.
 		let c = m.node("c");
@@ -341,11 +361,7 @@ impl Drop for Mesh {
 		}
 		// d first: an auto-started daemon may dial c again and must not start c's daemon once c stopped.
 		for n in self.nodes.iter().rev() {
-			if let Ok(mut s) = std::os::unix::net::UnixStream::connect(n.path("state/daemon.sock")) {
-				let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-				let _ = s.write_all(b"{\"op\":\"shutdown\"}\n");
-				let _ = s.read(&mut [0u8; 256]);
-			}
+			shutdown(&n.path("state/daemon.sock"));
 			let end = Instant::now() + Duration::from_secs(5);
 			while !procs(&n.home).is_empty() && Instant::now() < end {
 				std::thread::sleep(Duration::from_millis(50));
@@ -357,6 +373,48 @@ impl Drop for Mesh {
 			}
 		}
 	}
+}
+
+/// Ask the daemon at `sock` to stop, waiting up to 2 s for its answer.
+#[cfg(unix)]
+fn shutdown(sock: &Path) {
+	if let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock) {
+		let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+		let _ = s.write_all(b"{\"op\":\"shutdown\"}\n");
+		let _ = s.read(&mut [0u8; 256]);
+	}
+}
+
+/// Ask the daemon at `sock` (a file naming its pipe) to stop and read its answer.
+#[cfg(windows)]
+fn shutdown(sock: &Path) {
+	let Ok(name) = std::fs::read_to_string(sock) else {
+		return;
+	};
+	if let Ok(mut s) = std::fs::OpenOptions::new().read(true).write(true).open(name.trim()) {
+		let _ = s.write_all(b"{\"op\":\"shutdown\"}\n");
+		let _ = s.read(&mut [0u8; 256]);
+	}
+}
+
+/// The `--exec` dial that runs `link` as node `to`: `env` with its home on Unix; on Windows a `.cmd` file setting
+/// it (the dial is split with POSIX rules, so it carries one quoted path and no variables).
+fn link_command(to: &Node) -> String {
+	let h = to.home.display().to_string();
+	if cfg!(unix) {
+		return format!(
+			"env {} {} {} link --from {{self}}",
+			q(&format!("SHARED_COMPUTE_HOME={h}")),
+			q(&format!("HOME={h}")),
+			q(BIN)
+		);
+	}
+	let script = to.home.parent().unwrap().join(format!("link-{}.cmd", to.name));
+	let text = format!(
+		"@set \"SHARED_COMPUTE_HOME={h}\"\r\n@set \"HOME={h}\"\r\n@set \"USERPROFILE={h}\"\r\n@\"{BIN}\" link --from %1\r\n"
+	);
+	std::fs::write(&script, text).unwrap();
+	format!("{} {{self}}", q(&script.display().to_string()))
 }
 
 /// 300 KiB of bytes that are not text (zeros included), more than one 256 KiB blob chunk.
@@ -516,6 +574,7 @@ fn messages_files_replies_and_traffic() {
 	);
 }
 
+#[cfg(unix)]
 #[test]
 fn jobs_across_the_chain() {
 	let m = Mesh::new(|n, c| {
@@ -632,6 +691,108 @@ fn jobs_across_the_chain() {
 	assert_eq!((on("a"), on("b")), (3, 1), "{jobs}");
 }
 
+/// `jobs_across_the_chain` with `cmd` on Windows: the default shell, runner stages in `cmd` too.
+#[cfg(windows)]
+#[test]
+fn jobs_across_the_chain_with_cmd() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "b" {
+			let (log, up) = (
+				n.path("runner.log").display().to_string(),
+				n.path("env-up").display().to_string(),
+			);
+			c.capabilities.push(CapabilityConfig {
+				id: "env/fake".into(),
+				description: "fake environment".into(),
+				probe: Some(format!("if exist {up} (exit 0) else (exit 1)")),
+				runner: Some(RunnerConfig {
+					start: Some(format!("type nul > {up} && echo start>> {log}")),
+					sync_in: Some(format!("echo sync_in>> {log}")),
+					run: format!("echo run>> {log} && cd /d {{workdir}} && {{cmd}}"),
+					sync_out: Some(format!("echo sync_out>> {log}")),
+					..Default::default()
+				}),
+				..Default::default()
+			});
+		}
+	});
+	let (b, d) = (m.node("b"), m.node("d"));
+	let ws = d.path("ws");
+	std::fs::create_dir_all(ws.join("sub")).unwrap();
+	std::fs::write(ws.join("in.txt"), "v1\n").unwrap();
+	std::fs::write(ws.join("sub").join("deep.txt"), "deep\n").unwrap();
+
+	// Exit code and both streams come back across three hops.
+	let o = d.sc_in(
+		&ws,
+		&["run", "--on", "a", "--", "cmd", "/C", "echo out& echo err 1>&2& exit 7"],
+	);
+	assert_eq!(o.code, Some(7), "{}", o.stderr);
+	assert_eq!(o.stdout, "out\r\n");
+	assert!(
+		o.stderr.contains("err") && o.stderr.contains("running on a"),
+		"{}",
+		o.stderr
+	);
+
+	// A changed input is synced again, nested folders arrive, and the file the job made comes back.
+	std::fs::write(ws.join("in.txt"), "v2\n").unwrap();
+	let o = d.sc_in(
+		&ws,
+		&[
+			"run",
+			"--on",
+			"a",
+			"--out",
+			"made.txt",
+			"--",
+			"cmd",
+			"/C",
+			"type in.txt sub\\deep.txt > made.txt",
+		],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(o.stderr.contains("back: made.txt"), "{}", o.stderr);
+	let made = std::fs::read_to_string(ws.join("made.txt")).unwrap();
+	assert!(made.contains("v2") && made.contains("deep"), "{made}");
+
+	// `--needs` picks b's declared capability and runs through its runner, starting it first.
+	let o = d.sc_in(
+		&ws,
+		&["run", "--needs", "env/fake", "--", "cmd", "/C", "echo via runner"],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout, "via runner\r\n");
+	assert!(o.stderr.contains("running on b via env/fake"), "{}", o.stderr);
+	assert_eq!(
+		std::fs::read_to_string(b.path("runner.log")).unwrap(),
+		"start\r\nsync_in\r\nrun\r\nsync_out\r\n"
+	);
+
+	// c does not let d run jobs.
+	let o = d.sc_in(&ws, &["run", "--on", "c", "--", "cmd", "/C", "type nul > ran-on-c"]);
+	assert_eq!(o.code, Some(125), "{}{}", o.stdout, o.stderr);
+	assert!(o.stderr.contains("does not accept jobs from d"), "{}", o.stderr);
+
+	// No inputs: an empty folder there, and what the job leaves comes back.
+	let o = d.sc_in(
+		&ws,
+		&[
+			"run",
+			"--on",
+			"a",
+			"--no-inputs",
+			"--",
+			"cmd",
+			"/C",
+			"dir /b & echo gen> gen.txt",
+		],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout, "", "the job saw synced files");
+	assert_eq!(std::fs::read_to_string(ws.join("gen.txt")).unwrap().trim(), "gen");
+}
+
 #[test]
 fn stash_push_and_forward() {
 	let echo = echo_server();
@@ -722,10 +883,34 @@ fn presence_and_notices() {
 		};
 		c.presence.source = "command".into();
 		c.presence.idle_command = idle.into();
-		c.notify.command = format!(
-			"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > {file}"
-		);
+		c.notify.command = if cfg!(windows) {
+			// cmd drops empty variables: list them instead, one `SC_NAME=value` line each.
+			format!("set SC_> {}", n.path("notice.txt").display())
+		} else {
+			format!(
+				"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > {file}"
+			)
+		};
 	});
+	// What a notice file holds, in the Unix command's `TOPIC|TITLE|BODY|URGENCY|FROM` shape.
+	let notice = |p: &Path| -> Option<String> {
+		let text = std::fs::read_to_string(p).ok()?;
+		if cfg!(unix) {
+			return Some(text);
+		}
+		let var = |k: &str| {
+			text.lines()
+				.find_map(|l| l.strip_prefix(&format!("SC_{k}=")))
+				.unwrap_or("")
+				.to_string()
+		};
+		Some(["TOPIC", "TITLE", "BODY", "URGENCY", "FROM"].map(var).join("|"))
+	};
+	let title = if cfg!(windows) {
+		"Build done & type nul > pwned"
+	} else {
+		"Build done; $(touch pwned)"
+	};
 	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
 	until("d to see a as active", || {
 		d.sc(&["presence", "--active"]).stdout == "a\n"
@@ -734,17 +919,10 @@ fn presence_and_notices() {
 	let p = d.json(&["presence"]);
 	assert_eq!(p["active"], "a", "{p}");
 
-	let o = d.ok(&[
-		"notify",
-		"Build done; $(touch pwned)",
-		"all green",
-		"--topic",
-		"job-finished",
-	]);
+	let o = d.ok(&["notify", title, "all green", "--topic", "job-finished"]);
 	assert_eq!(o.stdout.trim(), "shown on a");
 	until("the notice on a", || {
-		std::fs::read_to_string(a.path("notice.txt"))
-			.is_ok_and(|s| s == "job-finished|Build done; $(touch pwned)|all green|normal|d")
+		notice(&a.path("notice.txt")).is_some_and(|s| s == format!("job-finished|{title}|all green|normal|d"))
 	});
 	assert!(!b.path("notice.txt").exists());
 	assert!(find_file(&a.home, "pwned").is_none(), "the title ran as a command");
@@ -752,7 +930,7 @@ fn presence_and_notices() {
 	let o = d.ok(&["notify", "Direct", "--route", "b", "--urgency", "low"]);
 	assert_eq!(o.stdout.trim(), "shown on b");
 	until("the notice on b", || {
-		std::fs::read_to_string(b.path("notice.txt")).is_ok_and(|s| s == "notice|Direct||low|d")
+		notice(&b.path("notice.txt")).is_some_and(|s| s == "notice|Direct||low|d")
 	});
 }
 
@@ -902,7 +1080,7 @@ fn mcp_server_over_the_mesh() {
 	let run = mcp.call(
 		4,
 		"tools/call",
-		json!({"name": "run_job", "arguments": {"command": "echo mcp-ok; uname -s", "cwd": ws, "on": "a"}}),
+		json!({"name": "run_job", "arguments": {"command": if cfg!(windows) { "echo mcp-ok& ver" } else { "echo mcp-ok; uname -s" }, "cwd": ws, "on": "a"}}),
 	);
 	let t = run["result"]["content"][0]["text"].as_str().unwrap_or_default();
 	assert_eq!(run["result"]["isError"], false, "{run}");
