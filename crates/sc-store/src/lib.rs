@@ -1,0 +1,600 @@
+//! Durable queues on disk: inbox, outbox (origin custody), seen envelope ids, job records.
+//!
+//! Append-only JSON-lines files under the state folder, rewritten by `compact`. Every method takes `&self` and is
+//! safe to call from many tasks (one internal lock). A crash loses at most the line being written.
+
+use anyhow::{Context, Result};
+use sc_config::Paths;
+use sc_proto::api::InboxItem;
+use sc_proto::{Dest, MAX_AGE_MS, MAX_SKEW_MS, MsgId, SessionAddr, now_ms};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// Seen ids are kept a day longer than an envelope stays acceptable.
+pub const SEEN_KEEP_MS: u64 = MAX_AGE_MS + 24 * 3600 * 1000;
+/// Job records kept by `compact`, newest first.
+pub const JOBS_KEEP: usize = 1000;
+const DAY_MS: u64 = 24 * 3600 * 1000;
+
+/// A message kept for local sessions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboxRecord {
+	/// The message.
+	pub item: InboxItem,
+	/// Which local sessions it is for: the target as sent (node part already matched).
+	pub target: sc_proto::ChatTarget,
+	/// Sessions that have read it.
+	pub read_by: Vec<SessionAddr>,
+	/// When it arrived here.
+	pub arrived_ms: u64,
+}
+
+/// An envelope this node originated and keeps until the destination acknowledges it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutboxRecord {
+	/// Envelope id (kept across re-sends).
+	pub id: MsgId,
+	/// Destination node.
+	pub to: Dest,
+	/// Body kind.
+	pub kind: u16,
+	/// Body bytes (CBOR), re-sealed with a fresh timestamp on every send.
+	#[serde(with = "b64")]
+	pub body: Vec<u8>,
+	/// First queued.
+	pub created_ms: u64,
+	/// Last sent (0 = never).
+	pub last_sent_ms: u64,
+	/// Send attempts.
+	pub attempts: u32,
+}
+
+/// A job as recorded on either side.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JobRecord {
+	/// Summary shown by `jobs`.
+	pub summary: sc_proto::api::JobSummary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SeenLine {
+	id: MsgId,
+	ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OutLine {
+	Put(OutboxRecord),
+	Ack(MsgId),
+}
+
+struct Files {
+	seen: File,
+	inbox: File,
+	outbox: File,
+	jobs: File,
+}
+
+struct Inner {
+	/// id -> when it stops needing to be kept, minus `SEEN_KEEP_MS`.
+	seen: HashMap<MsgId, u64>,
+	/// Arrival order.
+	inbox: Vec<InboxRecord>,
+	outbox: HashMap<MsgId, OutboxRecord>,
+	/// First-put order.
+	jobs: Vec<JobRecord>,
+	files: Files,
+}
+
+/// The store.
+pub struct Store {
+	inner: Mutex<Inner>,
+	paths: Paths,
+}
+
+/// Wait before re-sending a record that was sent `attempts` times: 5 s, 15 s, 1 min, 5 min, then every 15 min.
+pub fn resend_after_ms(attempts: u32) -> u64 {
+	match attempts {
+		0 | 1 => 5_000,
+		2 => 15_000,
+		3 => 60_000,
+		4 => 300_000,
+		_ => 900_000,
+	}
+}
+
+impl Store {
+	/// Open (and create) the files under `paths.state_dir`, dropping expired records.
+	pub fn open(paths: &Paths) -> Result<Self> {
+		paths.ensure()?;
+		let now = now_ms();
+		let mut seen = HashMap::new();
+		for l in read_lines::<SeenLine>(&paths.seen())? {
+			if l.ms.saturating_add(SEEN_KEEP_MS) >= now {
+				let e = seen.entry(l.id).or_insert(l.ms);
+				*e = (*e).max(l.ms);
+			}
+		}
+		let mut inbox: Vec<InboxRecord> = Vec::new();
+		let mut at: HashMap<MsgId, usize> = HashMap::new();
+		for r in read_lines::<InboxRecord>(&paths.inbox())? {
+			match at.get(&r.item.id) {
+				Some(&i) => inbox[i] = r,
+				None => {
+					at.insert(r.item.id, inbox.len());
+					inbox.push(r);
+				}
+			}
+		}
+		let mut outbox = HashMap::new();
+		for l in read_lines::<OutLine>(&paths.outbox())? {
+			match l {
+				OutLine::Put(r) => {
+					outbox.insert(r.id, r);
+				}
+				OutLine::Ack(id) => {
+					outbox.remove(&id);
+				}
+			}
+		}
+		let mut jobs: Vec<JobRecord> = Vec::new();
+		for r in read_lines::<JobRecord>(&paths.jobs())? {
+			upsert_job(&mut jobs, r);
+		}
+		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
+		let files = Files {
+			seen: rewrite(&paths.seen(), seen.iter().map(|(id, ms)| SeenLine { id: *id, ms: *ms }))?,
+			inbox: rewrite(&paths.inbox(), inbox.iter())?,
+			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
+			jobs: rewrite(&paths.jobs(), jobs.iter())?,
+		};
+		Ok(Self {
+			inner: Mutex::new(Inner {
+				seen,
+				inbox,
+				outbox,
+				jobs,
+				files,
+			}),
+			paths: paths.clone(),
+		})
+	}
+
+	fn lock(&self) -> MutexGuard<'_, Inner> {
+		self.inner.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Record `id` as seen; true when it was new. Ids are kept 8 days (longer than the acceptance window).
+	pub fn seen_insert(&self, id: MsgId, ts_ms: u64) -> bool {
+		let now = now_ms();
+		let keep = now.max(ts_ms.min(now + MAX_SKEW_MS));
+		let mut g = self.lock();
+		let inner = &mut *g;
+		let (new, write) = match inner.seen.get_mut(&id) {
+			// Re-stamped resends move the expiry; write only when it moved noticeably.
+			Some(old) if keep > old.saturating_add(3600 * 1000) => {
+				*old = keep;
+				(false, true)
+			}
+			Some(_) => (false, false),
+			None => {
+				inner.seen.insert(id, keep);
+				(true, true)
+			}
+		};
+		if write {
+			// ponytail: a failed write only weakens replay protection across a restart; the caller has no use for it.
+			let _ = append(&mut inner.files.seen, &SeenLine { id, ms: keep });
+		}
+		new
+	}
+
+	/// Keep a message for local sessions.
+	pub fn inbox_add(&self, rec: InboxRecord) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		if inner.inbox.iter().any(|r| r.item.id == rec.item.id) {
+			return Ok(());
+		}
+		append(&mut inner.files.inbox, &rec)?;
+		inner.inbox.push(rec);
+		Ok(())
+	}
+
+	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
+	pub fn inbox_for(&self, session: &sc_proto::SessionInfo, include_read: bool) -> Vec<InboxItem> {
+		let addr = addr_of(session);
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.target.matches(session))
+			.filter_map(|r| {
+				let read = r.read_by.contains(&addr);
+				(include_read || !read).then(|| InboxItem { read, ..r.item.clone() })
+			})
+			.collect()
+	}
+
+	/// Mark messages read by `session`.
+	pub fn inbox_mark_read(&self, ids: &[MsgId], session: &SessionAddr) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		for r in inner
+			.inbox
+			.iter_mut()
+			.filter(|r| ids.contains(&r.item.id) && !r.read_by.contains(session))
+		{
+			r.read_by.push(session.clone());
+			append(&mut inner.files.inbox, &*r)?;
+		}
+		Ok(())
+	}
+
+	/// Queue an envelope for origin custody.
+	pub fn outbox_put(&self, rec: OutboxRecord) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		append(&mut inner.files.outbox, &OutLine::Put(rec.clone()))?;
+		inner.outbox.insert(rec.id, rec);
+		Ok(())
+	}
+
+	/// Records to (re)send now: never sent, or last sent longer ago than their backoff. Oldest first.
+	/// `outbox_due(u64::MAX)` returns every record.
+	pub fn outbox_due(&self, now_ms: u64) -> Vec<OutboxRecord> {
+		let mut v: Vec<OutboxRecord> = self
+			.lock()
+			.outbox
+			.values()
+			.filter(|r| r.last_sent_ms == 0 || now_ms.saturating_sub(r.last_sent_ms) >= resend_after_ms(r.attempts))
+			.cloned()
+			.collect();
+		v.sort_by_key(|r| (r.created_ms, r.id));
+		v
+	}
+
+	/// Note a send attempt.
+	pub fn outbox_sent(&self, id: MsgId, now_ms: u64) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		if let Some(r) = inner.outbox.get_mut(&id) {
+			r.last_sent_ms = now_ms;
+			r.attempts = r.attempts.saturating_add(1);
+			append(&mut inner.files.outbox, &OutLine::Put(r.clone()))?;
+		}
+		Ok(())
+	}
+
+	/// The destination acknowledged `id`: drop it.
+	pub fn outbox_ack(&self, id: MsgId) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		if inner.outbox.remove(&id).is_some() {
+			append(&mut inner.files.outbox, &OutLine::Ack(id))?;
+		}
+		Ok(())
+	}
+
+	/// Number of records waiting.
+	pub fn outbox_len(&self) -> usize {
+		self.lock().outbox.len()
+	}
+
+	/// Append or update a job record.
+	pub fn job_put(&self, rec: JobRecord) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		append(&mut inner.files.jobs, &rec)?;
+		upsert_job(&mut inner.jobs, rec);
+		Ok(())
+	}
+
+	/// The newest `n` job records, newest first.
+	pub fn jobs_recent(&self, n: usize) -> Vec<JobRecord> {
+		let g = self.lock();
+		let mut idx: Vec<usize> = (0..g.jobs.len()).collect();
+		idx.sort_by_key(|&i| std::cmp::Reverse((g.jobs[i].summary.started_ms, i)));
+		idx.into_iter().take(n).map(|i| g.jobs[i].clone()).collect()
+	}
+
+	/// Rewrite the files without expired or superseded lines: outbox records and inbox messages older than
+	/// `outbox_days`, seen ids older than 8 days, job records beyond the newest [`JOBS_KEEP`].
+	pub fn compact(&self, outbox_days: u64) -> Result<()> {
+		let now = now_ms();
+		let cutoff = now.saturating_sub(outbox_days.saturating_mul(DAY_MS));
+		let mut g = self.lock();
+		let inner = &mut *g;
+		inner.seen.retain(|_, ms| ms.saturating_add(SEEN_KEEP_MS) >= now);
+		inner.outbox.retain(|_, r| r.created_ms >= cutoff);
+		inner.inbox.retain(|r| r.arrived_ms >= cutoff);
+		if inner.jobs.len() > JOBS_KEEP {
+			let mut idx: Vec<usize> = (0..inner.jobs.len()).collect();
+			idx.sort_by_key(|&i| std::cmp::Reverse((inner.jobs[i].summary.started_ms, i)));
+			let mut keep = vec![false; inner.jobs.len()];
+			for &i in idx.iter().take(JOBS_KEEP) {
+				keep[i] = true;
+			}
+			let mut i = 0;
+			inner.jobs.retain(|_| {
+				i += 1;
+				keep[i - 1]
+			});
+		}
+		let p = &self.paths;
+		inner.files.seen = rewrite(
+			&p.seen(),
+			inner.seen.iter().map(|(id, ms)| SeenLine { id: *id, ms: *ms }),
+		)?;
+		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
+		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
+		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
+		Ok(())
+	}
+}
+
+fn addr_of(s: &sc_proto::SessionInfo) -> SessionAddr {
+	SessionAddr {
+		node: s.node.clone(),
+		agent: s.agent.clone(),
+		id: s.id.clone(),
+	}
+}
+
+fn upsert_job(jobs: &mut Vec<JobRecord>, rec: JobRecord) {
+	match jobs.iter_mut().find(|j| j.summary.job == rec.summary.job) {
+		Some(j) => *j = rec,
+		None => jobs.push(rec),
+	}
+}
+
+/// Every parsable line; a torn or foreign line is skipped.
+fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+	let text = match std::fs::read(path) {
+		Ok(b) => b,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+		Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+	};
+	Ok(text
+		.split(|&b| b == b'\n')
+		.filter_map(|l| serde_json::from_slice(l).ok())
+		.collect())
+}
+
+fn open_append(path: &Path) -> Result<File> {
+	OpenOptions::new()
+		.create(true)
+		.append(true)
+		.mode(0o600)
+		.open(path)
+		.with_context(|| format!("opening {}", path.display()))
+}
+
+/// Write `lines` to a temporary file, rename it over `path`, and return an append handle to the result.
+fn rewrite<T: Serialize>(path: &Path, lines: impl Iterator<Item = T>) -> Result<File> {
+	let mut tmp = PathBuf::from(path);
+	tmp.as_mut_os_string().push(".tmp");
+	let mut buf = Vec::new();
+	for l in lines {
+		serde_json::to_writer(&mut buf, &l)?;
+		buf.push(b'\n');
+	}
+	let mut f = OpenOptions::new()
+		.create(true)
+		.write(true)
+		.truncate(true)
+		.mode(0o600)
+		.open(&tmp)
+		.with_context(|| format!("writing {}", tmp.display()))?;
+	f.write_all(&buf)?;
+	f.sync_all()?;
+	std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+	open_append(path)
+}
+
+/// One line, written with a single call so concurrent readers never see half of it.
+fn append<T: Serialize>(f: &mut File, v: &T) -> Result<()> {
+	let mut b = serde_json::to_vec(v)?;
+	b.push(b'\n');
+	f.write_all(&b)?;
+	Ok(())
+}
+
+mod b64 {
+	use serde::{Deserialize, Deserializer, Serializer};
+
+	pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+		s.serialize_str(&hex::encode(v))
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+		hex::decode(String::deserialize(d)?).map_err(serde::de::Error::custom)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sc_proto::{ChatTarget, SessionInfo};
+
+	fn store() -> (tempfile::TempDir, Paths, Store) {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		let s = Store::open(&p).unwrap();
+		(d, p, s)
+	}
+
+	fn rec(created_ms: u64) -> OutboxRecord {
+		OutboxRecord {
+			id: MsgId::random(),
+			to: Dest::Node("b".into()),
+			kind: 2,
+			body: vec![1, 2, 3],
+			created_ms,
+			last_sent_ms: 0,
+			attempts: 0,
+		}
+	}
+
+	fn item(text: &str) -> InboxItem {
+		InboxItem {
+			id: MsgId::random(),
+			from_node: "b".into(),
+			from_session: None,
+			text: text.into(),
+			ts_ms: 1,
+			reply_to: None,
+			read: false,
+			attachments: vec![],
+		}
+	}
+
+	#[test]
+	fn seen_is_durable_and_expires() {
+		let (_d, p, s) = store();
+		let id = MsgId::random();
+		assert!(s.seen_insert(id, now_ms()));
+		assert!(!s.seen_insert(id, now_ms()));
+		drop(s);
+		let old = MsgId::random();
+		let line = serde_json::to_string(&SeenLine {
+			id: old,
+			ms: now_ms() - SEEN_KEEP_MS - 1000,
+		})
+		.unwrap();
+		std::fs::write(
+			p.seen(),
+			format!("{}\n{line}\n{{torn", std::fs::read_to_string(p.seen()).unwrap()),
+		)
+		.unwrap();
+		let s = Store::open(&p).unwrap();
+		assert!(!s.seen_insert(id, now_ms()), "kept across a restart");
+		assert!(s.seen_insert(old, now_ms()), "older than 8 days is forgotten");
+		assert!(
+			std::fs::read_to_string(p.seen()).unwrap().ends_with('\n'),
+			"torn line dropped"
+		);
+	}
+
+	#[test]
+	fn outbox_backoff_ack_and_expiry() {
+		let (_d, p, s) = store();
+		let t = now_ms();
+		let r = rec(t);
+		s.outbox_put(r.clone()).unwrap();
+		assert_eq!(s.outbox_due(t).len(), 1, "never sent is due");
+		let mut at = t;
+		for wait in [5_000, 15_000, 60_000, 300_000, 900_000, 900_000] {
+			s.outbox_sent(r.id, at).unwrap();
+			assert!(s.outbox_due(at + wait - 1).is_empty(), "not before {wait}");
+			assert_eq!(s.outbox_due(at + wait).len(), 1, "due after {wait}");
+			at += wait;
+		}
+		let old = rec(t - 8 * DAY_MS);
+		s.outbox_put(old.clone()).unwrap();
+		assert_eq!(s.outbox_len(), 2);
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert_eq!(
+			s.outbox_due(u64::MAX)[1].attempts,
+			6,
+			"attempts survive a restart; oldest first"
+		);
+		s.compact(7).unwrap();
+		assert_eq!(s.outbox_len(), 1, "older than outbox_days is dropped");
+		s.outbox_ack(r.id).unwrap();
+		drop(s);
+		assert_eq!(Store::open(&p).unwrap().outbox_len(), 0);
+	}
+
+	#[test]
+	fn inbox_matching_and_read_state() {
+		let (_d, p, s) = store();
+		let me = SessionInfo {
+			node: "a".into(),
+			agent: "claude".into(),
+			id: "1234abcd".into(),
+			..Default::default()
+		};
+		let other = SessionInfo {
+			agent: "codex".into(),
+			id: "ffff".into(),
+			..me.clone()
+		};
+		let to_me = item("for claude");
+		let all = item("for all");
+		let t = now_ms();
+		let target = ChatTarget {
+			agent: Some("claude".into()),
+			session: Some("1234".into()),
+			..Default::default()
+		};
+		s.inbox_add(InboxRecord {
+			item: to_me.clone(),
+			target,
+			read_by: vec![],
+			arrived_ms: t,
+		})
+		.unwrap();
+		s.inbox_add(InboxRecord {
+			item: all.clone(),
+			target: ChatTarget::default(),
+			read_by: vec![],
+			arrived_ms: t,
+		})
+		.unwrap();
+		assert_eq!(s.inbox_for(&me, false).len(), 2);
+		assert_eq!(s.inbox_for(&other, false).len(), 1);
+		s.inbox_mark_read(&[to_me.id, all.id], &addr_of(&me)).unwrap();
+		assert!(s.inbox_for(&me, false).is_empty());
+		assert_eq!(s.inbox_for(&other, false).len(), 1, "read state is per session");
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		let got = s.inbox_for(&me, true);
+		assert_eq!(got.len(), 2);
+		assert!(got.iter().all(|i| i.read));
+		assert_eq!(got[0].text, "for claude", "oldest first");
+	}
+
+	#[test]
+	fn compaction_drops_superseded_lines() {
+		let (_d, p, s) = store();
+		let r = rec(now_ms());
+		s.outbox_put(r.clone()).unwrap();
+		for i in 0..50 {
+			s.outbox_sent(r.id, now_ms() + i).unwrap();
+		}
+		for i in 0..5 {
+			let mut j = JobRecord::default();
+			j.summary.job = "j1".into();
+			j.summary.started_ms = 10;
+			j.summary.state = format!("s{i}");
+			s.job_put(j).unwrap();
+		}
+		let mut j2 = JobRecord::default();
+		j2.summary.job = "j2".into();
+		j2.summary.started_ms = 20;
+		s.job_put(j2).unwrap();
+		assert_eq!(std::fs::read_to_string(p.outbox()).unwrap().lines().count(), 51);
+		s.compact(7).unwrap();
+		assert_eq!(std::fs::read_to_string(p.outbox()).unwrap().lines().count(), 1);
+		assert_eq!(std::fs::read_to_string(p.jobs()).unwrap().lines().count(), 2);
+		s.outbox_sent(r.id, now_ms()).unwrap();
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert_eq!(
+			s.outbox_due(u64::MAX)[0].attempts,
+			51,
+			"appends after a compaction still count"
+		);
+		let jobs = s.jobs_recent(10);
+		assert_eq!(jobs.len(), 2);
+		assert_eq!(jobs[0].summary.job, "j2", "newest first");
+		assert_eq!(jobs[1].summary.state, "s4", "last update wins");
+	}
+}

@@ -1,0 +1,1786 @@
+//! The mesh: links (dialed and accepted), the handshake, the routing table, unicast forwarding, flooding,
+//! gossip (`NodeInfo` on change, `Heartbeat` every interval), origin custody with end-to-end acks, and trust.
+//!
+//! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
+
+use anyhow::{Result, anyhow, bail};
+use sc_config::{Config, DialSpec, Paths, Permission};
+use sc_proto::api::{LinkStatus, NodeStatus};
+use sc_proto::codec::{from_cbor, to_cbor};
+use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message, x25519_public};
+use sc_proto::sign::open;
+use sc_proto::{
+	Dest, E2eAck, Envelope, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MsgId,
+	NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, kind, now_ms,
+};
+use sc_store::{OutboxRecord, Store};
+use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
+use snow::StatelessTransportState;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Notify, mpsc, watch};
+use tracing::{debug, info, warn};
+
+/// Most frames waiting on one link.
+pub const QUEUE_FRAMES: usize = 256;
+/// Most bytes waiting on one link.
+pub const QUEUE_BYTES: usize = 16 << 20;
+/// Control frames may overrun the queue limits up to this; a link that cannot drain that much is closed.
+const QUEUE_HARD_BYTES: usize = 4 * QUEUE_BYTES;
+const PING_EVERY: Duration = Duration::from_secs(15);
+const SILENCE_MS: u64 = 45_000;
+const HANDSHAKE: Duration = Duration::from_secs(20);
+const INFO_EVERY: Duration = Duration::from_secs(600);
+/// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
+const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
+const BACKOFF_MIN: Duration = Duration::from_secs(2);
+const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// A link that lasted this long resets the dial backoff.
+const STABLE: Duration = Duration::from_secs(30);
+const COMPACT_EVERY: Duration = Duration::from_secs(3600);
+/// Bodies at least this big are compressed and sealed off the async threads.
+const BLOCKING_SEAL: usize = 64 << 10;
+/// The rate assumed for a metered or relayed path: the slowest compression tier.
+const SLOW_PATH_BPS: f64 = 256e3;
+/// A first hop with a longer round trip is far: see [`plan_rate`].
+const FAR_RTT_MS: u32 = 80;
+/// The rate assumed for a far path not yet measured: the 4-40 MB/s tier.
+const FAR_PATH_BPS: f64 = 40e6;
+/// Room the envelope, seal and frame around a unicast body take (plus the two node names).
+const SEAL_MARGIN: usize = 1024;
+const ALL: [Permission; 5] = [
+	Permission::Message,
+	Permission::Jobs,
+	Permission::Introduce,
+	Permission::Store,
+	Permission::Tunnel,
+];
+
+/// An envelope addressed to this node (or broadcast), already verified, deduplicated and permitted.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+	/// Envelope id.
+	pub id: MsgId,
+	/// Origin node.
+	pub from: String,
+	/// Body kind.
+	pub kind: u16,
+	/// Body bytes (CBOR).
+	pub body: Vec<u8>,
+	/// What the origin may do here (from config or introduction).
+	pub allow: Vec<sc_config::Permission>,
+}
+
+/// Something the daemon may want to react to.
+#[derive(Clone, Debug)]
+pub enum MeshEvent {
+	/// Traffic for this node. `E2eAck`s for this node's outbox are handled inside the mesh and not delivered.
+	Delivery(Delivery),
+	/// A node became reachable.
+	NodeUp(String),
+	/// A node stopped being reachable.
+	NodeDown(String),
+}
+
+/// Handle to the running mesh (cheap to clone).
+#[derive(Clone)]
+pub struct Mesh {
+	inner: Arc<Inner>,
+}
+
+struct Inner {
+	me: String,
+	key: PublicKey,
+	identity: Arc<Identity>,
+	paths: Paths,
+	store: Arc<Store>,
+	events: mpsc::Sender<MeshEvent>,
+	state: Mutex<State>,
+	links_changed: Notify,
+	shutdown: watch::Sender<bool>,
+	local: watch::Receiver<NodeInfo>,
+	heartbeat: watch::Receiver<Heartbeat>,
+	next_id: AtomicU64,
+	prekeys: Mutex<prekeys::Prekeys>,
+	/// Path facts the daemon knows better (metered, relayed), by node.
+	hints: Mutex<BTreeMap<String, PathInfo>>,
+}
+
+struct State {
+	cfg: Arc<Config>,
+	links: BTreeMap<u64, Link>,
+	/// Known nodes heard from (config peers or introduced, keys checked).
+	nodes: BTreeMap<String, Node>,
+	introduced: BTreeMap<String, PublicKey>,
+	/// Shortest paths, used for forwarding.
+	routes: BTreeMap<String, Route>,
+	/// Nodes with a route and a usable prekey: what `reachable`, `hops` and `NodeUp`/`NodeDown` report.
+	reachable: BTreeSet<String>,
+	dials: BTreeMap<String, Dialer>,
+	self_info: NodeInfo,
+	self_norm: Option<NodeInfo>,
+	self_env: Option<Envelope>,
+	self_seq: u64,
+}
+
+struct Link {
+	peer: String,
+	key: PublicKey,
+	/// Name of the node that opened it.
+	dialer: String,
+	since_ms: u64,
+	queue: Arc<Queue>,
+	stats: Arc<link::Stats>,
+}
+
+struct Node {
+	key: PublicKey,
+	info: Option<NodeInfo>,
+	/// The envelope `info` came in, replayed to new neighbours.
+	info_env: Option<Envelope>,
+	info_ts: u64,
+	hb: Option<Heartbeat>,
+	hb_ts: u64,
+	/// From whichever of `info` and `hb` was signed later.
+	links: Vec<String>,
+	links_ts: u64,
+	/// Local clock.
+	last_seen_ms: u64,
+	/// Prekeys from `info` whose signatures verified.
+	prekeys: Vec<PreKey>,
+}
+
+struct Route {
+	next: String,
+	hops: u32,
+}
+
+struct Dialer {
+	gen_: u64,
+	spec: DialSpec,
+	key: PublicKey,
+	stopped: bool,
+	error: Option<String>,
+	since_ms: u64,
+	wake: Arc<Notify>,
+}
+
+/// How a link ended.
+enum End {
+	/// Our identity was refused, or we refused the peer's: stop dialing.
+	Rejected(String),
+	/// Transport or protocol failure: retry with backoff.
+	Failed(String),
+	/// Ended cleanly (or lost the duplicate-link tie).
+	Closed(String),
+}
+
+fn fresh(ts: u64, now: u64) -> bool {
+	ts.saturating_add(MAX_AGE_MS) >= now && ts <= now.saturating_add(MAX_SKEW_MS)
+}
+
+/// What decides whether a `NodeInfo` changed: not timestamps, load, slots or a session's `last_seen_ms`.
+fn normalize(i: &NodeInfo) -> NodeInfo {
+	let mut n = i.clone();
+	n.seq = 0;
+	n.ts_ms = 0;
+	n.load = Default::default();
+	n.slots = Default::default();
+	for s in &mut n.sessions {
+		s.last_seen_ms = 0;
+	}
+	n
+}
+
+/// What a link has measured, as a `PathInfo` for its peer and the nodes routed through it.
+fn path_of(s: &link::Stats) -> PathInfo {
+	PathInfo {
+		rtt_ms: s.rtt(),
+		rate_kib_s: s.rate().map(|r| (r / 1024.0) as u64),
+		..Default::default()
+	}
+}
+
+/// The path rate compression plans for: the slowest tier on a metered or relayed path; on a remote one or a first
+/// hop slower to answer than `FAR_RTT_MS`, the measured rate, or the 4-40 MB/s tier until there is one; otherwise
+/// the measured rate (`None`: lz4).
+fn plan_rate(measured: Option<f64>, rtt_ms: Option<u32>, hint: Option<&PathInfo>) -> Option<f64> {
+	if hint.is_some_and(|h| h.metered || h.kind == "relayed") {
+		return Some(SLOW_PATH_BPS);
+	}
+	let far = rtt_ms.is_some_and(|r| r > FAR_RTT_MS) || hint.is_some_and(|h| h.kind == "remote");
+	measured.or(far.then_some(FAR_PATH_BPS))
+}
+
+/// A name from the wire, safe to log.
+fn shown(name: &str) -> &str {
+	if sc_config::is_name(name) && name.len() <= 64 {
+		name
+	} else {
+		"<invalid name>"
+	}
+}
+
+/// Free text from the wire, safe to log.
+fn clip(s: &str) -> String {
+	s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+impl State {
+	fn key_of(&self, name: &str) -> Option<PublicKey> {
+		self.cfg
+			.peer(name)
+			.map(|p| p.key)
+			.or_else(|| self.introduced.get(name).copied())
+	}
+
+	fn allow_of(&self, name: &str) -> Vec<Permission> {
+		match self.cfg.peer(name) {
+			Some(p) => p.allow.clone(),
+			None if self.introduced.contains_key(name) => self.cfg.policy.introduced_allow.clone(),
+			None => Vec::new(),
+		}
+	}
+
+	fn link_to(&self, peer: &str) -> Option<&Link> {
+		self.links.values().find(|l| l.peer == peer)
+	}
+
+	fn link_names(&self) -> Vec<String> {
+		let set: BTreeSet<&String> = self.links.values().map(|l| &l.peer).collect();
+		set.into_iter().cloned().collect()
+	}
+
+	fn offline_ms(&self) -> u64 {
+		self.cfg.mesh.offline_s.saturating_mul(1000)
+	}
+
+	fn online(&self, n: &Node, now: u64) -> bool {
+		now.saturating_sub(n.last_seen_ms) < self.offline_ms()
+	}
+
+	/// The link of the first hop toward `to`.
+	fn first_hop(&self, to: &str) -> Option<&Link> {
+		self.link_to(&self.routes.get(to)?.next)
+	}
+
+	fn queue_for(&self, to: &str) -> Option<Arc<Queue>> {
+		self.first_hop(to).map(|l| l.queue.clone())
+	}
+
+	/// `to`'s newest prekey that is not too old to use.
+	fn prekey_of(&self, to: &str, now: u64) -> Option<PreKey> {
+		let n = self.nodes.get(to)?;
+		n.prekeys
+			.iter()
+			.filter(|p| p.created_ms.saturating_add(PREKEY_MAX_AGE_MS) >= now && p.created_ms <= now + MAX_SKEW_MS)
+			.max_by_key(|p| p.created_ms)
+			.cloned()
+	}
+
+	/// Shortest paths over live links: ours, and those of online nodes (BFS, neighbours in name order).
+	fn recompute(&mut self, me: &str) -> Vec<MeshEvent> {
+		let now = now_ms();
+		let mut routes: BTreeMap<String, Route> = BTreeMap::new();
+		let mut queue = VecDeque::new();
+		for n in self.link_names() {
+			routes.insert(
+				n.clone(),
+				Route {
+					next: n.clone(),
+					hops: 1,
+				},
+			);
+			queue.push_back(n);
+		}
+		while let Some(x) = queue.pop_front() {
+			let Some(node) = self.nodes.get(&x).filter(|n| self.online(n, now)) else {
+				continue;
+			};
+			let (next, hops) = match routes.get(&x) {
+				Some(r) => (r.next.clone(), r.hops + 1),
+				None => continue,
+			};
+			let ys: BTreeSet<&String> = node.links.iter().collect();
+			for y in ys {
+				if y != me && !routes.contains_key(y) && self.key_of(y).is_some() {
+					routes.insert(
+						y.clone(),
+						Route {
+							next: next.clone(),
+							hops,
+						},
+					);
+					queue.push_back(y.clone());
+				}
+			}
+		}
+		self.routes = routes;
+		// A node counts as reachable only once something can be sealed to it.
+		let reachable: BTreeSet<String> = self
+			.routes
+			.keys()
+			.filter(|n| self.prekey_of(n, now).is_some())
+			.cloned()
+			.collect();
+		let mut ev: Vec<MeshEvent> = reachable
+			.difference(&self.reachable)
+			.map(|n| MeshEvent::NodeUp(n.clone()))
+			.collect();
+		ev.extend(
+			self.reachable
+				.difference(&reachable)
+				.map(|n| MeshEvent::NodeDown(n.clone())),
+		);
+		self.reachable = reachable;
+		ev
+	}
+
+	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
+	/// introduced introducer counts when the policy allows it), forget nodes no longer known, close their links.
+	fn recompute_trust(&mut self, me: &str) {
+		let mut intro: BTreeMap<String, PublicKey> = BTreeMap::new();
+		loop {
+			let mut added = false;
+			for (name, node) in &self.nodes {
+				let (known, may) = match self.cfg.peer(name) {
+					Some(p) => (Some(p.key), p.may(Permission::Introduce)),
+					None => (
+						intro.get(name).copied(),
+						self.cfg.policy.introduced_allow.contains(&Permission::Introduce),
+					),
+				};
+				let Some(info) = node.info.as_ref().filter(|_| may && known == Some(node.key)) else {
+					continue;
+				};
+				for p in &info.peers {
+					if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
+						continue;
+					}
+					if let (false, Ok(k)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
+						intro.insert(p.name.clone(), k);
+						added = true;
+					}
+				}
+			}
+			if !added {
+				break;
+			}
+		}
+		self.introduced = intro;
+		let gone: Vec<String> = self
+			.nodes
+			.iter()
+			.filter(|(n, e)| self.key_of(n) != Some(e.key))
+			.map(|(n, _)| n.clone())
+			.collect();
+		for n in gone {
+			self.nodes.remove(&n);
+		}
+		for l in self.links.values() {
+			if self.key_of(&l.peer) != Some(l.key) {
+				l.queue.close("auth");
+			}
+		}
+	}
+}
+
+/// Traffic class on a link's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+	/// Never dropped.
+	Control,
+	/// Oldest dropped first when the queue is full.
+	Gossip,
+	/// The sender waits for room.
+	Bulk,
+}
+
+fn class_of(k: u16) -> Class {
+	match k {
+		kind::NODE_INFO | kind::HEARTBEAT => Class::Gossip,
+		kind::CHAT | kind::CHAT_RECEIPT | kind::E2E_ACK | kind::NOTICE | kind::PRESENCE_TOUCH => Class::Control,
+		_ => Class::Bulk,
+	}
+}
+
+/// One frame's CBOR, as queued; the writer encrypts it.
+fn encode(f: &Frame) -> Result<Vec<u8>> {
+	let b = to_cbor(f)?;
+	if b.len() > MAX_FRAME {
+		bail!("frame of {} bytes is over the limit", b.len())
+	}
+	Ok(b)
+}
+
+/// A link's bounded send queue (DESIGN.md, Routing).
+struct Queue {
+	st: Mutex<QState>,
+	ready: Notify,
+	space: Notify,
+	closed: watch::Sender<Option<String>>,
+}
+
+#[derive(Default)]
+struct QState {
+	items: VecDeque<(Vec<u8>, Class)>,
+	bytes: usize,
+	closed: bool,
+}
+
+impl Queue {
+	fn new() -> Arc<Self> {
+		Arc::new(Self {
+			st: Mutex::default(),
+			ready: Notify::new(),
+			space: Notify::new(),
+			closed: watch::channel(None).0,
+		})
+	}
+
+	fn lock(&self) -> MutexGuard<'_, QState> {
+		self.st.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Queue without waiting; hands a bulk frame back when it has to wait for room.
+	fn try_push(&self, b: Vec<u8>, class: Class) -> Result<Option<Vec<u8>>> {
+		let mut st = self.lock();
+		if st.closed {
+			bail!("link closed")
+		}
+		if st.items.len() >= QUEUE_FRAMES || st.bytes + b.len() > QUEUE_BYTES {
+			match class {
+				Class::Bulk => return Ok(Some(b)),
+				Class::Gossip => match st.items.iter().position(|(_, c)| *c == Class::Gossip) {
+					Some(i) => {
+						let old = st.items.remove(i).map_or(0, |(o, _)| o.len());
+						st.bytes -= old;
+					}
+					// Nothing older to drop: the new one is the oldest gossip.
+					None => return Ok(None),
+				},
+				Class::Control if st.bytes + b.len() > QUEUE_HARD_BYTES => {
+					drop(st);
+					self.close("send queue overflow");
+					bail!("send queue overflow")
+				}
+				Class::Control => {}
+			}
+		}
+		st.bytes += b.len();
+		st.items.push_back((b, class));
+		drop(st);
+		self.ready.notify_one();
+		Ok(None)
+	}
+
+	fn push_frame(&self, f: &Frame, class: Class) -> Result<()> {
+		self.try_push(encode(f)?, class).map(drop)
+	}
+
+	/// Queue, waiting for room when a bulk frame finds the queue full.
+	async fn push(&self, mut b: Vec<u8>, class: Class) -> Result<()> {
+		loop {
+			let space = self.space.notified();
+			tokio::pin!(space);
+			space.as_mut().enable();
+			match self.try_push(b, class)? {
+				None => return Ok(()),
+				Some(back) => b = back,
+			}
+			space.await;
+		}
+	}
+
+	async fn pop(&self) -> Option<Vec<u8>> {
+		loop {
+			{
+				let mut st = self.lock();
+				if let Some((b, _)) = st.items.pop_front() {
+					st.bytes -= b.len();
+					drop(st);
+					self.space.notify_waiters();
+					return Some(b);
+				}
+				if st.closed {
+					return None;
+				}
+			}
+			self.ready.notified().await;
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.lock().items.is_empty()
+	}
+
+	/// Stop taking frames; the writer sends what is queued, then `Close { reason }`.
+	fn close(&self, reason: &str) {
+		let mut st = self.lock();
+		if !st.closed {
+			st.closed = true;
+			if let Ok(b) = encode(&Frame::Close { reason: reason.into() }) {
+				st.bytes += b.len();
+				st.items.push_back((b, Class::Control));
+			}
+		}
+		drop(st);
+		self.ready.notify_one();
+		self.space.notify_waiters();
+		self.closed.send_if_modified(|v| {
+			let first = v.is_none();
+			if first {
+				*v = Some(reason.into());
+			}
+			first
+		});
+	}
+}
+
+/// Encrypt and write queued frames, measuring throughput over time spent writing (at least 64 KiB or 100 ms
+/// per sample). Only a sample with frames waiting after every write counts: an idle link's writes just fill the
+/// socket buffer and say nothing about the path.
+async fn write_loop(
+	q: Arc<Queue>,
+	mut w: BoxWrite,
+	noise: Arc<StatelessTransportState>,
+	mut nonce: u64,
+	stats: Arc<link::Stats>,
+) {
+	let (mut bytes, mut busy, mut backed) = (0usize, Duration::ZERO, true);
+	while let Some(b) = q.pop().await {
+		let Ok(wire) = link::seal_frame(&noise, &mut nonce, &b) else {
+			q.close("encryption failed");
+			return;
+		};
+		let t = Instant::now();
+		if w.write_all(&wire).await.is_err() || (q.is_empty() && w.flush().await.is_err()) {
+			q.close("write failed");
+			return;
+		}
+		(bytes, busy, backed) = (bytes + wire.len(), busy + t.elapsed(), backed && !q.is_empty());
+		if (bytes >= 64 << 10 && busy >= Duration::from_millis(1)) || busy >= Duration::from_millis(100) {
+			if backed {
+				stats.note_rate(bytes as f64 / busy.as_secs_f64());
+			}
+			(bytes, busy, backed) = (0, Duration::ZERO, true);
+		}
+	}
+	let _ = w.flush().await;
+	let _ = w.shutdown().await;
+}
+
+/// Ping at once (for a first round-trip time), then every `PING_EVERY`; drop a link silent for `SILENCE_MS`.
+async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>) {
+	loop {
+		// Pings carry their send time; the `Pong` echo gives the round trip.
+		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Control).is_err() {
+			return;
+		}
+		tokio::time::sleep(PING_EVERY).await;
+		// A reader blocked on a full queue elsewhere is not hearing its peer; that is not the peer's silence.
+		if !busy.load(Ordering::Relaxed) && now_ms().saturating_sub(last_rx.load(Ordering::Relaxed)) > SILENCE_MS {
+			q.close("silent");
+			return;
+		}
+	}
+}
+
+async fn stopped(rx: &mut watch::Receiver<bool>) {
+	let _ = rx.wait_for(|v| *v).await;
+}
+
+async fn closed_reason(rx: &mut watch::Receiver<Option<String>>) -> String {
+	rx.wait_for(Option::is_some)
+		.await
+		.map(|v| v.clone().unwrap_or_default())
+		.unwrap_or_default()
+}
+
+enum HsError {
+	Rejected(String),
+	Failed(String),
+}
+
+fn failed(e: impl std::fmt::Display) -> HsError {
+	HsError::Failed(e.to_string())
+}
+
+/// A completed handshake: the peer, the link cipher, and Noise messages already sent and received on it.
+struct Secured {
+	peer: String,
+	key: PublicKey,
+	noise: StatelessTransportState,
+	sent: u64,
+	received: u64,
+}
+
+impl Mesh {
+	/// Start dialing configured peers, gossiping `local` (re-broadcast whenever it changes, `Heartbeat` from
+	/// `heartbeat` every `mesh.gossip_s`), and re-sending the outbox. Returns the handle and the event stream.
+	///
+	/// The mesh owns `links`, `seq`, `ts_ms`, `name` and `key` of the gossiped `NodeInfo` and `seq`/`links` of the
+	/// `Heartbeat`; everything else comes from the daemon.
+	pub fn start(
+		cfg: Arc<Config>,
+		paths: Paths,
+		identity: Arc<Identity>,
+		store: Arc<Store>,
+		local: watch::Receiver<NodeInfo>,
+		heartbeat: watch::Receiver<Heartbeat>,
+	) -> (Self, mpsc::Receiver<MeshEvent>) {
+		let (tx, rx) = mpsc::channel(1024);
+		let me = identity.name.clone();
+		let mut prekeys = prekeys::Prekeys::open(paths.prekeys(), &identity).unwrap_or_else(|e| {
+			warn!("cannot read the prekeys folder ({e}); sealed messages to this node cannot be opened");
+			prekeys::Prekeys::empty(paths.prekeys())
+		});
+		if let Err(e) = prekeys.maintain(&identity, now_ms()) {
+			warn!("cannot make a prekey: {e}");
+		}
+		let state = State {
+			cfg,
+			links: BTreeMap::new(),
+			nodes: BTreeMap::new(),
+			introduced: BTreeMap::new(),
+			routes: BTreeMap::new(),
+			reachable: BTreeSet::new(),
+			dials: BTreeMap::new(),
+			self_info: NodeInfo {
+				name: me.clone(),
+				key: identity.public().0.to_vec(),
+				..Default::default()
+			},
+			self_norm: None,
+			self_env: None,
+			self_seq: 0,
+		};
+		let mesh = Self {
+			inner: Arc::new(Inner {
+				me,
+				key: identity.public(),
+				identity,
+				paths,
+				store,
+				events: tx,
+				state: Mutex::new(state),
+				links_changed: Notify::new(),
+				shutdown: watch::channel(false).0,
+				local: local.clone(),
+				heartbeat,
+				next_id: AtomicU64::new(1),
+				prekeys: Mutex::new(prekeys),
+				hints: Mutex::default(),
+			}),
+		};
+		mesh.sync_dialers(&mut mesh.st());
+		tokio::spawn(mesh.clone().gossip_loop(local));
+		tokio::spawn(mesh.clone().housekeeping());
+		(mesh, rx)
+	}
+
+	fn st(&self) -> MutexGuard<'_, State> {
+		self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	fn me(&self) -> &str {
+		&self.inner.me
+	}
+
+	/// Send a body. A unicast is compressed and sealed end to end to the destination's newest prekey; a broadcast
+	/// is only signed. With `custody`, the envelope is kept in the outbox and re-sent (re-sealed, re-stamped and
+	/// re-signed) until the destination's `E2eAck`; use it for chat and job control, not for bulk data or gossip.
+	/// A unicast to this node's own name is delivered locally as a `Delivery`; a broadcast is not.
+	/// A unicast without custody fails when there is no route or no prekey yet; a broadcast ignores `custody`.
+	pub async fn send(&self, to: Dest, kind: u16, body: Vec<u8>, custody: bool) -> Result<MsgId> {
+		let id = MsgId::random();
+		if to == Dest::Node(self.me().into()) {
+			let d = Delivery {
+				id,
+				from: self.me().into(),
+				kind,
+				body,
+				allow: ALL.to_vec(),
+			};
+			self.inner
+				.events
+				.send(MeshEvent::Delivery(d))
+				.await
+				.map_err(|_| anyhow!("the mesh has stopped"))?;
+			return Ok(id);
+		}
+		match &to {
+			Dest::Broadcast => {
+				let env = self.inner.identity.reseal(id, to.clone(), kind, body)?;
+				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind))
+					.await;
+			}
+			// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
+			Dest::Node(n) if body.len() + SEAL_MARGIN + n.len() + self.me().len() > MAX_FRAME => {
+				bail!("a body of {} bytes is over the limit", body.len())
+			}
+			Dest::Node(n) if custody => {
+				let now = now_ms();
+				let rec = OutboxRecord {
+					id,
+					to: to.clone(),
+					kind,
+					body,
+					created_ms: now,
+					last_sent_ms: 0,
+					attempts: 0,
+				};
+				self.inner.store.outbox_put(rec.clone())?;
+				if let Ok((b, q)) = self.sealed(n, id, rec.kind, rec.body).await
+					&& q.push(b, Class::Control).await.is_ok()
+				{
+					self.inner.store.outbox_sent(id, now)?;
+				}
+			}
+			Dest::Node(n) => {
+				let (b, q) = self.sealed(n, id, kind, body).await?;
+				q.push(b, class_of(kind)).await?;
+			}
+		}
+		Ok(id)
+	}
+
+	/// The sealed, signed envelope for `to` (as queued) and the first hop's queue. Compression follows
+	/// `mesh.compression` and [`plan_rate`].
+	async fn sealed(&self, to: &str, id: MsgId, kind: u16, body: Vec<u8>) -> Result<(Vec<u8>, Arc<Queue>)> {
+		let (q, rate, rtt, prekey, mode) = {
+			let st = self.st();
+			let l = st.first_hop(to).ok_or_else(|| anyhow!("no route to {to}"))?;
+			let pk = st
+				.prekey_of(to, now_ms())
+				.ok_or_else(|| anyhow!("no prekey for {to} yet"))?;
+			let (rate, rtt) = (l.stats.rate(), l.stats.rtt());
+			(l.queue.clone(), rate, rtt, pk, st.cfg.mesh.compression.clone())
+		};
+		let rate = plan_rate(
+			rate,
+			rtt,
+			self.inner.hints.lock().unwrap_or_else(|e| e.into_inner()).get(to),
+		);
+		let (identity, me, to) = (self.inner.identity.clone(), self.me().to_string(), to.to_string());
+		let big = body.len() >= BLOCKING_SEAL;
+		let work = move || -> Result<Vec<u8>> {
+			let codec = sc_proto::compress::choose(&mode, &body, rate);
+			let sealed = sc_proto::crypto::seal(&prekey, id, &me, &to, kind, &body, codec)?;
+			encode(&Frame::Envelope(identity.reseal(
+				id,
+				Dest::Node(to),
+				kind::SEALED,
+				sealed,
+			)?))
+		};
+		let b = if big {
+			tokio::task::spawn_blocking(work).await??
+		} else {
+			work()?
+		};
+		Ok((b, q))
+	}
+
+	/// Take an incoming link (from `shared-compute link` through the local API). `claimed` is the peer name the
+	/// transport says it is; the handshake decides.
+	pub fn accept(&self, conn: Conn, claimed: String) {
+		let m = self.clone();
+		tokio::spawn(async move {
+			let claimed = (!claimed.is_empty()).then_some(claimed);
+			m.run_link(conn, claimed, false).await;
+		});
+	}
+
+	/// Use a byte stream this side opened to `peer` (a transport made outside the mesh's own dialer, tests).
+	/// It counts as dialed by this node for the one-link-per-pair rule; a refused identity stops dialing `peer`.
+	pub fn attach_dialed(&self, conn: Conn, peer: String) {
+		let m = self.clone();
+		tokio::spawn(async move {
+			if let End::Rejected(why) = m.run_link(conn, Some(peer.clone()), true).await
+				&& let Some(d) = m.st().dials.get_mut(&peer)
+			{
+				d.stopped = true;
+				d.error = Some(why);
+			}
+		});
+	}
+
+	/// Every known node, this one included (hops 0), with online state and what it may do here.
+	pub fn nodes(&self) -> Vec<NodeStatus> {
+		let hb = self.inner.heartbeat.borrow().clone();
+		let st = self.st();
+		let now = now_ms();
+		let mut me = st.self_info.clone();
+		if hb != Heartbeat::default() {
+			me.load = hb.load;
+			me.slots = hb.slots;
+		}
+		me.links = st.link_names();
+		let mut out = vec![NodeStatus {
+			info: me,
+			online: true,
+			hops: Some(0),
+			last_seen_ms: now,
+			allow: ALL.iter().map(Permission::to_string).collect(),
+			path: None,
+		}];
+		for name in self.known_names(&st) {
+			let Some(key) = st.key_of(&name) else { continue };
+			let node = st.nodes.get(&name);
+			let mut info = node.and_then(|n| n.info.clone()).unwrap_or_else(|| NodeInfo {
+				name: name.clone(),
+				key: key.0.to_vec(),
+				..Default::default()
+			});
+			if let Some(n) = node {
+				if let Some(hb) = n.hb.as_ref().filter(|_| n.hb_ts >= n.info_ts) {
+					info.load = hb.load.clone();
+					info.slots = hb.slots.clone();
+				}
+				info.links = n.links.clone();
+			}
+			out.push(NodeStatus {
+				info,
+				online: node.is_some_and(|n| st.online(n, now)),
+				hops: st
+					.routes
+					.get(&name)
+					.filter(|_| st.reachable.contains(&name))
+					.map(|r| r.hops),
+				last_seen_ms: node.map_or(0, |n| n.last_seen_ms),
+				allow: st.allow_of(&name).iter().map(Permission::to_string).collect(),
+				path: st
+					.first_hop(&name)
+					.filter(|_| st.reachable.contains(&name))
+					.map(|l| path_of(&l.stats)),
+			});
+		}
+		out
+	}
+
+	/// Shortest round trip (ms) and backed-up throughput (KiB/s) of every live link.
+	pub fn link_stats(&self) -> Vec<(String, Option<u32>, Option<u64>)> {
+		let st = self.st();
+		let mut v: Vec<_> = st
+			.links
+			.values()
+			.map(|l| {
+				let p = path_of(&l.stats);
+				(l.peer.clone(), p.rtt_ms, p.rate_kib_s)
+			})
+			.collect();
+		v.sort();
+		v
+	}
+
+	/// Path facts the daemon classified (by node). A `metered` or `relayed` path gets the slowest compression
+	/// tier whatever its measured rate; a `remote` one at most the 4-40 MB/s tier until measured.
+	pub fn set_path_hints(&self, hints: BTreeMap<String, PathInfo>) {
+		*self.inner.hints.lock().unwrap_or_else(|e| e.into_inner()) = hints;
+	}
+
+	/// Every known node's latest presence (from its heartbeat) and whether it is online; this node first.
+	pub fn presence(&self) -> Vec<(String, Presence, bool)> {
+		let mine = self.inner.heartbeat.borrow().presence.clone();
+		let st = self.st();
+		let now = now_ms();
+		let mut out = vec![(self.me().to_string(), mine, true)];
+		for name in self.known_names(&st) {
+			let node = st.nodes.get(&name);
+			let p = node
+				.and_then(|n| n.hb.as_ref())
+				.map(|h| h.presence.clone())
+				.unwrap_or_default();
+			out.push((name, p, node.is_some_and(|n| st.online(n, now))));
+		}
+		out
+	}
+
+	/// Every other known node's uplink (`metered` included) from its latest heartbeat, default until one arrives.
+	pub fn net_info(&self) -> Vec<(String, NetInfo)> {
+		let st = self.st();
+		self.known_names(&st)
+			.into_iter()
+			.map(|name| {
+				let net = st.nodes.get(&name).and_then(|n| n.hb.as_ref()).map(|h| h.net.clone());
+				(name, net.unwrap_or_default())
+			})
+			.collect()
+	}
+
+	fn known_names(&self, st: &State) -> BTreeSet<String> {
+		st.cfg
+			.peers
+			.iter()
+			.map(|p| p.name.clone())
+			.chain(st.introduced.keys().cloned())
+			.collect()
+	}
+
+	/// Whether `node` is reachable now: a route exists and its prekey is known, so a unicast can be sealed to it.
+	pub fn reachable(&self, node: &str) -> bool {
+		node == self.me() || self.st().reachable.contains(node)
+	}
+
+	/// Live links and configured peers without one.
+	pub fn links(&self) -> (Vec<LinkStatus>, Vec<LinkStatus>) {
+		let st = self.st();
+		let mut up: Vec<LinkStatus> = st
+			.links
+			.values()
+			.map(|l| LinkStatus {
+				peer: l.peer.clone(),
+				direction: if l.dialer == self.me() { "dialed" } else { "accepted" }.into(),
+				since_ms: l.since_ms,
+				error: None,
+				stopped: false,
+			})
+			.collect();
+		up.sort_by(|a, b| a.peer.cmp(&b.peer));
+		let down = st
+			.cfg
+			.peers
+			.iter()
+			.filter(|p| st.link_to(&p.name).is_none())
+			.map(|p| {
+				let d = st.dials.get(&p.name);
+				LinkStatus {
+					peer: p.name.clone(),
+					direction: if p.dial.is_some() { "dialed" } else { "" }.into(),
+					since_ms: d.map_or(0, |d| d.since_ms),
+					error: d.and_then(|d| d.error.clone()),
+					stopped: d.is_some_and(|d| d.stopped),
+				}
+			})
+			.collect();
+		(up, down)
+	}
+
+	/// Dial a peer again after an authentication failure stopped it.
+	pub fn retry(&self, peer: &str) {
+		if let Some(d) = self.st().dials.get_mut(peer) {
+			d.stopped = false;
+			d.error = None;
+			d.wake.notify_one();
+		}
+	}
+
+	/// Apply a re-read config (peers, policy) without dropping links that are still allowed.
+	pub fn reload(&self, cfg: Arc<Config>) {
+		let events = {
+			let mut st = self.st();
+			st.cfg = cfg;
+			st.recompute_trust(self.me());
+			self.sync_dialers(&mut st);
+			st.recompute(self.me())
+		};
+		let m = self.clone();
+		tokio::spawn(async move { m.emit(events).await });
+	}
+
+	/// Close every link cleanly.
+	pub async fn shutdown(&self) {
+		self.inner.shutdown.send_replace(true);
+		let qs: Vec<Arc<Queue>> = self.st().links.values().map(|l| l.queue.clone()).collect();
+		for q in qs {
+			q.close("shutdown");
+		}
+		let _ = tokio::time::timeout(Duration::from_secs(3), async {
+			while !self.st().links.is_empty() {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await;
+	}
+
+	/// Make the dial loops match the config: start new ones, re-arm changed ones, let removed ones end.
+	fn sync_dialers(&self, st: &mut State) {
+		let wanted: BTreeMap<String, (DialSpec, PublicKey)> = st
+			.cfg
+			.peers
+			.iter()
+			.filter_map(|p| p.dial.clone().map(|d| (p.name.clone(), (d, p.key))))
+			.collect();
+		st.dials.retain(|name, d| {
+			let keep = wanted.contains_key(name);
+			if !keep {
+				d.wake.notify_one();
+			}
+			keep
+		});
+		for (name, (spec, key)) in wanted {
+			match st.dials.get_mut(&name) {
+				Some(d) if d.spec == spec && d.key == key => {}
+				Some(d) => {
+					(d.spec, d.key, d.stopped, d.error) = (spec, key, false, None);
+					d.wake.notify_one();
+				}
+				None => {
+					let gen_ = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+					let d = Dialer {
+						gen_,
+						spec,
+						key,
+						stopped: false,
+						error: None,
+						since_ms: now_ms(),
+						wake: Arc::new(Notify::new()),
+					};
+					st.dials.insert(name.clone(), d);
+					tokio::spawn(self.clone().dial_loop(name, gen_));
+				}
+			}
+		}
+	}
+
+	async fn dial_loop(self, name: String, gen_: u64) {
+		let mut shutdown = self.inner.shutdown.subscribe();
+		let mut backoff = Backoff::new(BACKOFF_MIN, BACKOFF_MAX);
+		let config_dir = self.inner.paths.config_dir.display().to_string();
+		loop {
+			if *shutdown.borrow() {
+				return;
+			}
+			let (spec, wake, idle) = {
+				let st = self.st();
+				let Some(d) = st.dials.get(&name).filter(|d| d.gen_ == gen_) else {
+					return;
+				};
+				(d.spec.clone(), d.wake.clone(), d.stopped || st.link_to(&name).is_some())
+			};
+			if idle {
+				tokio::select! {
+					_ = wake.notified() => {}
+					_ = tokio::time::sleep(Duration::from_secs(5)) => {}
+					_ = stopped(&mut shutdown) => return,
+				}
+				continue;
+			}
+			let vars = [
+				("self", self.me()),
+				("peer", name.as_str()),
+				("config", config_dir.as_str()),
+			];
+			let end = match sc_transport::dial(&spec, &vars).await {
+				Err(DialError::Auth(m)) => End::Rejected(m),
+				Err(e) => End::Failed(e.to_string()),
+				Ok(conn) => {
+					let t = Instant::now();
+					let end = self.run_link(conn, Some(name.clone()), true).await;
+					if t.elapsed() >= STABLE {
+						backoff.reset();
+					}
+					end
+				}
+			};
+			{
+				let mut st = self.st();
+				let Some(d) = st.dials.get_mut(&name).filter(|d| d.gen_ == gen_) else {
+					return;
+				};
+				d.since_ms = now_ms();
+				match &end {
+					End::Rejected(m) => {
+						warn!(peer = %name, "authentication refused ({m}); not dialing again until the config changes or a retry");
+						(d.stopped, d.error) = (true, Some(format!("authentication refused: {m}")));
+					}
+					End::Failed(m) => {
+						debug!(peer = %name, "dial failed: {m}");
+						d.error = Some(m.clone());
+					}
+					End::Closed(m) => d.error = (m != "duplicate").then(|| m.clone()),
+				}
+			}
+			if matches!(end, End::Rejected(_)) {
+				continue;
+			}
+			tokio::select! {
+				_ = tokio::time::sleep(backoff.next_delay()) => {}
+				_ = wake.notified() => {}
+				_ = stopped(&mut shutdown) => return,
+			}
+		}
+	}
+
+	/// Noise `XX` (the dialer initiates). Each side's identity message carries a [`LinkHello`] binding its Noise
+	/// static key to its identity; the responder's first transport frame is its verdict (`Ping` or `Close`).
+	async fn handshake(
+		&self,
+		r: &mut BoxRead,
+		w: &mut BoxWrite,
+		expect: Option<&str>,
+		initiator: bool,
+	) -> Result<Secured, HsError> {
+		let secret = self.inner.identity.noise_static();
+		let public = x25519_public(&secret).map_err(failed)?;
+		let params = NOISE_PARAMS.parse().map_err(failed)?;
+		let b = snow::Builder::new(params).prologue(NOISE_PROLOGUE).map_err(failed)?;
+		let b = b.local_private_key(&secret).map_err(failed)?;
+		let mut hs = if initiator {
+			b.build_initiator()
+		} else {
+			b.build_responder()
+		}
+		.map_err(failed)?;
+		let mut buf = vec![0u8; link::NOISE_MSG];
+		let mut out = vec![0u8; link::NOISE_MSG];
+		if initiator {
+			// -> e
+			let n = hs.write_message(&[], &mut out).map_err(failed)?;
+			link::write_hs(w, &out[..n]).await.map_err(failed)?;
+			// <- e, ee, s, es, the responder's LinkHello
+			let h = hs.get_handshake_hash().to_vec();
+			let msg = link::read_hs(r).await.map_err(failed)?;
+			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
+			// A refused responder learns nothing about us: we just hang up.
+			let (peer, key) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, expect)?;
+			// -> s, se, our LinkHello
+			let h = hs.get_handshake_hash().to_vec();
+			let n = hs
+				.write_message(&self.link_hello(&public, &h)?, &mut out)
+				.map_err(failed)?;
+			// A responder that refused us may already be gone; its `Close` is still there to read.
+			let _ = link::write_hs(w, &out[..n]).await;
+			let noise = hs.into_stateless_transport_mode().map_err(failed)?;
+			// The responder's first frame is its verdict: `Close` or a `Ping`.
+			let mut received = 0;
+			match link::read_sealed(r, &noise, &mut received).await {
+				Ok(Some(Frame::Close { reason })) if reason == "auth" => {
+					Err(HsError::Rejected("refused by the peer".into()))
+				}
+				Ok(Some(Frame::Close { reason })) => Err(failed(format!("closed by the peer: {}", clip(&reason)))),
+				Ok(Some(_)) => Ok(Secured {
+					peer,
+					key,
+					noise,
+					sent: 0,
+					received,
+				}),
+				Ok(None) => Err(failed("closed during the handshake")),
+				Err(e) => Err(failed(e)),
+			}
+		} else {
+			// <- e
+			let msg = link::read_hs(r).await.map_err(failed)?;
+			hs.read_message(&msg, &mut buf).map_err(failed)?;
+			// -> e, ee, s, es, our LinkHello
+			let h = hs.get_handshake_hash().to_vec();
+			let n = hs
+				.write_message(&self.link_hello(&public, &h)?, &mut out)
+				.map_err(failed)?;
+			link::write_hs(w, &out[..n]).await.map_err(failed)?;
+			// <- s, se, the initiator's LinkHello
+			let h = hs.get_handshake_hash().to_vec();
+			let msg = link::read_hs(r).await.map_err(failed)?;
+			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
+			let checked = self.check_hello(&buf[..n], hs.get_remote_static(), &h, expect);
+			let noise = hs.into_stateless_transport_mode().map_err(failed)?;
+			let mut sent = 0;
+			let verdict = if checked.is_ok() {
+				Frame::Ping(0)
+			} else {
+				Frame::Close { reason: "auth".into() }
+			};
+			let wire = encode(&verdict)
+				.and_then(|b| link::seal_frame(&noise, &mut sent, &b))
+				.map_err(failed)?;
+			let wrote = w.write_all(&wire).await.and(w.flush().await);
+			let (peer, key) = checked?;
+			wrote.map_err(failed)?;
+			Ok(Secured {
+				peer,
+				key,
+				noise,
+				sent,
+				received: 0,
+			})
+		}
+	}
+
+	/// This side's handshake payload: `Hello` and the identity signature over the Noise static key and hash `h`.
+	fn link_hello(&self, noise_static: &[u8; 32], h: &[u8]) -> Result<Vec<u8>, HsError> {
+		let hello = Hello {
+			proto: PROTO,
+			name: self.me().into(),
+			key: self.inner.key.0,
+			nonce: [0; 32],
+			features: Vec::new(),
+			software: SOFTWARE.into(),
+		};
+		let sig = self.inner.identity.sign(&noise_bind_message(noise_static, h));
+		to_cbor(&LinkHello { hello, sig }).map_err(failed)
+	}
+
+	/// Check the peer's handshake payload: the identity key signed this handshake's Noise static key, and that
+	/// identity is a known node under the name it gives (and the name the transport claimed).
+	fn check_hello(
+		&self,
+		payload: &[u8],
+		remote_static: Option<&[u8]>,
+		h: &[u8],
+		expect: Option<&str>,
+	) -> Result<(String, PublicKey), HsError> {
+		let lh: LinkHello = from_cbor(payload).map_err(|_| failed("undecodable handshake payload"))?;
+		let rs = remote_static.ok_or_else(|| failed("no Noise static key"))?;
+		if lh.hello.proto != PROTO {
+			return Err(failed(format!("protocol {} is not {PROTO}", lh.hello.proto)));
+		}
+		let key = PublicKey(lh.hello.key);
+		if key.verify(&noise_bind_message(rs, h), &lh.sig).is_err() {
+			return Err(HsError::Rejected(format!(
+				"{} did not bind its link key",
+				shown(&lh.hello.name)
+			)));
+		}
+		let name = lh.hello.name;
+		if self.st().key_of(&name) != Some(key) || name == self.me() || expect.is_some_and(|e| e != name) {
+			return Err(HsError::Rejected(format!(
+				"{} presented an unknown name or key",
+				shown(&name)
+			)));
+		}
+		Ok((name, key))
+	}
+
+	/// One link from handshake to close. Returns how it ended.
+	async fn run_link(&self, conn: Conn, expect: Option<String>, dialed: bool) -> End {
+		let Conn {
+			mut reader,
+			mut writer,
+			label,
+			child,
+			stderr_tail,
+		} = conn;
+		let hs = self.handshake(&mut reader, &mut writer, expect.as_deref(), dialed);
+		let Secured {
+			peer,
+			key,
+			noise,
+			sent,
+			mut received,
+		} = match tokio::time::timeout(HANDSHAKE, hs).await {
+			Ok(Ok(p)) => p,
+			Ok(Err(HsError::Rejected(m))) => {
+				warn!(link = %label, "link refused: {m}");
+				return End::Rejected(m);
+			}
+			failed => {
+				let msg = match failed {
+					Ok(Err(HsError::Failed(m))) => m,
+					_ => "handshake timed out".into(),
+				};
+				drop((reader, writer));
+				let mut c =
+					sc_transport::from_halves(Box::new(tokio::io::empty()), Box::new(tokio::io::sink()), &label);
+				(c.child, c.stderr_tail) = (child, stderr_tail);
+				return match c.diagnose().await {
+					Some(DialError::Auth(m)) => End::Rejected(m),
+					Some(e) => End::Failed(e.to_string()),
+					None => End::Failed(msg),
+				};
+			}
+		};
+
+		let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+		let queue = Queue::new();
+		let stats = Arc::new(link::Stats::default());
+		let noise = Arc::new(noise);
+		let dialer = if dialed { self.me().to_string() } else { peer.clone() };
+		let admitted = {
+			let mut st = self.st();
+			let winner = self.me().min(peer.as_str()).to_string();
+			let old = st
+				.links
+				.iter()
+				.find(|(_, l)| l.peer == peer)
+				.map(|(i, l)| (*i, l.dialer.clone()));
+			// Both ends apply the same rule, so they keep the same link.
+			let lose = old.as_ref().is_some_and(|(_, d)| *d == winner && dialer != winner);
+			if !lose {
+				if let Some((i, _)) = old
+					&& let Some(l) = st.links.remove(&i)
+				{
+					l.queue.close("duplicate");
+				}
+				let since_ms = now_ms();
+				st.links.insert(
+					id,
+					Link {
+						peer: peer.clone(),
+						key,
+						dialer,
+						since_ms,
+						queue: queue.clone(),
+						stats: stats.clone(),
+					},
+				);
+				// Our own NodeInfo first, so the introductions in it precede the nodes they introduce.
+				if let Some(e) = st.self_env.clone() {
+					let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Control);
+				}
+				for (n, node) in &st.nodes {
+					if let Some(e) = node
+						.info_env
+						.clone()
+						.filter(|_| *n != peer && st.online(node, since_ms))
+					{
+						let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Gossip);
+					}
+				}
+				Some(st.recompute(self.me()))
+			} else {
+				None
+			}
+		};
+		let Some(events) = admitted else {
+			let mut n = sent;
+			if let Ok(wire) = encode(&Frame::Close {
+				reason: "duplicate".into(),
+			})
+			.and_then(|b| link::seal_frame(&noise, &mut n, &b))
+			{
+				let _ = writer.write_all(&wire).await;
+				let _ = writer.flush().await;
+			}
+			return End::Closed("duplicate".into());
+		};
+		info!(peer = %peer, link = %label, "link up");
+		let mut writer_task = tokio::spawn(write_loop(queue.clone(), writer, noise.clone(), sent, stats.clone()));
+		self.inner.links_changed.notify_one();
+		self.emit(events).await;
+		let last_rx = Arc::new(AtomicU64::new(now_ms()));
+		let busy = Arc::new(AtomicBool::new(false));
+		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone()));
+		let mut closed = queue.closed.subscribe();
+		let mut shutdown = self.inner.shutdown.subscribe();
+		let end = loop {
+			let f = tokio::select! {
+				f = link::read_sealed(&mut reader, &noise, &mut received) => f,
+				r = closed_reason(&mut closed) => break End::Closed(r),
+				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
+			};
+			last_rx.store(now_ms(), Ordering::Relaxed);
+			match f {
+				Ok(Some(Frame::Envelope(e))) => {
+					busy.store(true, Ordering::Relaxed);
+					self.on_envelope(id, e).await;
+					busy.store(false, Ordering::Relaxed);
+				}
+				Ok(Some(Frame::Ping(n))) => {
+					let _ = queue.push_frame(&Frame::Pong(n), Class::Control);
+				}
+				Ok(Some(Frame::Pong(sent_ms))) => {
+					let rtt = now_ms().saturating_sub(sent_ms);
+					if sent_ms > 0 && rtt < 600_000 {
+						stats.note_rtt(rtt);
+					}
+				}
+				Ok(Some(Frame::Ack { .. })) => {}
+				Ok(Some(Frame::Close { reason })) if reason == "auth" => {
+					break End::Rejected("refused by the peer".into());
+				}
+				Ok(Some(Frame::Close { reason })) => break End::Closed(clip(&reason)),
+				Ok(Some(Frame::Hello(_) | Frame::Auth(_))) => {
+					break End::Failed("handshake frame on a live link".into());
+				}
+				Ok(None) => break End::Closed("end of stream".into()),
+				Err(e) => break End::Failed(e.to_string()),
+			}
+		};
+		queue.close(match &end {
+			End::Rejected(_) => "auth",
+			End::Failed(_) => "error",
+			End::Closed(r) => r.as_str(),
+		});
+		ka.abort();
+		let events = {
+			let mut st = self.st();
+			if st.links.remove(&id).is_some() {
+				if !dialed && let Some(d) = st.dials.get(&peer) {
+					d.wake.notify_one();
+				}
+				self.inner.links_changed.notify_one();
+				st.recompute(self.me())
+			} else {
+				Vec::new()
+			}
+		};
+		self.emit(events).await;
+		if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+			.await
+			.is_err()
+		{
+			writer_task.abort();
+		}
+		match &end {
+			End::Closed(r) | End::Failed(r) | End::Rejected(r) => info!(peer = %peer, "link down: {r}"),
+		}
+		drop(child);
+		end
+	}
+
+	async fn on_envelope(&self, link: u64, env: Envelope) {
+		if env.ttl == 0 {
+			return;
+		}
+		let s = match open(&env) {
+			Ok(s) => s,
+			Err(e) => {
+				debug!("dropped an envelope: {e}");
+				return;
+			}
+		};
+		if s.from == self.me() {
+			return;
+		}
+		let now = now_ms();
+		let allow = {
+			let st = self.st();
+			(st.key_of(&s.from) == Some(PublicKey(s.key))).then(|| st.allow_of(&s.from))
+		};
+		let Some(allow) = allow.filter(|a| a.contains(&Permission::Message)) else {
+			debug!(from = %shown(&s.from), "dropped an envelope from an unknown or unpermitted node");
+			return;
+		};
+		if !fresh(s.ts_ms, now) {
+			debug!(from = %s.from, "dropped a stale or future envelope");
+			return;
+		}
+		if let Dest::Node(n) = &s.to
+			&& *n != self.me()
+		{
+			// Relays keep no ids: an origin re-sends with the same id, and an earlier copy may have died here.
+			self.forward(n, env, s.kind).await;
+			return;
+		}
+		let to_me = s.to != Dest::Broadcast;
+		if class_of(s.kind) == Class::Gossip {
+			if to_me || s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now {
+				return;
+			}
+			let Some(events) = self.on_gossip(&s, &env) else { return };
+			self.emit(events).await;
+			self.flood(env, Some(link), Class::Gossip).await;
+			return;
+		}
+		// Opened before the duplicate check, so a copy sealed to a prekey we lack cannot hide its re-sealed resend.
+		let (k, body) = match (to_me, s.kind == kind::SEALED) {
+			(true, true) => match self.unseal(&s) {
+				Ok(x) => x,
+				Err(e) => {
+					debug!(from = %s.from, "dropped a sealed envelope: {e}");
+					return;
+				}
+			},
+			(false, false) => (s.kind, s.body.clone()),
+			(true, false) => return debug!(from = %s.from, "dropped an unsealed unicast"),
+			(false, true) => return,
+		};
+		if !self.inner.store.seen_insert(s.id, s.ts_ms) {
+			if to_me && k != kind::E2E_ACK {
+				self.ack(&s).await;
+			}
+			return;
+		}
+		if !to_me {
+			self.flood(env, Some(link), class_of(k)).await;
+		}
+		if k == kind::E2E_ACK {
+			if to_me && let Ok(a) = from_cbor::<E2eAck>(&body) {
+				self.on_e2e_ack(&s.from, a.id);
+			}
+			return;
+		}
+		if to_me {
+			self.ack(&s).await;
+		}
+		let d = Delivery {
+			id: s.id,
+			from: s.from,
+			kind: k,
+			body,
+			allow,
+		};
+		let _ = self.inner.events.send(MeshEvent::Delivery(d)).await;
+	}
+
+	/// Open a sealed body addressed to this node with the prekey it names.
+	fn unseal(&self, s: &Signed) -> Result<(u16, Vec<u8>)> {
+		let sealed: Sealed = from_cbor(&s.body)?;
+		let secret = self
+			.inner
+			.prekeys
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.secret(sealed.prekey);
+		let secret = secret.ok_or_else(|| anyhow!("sealed to a prekey this node does not have"))?;
+		sc_proto::crypto::open_sealed(&secret, s.id, &s.from, self.me(), &sealed)
+	}
+
+	/// Take a newer `NodeInfo` or `Heartbeat`; `None` when it is not newer than what we have (a duplicate).
+	fn on_gossip(&self, s: &Signed, env: &Envelope) -> Option<Vec<MeshEvent>> {
+		let now = now_ms();
+		let mut st = self.st();
+		let offline = st.offline_ms();
+		let key = PublicKey(s.key);
+		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node {
+			key,
+			info: None,
+			info_env: None,
+			info_ts: 0,
+			hb: None,
+			hb_ts: 0,
+			links: Vec::new(),
+			links_ts: 0,
+			last_seen_ms: 0,
+			prekeys: Vec::new(),
+		});
+		// A node that was gone may come back with a clock behind its last words.
+		let back = now.saturating_sub(node.last_seen_ms) >= offline;
+		let mut peers_changed = false;
+		match s.kind {
+			kind::NODE_INFO => {
+				let info: NodeInfo = from_cbor(&s.body).ok()?;
+				if info.name != s.from || info.key != s.key || (s.ts_ms <= node.info_ts && !back) {
+					return None;
+				}
+				if s.ts_ms >= node.links_ts || back {
+					(node.links, node.links_ts) = (info.links.clone(), s.ts_ms);
+				}
+				peers_changed = node.info.as_ref().map(|i| &i.peers) != Some(&info.peers);
+				// Bounded before verifying: a peer could pack thousands into one frame.
+				node.prekeys = info
+					.prekeys
+					.iter()
+					.take(4)
+					.filter(|p| p.valid(&key, now))
+					.cloned()
+					.collect();
+				(node.info, node.info_env, node.info_ts) = (Some(info), Some(env.clone()), s.ts_ms);
+			}
+			kind::HEARTBEAT => {
+				let hb: Heartbeat = from_cbor(&s.body).ok()?;
+				if s.ts_ms <= node.hb_ts && !back {
+					return None;
+				}
+				if s.ts_ms >= node.links_ts || back {
+					(node.links, node.links_ts) = (hb.links.clone(), s.ts_ms);
+				}
+				(node.hb, node.hb_ts) = (Some(hb), s.ts_ms);
+			}
+			_ => return None,
+		}
+		node.last_seen_ms = now;
+		if peers_changed {
+			st.recompute_trust(self.me());
+		}
+		Some(st.recompute(self.me()))
+	}
+
+	fn on_e2e_ack(&self, from: &str, id: MsgId) {
+		let store = &self.inner.store;
+		// Only the destination may release a record from custody.
+		if store
+			.outbox_due(u64::MAX)
+			.iter()
+			.any(|r| r.id == id && r.to == Dest::Node(from.into()))
+		{
+			let _ = store.outbox_ack(id);
+		}
+	}
+
+	async fn ack(&self, s: &Signed) {
+		if let Ok(body) = to_cbor(&E2eAck { id: s.id }) {
+			let _ = self.send(Dest::Node(s.from.clone()), kind::E2E_ACK, body, false).await;
+		}
+	}
+
+	async fn forward(&self, to: &str, mut env: Envelope, k: u16) {
+		if env.ttl <= 1 {
+			debug!(to = %to, "ttl expired");
+			return;
+		}
+		env.ttl -= 1;
+		let q = self.st().queue_for(to);
+		let Some(q) = q else {
+			debug!(to = %to, "no route; dropped");
+			return;
+		};
+		if let Ok(b) = encode(&Frame::Envelope(env)) {
+			let _ = q.push(b, class_of(k)).await;
+		}
+	}
+
+	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class) {
+		if env.ttl <= 1 {
+			return;
+		}
+		env.ttl -= 1;
+		if let Ok(b) = encode(&Frame::Envelope(env)) {
+			self.flood_bytes(b, except, class).await;
+		}
+	}
+
+	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class) {
+		let qs: Vec<Arc<Queue>> = self
+			.st()
+			.links
+			.iter()
+			.filter(|(i, _)| Some(**i) != except)
+			.map(|(_, l)| l.queue.clone())
+			.collect();
+		for q in qs {
+			let _ = q.push(b.clone(), class).await;
+		}
+	}
+
+	async fn emit(&self, events: Vec<MeshEvent>) {
+		for e in events {
+			if let MeshEvent::NodeUp(n) = &e {
+				debug!(node = %n, "reachable");
+				self.flush_outbox(Some(n)).await;
+			}
+			let _ = self.inner.events.send(e).await;
+		}
+	}
+
+	/// Re-send outbox records that are due, or every record for `only` (a route to it just appeared).
+	async fn flush_outbox(&self, only: Option<&str>) {
+		let store = &self.inner.store;
+		let recs = match only {
+			Some(n) => store
+				.outbox_due(u64::MAX)
+				.into_iter()
+				.filter(|r| r.to == Dest::Node(n.into()))
+				.collect(),
+			None => store.outbox_due(now_ms()),
+		};
+		for r in recs {
+			let Dest::Node(to) = &r.to else {
+				let _ = store.outbox_ack(r.id);
+				continue;
+			};
+			// Waits for a route and a prekey; re-sealed to the newest prekey every time.
+			let Ok((b, q)) = self.sealed(to, r.id, r.kind, r.body.clone()).await else {
+				continue;
+			};
+			if q.push(b, Class::Control).await.is_ok() {
+				let _ = store.outbox_sent(r.id, now_ms());
+			}
+		}
+	}
+
+	async fn gossip_loop(self, mut local: watch::Receiver<NodeInfo>) {
+		let mut shutdown = self.inner.shutdown.subscribe();
+		let mut local_alive = true;
+		let gossip = |m: &Self| Duration::from_secs(m.st().cfg.mesh.gossip_s.max(1));
+		let mut next_hb = Instant::now() + gossip(&self);
+		let mut next_info = Instant::now() + INFO_EVERY;
+		self.broadcast_info(false).await;
+		loop {
+			let force = tokio::select! {
+				_ = stopped(&mut shutdown) => return,
+				r = local.changed(), if local_alive => {
+					local_alive = r.is_ok();
+					false
+				}
+				_ = self.inner.links_changed.notified() => false,
+				_ = tokio::time::sleep_until(next_info.into()) => {
+					next_info = Instant::now() + INFO_EVERY;
+					true
+				}
+				_ = tokio::time::sleep_until(next_hb.into()) => {
+					next_hb = Instant::now() + gossip(&self);
+					self.broadcast_heartbeat().await;
+					continue;
+				}
+			};
+			self.broadcast_info(force).await;
+		}
+	}
+
+	async fn broadcast_info(&self, force: bool) {
+		let mut info = self.inner.local.borrow().clone();
+		(info.name, info.key, info.proto) = (self.me().into(), self.inner.key.0.to_vec(), PROTO);
+		info.prekeys = self.inner.prekeys.lock().unwrap_or_else(|e| e.into_inner()).published();
+		if info.software.is_empty() {
+			info.software = SOFTWARE.into();
+		}
+		let env = {
+			let mut st = self.st();
+			info.links = st.link_names();
+			let norm = normalize(&info);
+			let changed = st.self_norm.as_ref() != Some(&norm);
+			if !changed && !force {
+				return;
+			}
+			if changed {
+				// Time-based, so a restarted node is never behind its own last seq.
+				st.self_seq = (st.self_seq + 1).max(now_ms());
+			}
+			(info.seq, info.ts_ms) = (st.self_seq, now_ms());
+			let env = to_cbor(&info).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::NODE_INFO, b));
+			let Ok(env) = env else { return };
+			(st.self_info, st.self_norm, st.self_env) = (info, Some(norm), Some(env.clone()));
+			env
+		};
+		match encode(&Frame::Envelope(env)) {
+			Ok(b) => self.flood_bytes(b, None, Class::Gossip).await,
+			Err(e) => warn!("cannot gossip this node's info: {e}"),
+		}
+	}
+
+	async fn broadcast_heartbeat(&self) {
+		let mut hb = self.inner.heartbeat.borrow().clone();
+		{
+			let st = self.st();
+			(hb.seq, hb.links) = (st.self_seq, st.link_names());
+		}
+		let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
+		if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
+			self.flood_bytes(b, None, Class::Gossip).await;
+		}
+	}
+
+	/// Outbox re-sends, offline expiry, store compaction.
+	async fn housekeeping(self) {
+		let mut shutdown = self.inner.shutdown.subscribe();
+		let mut compacted: Option<Instant> = None;
+		loop {
+			if compacted.is_none_or(|t| t.elapsed() >= COMPACT_EVERY) {
+				let days = self.st().cfg.mesh.outbox_days;
+				if let Err(e) = self.inner.store.compact(days) {
+					warn!("store compaction failed: {e}");
+				}
+				compacted = Some(Instant::now());
+			}
+			let rotated = self
+				.inner
+				.prekeys
+				.lock()
+				.unwrap_or_else(|e| e.into_inner())
+				.maintain(&self.inner.identity, now_ms());
+			match rotated {
+				Ok(true) => self.inner.links_changed.notify_one(),
+				Ok(false) => {}
+				Err(e) => warn!("prekey rotation failed: {e}"),
+			}
+			self.flush_outbox(None).await;
+			let events = self.st().recompute(self.me());
+			self.emit(events).await;
+			tokio::select! {
+				_ = stopped(&mut shutdown) => return,
+				_ = tokio::time::sleep(Duration::from_secs(1)) => {}
+			}
+		}
+	}
+}
+
+mod link;
+mod prekeys;
+#[cfg(test)]
+mod tests;

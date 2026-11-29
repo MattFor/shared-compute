@@ -1,0 +1,1001 @@
+//! In-process meshes over memory and unix-socket transports, each node with its own temporary home.
+
+use super::*;
+use sc_config::PeerConfig;
+use sc_proto::compress::Codec;
+use sc_proto::{DEFAULT_TTL, ENV_CONTEXT, PeerRef};
+use sc_transport::{from_halves, memory_pair};
+use std::path::Path;
+
+struct T {
+	mesh: Mesh,
+	rx: mpsc::Receiver<MeshEvent>,
+	id: Arc<Identity>,
+	store: Arc<Store>,
+	local: watch::Sender<NodeInfo>,
+	hb: watch::Sender<Heartbeat>,
+	_dir: Option<tempfile::TempDir>,
+}
+
+impl T {
+	fn name(&self) -> String {
+		self.id.name.clone()
+	}
+
+	/// This node's newest prekey, as others see it in its `NodeInfo`.
+	fn prekey(&self) -> PreKey {
+		self.mesh.inner.prekeys.lock().unwrap().published()[0].clone()
+	}
+
+	/// It has a route to `n` and a prekey to seal to.
+	fn ready(&self, n: &str) -> bool {
+		self.mesh.reachable(n) && self.mesh.st().prekey_of(n, now_ms()).is_some()
+	}
+}
+
+fn ident(name: &str) -> Arc<Identity> {
+	Arc::new(Identity::generate(name))
+}
+
+fn peer(id: &Identity, allow: &[Permission]) -> PeerConfig {
+	PeerConfig {
+		name: id.name.clone(),
+		key: id.public(),
+		allow: allow.to_vec(),
+		dial: None,
+		wake: None,
+		addrs: vec![],
+	}
+}
+
+fn cfg(id: &Identity, peers: Vec<PeerConfig>) -> Config {
+	Config {
+		name: id.name.clone(),
+		peers,
+		..Default::default()
+	}
+}
+
+fn start_in(id: &Arc<Identity>, cfg: Config, home: &Path, dir: Option<tempfile::TempDir>) -> T {
+	let paths = Paths::from_home(home);
+	let store = Arc::new(Store::open(&paths).unwrap());
+	let (local, local_rx) = watch::channel(NodeInfo::default());
+	let (hb, hb_rx) = watch::channel(Heartbeat::default());
+	let (mesh, rx) = Mesh::start(Arc::new(cfg), paths, id.clone(), store.clone(), local_rx, hb_rx);
+	T {
+		mesh,
+		rx,
+		id: id.clone(),
+		store,
+		local,
+		hb,
+		_dir: dir,
+	}
+}
+
+fn start(id: &Arc<Identity>, cfg: Config) -> T {
+	let d = tempfile::tempdir().unwrap();
+	let home = d.path().to_path_buf();
+	start_in(id, cfg, &home, Some(d))
+}
+
+/// Every node knows every other with `message`.
+fn full(ids: &[&Arc<Identity>]) -> Vec<T> {
+	ids.iter()
+		.map(|me| {
+			let peers = ids
+				.iter()
+				.filter(|o| o.name != me.name)
+				.map(|o| peer(o, &[Permission::Message]))
+				.collect();
+			start(me, cfg(me, peers))
+		})
+		.collect()
+}
+
+fn link(a: &T, b: &T) {
+	let (ca, cb) = memory_pair(&format!("{}<->{}", a.name(), b.name()));
+	a.mesh.attach_dialed(ca, b.name());
+	b.mesh.accept(cb, a.name());
+}
+
+async fn until(what: &str, f: impl Fn() -> bool) {
+	for _ in 0..500 {
+		if f() {
+			return;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+	}
+	panic!("timed out waiting for {what}");
+}
+
+async fn delivery(t: &mut T) -> Delivery {
+	let name = t.name();
+	tokio::time::timeout(Duration::from_secs(10), async {
+		loop {
+			match t.rx.recv().await {
+				Some(MeshEvent::Delivery(d)) => return d,
+				Some(_) => {}
+				None => panic!("event stream ended"),
+			}
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("{name} got no delivery"))
+}
+
+/// No delivery within `ms`.
+async fn quiet(t: &mut T, ms: u64) -> bool {
+	tokio::time::timeout(Duration::from_millis(ms), async {
+		loop {
+			if let Some(MeshEvent::Delivery(_)) | None = t.rx.recv().await {
+				return;
+			}
+		}
+	})
+	.await
+	.is_err()
+}
+
+fn hops(t: &T, node: &str) -> Option<u32> {
+	t.mesh
+		.nodes()
+		.into_iter()
+		.find(|n| n.info.name == node)
+		.and_then(|n| n.hops)
+}
+
+/// An envelope signed at `ts` with a chosen id and ttl.
+fn env_at(id: &Identity, msg: MsgId, to: Dest, kind: u16, body: &[u8], ts: u64, ttl: u8) -> Envelope {
+	let s = Signed {
+		id: msg,
+		from: id.name.clone(),
+		key: id.public().0,
+		to,
+		ts_ms: ts,
+		kind,
+		body: body.to_vec(),
+	};
+	let signed = to_cbor(&s).unwrap();
+	let sig = id.sign(&[ENV_CONTEXT, &signed].concat());
+	Envelope { signed, sig, ttl }
+}
+
+/// A sealed envelope from `id` to `to`, as the mesh would make it.
+fn sealed_at(id: &Identity, to: &T, msg: MsgId, kind: u16, body: &[u8], ts: u64, ttl: u8) -> Envelope {
+	let sealed = sc_proto::crypto::seal(&to.prekey(), msg, &id.name, &to.name(), kind, body, Codec::None).unwrap();
+	env_at(id, msg, Dest::Node(to.name()), kind::SEALED, &sealed, ts, ttl)
+}
+
+fn sealed(id: &Identity, to: &T, kind: u16, body: &[u8]) -> Envelope {
+	sealed_at(id, to, MsgId::random(), kind, body, now_ms(), DEFAULT_TTL)
+}
+
+/// A peer that speaks raw frames over a Noise link it opened: it hands every envelope it receives to `rx`.
+struct Raw {
+	id: Arc<Identity>,
+	w: BoxWrite,
+	noise: Arc<StatelessTransportState>,
+	sent: u64,
+	rx: mpsc::UnboundedReceiver<(Signed, Envelope)>,
+	/// Private half of the prekey it announces, so the mesh can seal acks to it.
+	secret: [u8; 32],
+}
+
+impl Raw {
+	async fn connect(id: &Arc<Identity>, to: &T) -> Self {
+		let mut r = Self::handshake(id, to, false).await.unwrap();
+		r.announce(&[&to.name()]).await;
+		r
+	}
+
+	/// Noise `XX` as the initiator; `bad_binding` signs the wrong handshake hash. `Err` carries the verdict.
+	async fn handshake(id: &Arc<Identity>, to: &T, bad_binding: bool) -> Result<Self, String> {
+		let (mine, theirs) = memory_pair("raw");
+		to.mesh.accept(theirs, id.name.clone());
+		let Conn {
+			mut reader,
+			writer: mut w,
+			..
+		} = mine;
+		let secret = id.noise_static();
+		let b = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+			.prologue(NOISE_PROLOGUE)
+			.unwrap();
+		let mut hs = b.local_private_key(&secret).unwrap().build_initiator().unwrap();
+		let (mut buf, mut out) = (vec![0u8; link::NOISE_MSG], vec![0u8; link::NOISE_MSG]);
+		let n = hs.write_message(&[], &mut out).unwrap();
+		link::write_hs(&mut w, &out[..n]).await.unwrap();
+		let msg = link::read_hs(&mut reader).await.unwrap();
+		hs.read_message(&msg, &mut buf).unwrap();
+		let h = if bad_binding {
+			vec![0u8; 32]
+		} else {
+			hs.get_handshake_hash().to_vec()
+		};
+		let hello = Hello {
+			proto: PROTO,
+			name: id.name.clone(),
+			key: id.public().0,
+			nonce: [0; 32],
+			features: vec![],
+			software: "test".into(),
+		};
+		let sig = id.sign(&noise_bind_message(&x25519_public(&secret).unwrap(), &h));
+		let n = hs
+			.write_message(&to_cbor(&LinkHello { hello, sig }).unwrap(), &mut out)
+			.unwrap();
+		link::write_hs(&mut w, &out[..n]).await.unwrap();
+		let noise = Arc::new(hs.into_stateless_transport_mode().unwrap());
+		let mut received = 0;
+		match link::read_sealed(&mut reader, &noise, &mut received).await {
+			Ok(Some(Frame::Ping(_))) => {}
+			other => return Err(format!("{other:?}")),
+		}
+		let (tx, rx) = mpsc::unbounded_channel();
+		let n2 = noise.clone();
+		tokio::spawn(async move {
+			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
+				if let Frame::Envelope(e) = f
+					&& let Ok(s) = open(&e)
+				{
+					let _ = tx.send((s, e));
+				}
+			}
+		});
+		let mut secret = [0u8; 32];
+		getrandom::getrandom(&mut secret).unwrap();
+		Ok(Self {
+			id: id.clone(),
+			w,
+			noise,
+			sent: 0,
+			rx,
+			secret,
+		})
+	}
+
+	async fn frame(&mut self, f: &Frame) {
+		let wire = link::seal_frame(&self.noise, &mut self.sent, &to_cbor(f).unwrap()).unwrap();
+		self.w.write_all(&wire).await.unwrap();
+		self.w.flush().await.unwrap();
+	}
+
+	async fn send(&mut self, e: &Envelope) {
+		self.frame(&Frame::Envelope(e.clone())).await;
+	}
+
+	/// Broadcast a `NodeInfo` with these links and its prekey.
+	async fn announce(&mut self, links: &[&str]) {
+		let info = NodeInfo {
+			name: self.id.name.clone(),
+			key: self.id.public().0.to_vec(),
+			links: links.iter().map(|l| l.to_string()).collect(),
+			prekeys: vec![PreKey::new(&self.id, &self.secret, now_ms()).unwrap()],
+			..Default::default()
+		};
+		let e = self
+			.id
+			.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(&info).unwrap())
+			.unwrap();
+		self.send(&e).await;
+	}
+
+	/// The next `E2eAck` that reaches this peer.
+	async fn ack(&mut self) -> MsgId {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			loop {
+				let (s, _) = self.rx.recv().await.expect("raw link closed");
+				if s.kind != kind::SEALED || s.to != Dest::Node(self.id.name.clone()) {
+					continue;
+				}
+				let sealed: Sealed = from_cbor(&s.body).unwrap();
+				let (k, body) =
+					sc_proto::crypto::open_sealed(&self.secret, s.id, &s.from, &self.id.name, &sealed).unwrap();
+				if k == kind::E2E_ACK {
+					return from_cbor::<E2eAck>(&body).unwrap().id;
+				}
+			}
+		})
+		.await
+		.expect("no E2eAck")
+	}
+}
+
+#[tokio::test]
+async fn chain_unicast_broadcast_unknown_kind_compression_and_self() {
+	let (ia, ib, ic) = (ident("a"), ident("b"), ident("c"));
+	let mut v = full(&[&ia, &ib, &ic]);
+	let (mut c, mut b, mut a) = (v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	link(&b, &c);
+	until("a and c can seal to each other", || a.ready("c") && c.ready("a")).await;
+	assert_eq!(hops(&a, "c"), Some(2));
+	assert_eq!(hops(&a, "a"), Some(0));
+
+	a.mesh
+		.send(Dest::Node("c".into()), kind::CHAT, b"hi".to_vec(), false)
+		.await
+		.unwrap();
+	let d = delivery(&mut c).await;
+	assert_eq!(
+		(d.from.as_str(), d.kind, d.body.as_slice()),
+		("a", kind::CHAT, &b"hi"[..])
+	);
+	assert_eq!(d.allow, vec![Permission::Message]);
+
+	a.mesh
+		.send(Dest::Node("c".into()), 99, b"future".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(
+		delivery(&mut c).await.kind,
+		99,
+		"a relay forwards kinds it does not know"
+	);
+
+	let big = b"a body that compresses well; ".repeat(10_000);
+	a.mesh
+		.send(Dest::Node("c".into()), kind::JOB, big.clone(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut c).await.body, big);
+
+	let huge = vec![0u8; 2 * MAX_FRAME];
+	assert!(
+		a.mesh
+			.send(Dest::Node("c".into()), kind::JOB, huge.clone(), false)
+			.await
+			.is_err(),
+		"too big"
+	);
+	assert!(
+		a.mesh
+			.send(Dest::Node("c".into()), kind::JOB, huge, true)
+			.await
+			.is_err(),
+		"too big for custody too"
+	);
+	assert_eq!(a.store.outbox_len(), 0);
+
+	a.mesh.send(Dest::Broadcast, 98, b"all".to_vec(), false).await.unwrap();
+	assert_eq!(delivery(&mut b).await.kind, 98);
+	assert_eq!(delivery(&mut c).await.kind, 98);
+	assert!(quiet(&mut b, 300).await && quiet(&mut c, 50).await, "once each");
+	assert!(quiet(&mut a, 50).await, "the origin gets none of its own broadcast");
+
+	a.mesh
+		.send(Dest::Node("a".into()), kind::CHAT, b"me".to_vec(), true)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut a).await.body, b"me");
+	assert_eq!(a.store.outbox_len(), 0, "no custody for a local delivery");
+
+	let nodes = a.mesh.nodes();
+	assert_eq!(nodes.len(), 3);
+	assert!(nodes.iter().all(|n| n.online), "{nodes:?}");
+	assert_eq!(
+		nodes.iter().find(|n| n.info.name == "b").unwrap().info.links,
+		vec!["a", "c"]
+	);
+	assert!(
+		nodes.iter().find(|n| n.info.name == "c").unwrap().path.is_some(),
+		"a routed node has a path"
+	);
+	until("a has a round trip to b", || {
+		a.mesh.link_stats().iter().any(|(p, rtt, _)| p == "b" && rtt.is_some())
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn custody_delivers_once_after_the_destination_links() {
+	let (ia, ib, ic) = (ident("a"), ident("b"), ident("c"));
+	let mut v = full(&[&ia, &ib, &ic]);
+	let (mut c, b, a) = (v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	until("a reaches b", || a.ready("b")).await;
+	assert!(
+		a.mesh
+			.send(Dest::Node("c".into()), kind::CHAT, b"x".to_vec(), false)
+			.await
+			.is_err(),
+		"no route"
+	);
+	let id = a
+		.mesh
+		.send(Dest::Node("c".into()), kind::CHAT, b"later".to_vec(), true)
+		.await
+		.unwrap();
+	assert_eq!(a.store.outbox_len(), 1);
+	assert!(quiet(&mut c, 300).await);
+
+	link(&b, &c);
+	let d = delivery(&mut c).await;
+	assert_eq!((d.id, d.body.as_slice()), (id, &b"later"[..]));
+	until("the E2eAck empties a's outbox", || a.store.outbox_len() == 0).await;
+	assert!(quiet(&mut c, 500).await, "exactly once");
+}
+
+#[tokio::test]
+async fn restamped_resend_accepted_and_replay_rejected_after_restart() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let d = tempfile::tempdir().unwrap();
+	let home = d.path().to_path_buf();
+	let mut m = start_in(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]), &home, None);
+	let mut x = Raw::connect(&ix, &m).await;
+
+	let id = MsgId::random();
+	let old = sealed_at(&ix, &m, id, kind::CHAT, b"one", now_ms() - 8 * 24 * 3600 * 1000, 8);
+	x.send(&old).await;
+	assert!(quiet(&mut m, 300).await, "too old");
+	let fresh = sealed_at(&ix, &m, id, kind::CHAT, b"one", now_ms(), 8);
+	x.send(&fresh).await;
+	assert_eq!(delivery(&mut m).await.id, id, "the re-stamped copy is accepted");
+	assert_eq!(x.ack().await, id);
+
+	x.send(&fresh).await;
+	assert!(quiet(&mut m, 300).await, "a replay is not delivered again");
+	assert_eq!(x.ack().await, id, "but it is acknowledged again");
+
+	x.send(&sealed_at(
+		&ix,
+		&m,
+		MsgId::random(),
+		kind::CHAT,
+		b"f",
+		now_ms() + 3_600_000,
+		8,
+	))
+	.await;
+	let mut forged = sealed(&ix, &m, kind::CHAT, b"forged");
+	forged.sig[0] ^= 1;
+	x.send(&forged).await;
+	assert!(quiet(&mut m, 300).await, "future and forged envelopes are dropped");
+
+	m.mesh.shutdown().await;
+	drop(m);
+	let mut m = start_in(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]), &home, None);
+	let mut x = Raw::connect(&ix, &m).await;
+	x.send(&fresh).await;
+	assert_eq!(x.ack().await, id, "prekeys and seen ids survive a restart");
+	assert!(quiet(&mut m, 300).await);
+	x.send(&sealed(&ix, &m, kind::CHAT, b"new")).await;
+	assert_eq!(delivery(&mut m).await.body, b"new");
+}
+
+#[tokio::test]
+async fn garbled_or_misaddressed_sealed_envelopes_are_dropped() {
+	let (im, ix, io) = (ident("m"), ident("x"), ident("o"));
+	let mut m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]));
+	let other = start(&io, cfg(&io, vec![]));
+	let mut x = Raw::connect(&ix, &m).await;
+	let id = MsgId::random();
+
+	let good = sealed_at(&ix, &m, id, kind::CHAT, b"real", now_ms(), 8);
+	let s = open(&good).unwrap();
+	let mut z: Sealed = from_cbor(&s.body).unwrap();
+	z.ct[3] ^= 1;
+	x.send(&env_at(
+		&ix,
+		id,
+		Dest::Node("m".into()),
+		kind::SEALED,
+		&to_cbor(&z).unwrap(),
+		now_ms(),
+		8,
+	))
+	.await;
+	let to_other = sc_proto::crypto::seal(&other.prekey(), id, "x", "m", kind::CHAT, b"real", Codec::None).unwrap();
+	x.send(&env_at(
+		&ix,
+		id,
+		Dest::Node("m".into()),
+		kind::SEALED,
+		&to_other,
+		now_ms(),
+		8,
+	))
+	.await;
+	x.send(&env_at(
+		&ix,
+		MsgId::random(),
+		Dest::Node("m".into()),
+		kind::CHAT,
+		b"plain",
+		now_ms(),
+		8,
+	))
+	.await;
+	assert!(
+		quiet(&mut m, 300).await,
+		"garbled, sealed to another prekey, or not sealed at all"
+	);
+
+	x.send(&good).await;
+	assert_eq!(
+		delivery(&mut m).await.body,
+		b"real",
+		"the bad copies did not take the id"
+	);
+}
+
+#[tokio::test]
+async fn a_relay_cannot_read_a_sealed_chat() {
+	let (ia, ic, ix) = (ident("a"), ident("c"), ident("x"));
+	let m = [Permission::Message];
+	let a = start(&ia, cfg(&ia, vec![peer(&ic, &m), peer(&ix, &m)]));
+	let mut c = start(&ic, cfg(&ic, vec![peer(&ia, &m), peer(&ix, &m)]));
+	let mut xa = Raw::connect(&ix, &a).await;
+	let mut xc = Raw::connect(&ix, &c).await;
+	xa.announce(&["a", "c"]).await;
+	xc.announce(&["a", "c"]).await;
+	type Seen = Arc<Mutex<Vec<(u16, Vec<u8>)>>>;
+	let seen: Seen = Arc::default();
+	let log = seen.clone();
+	// x relays everything between a and c, keeping what it could look at.
+	tokio::spawn(async move {
+		loop {
+			let (from_a, (s, mut e)) = tokio::select! {
+				Some(m) = xa.rx.recv() => (true, m),
+				Some(m) = xc.rx.recv() => (false, m),
+				else => return,
+			};
+			log.lock().unwrap().push((s.kind, s.body.clone()));
+			e.ttl -= 1;
+			if from_a { xc.send(&e).await } else { xa.send(&e).await }
+		}
+	});
+	until("a can seal to c through x", || a.ready("c")).await;
+	a.mesh
+		.send(
+			Dest::Node("c".into()),
+			kind::CHAT,
+			b"only c may read this".to_vec(),
+			true,
+		)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut c).await.body, b"only c may read this");
+	until("c's ack comes back through x", || a.store.outbox_len() == 0).await;
+	let seen = seen.lock().unwrap();
+	assert!(seen.iter().any(|(k, _)| *k == kind::SEALED));
+	assert!(
+		seen.iter().all(|(_, b)| !b.windows(9).any(|w| w == b"only c ma")),
+		"x saw only ciphertext"
+	);
+}
+
+#[tokio::test]
+async fn link_bytes_are_encrypted() {
+	let (ia, ib) = (ident("alpha"), ident("bravo"));
+	let mut v = full(&[&ia, &ib]);
+	let (mut b, a) = (v.pop().unwrap(), v.pop().unwrap());
+	let (ca, ta) = memory_pair("alpha<->tap");
+	let (tb, cb) = memory_pair("tap<->bravo");
+	let wire: Arc<Mutex<Vec<u8>>> = Arc::default();
+	for (mut r, mut w) in [(ta.reader, tb.writer), (tb.reader, ta.writer)] {
+		let wire = wire.clone();
+		tokio::spawn(async move {
+			let mut buf = [0u8; 4096];
+			while let Ok(n @ 1..) = tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
+				wire.lock().unwrap().extend_from_slice(&buf[..n]);
+				if w.write_all(&buf[..n]).await.is_err() {
+					return;
+				}
+			}
+		});
+	}
+	a.mesh.attach_dialed(ca, "bravo".into());
+	b.mesh.accept(cb, "alpha".into());
+	until("alpha can seal to bravo", || a.ready("bravo")).await;
+	a.mesh
+		.send(Dest::Broadcast, kind::CHAT, b"broadcast-marker".to_vec(), false)
+		.await
+		.unwrap();
+	a.mesh
+		.send(
+			Dest::Node("bravo".into()),
+			kind::CHAT,
+			b"unicast-marker".to_vec(),
+			false,
+		)
+		.await
+		.unwrap();
+	delivery(&mut b).await;
+	delivery(&mut b).await;
+	let wire = wire.lock().unwrap();
+	assert!(wire.len() > 1000);
+	for needle in [
+		&b"broadcast-marker"[..],
+		b"unicast-marker",
+		b"alpha",
+		b"bravo",
+		&ia.public().0[..8],
+	] {
+		assert!(
+			!wire.windows(needle.len()).any(|w| w == needle),
+			"{:?} on the wire",
+			String::from_utf8_lossy(needle)
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_wrong_identity_binding_is_refused() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]));
+	let verdict = Raw::handshake(&ix, &m, true).await.err();
+	assert!(verdict.as_deref().is_some_and(|v| v.contains("auth")), "{verdict:?}");
+	assert!(m.mesh.links().0.is_empty());
+	assert!(
+		Raw::handshake(&ix, &m, false).await.is_ok(),
+		"the right binding is accepted"
+	);
+}
+
+#[tokio::test]
+async fn unknown_key_is_rejected_and_the_dialer_stops() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let d = tempfile::tempdir().unwrap();
+	let sock = d.path().join("b.sock");
+	let b = start(&ib, cfg(&ib, vec![]));
+	let mut pa = peer(&ib, &[Permission::Message]);
+	pa.dial = Some(DialSpec::Unix(sock.display().to_string()));
+	let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+	let a = start(&ia, cfg(&ia, vec![pa]));
+	let count = Arc::new(AtomicU64::new(0));
+	let (bm, n) = (b.mesh.clone(), count.clone());
+	tokio::spawn(async move {
+		while let Ok((s, _)) = listener.accept().await {
+			n.fetch_add(1, Ordering::Relaxed);
+			let (r, w) = s.into_split();
+			bm.accept(from_halves(Box::new(r), Box::new(w), "accepted"), "a".into());
+		}
+	});
+	let stopped = |a: &T| a.mesh.links().1.iter().any(|l| l.peer == "b" && l.stopped);
+	until("a stops dialing b", || stopped(&a)).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(count.load(Ordering::Relaxed), 1, "no second attempt after a rejection");
+	assert!(b.mesh.links().0.is_empty() && a.mesh.links().0.is_empty());
+
+	a.mesh.retry("b");
+	until("a dials once more", || count.load(Ordering::Relaxed) == 2).await;
+	until("and stops again", || stopped(&a)).await;
+
+	// The other way round: b is known to a but under a different key; a refuses and stops itself.
+	let (ia2, ib2) = (ident("a"), ident("b"));
+	let mut wrong = peer(&ident("b"), &[Permission::Message]);
+	wrong.dial = Some(DialSpec::Unix(d.path().join("nothing").display().to_string()));
+	let a2 = start(&ia2, cfg(&ia2, vec![wrong]));
+	let b2 = start(&ib2, cfg(&ib2, vec![peer(&ia2, &[Permission::Message])]));
+	link(&a2, &b2);
+	until("a2 refuses b2 and stops", || stopped(&a2)).await;
+	assert!(b2.mesh.links().0.is_empty());
+}
+
+#[tokio::test]
+async fn introductions_give_message_only_rights() {
+	let (ia, ib, ic, id) = (ident("a"), ident("b"), ident("c"), ident("d"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &intro)]));
+	let b = start(
+		&ib,
+		cfg(
+			&ib,
+			vec![peer(&ia, &[Permission::Message]), peer(&ic, &[Permission::Message])],
+		),
+	);
+	let c = start(&ic, cfg(&ic, vec![peer(&ib, &intro)]));
+	let vouch = |ids: &[&Arc<Identity>]| NodeInfo {
+		peers: ids
+			.iter()
+			.map(|i| PeerRef {
+				name: i.name.clone(),
+				key: i.public().0.to_vec(),
+			})
+			.collect(),
+		..Default::default()
+	};
+	b.local.send_replace(vouch(&[&ia, &ic]));
+	// c is introduced with message rights only, so its own vouching for d must count for nothing.
+	c.local.send_replace(vouch(&[&id]));
+	link(&a, &b);
+	link(&b, &c);
+	until("a and c can seal to each other", || a.ready("c") && c.ready("a")).await;
+	let mut a = a;
+	c.mesh
+		.send(Dest::Node("a".into()), kind::CHAT, b"hello".to_vec(), false)
+		.await
+		.unwrap();
+	let got = delivery(&mut a).await;
+	assert_eq!((got.from.as_str(), got.allow.clone()), ("c", vec![Permission::Message]));
+	let nodes = a.mesh.nodes();
+	let cn = nodes.iter().find(|n| n.info.name == "c").unwrap();
+	assert_eq!(cn.allow, vec!["message"]);
+	assert!(
+		nodes.iter().all(|n| n.info.name != "d"),
+		"only peers allowed `introduce` introduce"
+	);
+}
+
+#[tokio::test]
+async fn ttl_runs_out_at_a_relay() {
+	let (ib, ic, ix) = (ident("b"), ident("c"), ident("x"));
+	let m = [Permission::Message];
+	let b = start(&ib, cfg(&ib, vec![peer(&ic, &m), peer(&ix, &m)]));
+	let mut c = start(&ic, cfg(&ic, vec![peer(&ib, &m), peer(&ix, &m)]));
+	link(&b, &c);
+	let mut x = Raw::connect(&ix, &b).await;
+	until("b reaches c", || b.mesh.reachable("c")).await;
+	x.send(&sealed_at(&ix, &c, MsgId::random(), kind::CHAT, b"1", now_ms(), 1))
+		.await;
+	assert!(quiet(&mut c, 300).await, "ttl 1 ends at the relay");
+	x.send(&sealed_at(&ix, &c, MsgId::random(), kind::CHAT, b"2", now_ms(), 2))
+		.await;
+	assert_eq!(delivery(&mut c).await.body, b"2");
+}
+
+#[tokio::test]
+async fn one_link_per_pair_the_smaller_name_dials() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let mut v = full(&[&ia, &ib]);
+	let (mut b, a) = (v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	link(&b, &a);
+	until("one link each", || {
+		a.mesh.links().0.len() == 1 && b.mesh.links().0.len() == 1
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	let (la, lb) = (a.mesh.links().0, b.mesh.links().0);
+	assert_eq!((la.len(), lb.len()), (1, 1));
+	assert_eq!(
+		(la[0].direction.as_str(), lb[0].direction.as_str()),
+		("dialed", "accepted")
+	);
+	until("a can seal to b", || a.ready("b")).await;
+	a.mesh
+		.send(Dest::Node("b".into()), kind::CHAT, b"ok".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut b).await.body, b"ok");
+}
+
+#[tokio::test]
+async fn routes_around_a_dropped_link_and_floods_once_on_a_cycle() {
+	let ids: Vec<Arc<Identity>> = ["a", "b", "c", "d"].map(ident).to_vec();
+	let refs: Vec<&Arc<Identity>> = ids.iter().collect();
+	let mut v = full(&refs);
+	let (mut d, mut c, mut b, a) = (v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	link(&b, &c);
+	link(&c, &d);
+	link(&a, &d);
+	until("a has c two hops away", || {
+		hops(&a, "c") == Some(2) && a.ready("c") && c.mesh.reachable("a")
+	})
+	.await;
+	assert_eq!(
+		a.mesh.st().routes.get("c").map(|r| r.next.clone()),
+		Some("b".into()),
+		"ties go by name"
+	);
+
+	a.mesh
+		.send(Dest::Broadcast, kind::CHAT, b"all".to_vec(), false)
+		.await
+		.unwrap();
+	for t in [&mut b, &mut c, &mut d] {
+		assert_eq!(delivery(t).await.body, b"all");
+	}
+	assert!(
+		quiet(&mut b, 300).await && quiet(&mut c, 50).await && quiet(&mut d, 50).await,
+		"once each"
+	);
+
+	let q = b.mesh.st().link_to("c").map(|l| l.queue.clone()).unwrap();
+	q.close("test");
+	until("a routes to c through d", || {
+		a.mesh.st().routes.get("c").is_some_and(|r| r.next == "d")
+	})
+	.await;
+	a.mesh
+		.send(Dest::Node("c".into()), kind::CHAT, b"around".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut c).await.body, b"around");
+}
+
+#[tokio::test]
+async fn hostile_frames_drop_the_link_not_the_node() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let mut m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]));
+	let mut x = Raw::connect(&ix, &m).await;
+	x.w.write_all(&[0, 0, 0, 3, 0xff, 0xff, 0xff]).await.unwrap();
+	x.w.flush().await.unwrap();
+	until("the link is dropped", || m.mesh.links().0.is_empty()).await;
+	let mut x = Raw::connect(&ix, &m).await;
+	x.w.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+	x.w.flush().await.unwrap();
+	until("the link is dropped again", || m.mesh.links().0.is_empty()).await;
+	let mut x = Raw::connect(&ix, &m).await;
+	x.send(&sealed(&ix, &m, kind::CHAT, b"still here")).await;
+	assert_eq!(delivery(&mut m).await.body, b"still here");
+}
+
+#[test]
+fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
+	let q = Queue::new();
+	let f = |n| encode(&Frame::Ping(n)).unwrap();
+	for i in 0..QUEUE_FRAMES as u64 {
+		q.try_push(f(i), Class::Gossip).unwrap();
+	}
+	q.try_push(f(1000), Class::Control).unwrap();
+	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "control is never dropped");
+	assert!(q.try_push(f(1001), Class::Bulk).unwrap().is_some(), "bulk waits");
+	q.try_push(f(1002), Class::Gossip).unwrap();
+	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "the oldest gossip made room");
+	assert_eq!(q.lock().items.front().map(|(b, _)| b.clone()), Some(f(1)));
+	assert_eq!(q.lock().items.back().map(|(b, _)| b.clone()), Some(f(1002)));
+	q.close("x");
+	assert!(q.try_push(f(1003), Class::Control).is_err());
+}
+
+#[test]
+fn far_paths_get_brotli_until_measured() {
+	let hint = |kind: &str, metered: bool| PathInfo {
+		kind: kind.into(),
+		metered,
+		..Default::default()
+	};
+	let tier = |rate| sc_proto::compress::pick(rate, 0.4, &[30e6; 12]);
+	let (lan, remote) = (hint("lan", false), hint("remote", false));
+	assert_eq!(tier(plan_rate(None, Some(2), Some(&lan))), Codec::Lz4, "near, idle");
+	assert_eq!(tier(plan_rate(None, None, None)), Codec::Lz4, "nothing known");
+	assert_eq!(
+		tier(plan_rate(None, Some(120), None)),
+		Codec::Brotli(4),
+		"slow to answer"
+	);
+	assert_eq!(
+		tier(plan_rate(None, Some(5), Some(&remote))),
+		Codec::Brotli(4),
+		"remote"
+	);
+	assert_eq!(
+		tier(plan_rate(Some(90e6), Some(120), Some(&remote))),
+		Codec::Lz4,
+		"a backed-up measurement says it is fast"
+	);
+	assert_eq!(tier(plan_rate(Some(1e6), Some(2), Some(&lan))), Codec::Brotli(9));
+	assert_eq!(
+		plan_rate(Some(90e6), None, Some(&hint("relayed", false))),
+		Some(SLOW_PATH_BPS)
+	);
+	assert_eq!(
+		plan_rate(Some(90e6), None, Some(&hint("lan", true))),
+		Some(SLOW_PATH_BPS)
+	);
+}
+
+#[tokio::test]
+async fn heartbeats_merge_load_links_and_presence() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let m = [Permission::Message];
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &m)]));
+	let mut cb = cfg(&ib, vec![peer(&ia, &m)]);
+	cb.mesh.gossip_s = 1;
+	let b = start(&ib, cb);
+	let presence = Presence {
+		idle_ms: Some(5),
+		can_notify: true,
+		..Default::default()
+	};
+	let load = sc_proto::Load {
+		cpus: 8,
+		..Default::default()
+	};
+	let net = sc_proto::NetInfo {
+		uplink: "cellular".into(),
+		metered: true,
+		..Default::default()
+	};
+	b.hb.send_replace(Heartbeat {
+		load,
+		presence: presence.clone(),
+		net: net.clone(),
+		..Default::default()
+	});
+	link(&a, &b);
+	until("a has b's heartbeat", || {
+		a.mesh
+			.presence()
+			.iter()
+			.any(|(n, p, on)| n == "b" && *p == presence && *on)
+	})
+	.await;
+	let nb = a.mesh.nodes().into_iter().find(|n| n.info.name == "b").unwrap();
+	assert_eq!((nb.info.load.cpus, nb.info.links), (8, vec!["a".to_string()]));
+	assert_eq!(b.mesh.presence()[0], ("b".to_string(), presence, true));
+	assert_eq!(a.mesh.net_info(), [("b".to_string(), net)], "the far end's uplink");
+}
+
+#[tokio::test]
+async fn metered_paths_get_the_slowest_tier_and_off_disables() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let mut v = full(&[&ia, &ib]);
+	let (b, a) = (v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	until("a can seal to b", || a.ready("b")).await;
+	until("a first round trip", || {
+		a.mesh.link_stats().iter().any(|(_, rtt, _)| rtt.is_some())
+	})
+	.await;
+	// A near link (the first ping can be slow while the far side settles in).
+	a.mesh.st().links.values().for_each(|l| l.stats.note_rtt(1));
+	// Varied words: brotli squeezes them far better than lz4 does.
+	let words = [
+		"mesh ", "node ", "link ", "prekey ", "seal ", "frame ", "route ", "agent ",
+	];
+	let mut x = 7u32;
+	let body: Vec<u8> = (0..20_000)
+		.flat_map(|_| {
+			x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+			words[(x >> 16) as usize % words.len()].bytes()
+		})
+		.collect();
+	let codec_of = |frame: Vec<u8>| {
+		let Frame::Envelope(e) = from_cbor(&frame).unwrap() else {
+			panic!()
+		};
+		let s = open(&e).unwrap();
+		let z: Sealed = from_cbor(&s.body).unwrap();
+		z.ct.len()
+	};
+	let fast = codec_of(
+		a.mesh
+			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.await
+			.unwrap()
+			.0,
+	);
+	let remote = PathInfo {
+		kind: "remote".into(),
+		..Default::default()
+	};
+	a.mesh.set_path_hints([("b".to_string(), remote)].into());
+	let far = codec_of(
+		a.mesh
+			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.await
+			.unwrap()
+			.0,
+	);
+	assert!(far < fast, "remote and not measured: brotli, not lz4 ({far} < {fast})");
+	let hint = PathInfo {
+		metered: true,
+		..Default::default()
+	};
+	a.mesh.set_path_hints([("b".to_string(), hint)].into());
+	let slow = codec_of(
+		a.mesh
+			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.await
+			.unwrap()
+			.0,
+	);
+	assert!(slow < fast, "metered: brotli at a high quality ({slow} < {fast})");
+	let mut off = (*a.mesh.st().cfg).clone();
+	off.mesh.compression = "off".into();
+	a.mesh.reload(Arc::new(off));
+	let none = codec_of(
+		a.mesh
+			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.await
+			.unwrap()
+			.0,
+	);
+	assert!(none > body.len(), "off: sent as it is");
+	drop(b);
+}

@@ -1,0 +1,478 @@
+//! Read commands: status, nodes, caps, where, sessions, whoami, inbox, jobs, presence, traffic, doctor.
+
+use crate::out::{self, ago, mb, row};
+use crate::{parse_addr, unexpected};
+use anyhow::{Result, anyhow};
+use sc_client::Client;
+use sc_config::{Config, Paths};
+use sc_mcp::{connect, node_name};
+use sc_proto::api::{ApiRequest, ApiResponse, NodeStatus};
+use sc_proto::{Requirement, SessionAddr};
+use serde_json::json;
+
+async fn ask(paths: &Paths, req: ApiRequest) -> Result<ApiResponse> {
+	connect(paths, true).await?.request(&req).await
+}
+
+pub async fn status(paths: &Paths, json: bool) -> Result<()> {
+	let ApiResponse::Status(s) = ask(paths, ApiRequest::Status).await? else {
+		return Err(anyhow!("unexpected answer to status"));
+	};
+	if json {
+		return out::json(&s);
+	}
+	let up: Vec<String> = s
+		.links
+		.iter()
+		.map(|l| format!("{} ({}, {})", l.peer, l.direction, ago(l.since_ms)))
+		.collect();
+	let down: Vec<String> = s
+		.down
+		.iter()
+		.map(|l| {
+			let why = l.error.as_deref().unwrap_or("not connected");
+			if l.stopped {
+				format!(
+					"{}: {why} (stopped; `shared-compute peer retry {}` after fixing it)",
+					l.peer, l.peer
+				)
+			} else {
+				format!("{}: {why}", l.peer)
+			}
+		})
+		.collect();
+	let list = |v: Vec<String>| if v.is_empty() { "-".to_string() } else { v.join(", ") };
+	out::table(&[
+		row(["node", &s.name]),
+		row(["key", &s.key]),
+		row(["software", &s.software]),
+		row(["links", &list(up)]),
+		row(["down", &list(down)]),
+		row(["jobs", &format!("{} running here", s.running_jobs)]),
+		row(["outbox", &format!("{} waiting", s.outbox)]),
+	]);
+	Ok(())
+}
+
+async fn node_list(paths: &Paths) -> Result<Vec<NodeStatus>> {
+	match ask(paths, ApiRequest::Nodes).await? {
+		ApiResponse::Nodes { nodes } => Ok(nodes),
+		other => Err(unexpected(other)),
+	}
+}
+
+pub async fn nodes(paths: &Paths, json: bool) -> Result<()> {
+	let nodes = node_list(paths).await?;
+	if json {
+		return out::json(&nodes);
+	}
+	let mut rows = vec![row([
+		"NODE",
+		"STATE",
+		"HOPS",
+		"SYSTEM",
+		"CPU",
+		"MEM FREE",
+		"DISK FREE",
+		"JOBS",
+		"SESSIONS",
+		"SEEN",
+		"ALLOW",
+	])];
+	for n in &nodes {
+		let (i, l) = (&n.info, &n.info.load);
+		rows.push(vec![
+			i.name.clone(),
+			if n.online { "online" } else { "offline" }.into(),
+			n.hops.map_or_else(|| "-".into(), |h| h.to_string()),
+			format!("{}/{}", i.os, i.arch),
+			format!("{} x {:.1}", l.cpus, l.load1),
+			format!("{}/{}", mb(l.mem_avail_mb), mb(l.mem_total_mb)),
+			mb(l.disk_free_mb),
+			format!("{}/{}", i.slots.busy, i.slots.max),
+			i.sessions.len().to_string(),
+			ago(n.last_seen_ms),
+			if n.allow.is_empty() {
+				"-".into()
+			} else {
+				n.allow.join(",")
+			},
+		]);
+	}
+	out::table(&rows);
+	Ok(())
+}
+
+pub async fn caps(paths: &Paths, needs: &[String], json: bool) -> Result<()> {
+	let reqs = needs
+		.iter()
+		.map(|n| Requirement::parse(n))
+		.collect::<Result<Vec<_>>>()?;
+	let nodes = node_list(paths).await?;
+	let picked: Vec<_> = nodes
+		.iter()
+		.map(|n| {
+			let caps: Vec<_> = n
+				.info
+				.caps
+				.iter()
+				.filter(|c| reqs.is_empty() || reqs.iter().any(|r| r.matches_id(c)))
+				.collect();
+			(n, caps)
+		})
+		.collect();
+	if json {
+		let v: Vec<_> = picked
+			.iter()
+			.map(|(n, caps)| json!({"node": n.info.name, "online": n.online, "caps": caps}))
+			.collect();
+		return out::json(&v);
+	}
+	let mut rows = vec![row(["NODE", "CAPABILITY", "VERSION", "STATE", "DESCRIPTION"])];
+	for (n, caps) in &picked {
+		let name = if n.online {
+			n.info.name.clone()
+		} else {
+			format!("{} (offline)", n.info.name)
+		};
+		for c in caps {
+			let state = match c.state {
+				sc_proto::CapState::Ready => "ready",
+				sc_proto::CapState::Startable => "startable",
+				sc_proto::CapState::Down => "down",
+			};
+			let desc = if c.runner {
+				format!("{} [runner]", c.description)
+			} else {
+				c.description.clone()
+			};
+			rows.push(vec![
+				name.clone(),
+				c.id.clone(),
+				c.version.clone().unwrap_or_default(),
+				state.into(),
+				desc,
+			]);
+		}
+	}
+	out::table(&rows);
+	Ok(())
+}
+
+/// `where` and `run --dry-run`: candidates best first, then the excluded ones and why. Exit 1 when none fits.
+pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let mut found = None;
+	sc_mcp::stream(&mut c, &req, |r| match r {
+		ApiResponse::Placement { candidates } => {
+			found = Some(candidates);
+			false
+		}
+		_ => true,
+	})
+	.await?;
+	let cands = found.ok_or_else(|| anyhow!("the daemon sent no placement"))?;
+	if json {
+		out::json(&cands)?;
+	} else {
+		let mut rows = vec![row(["NODE", "SCORE", "RUNNER", "NOTES"])];
+		for c in cands.iter().filter(|c| c.eligible) {
+			rows.push(vec![
+				c.node.clone(),
+				format!("{:.1}", c.score),
+				c.runner.clone().unwrap_or_default(),
+				c.notes.join("; "),
+			]);
+		}
+		for c in cands.iter().filter(|c| !c.eligible) {
+			rows.push(vec![c.node.clone(), "out".into(), String::new(), c.notes.join("; ")]);
+		}
+		out::table(&rows);
+	}
+	Ok(if cands.iter().any(|c| c.eligible) { 0 } else { 1 })
+}
+
+pub async fn sessions(paths: &Paths, all: bool, json: bool) -> Result<()> {
+	let ApiResponse::Sessions { sessions } = ask(paths, ApiRequest::Sessions { all }).await? else {
+		return Err(anyhow!("unexpected answer to sessions"));
+	};
+	if json {
+		return out::json(&sessions);
+	}
+	let mut rows = vec![row(["SESSION", "NAME", "HOOKS", "SEEN", "FOLDER"])];
+	for s in &sessions {
+		rows.push(vec![
+			s.addr(),
+			s.name.clone().unwrap_or_else(|| "-".into()),
+			if s.hooks { "yes" } else { "no" }.into(),
+			ago(s.last_seen_ms),
+			s.cwd.clone(),
+		]);
+	}
+	out::table(&rows);
+	Ok(())
+}
+
+pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
+	let home = sc_config::home_dir()?;
+	let Some(mut me) = sc_agents::whoami(&home) else {
+		eprintln!("not running inside a known agent session");
+		return Ok(1);
+	};
+	// Announce it when a daemon is up; whoami itself works without one.
+	if let Ok(mut c) = connect(paths, false).await {
+		me.node = node_name(paths, &mut c).await.unwrap_or_default();
+		let _ = c.request(&ApiRequest::Register { session: me.clone() }).await;
+	} else {
+		me.node = Config::load(paths).map(|c| c.name).unwrap_or_default();
+	}
+	if json {
+		out::json(&me)?;
+	} else {
+		println!("{}:{}@{}", me.agent, me.id, me.node);
+	}
+	Ok(0)
+}
+
+pub async fn inbox(paths: &Paths, ack: bool, wait: Option<u64>, session: Option<String>, json: bool) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let session: Option<SessionAddr> = match session {
+		Some(s) => Some(parse_addr(&s, &node_name(paths, &mut c).await?)?),
+		None => sc_mcp::my_session(paths, &mut c).await,
+	};
+	let ApiResponse::Messages { messages } = c
+		.request(&ApiRequest::Inbox {
+			session,
+			ack,
+			wait_s: wait,
+		})
+		.await?
+	else {
+		return Err(anyhow!("unexpected answer to inbox"));
+	};
+	if json {
+		return out::json(&messages);
+	}
+	if messages.is_empty() {
+		out::note("no messages");
+	}
+	let shown: Vec<String> = messages.iter().map(sc_mcp::show_message).collect();
+	if !shown.is_empty() {
+		println!("{}", shown.join("\n\n"));
+	}
+	Ok(())
+}
+
+pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
+	let ApiResponse::JobList { jobs } = ask(paths, ApiRequest::Jobs).await? else {
+		return Err(anyhow!("unexpected answer to jobs"));
+	};
+	if json {
+		return out::json(&jobs);
+	}
+	let mut rows = vec![row([
+		"JOB", "STATE", "CODE", "ORIGIN", "EXECUTOR", "STARTED", "TIME", "COMMAND",
+	])];
+	for j in &jobs {
+		rows.push(vec![
+			j.job.chars().take(8).collect(),
+			j.state.clone(),
+			j.code.map_or_else(|| "-".into(), |c| c.to_string()),
+			j.origin.clone(),
+			j.executor.clone(),
+			ago(j.started_ms),
+			out::age(j.ms),
+			j.command.clone(),
+		]);
+	}
+	out::table(&rows);
+	Ok(())
+}
+
+/// `presence`; with `active`, only the active node (`here`, a name, or nothing) and never an auto-start.
+pub async fn presence(paths: &Paths, active: bool, json: bool) -> Result<i32> {
+	let mut c = match connect(paths, !active).await {
+		Ok(c) => c,
+		Err(_) if active => return Ok(1),
+		Err(e) => return Err(e),
+	};
+	let (nodes, act) = match c.request(&ApiRequest::Presence).await? {
+		ApiResponse::PresenceReport { nodes, active } => (nodes, active),
+		other => return Err(unexpected(other)),
+	};
+	if active {
+		if let Some(a) = act {
+			let here = node_name(paths, &mut c).await.unwrap_or_default();
+			println!("{}", if a == here { "here" } else { a.as_str() });
+		}
+		return Ok(0);
+	}
+	if json {
+		let v: Vec<_> = nodes
+			.iter()
+			.map(|(n, p, online)| json!({"node": n, "online": online, "presence": p}))
+			.collect();
+		out::json(&json!({"nodes": v, "active": act}))?;
+		return Ok(0);
+	}
+	let opt = |v: Option<u64>| v.map_or_else(|| "-".into(), out::age);
+	let mut rows = vec![row([
+		"NODE", "ONLINE", "IDLE", "PROMPT", "FOCUS", "NOTICES", "PRIORITY",
+	])];
+	for (n, p, online) in &nodes {
+		let shows = match (p.can_notify, p.can_fallback) {
+			(true, true) => "yes, fallback",
+			(true, false) => "yes",
+			(false, true) => "fallback",
+			(false, false) => "no",
+		};
+		let focus = p.focus.clone().unwrap_or_else(|| "-".into());
+		rows.push(vec![
+			n.clone(),
+			if *online { "yes" } else { "no" }.into(),
+			opt(p.idle_ms),
+			opt(p.prompt_age_ms),
+			if p.remote_viewer {
+				format!("{focus} (remote viewer)")
+			} else {
+				focus
+			},
+			shows.into(),
+			p.priority.to_string(),
+		]);
+	}
+	out::table(&rows);
+	match act {
+		Some(a) => println!("notices go to {a}"),
+		None => println!("nobody is active: notices go to a fallback command, if any"),
+	}
+	Ok(0)
+}
+
+pub async fn traffic(paths: &Paths, since: Option<u64>, json: bool) -> Result<()> {
+	let since_ms = since.map(|s| sc_proto::now_ms().saturating_sub(s.saturating_mul(1000)));
+	let ApiResponse::Traffic { events } = ask(paths, ApiRequest::Traffic { since_ms, limit: None }).await? else {
+		return Err(anyhow!("unexpected answer to traffic"));
+	};
+	if json {
+		return out::json(&events);
+	}
+	let mut rows = vec![row(["AGE", "DIR", "ID", "FROM", "TO", "REACHED", "READ", "TEXT"])];
+	for e in &events {
+		let from = e
+			.from_session
+			.as_ref()
+			.map_or_else(|| e.from_node.clone(), ToString::to_string);
+		rows.push(vec![
+			ago(e.ts_ms),
+			e.direction.clone(),
+			e.id.short(),
+			from,
+			out::target(&e.target),
+			e.delivered.len().to_string(),
+			e.read.len().to_string(),
+			e.preview.replace('\n', " "),
+		]);
+	}
+	out::table(&rows);
+	Ok(())
+}
+
+/// `doctor`: every check on one line each; exit 1 when something essential is wrong.
+pub async fn doctor(paths: &Paths) -> Result<i32> {
+	let mut bad = false;
+	let mut line = |ok: bool, what: &str, detail: String| {
+		bad |= !ok;
+		println!("{:<5} {what:<10} {detail}", if ok { "ok" } else { "FAIL" });
+	};
+	let cfg = Config::load(paths);
+	match &cfg {
+		Ok(c) => line(
+			true,
+			"config",
+			format!("{} (node {})", paths.config_file().display(), c.name),
+		),
+		Err(e) => line(false, "config", format!("{e:#}; run `shared-compute init`")),
+	}
+	let idf = paths.identity_file();
+	match std::fs::read_to_string(&idf) {
+		Ok(seed) => match sc_proto::Identity::from_seed_hex("doctor", &seed) {
+			Ok(id) => {
+				use std::os::unix::fs::PermissionsExt;
+				let mode = std::fs::metadata(&idf)
+					.map(|m| m.permissions().mode() & 0o777)
+					.unwrap_or(0);
+				let detail = format!("{} {}", idf.display(), id.public());
+				if mode & 0o077 == 0 {
+					line(true, "identity", detail);
+				} else {
+					line(
+						false,
+						"identity",
+						format!("{detail}: mode {mode:o}, should be 600 (chmod 600 it)"),
+					);
+				}
+			}
+			Err(e) => line(false, "identity", format!("{}: {e:#}", idf.display())),
+		},
+		Err(e) => line(false, "identity", format!("{}: {e}", idf.display())),
+	}
+	match connect(paths, false).await {
+		Err(e) => line(false, "daemon", format!("{e:#}")),
+		Ok(mut c) => daemon_checks(&mut c, &mut line).await,
+	}
+	for (agent, state) in crate::agents::hook_report() {
+		println!("{:<5} {:<10} {state}", "-", format!("hooks {agent}"));
+	}
+	Ok(i32::from(bad))
+}
+
+async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)) {
+	let st = match c.request(&ApiRequest::Status).await {
+		Ok(ApiResponse::Status(s)) => s,
+		Ok(other) => return line(false, "daemon", format!("{:#}", unexpected(other))),
+		Err(e) => return line(false, "daemon", format!("{e:#}")),
+	};
+	line(true, "daemon", format!("{} as node {}", st.software, st.name));
+	for l in &st.links {
+		line(
+			true,
+			"link",
+			format!("{} up ({}, {})", l.peer, l.direction, ago(l.since_ms)),
+		);
+	}
+	for l in &st.down {
+		let stop = if l.stopped {
+			" (stopped after an authentication failure: `peer retry`)"
+		} else {
+			""
+		};
+		line(
+			false,
+			"link",
+			format!(
+				"{} down: {}{stop}",
+				l.peer,
+				l.error.as_deref().unwrap_or("not connected")
+			),
+		);
+	}
+	line(true, "PATH", st.path_env.clone());
+	if let Ok(ApiResponse::Nodes { nodes }) = c.request(&ApiRequest::Nodes).await
+		&& let Some(me) = nodes.iter().find(|n| n.info.name == st.name)
+	{
+		let ids: Vec<&str> = me.info.caps.iter().map(|c| c.id.as_str()).collect();
+		line(true, "probes", format!("{} capabilities: {}", ids.len(), ids.join(" ")));
+	}
+	if let Ok(ApiResponse::PresenceReport { nodes, active }) = c.request(&ApiRequest::Presence).await {
+		let mine = nodes.iter().find(|(n, ..)| *n == st.name).map(|(_, p, _)| p);
+		let idle = mine.and_then(|p| p.idle_ms).map_or_else(|| "unknown".into(), out::age);
+		let shows = mine.is_some_and(|p| p.can_notify);
+		let act = active.unwrap_or_else(|| "nobody".into());
+		line(
+			true,
+			"presence",
+			format!("idle {idle}, shows notices: {shows}, active node: {act}"),
+		);
+	}
+}

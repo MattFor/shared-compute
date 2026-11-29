@@ -1,0 +1,549 @@
+//! Three daemons in one process, each with its own home, linked a–b and b–c over their link sockets and driven
+//! through sc-client; a bare mesh node stands in for a peer that may only message.
+
+#![allow(clippy::unwrap_used)]
+
+use base64::Engine;
+use sc_client::Client;
+use sc_config::{Config, DialSpec, Paths, PeerConfig, Permission};
+use sc_mesh::{Mesh, MeshEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest, StashEvent};
+use sc_proto::codec::{from_cbor, to_cbor};
+use sc_proto::{
+	ChatTarget, Dest, Heartbeat, JobFrame, JobId, JobMsg, JobSpec, NodeInfo, Notice, PublicKey, SessionAddr,
+	SessionInfo, kind, now_ms,
+};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Home {
+	name: &'static str,
+	paths: Paths,
+	key: PublicKey,
+	dir: tempfile::TempDir,
+}
+
+impl Home {
+	fn new(name: &'static str) -> Self {
+		let dir = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(dir.path());
+		paths.ensure().unwrap();
+		let key = sc_config::load_or_create_identity(&paths, name).unwrap().public();
+		Self { name, paths, key, dir }
+	}
+
+	fn path(&self, rel: &str) -> std::path::PathBuf {
+		self.dir.path().join(rel)
+	}
+
+	fn peer(&self, allow: &[Permission], dial: bool) -> PeerConfig {
+		PeerConfig {
+			name: self.name.into(),
+			key: self.key,
+			allow: allow.to_vec(),
+			dial: dial.then(|| DialSpec::Unix(self.paths.link_socket().display().to_string())),
+			wake: None,
+			addrs: vec![],
+		}
+	}
+
+	fn config(&self, peers: Vec<PeerConfig>) -> Config {
+		let mut c = Config {
+			name: self.name.into(),
+			peers,
+			..Default::default()
+		};
+		c.mesh.gossip_s = 1;
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools = vec![];
+		c.stash.min_free_gb = 0;
+		c.presence.source = "none".into();
+		// Not the machine's own uplink: the test checks who is metered.
+		c.network.metered = "no".into();
+		c
+	}
+
+	async fn ask(&self, req: ApiRequest) -> ApiResponse {
+		let mut c = Client::connect(&self.paths, false, Duration::ZERO).await.unwrap();
+		tokio::time::timeout(WAIT, c.request(&req))
+			.await
+			.expect("the daemon answers")
+			.unwrap()
+	}
+
+	/// Every response of a stream, `End` excluded.
+	async fn stream(&self, req: ApiRequest) -> Vec<ApiResponse> {
+		let mut c = Client::connect(&self.paths, false, Duration::ZERO).await.unwrap();
+		c.start(&req).await.unwrap();
+		let mut out = Vec::new();
+		while let Some(r) = tokio::time::timeout(WAIT, c.next())
+			.await
+			.expect("the stream goes on")
+			.unwrap()
+		{
+			out.push(r);
+		}
+		out
+	}
+
+	async fn start(&self) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+		let task = tokio::spawn(sc_daemon::run(self.paths.clone(), false));
+		let p = self.paths.clone();
+		until(&format!("{} to answer", self.name), async || {
+			let Ok(mut c) = Client::connect(&p, false, Duration::ZERO).await else {
+				return false;
+			};
+			let r = tokio::time::timeout(Duration::from_secs(1), c.request(&ApiRequest::Status)).await;
+			matches!(r, Ok(Ok(ApiResponse::Status(_))))
+		})
+		.await;
+		task
+	}
+}
+
+async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+	let deadline = tokio::time::Instant::now() + WAIT;
+	while tokio::time::Instant::now() < deadline {
+		if f().await {
+			return;
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	panic!("timed out waiting for {what}");
+}
+
+async fn sees(from: &Home, node: &str, ok: impl Fn(&NodeInfo) -> bool) {
+	until(&format!("{} to see {node}", from.name), async || {
+		match from.ask(ApiRequest::Nodes).await {
+			ApiResponse::Nodes { nodes } => nodes.iter().any(|n| n.online && n.info.name == node && ok(&n.info)),
+			_ => false,
+		}
+	})
+	.await;
+}
+
+async fn file_says(p: &Path, want: &str) {
+	until(&format!("{} to hold {want:?}", p.display()), async || {
+		std::fs::read_to_string(p).is_ok_and(|s| s == want)
+	})
+	.await;
+}
+
+fn session(node: &str, id: &str) -> SessionInfo {
+	SessionInfo {
+		node: node.into(),
+		agent: "tester".into(),
+		id: id.into(),
+		cwd: "/".into(),
+		hooks: true,
+		..Default::default()
+	}
+}
+
+fn addr(node: &str, id: &str) -> SessionAddr {
+	SessionAddr {
+		node: node.into(),
+		agent: "tester".into(),
+		id: id.into(),
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_nodes_end_to_end() {
+	let (a, b, c) = (Home::new("a"), Home::new("b"), Home::new("c"));
+	use Permission::{Jobs, Message, Store, Tunnel};
+
+	let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let echo_addr = echo.local_addr().unwrap().to_string();
+	tokio::spawn(async move {
+		while let Ok((s, _)) = echo.accept().await {
+			tokio::spawn(async move {
+				let (mut r, mut w) = s.into_split();
+				let _ = tokio::io::copy(&mut r, &mut w).await;
+			});
+		}
+	});
+
+	let mut ca = a.config(vec![b.peer(&[Message], true), c.peer(&[Message, Jobs, Tunnel], false)]);
+	ca.presence.source = "command".into();
+	ca.presence.idle_command = "echo 5000".into();
+	ca.notify.command = format!(
+		"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > '{}'",
+		a.path("notice.txt").display()
+	);
+	ca.tunnel.allow = vec![echo_addr.clone()];
+	ca.save(&a.paths).unwrap();
+	let mut cb = b.config(vec![a.peer(&[Message], false), c.peer(&[Message], false)]);
+	cb.presence.source = "command".into();
+	cb.presence.idle_command = "echo 900000".into();
+	cb.notify.fallback_command = format!(
+		"printf '%s|%s' \"$SC_TITLE\" \"$SC_FROM\" > '{}'",
+		b.path("fallback.txt").display()
+	);
+	cb.network.metered = "yes".into();
+	cb.save(&b.paths).unwrap();
+	let mut cc = c.config(vec![b.peer(&[Message], true), a.peer(&[Message, Store], false)]);
+	cc.stash.max_gb = 1;
+	cc.save(&c.paths).unwrap();
+
+	// The dialed node first: a refused first dial costs a backoff.
+	let tb = b.start().await;
+	let (ta, tc) = (a.start().await, c.start().await);
+	sees(&c, "a", |i| {
+		i.slots.max > 0 && i.accepts_jobs_from.iter().any(|x| x == "c")
+	})
+	.await;
+	sees(&a, "c", |_| true).await;
+	// b's uplink is metered: a's path to b says so, its path to c (b only relays) does not.
+	until("a to see b's path as metered", async || {
+		let ApiResponse::Nodes { nodes } = a.ask(ApiRequest::Nodes).await else {
+			return false;
+		};
+		let metered = |name: &str| {
+			nodes
+				.iter()
+				.find(|n| n.info.name == name)
+				.and_then(|n| n.path.clone())
+				.map(|p| p.metered)
+		};
+		metered("b") == Some(true) && metered("c") != Some(true)
+	})
+	.await;
+
+	// One daemon per state folder: a second `run` returns at once and leaves the first one answering.
+	tokio::time::timeout(WAIT, sc_daemon::run(a.paths.clone(), false))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(_)));
+	// A malformed line gets an error and the connection stays usable.
+	let mut raw = tokio::io::BufReader::new(tokio::net::UnixStream::connect(a.paths.socket()).await.unwrap());
+	raw.get_mut()
+		.write_all(b"not json\n{\"op\":\"status\"}\n")
+		.await
+		.unwrap();
+	for want in ["\"type\":\"error\"", "\"type\":\"status\""] {
+		let mut line = String::new();
+		raw.read_line(&mut line).await.unwrap();
+		assert!(line.contains(want), "{line}");
+	}
+	drop(raw);
+
+	// Chat a -> c across b, with an attachment; receipts come back to a's traffic log.
+	assert!(matches!(
+		c.ask(ApiRequest::Register {
+			session: session("c", "s-0001")
+		})
+		.await,
+		ApiResponse::Ok
+	));
+	std::fs::write(a.path("doc.txt"), "attached bytes").unwrap();
+	let sent = a
+		.ask(ApiRequest::Send {
+			target: ChatTarget::parse("tester:s-0001@c", &["tester"]),
+			text: "hello c".into(),
+			from_session: Some(addr("a", "s-a")),
+			reply_to: None,
+			attachments: vec![a.path("doc.txt").display().to_string()],
+		})
+		.await;
+	let ApiResponse::Sent { id } = sent else {
+		panic!("{sent:?}")
+	};
+	let got = c
+		.ask(ApiRequest::Inbox {
+			session: Some(addr("c", "s-0001")),
+			ack: true,
+			wait_s: Some(20),
+		})
+		.await;
+	let ApiResponse::Messages { messages } = got else {
+		panic!("{got:?}")
+	};
+	assert_eq!(messages.len(), 1, "{messages:?}");
+	let m = &messages[0];
+	assert_eq!((m.id, m.from_node.as_str(), m.text.as_str()), (id, "a", "hello c"));
+	assert_eq!(m.from_session, Some(addr("a", "s-a")));
+	assert_eq!(m.attachments.len(), 1, "{m:?}");
+	assert_eq!(
+		std::fs::read_to_string(&m.attachments[0].path).unwrap(),
+		"attached bytes"
+	);
+	until("receipts in a's traffic", async || {
+		match a
+			.ask(ApiRequest::Traffic {
+				since_ms: None,
+				limit: None,
+			})
+			.await
+		{
+			ApiResponse::Traffic { events } => events.iter().any(|e| {
+				e.id == id
+					&& e.direction == "out"
+					&& e.delivered == [addr("c", "s-0001")]
+					&& e.read == [addr("c", "s-0001")]
+			}),
+			_ => false,
+		}
+	})
+	.await;
+
+	// A job from c on a: output streams back, and so does the file it made.
+	let ws = c.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::fs::write(ws.join("in.txt"), "input").unwrap();
+	let events = c
+		.stream(ApiRequest::Run(RunRequest {
+			root: ws.display().to_string(),
+			cwd: ws.display().to_string(),
+			shell: Some("cat in.txt; printf art > made.txt".into()),
+			on: Some("a".into()),
+			return_changed: true,
+			..Default::default()
+		}))
+		.await;
+	let jobs: Vec<&JobEvent> = events
+		.iter()
+		.map(|e| match e {
+			ApiResponse::Job(j) => j,
+			other => panic!("{other:?}"),
+		})
+		.collect();
+	assert!(
+		jobs.iter()
+			.any(|j| matches!(j, JobEvent::Placed { node, .. } if node == "a")),
+		"{jobs:?}"
+	);
+	let out: Vec<u8> = jobs
+		.iter()
+		.filter_map(|j| match j {
+			JobEvent::Output { data_b64, .. } => base64::engine::general_purpose::STANDARD.decode(data_b64).ok(),
+			_ => None,
+		})
+		.flatten()
+		.collect();
+	assert_eq!(out, b"input");
+	assert!(
+		jobs.iter().any(|j| matches!(j, JobEvent::Exited { code: Some(0), .. })),
+		"{jobs:?}"
+	);
+	assert!(
+		jobs.iter()
+			.any(|j| matches!(j, JobEvent::Artefact { path, .. } if path == "made.txt")),
+		"{jobs:?}"
+	);
+	assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "art");
+	let ApiResponse::JobList { jobs } = c.ask(ApiRequest::Jobs).await else {
+		panic!()
+	};
+	assert!(
+		jobs.iter()
+			.any(|j| j.executor == "a" && j.state == "exited" && j.code == Some(0)),
+		"{jobs:?}"
+	);
+
+	// The same with keep_remote: the results stay on a until `stash get` brings them inside c's root, even a
+	// folder named like the root itself.
+	let events = c
+		.stream(ApiRequest::Run(RunRequest {
+			root: ws.display().to_string(),
+			cwd: ws.display().to_string(),
+			shell: Some("mkdir ws && printf deep > ws/inner.txt && printf top > top.txt".into()),
+			on: Some("a".into()),
+			return_changed: true,
+			keep_remote: true,
+			..Default::default()
+		}))
+		.await;
+	let kept = events
+		.iter()
+		.find_map(|e| match e {
+			ApiResponse::Job(JobEvent::Kept { entry }) => Some(entry.clone()),
+			_ => None,
+		})
+		.unwrap_or_else(|| panic!("{events:?}"));
+	assert_eq!((kept.holder.as_str(), kept.files, kept.kept), ("a", 2, true));
+	assert!(!ws.join("top.txt").exists() && !ws.join("ws").exists());
+	let get = c
+		.stream(ApiRequest::StashGet {
+			id: kept.id.clone(),
+			to: None,
+			delete_remote: true,
+		})
+		.await;
+	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
+	assert_eq!(std::fs::read_to_string(ws.join("top.txt")).unwrap(), "top");
+	assert_eq!(std::fs::read_to_string(ws.join("ws/inner.txt")).unwrap(), "deep");
+	assert!(!c.path("top.txt").exists() && !c.path("ws/inner.txt").exists());
+	let leftovers: Vec<_> = std::fs::read_dir(&ws)
+		.unwrap()
+		.flatten()
+		.map(|e| e.file_name())
+		.collect();
+	assert!(
+		!leftovers.iter().any(|n| n.to_string_lossy().contains("stash-partial")),
+		"{leftovers:?}"
+	);
+
+	// Stash from a with c holding, the local copy freed, then brought back.
+	let keep = a.path("keep");
+	std::fs::create_dir(&keep).unwrap();
+	std::fs::write(keep.join("x.bin"), "stash me").unwrap();
+	let put = a
+		.stream(ApiRequest::StashPut {
+			paths: vec![keep.display().to_string()],
+			on: Some("c".into()),
+			remove_local: true,
+		})
+		.await;
+	let Some(ApiResponse::Stash { entries }) = put.last() else {
+		panic!("{put:?}")
+	};
+	assert!(
+		put.iter()
+			.any(|e| matches!(e, ApiResponse::StashEvent(StashEvent::LocalRemoved { .. })))
+	);
+	assert!(!keep.exists());
+	let get = a
+		.stream(ApiRequest::StashGet {
+			id: entries[0].id.clone(),
+			to: None,
+			delete_remote: true,
+		})
+		.await;
+	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
+	assert_eq!(std::fs::read_to_string(keep.join("x.bin")).unwrap(), "stash me");
+
+	// A forward on c to an echo server next to a.
+	let port = std::net::TcpListener::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port();
+	let mut fwd = Client::connect(&c.paths, false, Duration::ZERO).await.unwrap();
+	fwd.start(&ApiRequest::Forward {
+		node: "a".into(),
+		target: echo_addr.clone(),
+		listen: Some(format!("127.0.0.1:{port}")),
+	})
+	.await
+	.unwrap();
+	assert!(matches!(fwd.next().await.unwrap(), Some(ApiResponse::Ok)));
+	let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+	s.write_all(b"ping").await.unwrap();
+	let mut buf = [0u8; 4];
+	tokio::time::timeout(WAIT, s.read_exact(&mut buf))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(&buf, b"ping");
+	drop((s, fwd));
+
+	// Presence: a's input is fresh, b's is old, c shows nothing; a notice from c goes to a.
+	until(
+		"c to see a as active",
+		async || matches!(c.ask(ApiRequest::Presence).await, ApiResponse::PresenceReport { active: Some(n), .. } if n == "a"),
+	)
+	.await;
+	let notice = Notice {
+		topic: "job-finished".into(),
+		title: "done; $(rm -rf x)".into(),
+		body: "it worked".into(),
+		urgency: "normal".into(),
+		..Default::default()
+	};
+	let r = c
+		.ask(ApiRequest::Notify {
+			notice: notice.clone(),
+			route: None,
+		})
+		.await;
+	assert!(
+		matches!(&r, ApiResponse::Notified { shown_on } if shown_on == &["a"]),
+		"{r:?}"
+	);
+	file_says(
+		&a.path("notice.txt"),
+		"job-finished|done; $(rm -rf x)|it worked|normal|c",
+	)
+	.await;
+
+	// Nobody active: c has no fallback of its own, so b runs its fallback command. This also reloads a's config.
+	let mut ca = Config::load(&a.paths).unwrap();
+	ca.presence.idle_command = "echo 900000".into();
+	ca.save(&a.paths).unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	until("nobody to be active", async || {
+		matches!(
+			c.ask(ApiRequest::Presence).await,
+			ApiResponse::PresenceReport { active: None, .. }
+		)
+	})
+	.await;
+	let r = c.ask(ApiRequest::Notify { notice, route: None }).await;
+	assert!(
+		matches!(&r, ApiResponse::Notified { shown_on } if shown_on == &["b"]),
+		"{r:?}"
+	);
+	file_says(&b.path("fallback.txt"), "done; $(rm -rf x)|c").await;
+
+	// Reload picks up a new peer, `d`, allowed only to message: its link is accepted and its job refused.
+	let d = Home::new("d");
+	Config::upsert_peer(&a.paths, &d.peer(&[Message], false)).unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	let dc = d.config(vec![a.peer(&[Message], false)]);
+	let id = Arc::new(sc_config::load_or_create_identity(&d.paths, "d").unwrap());
+	let store = Arc::new(sc_store::Store::open(&d.paths).unwrap());
+	let (_info, info_rx) = watch::channel(NodeInfo::default());
+	let (_hb, hb_rx) = watch::channel(Heartbeat::default());
+	let (dm, mut drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store, info_rx, hb_rx);
+	let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
+		.await
+		.unwrap();
+	dm.attach_dialed(conn, "a".into());
+	until("d to reach a", async || dm.reachable("a")).await;
+	let job = JobId::random();
+	let spec = JobSpec {
+		argv: vec!["true".into()],
+		ts_ms: now_ms(),
+		..Default::default()
+	};
+	let frame = JobFrame {
+		job,
+		seq: 0,
+		msg: JobMsg::Submit(spec),
+	};
+	dm.send(Dest::Node("a".into()), kind::JOB, to_cbor(&frame).unwrap(), true)
+		.await
+		.unwrap();
+	let reason = tokio::time::timeout(WAIT, async {
+		loop {
+			if let Some(MeshEvent::Delivery(dl)) = drx.recv().await
+				&& dl.kind == kind::JOB
+				&& let Ok(JobFrame {
+					job: j,
+					msg: JobMsg::Rejected { reason },
+					..
+				}) = from_cbor(&dl.body)
+				&& j == job
+			{
+				return reason;
+			}
+		}
+	})
+	.await
+	.expect("a refused the job");
+	assert!(reason.contains("may not run jobs"), "{reason}");
+	dm.shutdown().await;
+
+	for (h, t) in [(&a, ta), (&b, tb), (&c, tc)] {
+		assert!(matches!(h.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));
+		tokio::time::timeout(WAIT, t).await.unwrap().unwrap().unwrap();
+		assert!(!h.paths.socket().exists() && !h.paths.link_socket().exists());
+	}
+}

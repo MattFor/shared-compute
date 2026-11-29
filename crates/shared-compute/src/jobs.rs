@@ -1,0 +1,416 @@
+//! Commands that move work and files: run, fetch, pull, push, stash, forward.
+
+use crate::out::{self, row};
+use crate::{RunArgs, StashCmd, absolute, expect_ok, unexpected};
+use anyhow::{Result, anyhow, bail};
+use base64::Engine;
+use sc_config::Paths;
+use sc_mcp::{JobOutcome, connect, human_bytes, stream};
+use sc_proto::Stream;
+use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest, StashEvent};
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+
+pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
+	let here = std::env::current_dir()?;
+	let cwd = std::fs::canonicalize(&here)?;
+	let root = sc_mcp::find_root(&cwd);
+	let (argv, shell) = split_command(a.cmd);
+	let req = RunRequest {
+		root: root.to_string_lossy().into_owned(),
+		cwd: cwd.to_string_lossy().into_owned(),
+		argv,
+		shell,
+		needs: a.needs,
+		outputs: a.outputs,
+		return_changed: !a.no_return,
+		on: a.on,
+		timeout_s: a.timeout,
+		mem_mb: a.mem,
+		disk_mb: a.disk,
+		no_inputs: a.no_inputs,
+		keep_remote: a.keep_remote,
+		queue_s: a.queue,
+		dry_run: a.dry_run,
+		..Default::default()
+	};
+	if a.dry_run {
+		return crate::cmds::placement(paths, ApiRequest::Run(req), json).await;
+	}
+	run_job(paths, req).await
+}
+
+/// One word holding a space is shell text; anything else runs directly.
+fn split_command(mut cmd: Vec<String>) -> (Vec<String>, Option<String>) {
+	if cmd.len() == 1 && cmd[0].contains(char::is_whitespace) {
+		(vec![], cmd.pop())
+	} else {
+		(cmd, None)
+	}
+}
+
+/// Stream a job: output bytes to the matching local stream, progress to stderr; the job's exit status back.
+async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let mut o = JobOutcome::default();
+	let res = stream(&mut c, &ApiRequest::Run(req), |r| {
+		show_job(&r);
+		o.apply(&r);
+		true
+	})
+	.await;
+	let _ = std::io::stdout().flush();
+	if let Err(e) = res {
+		o.failed = Some(format!("{e:#}"));
+	}
+	match &o.failed {
+		Some(f) => eprintln!("shared-compute: job failed: {f}"),
+		None if o.exited.is_none() => eprintln!("shared-compute: the job ended without an exit status"),
+		None => {}
+	}
+	Ok(o.code())
+}
+
+fn show_job(r: &ApiResponse) {
+	let ev = match r {
+		ApiResponse::Job(ev) => ev,
+		ApiResponse::Kept { entry } => {
+			return out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id));
+		}
+		_ => return,
+	};
+	match ev {
+		JobEvent::Output { stream, data_b64 } => {
+			let data = base64::engine::general_purpose::STANDARD
+				.decode(data_b64)
+				.unwrap_or_default();
+			let _ = match stream {
+				Stream::Stdout => std::io::stdout()
+					.write_all(&data)
+					.and_then(|()| std::io::stdout().flush()),
+				Stream::Stderr => std::io::stderr().write_all(&data),
+			};
+		}
+		JobEvent::Placed {
+			node, score, runner, ..
+		} => {
+			let via = runner.as_ref().map(|r| format!(" via {r}")).unwrap_or_default();
+			out::note(&format!("running on {node}{via} (score {score:.1})"));
+		}
+		JobEvent::Syncing { files, bytes } => out::note(&format!("sending {files} files, {}", human_bytes(*bytes))),
+		JobEvent::Started { node, stage } => {
+			if let Some(s) = stage {
+				out::note(&format!("{s} on {node}"));
+			}
+		}
+		JobEvent::Queued { ahead } => out::note(&format!("queued, {ahead} ahead")),
+		JobEvent::Exited { code, signal, ms } => {
+			let how = code.map_or_else(
+				|| format!("killed by signal {}", signal.unwrap_or(0)),
+				|c| format!("exit {c}"),
+			);
+			out::note(&format!("{how} after {:.1} s", *ms as f64 / 1000.0));
+		}
+		JobEvent::Artefact { path, size } => out::note(&format!("back: {path} ({})", human_bytes(*size))),
+		JobEvent::Skipped { path, reason } => out::note(&format!("not brought back: {path} ({reason})")),
+		JobEvent::Kept { entry } => out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id)),
+		JobEvent::Failed { .. } => {}
+	}
+}
+
+/// The file name `fetch` saves a URL as: its last path segment with anything unusual replaced.
+fn fetch_name(url: &str) -> String {
+	let path = url.split(['?', '#']).next().unwrap_or_default();
+	let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+	let last = path
+		.split_once('/')
+		.map_or("", |(_, p)| p)
+		.rsplit('/')
+		.next()
+		.unwrap_or_default();
+	let clean: String = last
+		.chars()
+		.map(|c| {
+			if c.is_ascii_alphanumeric() || "._-".contains(c) {
+				c
+			} else {
+				'_'
+			}
+		})
+		.collect();
+	let clean = clean.trim_start_matches(['.', '-']).to_string();
+	if clean.is_empty() { "download".into() } else { clean }
+}
+
+pub async fn fetch(
+	paths: &Paths,
+	url: &str,
+	on: Option<String>,
+	keep_remote: bool,
+	name: Option<String>,
+) -> Result<i32> {
+	if !url.contains("://") || url.starts_with('-') {
+		bail!("{url:?} is not a URL (give the scheme, such as https://)");
+	}
+	let name = name.unwrap_or_else(|| fetch_name(url));
+	if name.contains('/') || name.starts_with('-') || name == "." || name == ".." || name.is_empty() {
+		bail!("{name:?} is not a plain file name");
+	}
+	let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+	let argv = ["curl", "-fL", "--retry", "3", "-o", &name, url]
+		.map(String::from)
+		.to_vec();
+	run_job(
+		paths,
+		RunRequest {
+			root: cwd.clone(),
+			cwd,
+			argv,
+			needs: vec!["tool/curl".into()],
+			outputs: vec![glob_escape(&name)],
+			return_changed: true,
+			on,
+			no_inputs: true,
+			keep_remote,
+			..Default::default()
+		},
+	)
+	.await
+}
+
+/// POSIX single quoting.
+fn sh_quote(s: &str) -> String {
+	format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `name` as an `outputs` glob matching only itself (the executor's globs take backslash escapes).
+fn glob_escape(name: &str) -> String {
+	name.chars()
+		.flat_map(|c| ("*?[]{}\\".contains(c).then_some('\\')).into_iter().chain([c]))
+		.collect()
+}
+
+pub async fn pull(paths: &Paths, node: String, path: &str, dest: Option<PathBuf>) -> Result<i32> {
+	if !path.starts_with('/') {
+		bail!("{path:?} must be an absolute path on {node}");
+	}
+	let base = path
+		.trim_end_matches('/')
+		.rsplit('/')
+		.next()
+		.unwrap_or_default()
+		.to_string();
+	if base.is_empty() || base == "." || base == ".." {
+		bail!("{path:?} does not name a file or folder");
+	}
+	let dest = dest.map_or_else(std::env::current_dir, Ok)?;
+	std::fs::create_dir_all(&dest)?;
+	let dest = std::fs::canonicalize(&dest)?.to_string_lossy().into_owned();
+	run_job(
+		paths,
+		RunRequest {
+			root: dest.clone(),
+			cwd: dest,
+			shell: Some(format!("cp -a -- {} ./", sh_quote(path.trim_end_matches('/')))),
+			// `*` stops at `/`, so the folder's contents need their own glob.
+			outputs: vec![glob_escape(&base), format!("{}/**", glob_escape(&base))],
+			return_changed: true,
+			on: Some(node),
+			no_inputs: true,
+			..Default::default()
+		},
+	)
+	.await
+}
+
+/// Print a stash event: progress on stderr, fetched paths on stdout; a failure goes into `failed`.
+fn show_stash(ev: StashEvent, tty: bool, failed: &mut Option<String>) {
+	match ev {
+		StashEvent::Placed { node, bytes } => out::note(&format!("to {node}, {}", human_bytes(bytes))),
+		StashEvent::Progress { done, total } if tty => {
+			eprint!("\r{} of {}   ", human_bytes(done), human_bytes(total));
+			if done >= total {
+				eprintln!();
+			}
+		}
+		StashEvent::Progress { .. } => {}
+		StashEvent::Stored { id } => out::note(&format!("verified there as {id}")),
+		StashEvent::LocalRemoved { bytes } => out::note(&format!("local copy removed, {} freed", human_bytes(bytes))),
+		StashEvent::Fetched { path } => println!("{path}"),
+		StashEvent::Failed { reason } => *failed = Some(reason),
+	}
+}
+
+pub async fn push(paths: &Paths, node: String, files: &[PathBuf]) -> Result<i32> {
+	let files = files.iter().map(|p| absolute(p)).collect::<Result<Vec<_>>>()?;
+	let mut c = connect(paths, true).await?;
+	let (tty, mut failed, mut done) = (std::io::stderr().is_terminal(), None, None);
+	stream(&mut c, &ApiRequest::Push { node, paths: files }, |r| match r {
+		ApiResponse::StashEvent(ev) => {
+			show_stash(ev, tty, &mut failed);
+			true
+		}
+		ApiResponse::Pushed { node, dir, files } => {
+			done = Some((node, dir, files));
+			false
+		}
+		_ => true,
+	})
+	.await?;
+	if let Some(f) = failed {
+		bail!("push failed: {f}");
+	}
+	let (node, dir, n) = done.ok_or_else(|| anyhow!("the daemon did not confirm the push"))?;
+	out::note(&format!("{n} files on {node} in"));
+	println!("{dir}");
+	Ok(0)
+}
+
+pub async fn stash(paths: &Paths, cmd: StashCmd, json: bool) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let tty = std::io::stderr().is_terminal();
+	let req = match cmd {
+		StashCmd::Ls => {
+			let ApiResponse::Stash { entries } = c.request(&ApiRequest::StashList).await? else {
+				bail!("unexpected answer to stash ls");
+			};
+			if json {
+				out::json(&entries)?;
+				return Ok(0);
+			}
+			let mut rows = vec![row([
+				"ID",
+				"NAME",
+				"HOLDER",
+				"SIZE",
+				"FILES",
+				"STATE",
+				"STORED",
+				"LOCAL COPY",
+			])];
+			for e in &entries {
+				rows.push(vec![
+					e.id.chars().take(8).collect(),
+					e.name.clone(),
+					e.holder.clone(),
+					human_bytes(e.size),
+					e.files.to_string(),
+					e.state.clone(),
+					out::ago(e.created_ms),
+					if e.local_removed { "removed" } else { "kept" }.into(),
+				]);
+			}
+			out::table(&rows);
+			return Ok(0);
+		}
+		StashCmd::Rm { id } => {
+			expect_ok(c.request(&ApiRequest::StashRm { id: id.clone() }).await?)?;
+			eprintln!("removed {id}");
+			return Ok(0);
+		}
+		StashCmd::Put {
+			paths: files,
+			on,
+			remove_local,
+		} => {
+			let paths = files.iter().map(|p| absolute(p)).collect::<Result<Vec<_>>>()?;
+			ApiRequest::StashPut {
+				paths,
+				on,
+				remove_local,
+			}
+		}
+		StashCmd::Get { id, to, delete_remote } => {
+			let to = to.as_deref().map(absolute).transpose()?;
+			ApiRequest::StashGet { id, to, delete_remote }
+		}
+	};
+	let mut failed = None;
+	stream(&mut c, &req, |r| match r {
+		ApiResponse::StashEvent(ev) => {
+			show_stash(ev, tty, &mut failed);
+			true
+		}
+		ApiResponse::Stash { entries } => {
+			for e in entries {
+				println!("{}", e.id);
+			}
+			false
+		}
+		_ => true,
+	})
+	.await?;
+	match failed {
+		Some(f) => bail!("{f}; nothing local was deleted"),
+		None => Ok(0),
+	}
+}
+
+pub async fn forward(paths: &Paths, node: String, target: String, listen: Option<String>) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let req = ApiRequest::Forward {
+		node: node.clone(),
+		target: target.clone(),
+		listen: listen.clone(),
+	};
+	c.start(&req).await?;
+	match c.next().await? {
+		Some(ApiResponse::Ok) => {}
+		Some(other) => return Err(unexpected(other)),
+		None => bail!("the daemon closed the forward"),
+	}
+	let port = target.rsplit(':').next().unwrap_or_default();
+	let at = listen.unwrap_or_else(|| format!("127.0.0.1:{port}"));
+	out::note(&format!("{at} here reaches {target} on {node}; Ctrl-C stops"));
+	loop {
+		tokio::select! {
+			_ = tokio::signal::ctrl_c() => return Ok(()),
+			r = c.next() => match r? {
+				None | Some(ApiResponse::End) => bail!("the forward ended"),
+				Some(ApiResponse::Error { message }) => bail!(message),
+				Some(_) => {}
+			},
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn commands_split() {
+		assert_eq!(
+			split_command(vec!["make test".into()]),
+			(vec![], Some("make test".into()))
+		);
+		assert_eq!(split_command(vec!["make".into()]), (vec!["make".to_string()], None));
+		let words = vec!["echo".to_string(), "a b".to_string()];
+		assert_eq!(split_command(words.clone()), (words, None));
+	}
+
+	#[test]
+	fn fetch_names() {
+		assert_eq!(fetch_name("https://example.com/files/big.iso?x=1#y"), "big.iso");
+		assert_eq!(fetch_name("https://example.com/"), "download");
+		assert_eq!(fetch_name("https://example.com"), "download");
+		assert_eq!(fetch_name("https://example.com/a/..%2f..%2fetc"), "_2f.._2fetc");
+		assert_eq!(fetch_name("ftp://h/-rf"), "rf");
+		assert_eq!(sh_quote("it's"), r"'it'\''s'");
+		for name in ["a[1].txt", "x*y?{z}", r"back\slash", "plain"] {
+			let g = globset::GlobBuilder::new(&glob_escape(name))
+				.literal_separator(true)
+				.build()
+				.unwrap();
+			assert!(g.compile_matcher().is_match(name), "{name}");
+		}
+		let g = globset::Glob::new(&glob_escape("a[1]")).unwrap().compile_matcher();
+		assert!(!g.is_match("a1"));
+	}
+
+	#[test]
+	fn cwd_lies_inside_its_root() {
+		let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+		assert!(here.starts_with(sc_mcp::find_root(&here)));
+	}
+}

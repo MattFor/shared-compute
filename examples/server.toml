@@ -1,0 +1,34 @@
+# An always-on small server: never runs jobs, relays traffic between machines that cannot reach each other, lends
+# its disk, and vouches for every machine it lists. A node that gives this server `introduce` learns those machines
+# with its own `policy.introduced_allow`, so a new machine joins the mesh by being added here once.
+name = "server"
+
+[jobs]
+max_jobs = 0                    # 0: never run jobs here
+
+[stash]
+max_gb = 200
+min_free_gb = 20
+
+[presence]
+source = "none"                 # nobody sits at it
+
+[notify]
+# Run here when a notice finds no active node: a push service, mail.
+fallback_command = 'curl -fsS -H "Title: $SC_TITLE" -d "$SC_BODY" https://push.example.com/my-topic'
+
+# The other machines dial this one, so no `dial` here.
+[[peer]]
+name = "desktop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "store"]
+
+[[peer]]
+name = "laptop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "store"]
+
+[[peer]]
+name = "phone"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message"]

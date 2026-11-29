@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Install shared-compute into ~/.local/bin, create this node's identity and config, and print its join line.
+# Usage: scripts/install [BINARY] [--name NAME] [--autostart desktop|systemd|runit]
+# Without BINARY it builds one with cargo. --autostart runit needs SVDIR (the user's runit service directory).
+set -euo pipefail
+
+usage() {
+    sed -n '3,4s/^# //p' "$0"
+}
+
+die() {
+    echo "install: $*" >&2
+    exit 2
+}
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bin='' name='' autostart=''
+while (($#)); do
+    case $1 in
+        --name)
+            name=${2:?--name needs a value}
+            shift 2
+            ;;
+        --autostart)
+            autostart=${2:?--autostart needs a value}
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        -*) die "unknown option $1" ;;
+        *)
+            bin=$1
+            shift
+            ;;
+    esac
+done
+
+case $autostart in
+    '' | desktop | systemd) ;;
+    runit) [[ -n ${SVDIR:-} ]] || die "set SVDIR to your runit user service directory" ;;
+    *) die "--autostart takes desktop, systemd or runit" ;;
+esac
+
+if [[ -z $bin ]]; then
+    (cd "$repo" && cargo build --locked --release -p shared-compute)
+    target=${CARGO_TARGET_DIR:-target}
+    [[ $target == /* ]] || target=$repo/$target
+    bin=$target/release/shared-compute
+fi
+[[ -x $bin ]] || die "$bin is not an executable"
+
+dest=$HOME/.local/bin/shared-compute
+mkdir -p "${dest%/*}"
+# Rename into place: a running daemon keeps its old binary instead of failing with "text file busy".
+install -m 755 "$bin" "$dest.new"
+mv -f "$dest.new" "$dest"
+
+# init prints the join line.
+if [[ -n $name ]]; then
+    "$dest" init --name "$name"
+else
+    "$dest" init
+fi
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+case $autostart in
+    desktop)
+        mkdir -p "$config/autostart"
+        sed "s|^Exec=shared-compute|Exec=\"$dest\"|" "$repo/packaging/shared-compute.desktop" \
+            >"$config/autostart/shared-compute.desktop"
+        ;;
+    systemd)
+        mkdir -p "$config/systemd/user"
+        cp "$repo/packaging/systemd/shared-compute.service" "$config/systemd/user/"
+        systemctl --user daemon-reload
+        systemctl --user enable --now shared-compute.service
+        ;;
+    runit)
+        mkdir -p "$SVDIR/shared-compute"
+        install -m 755 "$repo/packaging/runit/run" "$SVDIR/shared-compute/run"
+        ;;
+esac
+
+case :$PATH: in
+    *:"${dest%/*}":*) ;;
+    *) echo "install: add ${dest%/*} to PATH" >&2 ;;
+esac

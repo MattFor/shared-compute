@@ -1,0 +1,497 @@
+//! Launching a job's command and its runner stages: limits, clean environment, process groups, output.
+
+use crate::FrameTx;
+use base64::Engine;
+use sc_config::CapabilityConfig;
+use sc_proto::api::JobEvent;
+use sc_proto::{BLOB_CHUNK, JobFrame, JobId, JobMsg, Stream};
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+
+/// Largest `Output` chunk.
+pub const OUTPUT_CHUNK: usize = 64 << 10;
+
+/// Why a job is being stopped from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kill {
+	Cancel,
+	Orphan,
+	Timeout,
+}
+
+pub(crate) type KillTx = Arc<watch::Sender<Option<Kill>>>;
+pub(crate) type KillRx = watch::Receiver<Option<Kill>>;
+
+/// Set the kill reason unless one is set already.
+pub(crate) fn set_kill(k: &KillTx, why: Kill) {
+	k.send_if_modified(|v| {
+		if v.is_none() {
+			*v = Some(why);
+			true
+		} else {
+			false
+		}
+	});
+}
+
+/// Set `Timeout` after `secs`; abort the handle when the job ends.
+pub(crate) fn kill_after(k: &KillTx, secs: u64) -> tokio::task::JoinHandle<()> {
+	let k = k.clone();
+	tokio::spawn(async move {
+		tokio::time::sleep(Duration::from_secs(secs)).await;
+		set_kill(&k, Kill::Timeout);
+	})
+}
+
+/// Wait until a kill reason is set.
+pub(crate) async fn killed(kill: &mut KillRx) -> Kill {
+	kill.wait_for(Option::is_some)
+		.await
+		.ok()
+		.and_then(|r| *r)
+		.unwrap_or(Kill::Cancel)
+}
+
+/// Wait for `fut` unless a kill comes first.
+pub(crate) async fn or_kill<T>(kill: &mut KillRx, fut: impl Future<Output = T>) -> Result<T, Kill> {
+	tokio::select! {
+		v = fut => Ok(v),
+		k = killed(kill) => Err(k),
+	}
+}
+
+/// How a stage or command stopped short.
+#[derive(Debug)]
+pub(crate) enum Stop {
+	Kill(Kill),
+	Fail(String),
+}
+
+impl From<Kill> for Stop {
+	fn from(k: Kill) -> Self {
+		Stop::Kill(k)
+	}
+}
+
+/// Where job messages go: to the other node as frames, or (a job run in place) to the client as events.
+pub(crate) enum Sink {
+	Remote {
+		tx: FrameTx,
+		dest: String,
+		job: JobId,
+		seq: u32,
+	},
+	Local {
+		tx: mpsc::Sender<JobEvent>,
+		node: String,
+	},
+}
+
+impl Sink {
+	pub fn remote(tx: FrameTx, dest: &str, job: JobId) -> Self {
+		Sink::Remote {
+			tx,
+			dest: dest.into(),
+			job,
+			seq: 0,
+		}
+	}
+
+	pub async fn send(&mut self, msg: JobMsg) {
+		match self {
+			Sink::Remote { tx, dest, job, seq } => {
+				*seq += 1;
+				let _ = tx
+					.send((
+						dest.clone(),
+						JobFrame {
+							job: *job,
+							seq: *seq,
+							msg,
+						},
+					))
+					.await;
+			}
+			Sink::Local { tx, node } => {
+				if let Some(ev) = to_event(node, msg) {
+					let _ = tx.send(ev).await;
+				}
+			}
+		}
+	}
+}
+
+/// The client's view of an executor message about the command, if it has one.
+pub(crate) fn to_event(node: &str, msg: JobMsg) -> Option<JobEvent> {
+	match msg {
+		JobMsg::Started { stage, .. } => Some(JobEvent::Started {
+			node: node.into(),
+			stage,
+		}),
+		JobMsg::Output { stream, data } => Some(JobEvent::Output {
+			stream,
+			data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+		}),
+		JobMsg::Exited { code, signal, ms } => Some(JobEvent::Exited { code, signal, ms }),
+		_ => None,
+	}
+}
+
+/// Send `path` (exactly `size` bytes) as `Blob`s; the receiver checks the hash.
+pub(crate) async fn send_file(sink: &mut Sink, root: &Path, path: &str, size: u64) -> std::io::Result<()> {
+	let mut f = tokio::fs::File::from_std(crate::fsx::open_nofollow(&root.join(path))?);
+	let mut left = size;
+	let mut offset = 0;
+	loop {
+		let n = left.min(BLOB_CHUNK as u64) as usize;
+		let mut data = vec![0; n];
+		f.read_exact(&mut data).await?;
+		left -= n as u64;
+		sink.send(JobMsg::Blob {
+			path: path.into(),
+			offset,
+			data,
+			last: left == 0,
+		})
+		.await;
+		offset += n as u64;
+		if left == 0 {
+			return Ok(());
+		}
+	}
+}
+
+/// Number of CPUs here.
+pub(crate) fn ncpus() -> u32 {
+	std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+}
+
+/// `taskset` list for job slot `slot` with `n` CPUs each, wrapping around the CPUs there are.
+pub(crate) fn cpu_list(slot: u32, n: u32) -> String {
+	let total = ncpus();
+	let cpus: Vec<String> = (0..n.min(total))
+		.map(|i| ((slot * n + i) % total).to_string())
+		.collect();
+	cpus.join(",")
+}
+
+/// A program on `path_env`, if there is one.
+fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
+	path_env
+		.split(':')
+		.filter(|d| !d.is_empty())
+		.map(|d| Path::new(d).join(prog))
+		.find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// Limits and environment shared by every command of a job.
+pub(crate) struct Launch<'a> {
+	pub path_env: &'a str,
+	pub nice: i32,
+	pub cpus: Option<String>,
+	pub jobs: u32,
+	pub env: &'a BTreeMap<String, String>,
+}
+
+impl Launch<'_> {
+	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present), in its own process group, with a
+	/// clean environment.
+	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
+		let mut all: Vec<String> = Vec::new();
+		if let Some(p) = which(self.path_env, "nice") {
+			all.extend([p.to_string_lossy().into_owned(), "-n".into(), self.nice.to_string()]);
+		}
+		if let Some(p) = which(self.path_env, "ionice") {
+			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
+		}
+		if let (Some(p), Some(c)) = (which(self.path_env, "taskset"), &self.cpus) {
+			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
+		}
+		all.extend(words.iter().map(|w| w.to_string()));
+		let mut cmd = Command::new(&all[0]);
+		cmd.args(&all[1..])
+			.current_dir(dir)
+			.env_clear()
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.process_group(0);
+		let n = self.jobs.to_string();
+		for k in [
+			"CARGO_BUILD_JOBS",
+			"CMAKE_BUILD_PARALLEL_LEVEL",
+			"RAYON_NUM_THREADS",
+			"OMP_NUM_THREADS",
+		] {
+			cmd.env(k, &n);
+		}
+		cmd.env("MAKEFLAGS", format!("-j{n}"));
+		for k in ["HOME", "LANG", "TERM"] {
+			if let Some(v) = std::env::var_os(k) {
+				cmd.env(k, v);
+			}
+		}
+		cmd.env("PATH", self.path_env).envs(self.env);
+		cmd
+	}
+}
+
+fn kill_group(pid: Option<rustix::process::Pid>) {
+	if let Some(p) = pid {
+		let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
+	}
+}
+
+fn reader<R: AsyncRead + Unpin + Send + 'static>(
+	r: Option<R>,
+	stream: Stream,
+	tx: mpsc::Sender<(Stream, Vec<u8>)>,
+) -> tokio::task::JoinHandle<()> {
+	tokio::spawn(async move {
+		let Some(mut r) = r else { return };
+		let mut buf = vec![0; OUTPUT_CHUNK];
+		while let Ok(n) = r.read(&mut buf).await {
+			if n == 0 || tx.send((stream, buf[..n].to_vec())).await.is_err() {
+				break;
+			}
+		}
+	})
+}
+
+/// Run one command to its end, streaming its output. The whole process group is killed when the command ends
+/// (so a leftover background child cannot hold the pipes open) or when a kill arrives.
+pub(crate) async fn run_cmd(
+	mut cmd: Command,
+	sink: &mut Sink,
+	kill: &mut KillRx,
+) -> Result<(Option<i32>, Option<i32>), Stop> {
+	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
+	let pid = child.id().and_then(|p| rustix::process::Pid::from_raw(p as i32));
+	let (otx, mut orx) = mpsc::channel(8);
+	let readers = [
+		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
+		reader(child.stderr.take(), Stream::Stderr, otx),
+	];
+	let mut stopped = None;
+	let status = loop {
+		tokio::select! {
+			Some((stream, data)) = orx.recv() => sink.send(JobMsg::Output { stream, data }).await,
+			st = child.wait() => break st,
+			k = killed(kill) => {
+				stopped = Some(k);
+				kill_group(pid);
+				break child.wait().await;
+			}
+		}
+	};
+	kill_group(pid);
+	let drain = async {
+		while let Some((stream, data)) = orx.recv().await {
+			sink.send(JobMsg::Output { stream, data }).await;
+		}
+	};
+	let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+	for r in readers {
+		r.abort();
+	}
+	if let Some(k) = stopped {
+		return Err(Stop::Kill(k));
+	}
+	let st = status.map_err(|e| Stop::Fail(format!("waiting for the command: {e}")))?;
+	Ok((st.code(), st.signal()))
+}
+
+/// Fill `{name}` placeholders in one pass, so text a value brings in is never filled again.
+pub(crate) fn fill(t: &str, vars: &[(&str, &str)]) -> String {
+	let mut out = String::new();
+	let mut rest = t;
+	while let Some(i) = rest.find('{') {
+		out.push_str(&rest[..i]);
+		let after = &rest[i + 1..];
+		match vars
+			.iter()
+			.find(|(k, _)| after.strip_prefix(k).is_some_and(|r| r.starts_with('}')))
+		{
+			Some((k, v)) => {
+				out.push_str(v);
+				rest = &after[k.len() + 1..];
+			}
+			None => {
+				out.push('{');
+				rest = after;
+			}
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
+/// One job's command, ready to run in `root`.
+pub(crate) struct Job<'a> {
+	pub launch: Launch<'a>,
+	pub root: &'a Path,
+	pub cwd: &'a str,
+	pub argv: &'a [String],
+	pub shell: Option<&'a str>,
+	pub name: String,
+	pub runner: Option<&'a CapabilityConfig>,
+}
+
+fn describe(code: Option<i32>, signal: Option<i32>) -> String {
+	match (code, signal) {
+		(Some(c), _) => format!("exit {c}"),
+		(_, Some(s)) => format!("killed by signal {s}"),
+		_ => "ended".into(),
+	}
+}
+
+/// Run the job: directly, or through its runner's stages (`start` when the probe says the environment is down,
+/// `sync_in`, `run`, `sync_out`). Sends `Started` for each step, `Output`, and `Exited` for the command.
+pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> Result<(), Stop> {
+	let cwd = crate::fsx::make_dir(j.root, j.cwd).map_err(|e| Stop::Fail(format!("cwd: {e:#}")))?;
+	let shell_words;
+	let words: Vec<&str> = match j.shell {
+		Some(s) => {
+			shell_words = ["sh", "-c", s];
+			shell_words.to_vec()
+		}
+		None => j.argv.iter().map(String::as_str).collect(),
+	};
+	let Some((cap, r)) = j.runner.and_then(|c| Some((c, c.runner.as_ref()?))) else {
+		sink.send(JobMsg::Started {
+			runner: None,
+			stage: None,
+		})
+		.await;
+		let t = Instant::now();
+		let (code, signal) = run_cmd(j.launch.command(&words, &cwd), sink, kill).await?;
+		sink.send(JobMsg::Exited {
+			code,
+			signal,
+			ms: t.elapsed().as_millis() as u64,
+		})
+		.await;
+		return Ok(());
+	};
+	let cmd = j.shell.map_or_else(|| j.argv.join(" "), str::to_string);
+	let sh_text = match j.shell {
+		Some(s) => s.to_string(),
+		None => shlex::try_join(words.iter().copied()).map_err(|e| Stop::Fail(format!("command: {e}")))?,
+	};
+	let cmd_sh = shlex::try_quote(&sh_text)
+		.map_err(|e| Stop::Fail(format!("command: {e}")))?
+		.into_owned();
+	let workdir = j.root.to_string_lossy();
+	let vars = [
+		("workdir", &*workdir),
+		("name", &j.name),
+		("cwd", j.cwd),
+		("cmd", &cmd),
+		("cmd_sh", &cmd_sh),
+	];
+	let st = Stage {
+		j,
+		cap: &cap.id,
+		vars: &vars,
+	};
+	if let Some(probe) = &cap.probe
+		&& !probe_ok(&j.launch, probe, j.root).await
+	{
+		match &r.start {
+			Some(s) => must("start", st.run("start", s, sink, kill).await?)?,
+			None => return Err(Stop::Fail(format!("{} is down and its runner has no start", cap.id))),
+		}
+	}
+	if let Some(s) = &r.sync_in {
+		must("sync_in", st.run("sync_in", s, sink, kill).await?)?;
+	}
+	let t = Instant::now();
+	let (code, signal) = st.run("run", &r.run, sink, kill).await?;
+	sink.send(JobMsg::Exited {
+		code,
+		signal,
+		ms: t.elapsed().as_millis() as u64,
+	})
+	.await;
+	if let Some(s) = &r.sync_out {
+		must("sync_out", st.run("sync_out", s, sink, kill).await?)?;
+	}
+	Ok(())
+}
+
+fn must(name: &str, (code, signal): (Option<i32>, Option<i32>)) -> Result<(), Stop> {
+	match code {
+		Some(0) => Ok(()),
+		_ => Err(Stop::Fail(format!("{name}: {}", describe(code, signal)))),
+	}
+}
+
+struct Stage<'a> {
+	j: &'a Job<'a>,
+	cap: &'a str,
+	vars: &'a [(&'a str, &'a str)],
+}
+
+impl Stage<'_> {
+	async fn run(
+		&self,
+		name: &str,
+		template: &str,
+		sink: &mut Sink,
+		kill: &mut KillRx,
+	) -> Result<(Option<i32>, Option<i32>), Stop> {
+		sink.send(JobMsg::Started {
+			runner: Some(self.cap.into()),
+			stage: Some(name.into()),
+		})
+		.await;
+		let text = fill(template, self.vars);
+		run_cmd(self.j.launch.command(&["sh", "-c", &text], self.j.root), sink, kill).await
+	}
+}
+
+/// Whether a capability's probe says it is up (exit 0 within 30 s).
+async fn probe_ok(launch: &Launch<'_>, probe: &str, dir: &Path) -> bool {
+	let mut cmd = launch.command(&["sh", "-c", probe], dir);
+	cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+	let Ok(mut child) = cmd.spawn() else { return false };
+	matches!(tokio::time::timeout(Duration::from_secs(30), child.wait()).await, Ok(Ok(s)) if s.success())
+}
+
+/// Run a stage's command outside any job (`stop`), with a 10-minute ceiling.
+pub(crate) async fn run_plain(launch: &Launch<'_>, text: &str, dir: &Path) -> bool {
+	let mut cmd = launch.command(&["sh", "-c", text], dir);
+	cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+	let Ok(mut child) = cmd.spawn() else { return false };
+	matches!(tokio::time::timeout(Duration::from_secs(600), child.wait()).await, Ok(Ok(s)) if s.success())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn fill_is_one_pass() {
+		let v = [("cwd", "{cmd}"), ("cmd", "echo {cwd}"), ("cmd_sh", "'x'")];
+		assert_eq!(
+			fill("cd {cwd}; {cmd} {cmd_sh} {other} {", &v),
+			"cd {cmd}; echo {cwd} 'x' {other} {"
+		);
+	}
+
+	#[test]
+	fn cpu_lists_wrap() {
+		let total = ncpus();
+		assert_eq!(cpu_list(0, 1), "0");
+		assert_eq!(cpu_list(1, 1), (1 % total).to_string());
+		assert_eq!(cpu_list(0, total + 5).split(',').count() as u32, total);
+	}
+}

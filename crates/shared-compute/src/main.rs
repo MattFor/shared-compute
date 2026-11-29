@@ -1,0 +1,811 @@
+//! `shared-compute`: the CLI, and the `daemon`, `link`, `mcp` and `hook` entry points.
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Parser, Subcommand};
+use sc_config::{Config, DialSpec, Paths, PeerConfig, Permission};
+use sc_mcp::{connect, unexpected};
+use sc_proto::api::{ApiRequest, ApiResponse};
+use sc_proto::{ChatTarget, Notice, SessionAddr};
+use std::path::{Path, PathBuf};
+
+mod agents;
+mod cmds;
+mod jobs;
+mod out;
+
+/// Mesh of machines for coding agents: messages between sessions, jobs where the environment fits, files, notices.
+#[derive(Debug, Parser)]
+#[command(name = "shared-compute", version, about, max_term_width = 120)]
+struct Cli {
+	/// Print JSON instead of text (read commands).
+	#[arg(long, global = true)]
+	json: bool,
+	#[command(subcommand)]
+	cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+	/// Create this node's identity and config; print its join line.
+	Init {
+		/// Node name (lowercase kebab-case); default: the host name.
+		#[arg(long)]
+		name: Option<String>,
+	},
+	/// Print `shared-compute peer add NAME KEY` for this node, to paste on another one.
+	JoinLine,
+	/// Edit and inspect the peer table.
+	#[command(subcommand)]
+	Peer(PeerCmd),
+	/// This node: links, peers that are down and why, jobs, outbox.
+	Status,
+	/// Every known node.
+	Nodes,
+	/// What each node offers (only capabilities matching NEEDS, when given).
+	Caps {
+		/// Requirements such as gpu/nvidia or tool/python3:version>=3.12.
+		needs: Vec<String>,
+	},
+	/// Where a job with these needs would run, and why other nodes are out.
+	Where {
+		/// Requirements.
+		#[arg(required = true)]
+		needs: Vec<String>,
+	},
+	/// Live agent sessions (this node, or every node with --all).
+	Sessions {
+		/// Every node.
+		#[arg(long)]
+		all: bool,
+	},
+	/// The agent session this command runs in.
+	Whoami,
+	/// Send a message: TARGET TEXT, or --reply ID TEXT.
+	Send(SendArgs),
+	/// Messages for this session.
+	Inbox {
+		/// Mark them read.
+		#[arg(long)]
+		ack: bool,
+		/// Wait up to SECS for a message when there is none.
+		#[arg(long, value_name = "SECS")]
+		wait: Option<u64>,
+		/// Read this session's inbox instead (AGENT:ID[@NODE]).
+		#[arg(long, value_name = "ADDR")]
+		session: Option<String>,
+	},
+	/// Run a command on the best node for its needs, files synced both ways.
+	Run(RunArgs),
+	/// Download a URL on another node and bring the file here (or keep it there).
+	Fetch {
+		/// http(s) or ftp URL.
+		url: String,
+		/// Download on this node.
+		#[arg(long, value_name = "NODE")]
+		on: Option<String>,
+		/// Keep the file there as a stashed item.
+		#[arg(long)]
+		keep_remote: bool,
+		/// File name (default: the URL's last path segment).
+		#[arg(short = 'o', value_name = "NAME")]
+		output: Option<String>,
+	},
+	/// Send files into NODE's received folder.
+	Push {
+		/// Node.
+		node: String,
+		/// Files or folders.
+		#[arg(required = true)]
+		paths: Vec<PathBuf>,
+	},
+	/// Copy a file or folder from NODE (a job there: needs the `jobs` permission).
+	Pull {
+		/// Node.
+		node: String,
+		/// Absolute path on that node.
+		path: String,
+		/// Local folder (default: the current one).
+		dest: Option<PathBuf>,
+	},
+	/// Recent and running jobs.
+	Jobs,
+	/// Stop a job.
+	Cancel {
+		/// Job id or a unique prefix.
+		job: String,
+	},
+	/// Lend storage: move files to a node with free disk and back.
+	#[command(subcommand)]
+	Stash(StashCmd),
+	/// Carry local TCP connections to TARGET on NODE until Ctrl-C.
+	Forward {
+		/// Node at the far end.
+		node: String,
+		/// host:port as seen from that node.
+		target: String,
+		/// Local host:port (default: 127.0.0.1 and the target's port).
+		#[arg(long, value_name = "ADDR")]
+		listen: Option<String>,
+	},
+	/// Show a notice where the person is.
+	Notify(NotifyArgs),
+	/// Every node's presence and where a notice would go.
+	Presence {
+		/// Print only the active node: `here`, its name, or nothing; exit 1 when the daemon is not running.
+		#[arg(long)]
+		active: bool,
+	},
+	/// Recent messages sent or delivered here.
+	Traffic {
+		/// Only the last SECS seconds.
+		#[arg(long, value_name = "SECS")]
+		since: Option<u64>,
+	},
+	/// Print the hook and MCP config for installed agents (or the named ones); edits nothing.
+	Integrate {
+		/// Agent names (claude, codex, copilot, cursor, vibe, antigravity).
+		agents: Vec<String>,
+	},
+	/// Check config, keys, daemon, links, probes, presence and agent hooks.
+	Doctor,
+	/// Run the node daemon.
+	Daemon {
+		/// Stay attached (default).
+		#[arg(long, conflicts_with = "detach")]
+		foreground: bool,
+		/// Start in the background and return.
+		#[arg(long)]
+		detach: bool,
+		/// Stop the running daemon (it closes its links cleanly; running jobs are stopped).
+		#[arg(long, conflicts_with_all = ["foreground", "detach"])]
+		stop: bool,
+	},
+	/// Bridge stdin/stdout to the local daemon as a mesh link (the far end of a dial command).
+	Link {
+		/// The name of the node dialing in.
+		#[arg(long = "from", value_name = "NAME")]
+		from: String,
+	},
+	/// Serve MCP over stdio.
+	Mcp,
+	/// Agent hook entry point: reads the hook JSON on stdin; never fails the agent.
+	Hook {
+		/// Agent adapter name.
+		agent: String,
+		/// Hook event name.
+		event: String,
+	},
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerCmd {
+	/// Add or replace a peer.
+	Add(PeerAddArgs),
+	/// Remove a peer.
+	Rm {
+		/// Peer name.
+		name: String,
+	},
+	/// List peers from the config.
+	Ls,
+	/// Dial a peer again after an authentication failure stopped it.
+	Retry {
+		/// Peer name.
+		name: String,
+	},
+}
+
+#[derive(Debug, Args)]
+struct PeerAddArgs {
+	/// Its node name.
+	name: String,
+	/// Its key (`ed25519:...`).
+	key: String,
+	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message).
+	#[arg(long, value_delimiter = ',')]
+	allow: Vec<String>,
+	#[command(flatten)]
+	dial: DialArgs,
+	/// Command that wakes it when a job needs it while it is offline.
+	#[arg(long, value_name = "CMD")]
+	wake: Option<String>,
+	/// Address its connections come from (repeatable).
+	#[arg(long = "addr", value_name = "IP")]
+	addrs: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+struct DialArgs {
+	/// Dial it with this command (usually `ssh ... shared-compute link --from {self}`).
+	#[arg(long, value_name = "CMD")]
+	ssh: Option<String>,
+	/// Dial it with any local command whose stdin/stdout is the link.
+	#[arg(long, value_name = "CMD")]
+	exec: Option<String>,
+	/// Dial host:port directly (only inside a private network).
+	#[arg(long, value_name = "ADDR")]
+	tcp: Option<String>,
+	/// Dial a unix socket.
+	#[arg(long, value_name = "PATH")]
+	unix: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+	/// Answer this message: its sender is the target, and every word is text.
+	#[arg(long, value_name = "ID")]
+	reply: Option<String>,
+	/// Files to send with it.
+	#[arg(long, value_name = "FILE", num_args = 1..)]
+	attach: Vec<PathBuf>,
+	/// TARGET TEXT... (TARGET: AGENT:ID@NODE, AGENT@NODE, @NODE, AGENT, all), or TEXT... with --reply.
+	words: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+	/// Requirement (repeatable).
+	#[arg(long = "needs", value_name = "CAP")]
+	needs: Vec<String>,
+	/// Run on this node only.
+	#[arg(long, value_name = "NODE")]
+	on: Option<String>,
+	/// Memory the job needs (16G, 512M, plain numbers are MB).
+	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
+	mem: Option<u64>,
+	/// Disk the job needs beyond its inputs.
+	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
+	disk: Option<u64>,
+	/// Also bring back ignored files matching GLOB (repeatable).
+	#[arg(long = "out", value_name = "GLOB")]
+	outputs: Vec<String>,
+	/// Do not bring back changed files.
+	#[arg(long)]
+	no_return: bool,
+	/// Run in an empty folder, nothing synced in.
+	#[arg(long)]
+	no_inputs: bool,
+	/// Keep the results there as a stashed item.
+	#[arg(long)]
+	keep_remote: bool,
+	/// Wait up to SECS for a free slot.
+	#[arg(long, value_name = "SECS")]
+	queue: Option<u64>,
+	/// Hard time limit.
+	#[arg(long, value_name = "SECS")]
+	timeout: Option<u64>,
+	/// Only show where it would run.
+	#[arg(long)]
+	dry_run: bool,
+	/// The command: several words run directly, one word with spaces runs with sh -c.
+	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
+	cmd: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct NotifyArgs {
+	/// One line.
+	title: String,
+	/// A few lines.
+	body: Option<String>,
+	/// What it is about.
+	#[arg(long, default_value = "notice")]
+	topic: String,
+	/// low, normal or critical.
+	#[arg(long, default_value = "normal", value_parser = ["low", "normal", "critical"])]
+	urgency: String,
+	/// Icon name, a hint for the notifier.
+	#[arg(long, default_value = "")]
+	icon: String,
+	/// Folder it is about (default: the current one).
+	#[arg(long, value_name = "DIR")]
+	cwd: Option<PathBuf>,
+	/// active (default), all, or a node name.
+	#[arg(long)]
+	route: Option<String>,
+	/// What clicking it opens, passed on as SC_ACTION (`tmux:SESSION:WINDOW.PANE` for an agent's tmux pane).
+	#[arg(long, default_value = "")]
+	action: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum StashCmd {
+	/// Move files or folders to a node with free disk.
+	Put {
+		/// Files or folders.
+		#[arg(required = true)]
+		paths: Vec<PathBuf>,
+		/// Holder node (default: the one with the most free disk).
+		#[arg(long, value_name = "NODE")]
+		on: Option<String>,
+		/// Delete the local copy once the holder verified every hash.
+		#[arg(long)]
+		remove_local: bool,
+	},
+	/// Bring an item back.
+	Get {
+		/// Item id or a unique prefix.
+		id: String,
+		/// Destination folder (default: where it came from).
+		#[arg(long, value_name = "DIR")]
+		to: Option<PathBuf>,
+		/// Delete it from the holder once it arrived intact.
+		#[arg(long)]
+		delete_remote: bool,
+	},
+	/// Items stashed elsewhere.
+	Ls,
+	/// Delete an item from its holder.
+	Rm {
+		/// Item id or a unique prefix.
+		id: String,
+	},
+}
+
+/// `16G`, `512M`, `1.5T`, `2048` (MB) as megabytes.
+fn parse_size(s: &str) -> Result<u64, String> {
+	let t = s.trim().to_ascii_lowercase();
+	let t = t.strip_suffix("ib").or_else(|| t.strip_suffix('b')).unwrap_or(&t);
+	let (num, mult) = match t.char_indices().last() {
+		Some((i, 'k')) => (&t[..i], 1.0 / 1024.0),
+		Some((i, 'm')) => (&t[..i], 1.0),
+		Some((i, 'g')) => (&t[..i], 1024.0),
+		Some((i, 't')) => (&t[..i], 1024.0 * 1024.0),
+		_ => (t, 1.0),
+	};
+	match num.trim().parse::<f64>() {
+		Ok(n) if n > 0.0 && n.is_finite() => Ok((n * mult).ceil() as u64),
+		_ => Err(format!("{s:?} is not a size like 16G, 512M or 2048 (MB)")),
+	}
+}
+
+/// An absolute version of `p` (relative to the current folder), without resolving symlinks.
+fn absolute(p: &Path) -> Result<String> {
+	Ok(std::path::absolute(p)
+		.with_context(|| format!("{}", p.display()))?
+		.to_string_lossy()
+		.into_owned())
+}
+
+fn main() {
+	let args: Vec<String> = std::env::args().collect();
+	// Hooks bypass clap: a usage error must not fail the agent either.
+	// The first word that is not a flag (`--json hook ...` too).
+	if let Some(i) = args.iter().skip(1).position(|a| !a.starts_with('-')).map(|i| i + 1)
+		&& args[i] == "hook"
+	{
+		let arg = |n: usize| args.get(i + n).map_or("", String::as_str);
+		agents::hook(arg(1), arg(2));
+	}
+	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
+	let default_hook = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |info| {
+		if info
+			.payload()
+			.downcast_ref::<String>()
+			.is_some_and(|m| m.contains("Broken pipe"))
+		{
+			std::process::exit(141);
+		}
+		default_hook(info);
+	}));
+	let cli = Cli::parse();
+	let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
+	let code = match rt
+		.map_err(anyhow::Error::from)
+		.and_then(|rt| rt.block_on(dispatch(cli)))
+	{
+		Ok(c) => c,
+		Err(e) => {
+			eprintln!("shared-compute: {e:#}");
+			1
+		}
+	};
+	// Exit here: a pending stdin read (link, mcp) would otherwise hold the runtime open.
+	std::process::exit(code);
+}
+
+async fn dispatch(cli: Cli) -> Result<i32> {
+	let paths = Paths::resolve()?;
+	let json = cli.json;
+	match cli.cmd {
+		Cmd::Init { name } => {
+			let (cfg, id) = sc_config::init(&paths, name.as_deref())?;
+			eprintln!("node {} (config: {})", cfg.name, paths.config_file().display());
+			println!("shared-compute peer add {} {}", cfg.name, id.public());
+		}
+		Cmd::JoinLine => {
+			let cfg = Config::load(&paths).context("no config: run `shared-compute init` first")?;
+			let id = sc_config::load_or_create_identity(&paths, &cfg.name)?;
+			println!("shared-compute peer add {} {}", cfg.name, id.public());
+		}
+		Cmd::Peer(p) => return peer(&paths, p).await,
+		Cmd::Status => cmds::status(&paths, json).await?,
+		Cmd::Nodes => cmds::nodes(&paths, json).await?,
+		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
+		Cmd::Where { needs } => return cmds::placement(&paths, ApiRequest::Caps { needs }, json).await,
+		Cmd::Sessions { all } => cmds::sessions(&paths, all, json).await?,
+		Cmd::Whoami => return cmds::whoami(&paths, json).await,
+		Cmd::Send(a) => send(&paths, a).await?,
+		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,
+		Cmd::Run(a) => return jobs::run(&paths, a, json).await,
+		Cmd::Fetch {
+			url,
+			on,
+			keep_remote,
+			output,
+		} => return jobs::fetch(&paths, &url, on, keep_remote, output).await,
+		Cmd::Push { node, paths: files } => return jobs::push(&paths, node, &files).await,
+		Cmd::Pull { node, path, dest } => return jobs::pull(&paths, node, &path, dest).await,
+		Cmd::Jobs => cmds::jobs(&paths, json).await?,
+		Cmd::Cancel { job } => {
+			let mut c = connect(&paths, true).await?;
+			let job = sc_mcp::resolve_job(&mut c, &job).await?;
+			expect_ok(c.request(&ApiRequest::Cancel { job }).await?)?;
+			eprintln!("cancelled {job}");
+		}
+		Cmd::Stash(s) => return jobs::stash(&paths, s, json).await,
+		Cmd::Forward { node, target, listen } => jobs::forward(&paths, node, target, listen).await?,
+		Cmd::Notify(a) => notify(&paths, a).await?,
+		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
+		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
+		Cmd::Integrate { agents: names } => agents::integrate(&names)?,
+		Cmd::Doctor => return cmds::doctor(&paths).await,
+		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
+		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
+		Cmd::Link { from } => link(&paths, &from).await?,
+		Cmd::Mcp => sc_mcp::serve(paths).await?,
+		Cmd::Hook { .. } => {} // handled before parsing
+	}
+	Ok(0)
+}
+
+fn expect_ok(r: ApiResponse) -> Result<()> {
+	match r {
+		ApiResponse::Ok => Ok(()),
+		other => Err(unexpected(other)),
+	}
+}
+
+/// Tell a running daemon to re-read the config; never starts one.
+async fn reload(paths: &Paths) {
+	let msg = match connect(paths, false).await {
+		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
+			Ok(ApiResponse::Ok) => "the daemon re-read the config".to_string(),
+			Ok(other) => format!("the daemon did not reload: {:#}", unexpected(other)),
+			Err(e) => format!("the daemon did not reload: {e:#}"),
+		},
+		Err(_) => "the daemon is not running; it reads the config when it starts".into(),
+	};
+	eprintln!("{msg}");
+}
+
+async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
+	match cmd {
+		PeerCmd::Add(a) => {
+			let cfg = Config::load(paths).context("no config: run `shared-compute init` first")?;
+			if !sc_config::is_name(&a.name) || a.name == cfg.name {
+				bail!("{:?} must be lowercase kebab-case and not this node's own name", a.name);
+			}
+			let allow = if a.allow.is_empty() {
+				vec!["message".to_string()]
+			} else {
+				a.allow
+			};
+			let allow = allow.iter().map(|p| parse_permission(p)).collect::<Result<Vec<_>>>()?;
+			let d = a.dial;
+			let dial = (d.ssh.map(DialSpec::Ssh))
+				.or(d.exec.map(DialSpec::Exec))
+				.or(d.tcp.map(DialSpec::Tcp))
+				.or(d.unix.map(DialSpec::Unix));
+			let key = a.key.parse().with_context(|| format!("key {:?}", a.key))?;
+			let p = PeerConfig {
+				name: a.name.clone(),
+				key,
+				allow,
+				dial,
+				wake: a.wake,
+				addrs: a.addrs,
+			};
+			Config::upsert_peer(paths, &p)?;
+			Config::load(paths).context("the config no longer parses after the edit")?;
+			eprintln!("peer {} saved", a.name);
+			reload(paths).await;
+		}
+		PeerCmd::Rm { name } => {
+			if !Config::remove_peer(paths, &name)? {
+				bail!("no peer {name}");
+			}
+			eprintln!("peer {name} removed");
+			reload(paths).await;
+		}
+		PeerCmd::Ls => {
+			let cfg = Config::load(paths)?;
+			let mut rows = vec![out::row(["PEER", "ALLOW", "DIAL", "WAKE", "ADDRS", "KEY"])];
+			for p in &cfg.peers {
+				let dial = match &p.dial {
+					None => "-".to_string(),
+					Some(DialSpec::Ssh(s)) => format!("ssh: {s}"),
+					Some(DialSpec::Exec(s)) => format!("exec: {s}"),
+					Some(DialSpec::Tcp(s)) => format!("tcp: {s}"),
+					Some(DialSpec::Unix(s)) => format!("unix: {s}"),
+				};
+				let allow: Vec<String> = p.allow.iter().map(ToString::to_string).collect();
+				let key = p.key.to_string();
+				rows.push(vec![
+					p.name.clone(),
+					allow.join(","),
+					dial,
+					p.wake.clone().unwrap_or_else(|| "-".into()),
+					if p.addrs.is_empty() {
+						"-".into()
+					} else {
+						p.addrs.join(",")
+					},
+					format!("{}...", &key[..key.len().min(20)]),
+				]);
+			}
+			out::table(&rows);
+		}
+		PeerCmd::Retry { name } => {
+			let mut c = connect(paths, false).await?;
+			expect_ok(c.request(&ApiRequest::Retry { peer: name.clone() }).await?)?;
+			eprintln!("dialing {name} again");
+		}
+	}
+	Ok(0)
+}
+
+fn parse_permission(s: &str) -> Result<Permission> {
+	Ok(match s.trim() {
+		"message" => Permission::Message,
+		"jobs" => Permission::Jobs,
+		"introduce" => Permission::Introduce,
+		"store" => Permission::Store,
+		"tunnel" => Permission::Tunnel,
+		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel"),
+	})
+}
+
+async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let (target, reply_to, words) = match &a.reply {
+		Some(id) => {
+			let (t, id) = sc_mcp::reply_target(&mut c, id).await?;
+			(t, Some(id), &a.words[..])
+		}
+		None => {
+			let (target, rest) = a.words.split_first().ok_or_else(|| anyhow!("give TARGET and TEXT"))?;
+			(ChatTarget::parse(target, &sc_agents::agent_names()), None, rest)
+		}
+	};
+	let text = words.join(" ");
+	let attachments = a.attach.iter().map(|p| absolute(p)).collect::<Result<Vec<_>>>()?;
+	if let Some(missing) = attachments.iter().find(|p| !Path::new(p).exists()) {
+		bail!("{missing} does not exist");
+	}
+	if text.is_empty() && attachments.is_empty() {
+		bail!("the message is empty");
+	}
+	let from_session = sc_mcp::my_session(paths, &mut c).await;
+	match c
+		.request(&ApiRequest::Send {
+			target,
+			text,
+			from_session,
+			reply_to,
+			attachments,
+		})
+		.await?
+	{
+		ApiResponse::Sent { id } => println!("{id}"),
+		other => return Err(unexpected(other)),
+	}
+	Ok(())
+}
+
+/// `AGENT:ID[@NODE]` as a session address (the node defaults to this one).
+fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
+	let (left, node) = s.rsplit_once('@').unwrap_or((s, here));
+	match left.split_once(':') {
+		Some((agent, id)) if !agent.is_empty() && !id.is_empty() && !node.is_empty() => Ok(SessionAddr {
+			node: node.into(),
+			agent: agent.into(),
+			id: id.into(),
+		}),
+		_ => bail!("{s:?} is not a session address (AGENT:ID@NODE)"),
+	}
+}
+
+/// Ask the daemon to shut down and wait until its socket stops answering (10 s at most).
+async fn stop_daemon(paths: &Paths) -> Result<()> {
+	let Ok(mut c) = connect(paths, false).await else {
+		println!("not running");
+		return Ok(());
+	};
+	let _ = c.request(&ApiRequest::Shutdown).await;
+	for _ in 0..100 {
+		if tokio::net::UnixStream::connect(paths.socket()).await.is_err() {
+			println!("stopped");
+			return Ok(());
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+	}
+	bail!("the daemon still answers after 10 s; see {}", paths.log().display())
+}
+
+async fn notify(paths: &Paths, a: NotifyArgs) -> Result<()> {
+	let cwd = match a.cwd {
+		Some(d) => absolute(&d)?,
+		None => std::env::current_dir()?.to_string_lossy().into_owned(),
+	};
+	let notice = Notice {
+		topic: a.topic,
+		title: a.title,
+		body: a.body.unwrap_or_default(),
+		urgency: a.urgency,
+		icon: a.icon,
+		cwd,
+		action: a.action,
+		..Default::default()
+	};
+	let mut c = connect(paths, true).await?;
+	match c.request(&ApiRequest::Notify { notice, route: a.route }).await? {
+		ApiResponse::Notified { shown_on } if shown_on.is_empty() => println!("not shown: no node shows notices"),
+		ApiResponse::Notified { shown_on } => println!("shown on {}", shown_on.join(", ")),
+		other => return Err(unexpected(other)),
+	}
+	Ok(())
+}
+
+async fn link(paths: &Paths, from: &str) -> Result<()> {
+	let c = sc_client::Client::connect(paths, true, sc_mcp::START_WAIT).await?;
+	let sock = c.into_link(from).await?;
+	let (mut r, mut w) = sock.into_split();
+	let up = async {
+		let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+	};
+	let down = async {
+		let mut stdout = tokio::io::stdout();
+		let _ = tokio::io::copy(&mut r, &mut stdout).await;
+	};
+	tokio::select! {
+		() = up => {}
+		() = down => {}
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn sizes() {
+		assert_eq!(parse_size("16G"), Ok(16384));
+		assert_eq!(parse_size("512M"), Ok(512));
+		assert_eq!(parse_size("2048"), Ok(2048));
+		assert_eq!(parse_size("1.5g"), Ok(1536));
+		assert_eq!(parse_size("1T"), Ok(1 << 20));
+		assert_eq!(parse_size("20GB"), Ok(20480));
+		assert_eq!(parse_size("8GiB"), Ok(8192));
+		assert_eq!(parse_size("100k"), Ok(1));
+		assert!(parse_size("").is_err() && parse_size("0").is_err() && parse_size("-1G").is_err());
+		assert!(parse_size("lots").is_err() && parse_size("G").is_err());
+	}
+
+	fn parse(args: &[&str]) -> Cli {
+		Cli::try_parse_from(std::iter::once("shared-compute").chain(args.iter().copied())).unwrap()
+	}
+
+	#[test]
+	fn run_args() {
+		let Cmd::Run(r) = parse(&[
+			"run",
+			"--needs",
+			"gpu/nvidia",
+			"--mem",
+			"16G",
+			"--",
+			"cargo",
+			"test",
+			"--release",
+		])
+		.cmd
+		else {
+			panic!("not run")
+		};
+		assert_eq!(r.needs, ["gpu/nvidia"]);
+		assert_eq!(r.mem, Some(16384));
+		assert_eq!(r.cmd, ["cargo", "test", "--release"]);
+		// Without `--`, everything from the first word on is the command.
+		let Cmd::Run(r) = parse(&["run", "--on", "beta", "make", "-j4", "--dry-run"]).cmd else {
+			panic!("not run")
+		};
+		assert_eq!((r.on.as_deref(), r.dry_run), (Some("beta"), false));
+		assert_eq!(r.cmd, ["make", "-j4", "--dry-run"]);
+		assert!(
+			Cli::try_parse_from(["shared-compute", "run", "--needs", "x"]).is_err(),
+			"a command is required"
+		);
+	}
+
+	#[test]
+	fn send_args() {
+		let Cmd::Send(s) = parse(&["send", "claude:ab@beta", "hello", "there"]).cmd else {
+			panic!("not send")
+		};
+		assert_eq!(
+			(s.reply, s.words),
+			(None, vec!["claude:ab@beta".into(), "hello".into(), "there".into()])
+		);
+		let Cmd::Send(s) = parse(&["send", "--reply", "0a1b", "thanks"]).cmd else {
+			panic!("not send")
+		};
+		assert_eq!(
+			(s.reply.as_deref(), s.words),
+			(Some("0a1b"), vec!["thanks".to_string()])
+		);
+		let Cmd::Send(s) = parse(&["send", "@beta", "look", "--attach", "/a.png", "/b.pdf"]).cmd else {
+			panic!()
+		};
+		assert_eq!(s.attach, [PathBuf::from("/a.png"), PathBuf::from("/b.pdf")]);
+		assert_eq!(s.words, ["@beta", "look"]);
+	}
+
+	#[test]
+	fn other_args() {
+		assert!(parse(&["status", "--json"]).json);
+		let Cmd::Peer(PeerCmd::Add(a)) = parse(&[
+			"peer",
+			"add",
+			"gamma",
+			"ed25519:x",
+			"--allow",
+			"message,jobs",
+			"--ssh",
+			"ssh gamma",
+			"--addr",
+			"a",
+		])
+		.cmd
+		else {
+			panic!()
+		};
+		assert_eq!(
+			(a.allow, a.dial.ssh.as_deref(), a.addrs),
+			(
+				vec!["message".into(), "jobs".into()],
+				Some("ssh gamma"),
+				vec!["a".into()]
+			)
+		);
+		assert!(Cli::try_parse_from(["shared-compute", "peer", "add", "a", "k", "--ssh", "x", "--tcp", "y"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "notify", "t", "--urgency", "loud"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--foreground", "--detach"]).is_err());
+		let Cmd::Presence { active } = parse(&["presence", "--active"]).cmd else {
+			panic!()
+		};
+		assert!(active);
+		let Cmd::Inbox { wait, session, .. } = parse(&["inbox", "--wait", "5", "--session", "codex:1@b"]).cmd else {
+			panic!()
+		};
+		assert_eq!((wait, session.as_deref()), (Some(5), Some("codex:1@b")));
+		let Cmd::Fetch { output, .. } = parse(&["fetch", "https://x/y", "-o", "z"]).cmd else {
+			panic!()
+		};
+		assert_eq!(output.as_deref(), Some("z"));
+	}
+
+	#[test]
+	fn session_addresses() {
+		let a = parse_addr("claude:abc@beta", "here").unwrap();
+		assert_eq!(
+			(a.agent.as_str(), a.id.as_str(), a.node.as_str()),
+			("claude", "abc", "beta")
+		);
+		assert_eq!(parse_addr("codex:1", "here").unwrap().node, "here");
+		assert!(parse_addr("claude", "here").is_err() && parse_addr(":x@y", "h").is_err());
+	}
+}

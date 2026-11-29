@@ -1,0 +1,133 @@
+//! Text output: aligned tables, ages, sizes, and status lines on stderr.
+
+use std::io::IsTerminal;
+
+/// A table row from string slices.
+pub fn row<const N: usize>(cells: [&str; N]) -> Vec<String> {
+	cells.iter().map(|c| c.to_string()).collect()
+}
+
+/// Print rows with columns aligned (two spaces apart); the last column is never padded.
+pub fn table(rows: &[Vec<String>]) {
+	print!("{}", render(rows));
+}
+
+fn render(rows: &[Vec<String>]) -> String {
+	let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+	let width: Vec<usize> = (0..cols)
+		.map(|i| {
+			rows.iter()
+				.filter_map(|r| r.get(i))
+				.map(|c| c.chars().count())
+				.max()
+				.unwrap_or(0)
+		})
+		.collect();
+	let mut s = String::new();
+	for r in rows {
+		let mut line = String::new();
+		for (i, c) in r.iter().enumerate() {
+			if i + 1 < r.len() {
+				line.push_str(&format!("{c:<w$}  ", w = width[i]));
+			} else {
+				line.push_str(c);
+			}
+		}
+		s.push_str(line.trim_end());
+		s.push('\n');
+	}
+	s
+}
+
+/// Print `v` as pretty JSON.
+pub fn json(v: &impl serde::Serialize) -> anyhow::Result<()> {
+	println!("{}", serde_json::to_string_pretty(v)?);
+	Ok(())
+}
+
+/// How long ago `ms` (a Unix time in milliseconds) was: `12s`, `5m`, `3h`, `2d`; `-` for never.
+pub fn ago(ms: u64) -> String {
+	if ms == 0 {
+		return "-".into();
+	}
+	age(sc_proto::now_ms().saturating_sub(ms))
+}
+
+/// A duration in milliseconds, short: `12s`, `5m`, `3h`, `2d`.
+pub fn age(ms: u64) -> String {
+	let s = ms / 1000;
+	match s {
+		0..60 => format!("{s}s"),
+		60..3600 => format!("{}m", s / 60),
+		3600..86400 => format!("{}h", s / 3600),
+		_ => format!("{}d", s / 86400),
+	}
+}
+
+/// Megabytes for people: `512M`, `15.6G`.
+pub fn mb(v: u64) -> String {
+	if v >= 1024 {
+		format!("{:.1}G", v as f64 / 1024.0)
+	} else {
+		format!("{v}M")
+	}
+}
+
+/// A progress or status line on stderr, dimmed when stderr is a terminal.
+pub fn note(msg: &str) {
+	if std::io::stderr().is_terminal() {
+		eprintln!("\x1b[2m{msg}\x1b[0m");
+	} else {
+		eprintln!("{msg}");
+	}
+}
+
+/// A chat target as an address (`AGENT:ID@NODE`, `@NODE`, `all`, ...).
+pub fn target(t: &sc_proto::ChatTarget) -> String {
+	let mut s = match (&t.agent, &t.session) {
+		(Some(a), Some(x)) => format!("{a}:{x}"),
+		(Some(a), None) => a.clone(),
+		(None, Some(x)) => x.clone(),
+		(None, None) => String::new(),
+	};
+	if let Some(n) = &t.node {
+		s.push('@');
+		s.push_str(n);
+	}
+	if s.is_empty() { "all".into() } else { s }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sc_proto::ChatTarget;
+
+	#[test]
+	fn tables_align() {
+		let t = render(&[row(["A", "BB", "C"]), row(["long", "x", "tail text"])]);
+		assert_eq!(t, "A     BB  C\nlong  x   tail text\n");
+	}
+
+	#[test]
+	fn small_formats() {
+		assert_eq!(
+			(age(5_000), age(120_000), age(7_200_000), age(172_800_000)),
+			("5s".into(), "2m".into(), "2h".into(), "2d".into())
+		);
+		assert_eq!((mb(512), mb(2048)), ("512M".into(), "2.0G".into()));
+		assert_eq!(target(&ChatTarget::default()), "all");
+		let t = ChatTarget {
+			node: Some("b".into()),
+			agent: Some("claude".into()),
+			session: Some("12".into()),
+		};
+		assert_eq!(target(&t), "claude:12@b");
+		assert_eq!(
+			target(&ChatTarget {
+				node: Some("b".into()),
+				..Default::default()
+			}),
+			"@b"
+		);
+	}
+}

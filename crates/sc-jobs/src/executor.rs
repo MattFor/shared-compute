@@ -1,0 +1,810 @@
+//! The executor: runs jobs other nodes (or this one) asked for.
+
+use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
+use crate::place::{declared, runner_for};
+use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
+use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
+use anyhow::{Context, Result};
+use sc_config::{Config, Paths, is_name};
+use sc_proto::api::JobSummary;
+use sc_proto::{
+	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
+	Requirement, Slots, StashEntry, now_ms,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
+/// A `Submit` older than this is refused.
+pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+/// How often an executor checks that a job's origin is still reachable.
+const POLL: Duration = Duration::from_millis(250);
+/// Paths per `Need` and entries per `Artefacts` frame are cut to about this many bytes.
+const BATCH_BYTES: usize = 256 << 10;
+/// The rest of a manifest follows its `Submit` at once; a job still missing parts after this is refused.
+const PARTS_WAIT: Duration = Duration::from_secs(60);
+
+/// Runs jobs other nodes (or this one) asked for.
+pub struct Executor {
+	s: Arc<Shared>,
+}
+
+struct Shared {
+	cfg: Arc<Config>,
+	paths: Paths,
+	path_env: String,
+	reachable: Reachable,
+	tx: FrameTx,
+	slots: Arc<Semaphore>,
+	waiting: AtomicU32,
+	caps: Mutex<Option<Vec<Capability>>>,
+	st: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+	jobs: HashMap<JobId, Entry>,
+	cpu_slots: Vec<bool>,
+	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+	workspaces: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+	runners: HashMap<String, RunnerUse>,
+}
+
+struct Entry {
+	origin: String,
+	frames: mpsc::UnboundedSender<JobMsg>,
+	kill: KillTx,
+	summary: JobSummary,
+}
+
+#[derive(Default)]
+struct RunnerUse {
+	busy: u32,
+	last: Option<Instant>,
+}
+
+enum End {
+	Rejected(String),
+	Stop(Stop),
+}
+
+impl From<Stop> for End {
+	fn from(s: Stop) -> Self {
+		End::Stop(s)
+	}
+}
+
+impl From<Kill> for End {
+	fn from(k: Kill) -> Self {
+		End::Stop(Stop::Kill(k))
+	}
+}
+
+fn fail(e: impl std::fmt::Display) -> End {
+	End::Stop(Stop::Fail(e.to_string()))
+}
+
+impl Executor {
+	/// One per daemon.
+	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: FrameTx) -> Self {
+		let max = cfg.jobs.max_jobs as usize;
+		Self {
+			s: Arc::new(Shared {
+				cfg,
+				paths,
+				path_env,
+				reachable,
+				tx,
+				slots: Arc::new(Semaphore::new(max)),
+				waiting: AtomicU32::new(0),
+				caps: Mutex::new(None),
+				st: Mutex::new(State {
+					cpu_slots: vec![false; max],
+					..Default::default()
+				}),
+			}),
+		}
+	}
+
+	/// This node's capabilities, so a `Submit` is checked against its needs too (until the first call, only the
+	/// daemon's own [`Executor::check`] checks needs).
+	pub fn set_caps(&self, caps: Vec<Capability>) {
+		*lock(&self.s.caps) = Some(caps);
+	}
+
+	/// Current slots, for `NodeInfo` and heartbeats.
+	pub fn slots(&self) -> Slots {
+		let max = self.s.cfg.jobs.max_jobs;
+		Slots {
+			max,
+			busy: max.saturating_sub(self.s.slots.available_permits() as u32),
+			cpus_per_job: self.s.cfg.cpus_per_job(run::ncpus()),
+		}
+	}
+
+	/// A frame for a job running here arrived from `origin` (whose permission the daemon already checked for
+	/// `Submit`). `Submit` starts the job conversation; everything else continues it.
+	pub fn deliver(&self, origin: &str, frame: JobFrame) {
+		let JobFrame { job, msg, .. } = frame;
+		let mut st = lock(&self.s.st);
+		match msg {
+			JobMsg::Submit(spec) => {
+				if st.jobs.contains_key(&job) {
+					return;
+				}
+				let (ftx, frx) = mpsc::unbounded_channel();
+				let kill: KillTx = Arc::new(watch::channel(None).0);
+				let summary = JobSummary {
+					job: job.to_string(),
+					origin: origin.into(),
+					executor: self.s.cfg.name.clone(),
+					command: crate::short_command(&spec.argv, spec.shell.as_deref()),
+					state: "starting".into(),
+					started_ms: now_ms(),
+					..Default::default()
+				};
+				st.jobs.insert(
+					job,
+					Entry {
+						origin: origin.into(),
+						frames: ftx,
+						kill: kill.clone(),
+						summary,
+					},
+				);
+				drop(st);
+				tokio::spawn(job_task(
+					self.s.clone(),
+					job,
+					origin.to_string(),
+					Arc::new(spec),
+					frx,
+					kill,
+				));
+			}
+			msg => match st.jobs.get(&job) {
+				Some(e) if e.origin == origin => {
+					if matches!(msg, JobMsg::Cancel) {
+						set_kill(&e.kill, Kill::Cancel);
+					} else {
+						let _ = e.frames.send(msg);
+					}
+				}
+				_ => tracing::debug!("dropping a frame for unknown job {job:?} from {origin}"),
+			},
+		}
+	}
+
+	/// Whether this node would accept `spec` from `origin` right now (slots, needs, memory, disk, freshness).
+	pub fn check(&self, origin: &str, spec: &JobSpec, caps: &[Capability]) -> Result<(), String> {
+		self.s.check(origin, spec, Some(caps))
+	}
+
+	/// Jobs running here.
+	pub fn running(&self) -> Vec<JobSummary> {
+		let now = now_ms();
+		lock(&self.s.st)
+			.jobs
+			.values()
+			.map(|e| JobSummary {
+				ms: now.saturating_sub(e.summary.started_ms),
+				..e.summary.clone()
+			})
+			.collect()
+	}
+
+	/// Kill a job running here.
+	pub fn cancel(&self, job: JobId) -> bool {
+		lock(&self.s.st)
+			.jobs
+			.get(&job)
+			.map(|e| set_kill(&e.kill, Kill::Cancel))
+			.is_some()
+	}
+
+	/// Run `stop` for runner capabilities idle longer than their `stop_idle_min`; the daemon calls it every minute.
+	pub async fn stop_idle_runners(&self) {
+		let due: Vec<(String, String)> = {
+			let mut st = lock(&self.s.st);
+			self.s
+				.cfg
+				.capabilities
+				.iter()
+				.filter_map(|c| {
+					let r = c.runner.as_ref()?;
+					let (stop, min) = (r.stop.clone()?, r.stop_idle_min?);
+					let u = st.runners.get_mut(&c.id)?;
+					let idle = u.busy == 0 && u.last.is_some_and(|t| t.elapsed() >= Duration::from_secs(min * 60));
+					idle.then(|| {
+						u.last = None;
+						(c.id.clone(), stop)
+					})
+				})
+				.collect()
+		};
+		let env = BTreeMap::new();
+		let launch = Launch {
+			path_env: &self.s.path_env,
+			nice: self.s.cfg.jobs.nice,
+			cpus: None,
+			jobs: 1,
+			env: &env,
+		};
+		let dir = self.s.cfg.workdir(&self.s.paths);
+		let _ = fs::create_dir_all(&dir);
+		for (id, stop) in due {
+			if !run::run_plain(&launch, &stop, &dir).await {
+				tracing::warn!("stop for {id} failed");
+			}
+		}
+	}
+}
+
+impl Shared {
+	fn check(&self, origin: &str, spec: &JobSpec, caps: Option<&[Capability]>) -> Result<(), String> {
+		if self.cfg.jobs.max_jobs == 0 {
+			return Err("this node runs no jobs".into());
+		}
+		if !is_name(origin) {
+			return Err(format!("bad origin name {origin:?}"));
+		}
+		let now = now_ms();
+		if spec.ts_ms.saturating_add(SUBMIT_MAX_AGE_MS) < now {
+			return Err("stale submit (older than 5 minutes)".into());
+		}
+		if spec.ts_ms > now.saturating_add(MAX_SKEW_MS) {
+			return Err("submit stamped in the future: check the clocks".into());
+		}
+		validate(spec)?;
+		let needs = parse_needs(&spec.needs)?;
+		if let Some(caps) = caps {
+			for r in &needs {
+				if !caps.iter().any(|c| r.matches(c)) {
+					return Err(format!("lacks {r}"));
+				}
+			}
+		}
+		if let Some(m) = spec.mem_mb
+			&& let Some(avail) = mem_avail_mb()
+			&& avail < m
+		{
+			return Err(format!("needs {m} MB memory, {avail} MB available"));
+		}
+		if let Some(d) = spec.disk_mb
+			&& let Some(free) = disk_free_mb(&self.cfg.workdir(&self.paths))
+			&& free < d
+		{
+			return Err(format!("needs {d} MB disk, {free} MB free"));
+		}
+		if self.slots.available_permits() == 0 && spec.queue_s.is_none() {
+			return Err("no free slot".into());
+		}
+		Ok(())
+	}
+
+	fn set_state(&self, job: JobId, state: &str) {
+		if let Some(e) = lock(&self.st).jobs.get_mut(&job) {
+			e.summary.state = state.into();
+		}
+	}
+}
+
+fn parse_needs(needs: &[String]) -> Result<Vec<Requirement>, String> {
+	needs
+		.iter()
+		.map(|s| Requirement::parse(s).map_err(|e| e.to_string()))
+		.collect()
+}
+
+/// Everything in a spec that becomes a path or a pattern here.
+fn validate(spec: &JobSpec) -> Result<(), String> {
+	if spec.shell.as_deref().is_none_or(str::is_empty) && spec.argv.is_empty() {
+		return Err("nothing to run".into());
+	}
+	if !spec.no_inputs
+		&& (spec.workspace.is_empty()
+			|| spec.workspace.len() > 128
+			|| !spec
+				.workspace
+				.chars()
+				.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+	{
+		return Err("bad workspace key".into());
+	}
+	if !spec.cwd.is_empty() {
+		fsx::check_rel(&spec.cwd).map_err(|e| format!("cwd: {e}"))?;
+	}
+	let mut seen = HashSet::new();
+	for e in &spec.manifest {
+		fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
+		if let Some(t) = &e.link {
+			fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
+		} else if e.hash.len() != 32 {
+			return Err(format!("{}: bad hash", e.path));
+		}
+		if !seen.insert(e.path.as_str()) {
+			return Err(format!("{} is listed twice", e.path));
+		}
+	}
+	outputs_globs(&spec.outputs).map_err(|e| e.to_string())?;
+	Ok(())
+}
+
+/// Available memory, where the OS says.
+fn mem_avail_mb() -> Option<u64> {
+	let text = fs::read_to_string("/proc/meminfo").ok()?;
+	let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+	Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
+/// Free disk at `p` or its nearest existing parent.
+fn disk_free_mb(p: &Path) -> Option<u64> {
+	let p = p.ancestors().find(|a| a.exists())?;
+	let s = rustix::fs::statvfs(p).ok()?;
+	Some(s.f_bavail.saturating_mul(s.f_frsize) >> 20)
+}
+
+fn named_lock<K: std::hash::Hash + Eq>(
+	map: &mut HashMap<K, Arc<tokio::sync::Mutex<()>>>,
+	key: K,
+) -> Arc<tokio::sync::Mutex<()>> {
+	map.entry(key).or_default().clone()
+}
+
+async fn watch_origin(reachable: Reachable, origin: String, grace: Duration, kill: KillTx) {
+	let mut last = Instant::now();
+	loop {
+		tokio::time::sleep(POLL).await;
+		if reachable(&origin) {
+			last = Instant::now();
+		} else if last.elapsed() >= grace {
+			set_kill(&kill, Kill::Orphan);
+			return;
+		}
+	}
+}
+
+async fn job_task(
+	s: Arc<Shared>,
+	job: JobId,
+	origin: String,
+	spec: Arc<JobSpec>,
+	frx: mpsc::UnboundedReceiver<JobMsg>,
+	kill: KillTx,
+) {
+	let mut sink = Sink::remote(s.tx.clone(), &origin, job);
+	let grace = Duration::from_secs(s.cfg.jobs.orphan_grace_s);
+	let watcher = tokio::spawn(watch_origin(s.reachable.clone(), origin.clone(), grace, kill.clone()));
+	let res = run_job(&s, job, &origin, spec.clone(), frx, &kill, &mut sink).await;
+	watcher.abort();
+	match res {
+		Ok(()) => sink.send(JobMsg::Done).await,
+		Err(End::Rejected(reason)) => sink.send(JobMsg::Rejected { reason }).await,
+		Err(End::Stop(Stop::Kill(Kill::Orphan))) => {
+			tracing::info!(
+				"job {job:?} from {origin}: origin unreachable for {} s, killed",
+				grace.as_secs()
+			)
+		}
+		Err(End::Stop(Stop::Kill(Kill::Cancel))) => {
+			sink.send(JobMsg::Error {
+				reason: "cancelled".into(),
+			})
+			.await
+		}
+		Err(End::Stop(Stop::Kill(Kill::Timeout))) => {
+			let limit = time_limit(&s.cfg, &spec);
+			sink.send(JobMsg::Error {
+				reason: format!("timed out after {limit} s"),
+			})
+			.await
+		}
+		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
+	}
+	lock(&s.st).jobs.remove(&job);
+}
+
+fn time_limit(cfg: &Config, spec: &JobSpec) -> u64 {
+	spec.timeout_s
+		.map_or(cfg.jobs.max_runtime_s, |t| t.min(cfg.jobs.max_runtime_s))
+}
+
+/// Gives the CPU slot back when the job ends.
+struct CpuSlot<'a>(&'a Shared, usize);
+
+impl Drop for CpuSlot<'_> {
+	fn drop(&mut self) {
+		if let Some(b) = lock(&self.0.st).cpu_slots.get_mut(self.1) {
+			*b = false;
+		}
+	}
+}
+
+/// Removes a scratch folder when the job ends.
+struct Scratch(Option<PathBuf>);
+
+impl Drop for Scratch {
+	fn drop(&mut self) {
+		if let Some(p) = &self.0 {
+			let _ = fs::remove_dir_all(p);
+		}
+	}
+}
+
+async fn acquire_slot(
+	s: &Shared,
+	spec: &JobSpec,
+	kill: &mut KillRx,
+	sink: &mut Sink,
+) -> Result<OwnedSemaphorePermit, End> {
+	if let Ok(p) = s.slots.clone().try_acquire_owned() {
+		return Ok(p);
+	}
+	let Some(q) = spec.queue_s else {
+		return Err(End::Rejected("no free slot".into()));
+	};
+	let ahead = s.waiting.fetch_add(1, Ordering::SeqCst);
+	sink.send(JobMsg::Queued { ahead }).await;
+	let r = or_kill(
+		kill,
+		tokio::time::timeout(Duration::from_secs(q), s.slots.clone().acquire_owned()),
+	)
+	.await;
+	s.waiting.fetch_sub(1, Ordering::SeqCst);
+	match r? {
+		Ok(Ok(p)) => Ok(p),
+		Ok(Err(_)) => Err(fail("slots closed")),
+		Err(_) => Err(End::Rejected(format!("no free slot within {q} s"))),
+	}
+}
+
+async fn run_job(
+	s: &Shared,
+	job: JobId,
+	origin: &str,
+	spec: Arc<JobSpec>,
+	mut frx: mpsc::UnboundedReceiver<JobMsg>,
+	kill_tx: &KillTx,
+	sink: &mut Sink,
+) -> Result<(), End> {
+	let mut kill = kill_tx.subscribe();
+	let spec = gather(spec, &mut frx, &mut kill).await?;
+	let caps = lock(&s.caps).clone();
+	s.check(origin, &spec, caps.as_deref()).map_err(End::Rejected)?;
+	let _permit = acquire_slot(s, &spec, &mut kill, sink).await?;
+	let slot = {
+		let mut st = lock(&s.st);
+		let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(0);
+		if let Some(b) = st.cpu_slots.get_mut(i) {
+			*b = true;
+		}
+		i
+	};
+	let _slot = CpuSlot(s, slot);
+	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec));
+	let _timer = AbortOnDrop(timer);
+	s.set_state(job, "syncing");
+
+	let base = s.cfg.workdir(&s.paths).join(origin);
+	let (root, scratch) = if spec.no_inputs {
+		(
+			base.join(format!(".scratch-{job}")),
+			Scratch(Some(base.join(format!(".scratch-{job}")))),
+		)
+	} else {
+		(base.join(&spec.workspace), Scratch(None))
+	};
+	fs::create_dir_all(&root).map_err(|e| fail(format!("creating the workspace: {e}")))?;
+	let ws_lock = named_lock(&mut lock(&s.st).workspaces, root.clone());
+	let _ws = or_kill(&mut kill, ws_lock.lock_owned()).await?;
+	let mut hashes = if spec.no_inputs {
+		HashCache::memory()
+	} else {
+		HashCache::load(&base.join(format!("{}.hashes.jsonl", spec.workspace)))
+	};
+	if !spec.no_inputs {
+		sync_in(&spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
+	} else {
+		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
+	}
+
+	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
+	let runner = runner_for(&s.cfg, &needs);
+	let mut exclusive: Vec<&str> = s
+		.cfg
+		.capabilities
+		.iter()
+		.filter(|c| c.exclusive && needs.iter().any(|r| r.matches_id(&declared(c))))
+		.map(|c| c.id.as_str())
+		.collect();
+	exclusive.sort_unstable();
+	let mut held = Vec::new();
+	for id in exclusive {
+		let l = named_lock(&mut lock(&s.st).exclusive, id.to_string());
+		held.push(or_kill(&mut kill, l.lock_owned()).await?);
+	}
+	s.set_state(job, "running");
+	let n = s.cfg.cpus_per_job(run::ncpus());
+	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
+	let j = Job {
+		launch: Launch {
+			path_env: &s.path_env,
+			nice: s.cfg.jobs.nice,
+			cpus: Some(run::cpu_list(slot as u32, n)),
+			jobs: n,
+			env: &spec.env,
+		},
+		root: &root,
+		cwd,
+		argv: &spec.argv,
+		shell: spec.shell.as_deref(),
+		name: slug(origin, &spec.workspace, job),
+		runner,
+	};
+	if let Some(c) = runner {
+		lock(&s.st).runners.entry(c.id.clone()).or_default().busy += 1;
+	}
+	let r = run::execute(&j, sink, &mut kill).await;
+	if let Some(c) = runner
+		&& let Some(u) = lock(&s.st).runners.get_mut(&c.id)
+	{
+		u.busy -= 1;
+		u.last = Some(Instant::now());
+	}
+	drop(held);
+	r?;
+
+	s.set_state(job, "returning");
+	let (files, mut hashes) = {
+		let (spec, root) = (spec.clone(), root.clone());
+		tokio::task::spawn_blocking(move || collect(&spec, &root, &mut hashes).map(|f| (f, hashes)))
+			.await
+			.map_err(fail)?
+			.map_err(|e| fail(format!("collecting results: {e:#}")))?
+	};
+	hashes.save(&root).map_err(fail)?;
+	if spec.keep_remote {
+		let entry = keep(s, origin, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
+		sink.send(JobMsg::Kept { entry }).await;
+	} else {
+		send_artefacts(sink, &root, &files).await?;
+	}
+	drop(scratch);
+	Ok(())
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// The whole spec: a manifest too big for its `Submit` follows in `ManifestPart`s, checked only once complete.
+async fn gather(
+	spec: Arc<JobSpec>,
+	frx: &mut mpsc::UnboundedReceiver<JobMsg>,
+	kill: &mut KillRx,
+) -> Result<Arc<JobSpec>, End> {
+	if spec.manifest_parts == 0 {
+		return Ok(spec);
+	}
+	if spec.manifest_parts > MAX_LIST_PARTS {
+		return Err(End::Rejected(format!(
+			"{} manifest parts are too many",
+			spec.manifest_parts
+		)));
+	}
+	let mut full = (*spec).clone();
+	while full.manifest_parts > 0 {
+		match or_kill(kill, tokio::time::timeout(PARTS_WAIT, frx.recv())).await? {
+			Ok(Some(JobMsg::ManifestPart { files })) => {
+				full.manifest.extend(files);
+				full.manifest_parts -= 1;
+			}
+			Ok(Some(other)) => tracing::debug!("ignoring {other:?} before the manifest is complete"),
+			Ok(None) => return Err(fail("the job's frames stopped")),
+			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
+		}
+	}
+	Ok(Arc::new(full))
+}
+
+/// Bring the workspace in line with the spec's manifest: delete what left it, keep what matches, ask for the rest.
+async fn sync_in(
+	spec: &JobSpec,
+	root: &Path,
+	hashes: &mut HashCache,
+	frx: &mut mpsc::UnboundedReceiver<JobMsg>,
+	kill: &mut KillRx,
+	sink: &mut Sink,
+) -> Result<(), End> {
+	let record = root.join(MANIFEST_FILE);
+	let old: Vec<String> = fs::read(&record)
+		.ok()
+		.and_then(|b| serde_json::from_slice(&b).ok())
+		.unwrap_or_default();
+	let new: HashSet<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
+	for p in old.iter().filter(|p| !new.contains(p.as_str())) {
+		if let Some(abs) = fsx::existing(root, p)
+			&& fs::symlink_metadata(&abs).is_ok_and(|m| !m.is_dir())
+		{
+			let _ = fs::remove_file(&abs);
+		}
+	}
+	let mut need: Vec<&FileEntry> = Vec::new();
+	let mut cached = 0;
+	for e in &spec.manifest {
+		let abs = fsx::prepare(root, &e.path).map_err(fail)?;
+		let meta = fs::symlink_metadata(&abs).ok();
+		if let Some(t) = &e.link {
+			if meta.as_ref().is_some_and(|m| m.is_symlink())
+				&& fs::read_link(&abs).ok().is_some_and(|x| x.as_os_str() == t.as_str())
+			{
+				cached += 1;
+				continue;
+			}
+			if meta.is_some_and(|m| m.is_dir()) {
+				return Err(fail(format!("{}: a folder is in the way", e.path)));
+			}
+			let _ = fs::remove_file(&abs);
+			std::os::unix::fs::symlink(t, &abs).map_err(|err| fail(format!("{}: {err}", e.path)))?;
+			continue;
+		}
+		match meta {
+			Some(m) if m.is_file() && m.len() == e.size && hashes.hash(&abs, &m).is_ok_and(|h| h[..] == e.hash[..]) => {
+				cached += 1;
+				use std::os::unix::fs::PermissionsExt;
+				if m.permissions().mode() & 0o777 != e.mode & 0o777 {
+					let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(e.mode & 0o777));
+				}
+			}
+			_ => need.push(e),
+		}
+	}
+	let paths: Vec<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
+	fs::write(&record, serde_json::to_vec(&paths).map_err(fail)?).map_err(fail)?;
+	sink.send(JobMsg::Accepted { cached_files: cached }).await;
+
+	let mut inc = Incoming::default();
+	let mut batches: Vec<Vec<String>> = Vec::new();
+	let mut bytes = BATCH_BYTES;
+	for e in need {
+		inc.expect(e.clone());
+		if bytes + e.path.len() > BATCH_BYTES {
+			batches.push(Vec::new());
+			bytes = 0;
+		}
+		bytes += e.path.len() + 8;
+		if let Some(b) = batches.last_mut() {
+			b.push(e.path.clone());
+		}
+	}
+	let rounds = batches.len();
+	for paths in batches {
+		sink.send(JobMsg::Need { paths }).await;
+	}
+	let mut done = 0;
+	while done < rounds {
+		match or_kill(kill, frx.recv())
+			.await?
+			.ok_or_else(|| fail("the job's frames stopped"))?
+		{
+			JobMsg::Blob {
+				path,
+				offset,
+				data,
+				last,
+			} => {
+				if data.len() > BLOB_CHUNK {
+					return Err(fail(format!("{path}: chunk too large")));
+				}
+				if let Some(a) = inc
+					.blob(root, &path, offset, &data, last)
+					.map_err(|e| fail(format!("{e:#}")))?
+				{
+					a.place().map_err(|e| fail(format!("{e:#}")))?;
+				}
+			}
+			JobMsg::InputsDone => done += 1,
+			other => tracing::debug!("ignoring {other:?} while syncing"),
+		}
+	}
+	if inc.pending() > 0 {
+		return Err(fail(format!("{} files never arrived", inc.pending())));
+	}
+	Ok(())
+}
+
+/// What goes back after the run (DESIGN.md, Artefacts and No inputs).
+fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<FileEntry>> {
+	if spec.no_inputs && spec.outputs.is_empty() {
+		return crate::manifest::walk(root, false, &|_| true, hashes);
+	}
+	let mut out: BTreeMap<String, FileEntry> = BTreeMap::new();
+	if spec.return_changed && !spec.no_inputs {
+		let before: HashMap<&str, &FileEntry> = spec.manifest.iter().map(|e| (e.path.as_str(), e)).collect();
+		for e in crate::manifest::walk(root, true, &|_| true, hashes)? {
+			let same = before
+				.get(e.path.as_str())
+				.is_some_and(|b| b.hash == e.hash && b.link == e.link && b.mode == e.mode);
+			if !same {
+				out.insert(e.path.clone(), e);
+			}
+		}
+	}
+	if !spec.outputs.is_empty() {
+		let globs = outputs_globs(&spec.outputs)?;
+		for e in crate::manifest::walk(root, false, &|p| globs.is_match(p), hashes)? {
+			out.insert(e.path.clone(), e);
+		}
+	}
+	Ok(out.into_values().filter(|e| fsx::check_rel(&e.path).is_ok()).collect())
+}
+
+async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Result<(), End> {
+	let mut start = 0;
+	while start < files.len() {
+		let mut end = start;
+		let mut bytes = 0;
+		while end < files.len() && (end == start || bytes + files[end].path.len() + 80 <= BATCH_BYTES) {
+			bytes += files[end].path.len() + 80;
+			end += 1;
+		}
+		let batch = &files[start..end];
+		sink.send(JobMsg::Artefacts { files: batch.to_vec() }).await;
+		for e in batch.iter().filter(|e| e.link.is_none()) {
+			run::send_file(sink, root, &e.path, e.size)
+				.await
+				.map_err(|err| fail(format!("{}: {err}", e.path)))?;
+		}
+		start = end;
+	}
+	Ok(())
+}
+
+/// Turn the artefacts into a stashed item held here for `origin` (layout shared with sc-stash).
+fn keep(s: &Shared, origin: &str, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
+	let dir = if s.cfg.stash.dir.is_empty() {
+		s.paths.stash_dir()
+	} else {
+		sc_config::expand_home(&s.cfg.stash.dir)
+	};
+	let id = MsgId::random().to_string();
+	let item = dir.join(origin).join(&id);
+	let fdir = item.join("files");
+	fs::create_dir_all(&fdir)?;
+	for e in files {
+		let dst = fsx::prepare(&fdir, &e.path)?;
+		let src = root.join(&e.path);
+		if let Some(t) = &e.link {
+			std::os::unix::fs::symlink(t, &dst)?;
+		} else if !(scratch && fs::rename(&src, &dst).is_ok()) {
+			fs::copy(&src, &dst).with_context(|| format!("copying {}", e.path))?;
+		}
+	}
+	let name = match files {
+		[one] => one.path.rsplit('/').next().unwrap_or(&one.path).to_string(),
+		_ => format!("job-{}", job.short()),
+	};
+	let entry = StashEntry {
+		id,
+		name,
+		source: Vec::new(),
+		holder: s.cfg.name.clone(),
+		size: files.iter().map(|e| e.size).sum(),
+		files: files.len() as u64,
+		created_ms: now_ms(),
+		local_removed: false,
+		state: "stored".into(),
+		kept: true,
+	};
+	let meta = serde_json::json!({ "entry": entry, "files": files });
+	fs::write(item.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+	Ok(entry)
+}

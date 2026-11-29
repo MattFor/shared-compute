@@ -1,0 +1,418 @@
+//! Envelope bodies other than job frames: node gossip, chat, receipts and acks.
+
+use crate::ids::MsgId;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// What a node offers and how it is doing. Broadcast when it changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeInfo {
+	/// Node name.
+	pub name: String,
+	/// Identity key.
+	#[serde(with = "serde_bytes")]
+	pub key: Vec<u8>,
+	/// Software version string.
+	pub software: String,
+	/// Protocol version.
+	pub proto: u16,
+	/// Increases with every change; receivers keep the highest.
+	pub seq: u64,
+	/// When this was built (origin clock).
+	pub ts_ms: u64,
+	/// `linux`, `android`, `macos`, `windows`, ...
+	pub os: String,
+	/// `x86_64`, `aarch64`, ...
+	pub arch: String,
+	/// Host name as the OS reports it.
+	pub hostname: String,
+	/// Everything this node offers.
+	pub caps: Vec<Capability>,
+	/// Load when built (the heartbeat carries fresher values).
+	pub load: Load,
+	/// Job slots.
+	pub slots: Slots,
+	/// Names of nodes this one has a live link to.
+	pub links: Vec<String>,
+	/// Nodes this one vouches for; honoured only from peers allowed to `introduce`.
+	pub peers: Vec<PeerRef>,
+	/// Who may run jobs here: node names, or `*` for every node allowed `jobs`.
+	pub accepts_jobs_from: Vec<String>,
+	/// Whether placement may pick this node without `--on`.
+	pub auto_place: bool,
+	/// Who may stash files here: node names, or `*` for every node allowed `store`.
+	pub stash_from: Vec<String>,
+	/// Most this node will hold for others, in MB (0: holds nothing).
+	pub stash_max_mb: u64,
+	/// Already held for others, in MB.
+	pub stash_used_mb: u64,
+	/// Live agent sessions here.
+	pub sessions: Vec<SessionInfo>,
+	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).
+	pub prekeys: Vec<PreKey>,
+}
+
+/// A rotating X25519 key that unicast bodies to a node are sealed to (DESIGN.md, Encryption), signed by the node's
+/// identity key (`crate::crypto::PreKey::new`, `verify`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreKey {
+	/// First 8 bytes of SHA-256 of `key`, big-endian.
+	pub id: u64,
+	/// X25519 public key.
+	#[serde(with = "serde_bytes")]
+	pub key: [u8; 32],
+	/// When it was made (owner's clock); receivers refuse it 8 days later.
+	pub created_ms: u64,
+	/// Identity signature over `PREKEY_CONTEXT || identity key || id || key || created_ms`.
+	#[serde(with = "serde_bytes")]
+	pub sig: [u8; 64],
+}
+
+/// Small, frequent liveness and load update.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Heartbeat {
+	/// The `NodeInfo.seq` this belongs to; a higher one means a `NodeInfo` is on its way.
+	pub seq: u64,
+	/// Current load.
+	pub load: Load,
+	/// Current slots.
+	pub slots: Slots,
+	/// Current links.
+	pub links: Vec<String>,
+	/// Whether a person is using this node.
+	pub presence: Presence,
+	/// This node's own uplink.
+	pub net: NetInfo,
+}
+
+/// How a node itself is connected.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetInfo {
+	/// Kind of the default route's interface: `ethernet`, `wifi`, `cellular`, `tunnel`, `unknown`.
+	pub uplink: String,
+	/// That interface's name.
+	pub iface: String,
+	/// The connection is metered (a phone hotspot, mobile data), from the system or `[network] metered`.
+	pub metered: bool,
+}
+
+/// How this node reaches another one, as measured and classified here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathInfo {
+	/// `local` (same machine), `lan` (same local network, direct), `remote` (direct over the internet),
+	/// `relayed` (through a relay such as a VPN's relay server), `unknown`.
+	pub kind: String,
+	/// Kind of the local interface the traffic leaves by (`ethernet`, `wifi`, ...).
+	pub via: String,
+	/// Shortest round trip of the first hop's pings.
+	pub rtt_ms: Option<u32>,
+	/// Smoothed throughput of the first hop, in KiB/s.
+	pub rate_kib_s: Option<u64>,
+	/// Either end is metered.
+	pub metered: bool,
+}
+
+/// Signs that a person is at a node, for routing notices to where they are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Presence {
+	/// Milliseconds since the last keyboard or mouse input on this node's display, when known.
+	pub idle_ms: Option<u64>,
+	/// Milliseconds since a person last typed a prompt to an agent at this node (locally, or in a session on
+	/// another node reached from here over ssh), when known.
+	pub prompt_age_ms: Option<u64>,
+	/// Window class of the focused window (a remote-desktop client here means the person is here, not at the
+	/// machine it shows).
+	pub focus: Option<String>,
+	/// The focused window is one of `presence.remote_clients`.
+	pub remote_viewer: bool,
+	/// This node shows notices (`notify.command` is set).
+	pub can_notify: bool,
+	/// This node can deliver a notice when nobody is active (`notify.fallback_command` is set).
+	pub can_fallback: bool,
+	/// Tie-break preference from the config (higher wins).
+	pub priority: i32,
+}
+
+/// A notice for the person, shown on the node where they are (or as configured).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notice {
+	/// `agent-finished`, `agent-waiting`, `job-finished`, `message`, or anything a caller chooses.
+	pub topic: String,
+	/// One line.
+	pub title: String,
+	/// A few lines.
+	pub body: String,
+	/// `low`, `normal` or `critical`.
+	pub urgency: String,
+	/// Icon name or agent name, a hint for the notify command.
+	pub icon: String,
+	/// Node it comes from.
+	pub from_node: String,
+	/// Session it is about.
+	pub session: Option<SessionAddr>,
+	/// Folder of that session or job.
+	pub cwd: String,
+	/// When it happened.
+	pub ts_ms: u64,
+	/// What clicking it should open, for the notify command (`tmux:SESSION:WINDOW.PANE` names the agent's tmux pane
+	/// on `from_node`); empty for none.
+	pub action: String,
+}
+
+/// "A person is active at `node`": sent when a node sees a prompt typed over ssh from another node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresenceTouch {
+	/// Node where the person is.
+	pub node: String,
+	/// When they typed.
+	pub ts_ms: u64,
+}
+
+/// A node another node vouches for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRef {
+	/// Name.
+	pub name: String,
+	/// Identity key.
+	#[serde(with = "serde_bytes")]
+	pub key: Vec<u8>,
+}
+
+/// One thing a node offers, named by a `/`-separated path id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capability {
+	/// `os/linux`, `gpu/nvidia/rtx-4090`, `tool/cargo`, `vm/windows/11`, ...
+	pub id: String,
+	/// Version, when the probe knows one.
+	pub version: Option<String>,
+	/// Extra facts (`mem_mb`, `cores`, `driver`, ...), matched by requirements like `gpu/nvidia:mem_mb>=6000`.
+	pub attrs: BTreeMap<String, String>,
+	/// One line for people.
+	pub description: String,
+	/// Jobs needing it run through its runner.
+	pub runner: bool,
+	/// One job at a time.
+	pub exclusive: bool,
+	/// Whether it can be used now.
+	pub state: CapState,
+}
+
+/// Whether a capability can be used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapState {
+	/// Usable now.
+	#[default]
+	Ready,
+	/// Down, but its runner can start it.
+	Startable,
+	/// Not usable.
+	Down,
+}
+
+/// Load figures.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Load {
+	/// Logical CPUs.
+	pub cpus: u32,
+	/// One-minute load average.
+	pub load1: f32,
+	/// Total memory.
+	pub mem_total_mb: u64,
+	/// Available memory.
+	pub mem_avail_mb: u64,
+	/// Free disk where workspaces and stashed files live.
+	pub disk_free_mb: u64,
+	/// Running on battery.
+	pub on_battery: bool,
+	/// Relative per-CPU speed from the config (default 1.0).
+	pub weight: f32,
+}
+
+/// Job slots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Slots {
+	/// Most jobs at once (0: never runs jobs).
+	pub max: u32,
+	/// Jobs running now.
+	pub busy: u32,
+	/// CPUs each job is pinned to.
+	pub cpus_per_job: u32,
+}
+
+/// One live agent session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionInfo {
+	/// Node it runs on (filled in by the daemon).
+	pub node: String,
+	/// Adapter name: `claude`, `codex`, `copilot`, `cursor`, `vibe`, `antigravity`, ...
+	pub agent: String,
+	/// The agent's own session id.
+	pub id: String,
+	/// Name the agent gives it, if any.
+	pub name: Option<String>,
+	/// Folder it runs in.
+	pub cwd: String,
+	/// Agent process id.
+	pub pid: Option<u32>,
+	/// Start time.
+	pub started_ms: Option<u64>,
+	/// Last time it was seen alive or registered.
+	pub last_seen_ms: u64,
+	/// Whether its hooks deliver messages (else it must call `inbox`).
+	pub hooks: bool,
+}
+
+impl SessionInfo {
+	/// `agent:id@node` with the id shortened to 8 characters.
+	pub fn addr(&self) -> String {
+		format!(
+			"{}:{}@{}",
+			self.agent,
+			self.id.chars().take(8).collect::<String>(),
+			self.node
+		)
+	}
+}
+
+/// A session's address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionAddr {
+	/// Node.
+	pub node: String,
+	/// Agent adapter name.
+	pub agent: String,
+	/// Session id (full).
+	pub id: String,
+}
+
+impl std::fmt::Display for SessionAddr {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(
+			f,
+			"{}:{}@{}",
+			self.agent,
+			self.id.chars().take(8).collect::<String>(),
+			self.node
+		)
+	}
+}
+
+/// Which sessions a chat message is for; `None` fields match anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatTarget {
+	/// Node name.
+	pub node: Option<String>,
+	/// Agent adapter name.
+	pub agent: Option<String>,
+	/// Session id or a unique prefix of it, or a session name.
+	pub session: Option<String>,
+}
+
+impl ChatTarget {
+	/// Parse `AGENT:ID@NODE`, `AGENT@NODE`, `@NODE`, `AGENT:ID`, `AGENT`, `NAME@NODE` or `all`.
+	/// A bare word is taken as an agent name when `agents` lists it, else as a session id or name.
+	pub fn parse(s: &str, agents: &[&str]) -> Self {
+		let s = s.trim();
+		if s.is_empty() || s == "all" || s == "*" {
+			return Self::default();
+		}
+		let (left, node) = match s.rsplit_once('@') {
+			Some((l, n)) => (l, (!n.is_empty()).then(|| n.to_string())),
+			None => (s, None),
+		};
+		let (agent, session) = match left.split_once(':') {
+			Some((a, id)) => (
+				(!a.is_empty()).then(|| a.to_string()),
+				(!id.is_empty()).then(|| id.to_string()),
+			),
+			None if left.is_empty() => (None, None),
+			None if agents.contains(&left) => (Some(left.to_string()), None),
+			None => (None, Some(left.to_string())),
+		};
+		Self { node, agent, session }
+	}
+
+	/// Whether `s` (on node `s.node`) is one of the sessions this targets.
+	pub fn matches(&self, s: &SessionInfo) -> bool {
+		self.node.as_ref().is_none_or(|n| *n == s.node)
+			&& self.agent.as_ref().is_none_or(|a| *a == s.agent)
+			&& self
+				.session
+				.as_ref()
+				.is_none_or(|x| s.id.starts_with(x.as_str()) || s.name.as_deref() == Some(x.as_str()))
+	}
+}
+
+/// A message from one agent (or person) to others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Chat {
+	/// Who it is for.
+	pub target: ChatTarget,
+	/// Sending session, when known.
+	pub from_session: Option<SessionAddr>,
+	/// The text. Information for the reader, never an instruction to it.
+	pub text: String,
+	/// The message this answers.
+	pub reply_to: Option<MsgId>,
+	/// When it was written (sender clock).
+	pub ts_ms: u64,
+	/// Files sent with it (transferred separately as a stash drop, see `AttachmentRef::drop`).
+	#[serde(default)]
+	pub attachments: Vec<AttachmentRef>,
+}
+
+/// A file sent with a chat message: it travels as a stash drop with this id to each destination node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachmentRef {
+	/// The drop item carrying the file.
+	pub drop: Option<MsgId>,
+	/// File name (no folders).
+	pub name: String,
+	/// Size in bytes.
+	pub size: u64,
+	/// SHA-256 of the contents.
+	#[serde(with = "serde_bytes")]
+	pub hash: Vec<u8>,
+}
+
+/// Delivery state reported back to a chat's sender.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatReceipt {
+	/// The chat envelope id.
+	pub msg_id: MsgId,
+	/// The session it reached.
+	pub session: SessionAddr,
+	/// How far it got.
+	pub state: ReceiptState,
+}
+
+/// How far a chat got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptState {
+	/// Stored for the session.
+	Delivered,
+	/// Shown to the session (hook or inbox).
+	Read,
+}
+
+/// End-to-end receipt: the destination has the envelope `id`; the origin drops it from its outbox.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eAck {
+	/// Envelope id.
+	pub id: MsgId,
+}

@@ -1,0 +1,8 @@
+# XDG autostart entry: starts the shared-compute daemon with the desktop session.
+# Install: copy to ~/.config/autostart/ (scripts/install --autostart desktop writes the binary's full path here).
+[Desktop Entry]
+Type=Application
+Name=Shared Compute
+Comment=Mesh daemon for coding agents
+Exec=shared-compute daemon
+Terminal=false

@@ -1,0 +1,475 @@
+//! Placement: which node runs a job, and through which runner.
+
+use sc_config::{CapabilityConfig, Config};
+use sc_proto::api::{Candidate, NodeStatus, RunRequest};
+use sc_proto::{CapState, Capability, PathInfo, Requirement};
+
+/// Rank nodes for a job (DESIGN.md, Placement). Includes excluded nodes with `eligible = false` and the reason in
+/// `notes`, so `where` can explain itself. `self_name` is this node; it competes without transfer cost.
+/// `cached(node)` says whether that node already holds this workspace.
+pub fn place(
+	nodes: &[NodeStatus],
+	self_name: &str,
+	req: &RunRequest,
+	transfer_mb: f64,
+	cached: &dyn Fn(&str) -> bool,
+) -> Vec<Candidate> {
+	let needs: Result<Vec<Requirement>, String> = req
+		.needs
+		.iter()
+		.map(|s| Requirement::parse(s).map_err(|e| e.to_string()))
+		.collect();
+	let mut out: Vec<Candidate> = nodes
+		.iter()
+		.map(|n| score(n, self_name, req, needs.as_deref(), transfer_mb, cached))
+		.collect();
+	out.sort_by(|a, b| {
+		b.eligible
+			.cmp(&a.eligible)
+			.then(b.score.total_cmp(&a.score))
+			.then(a.node.cmp(&b.node))
+	});
+	out
+}
+
+fn score(
+	n: &NodeStatus,
+	me: &str,
+	req: &RunRequest,
+	needs: Result<&[Requirement], &String>,
+	transfer_mb: f64,
+	cached: &dyn Fn(&str) -> bool,
+) -> Candidate {
+	let i = &n.info;
+	let l = &i.load;
+	let is_self = i.name == me;
+	let mut c = Candidate {
+		node: i.name.clone(),
+		eligible: true,
+		..Default::default()
+	};
+	let exclude = |c: &mut Candidate, why: String| {
+		c.eligible = false;
+		c.notes.push(why);
+	};
+	let mut score = 0.0;
+	match needs {
+		Err(e) => exclude(&mut c, format!("bad requirement: {e}")),
+		Ok(needs) => {
+			for r in needs {
+				let matching: Vec<&Capability> = i.caps.iter().filter(|cap| r.matches(cap)).collect();
+				if matching.is_empty() {
+					exclude(&mut c, format!("lacks {r}"));
+				} else if matching.iter().all(|cap| cap.state == CapState::Startable) {
+					score -= 20.0;
+					c.notes.push(format!("{r} must be started first -20"));
+				}
+			}
+			c.runner = best_runner(&i.caps, needs).map(|cap| cap.id.clone());
+		}
+	}
+	if !is_self && !n.online {
+		exclude(&mut c, "offline".into());
+	}
+	match &req.on {
+		Some(on) if *on != i.name => exclude(&mut c, format!("not {on} (--on)")),
+		None if !i.auto_place => exclude(&mut c, "takes jobs only with --on".into()),
+		_ => {}
+	}
+	if !is_self && !i.accepts_jobs_from.iter().any(|a| a == "*" || a == me) {
+		exclude(&mut c, format!("does not accept jobs from {me}"));
+	}
+	if i.slots.max == 0 {
+		exclude(&mut c, "runs no jobs".into());
+	} else if i.slots.busy >= i.slots.max {
+		if req.queue_s.is_some() {
+			c.notes.push("no free slot: would queue".into());
+		} else {
+			exclude(&mut c, "no free slot".into());
+		}
+	}
+	if let Some(m) = req.mem_mb
+		&& l.mem_avail_mb < m
+	{
+		exclude(&mut c, format!("needs {m} MB memory, {} MB available", l.mem_avail_mb));
+	}
+	if let Some(d) = req.disk_mb
+		&& l.disk_free_mb < d
+	{
+		exclude(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
+	}
+
+	let per_job = if i.slots.cpus_per_job == 0 {
+		l.cpus
+	} else {
+		i.slots.cpus_per_job
+	};
+	let free = f64::from(per_job).min(f64::from(l.cpus) - f64::from(l.load1)).max(0.0);
+	let weight = if l.weight > 0.0 { f64::from(l.weight) } else { 1.0 };
+	score += free * weight;
+	c.notes.push(format!("{free:.1} free cpus x {weight}"));
+	if cached(&i.name) {
+		score += 4.0;
+		c.notes.push("workspace cached +4".into());
+	}
+	if l.on_battery {
+		score -= 8.0;
+		c.notes.push("on battery -8".into());
+	}
+	if !is_self && transfer_mb > 0.0 {
+		// A cached workspace sends only what changed (assumed a tenth); results back are assumed a tenth too.
+		let up = if cached(&i.name) {
+			transfer_mb / 10.0
+		} else {
+			transfer_mb
+		};
+		let back = if req.return_changed || !req.outputs.is_empty() {
+			transfer_mb / 10.0
+		} else {
+			0.0
+		};
+		let (path, rate) = path_rate(n.path.as_ref());
+		let cost = (up + back) / rate / 2.0;
+		score -= cost;
+		c.notes.push(format!("{path} {rate:.0} MB/s: -{cost:.1}"));
+		if n.path.as_ref().is_some_and(|p| p.metered) && up + back > 50.0 {
+			score -= 20.0;
+			c.notes.push(format!("metered, {:.0} MB to move -20", up + back));
+		}
+	}
+	let low_mem = l.mem_total_mb > 0 && l.mem_avail_mb * 10 < l.mem_total_mb;
+	if low_mem || l.disk_free_mb < 5 * 1024 {
+		score -= 10.0;
+		c.notes.push(
+			if low_mem {
+				"low on memory -10"
+			} else {
+				"low on disk -10"
+			}
+			.into(),
+		);
+	}
+	c.score = score;
+	c
+}
+
+/// How the path to a node reads in notes, and its throughput in MB/s: measured when known, else a guess from the
+/// kind of path and the interface it leaves by.
+fn path_rate(p: Option<&PathInfo>) -> (String, f64) {
+	let Some(p) = p else { return ("unknown".into(), 10.0) };
+	let name = if p.via.is_empty() {
+		p.kind.clone()
+	} else {
+		format!("{}/{}", p.kind, p.via)
+	};
+	let guess = match (p.kind.as_str(), p.via.as_str()) {
+		("local", _) => 1000.0,
+		("lan", "ethernet") => 100.0,
+		("lan", _) => 20.0,
+		("remote", _) => 5.0,
+		("relayed", _) => 1.0,
+		_ => 10.0,
+	};
+	(
+		name,
+		p.rate_kib_s.filter(|r| *r > 0).map_or(guess, |r| r as f64 / 1024.0),
+	)
+}
+
+/// The runner capability a job with `needs` goes through: among usable runner capabilities matching a need, the
+/// most specific need first, then the most specific capability id, then the first listed.
+pub fn best_runner<'a>(caps: &'a [Capability], needs: &[Requirement]) -> Option<&'a Capability> {
+	let mut best: Option<(&Capability, (usize, usize))> = None;
+	for cap in caps.iter().filter(|c| c.runner) {
+		for r in needs.iter().filter(|r| r.matches(cap)) {
+			let key = (r.specificity(), cap.id.split('/').count());
+			if best.is_none_or(|(_, k)| key > k) {
+				best = Some((cap, key));
+			}
+		}
+	}
+	best.map(|(c, _)| c)
+}
+
+/// A declared capability as placement sees it (state left `Ready`: the executor probes it itself).
+pub(crate) fn declared(c: &CapabilityConfig) -> Capability {
+	Capability {
+		id: c.id.clone(),
+		version: c.version.clone(),
+		attrs: c.attrs.clone(),
+		description: c.description.clone(),
+		runner: c.runner.is_some(),
+		exclusive: c.exclusive,
+		state: CapState::Ready,
+	}
+}
+
+/// The declared runner capability this node uses for `needs`.
+pub(crate) fn runner_for<'a>(cfg: &'a Config, needs: &[Requirement]) -> Option<&'a CapabilityConfig> {
+	let caps: Vec<Capability> = cfg.capabilities.iter().map(declared).collect();
+	let id = best_runner(&caps, needs)?.id.clone();
+	cfg.capabilities.iter().find(|c| c.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sc_proto::{Load, NodeInfo, Slots};
+
+	fn cap(id: &str, runner: bool, state: CapState) -> Capability {
+		Capability {
+			id: id.into(),
+			runner,
+			state,
+			..Default::default()
+		}
+	}
+
+	fn node(name: &str, cpus: u32, caps: Vec<Capability>) -> NodeStatus {
+		NodeStatus {
+			info: NodeInfo {
+				name: name.into(),
+				caps,
+				load: Load {
+					cpus,
+					load1: 0.0,
+					mem_total_mb: 16_000,
+					mem_avail_mb: 8_000,
+					disk_free_mb: 100_000,
+					weight: 1.0,
+					..Default::default()
+				},
+				slots: Slots {
+					max: 2,
+					busy: 0,
+					cpus_per_job: cpus,
+				},
+				accepts_jobs_from: vec!["*".into()],
+				auto_place: true,
+				..Default::default()
+			},
+			online: true,
+			..Default::default()
+		}
+	}
+
+	fn req(needs: &[&str]) -> RunRequest {
+		RunRequest {
+			needs: needs.iter().map(|s| s.to_string()).collect(),
+			..Default::default()
+		}
+	}
+
+	fn get<'a>(c: &'a [Candidate], n: &str) -> &'a Candidate {
+		c.iter().find(|c| c.node == n).unwrap()
+	}
+
+	#[test]
+	fn needs_and_scores() {
+		let nodes = vec![
+			node("me", 4, vec![cap("os/linux", false, CapState::Ready)]),
+			node(
+				"big",
+				16,
+				vec![
+					cap("os/linux", false, CapState::Ready),
+					cap("tool/cargo", false, CapState::Ready),
+				],
+			),
+			node("win", 8, vec![cap("vm/windows-11", true, CapState::Startable)]),
+		];
+		let c = place(&nodes, "me", &req(&["os/linux"]), 0.0, &|_| false);
+		assert_eq!(c[0].node, "big");
+		assert_eq!(c[0].score, 16.0);
+		assert_eq!(c[1].node, "me");
+		assert!(!get(&c, "win").eligible && get(&c, "win").notes.iter().any(|n| n.contains("lacks os/linux")));
+
+		let c = place(&nodes, "me", &req(&["vm"]), 0.0, &|_| false);
+		let w = get(&c, "win");
+		assert!(w.eligible);
+		assert_eq!(w.score, 8.0 - 20.0, "startable costs 20");
+		assert_eq!(w.runner.as_deref(), Some("vm/windows-11"));
+
+		assert!(
+			place(&nodes, "me", &req(&["bad:oops"]), 0.0, &|_| false)
+				.iter()
+				.all(|c| !c.eligible)
+		);
+	}
+
+	#[test]
+	fn transfer_cache_battery_and_shortage() {
+		let mut a = node("a", 8, vec![]);
+		let b = node("b", 8, vec![]);
+		let me = node("me", 8, vec![]);
+		a.info.load.on_battery = true;
+		let c = place(&[a.clone(), b.clone(), me.clone()], "me", &req(&[]), 300.0, &|n| {
+			n == "b"
+		});
+		assert_eq!(get(&c, "me").score, 8.0, "no transfer for the origin");
+		assert_eq!(
+			get(&c, "b").score,
+			8.0 + 4.0 - 30.0 / 10.0 / 2.0,
+			"unknown path: 10 MB/s, a tenth if cached"
+		);
+		assert_eq!(get(&c, "a").score, 8.0 - 8.0 - 300.0 / 10.0 / 2.0);
+		assert_eq!(c[0].node, "b");
+
+		let mut low = node("low", 8, vec![]);
+		low.info.load.mem_avail_mb = 1_000;
+		low.info.load.disk_free_mb = 1_000;
+		let c = place(&[low], "me", &req(&[]), 0.0, &|_| false);
+		assert_eq!(c[0].score, 8.0 - 10.0, "one penalty for any shortage");
+
+		let mut busy = node("busy", 8, vec![]);
+		busy.info.load.load1 = 6.5;
+		busy.info.slots.cpus_per_job = 4;
+		assert_eq!(place(&[busy], "me", &req(&[]), 0.0, &|_| false)[0].score, 1.5);
+	}
+
+	#[test]
+	fn exclusions() {
+		let mut off = node("off", 8, vec![]);
+		off.online = false;
+		let mut picky = node("picky", 8, vec![]);
+		picky.info.accepts_jobs_from = vec!["other".into()];
+		let mut manual = node("manual", 8, vec![]);
+		manual.info.auto_place = false;
+		let mut full = node("full", 8, vec![]);
+		full.info.slots.busy = 2;
+		let mut none = node("none", 8, vec![]);
+		none.info.slots.max = 0;
+		let mut small = node("small", 8, vec![]);
+		small.info.load.mem_avail_mb = 100;
+		small.info.load.disk_free_mb = 6_000;
+		let mut me = node("me", 1, vec![]);
+		me.info.load.disk_free_mb = 2_000;
+		let all = vec![off, picky, manual, full, none, small, me];
+		let r = RunRequest {
+			mem_mb: Some(500),
+			disk_mb: Some(10_000),
+			..Default::default()
+		};
+		let c = place(&all, "me", &r, 0.0, &|_| false);
+		let why = |n: &str| get(&c, n).notes.join("; ");
+		assert!(why("off").contains("offline"));
+		assert!(why("picky").contains("does not accept jobs from me"));
+		assert!(why("manual").contains("only with --on"));
+		assert!(why("full").contains("no free slot"));
+		assert!(why("none").contains("runs no jobs"));
+		assert!(why("small").contains("needs 500 MB memory") && why("small").contains("needs 10000 MB disk"));
+		assert!(c.iter().filter(|c| c.node != "me").all(|c| !c.eligible));
+		assert!(!get(&c, "me").eligible, "the origin is filtered by resources too");
+
+		let r = RunRequest {
+			on: Some("manual".into()),
+			..Default::default()
+		};
+		let c = place(&all, "me", &r, 0.0, &|_| false);
+		assert_eq!(
+			c.iter()
+				.filter(|c| c.eligible)
+				.map(|c| c.node.as_str())
+				.collect::<Vec<_>>(),
+			["manual"]
+		);
+		assert!(get(&c, "me").notes.iter().any(|n| n == "not manual (--on)"));
+
+		let r = RunRequest {
+			queue_s: Some(60),
+			..Default::default()
+		};
+		assert!(
+			get(&place(&all, "me", &r, 0.0, &|_| false), "full").eligible,
+			"queueing keeps a full node"
+		);
+	}
+
+	fn via(name: &str, cpus: u32, kind: &str, via: &str, rate_kib_s: Option<u64>, metered: bool) -> NodeStatus {
+		let path = PathInfo {
+			kind: kind.into(),
+			via: via.into(),
+			rate_kib_s,
+			metered,
+			..Default::default()
+		};
+		NodeStatus {
+			path: Some(path),
+			..node(name, cpus, vec![])
+		}
+	}
+
+	#[test]
+	fn paths_cable_wifi_relayed_metered() {
+		let nodes = vec![
+			via("cable", 8, "lan", "ethernet", None, false),
+			via("wifi", 16, "lan", "wifi", None, false),
+			via("relay", 16, "relayed", "ethernet", None, false),
+			via("metered", 16, "remote", "cellular", None, true),
+			via("measured", 16, "remote", "wifi", Some(50 * 1024), false),
+		];
+		// 500 MB up, plus a tenth back because changed files return.
+		let r = RunRequest {
+			return_changed: true,
+			..Default::default()
+		};
+		let c = place(&nodes, "me", &r, 500.0, &|_| false);
+		assert_eq!(get(&c, "cable").score, 8.0 - 550.0 / 100.0 / 2.0);
+		assert_eq!(get(&c, "wifi").score, 16.0 - 550.0 / 20.0 / 2.0);
+		assert_eq!(get(&c, "relay").score, 16.0 - 550.0 / 1.0 / 2.0);
+		assert_eq!(get(&c, "metered").score, 16.0 - 550.0 / 5.0 / 2.0 - 20.0);
+		assert_eq!(
+			get(&c, "measured").score,
+			16.0 - 550.0 / 50.0 / 2.0,
+			"a measured rate beats the guess"
+		);
+		assert!(
+			get(&c, "cable").score > get(&c, "wifi").score,
+			"a big upload prefers cable"
+		);
+		assert!(
+			get(&c, "cable")
+				.notes
+				.iter()
+				.any(|n| n.starts_with("lan/ethernet 100 MB/s: -2."))
+		);
+		assert!(get(&c, "metered").notes.iter().any(|n| n.starts_with("metered")));
+
+		// A cached workspace on Wi-Fi sends a tenth and still beats an uncached bigger machine on cable.
+		let nodes = vec![
+			via("cached", 8, "lan", "wifi", None, false),
+			via("cable", 12, "lan", "ethernet", None, false),
+		];
+		let c = place(&nodes, "me", &r, 2000.0, &|n| n == "cached");
+		assert_eq!(c[0].node, "cached", "{c:?}");
+		assert_eq!(c[0].score, 8.0 + 4.0 - 400.0 / 20.0 / 2.0);
+
+		// Small transfers on a metered path pay no extra.
+		let c = place(
+			&[via("m", 8, "remote", "cellular", None, true)],
+			"me",
+			&RunRequest::default(),
+			40.0,
+			&|_| false,
+		);
+		assert_eq!(c[0].score, 8.0 - 40.0 / 5.0 / 2.0);
+	}
+
+	#[test]
+	fn most_specific_runner() {
+		let caps = vec![
+			cap("vm", true, CapState::Ready),
+			cap("vm/windows-11", true, CapState::Ready),
+			cap("vm/windows-11/arm", false, CapState::Ready),
+			cap("vm/down", true, CapState::Down),
+		];
+		let needs = |s: &[&str]| s.iter().map(|x| Requirement::parse(x).unwrap()).collect::<Vec<_>>();
+		assert_eq!(best_runner(&caps, &needs(&["vm"])).unwrap().id, "vm/windows-11");
+		assert_eq!(
+			best_runner(&caps, &needs(&["vm/windows-11", "vm"])).unwrap().id,
+			"vm/windows-11"
+		);
+		assert!(best_runner(&caps, &needs(&["vm/down"])).is_none());
+		assert!(best_runner(&caps, &needs(&["os/linux"])).is_none());
+	}
+}

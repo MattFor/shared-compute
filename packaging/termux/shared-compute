@@ -1,0 +1,48 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Termux-side shared-compute for an Android phone whose Linux userland runs under proot-distro.
+# Children of a proot-distro login die with it (--kill-on-exit), so the daemon runs as a login session of its own
+# and `link` (the ssh forced command) runs in another. Anything else runs the real binary inside the distro.
+# Install: this file as $PREFIX/bin/shared-compute; the real binary in the distro user's ~/.local/bin (run
+# scripts/install inside the distro). SHARED_COMPUTE_DISTRO names the distro (default: ubuntu).
+# Android stops background processes: run termux-wake-lock, and on Android 12 or later turn off the phantom
+# process killer.
+set -eu
+
+distro=${SHARED_COMPUTE_DISTRO:-ubuntu}
+log=${TMPDIR:-${PREFIX:-/data/data/com.termux/files/usr}/tmp}/shared-compute-daemon.log
+
+# Run inside the distro, where $HOME is the distro user's home.
+# shellcheck disable=SC2016
+run='exec "$HOME/.local/bin/shared-compute" "$@"'
+# shellcheck disable=SC2016
+wait_run='b=$HOME/.local/bin/shared-compute
+i=0
+until "$b" status >/dev/null 2>&1 || [ "$i" -ge 30 ]; do
+    i=$((i + 1))
+    sleep 1
+done
+exec "$b" "$@"'
+
+start_daemon() {
+    # A second daemon exits at once: daemon.lock decides.
+    set -- nohup "$0" daemon --foreground
+    command -v setsid >/dev/null 2>&1 && set -- setsid "$@"
+    "$@" </dev/null >>"$log" 2>&1 &
+}
+
+case ${1:-} in
+    daemon)
+        if [ "${2:-}" = --foreground ]; then
+            exec proot-distro login "$distro" -- sh -c "$run" sh daemon --foreground
+        fi
+        start_daemon
+        ;;
+    link)
+        start_daemon
+        # Wait for that daemon; never start one in this session, it would die with it.
+        exec proot-distro login "$distro" --env SHARED_COMPUTE_NO_AUTOSTART=1 -- sh -c "$wait_run" sh "$@"
+        ;;
+    *)
+        exec proot-distro login "$distro" -- sh -c "$run" sh "$@"
+        ;;
+esac

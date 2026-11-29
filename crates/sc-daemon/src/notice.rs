@@ -1,0 +1,317 @@
+//! Presence and notices (DESIGN.md, Presence and notices): where the person is, and showing them a notice there.
+
+use crate::node::{Node, lock};
+use anyhow::{Result, bail};
+use sc_proto::codec::to_cbor;
+use sc_proto::{Dest, Notice, Presence, PresenceTouch, kind, now_ms};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::process::Stdio;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+/// Signs this close together count as a tie, settled by remote viewer, priority and name.
+const TIE_MS: u64 = 10_000;
+const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+
+/// A `NOTICE` body: the notice, plus whether the receiver should run its fallback command. Older nodes read it
+/// as a plain `Notice` (CBOR maps ignore unknown keys).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NoticeBody {
+	#[serde(flatten)]
+	pub notice: Notice,
+	#[serde(default)]
+	pub fallback: bool,
+}
+
+/// Nodes a notice may go to under `active`, best first.
+pub(crate) fn ranked(nodes: &[(String, Presence, bool)], active_ms: u64) -> Vec<String> {
+	let mut left: Vec<(&str, u64, &Presence)> = nodes
+		.iter()
+		.filter(|(_, p, online)| *online && p.can_notify)
+		.filter_map(|(n, p, _)| {
+			let age = p.idle_ms.into_iter().chain(p.prompt_age_ms).min()?;
+			(age < active_ms).then_some((n.as_str(), age, p))
+		})
+		.collect();
+	let mut out = Vec::new();
+	while let Some(freshest) = left.iter().map(|x| x.1).min() {
+		let (mut tie, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|x| x.1 <= freshest + TIE_MS);
+		tie.sort_by(|a, b| {
+			b.2.remote_viewer
+				.cmp(&a.2.remote_viewer)
+				.then(b.2.priority.cmp(&a.2.priority))
+				.then(a.0.cmp(b.0))
+		});
+		out.extend(tie.into_iter().map(|x| x.0.to_string()));
+		left = rest;
+	}
+	out
+}
+
+/// Nodes that can run a fallback command, by priority then name.
+fn fallbacks(nodes: &[(String, Presence, bool)]) -> Vec<String> {
+	let mut v: Vec<&(String, Presence, bool)> = nodes.iter().filter(|(_, p, on)| *on && p.can_fallback).collect();
+	v.sort_by(|a, b| b.1.priority.cmp(&a.1.priority).then(a.0.cmp(&b.0)));
+	v.into_iter().map(|x| x.0.clone()).collect()
+}
+
+/// Every node's presence, with prompt touches heard here folded in.
+pub(crate) fn report(node: &Node) -> Vec<(String, Presence, bool)> {
+	let now = now_ms();
+	let touches = lock(&node.touches).clone();
+	node.mesh
+		.presence()
+		.into_iter()
+		.map(|(n, mut p, online)| {
+			if let Some(t) = touches.get(&n) {
+				let age = now.saturating_sub(*t);
+				p.prompt_age_ms = Some(p.prompt_age_ms.map_or(age, |a| a.min(age)));
+			}
+			(n, p, online)
+		})
+		.collect()
+}
+
+/// The node a notice would go to now.
+pub(crate) fn active(node: &Node, report: &[(String, Presence, bool)]) -> Option<String> {
+	ranked(report, node.cfg().presence.active_s.saturating_mul(1000))
+		.into_iter()
+		.next()
+}
+
+/// Route a notice (`active`, `all`, `fallback` or a node name); returns where it went.
+pub(crate) async fn notify(node: &Node, mut notice: Notice, route: Option<String>) -> Result<Vec<String>> {
+	notice.from_node = node.me.clone();
+	notice.ts_ms = now_ms();
+	let rep = report(node);
+	let route = route
+		.filter(|r| !r.trim().is_empty())
+		.unwrap_or_else(|| "active".into());
+	match route.as_str() {
+		"all" => {
+			let mut shown = Vec::new();
+			for (n, p, online) in &rep {
+				if *online && p.can_notify && send(node, n, &notice, false).await {
+					shown.push(n.clone());
+				}
+			}
+			Ok(shown)
+		}
+		"active" => {
+			for n in ranked(&rep, node.cfg().presence.active_s.saturating_mul(1000)) {
+				if send(node, &n, &notice, false).await {
+					return Ok(vec![n]);
+				}
+			}
+			fallback(node, &rep, notice).await
+		}
+		"fallback" => fallback(node, &rep, notice).await,
+		n => {
+			if !node.mesh.reachable(n) {
+				bail!("{n} is not reachable")
+			}
+			if !send(node, n, &notice, false).await {
+				bail!("could not send the notice to {n}")
+			}
+			Ok(vec![n.to_string()])
+		}
+	}
+}
+
+/// Nobody is active: this node's own fallback command, else the first reachable node that has one.
+async fn fallback(node: &Node, rep: &[(String, Presence, bool)], notice: Notice) -> Result<Vec<String>> {
+	if !node.cfg().notify.fallback_command.trim().is_empty() {
+		show(node, &node.me.clone(), NoticeBody { notice, fallback: true });
+		return Ok(vec!["fallback".into()]);
+	}
+	for n in fallbacks(rep) {
+		if n != node.me && send(node, &n, &notice, true).await {
+			return Ok(vec![n]);
+		}
+	}
+	Ok(Vec::new())
+}
+
+/// Show here, or send to `to` without custody (a late notice is noise). False when it could not be sent.
+async fn send(node: &Node, to: &str, notice: &Notice, fallback: bool) -> bool {
+	let body = NoticeBody {
+		notice: notice.clone(),
+		fallback,
+	};
+	if to == node.me {
+		show(node, to, body);
+		return true;
+	}
+	if !node.mesh.reachable(to) {
+		return false;
+	}
+	let Ok(b) = to_cbor(&body) else { return false };
+	node.mesh
+		.send(Dest::Node(to.into()), kind::NOTICE, b, false)
+		.await
+		.is_ok()
+}
+
+/// Run this node's notify (or fallback) command for a notice from `from`, in the background.
+pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
+	let cfg = node.cfg();
+	let cmd = if b.fallback {
+		cfg.notify.fallback_command.clone()
+	} else {
+		cfg.notify.command.clone()
+	};
+	if cmd.trim().is_empty() {
+		debug!(from = %from, "a notice arrived but this node shows none");
+		return;
+	}
+	let n = b.notice;
+	// Values travel only in the environment, never in the command text; NUL cannot be in either.
+	let clean = |s: &str| s.replace('\0', "");
+	let mut env: Vec<(String, String)> = lock(&node.desktop).clone().into_iter().collect();
+	env.push(("PATH".into(), node.path_env.clone()));
+	for (k, v) in [
+		("SC_TOPIC", n.topic.as_str()),
+		("SC_TITLE", &n.title),
+		("SC_BODY", &n.body),
+		("SC_URGENCY", &n.urgency),
+		("SC_ICON", &n.icon),
+		("SC_FROM", from),
+		("SC_CWD", &n.cwd),
+		("SC_ACTION", &n.action),
+	] {
+		env.push((k.into(), clean(v)));
+	}
+	env.push((
+		"SC_SESSION".into(),
+		n.session.map(|s| clean(&s.to_string())).unwrap_or_default(),
+	));
+	tokio::spawn(run_command(cmd, env));
+}
+
+async fn run_command(cmd: String, env: Vec<(String, String)>) {
+	let child = tokio::process::Command::new("sh")
+		.arg("-c")
+		.arg(&cmd)
+		.envs(env)
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.process_group(0)
+		.kill_on_drop(true)
+		.spawn();
+	let mut child = match child {
+		Ok(c) => c,
+		Err(e) => return warn!("the notify command did not start: {e}"),
+	};
+	match tokio::time::timeout(COMMAND_LIMIT, child.wait()).await {
+		Ok(Ok(s)) if !s.success() => debug!("the notify command exited with {s}"),
+		Ok(_) => {}
+		Err(_) => {
+			warn!(
+				"the notify command ran over {} s and was killed",
+				COMMAND_LIMIT.as_secs()
+			);
+			if let Some(pid) = child.id().and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
+				let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+			}
+			let _ = child.wait().await;
+		}
+	}
+}
+
+fn same_addr(a: &str, b: &str) -> bool {
+	match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+		(Ok(x), Ok(y)) => x.to_canonical() == y.to_canonical(),
+		_ => a == b,
+	}
+}
+
+/// A person typed a prompt here, or (when `client_ip` is one of a peer's `addrs`) at that peer over ssh.
+pub(crate) async fn touch(node: &Node, client_ip: Option<String>) {
+	let now = now_ms();
+	let ip = client_ip.as_deref().map(str::trim).filter(|s| !s.is_empty());
+	let peer = ip.and_then(|ip| {
+		node.cfg()
+			.peers
+			.iter()
+			.find(|p| p.addrs.iter().any(|a| same_addr(a, ip)))
+			.map(|p| p.name.clone())
+	});
+	let at = peer.clone().unwrap_or_else(|| node.me.clone());
+	lock(&node.touches).insert(at, now);
+	if let Some(p) = peer
+		&& let Ok(b) = to_cbor(&PresenceTouch { node: p, ts_ms: now })
+	{
+		let _ = node.mesh.send(Dest::Broadcast, kind::PRESENCE_TOUCH, b, false).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn p(idle: Option<u64>, prompt: Option<u64>, remote: bool, prio: i32) -> Presence {
+		Presence {
+			idle_ms: idle,
+			prompt_age_ms: prompt,
+			remote_viewer: remote,
+			can_notify: true,
+			priority: prio,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn freshest_wins_and_ties_go_to_viewer_priority_name() {
+		let n = |name: &str, pr: Presence, on: bool| (name.to_string(), pr, on);
+		let nodes = vec![
+			n("a", p(Some(60_000), None, false, 0), true),
+			n("b", p(None, Some(1_000), false, 0), true),
+			n("c", p(Some(5_000), None, true, 0), true),
+			n("d", p(Some(2_000), None, false, 5), false),
+			n("e", p(Some(400_000), None, false, 9), true),
+			n("f", p(Some(3_000), None, false, 0), true),
+		];
+		assert_eq!(ranked(&nodes, 300_000), ["c", "b", "f", "a"]);
+		let mut quiet = p(Some(1), None, false, 0);
+		quiet.can_notify = false;
+		assert!(ranked(&[n("x", quiet, true)], 300_000).is_empty());
+	}
+
+	#[test]
+	fn fallbacks_by_priority_then_name() {
+		let f = |prio: i32| Presence {
+			can_fallback: true,
+			priority: prio,
+			..Default::default()
+		};
+		let nodes = vec![
+			("b".to_string(), f(0), true),
+			("a".to_string(), f(0), true),
+			("c".to_string(), f(1), true),
+			("d".to_string(), f(9), false),
+		];
+		assert_eq!(fallbacks(&nodes), ["c", "a", "b"]);
+		assert!(same_addr("::ffff:10.0.0.2", "10.0.0.2") && !same_addr("10.0.0.2", "10.0.0.3"));
+	}
+
+	#[test]
+	fn notice_body_reads_as_a_plain_notice() {
+		let b = NoticeBody {
+			notice: Notice {
+				title: "t".into(),
+				ts_ms: 7,
+				..Default::default()
+			},
+			fallback: true,
+		};
+		let bytes = to_cbor(&b).unwrap();
+		let plain: Notice = sc_proto::codec::from_cbor(&bytes).unwrap();
+		assert_eq!((plain.title.as_str(), plain.ts_ms), ("t", 7));
+		let back: NoticeBody = sc_proto::codec::from_cbor(&bytes).unwrap();
+		assert!(back.fallback);
+		let old: NoticeBody = sc_proto::codec::from_cbor(&to_cbor(&plain).unwrap()).unwrap();
+		assert!(!old.fallback);
+	}
+}

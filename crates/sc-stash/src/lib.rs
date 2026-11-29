@@ -1,0 +1,2260 @@
+//! Stash: move files to a node with free space, verify them there, optionally free the local copy, and bring
+//! them back later. This node is "origin" for its own items and "holder" for items others stash here.
+//!
+//! Data-loss rule: a local file is deleted only after the holder reported `Stored { ok: true }` for every file
+//! (hashes checked on the holder), and a held item is deleted only on its origin's `Delete`.
+//!
+//! Conventions on top of the frame types: a `FileEntry` whose path ends in `/` is an empty folder (a stash is an
+//! exact copy), and a file list too big for one frame goes on after its `Offer` (or `Files`) in `FilesPart`s; the
+//! holder creates and reserves nothing until it has the whole list.
+//! On the holder an item lives in `<stash dir>/<origin>/<item id hex>/` as `files/<relative path>` plus
+//! `meta.json` (`{"entry": StashEntry, "files": [FileEntry]}`); the origin keeps the same shape per line of
+//! `stash.jsonl`.
+//!
+//! A drop (`Offer { drop: true }`: chat attachments, `push`) is the same verified transfer handed over for good: it
+//! lands in `<received>/<origin>/<drop id hex>/` (folders 700, files 600), needs only `message` (see
+//! [`needs_store`]), is capped by `files.max_mb`, is never fetched or deleted remotely, and expires after
+//! `files.keep_days`.
+
+use anyhow::{Context, Result, anyhow, bail};
+use sc_config::{Config, Paths};
+use sc_proto::api::{NodeStatus, StashEvent};
+use sc_proto::{
+	AttachmentRef, BLOB_CHUNK, FRAME_ROOM, FileEntry, MAX_LIST_PARTS, MsgId, StashEntry, StashFrame, StashMsg, now_ms,
+	split_list,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::mpsc;
+
+/// Outgoing stash frames: `(destination node, frame)`.
+pub type FrameTx = mpsc::Sender<(String, StashFrame)>;
+
+const MB: u64 = 1 << 20;
+const GB: u64 = 1 << 30;
+/// Longest silence from the other side before an operation fails.
+const IDLE: Duration = Duration::from_secs(120);
+/// An unfinished offer idle this long is dropped.
+const STALE: Duration = Duration::from_secs(600);
+const PROGRESS_STEP: u64 = 8 * MB;
+/// Most offers whose file lists may be arriving in parts at once.
+const MAX_LISTS: usize = 2;
+const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+
+/// `meta.json` on the holder, one line of `stash.jsonl` on the origin.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Record {
+	entry: StashEntry,
+	files: Vec<FileEntry>,
+}
+
+/// Both roles of one node.
+pub struct Stash {
+	cfg: Arc<Config>,
+	paths: Paths,
+	/// Where items held for others live.
+	dir: PathBuf,
+	tx: FrameTx,
+	seq: Arc<AtomicU32>,
+	/// Origin side: operations waiting on their holder, by item.
+	waiters: Mutex<HashMap<MsgId, Waiter>>,
+	/// Holder side: offers being received, by origin and item.
+	held: Mutex<HashMap<(String, MsgId), Held>>,
+	/// Holder side: offers whose file lists are still arriving in parts, by origin and item.
+	lists: Mutex<HashMap<(String, MsgId), List>>,
+	/// Serialises rewrites of `stash.jsonl`.
+	index: Mutex<()>,
+	/// Verified drops not yet taken by the daemon.
+	arrived: Mutex<Vec<(String, MsgId, PathBuf)>>,
+}
+
+/// Whether the daemon must check the `store` permission before handing `msg` to [`Stash::deliver`]: only for a
+/// stash `Offer`. A drop `Offer` needs only `message`, and every other frame acts only on an item its sender
+/// started, so `message` is enough for those too.
+pub fn needs_store(msg: &StashMsg) -> bool {
+	matches!(msg, StashMsg::Offer { drop: false, .. })
+}
+
+struct Waiter {
+	holder: String,
+	notes: mpsc::UnboundedSender<Note>,
+	fetch: Option<Fetch>,
+}
+
+/// A `get` in progress: files land in `dir` and must match `expect` (this node's record) when there is one.
+struct Fetch {
+	dir: PathBuf,
+	expect: Option<Vec<FileEntry>>,
+	inc: Option<Incoming>,
+	/// The holder's file list so far and the parts still to come.
+	list: Option<(Vec<FileEntry>, u32)>,
+}
+
+/// An offer whose file list is still arriving in parts.
+struct List {
+	name: String,
+	files: Vec<FileEntry>,
+	drop: bool,
+	left: u32,
+	since: Instant,
+}
+
+enum Note {
+	Msg(StashMsg),
+	/// Bytes of a fetch written.
+	Got(u64),
+	/// Every fetched file arrived and matched its hash.
+	Done,
+	Failed(String),
+}
+
+struct Held {
+	inc: Incoming,
+	partial: PathBuf,
+	name: String,
+	drop: bool,
+}
+
+impl Stash {
+	/// One per daemon.
+	pub fn new(cfg: Arc<Config>, paths: Paths, tx: FrameTx) -> Self {
+		let dir = if cfg.stash.dir.is_empty() {
+			paths.stash_dir()
+		} else {
+			sc_config::expand_home(&cfg.stash.dir)
+		};
+		// Offers a restart cut short were never acknowledged, so their origins still have the files.
+		let base = [dir.clone(), paths.received()];
+		for origin in base.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten() {
+			for e in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
+				if e.file_name().to_string_lossy().starts_with(".partial-") {
+					let _ = fs::remove_dir_all(e.path());
+				}
+			}
+		}
+		Self {
+			cfg,
+			paths,
+			dir,
+			tx,
+			seq: Arc::default(),
+			waiters: Mutex::default(),
+			held: Mutex::default(),
+			lists: Mutex::default(),
+			index: Mutex::default(),
+			arrived: Mutex::default(),
+		}
+	}
+
+	/// Hand `paths` (files or folders) to `node` for good as drop `drop_id`: the same verified transfer as `put`,
+	/// stored in that node's received folder. The local copy stays and nothing is recorded here. Returns one
+	/// reference per path; a folder's hash is SHA-256 over its file list (each entry's path, NUL, its hash or link
+	/// target, NUL, its size as 8 big-endian bytes, newline, in path order).
+	pub async fn drop_files(
+		&self,
+		node: &str,
+		paths: Vec<String>,
+		drop_id: MsgId,
+		events: mpsc::Sender<StashEvent>,
+	) -> Result<Vec<AttachmentRef>> {
+		let r = self.drop_inner(node, paths, drop_id, &events).await;
+		if let Err(e) = &r {
+			let _ = events
+				.send(StashEvent::Failed {
+					reason: format!("{e:#}"),
+				})
+				.await;
+		}
+		r
+	}
+
+	/// Drops that arrived and were verified since the last call, as `(origin, drop id, folder)`. Arrivals complete
+	/// inside [`Stash::deliver`], so the daemon calls this right after each `deliver`.
+	pub fn take_arrived(&self) -> Vec<(String, MsgId, PathBuf)> {
+		std::mem::take(&mut *lock(&self.arrived))
+	}
+
+	/// Where drop `drop` from `origin` is stored: `<received>/<origin>/<drop id hex>/`.
+	pub fn received_dir(&self, origin: &str, drop: MsgId) -> PathBuf {
+		self.paths.received().join(origin).join(drop.to_string())
+	}
+
+	/// Delete received drops older than `files.keep_days` (0 keeps them); the daemon calls this hourly.
+	pub fn expire_received(&self) {
+		let days = self.cfg.files.keep_days;
+		if days == 0 {
+			return;
+		}
+		if let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86_400))) {
+			self.expire_before(cutoff);
+		}
+	}
+
+	/// Store `paths` on a holder (`on`, or the eligible node with the most free space after `min_free_gb`),
+	/// streaming events; with `remove_local`, delete the local copy only after `Stored { ok: true }`.
+	pub async fn put(
+		&self,
+		paths: Vec<String>,
+		on: Option<String>,
+		remove_local: bool,
+		nodes: Vec<NodeStatus>,
+		events: mpsc::Sender<StashEvent>,
+	) -> Result<StashEntry> {
+		let r = self.put_inner(paths, on, remove_local, &nodes, &events).await;
+		if let Err(e) = &r {
+			let _ = events
+				.send(StashEvent::Failed {
+					reason: format!("{e:#}"),
+				})
+				.await;
+		}
+		r
+	}
+
+	/// Fetch an item back (into its source folder unless `to`), verify hashes, then optionally delete it remotely.
+	pub async fn get(
+		&self,
+		id: &str,
+		to: Option<String>,
+		delete_remote: bool,
+		events: mpsc::Sender<StashEvent>,
+	) -> Result<()> {
+		let r = self.get_inner(id, to, delete_remote, &events).await;
+		if let Err(e) = &r {
+			let _ = events
+				.send(StashEvent::Failed {
+					reason: format!("{e:#}"),
+				})
+				.await;
+		}
+		r
+	}
+
+	/// This node's items.
+	pub fn list(&self) -> Vec<StashEntry> {
+		self.records().into_iter().map(|r| r.entry).collect()
+	}
+
+	/// Delete an item on its holder, then the local record.
+	pub async fn remove(&self, id: &str) -> Result<()> {
+		let rec = self.find(id)?;
+		self.delete_remote(&rec.entry.holder, rec.entry.id.parse()?).await?;
+		self.forget(&rec.entry.id)
+	}
+
+	/// Record a job's kept results (`JobMsg::Kept`), stored on the executor, so `list`, `get` and `remove` know
+	/// them. Without `--to`, `get` puts the files inside `source[0]`, so the caller should set `source` to the
+	/// job's folder itself rather than take it from the executor.
+	pub fn record(&self, entry: StashEntry) -> Result<()> {
+		self.upsert(Record {
+			entry: StashEntry { kept: true, ..entry },
+			files: Vec::new(),
+		})
+	}
+
+	/// A stash frame arrived from `from` (the daemon already checked `store` where [`needs_store`] says so, and
+	/// `message` otherwise).
+	pub fn deliver(&self, from: &str, frame: StashFrame) {
+		// These only ever go to a holder; routed first so an item this node holds for itself still works.
+		if matches!(frame.msg, StashMsg::Offer { .. } | StashMsg::Fetch | StashMsg::Delete) {
+			return self.hold(from, frame);
+		}
+		let mut ws = lock(&self.waiters);
+		let Some(w) = ws.get_mut(&frame.item).filter(|w| w.holder == from) else {
+			drop(ws);
+			return self.hold(from, frame);
+		};
+		let note = |n| {
+			let _ = w.notes.send(n);
+		};
+		// Fetched blobs are written here, synchronously, so a slow disk slows the link instead of filling memory.
+		let listed = |r: Result<Option<(Vec<FileEntry>, bool)>>| match r {
+			Ok(Some((files, done))) => {
+				note(Note::Msg(StashMsg::Files { files, parts: 0 }));
+				if done {
+					note(Note::Done);
+				}
+			}
+			Ok(None) => {}
+			Err(e) => note(Note::Failed(format!("{e:#}"))),
+		};
+		match (frame.msg, w.fetch.as_mut()) {
+			(StashMsg::Files { files, parts }, Some(f)) if f.inc.is_none() => listed(f.part(files, Some(parts))),
+			(StashMsg::FilesPart { files }, Some(f)) if f.inc.is_none() => listed(f.part(files, None)),
+			(StashMsg::Blob { path, offset, data, .. }, Some(f)) => match f.blob(&path, offset, &data) {
+				Ok(None) => note(Note::Got(data.len() as u64)),
+				Ok(Some(true)) => {
+					note(Note::Got(data.len() as u64));
+					note(Note::Done);
+				}
+				Ok(Some(false)) => note(Note::Failed(format!("{path} arrived damaged (hash mismatch)"))),
+				Err(e) => note(Note::Failed(format!("{e:#}"))),
+			},
+			(msg, _) => note(Note::Msg(msg)),
+		}
+	}
+
+	/// MB held here for others now (for `NodeInfo.stash_used_mb`).
+	pub fn used_mb(&self) -> u64 {
+		self.held_bytes().div_ceil(MB)
+	}
+
+	// ---- origin ----
+
+	async fn put_inner(
+		&self,
+		paths: Vec<String>,
+		on: Option<String>,
+		remove_local: bool,
+		nodes: &[NodeStatus],
+		events: &mpsc::Sender<StashEvent>,
+	) -> Result<StashEntry> {
+		if paths.is_empty() {
+			bail!("nothing to stash")
+		}
+		let p = paths.clone();
+		let (locals, dirs) = tokio::task::spawn_blocking(move || walk(&p)).await??;
+		let files: Vec<FileEntry> = locals.iter().map(|l| l.entry.clone()).collect();
+		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
+		let holder = self.pick_holder(on, total, nodes)?;
+		let item = MsgId::random();
+		let name = item_name(&paths);
+		let offer = list_frames(item, &files, |files, parts| StashMsg::Offer {
+			name: name.clone(),
+			files,
+			total,
+			drop: false,
+			parts,
+		})?;
+		let mut rec = Record {
+			entry: StashEntry {
+				id: item.to_string(),
+				name,
+				source: paths,
+				holder: holder.clone(),
+				size: total,
+				files: files.len() as u64,
+				created_ms: now_ms(),
+				state: "sending".into(),
+				..Default::default()
+			},
+			files,
+		};
+		self.upsert(rec.clone())?;
+		let _ = events
+			.send(StashEvent::Placed {
+				node: holder.clone(),
+				bytes: total,
+			})
+			.await;
+		let r = self.transfer(&holder, item, offer, &locals, events).await;
+		rec.entry.state = if r.is_ok() { "stored" } else { "failed" }.into();
+		self.upsert(rec.clone())?;
+		r?;
+		let _ = events
+			.send(StashEvent::Stored {
+				id: rec.entry.id.clone(),
+			})
+			.await;
+		if remove_local {
+			let freed = tokio::task::spawn_blocking(move || remove_local_copy(&locals, &dirs)).await?;
+			rec.entry.local_removed = true;
+			self.upsert(rec.clone())?;
+			let _ = events.send(StashEvent::LocalRemoved { bytes: freed }).await;
+		}
+		Ok(rec.entry)
+	}
+
+	async fn drop_inner(
+		&self,
+		node: &str,
+		paths: Vec<String>,
+		drop_id: MsgId,
+		events: &mpsc::Sender<StashEvent>,
+	) -> Result<Vec<AttachmentRef>> {
+		if paths.is_empty() {
+			bail!("nothing to send")
+		}
+		// Looped-back blobs would be ambiguous between the two roles, and local files need no transfer.
+		if node == self.cfg.name {
+			bail!("{node} is this node: its files are already here")
+		}
+		let p = paths.clone();
+		let (locals, _) = tokio::task::spawn_blocking(move || walk(&p)).await??;
+		let files: Vec<FileEntry> = locals.iter().map(|l| l.entry.clone()).collect();
+		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
+		let name = item_name(&paths);
+		let offer = list_frames(drop_id, &files, |files, parts| StashMsg::Offer {
+			name: name.clone(),
+			files,
+			total,
+			drop: true,
+			parts,
+		})?;
+		let _ = events
+			.send(StashEvent::Placed {
+				node: node.into(),
+				bytes: total,
+			})
+			.await;
+		self.transfer(node, drop_id, offer, &locals, events).await?;
+		let _ = events
+			.send(StashEvent::Stored {
+				id: drop_id.to_string(),
+			})
+			.await;
+		Ok(attachment_refs(drop_id, &files))
+	}
+
+	fn pick_holder(&self, on: Option<String>, total: u64, nodes: &[NodeStatus]) -> Result<String> {
+		let me = &self.cfg.name;
+		// A node holding its own stash would also make looped-back frames ambiguous between the two roles.
+		if let Some(n) = on {
+			if n == *me {
+				bail!("{me} cannot hold its own stash")
+			}
+			return Ok(n);
+		}
+		let need = total.div_ceil(MB);
+		nodes
+			.iter()
+			.filter(|n| {
+				let i = &n.info;
+				n.online
+					&& i.name != *me
+					&& i.stash_from.iter().any(|s| s == "*" || s == me)
+					&& i.stash_max_mb.saturating_sub(i.stash_used_mb) >= need
+					&& i.load.disk_free_mb >= need
+			})
+			.max_by(|a, b| {
+				a.info
+					.load
+					.disk_free_mb
+					.cmp(&b.info.load.disk_free_mb)
+					.then(b.info.name.cmp(&a.info.name))
+			})
+			.map(|n| n.info.name.clone())
+			.ok_or_else(|| anyhow!("no online node takes {need} MB from {me}"))
+	}
+
+	/// Send `offer` (its frames from [`list_frames`]), then the files' data, and wait for `Stored { ok: true }`.
+	async fn transfer(
+		&self,
+		holder: &str,
+		item: MsgId,
+		offer: Vec<StashMsg>,
+		locals: &[Local],
+		events: &mpsc::Sender<StashEvent>,
+	) -> Result<()> {
+		let total = locals
+			.iter()
+			.filter(|l| is_data(&l.entry))
+			.map(|l| l.entry.size)
+			.sum::<u64>();
+		// A holder that missed the parts (one too old for them) would verify only the first: count what it kept.
+		let want = (offer.len() > 1).then_some(locals.len() as u64);
+		let mut w = self.wait(holder, item, None);
+		let out = self.out(holder, item);
+		for m in offer {
+			out.send(m).await?;
+		}
+		match w.next().await? {
+			Note::Msg(StashMsg::Accepted) => {}
+			Note::Msg(StashMsg::Rejected { reason } | StashMsg::Error { reason }) | Note::Failed(reason) => {
+				bail!("{holder} refused: {reason}")
+			}
+			_ => bail!("{holder} answered out of turn"),
+		}
+		let r = async {
+			let (mut done, mut shown, mut stored) = (0, 0, false);
+			for l in locals.iter().filter(|l| is_data(&l.entry) && l.entry.size > 0) {
+				send_file(&out, &l.abs, &l.entry.path, l.entry.size, |n| {
+					done += n;
+					if done - shown >= PROGRESS_STEP || done == total {
+						shown = done;
+						let _ = events.try_send(StashEvent::Progress { done, total });
+					}
+				})
+				.await?;
+				while let Ok(n) = w.rx.try_recv() {
+					stored |= outcome(holder, n, want)?;
+				}
+			}
+			while !stored {
+				stored = outcome(holder, w.next().await?, want)?;
+			}
+			Ok(())
+		}
+		.await;
+		if r.is_err() {
+			let _ = out
+				.send(StashMsg::Error {
+					reason: "the origin gave up".into(),
+				})
+				.await;
+		}
+		r
+	}
+
+	async fn get_inner(
+		&self,
+		id: &str,
+		to: Option<String>,
+		delete_remote: bool,
+		events: &mpsc::Sender<StashEvent>,
+	) -> Result<()> {
+		let mut rec = self.find(id)?;
+		let item: MsgId = rec.entry.id.parse()?;
+		let to = to.map(PathBuf::from);
+		if to.as_ref().is_some_and(|t| !t.is_absolute()) {
+			bail!("the destination must be an absolute path")
+		}
+		let base = match (&to, rec.entry.source.first()) {
+			(Some(t), _) => t.clone(),
+			(None, Some(s)) if rec.entry.kept => PathBuf::from(s),
+			(None, Some(s)) => Path::new(s).parent().unwrap_or(Path::new(s)).to_path_buf(),
+			(None, None) => bail!("item {} has no source path: give a destination", rec.entry.id),
+		};
+		fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
+		let tmp = TempDir(base.join(format!(".{}.stash-partial", item.short())));
+		let _ = fs::remove_dir_all(&tmp.0);
+		let holder = rec.entry.holder.clone();
+		let expect = (!rec.files.is_empty()).then(|| rec.files.clone());
+		let mut w = self.wait(
+			&holder,
+			item,
+			Some(Fetch {
+				dir: tmp.0.clone(),
+				expect,
+				inc: None,
+				list: None,
+			}),
+		);
+		self.out(&holder, item).send(StashMsg::Fetch).await?;
+		let files = loop {
+			match w.next().await? {
+				Note::Msg(StashMsg::Files { files, .. }) => break files,
+				n => fetch_failed(&holder, n)?,
+			}
+		};
+		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
+		let (mut done, mut shown) = (0, 0);
+		loop {
+			match w.next().await? {
+				Note::Done => break,
+				Note::Got(n) => {
+					done += n;
+					if done - shown >= PROGRESS_STEP {
+						shown = done;
+						let _ = events.try_send(StashEvent::Progress { done, total });
+					}
+				}
+				n => fetch_failed(&holder, n)?,
+			}
+		}
+		drop(w);
+		let (dir, entry, dest) = (tmp.0.clone(), rec.entry.clone(), to.clone());
+		let side = tokio::task::spawn_blocking(move || place_all(&dir, &files, &entry, dest.as_deref(), delete_remote))
+			.await??;
+		drop(tmp);
+		for path in side {
+			tracing::warn!("a different file was in the way; the stashed copy is {path}");
+			let _ = events.send(StashEvent::Fetched { path }).await;
+		}
+		let path = to.map_or_else(|| rec.entry.source.join(", "), |t| t.display().to_string());
+		let _ = events.send(StashEvent::Fetched { path }).await;
+		rec.entry.local_removed = false;
+		self.upsert(rec.clone())?;
+		if delete_remote {
+			self.delete_remote(&holder, item).await?;
+			self.forget(&rec.entry.id)?;
+		}
+		Ok(())
+	}
+
+	async fn delete_remote(&self, holder: &str, item: MsgId) -> Result<()> {
+		let mut w = self.wait(holder, item, None);
+		self.out(holder, item).send(StashMsg::Delete).await?;
+		loop {
+			match w.next().await? {
+				Note::Msg(StashMsg::Deleted) => return Ok(()),
+				Note::Msg(StashMsg::Error { reason }) | Note::Failed(reason) => bail!("{holder}: {reason}"),
+				_ => {}
+			}
+		}
+	}
+
+	fn wait(&self, holder: &str, item: MsgId, fetch: Option<Fetch>) -> Wait<'_> {
+		let (notes, rx) = mpsc::unbounded_channel();
+		lock(&self.waiters).insert(
+			item,
+			Waiter {
+				holder: holder.into(),
+				notes,
+				fetch,
+			},
+		);
+		Wait {
+			waiters: &self.waiters,
+			item,
+			rx,
+		}
+	}
+
+	fn out(&self, to: &str, item: MsgId) -> Out {
+		Out {
+			tx: self.tx.clone(),
+			seq: self.seq.clone(),
+			to: to.into(),
+			item,
+		}
+	}
+
+	fn records(&self) -> Vec<Record> {
+		fs::read_to_string(self.paths.stash_index())
+			.unwrap_or_default()
+			.lines()
+			.filter_map(|l| serde_json::from_str(l).ok())
+			.collect()
+	}
+
+	fn update(&self, f: impl FnOnce(&mut Vec<Record>)) -> Result<()> {
+		let _g = lock(&self.index);
+		let mut recs = self.records();
+		f(&mut recs);
+		let path = self.paths.stash_index();
+		if let Some(d) = path.parent() {
+			fs::create_dir_all(d)?;
+		}
+		let mut text = String::new();
+		for r in &recs {
+			text += &serde_json::to_string(r)?;
+			text.push('\n');
+		}
+		let tmp = path.with_extension("jsonl.tmp");
+		let mut f = fs::File::create(&tmp)?;
+		f.write_all(text.as_bytes())?;
+		f.sync_all()?;
+		fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+	}
+
+	fn upsert(&self, rec: Record) -> Result<()> {
+		self.update(|recs| match recs.iter_mut().find(|r| r.entry.id == rec.entry.id) {
+			Some(r) => *r = rec,
+			None => recs.push(rec),
+		})
+	}
+
+	fn forget(&self, id: &str) -> Result<()> {
+		self.update(|recs| recs.retain(|r| r.entry.id != id))
+	}
+
+	fn find(&self, id: &str) -> Result<Record> {
+		if id.is_empty() {
+			bail!("give an item id")
+		}
+		let mut m: Vec<Record> = self
+			.records()
+			.into_iter()
+			.filter(|r| r.entry.id.starts_with(id))
+			.collect();
+		match m.len() {
+			1 => Ok(m.remove(0)),
+			0 => bail!("no stashed item {id}"),
+			n => bail!("{id} matches {n} items: give more of the id"),
+		}
+	}
+
+	// ---- holder ----
+
+	fn hold(&self, from: &str, frame: StashFrame) {
+		let item = frame.item;
+		let refused = |e: anyhow::Error| {
+			vec![StashMsg::Rejected {
+				reason: format!("{e:#}"),
+			}]
+		};
+		let reply = match frame.msg {
+			StashMsg::Offer {
+				name,
+				files,
+				drop,
+				parts,
+				..
+			} if parts > 0 => match self.start_list(from, item, name, files, drop, parts) {
+				Ok(()) => return,
+				Err(e) => refused(e),
+			},
+			StashMsg::Offer { name, files, drop, .. } => {
+				self.offer(from, item, name, files, drop).unwrap_or_else(refused)
+			}
+			StashMsg::FilesPart { files } => match self.list_part(from, item, files) {
+				Some(l) => self.offer(from, item, l.name, l.files, l.drop).unwrap_or_else(refused),
+				None => return,
+			},
+			StashMsg::Blob { path, offset, data, .. } => match self.receive(from, item, &path, offset, &data) {
+				Some(m) => vec![m],
+				None => return,
+			},
+			// The folder is keyed by the sender's name, so a node can only ever fetch or delete its own items.
+			StashMsg::Fetch if sc_config::is_name(from) => {
+				let (out, dir) = (self.out(from, item), self.item_dir(from, item));
+				tokio::spawn(async move {
+					if let Err(e) = send_item(&out, &dir).await {
+						let _ = out
+							.send(StashMsg::Error {
+								reason: format!("{e:#}"),
+							})
+							.await;
+					}
+				});
+				return;
+			}
+			StashMsg::Delete if sc_config::is_name(from) => vec![self.delete(from, item)],
+			StashMsg::Error { .. } => return self.drop_offer(from, item),
+			_ => return,
+		};
+		let out = self.out(from, item);
+		tokio::spawn(async move {
+			for m in reply {
+				if out.send(m).await.is_err() {
+					break;
+				}
+			}
+		});
+	}
+
+	/// An offer whose list goes on in `parts` frames: kept in memory, nothing reserved or created yet.
+	fn start_list(
+		&self,
+		from: &str,
+		item: MsgId,
+		name: String,
+		files: Vec<FileEntry>,
+		drop: bool,
+		parts: u32,
+	) -> Result<()> {
+		if parts > MAX_LIST_PARTS {
+			bail!("{parts} parts are too many for one file list")
+		}
+		let mut lists = lock(&self.lists);
+		lists.retain(|_, l| l.since.elapsed() < IDLE);
+		if lists.len() >= MAX_LISTS {
+			bail!("{} is taking other file lists: try again shortly", self.cfg.name)
+		}
+		let list = List {
+			name,
+			files,
+			drop,
+			left: parts,
+			since: Instant::now(),
+		};
+		lists.insert((from.to_string(), item), list);
+		Ok(())
+	}
+
+	/// The next part of an offer's file list; the whole offer once it is complete.
+	fn list_part(&self, from: &str, item: MsgId, files: Vec<FileEntry>) -> Option<List> {
+		let key = (from.to_string(), item);
+		let mut lists = lock(&self.lists);
+		let l = lists.get_mut(&key)?;
+		l.files.extend(files);
+		(l.left, l.since) = (l.left - 1, Instant::now());
+		if l.left > 0 {
+			return None;
+		}
+		lists.remove(&key)
+	}
+
+	fn offer(&self, from: &str, item: MsgId, name: String, files: Vec<FileEntry>, drop: bool) -> Result<Vec<StashMsg>> {
+		let st = &self.cfg.stash;
+		if st.max_gb == 0 && !drop {
+			bail!("{} does not hold files for other nodes", self.cfg.name)
+		}
+		if !sc_config::is_name(from) {
+			bail!("bad origin name")
+		}
+		check_list(&files)?;
+		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
+		let max = self.cfg.files.max_mb;
+		if drop && total > max.saturating_mul(MB) {
+			bail!(
+				"{} MB is over the {max} MB limit for files sent to {}",
+				total.div_ceil(MB),
+				self.cfg.name
+			)
+		}
+		let mut held = lock(&self.held);
+		held.retain(|_, h| {
+			let live = h.inc.last.elapsed() < STALE;
+			if !live {
+				let _ = fs::remove_dir_all(&h.partial);
+			}
+			live
+		});
+		let (base, dst) = if drop {
+			(self.paths.received(), self.received_dir(from, item))
+		} else {
+			(self.dir.clone(), self.item_dir(from, item))
+		};
+		if held.contains_key(&(from.to_string(), item)) || dst.exists() {
+			bail!("item {item} exists")
+		}
+		let reserved = held.values().filter(|h| !h.drop).map(|h| h.inc.total).sum::<u64>();
+		if !drop && self.held_bytes().saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB) {
+			bail!("no room: {} holds at most {} GB for others", self.cfg.name, st.max_gb)
+		}
+		fs::DirBuilder::new()
+			.recursive(true)
+			.mode(0o700)
+			.create(base.join(from))?;
+		let vfs = rustix::fs::statvfs(&base)?;
+		if vfs.f_bavail.saturating_mul(vfs.f_frsize).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
+			bail!(
+				"not enough free disk: {} keeps {} GB free",
+				self.cfg.name,
+				st.min_free_gb
+			)
+		}
+		let partial = base.join(from).join(format!(".partial-{item}"));
+		let _ = fs::remove_dir_all(&partial);
+		let root = if drop { partial.clone() } else { partial.join("files") };
+		let inc = Incoming::new(root, files).inspect_err(|_| {
+			let _ = fs::remove_dir_all(&partial);
+		})?;
+		let h = Held {
+			inc,
+			partial,
+			name,
+			drop,
+		};
+		if h.inc.left == 0 {
+			std::mem::drop(held);
+			return Ok(vec![StashMsg::Accepted, self.finish(from, item, h)]);
+		}
+		held.insert((from.to_string(), item), h);
+		Ok(vec![StashMsg::Accepted])
+	}
+
+	/// A chunk of an offered file; the answer once the item is complete or broken.
+	fn receive(&self, from: &str, item: MsgId, path: &str, offset: u64, data: &[u8]) -> Option<StashMsg> {
+		let key = (from.to_string(), item);
+		let mut held = lock(&self.held);
+		// Written synchronously so a slow disk slows the link instead of filling memory.
+		let r = held.get_mut(&key)?.inc.blob(path, offset, data);
+		if let Ok(None) = r {
+			return None;
+		}
+		let h = held.remove(&key)?;
+		drop(held);
+		Some(match r {
+			Ok(Some(true)) => self.finish(from, item, h),
+			Ok(_) => {
+				let _ = fs::remove_dir_all(&h.partial);
+				StashMsg::Stored { ok: false, files: 0 }
+			}
+			Err(e) => {
+				let _ = fs::remove_dir_all(&h.partial);
+				StashMsg::Error {
+					reason: format!("{e:#}"),
+				}
+			}
+		})
+	}
+
+	/// Every hash matched: write `meta.json` (not for drops), move the item into place durably, answer `Stored`.
+	fn finish(&self, from: &str, item: MsgId, h: Held) -> StashMsg {
+		let files = h.inc.files.len() as u64;
+		let commit_drop = || -> Result<()> {
+			let dst = self.received_dir(from, item);
+			fs::rename(&h.partial, &dst)?;
+			fs::File::open(self.paths.received().join(from))?.sync_all()?;
+			lock(&self.arrived).push((from.to_string(), item, dst));
+			Ok(())
+		};
+		let commit = || -> Result<()> {
+			if h.drop {
+				return commit_drop();
+			}
+			let entry = StashEntry {
+				id: item.to_string(),
+				name: h.name.clone(),
+				holder: self.cfg.name.clone(),
+				size: h.inc.total,
+				files: h.inc.files.len() as u64,
+				created_ms: now_ms(),
+				state: "stored".into(),
+				..Default::default()
+			};
+			let mut f = fs::File::create(h.partial.join("meta.json"))?;
+			f.write_all(&serde_json::to_vec(&Record {
+				entry,
+				files: h.inc.files.clone(),
+			})?)?;
+			f.sync_all()?;
+			fs::rename(&h.partial, self.item_dir(from, item))?;
+			fs::File::open(self.dir.join(from))?.sync_all()?;
+			Ok(())
+		};
+		match commit() {
+			Ok(()) => StashMsg::Stored { ok: true, files },
+			Err(e) => {
+				let _ = fs::remove_dir_all(&h.partial);
+				StashMsg::Error {
+					reason: format!("storing: {e:#}"),
+				}
+			}
+		}
+	}
+
+	fn delete(&self, from: &str, item: MsgId) -> StashMsg {
+		self.drop_offer(from, item);
+		match fs::remove_dir_all(self.item_dir(from, item)) {
+			Ok(()) => StashMsg::Deleted,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => StashMsg::Deleted,
+			Err(e) => StashMsg::Error {
+				reason: format!("deleting: {e}"),
+			},
+		}
+	}
+
+	fn drop_offer(&self, from: &str, item: MsgId) {
+		let key = (from.to_string(), item);
+		lock(&self.lists).remove(&key);
+		if let Some(h) = lock(&self.held).remove(&key) {
+			let _ = fs::remove_dir_all(&h.partial);
+		}
+	}
+
+	fn expire_before(&self, cutoff: SystemTime) {
+		for origin in fs::read_dir(self.paths.received()).into_iter().flatten().flatten() {
+			for d in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
+				let old = fs::symlink_metadata(d.path())
+					.and_then(|m| m.modified())
+					.is_ok_and(|t| t < cutoff);
+				// Unfinished drops (`.partial-*`) belong to the offer sweep, not to expiry.
+				if old && !d.file_name().to_string_lossy().starts_with('.') {
+					let _ = fs::remove_dir_all(d.path());
+				}
+			}
+		}
+	}
+
+	fn item_dir(&self, origin: &str, item: MsgId) -> PathBuf {
+		self.dir.join(origin).join(item.to_string())
+	}
+
+	/// Bytes in every held item, read from disk because sc-jobs adds kept results here too.
+	fn held_bytes(&self) -> u64 {
+		let mut sum = 0u64;
+		for origin in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+			for item in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
+				if let Ok(b) = fs::read(item.path().join("meta.json"))
+					&& let Ok(r) = serde_json::from_slice::<Record>(&b)
+				{
+					sum = r
+						.files
+						.iter()
+						.filter(|f| is_data(f))
+						.fold(sum, |s, f| s.saturating_add(f.size));
+				}
+			}
+		}
+		sum
+	}
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A registered waiter; dropping it unregisters.
+struct Wait<'a> {
+	waiters: &'a Mutex<HashMap<MsgId, Waiter>>,
+	item: MsgId,
+	rx: mpsc::UnboundedReceiver<Note>,
+}
+
+impl Wait<'_> {
+	async fn next(&mut self) -> Result<Note> {
+		match tokio::time::timeout(IDLE, self.rx.recv()).await {
+			Ok(Some(n)) => Ok(n),
+			Ok(None) => bail!("stash stopped"),
+			Err(_) => bail!("no answer from the holder for {} s", IDLE.as_secs()),
+		}
+	}
+}
+
+impl Drop for Wait<'_> {
+	fn drop(&mut self) {
+		lock(self.waiters).remove(&self.item);
+	}
+}
+
+/// Frames to one node about one item.
+struct Out {
+	tx: FrameTx,
+	seq: Arc<AtomicU32>,
+	to: String,
+	item: MsgId,
+}
+
+impl Out {
+	async fn send(&self, msg: StashMsg) -> Result<()> {
+		let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+		let frame = StashFrame {
+			item: self.item,
+			seq,
+			msg,
+		};
+		self.tx
+			.send((self.to.clone(), frame))
+			.await
+			.map_err(|_| anyhow!("the daemon is shutting down"))
+	}
+}
+
+/// What an answer to the blobs means: `Ok(true)` stored and verified (all `want` entries, when given), `Ok(false)`
+/// not yet.
+fn outcome(holder: &str, n: Note, want: Option<u64>) -> Result<bool> {
+	match n {
+		Note::Msg(StashMsg::Stored { ok: true, files }) => match want {
+			Some(w) if w != files => bail!("{holder} stored {files} of {w} entries; nothing local was deleted"),
+			_ => Ok(true),
+		},
+		Note::Msg(StashMsg::Stored { ok: false, .. }) => {
+			bail!("{holder} found a file that does not match its hash; nothing local was deleted")
+		}
+		Note::Msg(StashMsg::Error { reason }) | Note::Failed(reason) => bail!("{holder}: {reason}"),
+		_ => Ok(false),
+	}
+}
+
+fn fetch_failed(holder: &str, n: Note) -> Result<()> {
+	match n {
+		Note::Msg(StashMsg::Error { reason }) | Note::Failed(reason) => bail!("fetching from {holder}: {reason}"),
+		_ => Ok(()),
+	}
+}
+
+/// A frame has to fit in one mesh frame, with room for the envelope around it.
+fn fits(item: MsgId, msg: &StashMsg) -> Result<()> {
+	let n = sc_proto::codec::to_cbor(&StashFrame {
+		item,
+		seq: 0,
+		msg: msg.clone(),
+	})?
+	.len();
+	if n > FRAME_ROOM {
+		bail!("a frame of {n} bytes is over the limit")
+	}
+	Ok(())
+}
+
+/// `head(files, 0)` when the whole list fits one frame; else `head` with the first part and the number of
+/// `FilesPart`s that follow it, then those.
+fn list_frames(
+	item: MsgId,
+	files: &[FileEntry],
+	head: impl Fn(Vec<FileEntry>, u32) -> StashMsg,
+) -> Result<Vec<StashMsg>> {
+	let whole = head(files.to_vec(), 0);
+	if fits(item, &whole).is_ok() {
+		return Ok(vec![whole]);
+	}
+	let mut parts = split_list(files.to_vec()).into_iter();
+	let first = parts.next().unwrap_or_default();
+	let more = parts.len();
+	if more > MAX_LIST_PARTS as usize {
+		bail!(
+			"{} files are too many for one item: stash fewer at once, or an archive",
+			files.len()
+		)
+	}
+	let first = head(first, more as u32);
+	fits(item, &first)?;
+	Ok(std::iter::once(first)
+		.chain(parts.map(|files| StashMsg::FilesPart { files }))
+		.collect())
+}
+
+/// A regular file (not a folder entry, not a link).
+fn is_data(f: &FileEntry) -> bool {
+	f.link.is_none() && !f.path.ends_with('/')
+}
+
+impl Fetch {
+	/// A piece of the holder's file list: `Some(n)` from `Files` (`n` parts follow), `None` from a `FilesPart`.
+	/// With the whole list, start receiving: `(list, every file is here already)`.
+	fn part(&mut self, files: Vec<FileEntry>, follow: Option<u32>) -> Result<Option<(Vec<FileEntry>, bool)>> {
+		let (list, left) = match (follow, self.list.take()) {
+			(Some(n), _) if n > MAX_LIST_PARTS => bail!("{n} parts are too many for one file list"),
+			(Some(n), _) => (files, n),
+			(None, Some((mut l, n))) => {
+				l.extend(files);
+				(l, n - 1)
+			}
+			(None, None) => bail!("a file list part out of turn"),
+		};
+		if left > 0 {
+			self.list = Some((list, left));
+			return Ok(None);
+		}
+		let done = self.start(list.clone())?;
+		Ok(Some((list, done)))
+	}
+
+	fn start(&mut self, files: Vec<FileEntry>) -> Result<bool> {
+		if let Some(e) = &self.expect {
+			let sorted = |v: &[FileEntry]| {
+				let mut v = v.to_vec();
+				v.sort_by(|a, b| a.path.cmp(&b.path));
+				v
+			};
+			if sorted(e) != sorted(&files) {
+				bail!("the holder's file list differs from this node's record")
+			}
+		}
+		let inc = Incoming::new(self.dir.clone(), files)?;
+		let done = inc.left == 0;
+		self.inc = Some(inc);
+		Ok(done)
+	}
+
+	fn blob(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<Option<bool>> {
+		let r = self
+			.inc
+			.as_mut()
+			.ok_or_else(|| anyhow!("data before the file list"))?
+			.blob(path, offset, data);
+		if !matches!(r, Ok(None | Some(true))) {
+			self.inc = None;
+		}
+		r
+	}
+}
+
+/// Files arriving into a fresh folder, hashed as they come.
+struct Incoming {
+	root: PathBuf,
+	files: Vec<FileEntry>,
+	recv: HashMap<String, Recv>,
+	total: u64,
+	left: u64,
+	last: Instant,
+}
+
+struct Recv {
+	size: u64,
+	hash: Vec<u8>,
+	done: u64,
+	sha: Sha256,
+}
+
+impl Incoming {
+	/// Check `files` and lay them out under `root`: folders, then empty files, then symlinks, so no file is ever
+	/// written through a link.
+	fn new(root: PathBuf, files: Vec<FileEntry>) -> Result<Self> {
+		check_list(&files)?;
+		// Private from the start: what other nodes send is nobody else's business on this machine.
+		let mut mkdir = fs::DirBuilder::new();
+		mkdir.recursive(true).mode(0o700);
+		mkdir.create(&root)?;
+		for f in &files {
+			if let Some(d) = f
+				.path
+				.strip_suffix('/')
+				.or_else(|| f.path.rsplit_once('/').map(|(d, _)| d))
+			{
+				mkdir.create(root.join(d))?;
+			}
+		}
+		let mut recv = HashMap::new();
+		for f in files.iter().filter(|f| is_data(f)) {
+			fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(root.join(&f.path))?;
+			if f.size == 0 && Sha256::digest(b"").as_slice() != f.hash.as_slice() {
+				bail!("{} does not match its hash", f.path)
+			}
+			recv.insert(
+				f.path.clone(),
+				Recv {
+					size: f.size,
+					hash: f.hash.clone(),
+					done: 0,
+					sha: Sha256::new(),
+				},
+			);
+		}
+		for f in &files {
+			if let Some(t) = &f.link {
+				std::os::unix::fs::symlink(t, root.join(&f.path))?;
+			}
+		}
+		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum();
+		Ok(Self {
+			root,
+			files,
+			recv,
+			total,
+			left: total,
+			last: Instant::now(),
+		})
+	}
+
+	/// Append a chunk. `Some(true)` once every file arrived intact, `Some(false)` at the first hash mismatch.
+	fn blob(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<Option<bool>> {
+		self.last = Instant::now();
+		let r = self
+			.recv
+			.get_mut(path)
+			.ok_or_else(|| anyhow!("{path} is not part of the item"))?;
+		let n = data.len() as u64;
+		if data.len() > BLOB_CHUNK || offset != r.done || n > r.size - r.done {
+			bail!("unexpected chunk of {path} at {offset}")
+		}
+		if n == 0 {
+			return Ok(None);
+		}
+		let mut f = fs::OpenOptions::new()
+			.append(true)
+			.custom_flags(NOFOLLOW)
+			.open(self.root.join(path))?;
+		f.write_all(data)?;
+		r.sha.update(data);
+		r.done += n;
+		self.left -= n;
+		if r.done == r.size {
+			f.sync_all()?;
+			if std::mem::take(&mut r.sha).finalize().as_slice() != r.hash.as_slice() {
+				return Ok(Some(false));
+			}
+		}
+		Ok((self.left == 0).then_some(true))
+	}
+}
+
+/// Refuse anything unsafe in a file list from the network: absolute paths, `..`, duplicates, entries inside a file
+/// or link, symlinks that may point outside the item, data without a SHA-256, sizes that overflow.
+fn check_list(files: &[FileEntry]) -> Result<()> {
+	let mut seen = HashSet::new();
+	let mut leaves = HashSet::new();
+	for f in files {
+		let rel = f.path.strip_suffix('/').unwrap_or(&f.path);
+		check_rel(rel)?;
+		if !seen.insert(rel) {
+			bail!("{rel} is listed twice")
+		}
+		match (&f.link, f.path.ends_with('/')) {
+			(Some(_), true) => bail!("{rel} is both a folder and a link"),
+			(None, true) => continue,
+			(Some(t), false) => check_link(rel, t)?,
+			(None, false) if f.hash.len() != 32 => bail!("{rel} has no SHA-256"),
+			(None, false) => {}
+		}
+		leaves.insert(rel);
+	}
+	for rel in &seen {
+		if rel.match_indices('/').any(|(i, _)| leaves.contains(&rel[..i])) {
+			bail!("{rel} is inside a file or link")
+		}
+	}
+	files
+		.iter()
+		.filter(|f| is_data(f))
+		.try_fold(0u64, |a, f| a.checked_add(f.size))
+		.context("sizes overflow")?;
+	Ok(())
+}
+
+fn check_rel(rel: &str) -> Result<()> {
+	if rel.contains('\0') || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+		bail!("unsafe path {rel:?}")
+	}
+	Ok(())
+}
+
+/// A link target must be relative, climb only at its start (so no other link can redirect a `..`), and never
+/// climb above the item.
+fn check_link(rel: &str, target: &str) -> Result<()> {
+	if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+		bail!("symlink {rel} -> {target} is absolute or empty")
+	}
+	let (mut up, mut named) = (rel.matches('/').count(), false);
+	for c in target.split('/') {
+		match c {
+			"" | "." => {}
+			".." if !named && up > 0 => up -= 1,
+			".." => bail!("symlink {rel} -> {target} may point outside the item"),
+			_ => named = true,
+		}
+	}
+	Ok(())
+}
+
+/// A local file, link or empty folder being stashed, with its mtime when it was hashed.
+struct Local {
+	abs: PathBuf,
+	entry: FileEntry,
+	mtime: Option<SystemTime>,
+}
+
+/// Every file, link and empty folder under `paths` (each item path starts with the given path's name), plus every
+/// folder seen, for `remove_local`.
+fn walk(paths: &[String]) -> Result<(Vec<Local>, Vec<PathBuf>)> {
+	let (mut out, mut dirs, mut tops) = (Vec::new(), Vec::new(), HashSet::new());
+	for p in paths {
+		let abs = PathBuf::from(p);
+		let name = abs
+			.file_name()
+			.and_then(|n| n.to_str())
+			.filter(|_| abs.is_absolute())
+			.ok_or_else(|| anyhow!("{p} is not an absolute path to a file or folder"))?;
+		if !tops.insert(name.to_string()) {
+			bail!("two of the paths are named {name}")
+		}
+		visit(&abs, name.to_string(), &mut out, &mut dirs)?;
+	}
+	Ok((out, dirs))
+}
+
+fn visit(abs: &Path, rel: String, out: &mut Vec<Local>, dirs: &mut Vec<PathBuf>) -> Result<()> {
+	let md = fs::symlink_metadata(abs).with_context(|| format!("reading {}", abs.display()))?;
+	let ft = md.file_type();
+	let mut entry = FileEntry {
+		path: rel,
+		mode: md.permissions().mode() & 0o7777,
+		..Default::default()
+	};
+	if ft.is_symlink() {
+		let t = fs::read_link(abs)?
+			.into_os_string()
+			.into_string()
+			.map_err(|_| anyhow!("{} is not UTF-8", abs.display()))?;
+		check_link(&entry.path, &t).with_context(|| format!("{} cannot be stashed", abs.display()))?;
+		entry.hash = vec![0; 32];
+		entry.link = Some(t);
+	} else if ft.is_dir() {
+		dirs.push(abs.to_path_buf());
+		let mut kids = fs::read_dir(abs)?
+			.map(|e| e.map(|e| e.file_name()))
+			.collect::<std::io::Result<Vec<_>>>()?;
+		kids.sort();
+		if kids.is_empty() {
+			entry.path.push('/');
+			out.push(Local {
+				abs: abs.to_path_buf(),
+				entry,
+				mtime: None,
+			});
+			return Ok(());
+		}
+		for k in kids {
+			let k = k
+				.into_string()
+				.map_err(|k| anyhow!("{} is not UTF-8", abs.join(k).display()))?;
+			visit(&abs.join(&k), format!("{}/{k}", entry.path), out, dirs)?;
+		}
+		return Ok(());
+	} else if ft.is_file() {
+		entry.size = md.len();
+		entry.hash = hash_file(abs)?;
+	} else {
+		tracing::warn!("skipping {}: not a file, folder or symlink", abs.display());
+		return Ok(());
+	}
+	out.push(Local {
+		abs: abs.to_path_buf(),
+		entry,
+		mtime: md.modified().ok(),
+	});
+	Ok(())
+}
+
+/// Name for people: the first path's last component, and how many more.
+fn item_name(paths: &[String]) -> String {
+	let first = paths
+		.first()
+		.and_then(|p| Path::new(p).file_name())
+		.map(|n| n.to_string_lossy().into_owned());
+	let first = first.unwrap_or_default();
+	if paths.len() > 1 {
+		format!("{first} and {} more", paths.len() - 1)
+	} else {
+		first
+	}
+}
+
+/// One reference per top-level path of a drop, in the order given.
+fn attachment_refs(drop: MsgId, files: &[FileEntry]) -> Vec<AttachmentRef> {
+	let top = |f: &FileEntry| {
+		f.path
+			.trim_end_matches('/')
+			.split('/')
+			.next()
+			.unwrap_or_default()
+			.to_string()
+	};
+	let mut names: Vec<String> = Vec::new();
+	for f in files {
+		let t = top(f);
+		if !names.contains(&t) {
+			names.push(t);
+		}
+	}
+	names
+		.into_iter()
+		.map(|name| {
+			let mut inside: Vec<&FileEntry> = files.iter().filter(|f| top(f) == name).collect();
+			let (size, hash) = match inside.as_slice() {
+				[f] if f.path == name => (f.size, f.hash.clone()),
+				_ => {
+					inside.sort_by(|a, b| a.path.cmp(&b.path));
+					let mut h = Sha256::new();
+					for f in &inside {
+						h.update(f.path.as_bytes());
+						h.update([0]);
+						h.update(f.link.as_ref().map_or(&f.hash[..], |t| t.as_bytes()));
+						h.update([0]);
+						h.update(f.size.to_be_bytes());
+						h.update(b"\n");
+					}
+					(
+						inside.iter().filter(|f| is_data(f)).map(|f| f.size).sum(),
+						h.finalize().to_vec(),
+					)
+				}
+			};
+			AttachmentRef {
+				drop: Some(drop),
+				name,
+				size,
+				hash,
+			}
+		})
+		.collect()
+}
+
+fn hash_file(p: &Path) -> Result<Vec<u8>> {
+	let mut h = Sha256::new();
+	std::io::copy(
+		&mut fs::File::open(p).with_context(|| format!("reading {}", p.display()))?,
+		&mut h,
+	)?;
+	Ok(h.finalize().to_vec())
+}
+
+/// Delete what was stashed: files and links first, then folders left empty. Anything that changed since it was
+/// hashed stays. Returns the bytes freed.
+fn remove_local_copy(locals: &[Local], dirs: &[PathBuf]) -> u64 {
+	let mut freed = 0;
+	for l in locals.iter().filter(|l| !l.entry.path.ends_with('/')) {
+		let Ok(md) = fs::symlink_metadata(&l.abs) else { continue };
+		let unchanged = match &l.entry.link {
+			Some(t) => md.file_type().is_symlink() && fs::read_link(&l.abs).is_ok_and(|c| c.as_os_str() == t.as_str()),
+			None => md.is_file() && md.len() == l.entry.size && md.modified().ok() == l.mtime,
+		};
+		if !unchanged {
+			tracing::warn!("{} changed while it was being stashed; kept", l.abs.display());
+		} else if fs::remove_file(&l.abs).is_ok() {
+			freed += l.entry.size;
+		}
+	}
+	let mut dirs = dirs.to_vec();
+	dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+	for d in dirs {
+		let _ = fs::remove_dir(&d);
+	}
+	freed
+}
+
+/// Send the first `size` bytes of `abs` as `Blob`s of `path`; `tick` hears each chunk's length.
+async fn send_file(out: &Out, abs: &Path, path: &str, size: u64, mut tick: impl FnMut(u64)) -> Result<()> {
+	use tokio::io::AsyncReadExt;
+	let file = tokio::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(NOFOLLOW)
+		.open(abs)
+		.await
+		.with_context(|| format!("opening {}", abs.display()))?;
+	let mut file = file.take(size);
+	let mut offset = 0;
+	loop {
+		let mut data = Vec::with_capacity(BLOB_CHUNK);
+		(&mut file).take(BLOB_CHUNK as u64).read_to_end(&mut data).await?;
+		if data.is_empty() {
+			break;
+		}
+		let n = data.len() as u64;
+		out.send(StashMsg::Blob {
+			path: path.into(),
+			offset,
+			data,
+			last: offset + n == size,
+		})
+		.await?;
+		offset += n;
+		tick(n);
+	}
+	if offset != size {
+		bail!("{} changed while it was being sent", abs.display())
+	}
+	Ok(())
+}
+
+/// Holder: stream a held item back to its origin.
+async fn send_item(out: &Out, dir: &Path) -> Result<()> {
+	let meta = tokio::fs::read(dir.join("meta.json"))
+		.await
+		.map_err(|_| anyhow!("no such item here"))?;
+	let files = serde_json::from_slice::<Record>(&meta)?.files;
+	check_list(&files)?;
+	for m in list_frames(out.item, &files, |files, parts| StashMsg::Files { files, parts })? {
+		out.send(m).await?;
+	}
+	for f in files.iter().filter(|f| is_data(f) && f.size > 0) {
+		let p = dir.join("files").join(&f.path);
+		if !tokio::fs::symlink_metadata(&p).await?.is_file() {
+			bail!("{} is not a regular file", f.path)
+		}
+		send_file(out, &p, &f.path, f.size, |_| {}).await?;
+	}
+	Ok(())
+}
+
+/// Removes a temporary folder when dropped.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.0);
+	}
+}
+
+/// Where an item path goes: under `to`; else inside the folder a kept job result came from; else beside the
+/// source it came from (or inside a single source, for kept items recorded before `kept` existed).
+fn dest_root(entry: &StashEntry, to: Option<&Path>, rel: &str) -> Result<PathBuf> {
+	let top = rel.split('/').next().unwrap_or_default();
+	let root = match to {
+		Some(t) => t.to_path_buf(),
+		None if entry.kept => PathBuf::from(entry.source.first().context("a kept item without its job's folder")?),
+		None => match entry
+			.source
+			.iter()
+			.map(Path::new)
+			.find(|s| s.file_name().is_some_and(|n| n == top))
+		{
+			Some(s) => s.parent().unwrap_or(s).to_path_buf(),
+			None if entry.source.len() == 1 => PathBuf::from(&entry.source[0]),
+			None => bail!("no source folder for {rel}: give a destination"),
+		},
+	};
+	if !root.is_absolute() {
+		bail!("destination {} is not absolute", root.display())
+	}
+	Ok(root)
+}
+
+/// Create the folders of `rel` under `root`, refusing to pass through a symlink or a file.
+fn make_dirs(root: &Path, rel: &str) -> Result<PathBuf> {
+	fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+	let mut p = root.to_path_buf();
+	for c in rel.split('/').filter(|c| !c.is_empty()) {
+		p.push(c);
+		match fs::symlink_metadata(&p) {
+			Ok(m) if m.is_dir() => {}
+			Ok(_) => bail!("{} is in the way (a file or symlink)", p.display()),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&p)?,
+			Err(e) => return Err(e.into()),
+		}
+	}
+	Ok(p)
+}
+
+/// Move verified files from `tmp` into place. A different file in the way is never overwritten: the fetched copy
+/// goes beside it as `NAME.from-stash`, and those paths are returned.
+fn place_all(
+	tmp: &Path,
+	files: &[FileEntry],
+	entry: &StashEntry,
+	to: Option<&Path>,
+	sync: bool,
+) -> Result<Vec<String>> {
+	let (mut side, mut touched) = (Vec::new(), BTreeSet::new());
+	let mut order: Vec<&FileEntry> = files.iter().collect();
+	// Links last, so nothing is placed through a link this item creates.
+	order.sort_by_key(|f| f.link.is_some());
+	for f in order {
+		let rel = f.path.trim_end_matches('/');
+		let root = dest_root(entry, to, rel)?;
+		if f.path.ends_with('/') {
+			set_mode(&make_dirs(&root, rel)?, f.mode)?;
+			continue;
+		}
+		let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+		let dir = make_dirs(&root, parent)?;
+		let src = tmp.join(rel);
+		if f.link.is_none() {
+			set_mode(&src, f.mode)?;
+		}
+		let mut dst = dir.join(name);
+		match fs::symlink_metadata(&dst) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+			Err(e) => return Err(e.into()),
+			Ok(_) if same(&dst, f) => continue,
+			Ok(_) => {
+				dst = beside(&dst)?;
+				side.push(dst.display().to_string());
+			}
+		}
+		fs::rename(&src, &dst).with_context(|| format!("moving into {}", dst.display()))?;
+		touched.insert(dir);
+	}
+	if sync {
+		for d in touched {
+			fs::File::open(&d)?.sync_all()?;
+		}
+	}
+	Ok(side)
+}
+
+/// The file or link at `p` already is what `f` describes.
+fn same(p: &Path, f: &FileEntry) -> bool {
+	match &f.link {
+		Some(t) => fs::read_link(p).is_ok_and(|c| c.as_os_str() == t.as_str()),
+		None => {
+			fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == f.size)
+				&& hash_file(p).is_ok_and(|h| h == f.hash)
+		}
+	}
+}
+
+/// `NAME.from-stash`, or `NAME.from-stash-N` when that exists too.
+fn beside(p: &Path) -> Result<PathBuf> {
+	(1..1000)
+		.map(|i| {
+			let mut s = p.as_os_str().to_owned();
+			s.push(if i == 1 {
+				".from-stash".to_string()
+			} else {
+				format!(".from-stash-{i}")
+			});
+			PathBuf::from(s)
+		})
+		.find(|c| fs::symlink_metadata(c).is_err())
+		.ok_or_else(|| anyhow!("no free name beside {}", p.display()))
+}
+
+fn set_mode(p: &Path, mode: u32) -> Result<()> {
+	if mode & 0o777 != 0 {
+		fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o777))?;
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	type Hook = Arc<dyn Fn(&mut StashFrame) + Send + Sync>;
+
+	fn cfg(name: &str, max_gb: u64, min_free_gb: u64) -> Arc<Config> {
+		let mut c = Config {
+			name: name.into(),
+			..Default::default()
+		};
+		c.stash.max_gb = max_gb;
+		c.stash.min_free_gb = min_free_gb;
+		Arc::new(c)
+	}
+
+	/// Origin `a` and holder `b`, each with its own home, wired to each other's `deliver`.
+	struct Pair {
+		a: Arc<Stash>,
+		b: Arc<Stash>,
+		home_a: tempfile::TempDir,
+		home_b: tempfile::TempDir,
+	}
+
+	fn relay(mut rx: mpsc::Receiver<(String, StashFrame)>, from: &'static str, to: Arc<Stash>, hook: Option<Hook>) {
+		tokio::spawn(async move {
+			while let Some((dest, mut f)) = rx.recv().await {
+				if dest != to.cfg.name {
+					continue;
+				}
+				if let Some(h) = &hook {
+					h(&mut f);
+				}
+				// What the mesh would carry: this relay has no frame limit of its own.
+				assert!(
+					sc_proto::codec::to_cbor(&f).unwrap().len() <= FRAME_ROOM,
+					"an oversized frame"
+				);
+				to.deliver(from, f);
+			}
+		});
+	}
+
+	fn pair(holder: Arc<Config>, hook: Option<Hook>) -> Pair {
+		let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+		let (ta, ra) = mpsc::channel(16);
+		let (tb, rb) = mpsc::channel(16);
+		let a = Arc::new(Stash::new(cfg("a", 0, 0), Paths::from_home(home_a.path()), ta));
+		let b = Arc::new(Stash::new(holder, Paths::from_home(home_b.path()), tb));
+		relay(ra, "a", b.clone(), hook);
+		relay(rb, "b", a.clone(), None);
+		Pair { a, b, home_a, home_b }
+	}
+
+	fn node_b() -> NodeStatus {
+		let mut n = NodeStatus {
+			online: true,
+			..Default::default()
+		};
+		n.info.name = "b".into();
+		n.info.stash_from = vec!["*".into()];
+		n.info.stash_max_mb = 1024;
+		n.info.load.disk_free_mb = 100_000;
+		n
+	}
+
+	fn events() -> (mpsc::Sender<StashEvent>, mpsc::Receiver<StashEvent>) {
+		mpsc::channel(256)
+	}
+
+	fn drain(rx: &mut mpsc::Receiver<StashEvent>) -> Vec<StashEvent> {
+		std::iter::from_fn(|| rx.try_recv().ok()).collect()
+	}
+
+	/// `src/data/{.hidden, a/b/c.txt (0755), link -> a/b/c.txt, empty/, big.bin}` and `src/single.txt`.
+	fn tree(root: &Path) -> (PathBuf, PathBuf) {
+		let data = root.join("src/data");
+		fs::create_dir_all(data.join("a/b")).unwrap();
+		fs::create_dir_all(data.join("empty")).unwrap();
+		fs::write(data.join(".hidden"), "secret-ish").unwrap();
+		fs::write(data.join("a/b/c.txt"), "nested").unwrap();
+		fs::set_permissions(data.join("a/b/c.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+		fs::write(
+			data.join("big.bin"),
+			(0..700_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+		)
+		.unwrap();
+		std::os::unix::fs::symlink("a/b/c.txt", data.join("link")).unwrap();
+		let single = root.join("src/single.txt");
+		fs::write(&single, "one").unwrap();
+		(data, single)
+	}
+
+	fn s(p: &Path) -> String {
+		p.display().to_string()
+	}
+
+	#[test]
+	fn long_file_lists_go_in_parts() {
+		let frames = |n: usize| {
+			let files: Vec<FileEntry> = (0..n)
+				.map(|i| FileEntry {
+					path: format!("project/src/module-{i:06}/file.rs"),
+					hash: vec![7; 32],
+					size: 4096,
+					..Default::default()
+				})
+				.collect();
+			list_frames(MsgId::random(), &files, |files, parts| StashMsg::Files { files, parts })
+		};
+		assert_eq!(frames(5_000).unwrap().len(), 1, "a list that fits stays in one frame");
+		let v = frames(30_000).unwrap();
+		assert!(matches!(v[0], StashMsg::Files { parts, .. } if parts as usize == v.len() - 1 && parts > 1));
+		assert!(v.iter().all(|m| fits(MsgId::random(), m).is_ok()));
+		let back: usize = v
+			.iter()
+			.map(|m| match m {
+				StashMsg::Files { files, .. } | StashMsg::FilesPart { files } => files.len(),
+				_ => 0,
+			})
+			.sum();
+		assert_eq!(back, 30_000);
+		assert!(frames(500_000).is_err(), "over MAX_LIST_PARTS");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn thirty_thousand_files_go_and_come_back() {
+		let p = pair(cfg("b", 1, 0), None);
+		let many = p.home_a.path().join("many");
+		fs::create_dir_all(&many).unwrap();
+		for i in 0..30_000 {
+			fs::write(
+				many.join(format!("entry-{i:05}.txt")),
+				if i % 1000 == 0 { "x" } else { "" },
+			)
+			.unwrap();
+		}
+		let (tx, _rx) = events();
+		let e = p.a.put(vec![s(&many)], None, true, vec![node_b()], tx).await.unwrap();
+		assert_eq!((e.files, e.local_removed), (30_000, true));
+		assert!(!many.exists());
+		let (tx, _rx) = events();
+		p.a.get(&e.id, None, true, tx).await.unwrap();
+		assert_eq!(fs::read_dir(&many).unwrap().count(), 30_000);
+		assert_eq!(fs::read_to_string(many.join("entry-29000.txt")).unwrap(), "x");
+		assert!(p.a.list().is_empty());
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn put_get_round_trip_with_remove_local() {
+		let p = pair(cfg("b", 1, 0), None);
+		let (data, single) = tree(p.home_a.path());
+		let (tx, mut rx) = events();
+		let e =
+			p.a.put(vec![s(&data), s(&single)], None, true, vec![node_b()], tx)
+				.await
+				.unwrap();
+		assert_eq!(
+			(e.holder.as_str(), e.state.as_str(), e.local_removed),
+			("b", "stored", true)
+		);
+		let ev = drain(&mut rx);
+		assert!(matches!(ev.first(), Some(StashEvent::Placed { node, .. }) if node == "b"));
+		assert!(ev.iter().any(|e| matches!(e, StashEvent::Progress { .. })));
+		assert!(matches!(ev.last(), Some(StashEvent::LocalRemoved { bytes }) if *bytes > 700_000));
+		assert!(!data.exists() && !single.exists(), "local copy removed");
+		assert!(
+			p.home_a.path().join("src").exists(),
+			"nothing outside the given paths removed"
+		);
+
+		let held = p.home_b.path().join("cache/stash/a").join(&e.id);
+		assert_eq!(fs::read_to_string(held.join("files/data/a/b/c.txt")).unwrap(), "nested");
+		assert!(held.join("meta.json").is_file());
+		assert_eq!(p.b.used_mb(), 1);
+
+		let (tx, mut rx) = events();
+		p.a.get(&e.id[..6], None, true, tx).await.unwrap();
+		assert!(drain(&mut rx).iter().any(|e| matches!(e, StashEvent::Fetched { .. })));
+		assert_eq!(fs::read_to_string(data.join(".hidden")).unwrap(), "secret-ish");
+		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "nested");
+		assert_eq!(
+			fs::metadata(data.join("a/b/c.txt")).unwrap().permissions().mode() & 0o777,
+			0o755
+		);
+		assert_eq!(fs::read_link(data.join("link")).unwrap(), Path::new("a/b/c.txt"));
+		assert!(data.join("empty").is_dir());
+		assert_eq!(fs::read(data.join("big.bin")).unwrap().len(), 700_000);
+		assert_eq!(fs::read_to_string(&single).unwrap(), "one");
+		assert!(!held.exists(), "deleted on the holder after delete_remote");
+		assert!(p.a.list().is_empty());
+		assert_eq!(p.b.used_mb(), 0);
+		let leftovers: Vec<_> = fs::read_dir(p.home_a.path().join("src"))
+			.unwrap()
+			.flatten()
+			.map(|e| e.file_name())
+			.collect();
+		assert_eq!(leftovers.len(), 2, "no temp folder left: {leftovers:?}");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn corruption_keeps_the_local_copy() {
+		let flip: Hook = Arc::new(|f: &mut StashFrame| {
+			if let StashMsg::Blob { data, .. } = &mut f.msg {
+				data[0] ^= 1;
+			}
+		});
+		let p = pair(cfg("b", 1, 0), Some(flip));
+		let (data, _) = tree(p.home_a.path());
+		let (tx, mut rx) = events();
+		let err =
+			p.a.put(vec![s(&data)], Some("b".into()), true, vec![], tx)
+				.await
+				.unwrap_err();
+		assert!(format!("{err:#}").contains("does not match its hash"), "{err:#}");
+		assert!(matches!(drain(&mut rx).last(), Some(StashEvent::Failed { .. })));
+		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "nested");
+		assert!(data.join("big.bin").exists() && data.join("link").exists());
+		assert_eq!(p.a.list()[0].state, "failed");
+		let held = p.home_b.path().join("cache/stash/a");
+		assert_eq!(
+			fs::read_dir(&held).map(|d| d.count()).unwrap_or(0),
+			0,
+			"holder kept nothing"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn holder_refuses_without_room() {
+		for (max_gb, min_free_gb, why) in [(0, 0, "does not hold"), (1, 1 << 40, "not enough free disk")] {
+			let p = pair(cfg("b", max_gb, min_free_gb), None);
+			let (data, _) = tree(p.home_a.path());
+			let (tx, _rx) = events();
+			let err =
+				p.a.put(vec![s(&data)], Some("b".into()), true, vec![], tx)
+					.await
+					.unwrap_err();
+			assert!(format!("{err:#}").contains(why), "{err:#}");
+			assert!(data.join("a/b/c.txt").exists());
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn hostile_offers_are_refused() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, mut rx) = mpsc::channel(16);
+		let b = Stash::new(cfg("b", 1, 0), Paths::from_home(home.path()), tx);
+		let file = |path: &str| FileEntry {
+			path: path.into(),
+			hash: Sha256::digest(b"").to_vec(),
+			..Default::default()
+		};
+		let link = |path: &str, t: &str| FileEntry {
+			path: path.into(),
+			link: Some(t.into()),
+			..Default::default()
+		};
+		let bad = [
+			vec![file("../evil")],
+			vec![file("/abs")],
+			vec![file("a/../../evil")],
+			vec![file("a//b")],
+			vec![file("x"), file("x")],
+			vec![link("l", "/etc")],
+			vec![link("d/l", "../../out")],
+			vec![link("l", "sub/../..")],
+			vec![link("d", "real"), file("d/f")],
+			vec![file("f"), file("f/g")],
+			vec![FileEntry {
+				path: "nohash".into(),
+				..Default::default()
+			}],
+		];
+		for (files, drop) in bad.iter().flat_map(|f| [(f.clone(), false), (f.clone(), true)]) {
+			let what = format!("{files:?} (drop: {drop})");
+			b.deliver(
+				"a",
+				StashFrame {
+					item: MsgId::random(),
+					seq: 0,
+					msg: StashMsg::Offer {
+						name: "x".into(),
+						files,
+						total: 0,
+						drop,
+						parts: 0,
+					},
+				},
+			);
+			let (to, f) = rx.recv().await.unwrap();
+			assert_eq!(to, "a");
+			assert!(
+				matches!(f.msg, StashMsg::Rejected { .. }),
+				"{what} was not refused: {:?}",
+				f.msg
+			);
+		}
+		b.deliver(
+			"../a",
+			StashFrame {
+				item: MsgId::random(),
+				seq: 0,
+				msg: StashMsg::Offer {
+					name: "x".into(),
+					files: vec![file("ok")],
+					total: 0,
+					drop: false,
+					parts: 0,
+				},
+			},
+		);
+		assert!(matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { .. }));
+		// A list announced in too many parts, and more lists at once than a holder keeps in memory.
+		let offer = |parts| StashFrame {
+			item: MsgId::random(),
+			seq: 0,
+			msg: StashMsg::Offer {
+				name: "x".into(),
+				files: vec![file("ok")],
+				total: 0,
+				drop: true,
+				parts,
+			},
+		};
+		b.deliver("a", offer(MAX_LIST_PARTS + 1));
+		assert!(matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { .. }));
+		for _ in 0..MAX_LISTS {
+			b.deliver("a", offer(2));
+		}
+		b.deliver("a", offer(2));
+		assert!(
+			matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { reason } if reason.contains("other file lists"))
+		);
+		lock(&b.lists).clear();
+		// A part nobody announced is ignored.
+		b.deliver(
+			"a",
+			StashFrame {
+				item: MsgId::random(),
+				seq: 0,
+				msg: StashMsg::FilesPart { files: vec![file("x")] },
+			},
+		);
+		assert!(!home.path().join("evil").exists() && !home.path().join("cache/evil").exists());
+		assert_eq!(
+			fs::read_dir(home.path().join("cache/received/a"))
+				.map(|d| d.count())
+				.unwrap_or(0),
+			0
+		);
+		assert_eq!(b.used_mb(), 0);
+
+		// A sane empty-file offer completes at once.
+		let item = MsgId::random();
+		b.deliver(
+			"a",
+			StashFrame {
+				item,
+				seq: 0,
+				msg: StashMsg::Offer {
+					name: "x".into(),
+					files: vec![file("ok")],
+					total: 0,
+					drop: false,
+					parts: 0,
+				},
+			},
+		);
+		assert!(matches!(rx.recv().await.unwrap().1.msg, StashMsg::Accepted));
+		assert!(matches!(
+			rx.recv().await.unwrap().1.msg,
+			StashMsg::Stored { ok: true, files: 1 }
+		));
+		assert!(
+			home.path()
+				.join("cache/stash/a")
+				.join(item.to_string())
+				.join("files/ok")
+				.is_file()
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn get_beside_a_changed_file() {
+		let p = pair(cfg("b", 1, 0), None);
+		let (data, _) = tree(p.home_a.path());
+		let (tx, _rx) = events();
+		let e =
+			p.a.put(vec![s(&data)], Some("b".into()), false, vec![], tx)
+				.await
+				.unwrap();
+		assert!(data.join("a/b/c.txt").exists(), "kept without remove_local");
+		fs::write(data.join("a/b/c.txt"), "changed").unwrap();
+		let (tx, mut rx) = events();
+		p.a.get(&e.id, None, false, tx).await.unwrap();
+		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "changed");
+		assert_eq!(fs::read_to_string(data.join("a/b/c.txt.from-stash")).unwrap(), "nested");
+		assert!(
+			!data.join("big.bin.from-stash").exists(),
+			"identical files are left alone"
+		);
+		let ev = drain(&mut rx);
+		assert!(
+			ev.iter()
+				.any(|e| matches!(e, StashEvent::Fetched { path } if path.ends_with("c.txt.from-stash")))
+		);
+		assert_eq!(p.a.list().len(), 1, "record kept without delete_remote");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn kept_item_in_the_layout_is_fetchable_and_removable() {
+		let p = pair(cfg("b", 1, 0), None);
+		let item = MsgId::random();
+		let dir = p.home_b.path().join("cache/stash/a").join(item.to_string());
+		fs::create_dir_all(dir.join("files/out")).unwrap();
+		fs::write(dir.join("files/out/result.txt"), "made remotely").unwrap();
+		let entry = StashEntry {
+			id: item.to_string(),
+			name: "job".into(),
+			holder: "b".into(),
+			state: "stored".into(),
+			..Default::default()
+		};
+		let files = vec![FileEntry {
+			path: "out/result.txt".into(),
+			hash: Sha256::digest(b"made remotely").to_vec(),
+			size: 13,
+			..Default::default()
+		}];
+		fs::write(
+			dir.join("meta.json"),
+			serde_json::to_vec(&Record {
+				entry: entry.clone(),
+				files,
+			})
+			.unwrap(),
+		)
+		.unwrap();
+		assert_eq!(p.b.used_mb(), 1);
+		p.a.record(entry).unwrap();
+		let dest = p.home_a.path().join("dest");
+		let (tx, _rx) = events();
+		p.a.get(&item.to_string()[..8], Some(s(&dest)), false, tx)
+			.await
+			.unwrap();
+		assert_eq!(
+			fs::read_to_string(dest.join("out/result.txt")).unwrap(),
+			"made remotely"
+		);
+		p.b.deliver(
+			"c",
+			StashFrame {
+				item,
+				seq: 0,
+				msg: StashMsg::Delete,
+			},
+		);
+		assert!(dir.exists(), "only the origin may delete its item");
+		p.a.remove(&item.to_string()).await.unwrap();
+		assert!(!dir.exists() && p.a.list().is_empty());
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn item_held_by_this_node_itself() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, rx) = mpsc::channel(16);
+		let a = Arc::new(Stash::new(cfg("a", 1, 0), Paths::from_home(home.path()), tx));
+		relay(rx, "a", a.clone(), None);
+		let item = MsgId::random();
+		let dir = home.path().join("cache/stash/a").join(item.to_string());
+		fs::create_dir_all(dir.join("files")).unwrap();
+		fs::write(dir.join("files/r.txt"), "local job").unwrap();
+		let entry = StashEntry {
+			id: item.to_string(),
+			holder: "a".into(),
+			..Default::default()
+		};
+		let files = vec![FileEntry {
+			path: "r.txt".into(),
+			hash: Sha256::digest(b"local job").to_vec(),
+			size: 9,
+			..Default::default()
+		}];
+		fs::write(
+			dir.join("meta.json"),
+			serde_json::to_vec(&Record {
+				entry: entry.clone(),
+				files,
+			})
+			.unwrap(),
+		)
+		.unwrap();
+		a.record(entry).unwrap();
+		let dest = home.path().join("dest");
+		let (etx, _erx) = events();
+		a.get(&item.to_string(), Some(s(&dest)), true, etx).await.unwrap();
+		assert_eq!(fs::read_to_string(dest.join("r.txt")).unwrap(), "local job");
+		assert!(!dir.exists() && a.list().is_empty());
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn drop_arrives_verified_and_private_then_expires() {
+		// `b` holds no stash at all: drops do not depend on it.
+		let p = pair(cfg("b", 0, 0), None);
+		let root = p.home_a.path();
+		fs::write(root.join("notes.txt"), "read me").unwrap();
+		let image: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+			.iter()
+			.copied()
+			.chain((0..400_000u32).map(|i| (i * 7 % 256) as u8))
+			.collect();
+		fs::write(root.join("shot.png"), &image).unwrap();
+		fs::create_dir_all(root.join("docs/sub")).unwrap();
+		fs::write(root.join("docs/a.md"), "# a").unwrap();
+		fs::write(root.join("docs/sub/b.pdf"), "%PDF-1.7 fake").unwrap();
+		let id = MsgId::random();
+		let paths = ["notes.txt", "shot.png", "docs"].map(|n| s(&root.join(n))).to_vec();
+		let (tx, mut rx) = events();
+		let refs = p.a.drop_files("b", paths, id, tx).await.unwrap();
+		let names: Vec<_> = refs.iter().map(|r| r.name.as_str()).collect();
+		assert_eq!(names, ["notes.txt", "shot.png", "docs"]);
+		assert!(refs.iter().all(|r| r.drop == Some(id) && r.hash.len() == 32));
+		assert_eq!(refs[0].hash, Sha256::digest(b"read me").to_vec());
+		assert_eq!((refs[1].size, refs[2].size), (image.len() as u64, 3 + 13));
+		assert!(matches!(drain(&mut rx).last(), Some(StashEvent::Stored { .. })));
+
+		let dir = p.b.received_dir("a", id);
+		assert_eq!(p.b.take_arrived(), vec![("a".to_string(), id, dir.clone())]);
+		assert!(p.b.take_arrived().is_empty());
+		assert_eq!(fs::read(dir.join("shot.png")).unwrap(), image);
+		assert_eq!(fs::read_to_string(dir.join("docs/sub/b.pdf")).unwrap(), "%PDF-1.7 fake");
+		let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+		assert_eq!(
+			(mode(&dir), mode(&dir.join("docs/sub")), mode(&dir.join("notes.txt"))),
+			(0o700, 0o700, 0o600)
+		);
+		assert!(
+			root.join("notes.txt").exists() && root.join("docs/sub/b.pdf").exists(),
+			"the local copy stays"
+		);
+		assert!(
+			p.a.list().is_empty() && p.b.used_mb() == 0,
+			"no stash record, no stash use"
+		);
+
+		let offer = |drop| StashMsg::Offer {
+			name: String::new(),
+			files: vec![],
+			total: 0,
+			drop,
+			parts: 0,
+		};
+		assert!(!needs_store(&offer(true)) && needs_store(&offer(false)) && !needs_store(&StashMsg::Fetch));
+
+		p.b.expire_received();
+		assert!(dir.exists(), "younger than keep_days");
+		p.b.expire_before(SystemTime::now() + Duration::from_secs(3600));
+		assert!(!dir.exists(), "expired");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn oversized_drop_is_refused() {
+		let mut c = Config {
+			name: "b".into(),
+			..Default::default()
+		};
+		c.files.max_mb = 1;
+		c.stash.min_free_gb = 0;
+		let p = pair(Arc::new(c), None);
+		let big = p.home_a.path().join("big.bin");
+		fs::write(&big, vec![1u8; 2 << 20]).unwrap();
+		let (tx, _rx) = events();
+		let err =
+			p.a.drop_files("b", vec![s(&big)], MsgId::random(), tx)
+				.await
+				.unwrap_err();
+		assert!(format!("{err:#}").contains("over the 1 MB limit"), "{err:#}");
+		let received = p.home_b.path().join("cache/received/a");
+		assert_eq!(fs::read_dir(received).map(|d| d.count()).unwrap_or(0), 0);
+		assert!(p.b.take_arrived().is_empty() && big.exists());
+	}
+
+	#[test]
+	fn operations_are_send() {
+		fn send<T: Send>(_: T) {}
+		let home = tempfile::tempdir().unwrap();
+		let s = Stash::new(cfg("a", 0, 0), Paths::from_home(home.path()), mpsc::channel(1).0);
+		let (tx, _rx) = events();
+		send(s.put(vec![], None, false, vec![], tx.clone()));
+		send(s.get("x", None, false, tx));
+		send(s.remove("x"));
+		send(s.drop_files("b", vec![], MsgId::random(), events().0));
+	}
+}

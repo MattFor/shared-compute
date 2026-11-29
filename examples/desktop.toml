@@ -1,0 +1,71 @@
+# A desktop with a GPU and two test VMs. It runs jobs for the other machines, holds files they stash, lets the
+# laptop reach a local model server, and shows notices while someone sits at it.
+# Every key and its default: docs/config.md. Keys come from `shared-compute join-line` on each peer.
+name = "desktop"
+
+[jobs]
+max_jobs = 3
+cpus_per_job = 8
+weight = 1.5                    # faster per CPU than the laptop, so placement prefers it
+
+# The GPU needs no entry: the built-in probe advertises it (gpu/nvidia/..., gpu/amd/...).
+
+[stash]
+max_gb = 500                    # 0 (the default) holds nothing for others
+min_free_gb = 50
+
+[tunnel]
+allow = ["127.0.0.1:11434"]     # a local model server; only peers allowed `tunnel` can reach it
+
+[notify]
+command = 'notify-send -- "$SC_TITLE" "$SC_BODY"'   # notice text arrives in SC_* variables, never in the command
+
+[[peer]]
+name = "laptop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "jobs", "introduce", "store", "tunnel"]
+addrs = ["192.0.2.20"]          # where its ssh sessions come from: a prompt typed there counts as presence there
+
+# The server is always on; this node dials it with a key restricted to `shared-compute link` (docs/security.md).
+[[peer]]
+name = "server"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "introduce"]
+dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@server.lan shared-compute link --from {self}" }
+
+# The phone cannot dial out unattended, so this node dials it (Termux's sshd listens on 8022).
+[[peer]]
+name = "phone"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "jobs"]
+dial = { ssh = "ssh -p 8022 -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 phone.lan shared-compute link --from {self}" }
+
+# `vmctl` stands for whatever controls your VMs (virsh, VBoxManage, a script of your own).
+# The probe decides the state: exit 0 is ready; otherwise the runner's `start` makes it startable.
+[[capability]]
+id = "vm/windows/11"
+description = "Windows 11 test VM"
+probe = "vmctl status win11"
+exclusive = true                # one job at a time
+
+[capability.runner]
+start = "vmctl start win11"
+sync_in = "vmctl push win11 {workdir} C:/work/{name}"
+run = "vmctl exec win11 --cwd C:/work/{name}/{cwd} -- cmd /c {cmd_sh}"
+sync_out = "vmctl pull win11 C:/work/{name} {workdir}"
+stop = "vmctl stop win11"
+stop_idle_min = 30
+
+[[capability]]
+id = "vm/macos"
+description = "macOS test VM"
+probe = "vmctl status macos"
+exclusive = true
+
+[capability.runner]
+start = "vmctl start macos"
+sync_in = "vmctl push macos {workdir} work/{name}"
+run = "vmctl exec macos --cwd work/{name}/{cwd} -- sh -c {cmd_sh}"
+sync_out = "vmctl pull macos work/{name} {workdir}"
+stop = "vmctl stop macos"
+stop_idle_min = 30

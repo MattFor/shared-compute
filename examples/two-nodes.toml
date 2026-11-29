@@ -1,0 +1,9 @@
+# The smallest useful mesh: this node and one peer it dials over ssh.
+# On each machine: `shared-compute init`, then put the other machine's join-line key below.
+name = "desktop"
+
+[[peer]]
+name = "laptop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "jobs"]
+dial = { ssh = "ssh -o BatchMode=yes alice@laptop.lan shared-compute link --from {self}" }

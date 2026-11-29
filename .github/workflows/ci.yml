@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Rustfmt
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Shellcheck
+        run: shellcheck scripts/* packaging/runit/run packaging/termux/*
+
+      - name: Shfmt
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/shfmt" https://github.com/mvdan/sh/releases/download/v3.14.0/shfmt_v3.14.0_linux_amd64
+          chmod +x "$RUNNER_TEMP/shfmt"
+          "$RUNNER_TEMP/shfmt" -d -i 4 -ci -bn scripts/* packaging/runit/run packaging/termux/*
+
+  test:
+    name: Tests (${{ matrix.rust }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [oldest, stable]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          v=${{ matrix.rust }}
+          if [ "$v" = oldest ]; then v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml); fi
+          rustup toolchain install "$v" --profile minimal
+          rustup override set "$v"
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  package:
+    name: Package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Static binaries
+        run: scripts/build-release

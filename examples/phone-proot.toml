@@ -1,0 +1,28 @@
+# An Android phone whose Linux userland runs under proot (Termux + proot-distro). Agents there message the other
+# machines and send jobs to them; the phone itself runs none. Another node dials it through Termux's sshd, whose
+# forced command runs packaging/termux/shared-compute.
+name = "phone"
+
+[jobs]
+max_jobs = 0
+
+[presence]
+source = "none"
+
+[daemon]
+# Children of a proot-distro login die with it (proot --kill-on-exit), so the default spawn, a child of whatever
+# ran the CLI (an agent's proot session), would end with that session. The daemon has to be a login session of
+# its own, started from outside the distro by the Termux-side wrapper. How to reach Termux from inside the distro
+# depends on the phone; one way is Termux's sshd on the loopback, with a key the distro user holds in Termux's
+# authorized_keys:
+spawn = "ssh -p 8022 -o BatchMode=yes 127.0.0.1 shared-compute daemon"
+
+[[peer]]
+name = "desktop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message"]
+
+[[peer]]
+name = "laptop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message"]

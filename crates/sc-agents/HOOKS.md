@@ -1,0 +1,152 @@
+# Agent hooks and session state
+
+What each built-in adapter relies on: where the agent keeps its live sessions, which hook events it has, what a
+hook receives and prints, and whether the printed text reaches the model. `shared-compute hook AGENT EVENT`
+reads the input, and `hook_output` prints the output.
+
+"How verified" names what was read. Claude Code was checked end to end. For the other five, the formats come
+from the installed build's own schema, source or documentation, and none was run with a hook. Versions are the
+ones examined. Recheck an agent after a major update.
+
+## Summary
+
+| agent | adapter | events registered | injects text | output shape |
+|---|---|---|---|---|
+| Claude Code | `claude` | `SessionStart`, `UserPromptSubmit`, `PostToolUse` | yes | `{"hookSpecificOutput": {"hookEventName": E, "additionalContext": T}}` |
+| OpenAI Codex CLI | `codex` | `SessionStart`, `UserPromptSubmit`, `PostToolUse` | yes | same as Claude Code |
+| GitHub Copilot CLI | `copilot` | `sessionStart`, `userPromptSubmitted`, `postToolUse` | yes | `{"additionalContext": T}` |
+| Cursor (`cursor-agent`) | `cursor` | `sessionStart`, `beforeSubmitPrompt`, `postToolUse` | yes | `{"additional_context": T}` |
+| Mistral Vibe | `vibe` | `session_start`, `pre_agent`, `post_tool` | yes | `{"hook_specific_output": {"additional_context": T}}` |
+| Google Antigravity (`agy`) | `antigravity` | `SessionStart`, `PreInvocation` | yes | `{"injectSteps": [{"systemMessage": {"systemMessage": T}}]}` |
+
+`hook_output` returns `None` for any other event and when there are no messages: the hook then prints nothing.
+
+Not registered by `hook_events`, offered separately by `integrate`:
+
+| agent | `prompt_events` (user sent a prompt) | `stop_events` (turn finished) | JSON required on stdout |
+|---|---|---|---|
+| claude | `UserPromptSubmit` | `Stop` | no |
+| codex | `UserPromptSubmit` | `Stop` | no |
+| copilot | `userPromptSubmitted` | `agentStop` | no |
+| cursor | `beforeSubmitPrompt` | `stop` | no (an empty reply blocks only `failClosed` hooks) |
+| vibe | `pre_agent` | `post_agent` | no (empty stdout is a no-op) |
+| antigravity | none (`PreInvocation` also fires after every tool result) | `Stop` | yes, every event: print `{}` |
+
+## Claude Code (`claude`)
+
+- Examined: 2.1.x.
+- Processes: `claude`. Commands it runs get `CLAUDE_CODE_SESSION_ID`.
+- Live sessions: `~/.claude/sessions/<pid>.json` (or under `$CLAUDE_CONFIG_DIR`), with `sessionId`, `cwd` and
+  `startedAt` (ms).
+- Hook config: `~/.claude/settings.json`, `"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command":
+  "..."}]}]}`. Tool events take a `matcher`.
+- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event.
+- Output: `hookSpecificOutput.additionalContext` reaches the model on `SessionStart`, `UserPromptSubmit` and
+  `PostToolUse`.
+- How verified: checked end to end on a live install.
+
+## OpenAI Codex CLI (`codex`)
+
+- Examined: 0.172.0. The `hooks` feature is `stable` and on by default (`codex features list`).
+- Processes: `codex`. The npm launcher (`node .../codex`) wraps the native binary. Commands it runs get
+  `CODEX_THREAD_ID` (inferred from the binary's strings, not seen in a live shell). A `codex app-server` process
+  hosts threads for several clients, so discovery skips it and `whoami` relies on `CODEX_THREAD_ID`.
+- Live sessions: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` (or under `$CODEX_HOME`). Its first
+  line is `{"type": "session_meta", "payload": {"id", "cwd", ...}}`, and `payload.id` equals the hook's
+  `session_id`. No file names the pid, so discovery takes the newest rollout whose cwd matches the process's.
+- Hook config: `~/.codex/hooks.json`, in the same shape as Claude Code's `hooks` object.
+- Events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact`,
+  `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, `SessionEnd`.
+- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, `model`, `permission_mode`, plus `source`
+  (`SessionStart`) or `prompt` and `turn_id` (`UserPromptSubmit`).
+- Output: `hookSpecificOutput` with `hookEventName` and `additionalContext` on `SessionStart`,
+  `UserPromptSubmit` and `PostToolUse` (also `PreToolUse` and `SubagentStart`). The schemas have
+  `additionalProperties: false`, so print nothing else inside `hookSpecificOutput`.
+- How verified: read the JSON schemas built into the binary (`session-start.command.input`,
+  `user-prompt-submit.command.output`, ...).
+
+## GitHub Copilot CLI (`copilot`)
+
+- Examined: 1.0.117.
+- Processes: `copilot`. A supervisor process may run the CLI as a child of the same name. Commands it runs get no
+  session variable.
+- Live sessions: `~/.copilot/session-state/<id>/` (or under `$COPILOT_HOME`). `workspace.yaml` there has `id:`
+  and `cwd:`. A running CLI holds an `inuse.<pid>.lock` file in the folder (inferred from the build's strings,
+  not seen live). Discovery uses the lock, else the newest `workspace.yaml` with a matching cwd.
+- Hook config: any `*.json` in `~/.copilot/hooks/`: `{"version": 1, "hooks": {"sessionStart": [{"type":
+  "command", "bash": "..."}]}}` (`command` sets the commands for every OS). Default timeout 30 s.
+- Events (camelCase): `sessionStart`, `sessionEnd`, `userPromptSubmitted`, `preToolUse`, `postToolUse`,
+  `postToolUseFailure`, `agentStop`, `subagentStart`, `permissionRequest`, `notification`, ... Claude Code's
+  PascalCase names also work, but those hooks get Claude Code's snake_case field names.
+- Input (camelCase events): `sessionId`, `timestamp`, `cwd`, plus fields for each event (`prompt`, `toolName`,
+  `toolArgs`).
+- Output: a top-level `additionalContext`, injected on `sessionStart`, `userPromptSubmitted`, `postToolUse` and
+  `preToolUse`.
+- How verified: `copilot help hooks`, the SDK's `types.d.ts` (`SessionStartHookOutput`,
+  `UserPromptSubmittedHookOutput`, `PostToolUseHookOutput`) and the changelog, all in the installed package.
+- Note: Copilot also loads hooks from a repository's `.claude/settings.json`.
+
+## Cursor (`cursor`)
+
+- Examined: cursor-agent 2026.11.
+- Processes: the launcher runs `exec -a "$0" node .../index.js`, so `argv[0]` is `cursor-agent` or `agent` and
+  `comm` is `node`. `agent` is a common name, so the adapter also needs `cursor` in the command line. Commands
+  it runs get `CURSOR_AGENT=1` and `CURSOR_CONVERSATION_ID`.
+- Live sessions: `chats/<md5 of cwd>/<chat id>/meta.json` under `$CURSOR_CONFIG_DIR`, else
+  `$XDG_CONFIG_HOME/cursor`, else `~/.cursor`. Older builds always used `~/.cursor`. `meta.json` has `cwd`,
+  `createdAtMs` and `updatedAtMs`. No file names the pid, so discovery takes the newest chat whose cwd matches.
+- Hook config: `~/.cursor/hooks.json`, `{"version": 1, "hooks": {"sessionStart": [{"type": "command",
+  "command": "..."}]}}`. There is also a project `.cursor/hooks.json` and an enterprise file.
+- Events: `sessionStart`, `sessionEnd`, `beforeSubmitPrompt`, `preToolUse`, `postToolUse`, `postToolUseFailure`,
+  `beforeShellExecution`, `afterShellExecution`, `beforeMCPExecution`, `afterMCPExecution`, `beforeReadFile`,
+  `afterFileEdit`, `afterAgentResponse`, `afterAgentThought`, `preCompact`, `subagentStart`, `subagentStop`,
+  `stop`.
+- Input: `conversation_id`, `session_id` (equal to the conversation id), `generation_id`, `hook_event_name`,
+  `workspace_roots` (no `cwd`), `cursor_version`, `transcript_path`, and `user_email`, which is never stored.
+- Output: a top-level `additional_context` on `sessionStart`, `beforeSubmitPrompt`, `preToolUse`, `postToolUse`
+  and `postToolUseFailure`. There is a length limit, and an oversized text is dropped.
+- How verified: read the bundled source (`HOOK_STEPS_SUPPORTING_ADDITIONAL_CONTEXT`, `executeHookForStep`).
+- Note: Cursor's hook loader also lists Claude Code's `~/.claude/settings.json` as a config path (a
+  compatibility mode; whether it is on by default is not known). If it is on, a Claude hook command can run
+  under Cursor, so the agent name a hook was registered under is not proof of which agent runs it.
+
+## Mistral Vibe (`vibe`)
+
+- Examined: 3.1.5.
+- Processes: `vibe` (a Python launcher) execs `vibe-rs` (the TUI). That starts `vibe-app-server` (Python, `comm`
+  `vibe-app-server`), which runs the agent and the commands. Commands get `VIBE_SESSION=1` and no id.
+- Live sessions: a lease `~/.vibe/logs/session/active/<id>.lock.json` (or under `$VIBE_HOME`), with
+  `process_id` (the app server) and `session_id`. The cwd is in `logs/session/unified/<id>/meta.json` as
+  `environment.working_directory`. A custom session log folder in Vibe's config is not followed.
+- Hook config: `~/.vibe/hooks.toml`, `[[hooks]]` with `name`, `type`, `command`, `match`, `timeout`.
+- Events (`type`): `session_start`, `session_end`, `pre_agent` (before each user message reaches the model),
+  `post_agent`, `pre_tool`, `post_tool`, `pre_llm`, `post_llm`, `notification`.
+- Input: `hook_event_name`, `session_id`, `cwd`, `transcript_path`, `parent_session_id`, plus fields for each
+  event (`source` for `session_start`).
+- Output: `hook_specific_output.additional_context`. On `session_start` it is added to the next user message,
+  on `pre_agent` after the message, and on `post_tool` to the tool result.
+- How verified: read the installed Python source (`app_server/_host_hooks.py`, `_foreign_hooks.py` in the local
+  harness).
+
+## Google Antigravity (`antigravity`)
+
+- Examined: agy 1.5.19.
+- Processes: `agy`. Commands it runs get `ANTIGRAVITY_CONVERSATION_ID`.
+- Live sessions: `~/.gemini/antigravity-cli/conversations/<id>.db` (SQLite, not read) and
+  `presence/<id>.lock`. Lock files stay behind after a session ends, so they are not proof of life. Discovery
+  takes the conversation whose lock or database the process holds open (from `/proc/<pid>/fd`). Otherwise it
+  takes the newest entry in `history.jsonl` (`conversationId`, `workspace`, `timestamp`; the prompt text is
+  never kept) whose `workspace` matches the process's cwd. Neither path has been seen working against a live
+  process.
+- Hook config: `~/.gemini/config/hooks.json`, one entry per hook name: `{"name": {"SessionStart": [{"type":
+  "command", "command": "...", "timeout": 30}], "PreToolUse": [{"matcher": "...", "hooks": [...]}]}}`.
+  `SessionStart`, `PreInvocation`, `PostInvocation` and `Stop` take a flat list. The tool events take
+  `matcher` groups.
+- Events: `SessionStart`, `PreInvocation` (before every model call), `PostInvocation`, `PreToolUse`,
+  `PostToolUse`, `Stop`.
+- Input (camelCase): `conversationId`, `workspacePaths`, `cwd`, `hookEventName`, `transcriptPath`,
+  `artifactDirectoryPath`, `modelName`, `lastUserInput`, plus fields for each event.
+- Output: `injectSteps` with `{"systemMessage": {"systemMessage": T}}` on `SessionStart`, `PreInvocation` and
+  `PostInvocation`. `PostToolUse` expects `{}`, so it is not used.
+- How verified: read the hooks reference built into the binary ("Lifecycle Hooks (`hooks.json`)") and
+  `agy changelog`.

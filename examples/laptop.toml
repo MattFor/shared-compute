@@ -1,0 +1,26 @@
+# A laptop: runs a job at a time, scores lower on battery by itself, and wakes the desktop when only the desktop
+# can run a job. It trusts the server as an introducer, so machines added on the server become known here too.
+name = "laptop"
+
+[jobs]
+max_jobs = 1
+cpus_per_job = 4
+
+[presence]
+remote_clients = ["remmina", "rustdesk"]   # while one of these has focus, this laptop is viewing another node
+
+[notify]
+command = 'notify-send -- "$SC_TITLE" "$SC_BODY"'
+
+[[peer]]
+name = "desktop"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "jobs", "introduce", "store", "tunnel"]
+dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@desktop.lan shared-compute link --from {self}" }
+wake = "wakeonlan aa:bb:cc:dd:ee:ff"
+
+[[peer]]
+name = "server"
+key = "ed25519:PASTE-KEY-FROM-join-line"
+allow = ["message", "introduce"]
+dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@server.lan shared-compute link --from {self}" }

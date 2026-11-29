@@ -1,0 +1,361 @@
+//! The node process: one per state folder. Wires the mesh, store, probes, agents, jobs, stash and tunnels
+//! together and serves the local API (DESIGN.md, Local API) on `<state>/daemon.sock`.
+//!
+//! Responsibilities:
+//! - single instance (`daemon.lock`), socket mode 600, log to `daemon.log`, `--detach`;
+//! - build `NodeInfo` (caps, load, slots, links, peers to introduce, sessions, stash) and `Heartbeat`, publish
+//!   them to the mesh, refresh probes every 5 minutes and sessions every 10 s;
+//! - route deliveries by kind: chat into the inbox (and receipts), job frames to `Executor`/`Origin` after the
+//!   `jobs` permission check on `Submit`, stash frames after `store`, tunnel frames after `tunnel`;
+//! - loop back frames addressed to this node; run peers' `wake` commands when a job needs an offline node;
+//! - serve every `ApiRequest`, including `AttachLink` (hand the socket to `Mesh::accept`) and the long-running
+//!   `Run`, `StashPut`, `StashGet`, `Forward` and `Inbox { wait_s }` streams.
+//!
+//! `<state>/link.sock` takes raw mesh links from other nodes on the same machine (`DialSpec::Unix`).
+//!
+//! A `NOTICE` body is a `Notice` with one extra key, `fallback: bool`, set when the receiver should run its
+//! `notify.fallback_command` instead of `notify.command`.
+
+use anyhow::{Context, Result, bail};
+use sc_caps::Prober;
+use sc_config::{Config, Paths};
+use sc_jobs::{Executor, Origin, Reachable};
+use sc_mesh::Mesh;
+use sc_proto::codec::to_cbor;
+use sc_proto::{Dest, Heartbeat, JobFrame, JobId, JobMsg, NodeInfo, kind};
+use sc_stash::Stash;
+use sc_store::Store;
+use sc_tunnel::Tunnels;
+use serde::Serialize;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+mod api;
+mod node;
+mod notice;
+
+use node::Node;
+
+const LOG_ROTATE_BYTES: u64 = 10 << 20;
+const DETACH_WAIT: Duration = Duration::from_secs(5);
+
+/// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
+/// output to the log and return at once in the parent.
+pub async fn run(paths: Paths, detach: bool) -> Result<()> {
+	let cfg = load_config(&paths)?;
+	paths.ensure()?;
+	if detach {
+		return spawn_detached(&paths).await;
+	}
+	let lock = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(paths.lock())
+		.with_context(|| format!("opening {}", paths.lock().display()))?;
+	match lock.try_lock() {
+		Ok(()) => {}
+		Err(std::fs::TryLockError::WouldBlock) => {
+			eprintln!("shared-compute: the daemon is already running");
+			return Ok(());
+		}
+		Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
+	}
+	init_logging(&paths, &cfg);
+	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);
+	// The lock is ours, so any socket left here belongs to a daemon that died.
+	let api = bind(&paths.socket())?;
+	let links = match bind(&paths.link_socket()) {
+		Ok(l) => l,
+		Err(e) => {
+			let _ = std::fs::remove_file(paths.socket());
+			return Err(e);
+		}
+	};
+	info!(name = %cfg.name, "daemon started");
+	let r = serve(paths.clone(), cfg, identity, api, links).await;
+	for s in [paths.socket(), paths.link_socket()] {
+		let _ = std::fs::remove_file(s);
+	}
+	match &r {
+		Ok(()) => info!("daemon stopped"),
+		Err(e) => warn!("daemon failed: {e:#}"),
+	}
+	r
+}
+
+fn load_config(paths: &Paths) -> Result<Config> {
+	if !paths.config_file().exists() || !paths.identity_file().exists() {
+		bail!(
+			"no node is set up in {}: run `shared-compute init` first",
+			paths.config_dir.display()
+		)
+	}
+	Config::load(paths)
+}
+
+fn bind(p: &Path) -> Result<UnixListener> {
+	use std::os::unix::fs::PermissionsExt;
+	let _ = std::fs::remove_file(p);
+	let l = UnixListener::bind(p).with_context(|| format!("listening on {}", p.display()))?;
+	std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+	Ok(l)
+}
+
+fn rotate_log(log: &Path) {
+	if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+		let _ = std::fs::rename(log, log.with_extension("log.1"));
+	}
+}
+
+fn open_log(paths: &Paths) -> Result<std::fs::File> {
+	std::fs::OpenOptions::new()
+		.create(true)
+		.append(true)
+		.open(paths.log())
+		.with_context(|| format!("opening {}", paths.log().display()))
+}
+
+fn init_logging(paths: &Paths, cfg: &Config) {
+	rotate_log(&paths.log());
+	let Ok(file) = open_log(paths) else { return };
+	let filter = Some(cfg.daemon.log.trim()).filter(|f| !f.is_empty()).unwrap_or("info");
+	let filter = tracing_subscriber::EnvFilter::try_new(filter).unwrap_or_else(|_| "info".into());
+	// Fails when a subscriber is already set (several daemons in one test process): theirs is kept.
+	let _ = tracing_subscriber::fmt()
+		.with_env_filter(filter)
+		.with_ansi(false)
+		.with_writer(Mutex::new(file))
+		.try_init();
+}
+
+/// Start `<this executable> daemon --foreground` in its own process group and wait until its socket answers.
+async fn spawn_detached(paths: &Paths) -> Result<()> {
+	use std::os::unix::process::CommandExt;
+	rotate_log(&paths.log());
+	let log = open_log(paths)?;
+	let mut cmd = std::process::Command::new(std::env::current_exe().context("finding this executable")?);
+	cmd.args(["daemon", "--foreground"])
+		.stdin(Stdio::null())
+		.stdout(log.try_clone()?)
+		.stderr(log)
+		.process_group(0);
+	// Folders given as one home (tests, extra nodes) must reach the child even when the variable did not.
+	if let Some(home) = paths.config_dir.parent().filter(|h| Paths::from_home(h) == *paths) {
+		cmd.env("SHARED_COMPUTE_HOME", home);
+	}
+	cmd.spawn().context("starting the daemon")?;
+	let deadline = Instant::now() + DETACH_WAIT;
+	while Instant::now() < deadline {
+		if UnixStream::connect(paths.socket()).await.is_ok() {
+			return Ok(());
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	bail!(
+		"the daemon did not answer within {} s; see {}",
+		DETACH_WAIT.as_secs(),
+		paths.log().display()
+	)
+}
+
+async fn serve(
+	paths: Paths,
+	cfg: Config,
+	identity: Arc<sc_proto::Identity>,
+	api: UnixListener,
+	links: UnixListener,
+) -> Result<()> {
+	let cfg = Arc::new(cfg);
+	let path_env = sc_caps::resolve_path(&cfg).await;
+	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
+		.await
+		.unwrap_or_default();
+	let mut prober = Prober::new(&cfg, &paths, &path_env);
+	prober.set_desktop_env(desktop.clone());
+	let caps = prober.refresh().await;
+	let store = Arc::new(Store::open(&paths)?);
+	let (info_tx, info_rx) = watch::channel(NodeInfo::default());
+	let (hb_tx, hb_rx) = watch::channel(Heartbeat::default());
+	let (mesh, mut events) = Mesh::start(
+		cfg.clone(),
+		paths.clone(),
+		identity.clone(),
+		store.clone(),
+		info_rx,
+		hb_rx,
+	);
+	let reachable: Reachable = {
+		let m = mesh.clone();
+		Arc::new(move |n: &str| m.reachable(n))
+	};
+	let (job_tx, job_rx) = mpsc::channel(256);
+	let (stash_tx, stash_rx) = mpsc::channel(256);
+	let (tunnel_tx, tunnel_rx) = mpsc::channel(256);
+	let executor = Executor::new(
+		cfg.clone(),
+		paths.clone(),
+		path_env.clone(),
+		reachable.clone(),
+		job_tx.clone(),
+	);
+	executor.set_caps(caps.clone());
+	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable);
+	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
+	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx);
+	let (stash_q, stash_q_rx) = mpsc::channel(64);
+	let inbox_seq = Arc::new(watch::channel(0u64).0);
+	let no_desktop = desktop.is_empty();
+	let node = Arc::new(Node {
+		me: cfg.name.clone(),
+		key: identity.public(),
+		paths,
+		engines: cfg.clone(),
+		cfg: RwLock::new(cfg),
+		path_env,
+		store,
+		mesh: mesh.clone(),
+		executor,
+		origin,
+		stash: stash.clone(),
+		tunnels,
+		prober: Arc::new(Mutex::new(prober)),
+		caps: Mutex::new(caps),
+		desktop: Mutex::new(desktop),
+		sessions: Default::default(),
+		touches: Default::default(),
+		traffic: Default::default(),
+		hints: Default::default(),
+		inbox_seq: inbox_seq.clone(),
+		info: info_tx,
+		heartbeat: hb_tx,
+		republish: Notify::new(),
+		reprobe: Notify::new(),
+		shutdown: watch::channel(false).0,
+		stash_q,
+	});
+	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
+	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));
+	node.beat().await;
+
+	let mut tasks = JoinSet::new();
+	tasks.spawn(pump(mesh.clone(), job_rx, kind::JOB, job_custody));
+	tasks.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false));
+	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
+	tasks.spawn(node.clone().publish_loop());
+	tasks.spawn(node.clone().heartbeat_loop());
+	tasks.spawn(node.clone().probe_loop());
+	tasks.spawn(node.clone().housekeeping());
+	tasks.spawn(node.clone().paths_loop());
+	if no_desktop {
+		tasks.spawn(node.clone().desktop_loop());
+	}
+	tasks.spawn({
+		let node = node.clone();
+		async move {
+			while let Some(ev) = events.recv().await {
+				node.on_event(ev).await;
+			}
+		}
+	});
+	tasks.spawn(accept_api(node.clone(), api));
+	tasks.spawn(accept_links(mesh.clone(), links));
+
+	let mut stop = node.shutdown.subscribe();
+	let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+	let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+	tokio::select! {
+		_ = stop.wait_for(|s| *s) => {}
+		_ = term.recv() => info!("SIGTERM"),
+		_ = int.recv() => info!("SIGINT"),
+	}
+
+	let jobs: Vec<JobId> = node
+		.executor
+		.running()
+		.into_iter()
+		.chain(node.origin.running())
+		.filter_map(|j| j.job.parse().ok())
+		.collect();
+	for j in &jobs {
+		node.executor.cancel(*j);
+		node.origin.cancel(*j);
+	}
+	let _ = tokio::time::timeout(Duration::from_secs(3), async {
+		while !node.executor.running().is_empty() || !node.origin.running().is_empty() {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await;
+	mesh.shutdown().await;
+	tasks.shutdown().await;
+	Ok(())
+}
+
+async fn accept_api(node: Arc<Node>, l: UnixListener) {
+	let mut conns = JoinSet::new();
+	loop {
+		match l.accept().await {
+			Ok((s, _)) => {
+				conns.spawn(api::serve(node.clone(), s));
+			}
+			Err(e) => {
+				warn!("accepting an API connection: {e}");
+				tokio::time::sleep(Duration::from_millis(200)).await;
+			}
+		}
+		while conns.try_join_next().is_some() {}
+	}
+}
+
+async fn accept_links(mesh: Mesh, l: UnixListener) {
+	loop {
+		match l.accept().await {
+			Ok((s, _)) => {
+				let (r, w) = s.into_split();
+				let conn = sc_transport::from_halves(Box::new(r), Box::new(w), "unix link");
+				mesh.accept(conn, String::new());
+			}
+			Err(e) => {
+				warn!("accepting a link: {e}");
+				tokio::time::sleep(Duration::from_millis(200)).await;
+			}
+		}
+	}
+}
+
+/// Control frames whose loss would leave a job hanging go with origin custody; data does not.
+fn job_custody(f: &JobFrame) -> bool {
+	matches!(
+		f.msg,
+		JobMsg::Submit(_)
+			| JobMsg::ManifestPart { .. }
+			| JobMsg::Exited { .. }
+			| JobMsg::Done
+			| JobMsg::Error { .. }
+			| JobMsg::Cancel
+			| JobMsg::Kept { .. }
+			| JobMsg::Rejected { .. }
+	)
+}
+
+/// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.
+async fn pump<T: Serialize>(mesh: Mesh, mut rx: mpsc::Receiver<(String, T)>, kind: u16, custody: fn(&T) -> bool) {
+	while let Some((to, f)) = rx.recv().await {
+		let c = custody(&f);
+		match to_cbor(&f) {
+			Ok(b) => {
+				if let Err(e) = mesh.send(Dest::Node(to.clone()), kind, b, c).await {
+					debug!(to = %to, kind, "frame dropped: {e:#}");
+				}
+			}
+			Err(e) => warn!("cannot encode a frame of kind {kind}: {e}"),
+		}
+	}
+}

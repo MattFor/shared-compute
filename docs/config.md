@@ -1,0 +1,191 @@
+# Configuration
+
+Each node reads `config.toml` from its config folder (see [Files](#files)). `shared-compute init` writes one with
+the node's name; every other key below is optional and takes its default when left out. Unknown keys are ignored,
+so check spelling against this page. Commented examples: [`examples/`](../examples).
+
+## Top level
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `name` | string | the host name, lowercased, other characters turned into `-` | This node's name: lowercase kebab-case, unique in the mesh. |
+
+## `[mesh]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `gossip_s` | integer | `15` | Heartbeat interval, in seconds. |
+| `offline_s` | integer | `60` | A node is offline after this many seconds without news. |
+| `outbox_days` | integer | `7` | Undelivered messages are dropped after this many days. |
+| `compression` | string | `"auto"` | End-to-end compression of what this node sends: `auto` (per body, from the path: `lz4` on fast links, brotli on slow, far, metered or relayed ones, nothing for small or incompressible bodies), `off`, `lz4`, `brotli`. |
+
+## `[policy]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here. |
+
+## `[jobs]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `max_jobs` | integer | `2` | Most jobs at once here; `0` never runs jobs. |
+| `cpus_per_job` | integer | `0` | CPUs each job is pinned to; `0` means half the CPUs. |
+| `nice` | integer | `10` | Niceness of jobs. |
+| `auto_place` | boolean | `true` | Whether placement may choose this node without `--on`. |
+| `workdir` | string | `""` | Workspace root; empty means `<cache>/ws`. A leading `~/` or `$HOME/` is expanded. |
+| `max_upload_mb` | integer | `2048` | Most data sent per job, in MB; a bigger upload is refused. |
+| `orphan_grace_s` | integer | `60` | Kill a job whose origin has been unreachable this many seconds. |
+| `max_runtime_s` | integer | `21600` | Hard ceiling on any job, in seconds. |
+| `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
+| `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
+| `workspace_max_gb` | integer | `50` | Workspaces beyond this total size are removed, least recently used first. |
+
+`probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
+`clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
+
+## `[stash]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `max_gb` | integer | `0` | Most this node holds for others, in GB; `0` holds nothing. |
+| `min_free_gb` | integer | `20` | Refuse a stash that would leave less free disk than this, in GB. |
+| `dir` | string | `""` | Folder for held files; empty means `<cache>/stash`. A leading `~/` or `$HOME/` is expanded. |
+
+## `[files]`
+
+Files sent here with a message (`send --attach`) or by `push`. They land in `<cache>/received/<node>/<id>/`, readable
+only by the daemon's user.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `max_mb` | integer | `256` | Largest set of files one send may bring here, in MB. Needs only `message` from the sender. |
+| `keep_days` | integer | `30` | Received files older than this many days are deleted; `0` keeps them. |
+
+## `[tunnel]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `allow` | list of strings | `[]` | `host:port` targets that peers allowed `tunnel` may reach through this node; empty allows none. |
+
+## `[network]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `metered` | string | `"auto"` | Whether this node's uplink costs by the byte: `auto` (the system's view: NetworkManager where present, cellular interfaces otherwise), `yes`, `no`. A metered end makes paths to and from this node use the strongest compression, placement avoid moving much data over them, and heartbeats go out half as often. |
+| `cellular_ifaces` | list of strings | `[]` | Interface names or prefixes to treat as cellular or a phone hotspot, for systems that cannot tell (`wwan`, `rmnet`, `usb` and `ccmni` always are). |
+
+## `[presence]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `source` | string | `"x11"` | How idle time is read: `x11` (idle time and focused window from the X server), `command` (`idle_command` prints idle milliseconds), `none`. |
+| `idle_command` | string | `""` | Shell command that prints milliseconds since the last input, with `source = "command"`. |
+| `active_s` | integer | `300` | A node counts as active when its input or prompt is younger than this many seconds. |
+| `remote_clients` | list of strings | `[]` | Window classes of remote-desktop clients (lowercase substrings). While one has focus, this node is viewing another. |
+| `priority` | integer | `0` | Tie-break preference when two nodes are equally active (higher wins). |
+
+## `[notify]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `command` | string | `""` | Shell command that shows a notice here; empty means this node never shows notices. |
+| `fallback_command` | string | `""` | Shell command run on the node a notice starts from when no node is active (a push service, mail). |
+| `on_agent_finish` | boolean | `false` | Send an `agent-finished` notice when an agent's stop hook fires on this node. |
+
+Both commands run with the notice in environment variables, never pasted into the command text: `SC_TOPIC`,
+`SC_TITLE`, `SC_BODY`, `SC_URGENCY`, `SC_ICON`, `SC_FROM`, `SC_SESSION`, `SC_CWD`, `SC_ACTION` (what clicking it
+should open, from `notify --action`).
+
+## `[daemon]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `spawn` | string | `""` | Shell command that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`). |
+| `log` | string | `""` | Log filter (`info`, `debug`, `sc_mesh=trace`, ...); empty keeps the daemon's default. |
+| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. |
+
+## `[env]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `path` | string | `""` | `PATH` for probes and jobs; empty means the login shell's `PATH` plus `~/.local/bin` and `~/.cargo/bin`. |
+
+## `[[peer]]`
+
+One table per known node.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `name` | string | required | Its node name. |
+| `key` | string | required | Its identity key, `ed25519:BASE64`, from its `shared-compute join-line`. |
+| `allow` | list of [permissions](#permissions) | `["message"]` | What it may do here. |
+| `dial` | table | none | How to open a link to it; absent means this node never dials it (it may still dial in). |
+| `wake` | string | none | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline. |
+| `addrs` | list of strings | `[]` | Addresses its connections come from, to tell which node an ssh session was opened from (presence). |
+
+`dial` takes exactly one of:
+
+| form | meaning |
+|---|---|
+| `{ ssh = "COMMAND" }` | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`. |
+| `{ exec = "COMMAND" }` | Any local command whose stdin and stdout are the link (wrappers, tests). |
+| `{ tcp = "HOST:PORT" }` | Frames straight over TCP, only inside a network that is already private and encrypted. |
+| `{ unix = "PATH" }` | Frames straight over a unix socket. |
+
+`ssh` and `exec` are split with shell rules and run directly, not through a shell. Templates may use `{self}` (this
+node's name), `{peer}` (the peer's name) and `{config}` (this node's config folder).
+
+### Permissions
+
+| permission | the peer may |
+|---|---|
+| `message` | send messages and gossip here, and relay through here |
+| `jobs` | run jobs here |
+| `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow` |
+| `store` | stash files here, within `stash.max_gb` and `stash.min_free_gb` |
+| `tunnel` | open tunnels to the targets in `tunnel.allow` |
+
+## `[[capability]]`
+
+Declared capabilities: VMs, devices, anything a built-in probe cannot find.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `id` | string | required | Path id of lowercase segments joined by `/`, general to specific (`vm/windows/11`, `device/usb-serial`), so `--needs vm/windows` matches any Windows VM. |
+| `description` | string | `""` | One line for people. |
+| `version` | string | none | Version to advertise. |
+| `attrs` | table of strings | `{}` | Extra attributes to advertise, matched by `--needs ID:ATTR=VALUE` or `ATTR>=NUMBER`. |
+| `probe` | string | none | Shell command; exit 0 means ready now. Absent: always ready. |
+| `exclusive` | boolean | `false` | One job at a time. |
+| `runner` | table | none | Commands that move a job into this environment and back. |
+
+### `[capability.runner]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `start` | string | none | Bring the environment up, when `probe` says it is down. |
+| `sync_in` | string | none | Copy the synced workspace into the environment. |
+| `run` | string | required | Run the job; its output and exit code are the job's. |
+| `sync_out` | string | none | Copy results back into `{workdir}`. |
+| `stop` | string | none | Bring the environment down. |
+| `stop_idle_min` | integer | none | Run `stop` after this many idle minutes. |
+
+Placeholders in every stage: `{workdir}` (absolute workspace path on this node), `{name}` (a short slug unique to the
+workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated), `{cmd}` (the command as one string),
+`{cmd_sh}` (the command quoted for POSIX `sh -c`).
+
+## Files
+
+| variable | effect |
+|---|---|
+| `SHARED_COMPUTE_HOME` | Put all three folders inside this one, as `config/`, `state/`, `cache/` (tests, several nodes on one machine). |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | Otherwise the folders are `shared-compute/` inside these, else inside `~/.config`, `~/.local/state`, `~/.cache`. |
+| `SHARED_COMPUTE_NO_AUTOSTART=1` | The CLI does not start the daemon when it is not running. |
+
+- config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex).
+- config also holds `prekeys/` (mode 700): the private halves of this node's encryption prekeys, deleted after 8
+  days.
+- state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
+  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere).
+- cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`.

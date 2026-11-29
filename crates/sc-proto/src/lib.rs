@@ -1,0 +1,30 @@
+//! Wire types, local API types, identities and signing, capability matching and frame encoding for
+//! shared-compute. Every other crate speaks through these types; `docs/DESIGN.md` is the contract.
+
+pub mod api;
+pub mod body;
+pub mod caps;
+pub mod codec;
+pub mod compress;
+pub mod crypto;
+pub mod ids;
+pub mod job;
+pub mod sign;
+pub mod stash;
+pub mod tunnel;
+pub mod wire;
+
+pub use body::*;
+pub use caps::Requirement;
+pub use ids::{JobId, MsgId, now_ms};
+pub use job::*;
+pub use sign::{Identity, PublicKey};
+pub use stash::*;
+pub use tunnel::*;
+pub use wire::*;
+
+/// Protocol version carried in `Hello`. Bump only for changes an older node cannot ignore.
+pub const PROTO: u16 = 2;
+
+/// Version string of this build, carried in `Hello` and `NodeInfo`.
+pub const SOFTWARE: &str = concat!("shared-compute ", env!("CARGO_PKG_VERSION"));

@@ -1,0 +1,793 @@
+//! In-process tests: an origin ("alpha") and an executor ("beta"), each with its own home, wired by pumping each
+//! side's `FrameTx` into the other side's `deliver`. Commands are real `sh -c` runs.
+
+use crate::place::declared;
+use crate::{Executor, Origin, workspace_key};
+use base64::Engine;
+use sc_config::{CapabilityConfig, Config, JobsConfig, Paths, PeerConfig, RunnerConfig};
+use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
+use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, Stream, now_ms};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+fn cfg(name: &str, max_jobs: u32) -> Config {
+	Config {
+		name: name.into(),
+		jobs: JobsConfig {
+			max_jobs,
+			cpus_per_job: 1,
+			orphan_grace_s: 1,
+			..Default::default()
+		},
+		..Default::default()
+	}
+}
+
+fn status(name: &str, max: u32, caps: Vec<sc_proto::Capability>) -> NodeStatus {
+	NodeStatus {
+		info: NodeInfo {
+			name: name.into(),
+			caps,
+			load: Load {
+				cpus: 4,
+				mem_total_mb: 16_000,
+				mem_avail_mb: 8_000,
+				disk_free_mb: 100_000,
+				weight: 1.0,
+				..Default::default()
+			},
+			slots: Slots {
+				max,
+				busy: 0,
+				cpus_per_job: 1,
+			},
+			accepts_jobs_from: vec!["*".into()],
+			auto_place: true,
+			..Default::default()
+		},
+		online: true,
+		..Default::default()
+	}
+}
+
+struct Net {
+	home: tempfile::TempDir,
+	root: PathBuf,
+	beta: Paths,
+	origin: Arc<Origin>,
+	exec: Arc<Executor>,
+	beta_sees_alpha: Arc<AtomicBool>,
+	nodes: Vec<NodeStatus>,
+}
+
+fn net(alpha: Config, beta: Config) -> Net {
+	net_with(alpha, beta, Arc::new(|_: &str| true))
+}
+
+fn net_with(alpha: Config, beta: Config, alpha_reach: crate::Reachable) -> Net {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (ap, bp) = (
+		Paths::from_home(&home.path().join("alpha")),
+		Paths::from_home(&home.path().join("beta")),
+	);
+	let (atx, mut arx) = mpsc::channel::<(String, JobFrame)>(64);
+	let (btx, mut brx) = mpsc::channel::<(String, JobFrame)>(64);
+	let sees = Arc::new(AtomicBool::new(true));
+	let s2 = sees.clone();
+	let caps = beta.capabilities.iter().map(declared).collect();
+	let nodes = vec![status("alpha", 0, vec![]), status("beta", beta.jobs.max_jobs, caps)];
+	let path = std::env::var("PATH").unwrap();
+	let exec = Arc::new(Executor::new(
+		Arc::new(beta),
+		bp.clone(),
+		path,
+		Arc::new(move |_| s2.load(Ordering::SeqCst)),
+		btx,
+	));
+	let origin = Arc::new(Origin::new(Arc::new(alpha), ap, atx, alpha_reach));
+	let (e2, o2) = (exec.clone(), origin.clone());
+	tokio::spawn(async move {
+		while let Some((to, f)) = arx.recv().await {
+			assert_eq!(to, "beta");
+			assert!(fits_a_frame(&f), "an oversized frame");
+			e2.deliver("alpha", f);
+		}
+	});
+	tokio::spawn(async move {
+		while let Some((to, f)) = brx.recv().await {
+			assert_eq!(to, "alpha");
+			assert!(fits_a_frame(&f), "an oversized frame");
+			o2.deliver("beta", f);
+		}
+	});
+	Net {
+		home,
+		root,
+		beta: bp,
+		origin,
+		exec,
+		beta_sees_alpha: sees,
+		nodes,
+	}
+}
+
+impl Net {
+	fn req(&self, shell: &str) -> RunRequest {
+		RunRequest {
+			root: self.root.to_string_lossy().into(),
+			cwd: self.root.to_string_lossy().into(),
+			shell: Some(shell.into()),
+			return_changed: true,
+			..Default::default()
+		}
+	}
+
+	/// Start a job; events arrive on the receiver, the handle gives the result.
+	fn start(&self, req: RunRequest) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<JobEvent>) {
+		let (tx, rx) = mpsc::channel(1024);
+		let (o, nodes) = (self.origin.clone(), self.nodes.clone());
+		(tokio::spawn(async move { o.run(req, nodes, tx).await }), rx)
+	}
+
+	async fn run(&self, req: RunRequest) -> (anyhow::Result<()>, Vec<JobEvent>) {
+		let (h, mut rx) = self.start(req);
+		let all = async {
+			let mut evs = Vec::new();
+			while let Some(e) = rx.recv().await {
+				evs.push(e);
+			}
+			evs
+		};
+		let evs = tokio::time::timeout(Duration::from_secs(30), all)
+			.await
+			.expect("job hung");
+		(h.await.unwrap(), evs)
+	}
+
+	fn ws(&self) -> PathBuf {
+		self.beta
+			.workspaces()
+			.join("alpha")
+			.join(workspace_key("alpha", &self.root))
+	}
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+	let p = root.join(rel);
+	fs::create_dir_all(p.parent().unwrap()).unwrap();
+	fs::write(p, text).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+	fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// What the mesh would carry: the pumps here have no frame limit of their own.
+fn fits_a_frame(f: &JobFrame) -> bool {
+	sc_proto::codec::to_cbor(f).unwrap().len() <= sc_proto::FRAME_ROOM
+}
+
+fn output(evs: &[JobEvent], which: Stream) -> String {
+	let mut s = Vec::new();
+	for e in evs {
+		if let JobEvent::Output { stream, data_b64 } = e
+			&& *stream == which
+		{
+			s.extend(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap());
+		}
+	}
+	String::from_utf8(s).unwrap()
+}
+
+fn exit_code(evs: &[JobEvent]) -> Option<i32> {
+	evs.iter().find_map(|e| match e {
+		JobEvent::Exited { code, .. } => *code,
+		_ => None,
+	})
+}
+
+fn synced_files(evs: &[JobEvent]) -> u64 {
+	evs.iter()
+		.filter_map(|e| match e {
+			JobEvent::Syncing { files, .. } => Some(*files),
+			_ => None,
+		})
+		.sum()
+}
+
+fn skipped(evs: &[JobEvent]) -> Vec<String> {
+	evs.iter()
+		.filter_map(|e| match e {
+			JobEvent::Skipped { path, .. } => Some(path.clone()),
+			_ => None,
+		})
+		.collect()
+}
+
+async fn eventually(what: &str, f: impl Fn() -> bool) {
+	let t = Instant::now();
+	while !f() {
+		assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// Read events until a stdout line holds a pid; returns the job id and the pid.
+async fn job_and_pid(rx: &mut mpsc::Receiver<JobEvent>) -> (JobId, u32) {
+	let mut job = None;
+	loop {
+		match rx.recv().await.expect("events ended") {
+			JobEvent::Placed { job: j, .. } => job = Some(j),
+			JobEvent::Output { data_b64, .. } => {
+				let text =
+					String::from_utf8(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap()).unwrap();
+				return (job.unwrap(), text.trim().parse().unwrap());
+			}
+			_ => {}
+		}
+	}
+}
+
+fn alive(pid: u32) -> bool {
+	fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_job_output_exit_code_and_clean_env() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, "a.txt", "hello\n");
+	write(&n.root, "sub/keep", "");
+	let mut req = n.req("cat ../a.txt; echo \"$FOO $CARGO_BUILD_JOBS $MAKEFLAGS $(pwd)\"; echo oops >&2; exit 3");
+	req.cwd = n.root.join("sub").to_string_lossy().into();
+	req.env.insert("FOO".into(), "bar".into());
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	assert!(
+		matches!(&evs[0], JobEvent::Placed { node, .. } if node == "beta"),
+		"{evs:?}"
+	);
+	let out = output(&evs, Stream::Stdout);
+	assert!(out.starts_with("hello\nbar 1 -j1 "), "{out}");
+	assert!(
+		out.trim_end().ends_with("/sub") && out.contains(&*n.ws().to_string_lossy()),
+		"{out}"
+	);
+	assert_eq!(output(&evs, Stream::Stderr), "oops\n");
+	assert_eq!(exit_code(&evs), Some(3));
+	assert!(n.origin.running().is_empty() && n.exec.running().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_run_sends_only_changes_and_keeps_build_output() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, ".gitignore", "target/\n");
+	write(&n.root, "a.txt", "one\n");
+	write(&n.root, "b.txt", "two\n");
+	let (r, evs) = n
+		.run(n.req("mkdir -p target && echo built > target/out && cat a.txt b.txt"))
+		.await;
+	r.unwrap();
+	assert_eq!(synced_files(&evs), 3);
+	assert_eq!(output(&evs, Stream::Stdout), "one\ntwo\n");
+	assert!(
+		!n.root.join("target").exists(),
+		"ignored build output is not brought back"
+	);
+
+	write(&n.root, "a.txt", "uno\n");
+	fs::remove_file(n.root.join("b.txt")).unwrap();
+	let (r, evs) = n
+		.run(n.req("cat a.txt; test -f target/out && echo kept; test -e b.txt || echo gone"))
+		.await;
+	r.unwrap();
+	assert_eq!(synced_files(&evs), 1, "only a.txt travels");
+	assert_eq!(output(&evs, Stream::Stdout), "uno\nkept\ngone\n");
+	assert!(!n.ws().join("b.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artefacts_outputs_links_and_local_changes() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, ".gitignore", "target/\n");
+	write(&n.root, "a.txt", "a\n");
+	write(&n.root, "keep.txt", "k\n");
+	let mut req = n.req(
+		"echo new > new.txt; mkdir -p target/release d; echo app > target/release/app; echo other > target/other; \
+		 echo changed > keep.txt; ln -s ../keep.txt d/link; echo started; sleep 1; echo remote > a.txt",
+	);
+	req.outputs = vec!["target/release/app".into()];
+	let (h, mut rx) = n.start(req);
+	let (mut evs, mut edited) = (Vec::new(), false);
+	while let Some(e) = rx.recv().await {
+		if matches!(&e, JobEvent::Output { .. }) && !edited {
+			write(&n.root, "a.txt", "edited here\n");
+			edited = true;
+		}
+		evs.push(e);
+	}
+	h.await.unwrap().unwrap();
+	assert_eq!(read(&n.root, "new.txt"), "new\n");
+	assert_eq!(read(&n.root, "keep.txt"), "changed\n");
+	assert_eq!(read(&n.root, "target/release/app"), "app\n");
+	assert!(!n.root.join("target/other").exists(), "ignored and not in outputs");
+	assert_eq!(fs::read_link(n.root.join("d/link")).unwrap(), Path::new("../keep.txt"));
+	assert_eq!(
+		read(&n.root, "a.txt"),
+		"edited here\n",
+		"a local edit during the job wins"
+	);
+	assert_eq!(skipped(&evs), ["a.txt"]);
+	let returned: Vec<&str> = evs
+		.iter()
+		.filter_map(|e| match e {
+			JobEvent::Artefact { path, .. } => Some(path.as_str()),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(returned, ["d/link", "keep.txt", "new.txt", "target/release/app"]);
+}
+
+fn spec(manifest: Vec<FileEntry>) -> JobSpec {
+	JobSpec {
+		shell: Some("true".into()),
+		workspace: "abc123".into(),
+		manifest,
+		ts_ms: now_ms(),
+		..Default::default()
+	}
+}
+
+fn file(path: &str, data: &[u8]) -> FileEntry {
+	use sha2::Digest;
+	FileEntry {
+		path: path.into(),
+		hash: sha2::Sha256::digest(data).to_vec(),
+		size: data.len() as u64,
+		mode: 0o644,
+		link: None,
+	}
+}
+
+fn link(path: &str, target: &str) -> FileEntry {
+	FileEntry {
+		path: path.into(),
+		hash: vec![0; 32],
+		link: Some(target.into()),
+		..Default::default()
+	}
+}
+
+/// An executor alone, with its outgoing frames collected.
+fn lone_executor(home: &Path) -> (Executor, mpsc::Receiver<(String, JobFrame)>) {
+	let (tx, rx) = mpsc::channel(64);
+	let e = Executor::new(
+		Arc::new(cfg("beta", 2)),
+		Paths::from_home(home),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		tx,
+	);
+	(e, rx)
+}
+
+async fn answer(rx: &mut mpsc::Receiver<(String, JobFrame)>) -> JobMsg {
+	tokio::time::timeout(Duration::from_secs(10), rx.recv())
+		.await
+		.unwrap()
+		.unwrap()
+		.1
+		.msg
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executor_refuses_traversal_and_symlink_escapes() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let bad = [
+		spec(vec![file("../evil", b"x")]),
+		spec(vec![file("/etc/evil", b"x")]),
+		spec(vec![file(".git/hooks/pre-commit", b"x")]),
+		spec(vec![link("l", "/etc")]),
+		spec(vec![link("d/l", "../../x")]),
+		spec(vec![link("l", "sub/../..")]),
+		JobSpec {
+			cwd: "../x".into(),
+			..spec(vec![])
+		},
+		JobSpec {
+			workspace: "../ws".into(),
+			..spec(vec![])
+		},
+		JobSpec {
+			ts_ms: now_ms() - 6 * 60 * 1000,
+			..spec(vec![])
+		},
+	];
+	for s in bad {
+		e.deliver(
+			"alpha",
+			JobFrame {
+				job: JobId::random(),
+				seq: 1,
+				msg: JobMsg::Submit(s.clone()),
+			},
+		);
+		assert!(matches!(answer(&mut rx).await, JobMsg::Rejected { .. }), "{s:?}");
+	}
+	e.deliver(
+		"../x",
+		JobFrame {
+			job: JobId::random(),
+			seq: 1,
+			msg: JobMsg::Submit(spec(vec![])),
+		},
+	);
+	assert!(
+		matches!(answer(&mut rx).await, JobMsg::Rejected { .. }),
+		"origin names become folders"
+	);
+
+	// A link inside the root is fine, but nothing may be written through it.
+	e.deliver(
+		"alpha",
+		JobFrame {
+			job: JobId::random(),
+			seq: 1,
+			msg: JobMsg::Submit(spec(vec![link("d", "sub"), file("d/x", b"x")])),
+		},
+	);
+	match answer(&mut rx).await {
+		JobMsg::Error { reason } => assert!(reason.contains("symlink"), "{reason}"),
+		other => panic!("{other:?}"),
+	}
+	let ws = Paths::from_home(home.path()).workspaces().join("alpha/abc123");
+	assert!(fs::read_link(ws.join("d")).is_ok() && !ws.join("sub").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_refuses_hostile_artefacts() {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(root.join(".git/hooks")).unwrap();
+	let (tx, mut rx) = mpsc::channel(64);
+	let origin = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.path().join("a")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let o2 = origin.clone();
+	tokio::spawn(async move {
+		while let Some((_, f)) = rx.recv().await {
+			if !matches!(f.msg, JobMsg::Submit(_)) {
+				continue;
+			}
+			let files = [
+				("../evil", &b"x"[..]),
+				(".git/hooks/pre-commit", b"x"),
+				("ok.txt", b"fine"),
+				("bad.txt", b"y"),
+			];
+			let mut entries: Vec<FileEntry> = files.iter().map(|(p, d)| file(p, d)).collect();
+			entries[3].hash = vec![0; 32];
+			entries.push(link("esc", "../../outside"));
+			let mut msgs = vec![
+				JobMsg::Accepted { cached_files: 0 },
+				JobMsg::Artefacts { files: entries },
+			];
+			for (p, d) in files {
+				msgs.push(JobMsg::Blob {
+					path: p.into(),
+					offset: 0,
+					data: d.to_vec(),
+					last: true,
+				});
+			}
+			msgs.push(JobMsg::Done);
+			for (seq, msg) in msgs.into_iter().enumerate() {
+				o2.deliver(
+					"beta",
+					JobFrame {
+						job: f.job,
+						seq: seq as u32,
+						msg,
+					},
+				);
+			}
+		}
+	});
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		shell: Some("true".into()),
+		return_changed: true,
+		..Default::default()
+	};
+	let (etx, mut erx) = mpsc::channel(64);
+	origin
+		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.await
+		.unwrap();
+	let mut evs = Vec::new();
+	while let Ok(e) = erx.try_recv() {
+		evs.push(e);
+	}
+	let mut s = skipped(&evs);
+	s.sort();
+	assert_eq!(s, ["../evil", ".git/hooks/pre-commit", "bad.txt", "esc"], "{evs:?}");
+	assert_eq!(read(&root, "ok.txt"), "fine");
+	assert!(!home.path().join("evil").exists() && !root.join(".git/hooks/pre-commit").exists());
+	assert!(!root.join("bad.txt").exists() && !root.join("esc").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_stages_run_in_order_with_placeholders() {
+	let mut beta = cfg("beta", 2);
+	let tmp = tempfile::tempdir().unwrap();
+	let (log, up) = (tmp.path().join("log"), tmp.path().join("up"));
+	let (log, up) = (log.to_string_lossy(), up.to_string_lossy());
+	beta.capabilities.push(CapabilityConfig {
+		id: "env/fake".into(),
+		probe: Some(format!("test -f {up}")),
+		runner: Some(RunnerConfig {
+			start: Some(format!("echo start {{name}} >> {log}; touch {up}")),
+			sync_in: Some(format!("echo sync_in {{workdir}} >> {log}")),
+			run: format!("echo run {{cwd}} {{cmd}} >> {log}; cd {{workdir}}/{{cwd}} && sh -c {{cmd_sh}}"),
+			sync_out: Some(format!("echo sync_out >> {log}; echo made > {{workdir}}/made.txt")),
+			stop: Some(format!("echo stop >> {log}")),
+			stop_idle_min: Some(0),
+		}),
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	write(&n.root, "sub/x", "");
+	let mut req = n.req("echo 'hi there'");
+	req.cwd = n.root.join("sub").to_string_lossy().into();
+	req.needs = vec!["env/fake".into()];
+	let (r, evs) = n.run(req.clone()).await;
+	r.unwrap();
+	assert!(matches!(&evs[0], JobEvent::Placed { runner: Some(r), .. } if r == "env/fake"));
+	let stages: Vec<_> = evs
+		.iter()
+		.filter_map(|e| match e {
+			JobEvent::Started { stage, .. } => stage.clone(),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(stages, ["start", "sync_in", "run", "sync_out"]);
+	assert_eq!(output(&evs, Stream::Stdout), "hi there\n");
+	assert_eq!(
+		read(&n.root, "made.txt"),
+		"made\n",
+		"sync_out results come back as artefacts"
+	);
+	let lines: Vec<String> = fs::read_to_string(&*log).unwrap().lines().map(String::from).collect();
+	assert!(
+		lines[0].starts_with("start sc-") && lines[0].len() == "start sc-".len() + 16,
+		"{lines:?}"
+	);
+	// `{cmd}` goes in raw, so the stage's own shell reads its quotes.
+	assert_eq!(
+		lines[1..],
+		[
+			format!("sync_in {}", n.ws().display()),
+			"run sub echo hi there".into(),
+			"sync_out".into()
+		]
+	);
+
+	n.exec.stop_idle_runners().await;
+	assert_eq!(fs::read_to_string(&*log).unwrap().lines().last(), Some("stop"));
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	assert!(
+		!evs.iter()
+			.any(|e| matches!(e, JobEvent::Started { stage: Some(s), .. } if s == "start")),
+		"probe passes"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_and_no_free_slot() {
+	let n = net(cfg("alpha", 0), cfg("beta", 1));
+	let (first, _rx) = n.start(n.req("sleep 1.5"));
+	eventually("the first job to run", || {
+		n.exec.running().iter().any(|j| j.state == "running")
+	})
+	.await;
+	let mut queued = n.req("echo second");
+	queued.queue_s = Some(20);
+	let (r, evs) = n.run(n.req("echo refused")).await;
+	assert!(r.unwrap_err().to_string().contains("no free slot"));
+	assert!(evs.iter().any(|e| matches!(e, JobEvent::Failed { .. })));
+	let (r, evs) = n.run(queued).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "second\n");
+	first.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exclusive_capability_runs_one_job_at_a_time() {
+	let mut beta = cfg("beta", 2);
+	beta.capabilities.push(CapabilityConfig {
+		id: "dev/thing".into(),
+		exclusive: true,
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let lock = n.home.path().join("lock");
+	let script = format!("mkdir {0} || exit 9; sleep 0.5; rmdir {0}", lock.display());
+	let mut jobs = Vec::new();
+	for i in 0..2 {
+		let root = n.home.path().join(format!("p{i}"));
+		fs::create_dir_all(&root).unwrap();
+		let mut req = n.req(&script);
+		req.root = root.to_string_lossy().into();
+		req.cwd = req.root.clone();
+		req.needs = vec!["dev/thing".into()];
+		jobs.push(n.start(req));
+	}
+	for (h, mut rx) in jobs {
+		let mut evs = Vec::new();
+		while let Some(e) = rx.recv().await {
+			evs.push(e);
+		}
+		h.await.unwrap().unwrap();
+		assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_the_whole_process_group() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let (h, mut rx) = n.start(n.req("sleep 30 & echo $!; wait"));
+	let (job, pid) = job_and_pid(&mut rx).await;
+	assert!(alive(pid));
+	assert!(n.origin.cancel(job));
+	let err = h.await.unwrap().unwrap_err();
+	assert!(err.to_string().contains("cancelled"), "{err}");
+	eventually("the background child to die", || !alive(pid)).await;
+	eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orphaned_job_is_killed() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let (h, mut rx) = n.start(n.req("sleep 30 & echo $!; wait"));
+	let (_, pid) = job_and_pid(&mut rx).await;
+	n.beta_sees_alpha.store(false, Ordering::SeqCst);
+	eventually("the orphan to die", || !alive(pid)).await;
+	eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
+	assert!(n.ws().exists(), "the workspace stays");
+	h.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_inputs_runs_in_scratch_and_brings_everything_back() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, "big.bin", "not sent");
+	let dl = n.root.join("dl");
+	fs::create_dir_all(&dl).unwrap();
+	let mut req = n.req("ls; echo data > out.bin; mkdir d; echo x > d/y");
+	req.cwd = dl.to_string_lossy().into();
+	req.no_inputs = true;
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "", "the scratch folder starts empty");
+	assert_eq!(synced_files(&evs), 0);
+	assert_eq!(read(&dl, "out.bin"), "data\n");
+	assert_eq!(read(&dl, "d/y"), "x\n");
+	let base = n.beta.workspaces().join("alpha");
+	assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "scratch removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let many = n.root.join("many");
+	fs::create_dir_all(&many).unwrap();
+	for i in 0..30_000 {
+		fs::write(many.join(format!("entry-{i:05}.txt")), "").unwrap();
+	}
+	let (r, evs) = n.run(n.req("ls many | wc -l")).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout).trim(), "30000");
+	assert_eq!(synced_files(&evs), 30_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_remote_stashes_on_the_executor() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let dl = n.root.join("dl");
+	fs::create_dir_all(&dl).unwrap();
+	let mut req = n.req("echo data > out.bin");
+	req.cwd = dl.to_string_lossy().into();
+	req.no_inputs = true;
+	req.keep_remote = true;
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	let job = evs
+		.iter()
+		.find_map(|e| match e {
+			JobEvent::Placed { job, .. } => Some(*job),
+			_ => None,
+		})
+		.unwrap();
+	let entry = n.origin.take_kept(job).expect("kept entry");
+	assert_eq!(
+		(entry.holder.as_str(), entry.files, entry.size, entry.name.as_str()),
+		("beta", 1, 5, "out.bin")
+	);
+	assert_eq!(entry.source, [dl.to_string_lossy()]);
+	assert!(!dl.join("out.bin").exists());
+	let item = n.beta.stash_dir().join("alpha").join(&entry.id);
+	assert_eq!(read(&item, "files/out.bin"), "data\n");
+	let meta: serde_json::Value = serde_json::from_str(&read(&item, "meta.json")).unwrap();
+	assert_eq!(meta["entry"]["id"], entry.id.as_str());
+	assert_eq!(meta["files"][0]["path"], "out.bin");
+	assert_eq!(
+		fs::read_dir(n.beta.workspaces().join("alpha")).unwrap().count(),
+		0,
+		"scratch removed"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_refuses_what_it_cannot_run() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, _rx) = lone_executor(home.path());
+	let s = spec(vec![]);
+	assert!(e.check("alpha", &s, &[]).is_ok());
+	let stale = JobSpec {
+		ts_ms: now_ms() - 5 * 60 * 1000 - 1000,
+		..s.clone()
+	};
+	assert!(e.check("alpha", &stale, &[]).unwrap_err().contains("stale"));
+	let gpu = JobSpec {
+		needs: vec!["gpu/nvidia".into()],
+		..s.clone()
+	};
+	assert!(e.check("alpha", &gpu, &[]).unwrap_err().contains("lacks gpu/nvidia"));
+	let huge = JobSpec {
+		mem_mb: Some(u64::MAX),
+		..s.clone()
+	};
+	assert!(e.check("alpha", &huge, &[]).unwrap_err().contains("memory"));
+	let nothing = JobSpec {
+		shell: None,
+		..s.clone()
+	};
+	assert!(e.check("alpha", &nothing, &[]).is_err());
+	assert_eq!(e.slots().max, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wakes_an_offline_node() {
+	let tmp = tempfile::tempdir().unwrap();
+	let mark = tmp.path().join("woken");
+	let m2 = mark.clone();
+	let mut alpha = cfg("alpha", 0);
+	alpha.peers.push(PeerConfig {
+		name: "beta".into(),
+		key: sc_proto::Identity::generate("beta").public(),
+		allow: vec![],
+		dial: None,
+		wake: Some(format!("touch {}", mark.display())),
+		addrs: vec![],
+	});
+	let mut n = net_with(
+		alpha,
+		cfg("beta", 2),
+		Arc::new(move |node: &str| node != "beta" || m2.exists()),
+	);
+	n.nodes[1].online = false;
+	let (r, evs) = n.run(n.req("echo woke")).await;
+	r.unwrap();
+	assert!(mark.exists());
+	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
+}

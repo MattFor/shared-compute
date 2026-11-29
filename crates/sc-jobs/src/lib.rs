@@ -1,0 +1,76 @@
+//! Jobs: where to run (placement), what to send (manifests), how to run (executor with runners, limits and
+//! workspaces) and what to bring back (artefacts).
+//!
+//! The daemon owns the mesh; this crate only sees job frames. Outgoing frames go into a [`FrameTx`] as
+//! `(destination node, frame)`; incoming frames are handed to [`Executor::deliver`] or [`Origin::deliver`].
+//! A frame addressed to this node's own name is looped back by the daemon.
+
+use sc_proto::JobFrame;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::mpsc;
+
+mod executor;
+pub mod fsx;
+pub mod manifest;
+mod origin;
+mod place;
+mod run;
+#[cfg(test)]
+mod tests;
+
+pub use executor::{Executor, SUBMIT_MAX_AGE_MS};
+pub use origin::{Origin, WAKE_WAIT};
+pub use place::{best_runner, place};
+pub use run::OUTPUT_CHUNK;
+
+/// Outgoing job frames: `(destination node, frame)`.
+pub type FrameTx = mpsc::Sender<(String, JobFrame)>;
+
+/// Whether a node is reachable now (the daemon answers from the mesh's routing table).
+pub type Reachable = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Stable workspace key for a root on an origin node (hex of SHA-256 of `origin` and the absolute root).
+pub fn workspace_key(origin: &str, root: &Path) -> String {
+	let mut h = Sha256::new();
+	h.update(origin.as_bytes());
+	h.update([0]);
+	h.update(root.as_os_str().as_encoded_bytes());
+	hex::encode(h.finalize())
+}
+
+/// `{name}` for runners: short, unique to the origin's workspace (or the job, without one), safe as a folder name.
+fn slug(origin: &str, workspace: &str, job: sc_proto::JobId) -> String {
+	let key = if workspace.is_empty() {
+		job.to_string()
+	} else {
+		workspace.to_string()
+	};
+	let h = Sha256::digest(format!("{origin}/{key}"));
+	format!("sc-{}", &hex::encode(h)[..16])
+}
+
+/// The command for `jobs` listings, cut to 80 characters.
+fn short_command(argv: &[String], shell: Option<&str>) -> String {
+	let full = shell.map_or_else(|| argv.join(" "), str::to_string);
+	let mut s: String = full.chars().take(80).collect();
+	if s.len() < full.len() {
+		s.push_str("...");
+	}
+	s
+}
+
+/// `outputs` globs, `*` stopping at `/` (`**` crosses folders).
+fn outputs_globs(globs: &[String]) -> anyhow::Result<globset::GlobSet> {
+	let mut b = globset::GlobSetBuilder::new();
+	for g in globs {
+		b.add(globset::GlobBuilder::new(g).literal_separator(true).build()?);
+	}
+	Ok(b.build()?)
+}
+
+/// A lock that survives a panic in another holder.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}

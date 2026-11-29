@@ -1,0 +1,27 @@
+[package]
+name = "sc-mcp"
+description = "shared-compute MCP server over stdio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-proto.workspace = true
+sc-config.workspace = true
+sc-client.workspace = true
+sc-agents.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

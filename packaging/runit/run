@@ -1,0 +1,11 @@
+#!/bin/sh
+# runit user service for the shared-compute daemon, in the foreground.
+# Install: copy this folder to the user's service directory ($SVDIR/shared-compute/), under a runsvdir running as
+# that user with HOME set.
+exec 2>&1
+bin=$HOME/.local/bin/shared-compute
+# A daemon the CLI started already holds the lock: wait instead of failing every second.
+if SHARED_COMPUTE_NO_AUTOSTART=1 "$bin" status >/dev/null 2>&1; then
+    exec sleep 60
+fi
+exec "$bin" daemon --foreground

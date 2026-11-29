@@ -1,0 +1,195 @@
+//! Job frames: everything between the node that asks for a job and the node that runs it.
+
+use crate::ids::JobId;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// One step of a job conversation, carried in an envelope of kind `JOB`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobFrame {
+	/// Job.
+	pub job: JobId,
+	/// Per-sender sequence number within the job (ordering and duplicate detection).
+	pub seq: u32,
+	/// What happens.
+	pub msg: JobMsg,
+}
+
+/// Job conversation steps. "origin" asked for the job, "executor" runs it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum JobMsg {
+	/// origin -> executor: run this.
+	Submit(JobSpec),
+	/// origin -> executor: more of the manifest, after a `Submit` with `manifest_parts`, in order.
+	ManifestPart {
+		/// Entries.
+		files: Vec<FileEntry>,
+	},
+	/// executor -> origin: accepted; `cached_files` are already in its workspace.
+	Accepted {
+		/// Files the executor already has.
+		cached_files: u64,
+	},
+	/// executor -> origin: refused (policy, no slot, unmet needs, stale submit).
+	Rejected {
+		/// Why.
+		reason: String,
+	},
+	/// executor -> origin: send these files (paths relative to the root).
+	Need {
+		/// Paths.
+		paths: Vec<String>,
+	},
+	/// Either way: a chunk of a file (inputs before `Started`, artefacts after `Artefacts`).
+	Blob {
+		/// Path relative to the root.
+		path: String,
+		/// Byte offset of `data`.
+		offset: u64,
+		/// The chunk (at most `BLOB_CHUNK` bytes).
+		#[serde(with = "serde_bytes")]
+		data: Vec<u8>,
+		/// Last chunk of this file.
+		last: bool,
+	},
+	/// origin -> executor: every needed file has been sent.
+	InputsDone,
+	/// executor -> origin: the command is running.
+	Started {
+		/// Runner capability id, when the job runs through one.
+		runner: Option<String>,
+		/// Runner stage running now (`start`, `sync_in`, `run`, `sync_out`).
+		stage: Option<String>,
+	},
+	/// executor -> origin: output.
+	Output {
+		/// Which stream.
+		stream: Stream,
+		/// Bytes as written.
+		#[serde(with = "serde_bytes")]
+		data: Vec<u8>,
+	},
+	/// executor -> origin: the command ended.
+	Exited {
+		/// Exit code, if it exited.
+		code: Option<i32>,
+		/// Signal, if it was killed.
+		signal: Option<i32>,
+		/// Run time.
+		ms: u64,
+	},
+	/// executor -> origin: these files follow as `Blob`s.
+	Artefacts {
+		/// Entries (hash and size let the origin check what arrived).
+		files: Vec<FileEntry>,
+	},
+	/// executor -> origin: the artefacts stay here as a stashed item (`keep_remote`).
+	Kept {
+		/// The item, as the origin should record it.
+		entry: crate::StashEntry,
+	},
+	/// executor -> origin: waiting for a slot (`queue_s`), position in the queue.
+	Queued {
+		/// Jobs ahead.
+		ahead: u32,
+	},
+	/// executor -> origin: nothing more will come.
+	Done,
+	/// origin -> executor: stop now.
+	Cancel,
+	/// Either way: something failed; the job is over.
+	Error {
+		/// What and where (`sync_in: exit 1`, `no space left`, ...).
+		reason: String,
+	},
+}
+
+/// Output stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+	/// Standard output.
+	Stdout,
+	/// Standard error.
+	Stderr,
+}
+
+/// What to run and with which files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobSpec {
+	/// Run these words directly (first is the program). Ignored when `shell` is set.
+	pub argv: Vec<String>,
+	/// Run this text with `sh -c`.
+	pub shell: Option<String>,
+	/// Requirements (`Requirement` syntax).
+	pub needs: Vec<String>,
+	/// Extra environment variables (nothing else from the origin is passed).
+	pub env: BTreeMap<String, String>,
+	/// Stable workspace key from the origin (hash of origin node and absolute root).
+	pub workspace: String,
+	/// Working directory relative to the root (`/`-separated, empty for the root).
+	pub cwd: String,
+	/// Every file under the root that is not ignored (only the first part when `manifest_parts` is set).
+	pub manifest: Vec<FileEntry>,
+	/// The manifest goes on in this many `ManifestPart`s (0: `manifest` is all of it).
+	pub manifest_parts: u32,
+	/// Globs (relative to the root) sent back even when ignored.
+	pub outputs: Vec<String>,
+	/// Send back changed or new non-ignored files.
+	pub return_changed: bool,
+	/// Hard time limit.
+	pub timeout_s: Option<u64>,
+	/// Memory the job expects to need; the executor refuses when it has less available.
+	pub mem_mb: Option<u64>,
+	/// Disk the job expects to need beyond its inputs; the executor refuses when it has less free.
+	pub disk_mb: Option<u64>,
+	/// Run in an empty scratch folder: no manifest, nothing synced in (downloads, generators).
+	pub no_inputs: bool,
+	/// Keep the artefacts on the executor as a stashed item for the origin instead of sending them back.
+	pub keep_remote: bool,
+	/// Wait up to this long for a free slot instead of being rejected.
+	pub queue_s: Option<u64>,
+	/// When the origin made this request (freshness check).
+	pub ts_ms: u64,
+}
+
+/// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.
+pub const FRAME_ROOM: usize = crate::MAX_FRAME - (64 << 10);
+/// A file list too big for one frame travels in parts of at most this many bytes of CBOR each.
+pub const LIST_PART_BYTES: usize = 512 << 10;
+/// Most parts a receiver takes after the first frame (some 200,000 files).
+pub const MAX_LIST_PARTS: u32 = 32;
+
+/// `files` cut, in order, into runs of at most `LIST_PART_BYTES` of CBOR each (one run, maybe empty, at least).
+pub fn split_list(files: Vec<FileEntry>) -> Vec<Vec<FileEntry>> {
+	let (mut parts, mut cur, mut bytes) = (Vec::new(), Vec::new(), 0);
+	for f in files {
+		let n = crate::codec::to_cbor(&f).map_or(LIST_PART_BYTES, |b| b.len());
+		if bytes + n > LIST_PART_BYTES && !cur.is_empty() {
+			parts.push(std::mem::take(&mut cur));
+			bytes = 0;
+		}
+		bytes += n;
+		cur.push(f);
+	}
+	parts.push(cur);
+	parts
+}
+
+/// A file in a manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileEntry {
+	/// Path relative to the root, `/`-separated.
+	pub path: String,
+	/// SHA-256 of the contents (zero for symlinks).
+	#[serde(with = "serde_bytes")]
+	pub hash: Vec<u8>,
+	/// Size in bytes.
+	pub size: u64,
+	/// Unix mode bits (permissions only).
+	pub mode: u32,
+	/// Symlink target, for a symlink.
+	pub link: Option<String>,
+}

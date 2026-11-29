@@ -1,0 +1,578 @@
+//! The local API: newline-delimited JSON over the daemon's unix socket. One `ApiRequest` per line from the
+//! client; one or more `ApiResponse` lines back (streams end with `End` or `Error`).
+
+use crate::body::{ChatTarget, NodeInfo, SessionAddr, SessionInfo};
+use crate::ids::{JobId, MsgId};
+use crate::job::Stream;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A request to the local daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ApiRequest {
+	/// This node: name, key, links, slots, paths.
+	Status,
+	/// Every known node with its latest info.
+	Nodes,
+	/// Live sessions (`all`: every node, else this one).
+	Sessions {
+		/// Every node.
+		#[serde(default)]
+		all: bool,
+	},
+	/// Nodes ranked for these requirements (no job is run).
+	Caps {
+		/// Requirements.
+		#[serde(default)]
+		needs: Vec<String>,
+	},
+	/// Send a chat message.
+	Send {
+		/// Who it is for.
+		target: ChatTarget,
+		/// The text.
+		text: String,
+		/// Sending session.
+		#[serde(default)]
+		from_session: Option<SessionAddr>,
+		/// The message this answers.
+		#[serde(default)]
+		reply_to: Option<MsgId>,
+		/// Absolute paths of files to send with it.
+		#[serde(default)]
+		attachments: Vec<String>,
+	},
+	/// Send files to another node without a message; they land in its received folder. Answers `StashEvent`s,
+	/// then `Pushed`.
+	Push {
+		/// Node.
+		node: String,
+		/// Absolute paths.
+		paths: Vec<String>,
+	},
+	/// Messages for a session (or for this node when `session` is None).
+	Inbox {
+		/// Which session.
+		#[serde(default)]
+		session: Option<SessionAddr>,
+		/// Mark them read.
+		#[serde(default)]
+		ack: bool,
+		/// Wait up to this long for a message when there is none.
+		#[serde(default)]
+		wait_s: Option<u64>,
+	},
+	/// Announce a session (hooks, `whoami`).
+	Register {
+		/// The session.
+		session: SessionInfo,
+	},
+	/// Run a job; answers with a stream of `JobEvent`s.
+	Run(RunRequest),
+	/// Recent and running jobs.
+	Jobs,
+	/// Cancel a job.
+	Cancel {
+		/// Job.
+		job: JobId,
+	},
+	/// Turn this connection into a raw mesh link after `Ok` (used by `shared-compute link`).
+	AttachLink {
+		/// The peer name the transport claims.
+		claimed: String,
+	},
+	/// Re-read the config (peers, capabilities, policy) without restarting.
+	Reload,
+	/// Dial a peer again after an authentication failure stopped it.
+	Retry {
+		/// Peer name.
+		peer: String,
+	},
+	/// Move files to a node with free space; answers with `StashEvent`s then `Stash`.
+	StashPut {
+		/// Absolute paths (files or folders).
+		paths: Vec<String>,
+		/// Holder; default: the eligible node with the most free space.
+		#[serde(default)]
+		on: Option<String>,
+		/// Delete the local copy once the holder has verified every hash.
+		#[serde(default)]
+		remove_local: bool,
+	},
+	/// Bring a stashed item back (to its original place unless `to` is given).
+	StashGet {
+		/// Item id or unique prefix.
+		id: String,
+		/// Absolute destination folder.
+		#[serde(default)]
+		to: Option<String>,
+		/// Delete it from the holder after it arrived intact.
+		#[serde(default)]
+		delete_remote: bool,
+	},
+	/// This node's stashed items.
+	StashList,
+	/// Listen on `listen` here and carry each connection to `target` on `node`; answers `Ok`, then the
+	/// stream stays open as long as the forward runs (closing it stops the forward).
+	Forward {
+		/// Node at the far end.
+		node: String,
+		/// `host:port` as seen from that node.
+		target: String,
+		/// Local `host:port` to listen on (default `127.0.0.1` and the target's port).
+		#[serde(default)]
+		listen: Option<String>,
+	},
+	/// Delete a stashed item from its holder (the local record goes too).
+	StashRm {
+		/// Item id or unique prefix.
+		id: String,
+	},
+	/// Show a notice to the person: on the node where they are (`route` `active`, the default), on every node
+	/// that shows notices (`all`), or on one node by name. Answers `Notified`.
+	Notify {
+		/// The notice (`from_node` and `ts_ms` are filled in by the daemon).
+		notice: crate::Notice,
+		/// `active`, `all` or a node name.
+		#[serde(default)]
+		route: Option<String>,
+	},
+	/// A person just typed a prompt in this session (hooks): marks this node active, or the node the session's
+	/// ssh connection comes from (`client_ip`, matched against peers' `addrs`).
+	Touch {
+		/// Address the session's ssh connection comes from, if any.
+		#[serde(default)]
+		client_ip: Option<String>,
+	},
+	/// Where a notice would go now, and why (for `doctor` and tests).
+	Presence,
+	/// Recent chat traffic seen by this node (sent from here or delivered here), newest last, for dashboards
+	/// that draw who talks to whom across machines.
+	Traffic {
+		/// Only events at or after this time.
+		#[serde(default)]
+		since_ms: Option<u64>,
+		/// At most this many (newest kept).
+		#[serde(default)]
+		limit: Option<u32>,
+	},
+	/// Stop the daemon.
+	Shutdown,
+}
+
+/// An answer from the local daemon.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApiResponse {
+	/// Done.
+	Ok,
+	/// A job's artefacts stayed on the executor as this stashed item.
+	Kept {
+		/// Item.
+		entry: crate::StashEntry,
+	},
+	/// Failed.
+	Error {
+		/// What went wrong.
+		message: String,
+	},
+	/// `Status`.
+	Status(StatusInfo),
+	/// `Nodes`.
+	Nodes {
+		/// Nodes.
+		nodes: Vec<NodeStatus>,
+	},
+	/// `Sessions`.
+	Sessions {
+		/// Sessions.
+		sessions: Vec<SessionInfo>,
+	},
+	/// `Inbox`.
+	Messages {
+		/// Messages, oldest first.
+		messages: Vec<InboxItem>,
+	},
+	/// `Caps`.
+	Placement {
+		/// Candidates, best first.
+		candidates: Vec<Candidate>,
+	},
+	/// `Send`: the message id.
+	Sent {
+		/// Id.
+		id: MsgId,
+	},
+	/// One event of a running job.
+	Job(JobEvent),
+	/// `Jobs`.
+	JobList {
+		/// Jobs.
+		jobs: Vec<JobSummary>,
+	},
+	/// `Notify`: where it went (`fallback` when no node was active and the fallback command ran here).
+	Notified {
+		/// Node names, or `fallback`.
+		shown_on: Vec<String>,
+	},
+	/// `Presence`: every node's presence and the node a notice would go to.
+	PresenceReport {
+		/// `(node, presence, online)`.
+		nodes: Vec<(String, crate::Presence, bool)>,
+		/// The active node, if any.
+		active: Option<String>,
+	},
+	/// `Push`: where the files are on the receiving node.
+	Pushed {
+		/// Node.
+		node: String,
+		/// Folder on that node.
+		dir: String,
+		/// Files.
+		files: u64,
+	},
+	/// `Traffic`.
+	Traffic {
+		/// Events, oldest first.
+		events: Vec<TrafficEvent>,
+	},
+	/// One event of a stash operation.
+	StashEvent(StashEvent),
+	/// `StashList`, or the item a `StashPut` made.
+	Stash {
+		/// Items.
+		entries: Vec<crate::StashEntry>,
+	},
+	/// End of a stream.
+	End,
+}
+
+/// One event of a stash operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum StashEvent {
+	/// Holder chosen.
+	Placed {
+		/// Node.
+		node: String,
+		/// Bytes to move.
+		bytes: u64,
+	},
+	/// Progress.
+	Progress {
+		/// Bytes moved.
+		done: u64,
+		/// Bytes in all.
+		total: u64,
+	},
+	/// The holder verified every file.
+	Stored {
+		/// Item id.
+		id: String,
+	},
+	/// The local copy was deleted.
+	LocalRemoved {
+		/// Bytes freed.
+		bytes: u64,
+	},
+	/// Files are back and verified.
+	Fetched {
+		/// Where.
+		path: String,
+	},
+	/// Failed; nothing local was deleted.
+	Failed {
+		/// Why.
+		reason: String,
+	},
+}
+
+/// This node.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusInfo {
+	/// Name.
+	pub name: String,
+	/// Public key (`ed25519:...`).
+	pub key: String,
+	/// Software version.
+	pub software: String,
+	/// Live links.
+	pub links: Vec<LinkStatus>,
+	/// Configured peers that have no live link, and why.
+	pub down: Vec<LinkStatus>,
+	/// Jobs running here.
+	pub running_jobs: u32,
+	/// Messages waiting in the outbox.
+	pub outbox: u32,
+	/// Config, state and cache folders.
+	pub paths: BTreeMap<String, String>,
+	/// PATH used for probes and jobs.
+	pub path_env: String,
+}
+
+/// A link or a configured peer without one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkStatus {
+	/// Peer name.
+	pub peer: String,
+	/// `dialed` or `accepted`.
+	pub direction: String,
+	/// Since when (ms).
+	pub since_ms: u64,
+	/// Last error, when down.
+	pub error: Option<String>,
+	/// Dialing stopped after an authentication failure.
+	pub stopped: bool,
+}
+
+/// A node as this daemon sees it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeStatus {
+	/// Latest info.
+	pub info: NodeInfo,
+	/// Heard from within the offline window.
+	pub online: bool,
+	/// Hops away (0 = this node), when reachable.
+	pub hops: Option<u32>,
+	/// Last heard (ms).
+	pub last_seen_ms: u64,
+	/// What this node lets it do here (`message`, `jobs`, `introduce`).
+	pub allow: Vec<String>,
+	/// How this node reaches it, when known.
+	pub path: Option<crate::PathInfo>,
+}
+
+/// A message in an inbox.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboxItem {
+	/// Message id (reply with it).
+	pub id: MsgId,
+	/// Sending node.
+	pub from_node: String,
+	/// Sending session, if known.
+	pub from_session: Option<SessionAddr>,
+	/// Text.
+	pub text: String,
+	/// When it was written.
+	pub ts_ms: u64,
+	/// The message it answers.
+	pub reply_to: Option<MsgId>,
+	/// Whether it was already shown to this session.
+	pub read: bool,
+	/// Files that came with it.
+	#[serde(default)]
+	pub attachments: Vec<Attachment>,
+}
+
+/// A received file, on this machine.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Attachment {
+	/// File name.
+	pub name: String,
+	/// Absolute local path once it arrived and its hash matched; empty while still arriving or when it failed.
+	pub path: String,
+	/// Size in bytes.
+	pub size: u64,
+	/// Why it is missing, when it is.
+	pub error: Option<String>,
+}
+
+/// One chat message as seen by this node.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrafficEvent {
+	/// Message id.
+	pub id: MsgId,
+	/// When it was written.
+	pub ts_ms: u64,
+	/// `out` (sent from this node) or `in` (delivered to this node).
+	pub direction: String,
+	/// Sending node.
+	pub from_node: String,
+	/// Sending session, if known.
+	pub from_session: Option<SessionAddr>,
+	/// Who it was for.
+	pub target: ChatTarget,
+	/// Sessions it reached (from receipts for `out`, local matches for `in`).
+	pub delivered: Vec<SessionAddr>,
+	/// Sessions that have read it.
+	pub read: Vec<SessionAddr>,
+	/// First 120 characters of the text.
+	pub preview: String,
+	/// The message it answers.
+	pub reply_to: Option<MsgId>,
+}
+
+/// A placement candidate.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Candidate {
+	/// Node.
+	pub node: String,
+	/// Score (higher is better).
+	pub score: f64,
+	/// Runner capability the job would go through.
+	pub runner: Option<String>,
+	/// Why it scored as it did, or why it was excluded.
+	pub notes: Vec<String>,
+	/// False when excluded (shown with `notes` saying why).
+	pub eligible: bool,
+}
+
+/// What `shared-compute run` asks for.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunRequest {
+	/// Absolute root of the files to sync (default: the git top level of `cwd`, else `cwd`).
+	pub root: String,
+	/// Absolute working directory (inside `root`).
+	pub cwd: String,
+	/// Command words.
+	pub argv: Vec<String>,
+	/// Or shell text.
+	pub shell: Option<String>,
+	/// Requirements.
+	pub needs: Vec<String>,
+	/// Extra environment.
+	pub env: BTreeMap<String, String>,
+	/// Globs to bring back even when ignored.
+	pub outputs: Vec<String>,
+	/// Bring back changed or new non-ignored files (default true in the CLI).
+	pub return_changed: bool,
+	/// Run on this node only.
+	pub on: Option<String>,
+	/// Hard time limit.
+	pub timeout_s: Option<u64>,
+	/// Memory the job needs (placement and the executor check available memory).
+	pub mem_mb: Option<u64>,
+	/// Disk the job needs beyond its inputs.
+	pub disk_mb: Option<u64>,
+	/// Run in an empty scratch folder (nothing synced in).
+	pub no_inputs: bool,
+	/// Keep results on the executor as a stashed item.
+	pub keep_remote: bool,
+	/// Wait up to this long for a free slot.
+	pub queue_s: Option<u64>,
+	/// Only show where it would run.
+	pub dry_run: bool,
+}
+
+/// One event of a job, as the client sees it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum JobEvent {
+	/// Placement chose a node.
+	Placed {
+		/// Job id.
+		job: JobId,
+		/// Node.
+		node: String,
+		/// Score.
+		score: f64,
+		/// Runner capability, if any.
+		runner: Option<String>,
+	},
+	/// Sending inputs.
+	Syncing {
+		/// Files to send.
+		files: u64,
+		/// Bytes to send.
+		bytes: u64,
+	},
+	/// Started (or a runner stage started).
+	Started {
+		/// Node.
+		node: String,
+		/// Runner stage.
+		stage: Option<String>,
+	},
+	/// Output.
+	Output {
+		/// Stream.
+		stream: Stream,
+		/// Bytes, base64.
+		data_b64: String,
+	},
+	/// Ended.
+	Exited {
+		/// Exit code.
+		code: Option<i32>,
+		/// Signal.
+		signal: Option<i32>,
+		/// Run time.
+		ms: u64,
+	},
+	/// A file came back.
+	Artefact {
+		/// Path relative to the root.
+		path: String,
+		/// Size.
+		size: u64,
+	},
+	/// A file did not come back, and why.
+	Skipped {
+		/// Path.
+		path: String,
+		/// Why.
+		reason: String,
+	},
+	/// Waiting for a free slot on the executor.
+	Queued {
+		/// Jobs ahead.
+		ahead: u32,
+	},
+	/// The results stayed on the executor as this stashed item (`keep_remote`).
+	Kept {
+		/// Item.
+		entry: crate::StashEntry,
+	},
+	/// The job failed outside the command (placement, sync, link loss, rejection).
+	Failed {
+		/// Why.
+		reason: String,
+	},
+}
+
+/// A job in `Jobs`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobSummary {
+	/// Id.
+	pub job: String,
+	/// Node that asked.
+	pub origin: String,
+	/// Node that runs it.
+	pub executor: String,
+	/// Command, shortened.
+	pub command: String,
+	/// `running`, `exited`, `failed`, `cancelled`.
+	pub state: String,
+	/// Exit code.
+	pub code: Option<i32>,
+	/// Start (ms).
+	pub started_ms: u64,
+	/// Run time so far.
+	pub ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn requests_are_tagged_json() {
+		let r: ApiRequest = serde_json::from_str(r#"{"op":"sessions","all":true}"#).unwrap();
+		assert!(matches!(r, ApiRequest::Sessions { all: true }));
+		let r: ApiRequest = serde_json::from_str(r#"{"op":"status"}"#).unwrap();
+		assert!(matches!(r, ApiRequest::Status));
+		let s = serde_json::to_string(&ApiResponse::Job(JobEvent::Failed { reason: "x".into() })).unwrap();
+		assert!(
+			s.contains(r#""type":"job""#) && s.contains(r#""event":"failed""#),
+			"{s}"
+		);
+	}
+}

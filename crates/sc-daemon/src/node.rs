@@ -1,0 +1,765 @@
+//! The node's shared state, what it publishes to the mesh, and what it does with deliveries.
+
+use crate::notice;
+use anyhow::{Result, bail};
+use sc_caps::Prober;
+use sc_config::{Config, DialSpec, Paths, PeerConfig, Permission};
+use sc_jobs::{Executor, Origin};
+use sc_mesh::{Delivery, Mesh, MeshEvent};
+use sc_proto::api::{Attachment, InboxItem, NodeStatus, StatusInfo, TrafficEvent};
+use sc_proto::codec::{from_cbor, to_cbor};
+use sc_proto::{
+	AttachmentRef, Capability, Chat, ChatReceipt, Dest, Heartbeat, JobFrame, JobMsg, MsgId, NodeInfo, PROTO, PathInfo,
+	PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, StashFrame, StashMsg,
+	TunnelFrame, TunnelMsg, kind, now_ms,
+};
+use sc_stash::Stash;
+use sc_store::{InboxRecord, Store};
+use sc_tunnel::Tunnels;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc, watch};
+use tracing::{debug, info, warn};
+
+/// Chat messages kept for `Traffic`.
+const TRAFFIC_KEEP: usize = 1000;
+/// Sessions or reads one traffic event lists at most (receipts come from other nodes).
+const TRAFFIC_LIST_MAX: usize = 256;
+/// A registered session without a refresh is forgotten after this long.
+const SESSION_KEEP: Duration = Duration::from_secs(600);
+const SESSIONS_EVERY: Duration = Duration::from_secs(10);
+const PROBE_EVERY: Duration = Duration::from_secs(300);
+const DESKTOP_RETRY: Duration = Duration::from_secs(60);
+const PATHS_EVERY: Duration = Duration::from_secs(60);
+
+/// Everything the daemon's tasks share.
+pub(crate) struct Node {
+	pub paths: Paths,
+	pub me: String,
+	pub key: PublicKey,
+	pub cfg: RwLock<Arc<Config>>,
+	/// The config jobs, stash and tunnels started with (they keep it until a restart).
+	pub engines: Arc<Config>,
+	pub path_env: String,
+	pub store: Arc<Store>,
+	pub mesh: Mesh,
+	pub executor: Executor,
+	pub origin: Origin,
+	pub stash: Arc<Stash>,
+	pub tunnels: Tunnels,
+	/// Locked only on blocking threads: `presence()` may run a command for up to a second.
+	pub prober: Arc<Mutex<Prober>>,
+	pub caps: Mutex<Vec<Capability>>,
+	pub desktop: Mutex<BTreeMap<String, String>>,
+	pub sessions: Mutex<Sessions>,
+	/// Local time of the latest prompt typed at each node (this one, or one an ssh session came from).
+	pub touches: Mutex<HashMap<String, u64>>,
+	pub traffic: Mutex<VecDeque<TrafficEvent>>,
+	/// How each peer is reached (`kind`, `via`, `metered`), classified here.
+	pub hints: Mutex<BTreeMap<String, PathInfo>>,
+	/// Bumped whenever an inbox may have changed (a message or a drop arrived).
+	pub inbox_seq: Arc<watch::Sender<u64>>,
+	pub info: watch::Sender<NodeInfo>,
+	pub heartbeat: watch::Sender<Heartbeat>,
+	pub republish: Notify,
+	pub reprobe: Notify,
+	pub shutdown: watch::Sender<bool>,
+	pub stash_q: mpsc::Sender<(String, StashFrame)>,
+}
+
+/// Sessions found by the adapters and sessions announced by hooks.
+#[derive(Default)]
+pub(crate) struct Sessions {
+	found: Vec<SessionInfo>,
+	registered: HashMap<(String, String), (SessionInfo, Instant)>,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pid_alive(pid: u32) -> bool {
+	std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn addr_of(s: &SessionInfo) -> SessionAddr {
+	SessionAddr {
+		node: s.node.clone(),
+		agent: s.agent.clone(),
+		id: s.id.clone(),
+	}
+}
+
+/// The address a peer is reached at: its first `addrs` entry, else an IP in its ssh or tcp dial line.
+fn peer_addr(p: &PeerConfig) -> Option<String> {
+	if let Some(a) = p.addrs.first() {
+		return Some(a.clone());
+	}
+	let line = match p.dial.as_ref()? {
+		DialSpec::Ssh(s) | DialSpec::Tcp(s) => s,
+		_ => return None,
+	};
+	line.split_whitespace().find_map(|w| {
+		let host = w.rsplit('@').next()?;
+		let ip = host
+			.parse::<std::net::IpAddr>()
+			.or_else(|_| host.parse::<std::net::SocketAddr>().map(|s| s.ip()));
+		ip.ok().map(|ip| ip.to_string())
+	})
+}
+
+/// A single file name from the wire: no folders, nothing that walks up.
+fn plain_name(s: &str) -> bool {
+	!s.is_empty() && s.len() <= 255 && s != "." && s != ".." && !s.contains(['/', '\0'])
+}
+
+impl Node {
+	pub fn cfg(&self) -> Arc<Config> {
+		self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+	}
+
+	pub fn caps(&self) -> Vec<Capability> {
+		lock(&self.caps).clone()
+	}
+
+	/// The mesh's nodes with the path facts known here laid over its measured ones.
+	pub fn nodes(&self) -> Vec<NodeStatus> {
+		let hints = self.path_hints();
+		let mut nodes = self.mesh.nodes();
+		for n in nodes.iter_mut().filter(|n| n.info.name != self.me) {
+			if let Some(h) = hints.get(&n.info.name) {
+				let p = n.path.get_or_insert_with(PathInfo::default);
+				(p.kind, p.via, p.metered) = (h.kind.clone(), h.via.clone(), h.metered);
+			}
+		}
+		nodes
+	}
+
+	/// How each node is reached: the paths classified here, metered when either end is (this node's uplink or
+	/// the local interface towards the peer, or the far node's uplink from its heartbeat).
+	pub fn path_hints(&self) -> BTreeMap<String, PathInfo> {
+		let own = self.heartbeat.borrow().net.metered;
+		let mut hints = lock(&self.hints).clone();
+		for (name, net) in self.mesh.net_info() {
+			if own || net.metered {
+				hints.entry(name).or_default().metered = true;
+			}
+		}
+		hints
+	}
+
+	/// Classify how each peer is reached every minute and hand it to the mesh.
+	pub async fn paths_loop(self: Arc<Self>) {
+		loop {
+			let mut hints = BTreeMap::new();
+			for p in &self.cfg().peers {
+				if let Some(addr) = peer_addr(p) {
+					hints.insert(p.name.clone(), sc_caps::classify_path(&addr, None).await);
+				}
+			}
+			*lock(&self.hints) = hints;
+			self.mesh.set_path_hints(self.path_hints());
+			tokio::time::sleep(PATHS_EVERY).await;
+		}
+	}
+
+	/// Live sessions here, sorted by agent and id (a stable order keeps gossip quiet).
+	pub fn sessions(&self) -> Vec<SessionInfo> {
+		let s = lock(&self.sessions);
+		let mut all: BTreeMap<(String, String), SessionInfo> = BTreeMap::new();
+		for x in &s.found {
+			all.insert((x.agent.clone(), x.id.clone()), x.clone());
+		}
+		for (k, (x, _)) in &s.registered {
+			let name = x.name.clone().or_else(|| all.get(k).and_then(|f| f.name.clone()));
+			all.insert(k.clone(), SessionInfo { name, ..x.clone() });
+		}
+		all.into_values()
+			.map(|mut x| {
+				x.node = self.me.clone();
+				x
+			})
+			.collect()
+	}
+
+	fn set_found(&self, found: Vec<SessionInfo>) {
+		let mut s = lock(&self.sessions);
+		s.found = found;
+		s.registered
+			.retain(|_, (x, at)| at.elapsed() < SESSION_KEEP && x.pid.is_none_or(pid_alive));
+	}
+
+	/// A hook or `whoami` announced a session.
+	pub fn register(&self, mut s: SessionInfo) -> Result<()> {
+		let short = |v: &str, max: usize| !v.is_empty() && v.len() <= max && !v.chars().any(char::is_control);
+		if !short(&s.agent, 64) || !short(&s.id, 256) {
+			bail!("a session needs an agent name and an id")
+		}
+		if s.cwd.len() > 4096 || s.name.as_ref().is_some_and(|n| n.len() > 256) {
+			bail!("session name or folder too long")
+		}
+		s.node = self.me.clone();
+		s.last_seen_ms = now_ms();
+		lock(&self.sessions)
+			.registered
+			.insert((s.agent.clone(), s.id.clone()), (s, Instant::now()));
+		self.republish.notify_one();
+		Ok(())
+	}
+
+	/// Sessions here, or on every online node too.
+	pub fn all_sessions(&self, all: bool) -> Vec<SessionInfo> {
+		let mut out = self.sessions();
+		if all {
+			for n in self.nodes().into_iter().filter(|n| n.online && n.info.name != self.me) {
+				let name = n.info.name;
+				out.extend(n.info.sessions.into_iter().map(|mut s| {
+					s.node = name.clone();
+					s
+				}));
+			}
+		}
+		out
+	}
+
+	pub fn status(&self) -> StatusInfo {
+		let (links, down) = self.mesh.links();
+		let paths = [
+			("config", &self.paths.config_dir),
+			("state", &self.paths.state_dir),
+			("cache", &self.paths.cache_dir),
+		]
+		.into_iter()
+		.map(|(k, v)| (k.to_string(), v.display().to_string()))
+		.collect();
+		StatusInfo {
+			name: self.me.clone(),
+			key: self.key.to_string(),
+			software: SOFTWARE.into(),
+			links,
+			down,
+			running_jobs: self.executor.running().len() as u32,
+			outbox: self.store.outbox_len() as u32,
+			paths,
+			path_env: self.path_env.clone(),
+		}
+	}
+
+	/// This node's `NodeInfo` as it is now (the mesh fills in name, key, links, seq).
+	fn build_info(&self) -> NodeInfo {
+		let cfg = self.cfg();
+		let (os, arch) = sc_caps::os_arch();
+		let allowed = |p: Permission, on: bool| -> Vec<String> {
+			if !on {
+				return Vec::new();
+			}
+			let mut v: Vec<String> = cfg.peers.iter().filter(|x| x.may(p)).map(|x| x.name.clone()).collect();
+			if cfg.policy.introduced_allow.contains(&p) {
+				v.push("*".into());
+			}
+			v
+		};
+		NodeInfo {
+			software: SOFTWARE.into(),
+			proto: PROTO,
+			os,
+			arch,
+			hostname: sc_caps::hostname(),
+			caps: self.caps(),
+			load: self.heartbeat.borrow().load.clone(),
+			slots: self.executor.slots(),
+			peers: cfg
+				.peers
+				.iter()
+				.map(|p| PeerRef {
+					name: p.name.clone(),
+					key: p.key.0.to_vec(),
+				})
+				.collect(),
+			accepts_jobs_from: allowed(Permission::Jobs, self.engines.jobs.max_jobs > 0),
+			auto_place: cfg.jobs.auto_place,
+			stash_from: allowed(Permission::Store, self.engines.stash.max_gb > 0),
+			stash_max_mb: self.engines.stash.max_gb.saturating_mul(1024),
+			stash_used_mb: self.stash.used_mb(),
+			sessions: self.sessions(),
+			..Default::default()
+		}
+	}
+
+	/// Rebuild `NodeInfo` now and every 10 s (with fresh session discovery), and whenever asked.
+	pub async fn publish_loop(self: Arc<Self>) {
+		let home = sc_config::home_dir().ok();
+		let mut next_discovery = Instant::now();
+		loop {
+			if Instant::now() >= next_discovery {
+				next_discovery = Instant::now() + SESSIONS_EVERY;
+				if let Some(h) = home.clone()
+					&& let Ok(found) = tokio::task::spawn_blocking(move || sc_agents::discover_all(&h)).await
+				{
+					self.set_found(found);
+				}
+			}
+			let n = self.clone();
+			if let Ok(info) = tokio::task::spawn_blocking(move || n.build_info()).await {
+				self.info.send_if_modified(|cur| {
+					let changed = *cur != info;
+					if changed {
+						*cur = info;
+					}
+					changed
+				});
+			}
+			tokio::select! {
+				_ = self.republish.notified() => {}
+				_ = tokio::time::sleep_until(next_discovery.into()) => {}
+			}
+		}
+	}
+
+	/// Publish a fresh heartbeat; returns whether this node's uplink is metered.
+	pub async fn beat(&self) -> bool {
+		let (prober, cfg) = (self.prober.clone(), self.cfg());
+		let sample = tokio::task::spawn_blocking(move || {
+			let p = lock(&prober);
+			(p.load(), p.presence(), sc_caps::net_info(&cfg))
+		})
+		.await;
+		let Ok((load, mut presence, net)) = sample else {
+			return false;
+		};
+		presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
+		let metered = net.metered;
+		self.heartbeat.send_replace(Heartbeat {
+			load,
+			slots: self.executor.slots(),
+			presence,
+			net,
+			..Default::default()
+		});
+		metered
+	}
+
+	/// A heartbeat every `mesh.gossip_s` (twice that on a metered uplink).
+	pub async fn heartbeat_loop(self: Arc<Self>) {
+		loop {
+			let metered = self.beat().await;
+			// Both ends' uplinks change between classifications.
+			self.mesh.set_path_hints(self.path_hints());
+			let every = self.cfg().mesh.gossip_s.max(1) * if metered { 2 } else { 1 };
+			tokio::time::sleep(Duration::from_secs(every)).await;
+		}
+	}
+
+	/// Re-run every probe with the current config and desktop, then swap the prober in.
+	pub async fn reprobe_now(&self) {
+		// Runners belong to the executor, which keeps its startup config: advertise only what it can run.
+		let cfg = Config {
+			capabilities: self.engines.capabilities.clone(),
+			..(*self.cfg()).clone()
+		};
+		let mut p = Prober::new(&cfg, &self.paths, &self.path_env);
+		p.set_desktop_env(lock(&self.desktop).clone());
+		let caps = p.refresh().await;
+		self.executor.set_caps(caps.clone());
+		*lock(&self.caps) = caps;
+		let prober = self.prober.clone();
+		let _ = tokio::task::spawn_blocking(move || *lock(&prober) = p).await;
+		self.republish.notify_one();
+	}
+
+	/// Probes every 5 minutes and on request (reload, a desktop session appeared). The first run is done at start.
+	pub async fn probe_loop(self: Arc<Self>) {
+		loop {
+			tokio::select! {
+				_ = self.reprobe.notified() => {}
+				_ = tokio::time::sleep(PROBE_EVERY) => {}
+			}
+			self.reprobe_now().await;
+		}
+	}
+
+	/// Look for a desktop session every minute until one appears (the daemon may start before the desktop).
+	pub async fn desktop_loop(self: Arc<Self>) {
+		loop {
+			tokio::time::sleep(DESKTOP_RETRY).await;
+			let env = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
+				.await
+				.unwrap_or_default();
+			if !env.is_empty() {
+				*lock(&self.desktop) = env;
+				self.reprobe.notify_one();
+				return;
+			}
+		}
+	}
+
+	/// Idle runners every minute, expired received files every hour.
+	pub async fn housekeeping(self: Arc<Self>) {
+		let mut minutes = 0u64;
+		loop {
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			self.executor.stop_idle_runners().await;
+			if minutes.is_multiple_of(60) {
+				let stash = self.stash.clone();
+				let _ = tokio::task::spawn_blocking(move || stash.expire_received()).await;
+			}
+			minutes += 1;
+		}
+	}
+
+	/// Send a body without waiting (receipts, refusals): never from inside the delivery loop's own await, since
+	/// a send to this node is looped back into the channel that loop drains.
+	pub fn send_bg<T: Serialize>(&self, to: &str, kind: u16, body: &T, custody: bool) {
+		let Ok(body) = to_cbor(body) else { return };
+		let (mesh, to) = (self.mesh.clone(), to.to_string());
+		tokio::spawn(async move {
+			if let Err(e) = mesh.send(Dest::Node(to.clone()), kind, body, custody).await {
+				debug!(to = %to, kind, "not sent: {e:#}");
+			}
+		});
+	}
+
+	pub async fn on_event(&self, ev: MeshEvent) {
+		match ev {
+			MeshEvent::Delivery(d) => self.on_delivery(d).await,
+			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
+			MeshEvent::NodeUp(_) => {}
+		}
+	}
+
+	async fn on_delivery(&self, d: Delivery) {
+		let Delivery {
+			id,
+			from,
+			kind,
+			body,
+			allow,
+		} = d;
+		let may = |p: Permission| allow.contains(&p);
+		match kind {
+			kind::CHAT => match from_cbor::<Chat>(&body) {
+				Ok(chat) => self.deliver_chat(&from, id, chat, None),
+				Err(e) => debug!(from = %from, "unreadable chat: {e}"),
+			},
+			kind::CHAT_RECEIPT => {
+				if let Ok(r) = from_cbor::<ChatReceipt>(&body)
+					&& r.session.node == from
+				{
+					self.apply_receipt(&r);
+				}
+			}
+			kind::JOB => {
+				if let Ok(f) = from_cbor::<JobFrame>(&body) {
+					self.deliver_job(&from, may(Permission::Jobs), f);
+				}
+			}
+			kind::STASH => {
+				let Ok(f) = from_cbor::<StashFrame>(&body) else { return };
+				if sc_stash::needs_store(&f.msg) && !may(Permission::Store) {
+					info!(from = %from, "refused a stash offer: no store permission");
+					let reason = format!("{from} may not store files on {}", self.me);
+					let msg = StashMsg::Rejected { reason };
+					self.send_bg(
+						&from,
+						kind::STASH,
+						&StashFrame {
+							item: f.item,
+							seq: 0,
+							msg,
+						},
+						false,
+					);
+				} else {
+					// Ordered, blocking writes on the stash worker; a full queue slows the links down.
+					let _ = self.stash_q.send((from, f)).await;
+				}
+			}
+			kind::TUNNEL => {
+				let Ok(f) = from_cbor::<TunnelFrame>(&body) else { return };
+				if matches!(f.msg, TunnelMsg::Open { .. }) && !may(Permission::Tunnel) {
+					info!(from = %from, "refused a tunnel: no tunnel permission");
+					let reason = format!("{from} may not open tunnels on {}", self.me);
+					let msg = TunnelMsg::Error { reason };
+					self.send_bg(
+						&from,
+						kind::TUNNEL,
+						&TunnelFrame {
+							conn: f.conn,
+							seq: 0,
+							msg,
+						},
+						false,
+					);
+				} else {
+					self.tunnels.deliver(&from, f);
+				}
+			}
+			kind::NOTICE if may(Permission::Message) => match from_cbor::<notice::NoticeBody>(&body) {
+				Ok(b) => notice::show(self, &from, b),
+				Err(e) => debug!(from = %from, "unreadable notice: {e}"),
+			},
+			kind::PRESENCE_TOUCH => {
+				if let Ok(t) = from_cbor::<PresenceTouch>(&body)
+					&& (t.node == self.me || self.mesh.nodes().iter().any(|n| n.info.name == t.node))
+				{
+					lock(&self.touches).insert(t.node, now_ms());
+				}
+			}
+			_ => debug!(from = %from, kind, "ignored a delivery"),
+		}
+	}
+
+	fn deliver_job(&self, from: &str, may_run: bool, f: JobFrame) {
+		if let JobMsg::Submit(spec) = &f.msg {
+			let verdict = if may_run {
+				self.executor.check(from, spec, &self.caps())
+			} else {
+				Err(format!("{from} may not run jobs on {}", self.me))
+			};
+			match verdict {
+				Ok(()) => self.executor.deliver(from, f),
+				Err(reason) => {
+					info!(from = %from, "refused a job: {reason}");
+					let msg = JobMsg::Rejected { reason };
+					self.send_bg(
+						from,
+						kind::JOB,
+						&JobFrame {
+							job: f.job,
+							seq: 0,
+							msg,
+						},
+						true,
+					);
+				}
+			}
+			return;
+		}
+		// Each side ignores jobs it does not know.
+		self.executor.deliver(from, f.clone());
+		self.origin.deliver(from, f);
+	}
+
+	/// Keep a chat for the local sessions it targets and tell its sender which ones it reached. `local` are the
+	/// attachments of a message sent from this node to itself (the original files).
+	pub fn deliver_chat(&self, from: &str, id: MsgId, chat: Chat, local: Option<Vec<Attachment>>) {
+		if chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
+			return;
+		}
+		let matched: Vec<SessionAddr> = self
+			.sessions()
+			.iter()
+			.filter(|s| chat.target.matches(s))
+			.map(addr_of)
+			.collect();
+		if matched.is_empty() && chat.target.node.is_none() {
+			return;
+		}
+		let from_session = chat.from_session.filter(|s| s.node == from);
+		let attachments = local.unwrap_or_else(|| chat.attachments.iter().map(|a| self.expected(from, a)).collect());
+		let item = InboxItem {
+			id,
+			from_node: from.into(),
+			from_session: from_session.clone(),
+			text: chat.text.clone(),
+			ts_ms: chat.ts_ms,
+			reply_to: chat.reply_to,
+			read: false,
+			attachments,
+		};
+		let rec = InboxRecord {
+			item,
+			target: chat.target.clone(),
+			read_by: Vec::new(),
+			arrived_ms: now_ms(),
+		};
+		if let Err(e) = self.store.inbox_add(rec) {
+			warn!("could not keep a message: {e:#}");
+			return;
+		}
+		self.inbox_seq.send_modify(|n| *n += 1);
+		if from != self.me {
+			self.traffic_push(TrafficEvent {
+				id,
+				ts_ms: chat.ts_ms,
+				direction: "in".into(),
+				from_node: from.into(),
+				from_session,
+				target: chat.target,
+				delivered: matched.clone(),
+				read: Vec::new(),
+				preview: chat.text.chars().take(120).collect(),
+				reply_to: chat.reply_to,
+			});
+		}
+		for s in matched {
+			self.receipt(from, id, s, ReceiptState::Delivered);
+		}
+	}
+
+	/// Where an attachment's file is (or will be) once its drop arrived; served blank until it exists.
+	fn expected(&self, from: &str, a: &AttachmentRef) -> Attachment {
+		let mut out = Attachment {
+			name: a.name.clone(),
+			size: a.size,
+			..Default::default()
+		};
+		match a.drop {
+			Some(drop) if plain_name(&a.name) => {
+				out.path = self.stash.received_dir(from, drop).join(&a.name).display().to_string();
+			}
+			Some(_) => out.error = Some("unsafe file name".into()),
+			None => out.error = Some("not sent".into()),
+		}
+		out
+	}
+
+	/// Record a receipt here, and send it to the message's origin when that is another node.
+	pub fn receipt(&self, to: &str, msg_id: MsgId, session: SessionAddr, state: ReceiptState) {
+		let r = ChatReceipt { msg_id, session, state };
+		self.apply_receipt(&r);
+		if to != self.me {
+			self.send_bg(to, kind::CHAT_RECEIPT, &r, false);
+		}
+	}
+
+	fn apply_receipt(&self, r: &ChatReceipt) {
+		for e in lock(&self.traffic).iter_mut().filter(|e| e.id == r.msg_id) {
+			let list = match r.state {
+				ReceiptState::Delivered => &mut e.delivered,
+				ReceiptState::Read => &mut e.read,
+			};
+			if !list.contains(&r.session) && list.len() < TRAFFIC_LIST_MAX {
+				list.push(r.session.clone());
+			}
+		}
+	}
+
+	pub fn traffic_push(&self, e: TrafficEvent) {
+		let mut t = lock(&self.traffic);
+		if t.len() >= TRAFFIC_KEEP {
+			t.pop_front();
+		}
+		t.push_back(e);
+	}
+
+	/// The session an `Inbox` call reads for: a known local session (its name matters for targets), or this node.
+	pub fn inbox_session(&self, s: Option<SessionAddr>) -> SessionInfo {
+		let Some(a) = s else {
+			return SessionInfo {
+				node: self.me.clone(),
+				..Default::default()
+			};
+		};
+		self.sessions()
+			.into_iter()
+			.find(|x| x.agent == a.agent && x.id == a.id)
+			.unwrap_or(SessionInfo {
+				node: self.me.clone(),
+				agent: a.agent,
+				id: a.id,
+				..Default::default()
+			})
+	}
+
+	/// Re-read the config: the mesh (peers, policy), probes, presence and what `NodeInfo` advertises follow it.
+	/// Jobs, stash and tunnels keep the config they started with until the daemon restarts.
+	pub fn reload(&self) -> Result<()> {
+		let cfg = Config::load(&self.paths)?;
+		if cfg.name != self.me {
+			bail!(
+				"the node name changed from {} to {}: restart the daemon",
+				self.me,
+				cfg.name
+			)
+		}
+		let e = &self.engines;
+		let stale: Vec<&str> = [
+			("[jobs]", cfg.jobs != e.jobs),
+			("[stash]", cfg.stash != e.stash),
+			("[tunnel]", cfg.tunnel != e.tunnel),
+			("[files]", cfg.files != e.files),
+			("[env]", cfg.env != e.env),
+			("[[capability]]", cfg.capabilities != e.capabilities),
+		]
+		.into_iter()
+		.filter_map(|(name, changed)| changed.then_some(name))
+		.collect();
+		if !stale.is_empty() {
+			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
+		}
+		let cfg = Arc::new(cfg);
+		self.mesh.reload(cfg.clone());
+		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+		self.reprobe.notify_one();
+		self.republish.notify_one();
+		info!("config reloaded");
+		Ok(())
+	}
+}
+
+/// Files that have not arrived (or are gone) are shown with an empty path.
+pub(crate) fn arrived(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
+	for a in items.iter_mut().flat_map(|i| i.attachments.iter_mut()) {
+		if !a.path.is_empty() && std::fs::symlink_metadata(&a.path).is_err() {
+			a.path.clear();
+		}
+	}
+	items
+}
+
+/// Stash frames in arrival order on one blocking thread (`Stash::deliver` writes and fsyncs).
+pub(crate) fn stash_worker(
+	stash: Arc<Stash>,
+	mut rx: mpsc::Receiver<(String, StashFrame)>,
+	inbox_seq: Arc<watch::Sender<u64>>,
+) {
+	while let Some((from, f)) = rx.blocking_recv() {
+		stash.deliver(&from, f);
+		if !stash.take_arrived().is_empty() {
+			inbox_seq.send_modify(|n| *n += 1);
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn peer_addresses() {
+		let p = |addrs: Vec<String>, dial: Option<DialSpec>| PeerConfig {
+			name: "x".into(),
+			key: sc_proto::Identity::generate("x").public(),
+			allow: vec![],
+			dial,
+			wake: None,
+			addrs,
+		};
+		let ssh = |s: &str| Some(DialSpec::Ssh(s.into()));
+		assert_eq!(
+			peer_addr(&p(vec!["10.1.2.3".into()], ssh("ssh u@10.9.9.9"))).as_deref(),
+			Some("10.1.2.3")
+		);
+		assert_eq!(
+			peer_addr(&p(vec![], ssh("ssh -p 22 u@10.9.9.9 x"))).as_deref(),
+			Some("10.9.9.9")
+		);
+		assert_eq!(
+			peer_addr(&p(vec![], Some(DialSpec::Tcp("[fd00::1]:7000".into())))).as_deref(),
+			Some("fd00::1")
+		);
+		assert_eq!(peer_addr(&p(vec![], ssh("ssh u@host.lan"))), None);
+		assert_eq!(peer_addr(&p(vec![], Some(DialSpec::Unix("/x".into())))), None);
+	}
+
+	#[test]
+	fn plain_names_only() {
+		assert!(plain_name("photo.png") && plain_name(".hidden"));
+		for bad in ["", ".", "..", "a/b", "../x", "a\0b"] {
+			assert!(!plain_name(bad), "{bad:?}");
+		}
+	}
+}

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build static release binaries for x86_64 and aarch64 Linux into dist/shared-compute-<target>, and print their
+# SHA-256 sums (also written to dist/SHA256SUMS). Pure Rust linked by rust-lld (.cargo/config.toml): no C
+# cross-compiler, only the two rustup targets.
+#
+# The aarch64 binary is static but not position independent: rustc's aarch64-unknown-linux-musl target does not
+# build static-pie, while x86_64 does. It runs on any aarch64 Linux, including an Android phone's Linux userland
+# under proot, which loads the program itself. It does not run in Termux directly: Termux starts programs through
+# Android's linker, which refuses a non-PIE executable ("unexpected e_type: 2").
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+if command -v rustup >/dev/null; then
+    rustup target add "${targets[@]}"
+fi
+
+mkdir -p dist
+for t in "${targets[@]}"; do
+    cargo build --locked --release --target "$t" -p shared-compute
+    cp "${CARGO_TARGET_DIR:-target}/$t/release/shared-compute" "dist/shared-compute-$t"
+done
+
+cd dist
+sha256sum "${targets[@]/#/shared-compute-}" | tee SHA256SUMS
