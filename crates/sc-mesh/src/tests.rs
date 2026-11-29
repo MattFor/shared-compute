@@ -1386,6 +1386,18 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 		.unwrap();
 	let d = delivery(&mut o).await;
 	assert!(d.from == "p" && !d.sandbox);
+
+	// p restarts and lists nobody for a while: q stays o's own, and the group peer's q never takes its name.
+	p.local.send_replace(NodeInfo::default());
+	until("o hears p list nobody", || {
+		o.mesh
+			.nodes()
+			.iter()
+			.any(|n| n.info.name == "p" && n.info.peers.is_empty() && n.info.ts_ms > 0)
+	})
+	.await;
+	let st = o.mesh.st();
+	assert_eq!((st.introduced["q"].key, st.scope_of("q")), (iq.public(), None));
 }
 
 /// A TCP listener whose connections `m` takes as links; its address.

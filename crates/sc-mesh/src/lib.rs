@@ -514,8 +514,9 @@ impl State {
 
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
 	/// introduced introducer counts when the policy allows it), forget nodes no longer known, close their links.
-	/// An introduced node joins its introducer's scope. Introducers outside groups go first, so a group peer cannot
-	/// take a name this node's own mesh vouches for.
+	/// An introduced node joins its introducer's scope. Introducers outside groups go first, and the owner's
+	/// introductions still in their grace period with them, so a group peer can never take a name this node's own
+	/// mesh vouches for, not even while an introducer restarts.
 	fn recompute_trust(&mut self, me: &str) {
 		let now = now_ms();
 		let mut intro: BTreeMap<String, Intro> = BTreeMap::new();
@@ -561,32 +562,34 @@ impl State {
 					break;
 				}
 			}
-		}
-		// Kept a while after its introducer stops listing it, unless the config took that introducer away.
-		let may_introduce = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
-			(Some(p), _) => p.may(Permission::Introduce),
-			(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()),
-			(None, None) => false,
-		};
-		let kept: Vec<(String, Intro)> = self
-			.introduced
-			.iter()
-			.filter(|(n, _)| !intro.contains_key(*n) && self.cfg.peer(n).is_none() && *n != me)
-			.filter_map(|(n, old)| {
-				let gone = old.gone_ms.unwrap_or(now);
-				let keep = now.saturating_sub(gone) < self.intro_grace_ms && may_introduce(&old.by);
-				keep.then(|| {
-					(
-						n.clone(),
-						Intro {
-							gone_ms: Some(gone),
-							..old.clone()
-						},
-					)
+			// Kept a while after its introducer stops listing it, unless the config took that introducer away.
+			let may_introduce = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
+				(Some(p), _) => p.may(Permission::Introduce),
+				(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()),
+				(None, None) => false,
+			};
+			let kept: Vec<(String, Intro)> = self
+				.introduced
+				.iter()
+				.filter(|(n, old)| {
+					old.group.is_some() == groups && !intro.contains_key(*n) && self.cfg.peer(n).is_none() && *n != me
 				})
-			})
-			.collect();
-		intro.extend(kept);
+				.filter_map(|(n, old)| {
+					let gone = old.gone_ms.unwrap_or(now);
+					let keep = now.saturating_sub(gone) < self.intro_grace_ms && may_introduce(&old.by);
+					keep.then(|| {
+						(
+							n.clone(),
+							Intro {
+								gone_ms: Some(gone),
+								..old.clone()
+							},
+						)
+					})
+				})
+				.collect();
+			intro.extend(kept);
+		}
 		self.introduced = intro;
 		let gone: Vec<String> = self
 			.nodes
