@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+mod sandbox;
+
 fn cfg(name: &str, max_jobs: u32) -> Config {
 	Config {
 		name: name.into(),
@@ -70,7 +72,10 @@ fn net(alpha: Config, beta: Config) -> Net {
 }
 
 fn net_with(alpha: Config, beta: Config, alpha_reach: crate::Reachable) -> Net {
-	let home = tempfile::tempdir().unwrap();
+	net_at(tempfile::tempdir().unwrap(), alpha, beta, alpha_reach)
+}
+
+fn net_at(home: tempfile::TempDir, alpha: Config, beta: Config, alpha_reach: crate::Reachable) -> Net {
 	let root = home.path().join("project");
 	fs::create_dir_all(&root).unwrap();
 	let (ap, bp) = (

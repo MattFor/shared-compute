@@ -3,6 +3,7 @@
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::place::{declared, runner_for};
 use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
+use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result};
 use sc_config::{Config, Paths, is_name};
@@ -179,7 +180,9 @@ impl Executor {
 		}
 	}
 
-	/// Whether this node would accept `spec` from `origin` right now (slots, needs, memory, disk, freshness).
+	/// Whether this node would accept `spec` from `origin` right now (slots, needs, memory, disk, freshness, and a
+	/// sandbox for a sandboxed job). The daemon sets `spec.sandbox` for jobs from group peers before this and
+	/// [`Executor::deliver`]: the origin's own value can only ask for more.
 	pub fn check(&self, origin: &str, spec: &JobSpec, caps: &[Capability]) -> Result<(), String> {
 		self.s.check(origin, spec, Some(caps))
 	}
@@ -233,6 +236,7 @@ impl Executor {
 			cpus: None,
 			jobs: 1,
 			env: &env,
+			sandbox: None,
 		};
 		let dir = self.s.cfg.workdir(&self.s.paths);
 		let _ = fs::create_dir_all(&dir);
@@ -268,6 +272,13 @@ impl Shared {
 				}
 			}
 		}
+		sandbox::mode(
+			&self.cfg,
+			&self.path_env,
+			caps,
+			spec.sandbox,
+			runner_for(&self.cfg, &needs),
+		)?;
 		if let Some(m) = spec.mem_mb
 			&& let Some(avail) = mem_avail_mb()
 			&& avail < m
@@ -546,6 +557,9 @@ async fn run_job(
 	let spec = gather(spec, &mut frx, &mut kill).await?;
 	let caps = lock(&s.caps).clone();
 	s.check(origin, &spec, caps.as_deref()).map_err(End::Rejected)?;
+	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
+	let runner = runner_for(&s.cfg, &needs);
+	let mode = sandbox::mode(&s.cfg, &s.path_env, caps.as_deref(), spec.sandbox, runner).map_err(End::Rejected)?;
 	let _permit = acquire_slot(s, &spec, &mut kill, sink).await?;
 	let slot = {
 		let mut st = lock(&s.st);
@@ -587,8 +601,6 @@ async fn run_job(
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
 	}
 
-	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
-	let runner = runner_for(&s.cfg, &needs);
 	let mut exclusive: Vec<&str> = s
 		.cfg
 		.capabilities
@@ -605,13 +617,23 @@ async fn run_job(
 	s.set_state(job, "running");
 	let n = s.cfg.cpus_per_job(run::ncpus());
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
+	let no_env = BTreeMap::new();
+	let sb = match &mode {
+		Mode::Sandbox(b) => Some(Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job)),
+		_ => None,
+	};
 	let j = Job {
 		launch: Launch {
 			path_env: &s.path_env,
 			nice: s.cfg.jobs.nice,
 			cpus: Some(run::cpu_list(slot as u32, n)),
 			jobs: n,
-			env: &spec.env,
+			env: if matches!(mode, Mode::Runner) {
+				&no_env
+			} else {
+				&spec.env
+			},
+			sandbox: sb.as_ref(),
 		},
 		root: &root,
 		cwd,

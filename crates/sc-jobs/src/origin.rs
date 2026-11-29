@@ -3,16 +3,17 @@
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place, runner_for};
 use crate::run::{self, Job, Kill, KillTx, Launch, Sink, Stop, set_kill, to_event};
+use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, short_command, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::{Config, Paths};
 use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
-	FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, Requirement, StashEntry, now_ms,
-	split_list,
+	Capability, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, Requirement, StashEntry,
+	now_ms, split_list,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,6 +58,8 @@ struct Ctx<'a> {
 	root: PathBuf,
 	cwd_abs: PathBuf,
 	events: &'a mpsc::Sender<JobEvent>,
+	/// This node's capabilities (its sandboxes among them), from its own entry in the node list.
+	caps: Vec<Capability>,
 }
 
 impl Origin {
@@ -240,12 +243,18 @@ impl Shared {
 			keep_remote: req.keep_remote,
 			queue_s: req.queue_s,
 			ts_ms: now_ms(),
+			sandbox: req.sandbox,
 		};
 		let ctx = Ctx {
 			job,
 			root,
 			cwd_abs,
 			events,
+			caps: nodes
+				.iter()
+				.find(|n| n.info.name == me)
+				.map(|n| n.info.caps.clone())
+				.unwrap_or_default(),
 		};
 		let mut refused = Vec::new();
 		for c in cands.into_iter().filter(|c| c.eligible) {
@@ -289,20 +298,33 @@ impl Shared {
 		} else {
 			(ctx.root.as_path(), spec.cwd.as_str())
 		};
+		let runner = runner_for(&self.cfg, &needs);
+		let mode =
+			sandbox::mode(&self.cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
+		let sb = match &mode {
+			Mode::Sandbox(b) => Some(Sandbox::new(b.clone(), &self.cfg.sandbox, root, ctx.job)),
+			_ => None,
+		};
+		let no_env = BTreeMap::new();
 		let j = Job {
 			launch: Launch {
 				path_env: &path_env,
 				nice: self.cfg.jobs.nice,
 				cpus: Some(run::cpu_list(0, n)),
 				jobs: n,
-				env: &spec.env,
+				env: if matches!(mode, Mode::Runner) {
+					&no_env
+				} else {
+					&spec.env
+				},
+				sandbox: sb.as_ref(),
 			},
 			root,
 			cwd,
 			argv: &spec.argv,
 			shell: spec.shell.as_deref(),
 			name: slug(&self.cfg.name, &spec.workspace, ctx.job),
-			runner: runner_for(&self.cfg, &needs),
+			runner,
 		};
 		let me = self.cfg.name.clone();
 		self.update(ctx.job, |e| {
@@ -368,6 +390,7 @@ impl Shared {
 			cpus: None,
 			jobs: 1,
 			env: &env,
+			sandbox: None,
 		};
 		let dir = std::env::temp_dir();
 		if !run::run_plain(&launch, &cmd, &dir).await {

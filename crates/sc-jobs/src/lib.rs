@@ -17,6 +17,7 @@ pub mod manifest;
 mod origin;
 mod place;
 mod run;
+mod sandbox;
 #[cfg(test)]
 mod tests;
 

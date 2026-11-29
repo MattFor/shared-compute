@@ -1088,6 +1088,7 @@ dependencies = [
  "hex",
  "ignore",
  "rustix",
+ "sc-caps",
  "sc-config",
  "sc-proto",
  "serde",

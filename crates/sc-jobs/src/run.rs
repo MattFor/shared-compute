@@ -1,6 +1,7 @@
 //! Launching a job's command and its runner stages: limits, clean environment, process groups, output.
 
 use crate::FrameTx;
+use crate::sandbox::Sandbox;
 use base64::Engine;
 use sc_config::CapabilityConfig;
 use sc_proto::api::JobEvent;
@@ -184,7 +185,7 @@ pub(crate) fn cpu_list(slot: u32, n: u32) -> String {
 }
 
 /// A program on `path_env`, if there is one.
-fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
+pub(crate) fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
 	path_env
 		.split(':')
 		.filter(|d| !d.is_empty())
@@ -199,11 +200,14 @@ pub(crate) struct Launch<'a> {
 	pub cpus: Option<String>,
 	pub jobs: u32,
 	pub env: &'a BTreeMap<String, String>,
+	/// Run the command in this sandbox (only the job's own command, never a runner stage).
+	pub sandbox: Option<&'a Sandbox>,
 }
 
 impl Launch<'_> {
 	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present), in its own process group, with a
-	/// clean environment.
+	/// clean environment. In a sandbox, the job's variables are set only inside it, and the programs on this
+	/// machine start in `/`, out of the workspace's reach.
 	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
 		let mut all: Vec<String> = Vec::new();
 		if let Some(p) = which(self.path_env, "nice") {
@@ -215,31 +219,44 @@ impl Launch<'_> {
 		if let (Some(p), Some(c)) = (which(self.path_env, "taskset"), &self.cpus) {
 			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
 		}
-		all.extend(words.iter().map(|w| w.to_string()));
-		let mut cmd = Command::new(&all[0]);
-		cmd.args(&all[1..])
-			.current_dir(dir)
-			.env_clear()
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.process_group(0);
 		let n = self.jobs.to_string();
-		for k in [
+		let mut base: Vec<(&str, String)> = [
 			"CARGO_BUILD_JOBS",
 			"CMAKE_BUILD_PARALLEL_LEVEL",
 			"RAYON_NUM_THREADS",
 			"OMP_NUM_THREADS",
-		] {
-			cmd.env(k, &n);
-		}
-		cmd.env("MAKEFLAGS", format!("-j{n}"));
+		]
+		.map(|k| (k, n.clone()))
+		.to_vec();
+		base.push(("MAKEFLAGS", format!("-j{n}")));
 		for k in ["HOME", "LANG", "TERM"] {
-			if let Some(v) = std::env::var_os(k) {
-				cmd.env(k, v);
+			if let Ok(v) = std::env::var(k) {
+				base.push((k, v));
 			}
 		}
-		cmd.env("PATH", self.path_env).envs(self.env);
+		base.push(("PATH", self.path_env.into()));
+		let mut cmd = match self.sandbox {
+			None => {
+				all.extend(words.iter().map(|w| w.to_string()));
+				let mut cmd = Command::new(&all[0]);
+				cmd.args(&all[1..])
+					.current_dir(dir)
+					.env_clear()
+					.envs(base)
+					.envs(self.env);
+				cmd
+			}
+			Some(sb) => {
+				all.extend(sb.wrap(self, words, dir, &base));
+				let mut cmd = Command::new(&all[0]);
+				cmd.args(&all[1..]).current_dir("/").env("PATH", self.path_env);
+				cmd
+			}
+		};
+		cmd.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.process_group(0);
 		cmd
 	}
 }
@@ -372,7 +389,11 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		})
 		.await;
 		let t = Instant::now();
-		let (code, signal) = run_cmd(j.launch.command(&words, &cwd), sink, kill).await?;
+		let r = run_cmd(j.launch.command(&words, &cwd), sink, kill).await;
+		if let Some(sb) = j.launch.sandbox {
+			sb.cleanup().await;
+		}
+		let (code, signal) = r?;
 		sink.send(JobMsg::Exited {
 			code,
 			signal,

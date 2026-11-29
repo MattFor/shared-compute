@@ -1,0 +1,362 @@
+//! Sandboxes for jobs from machines this node does not trust (DESIGN.md, Sandbox): bubblewrap or podman around the
+//! job's own command, so it sees and changes nothing here but its workspace.
+
+use crate::run::{Launch, which};
+use sc_config::{CapabilityConfig, Config, SandboxBackend, SandboxConfig, expand_home};
+use sc_proto::{CapState, Capability, JobId};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+/// How a job runs here.
+#[derive(Debug)]
+pub(crate) enum Mode {
+	/// As the daemon's user, like any trusted job.
+	Plain,
+	/// Through its `sandbox_ok` runner (a VM is a sandbox itself); the job's variables stay off the host's stages.
+	Runner,
+	/// In a sandbox made here.
+	Sandbox(Backend),
+}
+
+/// A sandbox program that works here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+	Bwrap(PathBuf),
+	Podman(PathBuf),
+}
+
+/// How a job runs here, or why it is refused. `flagged` is the job's `sandbox` flag, `caps` this node's probed
+/// capabilities (`sandbox/bwrap`, `sandbox/podman`: the backends that work here; unknown caps refuse a sandboxed
+/// job), `runner` the runner capability its needs chose.
+pub(crate) fn mode(
+	cfg: &Config,
+	path_env: &str,
+	caps: Option<&[Capability]>,
+	flagged: bool,
+	runner: Option<&CapabilityConfig>,
+) -> Result<Mode, String> {
+	if !cfg.jobs.sandbox.applies(flagged) {
+		return Ok(Mode::Plain);
+	}
+	if let Some(c) = runner {
+		if !c.sandbox_ok {
+			return Err(format!(
+				"{} is not sandbox_ok: a sandboxed job cannot use its runner",
+				c.id
+			));
+		}
+		let stages = c.runner.iter().flat_map(|r| {
+			[
+				r.start.as_deref(),
+				r.sync_in.as_deref(),
+				Some(r.run.as_str()),
+				r.sync_out.as_deref(),
+			]
+		});
+		// `{cmd}` is unquoted shell text on this machine.
+		if stages.flatten().any(|t| t.contains("{cmd}")) {
+			return Err(format!(
+				"{}'s runner uses {{cmd}}: a sandboxed job needs {{cmd_sh}}",
+				c.id
+			));
+		}
+		return Ok(Mode::Runner);
+	}
+	let names: &[&str] = match cfg.sandbox.backend {
+		SandboxBackend::None => return Err("this node runs no sandboxed jobs ([sandbox] backend = \"none\")".into()),
+		SandboxBackend::Auto => &["bwrap", "podman"],
+		SandboxBackend::Bwrap => &["bwrap"],
+		SandboxBackend::Podman => &["podman"],
+	};
+	let caps = caps.unwrap_or_default();
+	for n in names {
+		let works = caps
+			.iter()
+			.any(|c| c.id == format!("sandbox/{n}") && c.state == CapState::Ready);
+		if works && let Some(p) = which(path_env, n) {
+			return Ok(Mode::Sandbox(match *n {
+				"bwrap" => Backend::Bwrap(p),
+				_ => Backend::Podman(p),
+			}));
+		}
+	}
+	Err(format!(
+		"no working sandbox here ({}), so no sandboxed jobs",
+		names.join(" or ")
+	))
+}
+
+/// The sandbox around one job's command.
+pub(crate) struct Sandbox {
+	backend: Backend,
+	cfg: SandboxConfig,
+	root: PathBuf,
+	name: String,
+}
+
+impl Sandbox {
+	/// For the job `job` whose workspace is `root`.
+	pub fn new(backend: Backend, cfg: &SandboxConfig, root: &Path, job: JobId) -> Self {
+		Self {
+			backend,
+			cfg: cfg.clone(),
+			root: root.to_path_buf(),
+			name: format!("sc-{job}"),
+		}
+	}
+
+	/// The words that run `words` in `dir` inside the sandbox, with `base` (the daemon's share of the environment)
+	/// and then the job's own variables set inside it, never on the host.
+	pub fn wrap(&self, l: &Launch<'_>, words: &[&str], dir: &Path, base: &[(&str, String)]) -> Vec<String> {
+		let s = |p: &Path| p.to_string_lossy().into_owned();
+		let job_env = l.env.iter().map(|(k, v)| (k.as_str(), v.clone()));
+		let mem = mem_cap_mb(&self.cfg);
+		match &self.backend {
+			Backend::Bwrap(prog) => {
+				let mut w = vec![s(prog), "--unshare-all".into()];
+				if self.cfg.network {
+					w.push("--share-net".into());
+				}
+				w.extend(["--die-with-parent".into(), "--new-session".into()]);
+				let binds: Vec<PathBuf> = self
+					.cfg
+					.ro_binds
+					.iter()
+					.map(|b| expand_home(b))
+					.filter(|p| p.is_absolute())
+					.collect();
+				for b in &binds {
+					w.extend(["--ro-bind-try".into(), s(b), s(b)]);
+				}
+				// /tmp before the workspace: a workspace under /tmp must stay on top of the fresh one.
+				for a in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"] {
+					w.push(a.into());
+				}
+				w.extend([
+					s(&self.root),
+					s(&self.root),
+					"--chdir".into(),
+					s(dir),
+					"--clearenv".into(),
+				]);
+				let home = std::iter::once(("HOME", "/tmp".to_string()));
+				for (k, v) in base
+					.iter()
+					.filter(|(k, _)| *k != "HOME")
+					.cloned()
+					.chain(home)
+					.chain(job_env)
+				{
+					w.extend(["--setenv".into(), k.into(), v]);
+				}
+				w.push("--".into());
+				// Inside the sandbox: its user namespace counts only the job's own processes against --nproc.
+				let prlimit = which(l.path_env, "prlimit").filter(|p| binds.iter().any(|b| p.starts_with(b)));
+				if let Some(p) = prlimit.filter(|_| mem.is_some() || self.cfg.pids > 0) {
+					w.push(s(&p));
+					w.extend(mem.map(|m| format!("--as={}", m << 20)));
+					if self.cfg.pids > 0 {
+						w.push(format!("--nproc={}", self.cfg.pids));
+					}
+					w.push("--".into());
+				}
+				w.extend(words.iter().map(|x| x.to_string()));
+				w
+			}
+			Backend::Podman(prog) => {
+				let mut w: Vec<String> = [
+					&s(prog),
+					"run",
+					"--rm",
+					"--name",
+					&self.name,
+					"--cap-drop",
+					"all",
+					"--security-opt",
+					"no-new-privileges",
+					"--security-opt",
+					"label=disable",
+					"--cpus",
+					&l.jobs.to_string(),
+					"--volume",
+					&format!("{0}:{0}", s(&self.root)),
+					"--workdir",
+					&s(dir),
+				]
+				.map(String::from)
+				.to_vec();
+				if !self.cfg.network {
+					w.extend(["--network".into(), "none".into()]);
+				}
+				if let Some(m) = mem {
+					w.extend(["--memory".into(), format!("{m}m")]);
+				}
+				if self.cfg.pids > 0 {
+					w.extend(["--pids-limit".into(), self.cfg.pids.to_string()]);
+				}
+				if let Some(c) = &l.cpus {
+					w.extend(["--cpuset-cpus".into(), c.clone()]);
+				}
+				// PATH and HOME come from the image.
+				for (k, v) in base
+					.iter()
+					.filter(|(k, _)| !matches!(*k, "PATH" | "HOME"))
+					.cloned()
+					.chain(job_env)
+				{
+					w.extend(["--env".into(), format!("{k}={v}")]);
+				}
+				w.push(self.cfg.image.clone());
+				w.extend(words.iter().map(|x| x.to_string()));
+				w
+			}
+		}
+	}
+
+	/// Remove what outlives a killed command: a podman container keeps running when its client dies.
+	pub async fn cleanup(&self) {
+		let Backend::Podman(prog) = &self.backend else { return };
+		let mut c = tokio::process::Command::new(prog);
+		c.args(["rm", "--force", "--ignore", "--time", "0", &self.name])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.kill_on_drop(true);
+		if let Ok(mut child) = c.spawn() {
+			let _ = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+		}
+	}
+}
+
+/// `[sandbox] mem_mb`, 0 meaning half of this machine's memory (`None` when that cannot be read).
+fn mem_cap_mb(cfg: &SandboxConfig) -> Option<u64> {
+	if cfg.mem_mb > 0 {
+		return Some(cfg.mem_mb);
+	}
+	let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+	let kb: u64 = text
+		.lines()
+		.find(|l| l.starts_with("MemTotal:"))?
+		.split_whitespace()
+		.nth(1)?
+		.parse()
+		.ok()?;
+	Some(kb / 1024 / 2)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::collections::BTreeMap;
+
+	fn launch<'a>(env: &'a BTreeMap<String, String>, sb: &'a Sandbox) -> Launch<'a> {
+		Launch {
+			path_env: "/usr/bin:/bin",
+			nice: 10,
+			cpus: Some("2,3".into()),
+			jobs: 2,
+			env,
+			sandbox: Some(sb),
+		}
+	}
+
+	fn has(args: &[String], seq: &[&str]) -> bool {
+		args.windows(seq.len()).any(|w| w == seq)
+	}
+
+	#[test]
+	fn bwrap_binds_nothing_of_home_but_the_workspace_and_keeps_job_variables_inside() {
+		let home = sc_config::home_dir().unwrap();
+		let root = home.join(".cache/shared-compute/ws/alpha/key");
+		let sb = Sandbox::new(
+			Backend::Bwrap("/usr/bin/bwrap".into()),
+			&SandboxConfig::default(),
+			&root,
+			JobId::random(),
+		);
+		let env = BTreeMap::from([("LD_PRELOAD".to_string(), "./evil.so".to_string())]);
+		let cmd = launch(&env, &sb).command(&["sh", "-c", "true"], &root.join("sub"));
+		let std = cmd.as_std();
+		assert_eq!(
+			std.get_current_dir(),
+			Some(Path::new("/")),
+			"host programs start out of the workspace"
+		);
+		let set: Vec<String> = std.get_envs().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+		assert_eq!(set, ["PATH"], "nothing of the job's on the host side");
+		let args: Vec<String> = std.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+		let binds: Vec<&String> = args
+			.windows(2)
+			.filter(|w| matches!(w[0].as_str(), "--bind" | "--ro-bind-try"))
+			.map(|w| &w[1])
+			.collect();
+		assert!(binds.iter().any(|b| Path::new(b) == root));
+		assert!(
+			binds
+				.iter()
+				.all(|b| !Path::new(b).starts_with(&home) || Path::new(b) == root),
+			"{binds:?}"
+		);
+		let at = |a: &str| args.iter().position(|x| x == a).unwrap();
+		assert!(at("--tmpfs") < at("--bind"), "a workspace under /tmp stays on top");
+		for flag in ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"] {
+			assert!(args.iter().any(|a| a == flag), "{flag}");
+		}
+		assert!(!args.iter().any(|a| a == "--share-net"));
+		assert!(has(&args, &["--setenv", "LD_PRELOAD", "./evil.so"]) && has(&args, &["--setenv", "HOME", "/tmp"]));
+		assert!(has(&args, &["--chdir", &root.join("sub").to_string_lossy()]));
+		assert!(args.ends_with(&["sh".into(), "-c".into(), "true".into()]));
+		if args.iter().any(|a| a.ends_with("/prlimit")) {
+			assert!(args.iter().any(|a| a.starts_with("--as=")) && has(&args, &["--nproc=4096", "--"]));
+		}
+	}
+
+	#[test]
+	fn podman_has_no_network_has_limits_and_keeps_job_variables_inside() {
+		let cfg = SandboxConfig {
+			mem_mb: 512,
+			pids: 100,
+			..Default::default()
+		};
+		let sb = Sandbox::new(
+			Backend::Podman("/usr/bin/podman".into()),
+			&cfg,
+			Path::new("/w/ws"),
+			JobId([0; 16]),
+		);
+		let env = BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
+		let base = [
+			("PATH", "/x".to_string()),
+			("HOME", "/h".to_string()),
+			("LANG", "C".to_string()),
+		];
+		let args = sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws/sub"), &base);
+		for seq in [
+			&["--network", "none"][..],
+			&["--memory", "512m"],
+			&["--pids-limit", "100"],
+			&["--cpuset-cpus", "2,3"],
+			&["--cpus", "2"],
+			&["--volume", "/w/ws:/w/ws"],
+			&["--workdir", "/w/ws/sub"],
+			&["--env", "FOO=bar"],
+			&["--env", "LANG=C"],
+			&["--cap-drop", "all"],
+		] {
+			assert!(has(&args, seq), "{seq:?} in {args:?}");
+		}
+		assert!(!args.iter().any(|a| a.starts_with("PATH=") || a.starts_with("HOME=")));
+		assert!(args.ends_with(&[cfg.image.clone(), "make".into()]));
+		let open = Sandbox::new(
+			Backend::Podman("/usr/bin/podman".into()),
+			&SandboxConfig { network: true, ..cfg },
+			Path::new("/w/ws"),
+			JobId([0; 16]),
+		);
+		assert!(!has(
+			&open.wrap(&launch(&env, &open), &["make"], Path::new("/w/ws"), &base),
+			&["--network", "none"]
+		));
+	}
+}
