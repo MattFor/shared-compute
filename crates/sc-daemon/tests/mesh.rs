@@ -608,3 +608,254 @@ async fn three_nodes_end_to_end() {
 		assert!(!h.paths.socket().exists() && !h.paths.link_socket().exists());
 	}
 }
+
+/// The address the first TCP listener is bound to.
+async fn listening(h: &Home) -> String {
+	let ApiResponse::Status(s) = h.ask(ApiRequest::Status).await else {
+		panic!("no status")
+	};
+	s.listen[0].clone()
+}
+
+/// Open an invite on `h`: its code, and the stream that tells how it ends.
+async fn invite(h: &Home, group: &str) -> (String, Client) {
+	let mut c = Client::connect(&h.paths, false, Duration::ZERO).await.unwrap();
+	let req = ApiRequest::Invite {
+		group: group.into(),
+		ttl_s: 120,
+	};
+	c.start(&req).await.unwrap();
+	match c.next().await.unwrap() {
+		Some(ApiResponse::Invited { code, .. }) => (code, c),
+		other => panic!("{other:?}"),
+	}
+}
+
+async fn ended(c: &mut Client) -> ApiResponse {
+	tokio::time::timeout(WAIT, c.next()).await.unwrap().unwrap().unwrap()
+}
+
+/// The same slot with other words.
+fn wrong(code: &str) -> String {
+	let (slot, _) = sc_mesh::invite::parse_code(code).unwrap();
+	let other = format!("{slot}-acorn-amber");
+	if other == code {
+		format!("{slot}-acorn-apple")
+	} else {
+		other
+	}
+}
+
+fn names(h: &[sc_proto::api::NodeStatus]) -> Vec<String> {
+	h.iter().map(|n| n.info.name.clone()).collect()
+}
+
+async fn nodes(h: &Home) -> Vec<sc_proto::api::NodeStatus> {
+	let ApiResponse::Nodes { nodes } = h.ask(ApiRequest::Nodes).await else {
+		panic!("no nodes")
+	};
+	nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
+	use Permission::{Introduce, Message};
+	let (a, b, c) = (Home::new("a"), Home::new("b"), Home::new("c"));
+	// a is the owner's machine with a listener; c is another of the owner's machines; b joins a's team.
+	let mut ca = a.config(vec![c.peer(&[Message], false)]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	c.config(vec![a.peer(&[Message], true)]).save(&c.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let (ta, tc, tb) = (a.start().await, c.start().await, b.start().await);
+	a.ask(ApiRequest::Register {
+		session: session("a", "s-a"),
+	})
+	.await;
+	sees(&c, "a", |i| !i.sessions.is_empty()).await;
+	let at = listening(&a).await;
+
+	let (code, mut waiting) = invite(&a, "team").await;
+	let err = sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None)
+		.await
+		.unwrap_err();
+	assert!(err.to_string().contains("code is wrong"), "{err:#}");
+	// A name already taken in a's mesh is refused, and nothing is saved on either side.
+	let imposter = Home::new("c");
+	imposter.config(vec![]).save(&imposter.paths).unwrap();
+	let err = sc_daemon::join(&imposter.paths, &code, Some(&at), None)
+		.await
+		.unwrap_err();
+	assert!(format!("{err:#}").contains("--name"), "{err:#}");
+	assert!(Config::load(&imposter.paths).unwrap().peers.is_empty());
+	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 1);
+
+	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None).await.unwrap();
+	assert_eq!((joined.peer.as_str(), joined.group.as_str()), ("a", "team"));
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name } if name == "b"));
+	let err = sc_daemon::join(&b.paths, &code, Some(&at), None).await.unwrap_err();
+	assert!(
+		err.to_string().contains("no open invite"),
+		"an invite is single-use: {err:#}"
+	);
+	for (h, other) in [(&a, "b"), (&b, "a")] {
+		let cfg = Config::load(&h.paths).unwrap();
+		let p = cfg.peer(other).unwrap();
+		assert_eq!(p.group.as_deref(), Some("team"));
+		assert_eq!(p.allow, [Message, Introduce], "the group's default rights");
+		assert!(p.send.is_empty() && cfg.group("team").unwrap().sandbox);
+	}
+	assert!(matches!(
+		Config::load(&b.paths).unwrap().peer("a").unwrap().dial,
+		Some(DialSpec::Tcp(ref t)) if *t == at
+	));
+	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+
+	// b reaches a over TCP and sees a without its sessions or its other machines; c never hears of b.
+	sees(&b, "a", |i| {
+		i.sessions.is_empty() && i.peers.iter().all(|p| p.name == "b")
+	})
+	.await;
+	sees(&a, "b", |_| true).await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert_eq!(names(&nodes(&b).await), ["b", "a"]);
+	let seen_by_c = names(&nodes(&c).await);
+	assert!(!seen_by_c.contains(&"b".to_string()), "{seen_by_c:?}");
+	let ApiResponse::Sessions { sessions } = b.ask(ApiRequest::Sessions { all: true }).await else {
+		panic!()
+	};
+	assert!(sessions.iter().all(|s| s.node == "b"), "{sessions:?}");
+
+	// Leaving the team removes its peers here; a stops seeing b.
+	assert_eq!(
+		Config::remove_group(&b.paths, "team").unwrap(),
+		Some(vec!["a".to_string()])
+	);
+	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	until(
+		"a to lose its link to b",
+		async || matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(s) if s.links.iter().all(|l| l.peer != "b")),
+	)
+	.await;
+	assert!(nodes(&b).await.len() == 1 && Config::load(&b.paths).unwrap().groups.is_empty());
+	for h in [&a, &b, &c] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb, tc] {
+		t.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.listen.handshakes_per_minute = 6;
+	ca.save(&a.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	for _ in 0..3 {
+		assert!(sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None).await.is_err());
+	}
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 wrong codes"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	assert!(
+		sc_daemon::join(&b.paths, &code, Some(&at), None).await.is_err(),
+		"closed for good"
+	);
+	assert!(Config::load(&a.paths).unwrap().peers.is_empty() && Config::load(&b.paths).unwrap().peers.is_empty());
+
+	// Four joins used four of the six connections a minute 127.0.0.1 may open; the seventh is closed at once.
+	let mut open = Vec::new();
+	for _ in 0..2 {
+		open.push(tokio::net::TcpStream::connect(&at).await.unwrap());
+	}
+	let mut refused = tokio::net::TcpStream::connect(&at).await.unwrap();
+	let mut buf = [0u8; 1];
+	let n = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut buf)).await;
+	assert!(matches!(n, Ok(Ok(0)) | Ok(Err(_))), "{n:?}");
+	let wait = tokio::time::timeout(Duration::from_millis(300), open[0].read(&mut buf)).await;
+	assert!(
+		wait.is_err(),
+		"an admitted connection stays open while it may still speak"
+	);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// What a job printed, and its exit code (`None` when it never ran).
+fn ran(events: &[ApiResponse]) -> (String, Option<i32>) {
+	let mut out = String::new();
+	let mut code = None;
+	for e in events {
+		match e {
+			ApiResponse::Job(JobEvent::Output { data_b64, .. }) => {
+				let b = base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap();
+				out.push_str(&String::from_utf8_lossy(&b));
+			}
+			ApiResponse::Job(JobEvent::Exited { code: c, .. }) => code = *c,
+			_ => {}
+		}
+	}
+	(out, code)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_peers_jobs_run_sandboxed_whatever_it_asks() {
+	use Permission::{Jobs, Message};
+	let sandbox = sc_config::SandboxConfig {
+		backend: sc_config::SandboxBackend::Bwrap,
+		..Default::default()
+	};
+	let caps = sc_caps::sandbox_caps(sandbox, std::env::var("PATH").unwrap_or_default()).await;
+	if !caps.iter().any(|c| c.id == "sandbox/bwrap") {
+		return eprintln!("skipped: bubblewrap does not work here");
+	}
+	// Outside /tmp: the sandbox's own /tmp would hide a marker there for the wrong reason.
+	let outside = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+	let marker = outside.path().join("marker.txt");
+	std::fs::write(&marker, "outside the workspace").unwrap();
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut guest = b.peer(&[Message, Jobs], false);
+	guest.group = Some("team".into());
+	let mut ca = a.config(vec![guest]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Jobs],
+		..Default::default()
+	}];
+	ca.save(&a.paths).unwrap();
+	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
+	let (ta, tb) = (a.start().await, b.start().await);
+	sees(&b, "a", |i| i.accepts_jobs_from.iter().any(|x| x == "b")).await;
+	let job = |h: &Home| {
+		let ws = h.path("ws");
+		std::fs::create_dir_all(&ws).unwrap();
+		ApiRequest::Run(RunRequest {
+			root: ws.display().to_string(),
+			cwd: ws.display().to_string(),
+			shell: Some(format!("cat '{}'", marker.display())),
+			on: Some("a".into()),
+			no_inputs: true,
+			..Default::default()
+		})
+	};
+	// a's own job runs as usual and reads the marker; b's, which did not ask for a sandbox, cannot.
+	let (out, code) = ran(&a.stream(job(&a)).await);
+	assert_eq!((out.as_str(), code), ("outside the workspace", Some(0)));
+	let events = b.stream(job(&b)).await;
+	let (out, code) = ran(&events);
+	assert!(code.is_some_and(|c| c != 0), "it ran, and failed: {events:?}");
+	assert!(!out.contains("outside the workspace"), "{out}");
+	for h in [&a, &b] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb] {
+		t.await.unwrap().unwrap();
+	}
+}

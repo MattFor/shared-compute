@@ -1,0 +1,157 @@
+//! Local network discovery (DESIGN.md, Discovery): the TCP listener advertised as `_shared-compute._tcp` with the
+//! node's name and key fingerprint only, peers found that way dialed there first, and open invites advertised by
+//! their slot number. mDNS failing to start is logged, never fatal.
+
+use crate::node::Node;
+use anyhow::{Context, Result};
+use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use sc_proto::PublicKey;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+/// The DNS-SD service type.
+pub const SERVICE: &str = "_shared-compute._tcp.local.";
+
+/// What a node's record says about its key: the first 8 bytes of its SHA-256, in hex.
+pub fn fingerprint(key: &PublicKey) -> String {
+	hex::encode(&Sha256::digest(key.0)[..8])
+}
+
+impl Node {
+	/// The mDNS daemon, started on first use; `None` when it cannot run here.
+	pub fn mdns(&self) -> Option<&ServiceDaemon> {
+		self.mdns
+			.get_or_init(|| {
+				ServiceDaemon::new()
+					.inspect_err(|e| warn!("mDNS cannot start: {e}"))
+					.ok()
+			})
+			.as_ref()
+	}
+}
+
+/// An IPv4 address when there is one (an IPv6 link-local one needs a scope a `host:port` cannot carry).
+fn pick(addrs: &HashSet<ScopedIp>) -> Option<IpAddr> {
+	let ips: Vec<IpAddr> = addrs.iter().map(ScopedIp::to_ip_addr).collect();
+	ips.iter()
+		.find(|ip| ip.is_ipv4())
+		.or_else(|| {
+			ips.iter()
+				.find(|ip| matches!(ip, IpAddr::V6(v6) if !v6.is_unicast_link_local()))
+		})
+		.copied()
+}
+
+/// The instance name of a record of [`SERVICE`].
+fn instance(fullname: &str) -> Option<&str> {
+	fullname.strip_suffix(SERVICE)?.strip_suffix('.')
+}
+
+/// Advertise this node's listener on `port`, then hand every config peer found on the local network (its name and
+/// key fingerprint matching its entry) to the mesh as a LAN address.
+pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
+	let Some(d) = node.mdns() else { return };
+	let fp = fingerprint(&node.key);
+	let host = format!("{}.local.", node.me);
+	match ServiceInfo::new(SERVICE, &node.me, &host, "", port, &[("fp", fp.as_str())][..]) {
+		Ok(info) => {
+			if let Err(e) = d.register(info.enable_addr_auto()) {
+				warn!("cannot advertise this node on the local network: {e}");
+			}
+		}
+		Err(e) => warn!("cannot advertise this node on the local network: {e}"),
+	}
+	let rx = match d.browse(SERVICE) {
+		Ok(rx) => rx,
+		Err(e) => return warn!("cannot look for peers on the local network: {e}"),
+	};
+	let mut found: BTreeMap<String, String> = BTreeMap::new();
+	while let Ok(ev) = rx.recv_async().await {
+		match ev {
+			ServiceEvent::ServiceResolved(s) => {
+				let Some(name) = instance(&s.fullname).filter(|n| sc_config::is_name(n)) else {
+					continue;
+				};
+				let cfg = node.cfg();
+				let matches = cfg
+					.peer(name)
+					.is_some_and(|p| s.txt_properties.get_property_val_str("fp") == Some(fingerprint(&p.key).as_str()));
+				let Some(ip) = pick(&s.addresses).filter(|_| matches) else {
+					continue;
+				};
+				let addr = SocketAddr::new(ip, s.port).to_string();
+				debug!(peer = %name, addr = %addr, "found on the local network");
+				found.insert(name.to_string(), addr);
+			}
+			ServiceEvent::ServiceRemoved(_, fullname) => {
+				if instance(&fullname).and_then(|n| found.remove(n)).is_none() {
+					continue;
+				}
+			}
+			_ => continue,
+		}
+		node.mesh.set_lan_addrs(found.clone());
+	}
+}
+
+/// Advertise open invite `slot` on `port`; returns the record's name, to withdraw it later.
+pub(crate) fn advertise_invite(d: &ServiceDaemon, me: &str, slot: u16, port: u16) -> Option<String> {
+	let name = format!("{me} invite {slot}");
+	let slot = slot.to_string();
+	let info = ServiceInfo::new(
+		SERVICE,
+		&name,
+		&format!("{me}.local."),
+		"",
+		port,
+		&[("invite", slot.as_str())][..],
+	)
+	.inspect_err(|e| warn!("cannot advertise the invite: {e}"))
+	.ok()?
+	.enable_addr_auto();
+	let full = info.get_fullname().to_string();
+	d.register(info)
+		.inspect_err(|e| warn!("cannot advertise the invite: {e}"))
+		.ok()?;
+	Some(full)
+}
+
+/// The address of open invite `slot` on the local network, looked for up to `wait`.
+pub async fn find_invite(slot: u16, wait: Duration) -> Result<SocketAddr> {
+	let d = ServiceDaemon::new().context("mDNS cannot start here: give the inviter's address with --at HOST:PORT")?;
+	let rx = d.browse(SERVICE)?;
+	let want = slot.to_string();
+	let found = tokio::time::timeout(wait, async {
+		while let Ok(ev) = rx.recv_async().await {
+			if let ServiceEvent::ServiceResolved(s) = ev
+				&& s.txt_properties.get_property_val_str("invite") == Some(want.as_str())
+				&& let Some(ip) = pick(&s.addresses)
+			{
+				return Some(SocketAddr::new(ip, s.port));
+			}
+		}
+		None
+	})
+	.await;
+	let _ = d.shutdown();
+	found.ok().flatten().with_context(|| {
+		format!("no invite {slot} on the local network: give the inviter's address with --at HOST:PORT")
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn names_and_addresses() {
+		assert_eq!(instance("laptop._shared-compute._tcp.local."), Some("laptop"));
+		assert_eq!(instance("x._http._tcp.local."), None);
+		let fp = fingerprint(&sc_proto::Identity::generate("x").public());
+		assert_eq!(fp.len(), 16);
+	}
+}

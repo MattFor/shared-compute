@@ -157,6 +157,15 @@ pub enum ApiRequest {
 		#[serde(default)]
 		limit: Option<u32>,
 	},
+	/// Open a single-use invite into `group` (made with safe defaults when the config has none) for `ttl_s`
+	/// seconds. Answers `Invited`, then `Joined` or `Error` once someone joined, the invite expired or three wrong
+	/// codes closed it, then `End`. Closing the connection withdraws the invite.
+	Invite {
+		/// Group the joiner goes into.
+		group: String,
+		/// How long the invite stays open.
+		ttl_s: u64,
+	},
 	/// Stop the daemon.
 	Shutdown,
 }
@@ -244,6 +253,18 @@ pub enum ApiResponse {
 		/// Items.
 		entries: Vec<crate::StashEntry>,
 	},
+	/// `Invite`: the code to give the joiner.
+	Invited {
+		/// `7-crystal-orbit`.
+		code: String,
+		/// This node's TCP listeners (`join --at` takes one, with a real address for an unspecified host).
+		listen: Vec<String>,
+	},
+	/// `Invite`: who joined (now a peer in the group).
+	Joined {
+		/// Node name.
+		name: String,
+	},
 	/// End of a stream.
 	End,
 }
@@ -310,6 +331,8 @@ pub struct StatusInfo {
 	pub paths: BTreeMap<String, String>,
 	/// PATH used for probes and jobs.
 	pub path_env: String,
+	/// Addresses the TCP listeners are bound to (with the port the system chose for port 0).
+	pub listen: Vec<String>,
 }
 
 /// A link or a configured peer without one.

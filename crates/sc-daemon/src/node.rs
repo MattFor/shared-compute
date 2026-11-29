@@ -71,6 +71,12 @@ pub(crate) struct Node {
 	pub quotas: Quotas,
 	/// Notify commands that may run at once.
 	pub notify_slots: Arc<tokio::sync::Semaphore>,
+	/// Addresses the TCP listeners are bound to.
+	pub listen: Vec<std::net::SocketAddr>,
+	/// Open invites by slot.
+	pub invites: Mutex<HashMap<u16, crate::team::OpenInvite>>,
+	/// mDNS, started on first use (`None` when it cannot start here).
+	pub mdns: std::sync::OnceLock<Option<mdns_sd::ServiceDaemon>>,
 }
 
 /// Per-node counters over fixed windows.
@@ -280,6 +286,7 @@ impl Node {
 			outbox: self.store.outbox_len() as u32,
 			paths,
 			path_env: self.path_env.clone(),
+			listen: self.listen.iter().map(ToString::to_string).collect(),
 		}
 	}
 
@@ -692,6 +699,8 @@ impl Node {
 				cfg.limits.notify_commands != e.limits.notify_commands,
 			),
 			("[env]", cfg.env != e.env),
+			("[listen]", cfg.listen != e.listen),
+			("[discovery]", cfg.discovery != e.discovery),
 			("[[capability]]", cfg.capabilities != e.capabilities),
 		]
 		.into_iter()

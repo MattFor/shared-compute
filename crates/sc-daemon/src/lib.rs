@@ -11,7 +11,8 @@
 //! - serve every `ApiRequest`, including `AttachLink` (hand the socket to `Mesh::accept`) and the long-running
 //!   `Run`, `StashPut`, `StashGet`, `Forward` and `Inbox { wait_s }` streams.
 //!
-//! `<state>/link.sock` takes raw mesh links from other nodes on the same machine (`DialSpec::Unix`).
+//! `<state>/link.sock` takes raw mesh links from other nodes on the same machine (`DialSpec::Unix`); `[listen] tcp`
+//! addresses take them from the network, and invite joins too (see `team`).
 //!
 //! A `NOTICE` body is a `Notice` with one extra key, `fallback: bool`, set when the receiver should run its
 //! `notify.fallback_command` instead of `notify.command`.
@@ -37,10 +38,14 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 mod api;
+mod mdns;
 mod node;
 mod notice;
+mod team;
 
+pub use mdns::find_invite;
 use node::Node;
+pub use team::{Joined, join};
 
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 const DETACH_WAIT: Duration = Duration::from_secs(5);
@@ -78,8 +83,17 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 			return Err(e);
 		}
 	};
+	let tcp = match team::bind(&cfg).await {
+		Ok(l) => l,
+		Err(e) => {
+			for s in [paths.socket(), paths.link_socket()] {
+				let _ = std::fs::remove_file(s);
+			}
+			return Err(e);
+		}
+	};
 	info!(name = %cfg.name, "daemon started");
-	let r = serve(paths.clone(), cfg, identity, api, links).await;
+	let r = serve(paths.clone(), cfg, identity, api, links, tcp).await;
 	for s in [paths.socket(), paths.link_socket()] {
 		let _ = std::fs::remove_file(s);
 	}
@@ -176,8 +190,12 @@ async fn serve(
 	identity: Arc<sc_proto::Identity>,
 	api: UnixListener,
 	links: UnixListener,
+	tcp: Vec<tokio::net::TcpListener>,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
+	let listen: Vec<std::net::SocketAddr> = tcp.iter().filter_map(|l| l.local_addr().ok()).collect();
+	let gate = team::Gate::new(&cfg);
+	let mdns_on = cfg.discovery.mdns;
 	let path_env = sc_caps::resolve_path(&cfg).await;
 	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
 		.await
@@ -265,6 +283,9 @@ async fn serve(
 		stash_q,
 		quotas: Default::default(),
 		notify_slots,
+		listen,
+		invites: Default::default(),
+		mdns: Default::default(),
 	});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));
@@ -292,6 +313,12 @@ async fn serve(
 	});
 	tasks.spawn(accept_api(node.clone(), api));
 	tasks.spawn(accept_links(mesh.clone(), links));
+	for l in tcp {
+		tasks.spawn(team::serve(node.clone(), l, gate.clone()));
+	}
+	if let Some(port) = node.listen.first().map(|a| a.port()).filter(|_| mdns_on) {
+		tasks.spawn(mdns::discovery(node.clone(), port));
+	}
 
 	let mut stop = node.shutdown.subscribe();
 	let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -320,6 +347,9 @@ async fn serve(
 	})
 	.await;
 	mesh.shutdown().await;
+	if let Some(Some(d)) = node.mdns.get() {
+		let _ = d.shutdown();
+	}
 	tasks.shutdown().await;
 	Ok(())
 }

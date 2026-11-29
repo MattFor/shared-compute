@@ -213,8 +213,44 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
+		ApiRequest::Invite { group, ttl_s } => return invite(node, group, ttl_s, r, w).await,
 	};
 	send(w, &answer).await
+}
+
+/// `Invite`: the code at once, then who joined (or why nobody did), then `End`. The invite lasts as long as the
+/// client stays connected, up to its time.
+async fn invite(
+	node: &Arc<Node>,
+	group: String,
+	ttl_s: u64,
+	r: &mut Reader,
+	w: &mut OwnedWriteHalf,
+) -> std::io::Result<()> {
+	let (slot, code, outcome) = match crate::team::open(node, &group) {
+		Ok(x) => x,
+		Err(e) => return send(w, &error(format!("{e:#}"))).await,
+	};
+	let listen = node.listen.iter().map(ToString::to_string).collect();
+	if let Err(e) = send(w, &ApiResponse::Invited { code, listen }).await {
+		crate::team::withdraw(node, slot, "the client went away");
+		return Err(e);
+	}
+	let answer = tokio::select! {
+		o = outcome => match o {
+			Ok(Ok(name)) => ApiResponse::Joined { name },
+			Ok(Err(why)) => error(why),
+			Err(_) => error("the invite closed"),
+		},
+		() = tokio::time::sleep(crate::team::ttl(ttl_s)) => error("the invite expired"),
+		() = closed(r) => {
+			crate::team::withdraw(node, slot, "the client went away");
+			return Ok(());
+		}
+	};
+	crate::team::withdraw(node, slot, "the invite ended");
+	send(w, &answer).await?;
+	send(w, &ApiResponse::End).await
 }
 
 /// Forward a stash operation's events to the client until the operation drops its sender.
