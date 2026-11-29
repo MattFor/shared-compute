@@ -32,6 +32,7 @@ mod tests {
 				r.read_exact(&mut b).await.unwrap();
 				w.write_all(&b).await.unwrap();
 			}
+			l
 		});
 		for _ in 0..2 {
 			let mut c = connect(&p).await.unwrap();
@@ -40,9 +41,18 @@ mod tests {
 			c.read_exact(&mut b).await.unwrap();
 			assert_eq!(&b, b"ping");
 		}
-		server.await.unwrap();
-		// A daemon that died left its socket (or pipe name) behind: connecting says nobody is there.
-		assert!(connect(&p).await.is_err());
+		drop(server.await.unwrap());
+		// A daemon that died left its socket (or pipe name) behind: connecting says nobody is there. (A child
+		// another test forks holds the listener until it execs, so give that a moment.)
+		let mut gone = false;
+		for _ in 0..50 {
+			gone = connect(&p).await.is_err();
+			if gone {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+		assert!(gone);
 		// The next daemon binds over it.
 		let _again = Listener::bind(&p).unwrap();
 	}
