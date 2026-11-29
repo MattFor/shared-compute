@@ -771,6 +771,58 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	};
 	assert!(sessions.iter().all(|s| s.node == "b"), "{sessions:?}");
 
+	// b's chats get one receipt from a as a whole, matching a session or not, and never a read receipt.
+	let mut sent = Vec::new();
+	for target in ["tester@a", "tester:nobody@a", "tester"] {
+		let r = b
+			.ask(ApiRequest::Send {
+				target: ChatTarget::parse(target, &["tester"]),
+				text: "hi".into(),
+				from_session: None,
+				reply_to: None,
+				attachments: vec![],
+			})
+			.await;
+		let ApiResponse::Sent { id } = r else { panic!("{r:?}") };
+		sent.push(id);
+	}
+	let read = a
+		.ask(ApiRequest::Inbox {
+			session: Some(addr("a", "s-a")),
+			ack: true,
+			wait_s: Some(20),
+		})
+		.await;
+	assert!(
+		matches!(read, ApiResponse::Messages { ref messages } if !messages.is_empty()),
+		"{read:?}"
+	);
+	let node_a = SessionAddr {
+		node: "a".into(),
+		agent: String::new(),
+		id: String::new(),
+	};
+	let traffic = async || match b
+		.ask(ApiRequest::Traffic {
+			since_ms: None,
+			limit: None,
+		})
+		.await
+	{
+		ApiResponse::Traffic { events } => events,
+		other => panic!("{other:?}"),
+	};
+	until("a node receipt for each of b's chats", async || {
+		let events = traffic().await;
+		sent.iter()
+			.all(|id| events.iter().any(|e| e.id == *id && e.delivered == [node_a.clone()]))
+	})
+	.await;
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	for e in traffic().await.iter().filter(|e| sent.contains(&e.id)) {
+		assert!(e.delivered == [node_a.clone()] && e.read.is_empty(), "{e:?}");
+	}
+
 	// Leaving the team removes its peers here; a stops seeing b.
 	assert_eq!(
 		Config::remove_group(&b.paths, "a").unwrap(),

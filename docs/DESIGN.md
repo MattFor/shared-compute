@@ -142,7 +142,7 @@ Dest = Node(String) | Broadcast
 | 9 | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it) | Node (the one chosen to show it) |
 | 10 | `PresenceTouch` | Broadcast |
 | 2 | `Chat` | Node or Broadcast |
-| 3 | `ChatReceipt { msg_id, session, state: Delivered or Read }` | Node (the sender) |
+| 3 | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender) |
 | 4 | `JobFrame` | Node |
 | 5 | `E2eAck { id }` | Node (the origin of `id`) |
 | 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end | Node |

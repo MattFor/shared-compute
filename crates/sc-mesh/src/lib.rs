@@ -1228,6 +1228,11 @@ impl Mesh {
 			.collect()
 	}
 
+	/// The group `node` is in here, `None` for this node's own mesh (and nodes it does not know).
+	pub fn group_of(&self, node: &str) -> Option<String> {
+		self.st().scope_of(node).map(String::from)
+	}
+
 	/// Whether this node may send `g` to `node` (always to itself).
 	pub fn may_send(&self, node: &str, g: Grant) -> bool {
 		node == self.me() || self.st().send_of(node).contains(&g)

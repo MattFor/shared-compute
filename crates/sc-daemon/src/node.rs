@@ -577,6 +577,20 @@ impl Node {
 		if chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
 			return;
 		}
+		// A group that does not see this node's sessions hears one receipt for the node as a whole, sent before
+		// matching, so its targets cannot probe for sessions; `receipt` keeps the per-session ones from it.
+		if self.hides_sessions(from) {
+			let r = ChatReceipt {
+				msg_id: id,
+				session: SessionAddr {
+					node: self.me.clone(),
+					agent: String::new(),
+					id: String::new(),
+				},
+				state: ReceiptState::Delivered,
+			};
+			self.send_bg(from, kind::CHAT_RECEIPT, &r, false);
+		}
 		let matched: Vec<SessionAddr> = self
 			.sessions()
 			.iter()
@@ -633,13 +647,21 @@ impl Node {
 		expected_in(&self.paths.received(), from, a)
 	}
 
-	/// Record a receipt here, and send it to the message's origin when that is another node.
+	/// Record a receipt here, and send it to the message's origin when that is another node that may see this
+	/// node's sessions.
 	pub fn receipt(&self, to: &str, msg_id: MsgId, session: SessionAddr, state: ReceiptState) {
 		let r = ChatReceipt { msg_id, session, state };
 		self.apply_receipt(&r);
-		if to != self.me {
+		if to != self.me && !self.hides_sessions(to) {
 			self.send_bg(to, kind::CHAT_RECEIPT, &r, false);
 		}
+	}
+
+	/// Whether `node` is in a group that does not see this node's sessions (no `share_sessions`).
+	fn hides_sessions(&self, node: &str) -> bool {
+		self.mesh
+			.group_of(node)
+			.is_some_and(|g| self.cfg().group(&g).is_none_or(|g| !g.share_sessions))
 	}
 
 	fn apply_receipt(&self, r: &ChatReceipt) {
