@@ -56,6 +56,7 @@ impl Prober {
 			set.spawn(container_cap(path.clone(), engine));
 		}
 		set.spawn(ollama_caps(path.clone()));
+		set.spawn(sandbox_caps(self.cfg.sandbox.clone(), path.clone()));
 		let mut caps = Vec::new();
 		while let Some(r) = set.join_next().await {
 			caps.extend(r.unwrap_or_default());
@@ -563,6 +564,41 @@ fn parse_ollama_list(text: &str) -> Vec<Capability> {
 		.collect()
 }
 
+/// `sandbox/bwrap` and `sandbox/podman` for the sandboxes that work here and `[sandbox] backend` allows: bwrap must
+/// start a throwaway sandbox (user namespaces may be off), podman must answer `podman info`. Executors run
+/// sandboxed jobs only with a backend listed here.
+pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Vec<Capability> {
+	use sc_config::SandboxBackend as B;
+	let mut caps = Vec::new();
+	let bwrap = [
+		"--unshare-all",
+		"--die-with-parent",
+		"--ro-bind",
+		"/",
+		"/",
+		"--proc",
+		"/proc",
+		"--dev",
+		"/dev",
+		"true",
+	];
+	if matches!(cfg.backend, B::Auto | B::Bwrap)
+		&& let Some(p) = which("bwrap", &path_env)
+		&& run(&p, &bwrap, Some(&path_env), &[]).await.is_some_and(|o| o.ok)
+	{
+		caps.push(cap("sandbox/bwrap", "bubblewrap sandbox for jobs"));
+	}
+	if matches!(cfg.backend, B::Auto | B::Podman)
+		&& let Some(p) = which("podman", &path_env)
+		&& run(&p, &["info"], Some(&path_env), &[]).await.is_some_and(|o| o.ok)
+	{
+		let mut c = cap("sandbox/podman", "podman sandbox for jobs");
+		c.attrs.insert("image".into(), cfg.image);
+		caps.push(c);
+	}
+	caps
+}
+
 /// A POSIX shell: the one on `path_env` (Android has no `/bin/sh`), else `/bin/sh`.
 pub(crate) fn sh(path_env: &str) -> PathBuf {
 	which("sh", path_env).unwrap_or_else(|| "/bin/sh".into())
@@ -579,10 +615,14 @@ async fn declared_cap(path_env: String, c: sc_config::CapabilityConfig, i: usize
 			_ => CapState::Down,
 		},
 	};
+	let mut attrs = c.attrs;
+	if c.sandbox_ok {
+		attrs.insert("sandbox_ok".into(), "true".into());
+	}
 	let cap = Capability {
 		id: c.id,
 		version: c.version,
-		attrs: c.attrs,
+		attrs,
 		description: c.description,
 		runner: c.runner.is_some(),
 		exclusive: c.exclusive,
