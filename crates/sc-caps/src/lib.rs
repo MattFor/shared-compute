@@ -478,7 +478,10 @@ async fn run_cmd(
 		}
 	};
 	let pid = child.id();
-	match tokio::time::timeout(limit, child.wait_with_output()).await {
+	// Kept alive past a timeout: the tree is killed while its root still runs (Windows finds it through the root).
+	let wait = child.wait_with_output();
+	tokio::pin!(wait);
+	match tokio::time::timeout(limit, &mut wait).await {
 		Ok(Ok(o)) => Some(Output {
 			ok: o.status.success(),
 			stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -567,7 +570,13 @@ async fn tool_cap(path_env: String, name: String) -> Vec<Capability> {
 		_ => "--version",
 	};
 	let mut c = cap(&format!("tool/{}", slug(&name)), &name);
-	if let Some(o) = run(&prog, &[arg], Some(&path_env), &[]).await {
+	let out = run(&prog, &[arg], Some(&path_env), &[]).await;
+	// macOS ships stubs in /usr/bin (java, and python3 or git without the command line tools) that only say how to
+	// install the real tool: there a tool counts only when its version command succeeds.
+	if cfg!(target_os = "macos") && !out.as_ref().is_some_and(|o| o.ok) {
+		return vec![];
+	}
+	if let Some(o) = out {
 		// Some tools (java) print their version to stderr.
 		let text = if o.stdout.trim().is_empty() { o.stderr } else { o.stdout };
 		c.version = text.lines().find(|l| !l.trim().is_empty()).and_then(first_version);

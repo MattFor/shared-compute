@@ -71,3 +71,30 @@ pub(crate) async fn login_path() -> Option<String> {
 pub(crate) fn desktop_env() -> BTreeMap<String, String> {
 	BTreeMap::new()
 }
+
+#[cfg(test)]
+mod tests {
+	use std::time::{Duration, Instant};
+
+	#[tokio::test]
+	async fn a_timed_out_probe_dies_with_its_children() {
+		let d = tempfile::tempdir().unwrap();
+		let pid_file = d.path().join("child.pid");
+		let script = format!(
+			"$c = Start-Process -PassThru -WindowStyle Hidden ping -ArgumentList '-n','60','127.0.0.1'; \
+			 Set-Content -LiteralPath '{}' $c.Id; Start-Sleep 60",
+			pid_file.display()
+		);
+		let path = std::env::var("PATH").unwrap();
+		let ps = crate::which("powershell", &path).unwrap();
+		let args = ["-NoProfile", "-NonInteractive", "-Command", script.as_str()];
+		let out = crate::run_for(&ps, &args, Some(&path), &[], Duration::from_secs(8)).await;
+		assert!(out.is_none(), "the probe ran over its time");
+		let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+		let t = Instant::now();
+		while sc_config::os::pid_alive(pid) {
+			assert!(t.elapsed() < Duration::from_secs(10), "the probe's child outlived it");
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	}
+}
