@@ -23,6 +23,7 @@ rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 getrandom.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

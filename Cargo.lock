@@ -1284,6 +1284,7 @@ dependencies = [
  "rustix",
  "sc-config",
  "sc-proto",
+ "sha2",
  "shlex 1.3.0",
  "tempfile",
  "thiserror",

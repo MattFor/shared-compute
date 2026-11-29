@@ -41,13 +41,17 @@ Not defended against:
 ## Windows
 
 - The local API and link endpoints are named pipes. Each daemon start makes them under fresh random names
-  (`\\.\pipe\shared-compute-daemon-<random>`) and writes the names into `daemon.sock` and `link.sock` in its state
-  folder, which only this user can read, so another user cannot claim the name before the daemon does; the daemon
-  also refuses a name already taken (`first_pipe_instance`) and rejects clients from other machines.
+  (`\\.\pipe\shared-compute-daemon-<random>`) and writes each name with a random secret into `daemon.sock` and
+  `link.sock` in its state folder, which only this user can read, so another user cannot claim the name before the
+  daemon does; the daemon also refuses a name already taken (`first_pipe_instance`) and rejects clients from other
+  machines.
+- After an unclean stop those files stay behind with names another user could now take. A client therefore goes on
+  only while the daemon holds its lock on the file, and sends nothing but a random challenge until the pipe answers
+  with a hash of the file's secret and that challenge; a pipe that cannot is refused.
 - Not covered: the pipes keep Windows' default ACL (a custom one needs `unsafe` Win32 calls this code avoids), which
   lets another local user who learns a pipe's name (pipe names can be listed) open it for reading. Such a client
-  cannot write a request, so it learns nothing, but it holds a pipe instance until it closes. On a machine shared
-  with users you do not trust, run no daemon.
+  cannot write a challenge, so it gets no answer and learns nothing; its pipe instance is dropped after 5 s. On a
+  machine shared with users you do not trust, run no daemon.
 - No file modes: `identity.key`, `prekeys/` and the cache are protected by the folder ACL of `%APPDATA%` and
   `%LOCALAPPDATA%` only. Ownership of the socket folder is not checked (that too needs the Win32 security API);
   links and other reparse points are refused instead.

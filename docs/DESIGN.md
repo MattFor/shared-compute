@@ -643,11 +643,14 @@ is logged, never fatal.
 ## Local API
 
 A unix socket at `<state>/daemon.sock` (or in `daemon.socket_dir`; directory mode 700, socket 600). On Windows a named
-pipe instead, `\\.\pipe\shared-compute-daemon-<random>`, whose name the daemon writes into `daemon.sock` at start (and
-`link.sock` names the link pipe): the random part, from a folder only this user can read, keeps other users from
-claiming the name first; `first_pipe_instance` refuses a name already taken and remote clients are rejected. A custom
-pipe ACL would need `unsafe` Win32 calls, so the default one stays, which lets another local user who learns a name
-open the pipe for reading only: such a client can send no request and gets nothing. Newline-delimited
+pipe instead, `\\.\pipe\shared-compute-daemon-<random>`, whose name the daemon writes into `daemon.sock` at start,
+with a random 32-byte secret (and `link.sock` names the link pipe), and keeps that file share-locked while it runs:
+the random part, from a folder only this user can read, keeps other users from claiming the name first;
+`first_pipe_instance` refuses a name already taken and remote clients are rejected. A client goes on only while the
+file is locked (a dead daemon's name is anyone's), writes 32 random bytes, and expects
+SHA-256("shared-compute pipe v1" || secret || those bytes) back before it sends anything else. A custom pipe ACL
+would need `unsafe` Win32 calls, so the default one stays, which lets another local user who learns a name open the
+pipe for reading only: such a client can send no challenge and gets nothing. Newline-delimited
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
 - `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
   (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result;
