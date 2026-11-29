@@ -2,6 +2,7 @@
 
 use crate::node::{Node, lock};
 use anyhow::{Result, bail};
+use sc_config::Grant;
 use sc_proto::codec::to_cbor;
 use sc_proto::{Dest, Notice, Presence, PresenceTouch, kind, now_ms};
 use serde::{Deserialize, Serialize};
@@ -56,17 +57,32 @@ fn fallbacks(nodes: &[(String, Presence, bool)]) -> Vec<String> {
 	v.into_iter().map(|x| x.0.clone()).collect()
 }
 
-/// Every node's presence, with prompt touches heard here folded in.
+/// Every node's presence, with prompt touches heard here folded in; see [`granted_only`].
 pub(crate) fn report(node: &Node) -> Vec<(String, Presence, bool)> {
 	let now = now_ms();
 	let touches = lock(&node.touches).clone();
-	node.mesh
+	let rep = node
+		.mesh
 		.presence()
 		.into_iter()
 		.map(|(n, mut p, online)| {
 			if let Some(t) = touches.get(&n) {
 				let age = now.saturating_sub(*t);
 				p.prompt_age_ms = Some(p.prompt_age_ms.map_or(age, |a| a.min(age)));
+			}
+			(n, p, online)
+		})
+		.collect();
+	granted_only(rep, |n| node.mesh.may_send(n, Grant::Notify))
+}
+
+/// A node this one sends no notices to (`may` is false) neither shows them nor runs a fallback, whatever its
+/// presence claims, so its idle time and priority never win a route.
+fn granted_only(rep: Vec<(String, Presence, bool)>, may: impl Fn(&str) -> bool) -> Vec<(String, Presence, bool)> {
+	rep.into_iter()
+		.map(|(n, mut p, online)| {
+			if !may(&n) {
+				(p.can_notify, p.can_fallback) = (false, false);
 			}
 			(n, p, online)
 		})
@@ -108,6 +124,12 @@ pub(crate) async fn notify(node: &Node, mut notice: Notice, route: Option<String
 		}
 		"fallback" => fallback(node, &rep, notice).await,
 		n => {
+			if !node.mesh.may_send(n, Grant::Notify) {
+				bail!(
+					"{} does not send notices to {n} (its peer entry's `send` lacks notify)",
+					node.me
+				)
+			}
 			if !node.mesh.reachable(n) {
 				bail!("{n} is not reachable")
 			}
@@ -143,7 +165,7 @@ async fn send(node: &Node, to: &str, notice: &Notice, fallback: bool) -> bool {
 		show(node, to, body);
 		return true;
 	}
-	if !node.mesh.reachable(to) {
+	if !node.mesh.may_send(to, Grant::Notify) || !node.mesh.reachable(to) {
 		return false;
 	}
 	let Ok(b) = to_cbor(&body) else { return false };
@@ -294,6 +316,24 @@ mod tests {
 		];
 		assert_eq!(fallbacks(&nodes), ["c", "a", "b"]);
 		assert!(same_addr("::ffff:10.0.0.2", "10.0.0.2") && !same_addr("10.0.0.2", "10.0.0.3"));
+	}
+
+	#[test]
+	fn ungranted_nodes_never_win_a_route() {
+		let loud = Presence {
+			idle_ms: Some(0),
+			can_fallback: true,
+			priority: i32::MAX,
+			remote_viewer: true,
+			..p(Some(0), Some(0), true, i32::MAX)
+		};
+		let mut quiet = p(Some(5_000), None, false, 0);
+		quiet.can_fallback = true;
+		let rep = vec![("x".to_string(), loud, true), ("y".to_string(), quiet, true)];
+		assert_eq!(ranked(&rep, 300_000), ["x", "y"], "x would win on its claims");
+		let rep = granted_only(rep, |n| n == "y");
+		assert_eq!(ranked(&rep, 300_000), ["y"]);
+		assert_eq!(fallbacks(&rep), ["y"]);
 	}
 
 	#[test]

@@ -731,12 +731,9 @@ mod tests {
 	#[test]
 	fn peer_addresses() {
 		let p = |addrs: Vec<String>, dial: Option<DialSpec>| PeerConfig {
-			name: "x".into(),
-			key: sc_proto::Identity::generate("x").public(),
-			allow: vec![],
 			dial,
-			wake: None,
 			addrs,
+			..PeerConfig::new("x", sc_proto::Identity::generate("x").public())
 		};
 		let ssh = |s: &str| Some(DialSpec::Ssh(s.into()));
 		assert_eq!(

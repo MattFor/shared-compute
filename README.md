@@ -62,6 +62,8 @@ dial = { ssh = "ssh -o BatchMode=yes alice@laptop.lan shared-compute link --from
 
 `shared-compute peer add NAME KEY` does the same from the command line. Permissions are `message`, `jobs`,
 `introduce`, `store` and `tunnel`; give an ssh dial its own restricted key ([docs/security.md](docs/security.md)).
+`send` is the other direction, what this machine trusts the peer with: `jobs`, `store` and `notify` (all three
+unless the entry says otherwise; none for introduced machines unless `policy.introduced_send` says so).
 A peer allowed `introduce` vouches for the machines it lists, so a new machine joins the whole mesh by being added on
 one introducer. `shared-compute status`, `nodes` and `doctor` show what is linked and what is not.
 
@@ -119,8 +121,9 @@ shared-compute cancel JOB
 
 The job's files are the git top level of the current folder (else the folder itself), minus what `.gitignore`,
 `.ignore` and `.shared-compute-ignore` exclude; `.git/` is never sent. The machine that runs it keeps the workspace
-between jobs, so only changed files travel and incremental builds stay incremental. Output streams back live; new
-and changed files come back afterwards (`--no-return` turns that off), plus ignored files matching `--out`.
+between jobs, so only changed files travel and incremental builds stay incremental. Output streams back live;
+changed files come back afterwards (`--no-return` turns that off). New files, hidden paths and ignored files come
+back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
 
 ### Runners (VMs, containers, devices)

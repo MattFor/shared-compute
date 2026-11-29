@@ -75,6 +75,16 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
+- The other direction is `send` in the same entry: whether this node places jobs on the peer, stashes files on it or
+  routes notices to it (all three for a config peer without `send`, nothing for an introduced node unless
+  `policy.introduced_send`). What a node advertises about itself (capabilities, who it takes jobs from, load, free
+  disk, presence) is a claim: it only ranks nodes already granted, with its numbers clamped, so a node allowed only
+  `message` cannot attract jobs (and with them the working tree and its environment), stashes (whose `Stored`
+  answer frees local files) or notices, not even with `--on`.
+- Files a job brings back can change files the origin already had, never add code that runs there: unless a file
+  matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
+  with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
+  manifest copy lacked. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files.
 - Jobs run niced, pinned to their share of CPUs, with a clean environment (the job's own variables plus `PATH`,
   `HOME`, `LANG`, `TERM`) and a hard time limit. Returned files that would land outside the origin's root are
   refused; symlinks are recreated, never followed, and targets that are absolute or leave the root are refused.

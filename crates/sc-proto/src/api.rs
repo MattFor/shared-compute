@@ -342,6 +342,9 @@ pub struct NodeStatus {
 	pub last_seen_ms: u64,
 	/// What this node lets it do here (`message`, `jobs`, `introduce`).
 	pub allow: Vec<String>,
+	/// What this node may send to it (`jobs`, `store`, `notify`): placement, stash and notices use only nodes
+	/// granted here, whatever they advertise.
+	pub send: Vec<String>,
 	/// How this node reaches it, when known.
 	pub path: Option<crate::PathInfo>,
 }
@@ -441,7 +444,8 @@ pub struct RunRequest {
 	pub env: BTreeMap<String, String>,
 	/// Globs to bring back even when ignored.
 	pub outputs: Vec<String>,
-	/// Bring back changed or new non-ignored files (default true in the CLI).
+	/// Bring back changed files the manifest listed, hidden ones excepted (default true in the CLI); new or hidden
+	/// files come back only when they match `outputs`.
 	pub return_changed: bool,
 	/// Run on this node only.
 	pub on: Option<String>,

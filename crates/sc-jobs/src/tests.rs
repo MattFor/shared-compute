@@ -50,6 +50,7 @@ fn status(name: &str, max: u32, caps: Vec<sc_proto::Capability>) -> NodeStatus {
 			..Default::default()
 		},
 		online: true,
+		send: vec!["jobs".into()],
 		..Default::default()
 	}
 }
@@ -301,7 +302,7 @@ async fn artefacts_outputs_links_and_local_changes() {
 		"echo new > new.txt; mkdir -p target/release d; echo app > target/release/app; echo other > target/other; \
 		 echo changed > keep.txt; ln -s ../keep.txt d/link; echo started; sleep 1; echo remote > a.txt",
 	);
-	req.outputs = vec!["target/release/app".into()];
+	req.outputs = vec!["target/release/app".into(), "new.txt".into(), "d/*".into()];
 	let (h, mut rx) = n.start(req);
 	let (mut evs, mut edited) = (Vec::new(), false);
 	while let Some(e) = rx.recv().await {
@@ -455,6 +456,19 @@ async fn origin_refuses_hostile_artefacts() {
 	let home = tempfile::tempdir().unwrap();
 	let root = home.path().join("project");
 	fs::create_dir_all(root.join(".git/hooks")).unwrap();
+	for (p, mode) in [
+		("ok.txt", 0o644),
+		("plain.txt", 0o644),
+		("tool.sh", 0o755),
+		(".github/ci.yml", 0o644),
+	] {
+		write(&root, p, "before");
+		fs::set_permissions(
+			root.join(p),
+			<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+		)
+		.unwrap();
+	}
 	let (tx, mut rx) = mpsc::channel(64);
 	let origin = Arc::new(Origin::new(
 		Arc::new(cfg("alpha", 0)),
@@ -468,15 +482,27 @@ async fn origin_refuses_hostile_artefacts() {
 			if !matches!(f.msg, JobMsg::Submit(_)) {
 				continue;
 			}
+			// New files outside the manifest and hidden paths would run code here: `.envrc`, `build.rs`, ...
 			let files = [
 				("../evil", &b"x"[..]),
 				(".git/hooks/pre-commit", b"x"),
 				("ok.txt", b"fine"),
 				("bad.txt", b"y"),
+				(".envrc", b"x"),
+				("build.rs", b"x"),
+				(".cargo/config.toml", b"x"),
+				(".github/ci.yml", b"x"),
+				("plain.txt", b"now exec"),
+				("tool.sh", b"still exec"),
 			];
 			let mut entries: Vec<FileEntry> = files.iter().map(|(p, d)| file(p, d)).collect();
+			entries[2].hash = <sha2::Sha256 as sha2::Digest>::digest(b"fine").to_vec();
 			entries[3].hash = vec![0; 32];
+			for e in &mut entries[8..] {
+				e.mode = 0o755;
+			}
 			entries.push(link("esc", "../../outside"));
+			entries.push(link("new-link", "ok.txt"));
 			let mut msgs = vec![
 				JobMsg::Accepted { cached_files: 0 },
 				JobMsg::Artefacts { files: entries },
@@ -519,10 +545,36 @@ async fn origin_refuses_hostile_artefacts() {
 	}
 	let mut s = skipped(&evs);
 	s.sort();
-	assert_eq!(s, ["../evil", ".git/hooks/pre-commit", "bad.txt", "esc"], "{evs:?}");
+	assert_eq!(
+		s,
+		[
+			"../evil",
+			".cargo/config.toml",
+			".envrc",
+			".git/hooks/pre-commit",
+			".github/ci.yml",
+			"bad.txt",
+			"build.rs",
+			"esc",
+			"new-link"
+		],
+		"{evs:?}"
+	);
 	assert_eq!(read(&root, "ok.txt"), "fine");
 	assert!(!home.path().join("evil").exists() && !root.join(".git/hooks/pre-commit").exists());
 	assert!(!root.join("bad.txt").exists() && !root.join("esc").exists());
+	for p in [".envrc", "build.rs", ".cargo", "new-link"] {
+		assert!(fs::symlink_metadata(root.join(p)).is_err(), "{p} was written");
+	}
+	assert_eq!(read(&root, ".github/ci.yml"), "before");
+	let mode =
+		|p: &str| std::os::unix::fs::PermissionsExt::mode(&fs::metadata(root.join(p)).unwrap().permissions()) & 0o777;
+	assert_eq!(
+		(read(&root, "plain.txt"), mode("plain.txt")),
+		("now exec".into(), 0o644),
+		"no new exec bit"
+	);
+	assert_eq!(mode("tool.sh"), 0o755, "an executable stays executable");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -549,6 +601,7 @@ async fn runner_stages_run_in_order_with_placeholders() {
 	let mut req = n.req("echo 'hi there'");
 	req.cwd = n.root.join("sub").to_string_lossy().into();
 	req.needs = vec!["env/fake".into()];
+	req.outputs = vec!["made.txt".into()];
 	let (r, evs) = n.run(req.clone()).await;
 	r.unwrap();
 	assert!(matches!(&evs[0], JobEvent::Placed { runner: Some(r), .. } if r == "env/fake"));
@@ -637,7 +690,7 @@ async fn exclusive_capability_runs_one_job_at_a_time() {
 		while let Some(e) = rx.recv().await {
 			evs.push(e);
 		}
-		h.await.unwrap().unwrap();
+		h.await.unwrap().unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
 		assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
 	}
 }
@@ -681,7 +734,8 @@ async fn no_inputs_runs_in_scratch_and_brings_everything_back() {
 	assert_eq!(output(&evs, Stream::Stdout), "", "the scratch folder starts empty");
 	assert_eq!(synced_files(&evs), 0);
 	assert_eq!(read(&dl, "out.bin"), "data\n");
-	assert_eq!(read(&dl, "d/y"), "x\n");
+	assert!(!dl.join("d").exists(), "without --out only top-level files come back");
+	assert_eq!(skipped(&evs), ["d/y"]);
 	let base = n.beta.workspaces().join("alpha");
 	assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "scratch removed");
 }
@@ -773,12 +827,9 @@ async fn wakes_an_offline_node() {
 	let m2 = mark.clone();
 	let mut alpha = cfg("alpha", 0);
 	alpha.peers.push(PeerConfig {
-		name: "beta".into(),
-		key: sc_proto::Identity::generate("beta").public(),
 		allow: vec![],
-		dial: None,
 		wake: Some(format!("touch {}", mark.display())),
-		addrs: vec![],
+		..PeerConfig::new("beta", sc_proto::Identity::generate("beta").public())
 	});
 	let mut n = net_with(
 		alpha,

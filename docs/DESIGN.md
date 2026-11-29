@@ -217,8 +217,19 @@ Per node, in its config:
 name = "laptop"
 key = "ed25519:BASE64"
 allow = ["message", "jobs", "introduce"]   # what this peer may do HERE
+send = ["jobs", "store", "notify"]         # what this node may send THERE (default: all three)
 dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {self}" }   # optional
 ```
+
+- `send` is the outbound side: whether this node places jobs on that peer (the working tree and env go there,
+  files come back), stashes files on it (its `Stored` answer may free the local copy) and routes notices to it.
+  Placement, holder choice and notice routing consider only nodes granted the matching entry; others are listed as
+  ineligible with the reason, and `--on` / `stash --on` / `notify --route` cannot override it. A config peer
+  without `send` gets all three; an introduced node gets `policy.introduced_send` (default none).
+- Everything a node says about itself (capabilities, `accepts_jobs_from`, `auto_place`, load, free disk,
+  `stash_from`, presence) is a claim. It is used only to choose among granted nodes, and placement clamps the
+  numbers: `weight` to 0.1-4, CPUs to 256 and to the node's own `cpus_per_job`, a load that is not a number counts as
+  fully busy.
 
 - `store`: it may stash files here (up to `stash.max_gb`, never below `stash.min_free_gb` free). `tunnel`: it may
   open tunnels to the `host:port` targets in `tunnel.allow` here.
@@ -289,7 +300,7 @@ JobSpec {
   manifest: Vec<FileEntry>,       // every non-ignored file under the root (its first part, see below)
   manifest_parts: u32,            // ManifestParts that follow the Submit (0: the manifest is all here)
   outputs: Vec<String>,           // globs to send back even when ignored (target/release/app)
-  return_changed: bool,           // send back changed or new non-ignored files (default true)
+  return_changed: bool,           // send back changed non-ignored files (default true; see Artefacts)
   timeout_s: Option<u64>, mem_mb: Option<u64>, disk_mb: Option<u64>,
   no_inputs: bool, keep_remote: bool, queue_s: Option<u64>,
   ts_ms: u64,                     // when the origin made it (freshness)
@@ -297,10 +308,11 @@ JobSpec {
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
 
-- **Placement** (sc-jobs, at the origin): keep online nodes whose capabilities satisfy every `needs` entry, that
-  accept jobs from the origin, have a free slot, and either `auto_place` or were named with `--on`. Score:
+- **Placement** (sc-jobs, at the origin): keep online nodes this node may send jobs to (`send`, see Trust), whose
+  capabilities satisfy every `needs` entry, that accept jobs from the origin, have a free slot, and either
+  `auto_place` or were named with `--on`. Score:
   `free_cpus * weight + 4 * cached_workspace - 8 * on_battery - transfer_s / 2 - 20 * (metered and moved_mb > 50)`,
-  with free_cpus = `min(cpus_per_job, cpus - load1)`. `moved_mb` is the upload (the whole manifest, or a tenth of it
+  with free_cpus = `min(cpus_per_job, cpus - load1)` and the clamps from Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
   when the node holds the workspace) plus a tenth of the manifest for results when `return_changed` or `outputs` is
   set; `transfer_s = moved_mb / rate`, the rate being the path's measured `rate_kib_s` when known, else a guess from
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
@@ -335,12 +347,17 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `HOME`, `LANG`, `TERM` from the daemon.
 - **Artefacts**: after exit, the executor sends back new or changed non-ignored files (when `return_changed`) and
   files matching `outputs`. The origin writes them under its root, refusing paths that escape it, and reports files
-  it skipped because they changed locally during the job.
+  it skipped because they changed locally during the job. Unless a file matches `outputs`, the origin also refuses
+  it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
+  path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
+  manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
+  runs here.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
-  manifest and no sync; with no `outputs` given, every file the job leaves there comes back. `fetch URL` is
+  manifest and no sync; with no `outputs` given, the regular files the job leaves at the top of that folder come
+  back (nothing hidden, no folders, no links, no executable bits). `fetch URL` is
   `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL` with `NAME` brought back (or kept remote).
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`); the origin records it like any `stash put` with `StashEntry.kept` set and `source` the
@@ -371,7 +388,8 @@ parts }`); the holder checks `store` permission, `stash.max_gb` and `stash.min_f
 delete its local copy (`--remove-local`), and it never deletes anything when `ok` is false. `Fetch` streams the item
 back (`Files { files, parts }`, then blobs, verified again on arrival); `Delete` removes it on the holder. The origin
 keeps `stash.jsonl` with every item; a holder keeps `meta.json` beside each item it holds for whom. Holders are
-chosen by most free disk among online nodes that accept the origin.
+chosen by most free disk among online nodes this node may stash on (`send` has `store`) that accept the origin;
+`--on` names one of those only.
 
 A file list that would not fit one frame goes as `Offer` (or `Files`) with its first part and `parts`, followed by
 that many `FilesPart { files }` of at most 512 KiB each. A holder keeps such a list in memory, reserving and creating
@@ -396,6 +414,8 @@ person types a prompt; when the session's ssh connection comes from another node
 peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits there.
 
 `Notify { notice, route }` picks where the notice is shown:
+Only nodes this node may send notices to (`send` has `notify`) count: another node's `can_notify`, `can_fallback`,
+idle time and priority are ignored otherwise, and a named route must be one of them.
 - `active` (default): among online nodes with `can_notify`, those whose freshest sign (`idle_ms` or
   `prompt_age_ms`) is younger than `presence.active_s`; the freshest wins; within 10 s of each other a
   `remote_viewer` node beats the one it is viewing, then higher `priority`, then name. The notice is sent there
@@ -500,6 +520,7 @@ compression = "auto"            # off, lz4, brotli
 
 [policy]
 introduced_allow = ["message"]
+introduced_send = []            # jobs, store, notify: what this node may send to introduced nodes
 
 [jobs]
 max_jobs = 2                    # 0: never run jobs here
@@ -546,6 +567,7 @@ on_agent_finish = false
 name = "desktop"
 key = "ed25519:..."
 allow = ["message", "jobs", "introduce"]
+send = ["jobs", "store", "notify"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 user@desktop.lan shared-compute link --from {self}" }
 
 [daemon]
@@ -594,8 +616,9 @@ Reply: shared-compute send --reply <id> "..."
 ```text
 shared-compute [--json] COMMAND                    --json: JSON instead of text from read commands
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
-shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [--ssh CMD | --exec CMD |
-                   --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... | rm NAME | ls | retry NAME
+shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [--send jobs,store,notify|none]
+                   [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... | rm NAME | ls |
+                   retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME ed25519:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
 shared-compute status | nodes | caps [NEEDS...] | where NEEDS...

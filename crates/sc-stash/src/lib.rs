@@ -417,10 +417,15 @@ impl Stash {
 
 	fn pick_holder(&self, on: Option<String>, total: u64, nodes: &[NodeStatus]) -> Result<String> {
 		let me = &self.cfg.name;
+		// Its `Stored` answer may free the local copy: only a node this one chose to stash on is asked.
+		let granted = |n: &NodeStatus| n.send.iter().any(|g| g == "store");
 		// A node holding its own stash would also make looped-back frames ambiguous between the two roles.
 		if let Some(n) = on {
 			if n == *me {
 				bail!("{me} cannot hold its own stash")
+			}
+			if !nodes.iter().any(|x| x.info.name == n && granted(x)) {
+				bail!("{me} does not stash files on {n} (its peer entry's `send` lacks store)")
 			}
 			return Ok(n);
 		}
@@ -430,6 +435,7 @@ impl Stash {
 			.filter(|n| {
 				let i = &n.info;
 				n.online
+					&& granted(n)
 					&& i.name != *me
 					&& i.stash_from.iter().any(|s| s == "*" || s == me)
 					&& i.stash_max_mb.saturating_sub(i.stash_used_mb) >= need
@@ -1721,6 +1727,7 @@ mod tests {
 	fn node_b() -> NodeStatus {
 		let mut n = NodeStatus {
 			online: true,
+			send: vec!["store".into()],
 			..Default::default()
 		};
 		n.info.name = "b".into();
@@ -1875,7 +1882,7 @@ mod tests {
 		let (data, _) = tree(p.home_a.path());
 		let (tx, mut rx) = events();
 		let err =
-			p.a.put(vec![s(&data)], Some("b".into()), true, vec![], tx)
+			p.a.put(vec![s(&data)], Some("b".into()), true, vec![node_b()], tx)
 				.await
 				.unwrap_err();
 		assert!(format!("{err:#}").contains("does not match its hash"), "{err:#}");
@@ -1892,13 +1899,44 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn only_a_granted_holder_is_asked() {
+		let p = pair(cfg("b", 1, 0), None);
+		let (data, _) = tree(p.home_a.path());
+		let mut b = node_b();
+		b.send = vec!["jobs".into(), "notify".into()];
+		b.info.load.disk_free_mb = u64::MAX;
+		for (on, why) in [(None, "no online node"), (Some("b".to_string()), "lacks store")] {
+			let (tx, _rx) = events();
+			let err =
+				p.a.put(vec![s(&data)], on, true, vec![b.clone()], tx)
+					.await
+					.unwrap_err();
+			assert!(format!("{err:#}").contains(why), "{err:#}");
+			assert!(data.join("a/b/c.txt").exists());
+		}
+		let (tx, _rx) = events();
+		let err =
+			p.a.put(vec![s(&data)], Some("x".into()), true, vec![], tx)
+				.await
+				.unwrap_err();
+		assert!(
+			format!("{err:#}").contains("lacks store"),
+			"an unknown node is not asked: {err:#}"
+		);
+		assert!(
+			!Paths::from_home(p.home_b.path()).stash_dir().join("a").exists(),
+			"b was offered something"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn holder_refuses_without_room() {
 		for (max_gb, min_free_gb, why) in [(0, 0, "does not hold"), (1, 1 << 40, "not enough free disk")] {
 			let p = pair(cfg("b", max_gb, min_free_gb), None);
 			let (data, _) = tree(p.home_a.path());
 			let (tx, _rx) = events();
 			let err =
-				p.a.put(vec![s(&data)], Some("b".into()), true, vec![], tx)
+				p.a.put(vec![s(&data)], Some("b".into()), true, vec![node_b()], tx)
 					.await
 					.unwrap_err();
 			assert!(format!("{err:#}").contains(why), "{err:#}");
@@ -2052,7 +2090,7 @@ mod tests {
 		let (data, _) = tree(p.home_a.path());
 		let (tx, _rx) = events();
 		let e =
-			p.a.put(vec![s(&data)], Some("b".into()), false, vec![], tx)
+			p.a.put(vec![s(&data)], Some("b".into()), false, vec![node_b()], tx)
 				.await
 				.unwrap();
 		assert!(data.join("a/b/c.txt").exists(), "kept without remove_local");

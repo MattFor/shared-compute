@@ -39,12 +39,8 @@ fn ident(name: &str) -> Arc<Identity> {
 
 fn peer(id: &Identity, allow: &[Permission]) -> PeerConfig {
 	PeerConfig {
-		name: id.name.clone(),
-		key: id.public(),
 		allow: allow.to_vec(),
-		dial: None,
-		wake: None,
-		addrs: vec![],
+		..PeerConfig::new(&id.name, id.public())
 	}
 }
 

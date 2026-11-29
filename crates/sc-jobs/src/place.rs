@@ -4,6 +4,11 @@ use sc_config::{CapabilityConfig, Config};
 use sc_proto::api::{Candidate, NodeStatus, RunRequest};
 use sc_proto::{CapState, Capability, PathInfo, Requirement};
 
+/// Most CPUs placement credits a node with, whatever it reports.
+const MAX_CPUS: u32 = 256;
+/// The range a node's advertised per-CPU `weight` is clamped to.
+const WEIGHT: (f64, f64) = (0.1, 4.0);
+
 /// Rank nodes for a job (DESIGN.md, Placement). Includes excluded nodes with `eligible = false` and the reason in
 /// `notes`, so `where` can explain itself. `self_name` is this node; it competes without transfer cost.
 /// `cached(node)` says whether that node already holds this workspace.
@@ -76,6 +81,10 @@ fn score(
 		None if !i.auto_place => exclude(&mut c, "takes jobs only with --on".into()),
 		_ => {}
 	}
+	// What a node says about itself counts only once this node chose to send it work.
+	if !is_self && !n.send.iter().any(|g| g == "jobs") {
+		exclude(&mut c, format!("{me} sends it no jobs (peer send)"));
+	}
 	if !is_self && !i.accepts_jobs_from.iter().any(|a| a == "*" || a == me) {
 		exclude(&mut c, format!("does not accept jobs from {me}"));
 	}
@@ -99,13 +108,23 @@ fn score(
 		exclude(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
 	}
 
-	let per_job = if i.slots.cpus_per_job == 0 {
-		l.cpus
-	} else {
-		i.slots.cpus_per_job
+	let cpus = l.cpus.min(MAX_CPUS);
+	let per_job = match i.slots.cpus_per_job {
+		0 => cpus,
+		n => n.min(cpus),
 	};
-	let free = f64::from(per_job).min(f64::from(l.cpus) - f64::from(l.load1)).max(0.0);
-	let weight = if l.weight > 0.0 { f64::from(l.weight) } else { 1.0 };
+	// A load that is not a number counts as fully busy; a negative one as idle.
+	let load1 = if l.load1.is_finite() {
+		f64::from(l.load1).max(0.0)
+	} else {
+		f64::from(cpus)
+	};
+	let free = f64::from(per_job).min(f64::from(cpus) - load1).max(0.0);
+	let weight = if l.weight > 0.0 {
+		f64::from(l.weight).clamp(WEIGHT.0, WEIGHT.1)
+	} else {
+		1.0
+	};
 	score += free * weight;
 	c.notes.push(format!("{free:.1} free cpus x {weight}"));
 	if cached(&i.name) {
@@ -249,6 +268,7 @@ mod tests {
 				..Default::default()
 			},
 			online: true,
+			send: vec!["jobs".into()],
 			..Default::default()
 		}
 	}
@@ -383,6 +403,44 @@ mod tests {
 			get(&place(&all, "me", &r, 0.0, &|_| false), "full").eligible,
 			"queueing keeps a full node"
 		);
+	}
+
+	#[test]
+	fn only_granted_nodes_and_clamped_claims() {
+		// It advertises everything and asks for every job: without the grant it gets none, not even with --on.
+		let mut liar = node("liar", u32::MAX, vec![]);
+		liar.send.clear();
+		liar.info.load.weight = f32::INFINITY;
+		liar.info.slots.cpus_per_job = 0;
+		let honest = node("honest", 4, vec![]);
+		let c = place(&[liar.clone(), honest.clone()], "me", &req(&[]), 0.0, &|_| false);
+		assert_eq!(c[0].node, "honest");
+		assert!(
+			get(&c, "liar")
+				.notes
+				.iter()
+				.any(|n| n == "me sends it no jobs (peer send)")
+		);
+		let on = RunRequest {
+			on: Some("liar".into()),
+			..Default::default()
+		};
+		assert!(
+			place(&[liar.clone()], "me", &on, 0.0, &|_| false)
+				.iter()
+				.all(|c| !c.eligible)
+		);
+
+		// Granted, its numbers still count only within bounds.
+		liar.send = vec!["jobs".into()];
+		let c = place(&[liar.clone()], "me", &req(&[]), 0.0, &|_| false);
+		assert_eq!(c[0].score, f64::from(MAX_CPUS) * WEIGHT.1);
+		liar.info.load.load1 = f32::NAN;
+		assert_eq!(place(&[liar.clone()], "me", &req(&[]), 0.0, &|_| false)[0].score, 0.0);
+		liar.info.load.load1 = -100.0;
+		liar.info.load.weight = f32::NAN;
+		liar.info.slots.cpus_per_job = 8;
+		assert_eq!(place(&[liar], "me", &req(&[]), 0.0, &|_| false)[0].score, 8.0);
 	}
 
 	fn via(name: &str, cpus: u32, kind: &str, via: &str, rate_kib_s: Option<u64>, metered: bool) -> NodeStatus {

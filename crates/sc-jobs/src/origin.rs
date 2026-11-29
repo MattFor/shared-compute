@@ -478,13 +478,14 @@ impl Shared {
 					}
 				}
 				JobMsg::Artefacts { files } => {
-					for e in files {
+					for mut e in files {
 						let path = e.path.clone();
-						match artefact_ok(&e, spec, &globs) {
+						let was = by_path.get(path.as_str()).copied();
+						match artefact_ok(&e, spec, &globs, was) {
 							Err(why) => {
 								let _ = ev(JobEvent::Skipped { path, reason: why }).await;
 							}
-							Ok(()) => match &e.link {
+							Ok(asked) => match &e.link {
 								Some(t) => {
 									let r = write_link(&target, &e.path, t);
 									let _ = ev(match r {
@@ -496,7 +497,13 @@ impl Shared {
 									})
 									.await;
 								}
-								None => inc.expect(e),
+								None => {
+									// Exec bits only where the manifest had them, unless `outputs` asked for it.
+									if !asked {
+										e.mode &= !0o111 | was.map_or(0, |w| w.mode & 0o111);
+									}
+									inc.expect(e)
+								}
 							},
 						}
 					}
@@ -571,17 +578,43 @@ fn no_node(cands: &[Candidate]) -> anyhow::Error {
 	)
 }
 
-/// Whether an artefact may be written here: a safe path, and something this job asked for.
-fn artefact_ok(e: &FileEntry, spec: &JobSpec, globs: &globset::GlobSet) -> Result<(), String> {
+/// Whether an artefact may be written here: a safe path, something this job asked for, and nothing that would run
+/// code here unasked. Without a match in `outputs`, only files the manifest listed (`was`) come back, never a
+/// hidden path (`.envrc`, `.cargo/config.toml`), and a no-inputs job brings back only top-level, non-hidden
+/// regular files. `Ok(true)` when `outputs` asked for it by name.
+fn artefact_ok(
+	e: &FileEntry,
+	spec: &JobSpec,
+	globs: &globset::GlobSet,
+	was: Option<&FileEntry>,
+) -> Result<bool, String> {
 	fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
 	if let Some(t) = &e.link {
 		fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
 	}
-	let all = spec.no_inputs && spec.outputs.is_empty();
-	if !all && !(spec.return_changed && !spec.no_inputs) && !globs.is_match(&e.path) {
+	if globs.is_match(&e.path) {
+		return Ok(true);
+	}
+	let hidden = e.path.split('/').any(|c| c.starts_with('.'));
+	if spec.no_inputs {
+		if !spec.outputs.is_empty() {
+			return Err("not asked for".into());
+		}
+		if hidden || e.path.contains('/') || e.link.is_some() {
+			return Err("only top-level files come back without --out".into());
+		}
+		return Ok(false);
+	}
+	if !spec.return_changed {
 		return Err("not asked for".into());
 	}
-	Ok(())
+	if hidden {
+		return Err("a hidden path comes back only with --out".into());
+	}
+	if was.is_none() {
+		return Err("a new file comes back only with --out".into());
+	}
+	Ok(false)
 }
 
 /// `Submit(spec)`, or when its manifest does not fit one frame, a `Submit` with the first part and

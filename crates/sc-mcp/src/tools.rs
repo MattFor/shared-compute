@@ -50,14 +50,16 @@ pub(crate) fn list() -> Value {
 			may test attributes (tool/python3:version>=3.12). Use before run_job.",
 			json!({"needs": strings("Requirements; empty lists every machine that takes jobs.")}), &[]),
 		tool("run_job", "Run a command on the best machine for its needs (another OS, a GPU, a toolchain, more memory \
-			or disk), with the git work tree of cwd synced there and changed files brought back. Returns the exit \
-			code, the last 200 lines of output and the files that came back.",
+			or disk), with the git work tree of cwd synced there and changed files brought back (new or hidden files \
+			only when they match `outputs`). Returns the exit code, the last 200 lines of output and the files that \
+			came back.",
 			json!({
 				"command": string("Shell command text (sh -c)."),
 				"argv": strings("Or the command as words, run directly."),
 				"cwd": string("Absolute working folder; its git top level (else itself) is synced."),
 				"needs": strings("Requirements (see find_environment)."),
 				"on": string("Run on this node only."),
+				"outputs": strings("Globs of files to bring back besides changed ones: new, hidden or ignored files."),
 				"timeout_s": {"type": "integer", "minimum": 1, "description": "Hard time limit in seconds."},
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
 				"keep_remote": boolean("Leave the results on that machine as a stashed item."),
@@ -298,6 +300,7 @@ async fn run_job(c: &mut sc_client::Client, args: &Value) -> Result<String> {
 		argv,
 		shell,
 		needs: strs(args, "needs"),
+		outputs: strs(args, "outputs"),
 		return_changed: true,
 		on: s(args, "on"),
 		timeout_s: args.get("timeout_s").and_then(Value::as_u64),

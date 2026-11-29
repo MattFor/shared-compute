@@ -43,12 +43,9 @@ impl Home {
 
 	fn peer(&self, allow: &[Permission], dial: bool) -> PeerConfig {
 		PeerConfig {
-			name: self.name.into(),
-			key: self.key,
 			allow: allow.to_vec(),
 			dial: dial.then(|| DialSpec::Unix(self.paths.link_socket().display().to_string())),
-			wake: None,
-			addrs: vec![],
+			..PeerConfig::new(self.name, self.key)
 		}
 	}
 
@@ -304,6 +301,7 @@ async fn three_nodes_end_to_end() {
 			shell: Some("cat in.txt; printf art > made.txt".into()),
 			on: Some("a".into()),
 			return_changed: true,
+			outputs: vec!["made.txt".into()],
 			..Default::default()
 		}))
 		.await;

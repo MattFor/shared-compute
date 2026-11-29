@@ -136,7 +136,8 @@ pub struct JobSpec {
 	pub manifest_parts: u32,
 	/// Globs (relative to the root) sent back even when ignored.
 	pub outputs: Vec<String>,
-	/// Send back changed or new non-ignored files.
+	/// Send back changed non-ignored files (the origin keeps only manifest files that are not hidden, unless they
+	/// match `outputs`).
 	pub return_changed: bool,
 	/// Hard time limit.
 	pub timeout_s: Option<u64>,

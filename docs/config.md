@@ -24,6 +24,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | key | type | default | meaning |
 |---|---|---|---|
 | `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here. |
+| `introduced_send` | list of [grants](#grants) | `[]` | What this node may send to nodes introduced by an introducer. |
 
 ## `[jobs]`
 
@@ -120,6 +121,7 @@ One table per known node.
 | `name` | string | required | Its node name. |
 | `key` | string | required | Its identity key, `ed25519:BASE64`, from its `shared-compute join-line`. |
 | `allow` | list of [permissions](#permissions) | `["message"]` | What it may do here. |
+| `send` | list of [grants](#grants) | `["jobs", "store", "notify"]` | What this node may send to it. |
 | `dial` | table | none | How to open a link to it; absent means this node never dials it (it may still dial in). |
 | `wake` | string | none | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline. |
 | `addrs` | list of strings | `[]` | Addresses its connections come from, to tell which node an ssh session was opened from (presence). |
@@ -145,6 +147,17 @@ node's name), `{peer}` (the peer's name) and `{config}` (this node's config fold
 | `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow` |
 | `store` | stash files here, within `stash.max_gb` and `stash.min_free_gb` |
 | `tunnel` | open tunnels to the targets in `tunnel.allow` |
+
+### Grants
+
+The other direction: what this node trusts the peer with. A node's own claims (capabilities, load, free disk,
+presence) count only among the nodes granted here; `--on` cannot reach past it.
+
+| grant | this node may |
+|---|---|
+| `jobs` | place jobs there (the working tree and job env go with them; results come back) |
+| `store` | stash files there, freeing the local copy on its word with `--remove-local` |
+| `notify` | route notices there |
 
 ## `[[capability]]`
 

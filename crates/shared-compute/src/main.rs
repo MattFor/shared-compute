@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use sc_config::{Config, DialSpec, Paths, PeerConfig, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_mcp::{connect, unexpected};
 use sc_proto::api::{ApiRequest, ApiResponse};
 use sc_proto::{ChatTarget, Notice, SessionAddr};
@@ -180,7 +180,7 @@ enum Cmd {
 #[derive(Debug, Subcommand)]
 enum PeerCmd {
 	/// Add or replace a peer.
-	Add(PeerAddArgs),
+	Add(Box<PeerAddArgs>),
 	/// Remove a peer.
 	Rm {
 		/// Peer name.
@@ -204,6 +204,9 @@ struct PeerAddArgs {
 	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message).
 	#[arg(long, value_delimiter = ',')]
 	allow: Vec<String>,
+	/// What this node may send to it: jobs, store, notify (comma-separated; default all three; `none` for nothing).
+	#[arg(long, value_delimiter = ',')]
+	send: Vec<String>,
 	#[command(flatten)]
 	dial: DialArgs,
 	/// Command that wakes it when a job needs it while it is offline.
@@ -257,7 +260,7 @@ struct RunArgs {
 	/// Disk the job needs beyond its inputs.
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	disk: Option<u64>,
-	/// Also bring back ignored files matching GLOB (repeatable).
+	/// Also bring back files matching GLOB: new, hidden or ignored ones (repeatable).
 	#[arg(long = "out", value_name = "GLOB")]
 	outputs: Vec<String>,
 	/// Do not bring back changed files.
@@ -504,6 +507,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				name: a.name.clone(),
 				key,
 				allow,
+				send: parse_grants(&a.send)?,
 				dial,
 				wake: a.wake,
 				addrs: a.addrs,
@@ -522,7 +526,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 		}
 		PeerCmd::Ls => {
 			let cfg = Config::load(paths)?;
-			let mut rows = vec![out::row(["PEER", "ALLOW", "DIAL", "WAKE", "ADDRS", "KEY"])];
+			let mut rows = vec![out::row(["PEER", "ALLOW", "SEND", "DIAL", "WAKE", "ADDRS", "KEY"])];
 			for p in &cfg.peers {
 				let dial = match &p.dial {
 					None => "-".to_string(),
@@ -532,10 +536,12 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					Some(DialSpec::Unix(s)) => format!("unix: {s}"),
 				};
 				let allow: Vec<String> = p.allow.iter().map(ToString::to_string).collect();
+				let send: Vec<String> = p.send.iter().map(ToString::to_string).collect();
 				let key = p.key.to_string();
 				rows.push(vec![
 					p.name.clone(),
 					allow.join(","),
+					if send.is_empty() { "-".into() } else { send.join(",") },
 					dial,
 					p.wake.clone().unwrap_or_else(|| "-".into()),
 					if p.addrs.is_empty() {
@@ -566,6 +572,24 @@ fn parse_permission(s: &str) -> Result<Permission> {
 		"tunnel" => Permission::Tunnel,
 		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel"),
 	})
+}
+
+/// `--send`: nothing given means every grant, `none` means none.
+fn parse_grants(list: &[String]) -> Result<Vec<Grant>> {
+	if list.is_empty() {
+		return Ok(ALL_GRANTS.to_vec());
+	}
+	let mut out = Vec::new();
+	for s in list.iter().map(|s| s.trim()) {
+		match s {
+			"none" if list.len() == 1 => {}
+			"jobs" => out.push(Grant::Jobs),
+			"store" => out.push(Grant::Store),
+			"notify" => out.push(Grant::Notify),
+			other => bail!("unknown grant {other:?}: use jobs, store, notify, or none alone"),
+		}
+	}
+	Ok(out)
 }
 
 async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
@@ -782,6 +806,10 @@ mod tests {
 			)
 		);
 		assert!(Cli::try_parse_from(["shared-compute", "peer", "add", "a", "k", "--ssh", "x", "--tcp", "y"]).is_err());
+		assert_eq!(parse_grants(&[]).unwrap(), ALL_GRANTS);
+		assert!(parse_grants(&["none".into()]).unwrap().is_empty());
+		assert_eq!(parse_grants(&["notify".into()]).unwrap(), [Grant::Notify]);
+		assert!(parse_grants(&["none".into(), "jobs".into()]).is_err() && parse_grants(&["all".into()]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "notify", "t", "--urgency", "loud"]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--foreground", "--detach"]).is_err());
 		let Cmd::Presence { active } = parse(&["presence", "--active"]).cmd else {

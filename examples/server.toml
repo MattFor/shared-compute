@@ -32,3 +32,4 @@ allow = ["message", "store"]
 name = "phone"
 key = "ed25519:PASTE-KEY-FROM-join-line"
 allow = ["message"]
+send = ["notify"]               # what this server sends there: notices, but no jobs and no files to keep

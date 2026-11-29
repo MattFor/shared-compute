@@ -55,7 +55,8 @@ shared-compute run --on NODE -- make test                                # a nam
 - Take capability ids from `caps`; a need matches whole segments from the left (`gpu/nvidia` matches
   `gpu/nvidia/rtx-4090`, `vm/windows` matches `vm/windows/11`, `vm/win` matches nothing).
 - The git top level of the current folder is synced, uncommitted changes included, ignored files excluded. Changed
-  and new files come back into the tree; ignored outputs come back only with `--out GLOB`.
+  files come back into the tree; new, hidden (`.envrc`, `.cargo/...`) or ignored files come back only with
+  `--out GLOB`, and an executable bit only where the file already had one or `--out` names it.
 - Files changed locally during the job are not overwritten; the run reports them.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.

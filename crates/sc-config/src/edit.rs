@@ -27,6 +27,7 @@ fn peer_table(p: &PeerConfig) -> Result<Table> {
 		allow.push(a.to_string());
 	}
 	t["allow"] = value(allow);
+	t["send"] = value(p.send.iter().map(ToString::to_string).collect::<toml_edit::Array>());
 	if let Some(d) = &p.dial {
 		let (k, v) = match d {
 			crate::DialSpec::Ssh(s) => ("ssh", s),
@@ -108,12 +109,10 @@ mod tests {
 		std::fs::write(&f, format!("# keep me\n{text}")).unwrap();
 		let key = Identity::generate("b").public();
 		let peer = PeerConfig {
-			name: "beta".into(),
-			key,
 			allow: vec![Permission::Message, Permission::Jobs],
+			send: vec![Grant::Notify],
 			dial: Some(DialSpec::Exec("true".into())),
-			wake: None,
-			addrs: vec![],
+			..PeerConfig::new("beta", key)
 		};
 		Config::upsert_peer(&p, &peer).unwrap();
 		Config::upsert_peer(&p, &peer).unwrap();

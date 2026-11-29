@@ -222,12 +222,15 @@ impl Default for MeshConfig {
 pub struct PolicyConfig {
 	/// What nodes introduced by an introducer may do here.
 	pub introduced_allow: Vec<Permission>,
+	/// What this node may send to nodes introduced by an introducer (none by default).
+	pub introduced_send: Vec<Grant>,
 }
 
 impl Default for PolicyConfig {
 	fn default() -> Self {
 		Self {
 			introduced_allow: vec![Permission::Message],
+			introduced_send: Vec::new(),
 		}
 	}
 }
@@ -433,6 +436,31 @@ impl std::fmt::Display for Permission {
 	}
 }
 
+/// What this node may send to a peer: work and data it would trust the peer's answers about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grant {
+	/// Place jobs there (the working tree and env go with them, results come back).
+	Jobs,
+	/// Stash files there (and free the local copy on its word).
+	Store,
+	/// Route notices there.
+	Notify,
+}
+
+/// Every grant: what a config peer gets when its entry has no `send`.
+pub const ALL_GRANTS: [Grant; 3] = [Grant::Jobs, Grant::Store, Grant::Notify];
+
+impl std::fmt::Display for Grant {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::Jobs => "jobs",
+			Self::Store => "store",
+			Self::Notify => "notify",
+		})
+	}
+}
+
 /// `[[peer]]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeerConfig {
@@ -443,6 +471,9 @@ pub struct PeerConfig {
 	/// What it may do here.
 	#[serde(default = "default_allow")]
 	pub allow: Vec<Permission>,
+	/// What this node may send to it.
+	#[serde(default = "default_send")]
+	pub send: Vec<Grant>,
 	/// How to open a link to it; absent means this node never dials it.
 	#[serde(default)]
 	pub dial: Option<DialSpec>,
@@ -458,10 +489,27 @@ fn default_allow() -> Vec<Permission> {
 	vec![Permission::Message]
 }
 
+fn default_send() -> Vec<Grant> {
+	ALL_GRANTS.to_vec()
+}
+
 impl PeerConfig {
 	/// Whether it may do `p` here.
 	pub fn may(&self, p: Permission) -> bool {
 		self.allow.contains(&p)
+	}
+
+	/// A peer entry with defaults for everything but its name and key.
+	pub fn new(name: &str, key: PublicKey) -> Self {
+		Self {
+			name: name.into(),
+			key,
+			allow: default_allow(),
+			send: default_send(),
+			dial: None,
+			wake: None,
+			addrs: Vec::new(),
+		}
 	}
 }
 
@@ -763,6 +811,12 @@ stop_idle_min = 30
 		assert_eq!(c.jobs.max_jobs, 0);
 		assert_eq!(c.jobs.nice, 10, "defaults fill the rest of a table");
 		assert!(c.peer("pc").unwrap().may(Permission::Jobs));
+		assert_eq!(
+			c.peer("pc").unwrap().send,
+			ALL_GRANTS,
+			"existing configs keep sending everything"
+		);
+		assert!(c.policy.introduced_send.is_empty(), "introduced nodes get nothing");
 		assert!(matches!(c.peer("pc").unwrap().dial, Some(DialSpec::Ssh(_))));
 		assert_eq!(c.capabilities[0].runner.as_ref().unwrap().stop_idle_min, Some(30));
 	}

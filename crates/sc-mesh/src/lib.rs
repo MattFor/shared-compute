@@ -4,7 +4,7 @@
 //! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
 
 use anyhow::{Result, anyhow, bail};
-use sc_config::{Config, DialSpec, Paths, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message, x25519_public};
@@ -241,6 +241,15 @@ impl State {
 		match self.cfg.peer(name) {
 			Some(p) => p.allow.clone(),
 			None if self.introduced.contains_key(name) => self.cfg.policy.introduced_allow.clone(),
+			None => Vec::new(),
+		}
+	}
+
+	/// What this node may send to `name`: its peer entry's `send`, `policy.introduced_send` for an introduced node.
+	fn send_of(&self, name: &str) -> Vec<Grant> {
+		match self.cfg.peer(name) {
+			Some(p) => p.send.clone(),
+			None if self.introduced.contains_key(name) => self.cfg.policy.introduced_send.clone(),
 			None => Vec::new(),
 		}
 	}
@@ -826,6 +835,7 @@ impl Mesh {
 			hops: Some(0),
 			last_seen_ms: now,
 			allow: ALL.iter().map(Permission::to_string).collect(),
+			send: ALL_GRANTS.iter().map(Grant::to_string).collect(),
 			path: None,
 		}];
 		for name in self.known_names(&st) {
@@ -853,6 +863,7 @@ impl Mesh {
 					.map(|r| r.hops),
 				last_seen_ms: node.map_or(0, |n| n.last_seen_ms),
 				allow: st.allow_of(&name).iter().map(Permission::to_string).collect(),
+				send: st.send_of(&name).iter().map(Grant::to_string).collect(),
 				path: st
 					.first_hop(&name)
 					.filter(|_| st.reachable.contains(&name))
@@ -919,6 +930,11 @@ impl Mesh {
 			.map(|p| p.name.clone())
 			.chain(st.introduced.keys().cloned())
 			.collect()
+	}
+
+	/// Whether this node may send `g` to `node` (always to itself).
+	pub fn may_send(&self, node: &str, g: Grant) -> bool {
+		node == self.me() || self.st().send_of(node).contains(&g)
 	}
 
 	/// Whether `node` is reachable now: a route exists and its prekey is known, so a unicast can be sealed to it.
