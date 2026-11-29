@@ -472,6 +472,10 @@ fn reads_this_process() {
 	let me = ProcInfo::read(Path::new("/proc"), std::process::id()).unwrap();
 	assert!(me.ppid > 0 && !me.names.is_empty() && me.started_ms.is_some());
 	assert_eq!(me.cwd, std::env::current_dir().unwrap());
+	assert!(
+		me.user.is_some() && ProcFs(Path::new("/proc")).me() == me.user,
+		"{me:?}"
+	);
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -484,6 +488,7 @@ fn reads_this_process_from_the_os() {
 		assert_eq!(me.cwd, std::env::current_dir().unwrap());
 		assert!(table.env_var(std::process::id(), "PATH").is_some());
 		assert!(table.pids().is_empty() || table.pids().contains(&std::process::id()));
+		assert!(me.user.is_some() && table.me() == me.user, "this user is known: {me:?}");
 	}
 	// Walks the real parent chain; whether an agent runs the tests is not known here.
 	let _ = whoami(Path::new("."));
