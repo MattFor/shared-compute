@@ -451,7 +451,8 @@ machines the operator does not control (group peers); the owner's own machines k
 - **Runners**: a sandboxed job may go through a runner only when its capability says `sandbox_ok = true` (the
   environment, such as a VM, is a sandbox itself) and none of its stages uses `{cmd}`; the stages then run on the
   host without the spec's `env`. Otherwise the job is refused with the reason. sc-caps adds `sandbox_ok=true` to such
-  a capability's attributes, so placement can see it.
+  a capability's attributes, so placement can see it. Windows refuses every sandboxed job, runners included (its
+  stages run in `cmd`, while `{cmd_sh}` is quoted for a POSIX shell), and advertises no `sandbox_ok`.
 - **Killing**: the job's process group as always; in bubblewrap the pid namespace and `--die-with-parent` take every
   process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
 

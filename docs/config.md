@@ -248,7 +248,7 @@ Declared capabilities: VMs, devices, anything a built-in probe cannot find.
 | `attrs` | table of strings | `{}` | Extra attributes to advertise, matched by `--needs ID:ATTR=VALUE` or `ATTR>=NUMBER`. |
 | `probe` | string | none | Shell command; exit 0 means ready now. Absent: always ready. |
 | `exclusive` | boolean | `false` | One job at a time. |
-| `sandbox_ok` | boolean | `false` | Sandboxed jobs may use its runner, because the environment is a sandbox itself (a VM). Its stages then run without the job's variables, and a runner whose stages use `{cmd}` is refused. |
+| `sandbox_ok` | boolean | `false` | Sandboxed jobs may use its runner, because the environment is a sandbox itself (a VM). Its stages then run without the job's variables, and a runner whose stages use `{cmd}` is refused. Ignored on Windows, which runs no sandboxed jobs. |
 | `runner` | table | none | Commands that move a job into this environment and back. |
 
 ### `[capability.runner]`

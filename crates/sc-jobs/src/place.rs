@@ -231,7 +231,7 @@ pub fn best_runner<'a>(caps: &'a [Capability], needs: &[Requirement]) -> Option<
 /// `sandbox_ok=true` among its attributes when set, as sc-caps advertises it.
 pub(crate) fn declared(c: &CapabilityConfig) -> Capability {
 	let mut attrs = c.attrs.clone();
-	if c.sandbox_ok {
+	if c.sandbox_ok && !cfg!(windows) {
 		attrs.insert("sandbox_ok".into(), "true".into());
 	}
 	Capability {

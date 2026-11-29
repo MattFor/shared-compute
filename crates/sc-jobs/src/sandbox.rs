@@ -43,6 +43,10 @@ pub(crate) fn mode(
 	if !cfg.jobs.sandbox.applies(flagged) {
 		return Ok(Mode::Plain);
 	}
+	// No sandbox here, and a runner's stages would run in cmd with `{cmd_sh}` quoted for a POSIX shell.
+	if cfg!(windows) {
+		return Err("Windows runs no sandboxed jobs, not even through a sandbox_ok runner".into());
+	}
 	if let Some(c) = runner {
 		if !c.sandbox_ok {
 			return Err(format!(
@@ -271,6 +275,27 @@ mod tests {
 
 	fn has(args: &[String], seq: &[&str]) -> bool {
 		args.windows(seq.len()).any(|w| w == seq)
+	}
+
+	#[test]
+	fn a_sandbox_ok_runner_takes_sandboxed_jobs_except_on_windows() {
+		let vm = CapabilityConfig {
+			id: "vm/test".into(),
+			sandbox_ok: true,
+			runner: Some(sc_config::RunnerConfig {
+				run: "vm-run {cmd_sh}".into(),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let m = mode(&Config::default(), "", Some(&[]), true, Some(&vm));
+		if cfg!(windows) {
+			assert!(m.unwrap_err().contains("Windows"));
+		} else {
+			assert!(matches!(m, Ok(Mode::Runner)), "{m:?}");
+		}
+		let plain = mode(&Config::default(), "", Some(&[]), false, Some(&vm));
+		assert!(matches!(plain, Ok(Mode::Plain)), "an unflagged job needs no sandbox");
 	}
 
 	#[test]

@@ -674,7 +674,8 @@ async fn declared_cap(path_env: String, c: sc_config::CapabilityConfig, i: usize
 		},
 	};
 	let mut attrs = c.attrs;
-	if c.sandbox_ok {
+	// Windows refuses sandboxed jobs, so it never offers a runner as a sandbox.
+	if c.sandbox_ok && !cfg!(windows) {
 		attrs.insert("sandbox_ok".into(), "true".into());
 	}
 	let cap = Capability {

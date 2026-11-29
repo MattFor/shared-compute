@@ -54,7 +54,9 @@ Not defended against:
 - Files from other nodes: links are never made or followed, and path parts Windows would read differently from
   the way they are written (`:` streams, `\`, device names such as `NUL`, trailing dots or spaces, 8.3 short names
   such as `GIT~1`) are refused, so no path from the wire can leave its root or reach `.git`.
-- No sandbox: a group peer's jobs are refused on a Windows node (and on macOS).
+- No sandbox: a group peer's jobs (every sandboxed job) are refused on a Windows node, even through a `sandbox_ok`
+  runner, whose stages would run in `cmd` with a command quoted for a POSIX shell. macOS has no sandbox of its own
+  either; it runs them only through a `sandbox_ok` runner.
 - `taskkill /T` kills a job's tree as long as the job's first process lives; a child whose parent already exited
   is not found that way and keeps running.
 
