@@ -100,10 +100,12 @@ Hello { proto: u16, name, key: [u8;32], nonce (unused), features: Vec<String>, s
 Handshake (the dialer initiates): `-> e`; `<- e, ee, s, es` with the responder's `LinkHello`; `-> s, se` with the
 initiator's. Each side accepts the other only when its `proto` matches, its key is known (config peer, or introduced,
 see Trust), the signature verifies, and its name matches the key and the name the transport claims (`link --from
-NAME`). The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses; an initiator
-that refuses the responder just hangs up, telling it nothing. A refused dialer stops dialing that peer until its
-config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key can trip fail2ban or `MaxAuthTries`
-on the far side).
+NAME`). The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses (a bad
+binding, or a name and key that contradict what it knows), `Close { reason: "unknown" }` refuses a key it does not
+know yet; an initiator that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth`
+stops dialing that peer until its config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key
+can trip fail2ban or `MaxAuthTries` on the far side); one refused as `unknown` retries with backoff, since its
+introduction may still be on its way. A live link to a node that stops being known closes the same two ways.
 
 ### Envelope
 
@@ -147,8 +149,12 @@ the clock was set is not rejected forever.
 ### Routing
 
 - Every `NodeInfo` and `Heartbeat` lists the node's live links. Each node builds a graph from the freshest of them
-  for every node and routes unicast envelopes along the shortest path (BFS, ties by name). A node is **online** when
-  a `NodeInfo` or `Heartbeat` from it is younger than `mesh.offline_s` (60 s).
+  for every node and routes unicast envelopes along the shortest path (BFS). A link between two other nodes counts
+  only when both list it in their own signed gossip, so no node can claim links it lacks to become everyone's next
+  hop. Among equally short paths, the one with fewer introduced (not configured) relays wins, then the first hop's
+  name. A node is **online** when a `NodeInfo` or `Heartbeat` from it is younger than `mesh.offline_s` (60 s).
+- A relay may still drop what it should forward: every other custody resend takes the best path around the usual
+  path's relays when there is one, and a destination sends its `E2eAck` back over the link the envelope came in on.
 - Broadcast envelopes are flooded to every link except the one they came in on, deduplicated by id.
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
@@ -157,7 +163,10 @@ the clock was set is not rejected forever.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
 - Gossip cost: a full `NodeInfo` (capabilities, sessions) travels only when it changes; the 15 s `Heartbeat` carries
-  only load, slots and links. A session's `last_seen_ms` alone is not a change.
+  only load, slots and links. A session's `last_seen_ms` alone is not a change. A new link first gets the
+  `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a `NodeInfo` from a node it
+  does not know yet). The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists
+  its peers.
 
 ## Encryption
 
@@ -235,7 +244,9 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   open tunnels to the `host:port` targets in `tunnel.allow` here.
 - `message`: its envelopes are accepted, relayed and delivered here. `jobs`: it may run jobs here. `introduce`: nodes
   it vouches for (its `NodeInfo.peers` list of name+key) become known here with `policy.introduced_allow`
-  (default `["message"]`), so a new machine joins the whole mesh by being added on one introducer.
+  (default `["message"]`), so a new machine joins the whole mesh by being added on one introducer. A node an
+  introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
+  removing the introducer, or its `introduce`, from the config ends its introductions at once.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters

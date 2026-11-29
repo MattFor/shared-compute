@@ -9,9 +9,9 @@ use sc_mesh::{Delivery, Mesh, MeshEvent};
 use sc_proto::api::{Attachment, InboxItem, NodeStatus, StatusInfo, TrafficEvent};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
-	AttachmentRef, Capability, Chat, ChatReceipt, Dest, Heartbeat, JobFrame, JobMsg, MsgId, NodeInfo, PROTO, PathInfo,
-	PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, StashFrame, StashMsg,
-	TunnelFrame, TunnelMsg, kind, now_ms,
+	AttachmentRef, Capability, Chat, ChatReceipt, Dest, Heartbeat, JobFrame, JobMsg, Load, MsgId, NodeInfo, PROTO,
+	PathInfo, PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, Slots, StashFrame,
+	StashMsg, TunnelFrame, TunnelMsg, kind, now_ms,
 };
 use sc_stash::Stash;
 use sc_store::{InboxRecord, Store};
@@ -249,43 +249,17 @@ impl Node {
 
 	/// This node's `NodeInfo` as it is now (the mesh fills in name, key, links, seq).
 	fn build_info(&self) -> NodeInfo {
-		let cfg = self.cfg();
-		let (os, arch) = sc_caps::os_arch();
-		let allowed = |p: Permission, on: bool| -> Vec<String> {
-			if !on {
-				return Vec::new();
-			}
-			let mut v: Vec<String> = cfg.peers.iter().filter(|x| x.may(p)).map(|x| x.name.clone()).collect();
-			if cfg.policy.introduced_allow.contains(&p) {
-				v.push("*".into());
-			}
-			v
-		};
-		NodeInfo {
-			software: SOFTWARE.into(),
-			proto: PROTO,
-			os,
-			arch,
-			hostname: sc_caps::hostname(),
-			caps: self.caps(),
-			load: self.heartbeat.borrow().load.clone(),
-			slots: self.executor.slots(),
-			peers: cfg
-				.peers
-				.iter()
-				.map(|p| PeerRef {
-					name: p.name.clone(),
-					key: p.key.0.to_vec(),
-				})
-				.collect(),
-			accepts_jobs_from: allowed(Permission::Jobs, self.engines.jobs.max_jobs > 0),
-			auto_place: cfg.jobs.auto_place,
-			stash_from: allowed(Permission::Store, self.engines.stash.max_gb > 0),
-			stash_max_mb: self.engines.stash.max_gb.saturating_mul(1024),
-			stash_used_mb: self.stash.used_mb(),
-			sessions: self.sessions(),
-			..Default::default()
-		}
+		let load = self.heartbeat.borrow().load.clone();
+		let held = self.stash.used_mb();
+		info_of(
+			&self.cfg(),
+			&self.engines,
+			self.caps(),
+			load,
+			self.executor.slots(),
+			held,
+			self.sessions(),
+		)
 	}
 
 	/// Rebuild `NodeInfo` now and every 10 s (with fresh session discovery), and whenever asked.
@@ -320,24 +294,12 @@ impl Node {
 
 	/// Publish a fresh heartbeat; returns whether this node's uplink is metered.
 	pub async fn beat(&self) -> bool {
-		let (prober, cfg) = (self.prober.clone(), self.cfg());
-		let sample = tokio::task::spawn_blocking(move || {
-			let p = lock(&prober);
-			(p.load(), p.presence(), sc_caps::net_info(&cfg))
-		})
-		.await;
-		let Ok((load, mut presence, net)) = sample else {
+		let Some(mut hb) = sample(&self.prober, self.cfg(), self.executor.slots()).await else {
 			return false;
 		};
-		presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
-		let metered = net.metered;
-		self.heartbeat.send_replace(Heartbeat {
-			load,
-			slots: self.executor.slots(),
-			presence,
-			net,
-			..Default::default()
-		});
+		hb.presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
+		let metered = hb.net.metered;
+		self.heartbeat.send_replace(hb);
 		metered
 	}
 
@@ -698,6 +660,72 @@ impl Node {
 		info!("config reloaded");
 		Ok(())
 	}
+}
+
+/// A `NodeInfo` from the config (`engines`: what jobs and stash started with) and what the node knows now.
+pub(crate) fn info_of(
+	cfg: &Config,
+	engines: &Config,
+	caps: Vec<Capability>,
+	load: Load,
+	slots: Slots,
+	stash_used_mb: u64,
+	sessions: Vec<SessionInfo>,
+) -> NodeInfo {
+	let (os, arch) = sc_caps::os_arch();
+	let allowed = |p: Permission, on: bool| -> Vec<String> {
+		if !on {
+			return Vec::new();
+		}
+		let mut v: Vec<String> = cfg.peers.iter().filter(|x| x.may(p)).map(|x| x.name.clone()).collect();
+		if cfg.policy.introduced_allow.contains(&p) {
+			v.push("*".into());
+		}
+		v
+	};
+	NodeInfo {
+		software: SOFTWARE.into(),
+		proto: PROTO,
+		os,
+		arch,
+		hostname: sc_caps::hostname(),
+		caps,
+		load,
+		slots,
+		peers: cfg
+			.peers
+			.iter()
+			.map(|p| PeerRef {
+				name: p.name.clone(),
+				key: p.key.0.to_vec(),
+			})
+			.collect(),
+		accepts_jobs_from: allowed(Permission::Jobs, engines.jobs.max_jobs > 0),
+		auto_place: cfg.jobs.auto_place,
+		stash_from: allowed(Permission::Store, engines.stash.max_gb > 0),
+		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
+		stash_used_mb,
+		sessions,
+		..Default::default()
+	}
+}
+
+/// A heartbeat sampled now (load, presence, uplink), off the async threads: presence may run a command.
+pub(crate) async fn sample(prober: &Arc<Mutex<Prober>>, cfg: Arc<Config>, slots: Slots) -> Option<Heartbeat> {
+	let prober = prober.clone();
+	let (load, presence, net) = tokio::task::spawn_blocking(move || {
+		let p = lock(&prober);
+		(p.load(), p.presence(), sc_caps::net_info(&cfg))
+	})
+	.await
+	.ok()?;
+	Some(Heartbeat {
+		load,
+		slots,
+		presence,
+		net,
+		..Default::default()
+	})
 }
 
 /// Files that have not arrived (or are gone) are shown with an empty path.

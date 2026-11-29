@@ -43,9 +43,18 @@ Every link opens with a Noise `XX` handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s
 from its identity seed, and each side's handshake message carries its name, identity key and a signature binding
 that Noise key and this handshake to the identity. A side accepts the link only when the other's key is known (a
 configured peer, or introduced), the signature verifies, and the name a transport claims (`link --from NAME`)
-matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A
-rejected dialer stops dialing that peer until its config changes or `shared-compute peer retry NAME`, so a wrong key
-cannot keep tripping fail2ban or `MaxAuthTries` on the far side.
+matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A dialer
+whose key contradicts what the far side knows stops dialing that peer until its config changes or
+`shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side; a
+key the far side merely does not know yet (an introduction still on its way) is retried with backoff.
+
+## Routing
+
+A peer allowed `message` relays traffic, so routing must not let it attract traffic it then drops. A link between two
+other nodes is used only when both list it in their own signed gossip; among equally short paths, configured relays
+beat introduced ones; and an origin's custody resends alternate between the shortest path and the best one around its
+relays, while destinations acknowledge back over the link a message came in on. A relay can still delay traffic that
+has no other path, but not hold it for the whole custody time when another path exists.
 
 ## Encryption
 
@@ -160,8 +169,10 @@ restrict,command="shared-compute link --from desktop" ssh-ed25519 AAAA... shared
 3. Delete its line from `authorized_keys` on every machine it dialed.
 4. Delete what it left behind: its workspaces (`<cache>/ws/NAME/`) and files held for it (`<cache>/stash/NAME/`).
 
-Nodes that learned it through an introduction have no entry to remove. Check `shared-compute nodes` on them after
-step 2; while they still list it, it can message them if it can reach them.
+Nodes that learned it through an introduction have no entry to remove. They keep a node an introducer stopped listing
+for 10 minutes (so a restarting introducer does not cut links), so check `shared-compute nodes` on them 10 minutes
+after step 2; while they still list it, it can message them if it can reach them. Step 1 on an introducer's
+neighbours (removing the introducer, or its `introduce`) ends its introductions there at once.
 
 A node whose `identity.key` leaked is revoked the same way, then given a new identity: delete `identity.key`, run
 `shared-compute init`, and add the new join line where it belongs.

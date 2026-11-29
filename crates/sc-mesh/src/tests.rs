@@ -631,10 +631,11 @@ async fn a_wrong_identity_binding_is_refused() {
 }
 
 #[tokio::test]
-async fn unknown_key_is_rejected_and_the_dialer_stops() {
+async fn an_unknown_key_is_retried_and_a_contradicting_one_stops_the_dialer() {
 	let (ia, ib) = (ident("a"), ident("b"));
 	let d = tempfile::tempdir().unwrap();
 	let sock = d.path().join("b.sock");
+	// b does not know a yet (an introduction may still come): a keeps trying, with backoff.
 	let b = start(&ib, cfg(&ib, vec![]));
 	let mut pa = peer(&ib, &[Permission::Message]);
 	pa.dial = Some(DialSpec::Unix(sock.display().to_string()));
@@ -650,13 +651,20 @@ async fn unknown_key_is_rejected_and_the_dialer_stops() {
 		}
 	});
 	let stopped = |a: &T| a.mesh.links().1.iter().any(|l| l.peer == "b" && l.stopped);
+	until("a dials b again", || count.load(Ordering::Relaxed) >= 2).await;
+	assert!(!stopped(&a), "an unknown key is not a rejection");
+
+	// Now b knows another key under the name a: that contradicts, and a stops for good.
+	b.mesh
+		.reload(Arc::new(cfg(&ib, vec![peer(&ident("a"), &[Permission::Message])])));
 	until("a stops dialing b", || stopped(&a)).await;
+	let tries = count.load(Ordering::Relaxed);
 	tokio::time::sleep(Duration::from_secs(3)).await;
-	assert_eq!(count.load(Ordering::Relaxed), 1, "no second attempt after a rejection");
+	assert_eq!(count.load(Ordering::Relaxed), tries, "no attempt after a rejection");
 	assert!(b.mesh.links().0.is_empty() && a.mesh.links().0.is_empty());
 
 	a.mesh.retry("b");
-	until("a dials once more", || count.load(Ordering::Relaxed) == 2).await;
+	until("a dials once more", || count.load(Ordering::Relaxed) == tries + 1).await;
 	until("and stops again", || stopped(&a)).await;
 
 	// The other way round: b is known to a but under a different key; a refuses and stops itself.
@@ -683,16 +691,6 @@ async fn introductions_give_message_only_rights() {
 		),
 	);
 	let c = start(&ic, cfg(&ic, vec![peer(&ib, &intro)]));
-	let vouch = |ids: &[&Arc<Identity>]| NodeInfo {
-		peers: ids
-			.iter()
-			.map(|i| PeerRef {
-				name: i.name.clone(),
-				key: i.public().0.to_vec(),
-			})
-			.collect(),
-		..Default::default()
-	};
 	b.local.send_replace(vouch(&[&ia, &ic]));
 	// c is introduced with message rights only, so its own vouching for d must count for nothing.
 	c.local.send_replace(vouch(&[&id]));
@@ -712,6 +710,143 @@ async fn introductions_give_message_only_rights() {
 	assert!(
 		nodes.iter().all(|n| n.info.name != "d"),
 		"only peers allowed `introduce` introduce"
+	);
+}
+
+fn vouch(ids: &[&Arc<Identity>]) -> NodeInfo {
+	NodeInfo {
+		peers: ids
+			.iter()
+			.map(|i| PeerRef {
+				name: i.name.clone(),
+				key: i.public().0.to_vec(),
+			})
+			.collect(),
+		..Default::default()
+	}
+}
+
+#[tokio::test]
+async fn an_introduction_outlives_a_forgetful_introducer_for_a_while() {
+	let (ia, ib, ic) = (ident("a"), ident("b"), ident("c"));
+	let m = [Permission::Message];
+	let a = start(
+		&ia,
+		cfg(&ia, vec![peer(&ib, &[Permission::Message, Permission::Introduce])]),
+	);
+	let b = start(&ib, cfg(&ib, vec![peer(&ia, &m), peer(&ic, &m)]));
+	b.local.send_replace(vouch(&[&ic]));
+	link(&a, &b);
+	let knows_c = |t: &T| t.mesh.nodes().iter().any(|n| n.info.name == "c");
+	until("a learns c", || knows_c(&a)).await;
+
+	// b restarts and gossips before it knows its peers again: c stays known...
+	b.local.send_replace(NodeInfo::default());
+	until("a hears b list nobody", || {
+		a.mesh
+			.nodes()
+			.iter()
+			.any(|n| n.info.name == "b" && n.info.peers.is_empty() && n.info.ts_ms > 0)
+	})
+	.await;
+	assert!(knows_c(&a), "forgotten the moment b stopped listing it");
+	// ...until the grace runs out.
+	a.mesh.st().intro_grace_ms = 200;
+	until("a forgets c", || !knows_c(&a)).await;
+
+	// Taking `introduce` away in the config ends it at once.
+	a.mesh.st().intro_grace_ms = INTRO_GRACE_MS;
+	b.local.send_replace(vouch(&[&ic]));
+	until("a learns c again", || knows_c(&a)).await;
+	b.local.send_replace(NodeInfo::default());
+	a.mesh.reload(Arc::new(cfg(&ia, vec![peer(&ib, &m)])));
+	assert!(!knows_c(&a), "b may no longer introduce");
+}
+
+#[tokio::test]
+async fn a_new_link_hears_introducers_before_the_nodes_they_introduce() {
+	let (ia, ib, ic, id) = (ident("a"), ident("b"), ident("c"), ident("d"));
+	let (m, intro) = ([Permission::Message], [Permission::Message, Permission::Introduce]);
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &m)]));
+	let b = start(&ib, cfg(&ib, vec![peer(&ia, &m), peer(&ic, &m), peer(&id, &m)]));
+	let c = start(&ic, cfg(&ic, vec![peer(&ib, &intro), peer(&id, &m)]));
+	let d = start(&id, cfg(&id, vec![peer(&ib, &intro), peer(&ic, &m)]));
+	b.local.send_replace(vouch(&[&ia, &ic, &id]));
+	link(&a, &b);
+	link(&b, &c);
+	until("c can seal to a", || c.ready("a")).await;
+	// a's NodeInfo does not change again: d gets it only from c's replay, after b's that introduces a.
+	link(&c, &d);
+	until("d can seal to a", || d.ready("a")).await;
+}
+
+#[tokio::test]
+async fn routes_use_only_links_both_ends_list_and_custody_goes_around_a_dropping_relay() {
+	let ids: Vec<Arc<Identity>> = ["a", "b", "m", "c", "x"].map(ident).to_vec();
+	let refs: Vec<&Arc<Identity>> = ids.iter().collect();
+	let mut v = full(&refs);
+	let _x = v.pop().unwrap();
+	let (mut c, m, b, a) = (v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap(), v.pop().unwrap());
+	link(&a, &b);
+	link(&b, &m);
+	link(&m, &c);
+	until("a reaches c in three hops", || hops(&a, "c") == Some(3) && a.ready("c")).await;
+	let next = |a: &T| a.mesh.st().routes.get("c").map(|r| r.next.clone());
+
+	// x links only to a but claims a link to c too: a shortcut that c never confirms is not taken.
+	let ix = ids[4].clone();
+	let mut xa = Raw::handshake(&ix, &a, false).await.unwrap();
+	xa.announce(&["a", "c"]).await;
+	until("a hears x", || {
+		a.mesh.st().nodes.get("x").is_some_and(|n| n.links.len() == 2)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert_eq!((next(&a).as_deref(), hops(&a, "c")), (Some("b"), Some(3)));
+
+	// Linked to c for real, x is the shorter path, and drops everything it should forward.
+	let mut xc = Raw::handshake(&ix, &c, false).await.unwrap();
+	xc.announce(&["a", "c"]).await;
+	until("a routes to c through x", || next(&a).as_deref() == Some("x")).await;
+	a.mesh
+		.send(Dest::Node("c".into()), kind::CHAT, b"held".to_vec(), true)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut c).await.body, b"held", "the resend went around x");
+	until("c's ack reaches a around x", || a.store.outbox_len() == 0).await;
+	drop((xa, xc, b, m));
+}
+
+#[tokio::test]
+async fn equal_paths_prefer_config_peers_as_relays() {
+	let (ia, ib, ic, iaa) = (ident("a"), ident("b"), ident("c"), ident("aa"));
+	let m = [Permission::Message];
+	// a knows aa only through b's introduction; by name alone aa would relay a's traffic to c.
+	let a = start(
+		&ia,
+		cfg(
+			&ia,
+			vec![peer(&ib, &[Permission::Message, Permission::Introduce]), peer(&ic, &m)],
+		),
+	);
+	let b = start(&ib, cfg(&ib, vec![peer(&ia, &m), peer(&ic, &m), peer(&iaa, &m)]));
+	let c = start(&ic, cfg(&ic, vec![peer(&ia, &m), peer(&ib, &m), peer(&iaa, &m)]));
+	let aa = start(&iaa, cfg(&iaa, vec![peer(&ia, &m), peer(&ib, &m), peer(&ic, &m)]));
+	b.local.send_replace(vouch(&[&iaa]));
+	link(&a, &b);
+	until("a learns aa", || a.mesh.nodes().iter().any(|n| n.info.name == "aa")).await;
+	link(&a, &aa);
+	link(&b, &c);
+	link(&aa, &c);
+	until("a reaches c in two hops through both", || {
+		let two = hops(&a, "c") == Some(2);
+		let st = a.mesh.st();
+		two && st.lists("c", "aa") && st.lists("aa", "c") && st.lists("c", "b")
+	})
+	.await;
+	assert_eq!(
+		a.mesh.st().routes.get("c").map(|r| r.next.clone()).as_deref(),
+		Some("b")
 	);
 }
 
@@ -951,7 +1086,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	};
 	let fast = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
 			.await
 			.unwrap()
 			.0,
@@ -963,7 +1098,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.set_path_hints([("b".to_string(), remote)].into());
 	let far = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
 			.await
 			.unwrap()
 			.0,
@@ -976,7 +1111,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.set_path_hints([("b".to_string(), hint)].into());
 	let slow = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
 			.await
 			.unwrap()
 			.0,
@@ -987,7 +1122,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.reload(Arc::new(off));
 	let none = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone())
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
 			.await
 			.unwrap()
 			.0,

@@ -51,6 +51,9 @@ const FAR_RTT_MS: u32 = 80;
 const FAR_PATH_BPS: f64 = 40e6;
 /// Room the envelope, seal and frame around a unicast body take (plus the two node names).
 const SEAL_MARGIN: usize = 1024;
+/// A node an introducer stops listing stays known this long: a restarted introducer may gossip before it knows
+/// its peers again.
+const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
 const ALL: [Permission; 5] = [
 	Permission::Message,
 	Permission::Jobs,
@@ -114,7 +117,9 @@ struct State {
 	links: BTreeMap<u64, Link>,
 	/// Known nodes heard from (config peers or introduced, keys checked).
 	nodes: BTreeMap<String, Node>,
-	introduced: BTreeMap<String, PublicKey>,
+	introduced: BTreeMap<String, Intro>,
+	/// [`INTRO_GRACE_MS`], shorter in tests.
+	intro_grace_ms: u64,
 	/// Shortest paths, used for forwarding.
 	routes: BTreeMap<String, Route>,
 	/// Nodes with a route and a usable prekey: what `reachable`, `hops` and `NodeUp`/`NodeDown` report.
@@ -156,6 +161,31 @@ struct Node {
 struct Route {
 	next: String,
 	hops: u32,
+	/// Relays on the path that are only introduced here (fewer wins a tie in hops).
+	relays: u32,
+	/// The node before the destination (this node itself for a direct link).
+	via: String,
+}
+
+/// The first hop a unicast takes.
+#[derive(Clone, Copy, Debug)]
+enum Hop {
+	/// The shortest path.
+	Best,
+	/// A path around the shortest one's relays, when there is one.
+	Around,
+	/// Back over the link an envelope came in on: a path that just worked, for its acknowledgement.
+	Back(u64),
+}
+
+/// A node known through an introduction.
+#[derive(Clone)]
+struct Intro {
+	key: PublicKey,
+	/// The introducer that listed it.
+	by: String,
+	/// Local time its introducers stopped listing it, while it is kept for [`INTRO_GRACE_MS`].
+	gone_ms: Option<u64>,
 }
 
 struct Dialer {
@@ -234,7 +264,7 @@ impl State {
 		self.cfg
 			.peer(name)
 			.map(|p| p.key)
-			.or_else(|| self.introduced.get(name).copied())
+			.or_else(|| self.introduced.get(name).map(|i| i.key))
 	}
 
 	fn allow_of(&self, name: &str) -> Vec<Permission> {
@@ -276,6 +306,20 @@ impl State {
 		self.link_to(&self.routes.get(to)?.next)
 	}
 
+	/// The first hop of the best path to `to` that avoids every relay of the usual one, for a custody resend the
+	/// usual path keeps losing (a relay may drop what it should forward). `None` for a direct link or no such path.
+	fn alt_hop(&self, me: &str, to: &str) -> Option<&Link> {
+		let mut relays = BTreeSet::new();
+		let mut at = self.routes.get(to)?;
+		while at.via != me && relays.insert(at.via.clone()) {
+			at = self.routes.get(&at.via)?;
+		}
+		if relays.is_empty() {
+			return None;
+		}
+		self.link_to(&self.shortest(me, &relays).get(to)?.next)
+	}
+
 	fn queue_for(&self, to: &str) -> Option<Arc<Queue>> {
 		self.first_hop(to).map(|l| l.queue.clone())
 	}
@@ -290,44 +334,65 @@ impl State {
 			.cloned()
 	}
 
-	/// Shortest paths over live links: ours, and those of online nodes (BFS, neighbours in name order).
-	fn recompute(&mut self, me: &str) -> Vec<MeshEvent> {
+	/// Whether `y`'s own latest gossip lists a link to `x`.
+	fn lists(&self, y: &str, x: &str) -> bool {
+		self.nodes.get(y).is_some_and(|n| n.links.iter().any(|l| l == x))
+	}
+
+	/// Shortest paths over live links that avoid `banned` nodes: ours, then links of online nodes that both ends list
+	/// in their own signed gossip, so no node can claim links it does not have. Among equally short paths, fewer
+	/// introduced relays win, then the first hop's name.
+	fn shortest(&self, me: &str, banned: &BTreeSet<String>) -> BTreeMap<String, Route> {
 		let now = now_ms();
 		let mut routes: BTreeMap<String, Route> = BTreeMap::new();
-		let mut queue = VecDeque::new();
-		for n in self.link_names() {
-			routes.insert(
-				n.clone(),
-				Route {
-					next: n.clone(),
-					hops: 1,
-				},
-			);
-			queue.push_back(n);
+		let mut level: Vec<String> = self.link_names().into_iter().filter(|n| !banned.contains(n)).collect();
+		for n in &level {
+			let r = Route {
+				next: n.clone(),
+				hops: 1,
+				relays: 0,
+				via: me.into(),
+			};
+			routes.insert(n.clone(), r);
 		}
-		while let Some(x) = queue.pop_front() {
-			let Some(node) = self.nodes.get(&x).filter(|n| self.online(n, now)) else {
-				continue;
-			};
-			let (next, hops) = match routes.get(&x) {
-				Some(r) => (r.next.clone(), r.hops + 1),
-				None => continue,
-			};
-			let ys: BTreeSet<&String> = node.links.iter().collect();
-			for y in ys {
-				if y != me && !routes.contains_key(y) && self.key_of(y).is_some() {
-					routes.insert(
-						y.clone(),
-						Route {
-							next: next.clone(),
-							hops,
-						},
-					);
-					queue.push_back(y.clone());
+		while !level.is_empty() {
+			let mut found: BTreeMap<String, Route> = BTreeMap::new();
+			for x in &level {
+				let (Some(node), Some(r)) = (self.nodes.get(x).filter(|n| self.online(n, now)), routes.get(x)) else {
+					continue;
+				};
+				let relays = r.relays + u32::from(self.cfg.peer(x).is_none());
+				for y in &node.links {
+					if y == me
+						|| routes.contains_key(y)
+						|| banned.contains(y)
+						|| self.key_of(y).is_none()
+						|| !self.lists(y, x)
+					{
+						continue;
+					}
+					let cand = Route {
+						next: r.next.clone(),
+						hops: r.hops + 1,
+						relays,
+						via: x.clone(),
+					};
+					let better = |old: &Route| (cand.relays, &cand.next, &cand.via) < (old.relays, &old.next, &old.via);
+					if found.get(y).is_none_or(better) {
+						found.insert(y.clone(), cand);
+					}
 				}
 			}
+			level = found.keys().cloned().collect();
+			routes.extend(found);
 		}
-		self.routes = routes;
+		routes
+	}
+
+	/// Shortest paths for forwarding, and which nodes became reachable or stopped being.
+	fn recompute(&mut self, me: &str) -> Vec<MeshEvent> {
+		let now = now_ms();
+		self.routes = self.shortest(me, &BTreeSet::new());
 		// A node counts as reachable only once something can be sealed to it.
 		let reachable: BTreeSet<String> = self
 			.routes
@@ -351,14 +416,15 @@ impl State {
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
 	/// introduced introducer counts when the policy allows it), forget nodes no longer known, close their links.
 	fn recompute_trust(&mut self, me: &str) {
-		let mut intro: BTreeMap<String, PublicKey> = BTreeMap::new();
+		let now = now_ms();
+		let mut intro: BTreeMap<String, Intro> = BTreeMap::new();
 		loop {
 			let mut added = false;
 			for (name, node) in &self.nodes {
 				let (known, may) = match self.cfg.peer(name) {
 					Some(p) => (Some(p.key), p.may(Permission::Introduce)),
 					None => (
-						intro.get(name).copied(),
+						intro.get(name).map(|i| i.key),
 						self.cfg.policy.introduced_allow.contains(&Permission::Introduce),
 					),
 				};
@@ -369,8 +435,9 @@ impl State {
 					if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
 						continue;
 					}
-					if let (false, Ok(k)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
-						intro.insert(p.name.clone(), k);
+					if let (false, Ok(key)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
+						let by = name.clone();
+						intro.insert(p.name.clone(), Intro { key, by, gone_ms: None });
 						added = true;
 					}
 				}
@@ -379,6 +446,30 @@ impl State {
 				break;
 			}
 		}
+		// Kept a while after its introducer stops listing it, unless the config took that introducer away.
+		let may_introduce = |n: &str| match self.cfg.peer(n) {
+			Some(p) => p.may(Permission::Introduce),
+			None => intro.contains_key(n) && self.cfg.policy.introduced_allow.contains(&Permission::Introduce),
+		};
+		let kept: Vec<(String, Intro)> = self
+			.introduced
+			.iter()
+			.filter(|(n, _)| !intro.contains_key(*n) && self.cfg.peer(n).is_none() && *n != me)
+			.filter_map(|(n, old)| {
+				let gone = old.gone_ms.unwrap_or(now);
+				let keep = now.saturating_sub(gone) < self.intro_grace_ms && may_introduce(&old.by);
+				keep.then(|| {
+					(
+						n.clone(),
+						Intro {
+							gone_ms: Some(gone),
+							..old.clone()
+						},
+					)
+				})
+			})
+			.collect();
+		intro.extend(kept);
 		self.introduced = intro;
 		let gone: Vec<String> = self
 			.nodes
@@ -389,11 +480,52 @@ impl State {
 		for n in gone {
 			self.nodes.remove(&n);
 		}
+		// A key this node now holds otherwise is refused for good; a node it merely forgot may come back.
 		for l in self.links.values() {
-			if self.key_of(&l.peer) != Some(l.key) {
-				l.queue.close("auth");
+			match self.key_of(&l.peer) {
+				Some(k) if k == l.key => {}
+				Some(_) => l.queue.close("auth"),
+				None => l.queue.close("unknown"),
 			}
 		}
+	}
+
+	/// Known nodes breadth first along the `peers` lists of NodeInfos, starting from this node's config peers and
+	/// its own list (each introduced node after one that lists it), then any others by name.
+	fn intro_order(&self, me: &str) -> Vec<String> {
+		let peers_of = |n: &str| {
+			let info = if n == me {
+				Some(&self.self_info)
+			} else {
+				self.nodes.get(n).and_then(|x| x.info.as_ref())
+			};
+			info.map(|i| i.peers.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
+				.unwrap_or_default()
+		};
+		let mut seen = BTreeSet::from([me.to_string()]);
+		let (mut order, mut queue) = (Vec::new(), VecDeque::from([me.to_string()]));
+		for p in self.cfg.peers.iter().filter(|p| self.nodes.contains_key(&p.name)) {
+			seen.insert(p.name.clone());
+			order.push(p.name.clone());
+			queue.push_back(p.name.clone());
+		}
+		while let Some(x) = queue.pop_front() {
+			for y in peers_of(&x) {
+				if self.nodes.contains_key(&y) && seen.insert(y.clone()) {
+					order.push(y.clone());
+					queue.push_back(y);
+				}
+			}
+		}
+		order.extend(self.nodes.keys().filter(|n| !seen.contains(*n)).cloned());
+		order
+	}
+
+	/// Whether a kept introduction ran out (the next [`State::recompute_trust`] drops it).
+	fn intro_expired(&self, now: u64) -> bool {
+		self.introduced
+			.values()
+			.any(|i| i.gone_ms.is_some_and(|g| now.saturating_sub(g) >= self.intro_grace_ms))
 	}
 }
 
@@ -610,7 +742,10 @@ async fn closed_reason(rx: &mut watch::Receiver<Option<String>>) -> String {
 }
 
 enum HsError {
+	/// A wrong binding, or a name and key that contradict what this node knows: never retried by itself.
 	Rejected(String),
+	/// A key this node does not know (yet): an introduction may still come, so the dialer retries with backoff.
+	Unknown(String),
 	Failed(String),
 }
 
@@ -655,6 +790,7 @@ impl Mesh {
 			links: BTreeMap::new(),
 			nodes: BTreeMap::new(),
 			introduced: BTreeMap::new(),
+			intro_grace_ms: INTRO_GRACE_MS,
 			routes: BTreeMap::new(),
 			reachable: BTreeSet::new(),
 			dials: BTreeMap::new(),
@@ -743,26 +879,33 @@ impl Mesh {
 					attempts: 0,
 				};
 				self.inner.store.outbox_put(rec.clone())?;
-				if let Ok((b, q)) = self.sealed(n, id, rec.kind, rec.body).await
+				if let Ok((b, q)) = self.sealed(n, id, rec.kind, rec.body, Hop::Best).await
 					&& q.push(b, Class::Control).await.is_ok()
 				{
 					self.inner.store.outbox_sent(id, now)?;
 				}
 			}
 			Dest::Node(n) => {
-				let (b, q) = self.sealed(n, id, kind, body).await?;
+				let (b, q) = self.sealed(n, id, kind, body, Hop::Best).await?;
 				q.push(b, class_of(kind)).await?;
 			}
 		}
 		Ok(id)
 	}
 
-	/// The sealed, signed envelope for `to` (as queued) and the first hop's queue. Compression follows
-	/// `mesh.compression` and [`plan_rate`].
-	async fn sealed(&self, to: &str, id: MsgId, kind: u16, body: Vec<u8>) -> Result<(Vec<u8>, Arc<Queue>)> {
+	/// The sealed, signed envelope for `to` (as queued) and the queue of its first `hop` (the shortest path's when
+	/// that one is gone). Compression follows `mesh.compression` and [`plan_rate`].
+	async fn sealed(&self, to: &str, id: MsgId, kind: u16, body: Vec<u8>, hop: Hop) -> Result<(Vec<u8>, Arc<Queue>)> {
 		let (q, rate, rtt, prekey, mode) = {
 			let st = self.st();
-			let l = st.first_hop(to).ok_or_else(|| anyhow!("no route to {to}"))?;
+			let chosen = match hop {
+				Hop::Best => None,
+				Hop::Around => st.alt_hop(self.me(), to),
+				Hop::Back(link) => st.links.get(&link),
+			};
+			let l = chosen
+				.or_else(|| st.first_hop(to))
+				.ok_or_else(|| anyhow!("no route to {to}"))?;
 			let pk = st
 				.prekey_of(to, now_ms())
 				.ok_or_else(|| anyhow!("no prekey for {to} yet"))?;
@@ -1196,10 +1339,12 @@ impl Mesh {
 			let checked = self.check_hello(&buf[..n], hs.get_remote_static(), &h, expect);
 			let noise = hs.into_stateless_transport_mode().map_err(failed)?;
 			let mut sent = 0;
-			let verdict = if checked.is_ok() {
-				Frame::Ping(0)
-			} else {
-				Frame::Close { reason: "auth".into() }
+			let verdict = match &checked {
+				Ok(_) => Frame::Ping(0),
+				Err(HsError::Unknown(_)) => Frame::Close {
+					reason: "unknown".into(),
+				},
+				Err(_) => Frame::Close { reason: "auth".into() },
 			};
 			let wire = encode(&verdict)
 				.and_then(|b| link::seal_frame(&noise, &mut sent, &b))
@@ -1253,13 +1398,14 @@ impl Mesh {
 			)));
 		}
 		let name = lh.hello.name;
-		if self.st().key_of(&name) != Some(key) || name == self.me() || expect.is_some_and(|e| e != name) {
-			return Err(HsError::Rejected(format!(
-				"{} presented an unknown name or key",
-				shown(&name)
-			)));
+		if name == self.me() || expect.is_some_and(|e| e != name) {
+			return Err(HsError::Rejected(format!("{} is not the name expected", shown(&name))));
 		}
-		Ok((name, key))
+		match self.st().key_of(&name) {
+			Some(k) if k == key => Ok((name, key)),
+			Some(_) => Err(HsError::Rejected(format!("{} presented another key", shown(&name)))),
+			None => Err(HsError::Unknown(format!("{} is not known here", shown(&name)))),
+		}
 	}
 
 	/// One link from handshake to close. Returns how it ended.
@@ -1283,6 +1429,10 @@ impl Mesh {
 			Ok(Err(HsError::Rejected(m))) => {
 				warn!(link = %label, "link refused: {m}");
 				return End::Rejected(m);
+			}
+			Ok(Err(HsError::Unknown(m))) => {
+				info!(link = %label, "link refused for now: {m}");
+				return End::Failed(m);
 			}
 			failed => {
 				let msg = match failed {
@@ -1334,15 +1484,17 @@ impl Mesh {
 						stats: stats.clone(),
 					},
 				);
-				// Our own NodeInfo first, so the introductions in it precede the nodes they introduce.
+				// Our own NodeInfo first, then the others in introduction order, so the introductions in each
+				// precede the nodes they introduce: a node not known yet would drop its NodeInfo.
 				if let Some(e) = st.self_env.clone() {
 					let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Control);
 				}
-				for (n, node) in &st.nodes {
-					if let Some(e) = node
-						.info_env
-						.clone()
-						.filter(|_| *n != peer && st.online(node, since_ms))
+				for n in st.intro_order(self.me()) {
+					if let Some(e) = st
+						.nodes
+						.get(&n)
+						.filter(|node| n != peer && st.online(node, since_ms))
+						.and_then(|node| node.info_env.clone())
 					{
 						let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Gossip);
 					}
@@ -1498,7 +1650,7 @@ impl Mesh {
 		};
 		if !self.inner.store.seen_insert(s.id, s.ts_ms) {
 			if to_me && k != kind::E2E_ACK {
-				self.ack(&s).await;
+				self.ack(&s, link).await;
 			}
 			return;
 		}
@@ -1512,7 +1664,7 @@ impl Mesh {
 			return;
 		}
 		if to_me {
-			self.ack(&s).await;
+			self.ack(&s, link).await;
 		}
 		let d = Delivery {
 			id: s.id,
@@ -1609,9 +1761,17 @@ impl Mesh {
 		}
 	}
 
-	async fn ack(&self, s: &Signed) {
-		if let Ok(body) = to_cbor(&E2eAck { id: s.id }) {
-			let _ = self.send(Dest::Node(s.from.clone()), kind::E2E_ACK, body, false).await;
+	/// Acknowledge to the origin, back over the link the envelope came in on: the shortest path may run through a
+	/// relay that drops traffic, while that link is part of one that just delivered.
+	async fn ack(&self, s: &Signed, link: u64) {
+		let Ok(body) = to_cbor(&E2eAck { id: s.id }) else {
+			return;
+		};
+		if let Ok((b, q)) = self
+			.sealed(&s.from, MsgId::random(), kind::E2E_ACK, body, Hop::Back(link))
+			.await
+		{
+			let _ = q.push(b, Class::Control).await;
 		}
 	}
 
@@ -1680,8 +1840,10 @@ impl Mesh {
 				let _ = store.outbox_ack(r.id);
 				continue;
 			};
-			// Waits for a route and a prekey; re-sealed to the newest prekey every time.
-			let Ok((b, q)) = self.sealed(to, r.id, r.kind, r.body.clone()).await else {
+			// Waits for a route and a prekey; re-sealed to the newest prekey every time. Every other resend goes
+			// around the usual relays, so one that drops traffic cannot hold a message for the whole custody time.
+			let hop = if r.attempts % 2 == 1 { Hop::Around } else { Hop::Best };
+			let Ok((b, q)) = self.sealed(to, r.id, r.kind, r.body.clone(), hop).await else {
 				continue;
 			};
 			if q.push(b, Class::Control).await.is_ok() {
@@ -1786,7 +1948,13 @@ impl Mesh {
 				Err(e) => warn!("prekey rotation failed: {e}"),
 			}
 			self.flush_outbox(None).await;
-			let events = self.st().recompute(self.me());
+			let events = {
+				let mut st = self.st();
+				if st.intro_expired(now_ms()) {
+					st.recompute_trust(self.me());
+				}
+				st.recompute(self.me())
+			};
 			self.emit(events).await;
 			tokio::select! {
 				_ = stopped(&mut shutdown) => return,

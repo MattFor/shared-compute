@@ -22,14 +22,14 @@ use sc_config::{Config, Paths};
 use sc_jobs::{Executor, Origin, Reachable};
 use sc_mesh::Mesh;
 use sc_proto::codec::to_cbor;
-use sc_proto::{Dest, Heartbeat, JobFrame, JobId, JobMsg, NodeInfo, kind};
+use sc_proto::{Dest, JobFrame, JobId, JobMsg, kind};
 use sc_stash::Stash;
 use sc_store::Store;
 use sc_tunnel::Tunnels;
 use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -181,19 +181,11 @@ async fn serve(
 	prober.set_desktop_env(desktop.clone());
 	let caps = prober.refresh().await;
 	let store = Arc::new(Store::open(&paths)?);
-	let (info_tx, info_rx) = watch::channel(NodeInfo::default());
-	let (hb_tx, hb_rx) = watch::channel(Heartbeat::default());
-	let (mesh, mut events) = Mesh::start(
-		cfg.clone(),
-		paths.clone(),
-		identity.clone(),
-		store.clone(),
-		info_rx,
-		hb_rx,
-	);
+	// Jobs and stash come before the mesh, so its first gossip already says what this node is.
+	let mesh_cell: Arc<OnceLock<Mesh>> = Arc::default();
 	let reachable: Reachable = {
-		let m = mesh.clone();
-		Arc::new(move |n: &str| m.reachable(n))
+		let m = mesh_cell.clone();
+		Arc::new(move |n: &str| m.get().is_some_and(|m| m.reachable(n)))
 	};
 	let (job_tx, job_rx) = mpsc::channel(256);
 	let (stash_tx, stash_rx) = mpsc::channel(256);
@@ -208,6 +200,32 @@ async fn serve(
 	executor.set_caps(caps.clone());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable);
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
+	let prober = Arc::new(Mutex::new(prober));
+	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
+	// nodes it introduced.
+	let hb = node::sample(&prober, cfg.clone(), executor.slots())
+		.await
+		.unwrap_or_default();
+	let info = node::info_of(
+		&cfg,
+		&cfg,
+		caps.clone(),
+		hb.load.clone(),
+		executor.slots(),
+		stash.used_mb(),
+		Vec::new(),
+	);
+	let (info_tx, info_rx) = watch::channel(info);
+	let (hb_tx, hb_rx) = watch::channel(hb);
+	let (mesh, mut events) = Mesh::start(
+		cfg.clone(),
+		paths.clone(),
+		identity.clone(),
+		store.clone(),
+		info_rx,
+		hb_rx,
+	);
+	let _ = mesh_cell.set(mesh.clone());
 	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
@@ -225,7 +243,7 @@ async fn serve(
 		origin,
 		stash: stash.clone(),
 		tunnels,
-		prober: Arc::new(Mutex::new(prober)),
+		prober,
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
