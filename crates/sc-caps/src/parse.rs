@@ -119,7 +119,7 @@ pub(crate) fn windows_cim(json: &str, have_nvidia: bool) -> (Vec<Capability>, bo
 	for g in list("g") {
 		let s = |k: &str| g.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
 		let pnp = s("PNPDeviceID").to_ascii_uppercase();
-		let vendor = match pnp.split("VEN_").nth(1).map(|r| &r[..r.len().min(4)]) {
+		let vendor = match pnp.split("VEN_").nth(1).map(|r| r.get(..4).unwrap_or(r)) {
 			Some("10DE") if !have_nvidia => "nvidia",
 			Some("1002") => "amd",
 			Some("8086") => "intel",
@@ -207,5 +207,24 @@ mod tests {
 		// One battery, one adapter: ConvertTo-Json would print objects, but the query wraps both in arrays.
 		let (_, batt) = windows_cim(r#"{"g":null,"b":2}"#, false);
 		assert!(!batt);
+	}
+
+	#[test]
+	fn text_from_tools_may_hold_any_characters() {
+		let base =
+			r#"{"g":[{"Name":"NVIDIA GeForce","DriverVersion":"1.0","PNPDeviceID":"PCI\\VEN_10DE&DEV_2684"}],"b":[1]}"#;
+		let profiler = r#"{"SPDisplaysDataType":[{"sppci_model":"Apple M2","sppci_cores":"10"}]}"#;
+		let io = r#"| "HIDIdleTime" = 2500000000"#;
+		for odd in ["é", "€", "日本", "𝄞", "\u{301}"] {
+			for text in [base, profiler, io] {
+				for (i, _) in text.char_indices() {
+					let t = format!("{}{odd}{}", &text[..i], &text[i..]);
+					let _ = windows_cim(&t, false);
+					let _ = system_profiler_gpus(&t);
+					let _ = (ioreg_idle_ms(&t), pmset_on_battery(&t));
+					let _ = cpu_cap(&t, 4, &t);
+				}
+			}
+		}
 	}
 }
