@@ -182,6 +182,10 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 		if b.fallback && !may_fallback(&cfg, from) {
 			return debug!(from = %from, "refused a fallback notice: this node sends it no notices");
 		}
+		// A notice runs a command here: from a group only when this node routes notices to that peer too.
+		if node.mesh.group_of(from).is_some() && !node.mesh.may_send(from, Grant::Notify) {
+			return debug!(from = %from, "refused a notice: a group peer this node sends no notices");
+		}
 		let per_minute = (cfg.limits.notices_per_minute, u64::MAX);
 		if !node.quotas.take(from, "notice", Duration::from_secs(60), per_minute, 0) {
 			return debug!(from = %from, "dropped a notice over notices_per_minute");

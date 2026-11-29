@@ -689,6 +689,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	// a is the owner's machine with a listener; c is another of the owner's machines; b joins a's team.
 	let mut ca = a.config(vec![c.peer(&[Message], false)]);
 	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.notify.command = notice_cmd(&NOTICE_KEYS, &a.path("notice.txt"));
 	ca.save(&a.paths).unwrap();
 	c.config(vec![a.peer(&[Message], true)]).save(&c.paths).unwrap();
 	// b already has a team of its own under the same name as a's.
@@ -822,6 +823,37 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	for e in traffic().await.iter().filter(|e| sent.contains(&e.id)) {
 		assert!(e.delivered == [node_a.clone()] && e.read.is_empty(), "{e:?}");
 	}
+
+	// b routes notices to a, but a's team is not granted notify: a never runs its command for b.
+	let mut cb = Config::load(&b.paths).unwrap();
+	cb.peers
+		.iter_mut()
+		.for_each(|p| p.send = vec![sc_config::Grant::Notify]);
+	cb.groups
+		.iter_mut()
+		.for_each(|g| g.send = vec![sc_config::Grant::Notify]);
+	cb.save(&b.paths).unwrap();
+	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	let notice = Notice {
+		topic: "t".into(),
+		title: "from the team".into(),
+		..Default::default()
+	};
+	let r = b
+		.ask(ApiRequest::Notify {
+			notice,
+			route: Some("a".into()),
+		})
+		.await;
+	assert!(
+		matches!(&r, ApiResponse::Notified { shown_on } if shown_on == &["a"]),
+		"{r:?}"
+	);
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert!(
+		!a.path("notice.txt").exists(),
+		"a showed a notice from a group not granted notify"
+	);
 
 	// Leaving the team removes its peers here; a stops seeing b.
 	assert_eq!(
