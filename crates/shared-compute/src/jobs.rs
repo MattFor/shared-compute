@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let here = std::env::current_dir()?;
-	let cwd = std::fs::canonicalize(&here)?;
+	let cwd = sc_config::os::canonical(&here)?;
 	let root = sc_mcp::find_root(&cwd);
 	let (argv, shell) = split_command(a.cmd);
 	let req = RunRequest {
@@ -205,7 +205,7 @@ pub async fn pull(paths: &Paths, node: String, path: &str, dest: Option<PathBuf>
 	}
 	let dest = dest.map_or_else(std::env::current_dir, Ok)?;
 	std::fs::create_dir_all(&dest)?;
-	let dest = std::fs::canonicalize(&dest)?.to_string_lossy().into_owned();
+	let dest = sc_config::os::canonical(&dest)?.to_string_lossy().into_owned();
 	run_job(
 		paths,
 		RunRequest {
@@ -410,7 +410,7 @@ mod tests {
 
 	#[test]
 	fn cwd_lies_inside_its_root() {
-		let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+		let here = sc_config::os::canonical(std::env::current_dir().unwrap()).unwrap();
 		assert!(here.starts_with(sc_mcp::find_root(&here)));
 	}
 }

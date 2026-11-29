@@ -2,10 +2,10 @@
 
 use crate::fsx::{HashCache, MANIFEST_FILE};
 use anyhow::{Context, Result};
+use sc_config::os;
 use sc_proto::FileEntry;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Custom ignore file honoured next to `.gitignore` and `.ignore`.
@@ -22,7 +22,8 @@ pub fn build(root: &Path, hash_cache: &Path) -> Result<Vec<FileEntry>> {
 
 /// Walk `root` with the ignore files (`rules`) or without, keeping entries whose relative path passes `keep`,
 /// hashing regular files through `cache`. Only ignore files inside `root` count, so the result is the same on
-/// every machine. Sockets, devices and paths that are not UTF-8 are left out.
+/// every machine. Sockets, devices and paths that are not UTF-8 are left out, and on Windows links and other
+/// reparse points too (no other node could trust what they point to). Paths are `/`-separated on every OS.
 pub(crate) fn walk(
 	root: &Path,
 	rules: bool,
@@ -49,10 +50,11 @@ pub(crate) fn walk(
 		if e.depth() == 0 || ft.is_dir() {
 			continue;
 		}
-		let Some(rel) = e.path().strip_prefix(root).ok().and_then(Path::to_str) else {
+		let Some(rel) = e.path().strip_prefix(root).ok().and_then(os::rel_string) else {
 			tracing::warn!("skipping a path that is not UTF-8 under {}", root.display());
 			continue;
 		};
+		let rel = rel.as_str();
 		if rel == MANIFEST_FILE || !keep(rel) {
 			continue;
 		}
@@ -61,6 +63,10 @@ pub(crate) fn walk(
 			Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
 			Err(err) => return Err(err).with_context(|| format!("reading {}", e.path().display())),
 		};
+		if !os::SYMLINKS && os::is_link(&meta) {
+			tracing::warn!("skipping {}: links are not sent from this OS", e.path().display());
+			continue;
+		}
 		if ft.is_symlink() {
 			let Some(target) = fs::read_link(e.path())?.to_str().map(String::from) else {
 				continue;
@@ -82,7 +88,7 @@ pub(crate) fn walk(
 				path: rel.into(),
 				hash: hash.to_vec(),
 				size: meta.len(),
-				mode: meta.mode() & 0o777,
+				mode: os::mode_of(&meta) & 0o777,
 				link: None,
 			});
 		}
@@ -115,24 +121,26 @@ mod tests {
 		write(&root, "scratch/x", "x");
 		write(&root, ".git/config", "[core]");
 		write(&root, MANIFEST_FILE, "[]");
-		std::os::unix::fs::symlink("src", root.join("link")).unwrap();
+		let mut want = vec![
+			".cargo/config.toml",
+			".gitignore",
+			".ignore",
+			IGNORE_FILE,
+			"src/main.rs",
+		];
+		if os::SYMLINKS {
+			os::symlink("src", &root.join("link")).unwrap();
+			want.insert(4, "link");
+		}
 		let cache = d.path().join("hashes.jsonl");
 		let m = build(&root, &cache).unwrap();
 		let paths: Vec<&str> = m.iter().map(|e| e.path.as_str()).collect();
-		assert_eq!(
-			paths,
-			[
-				".cargo/config.toml",
-				".gitignore",
-				".ignore",
-				IGNORE_FILE,
-				"link",
-				"src/main.rs"
-			]
-		);
-		let link = &m[4];
-		assert_eq!(link.link.as_deref(), Some("src"));
-		let main = &m[5];
+		assert_eq!(paths, want);
+		let n = m.len() - 1;
+		if os::SYMLINKS {
+			assert_eq!(m[4].link.as_deref(), Some("src"));
+		}
+		let main = &m[n];
 		assert_eq!(main.size, 12);
 		assert_eq!(
 			main.hash,
@@ -144,9 +152,9 @@ mod tests {
 		let real = hex::encode(&main.hash);
 		fs::write(&cache, text.replace(&real, &"ab".repeat(32))).unwrap();
 		let again = build(&root, &cache).unwrap();
-		assert_eq!(again[5].hash, vec![0xab; 32]);
+		assert_eq!(again[n].hash, vec![0xab; 32]);
 		write(&root, "src/main.rs", "fn main() { }");
 		let changed = build(&root, &cache).unwrap();
-		assert_ne!(changed[5].hash, vec![0xab; 32], "a new stamp re-hashes");
+		assert_ne!(changed[n].hash, vec![0xab; 32], "a new stamp re-hashes");
 	}
 }

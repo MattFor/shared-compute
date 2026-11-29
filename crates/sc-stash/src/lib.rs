@@ -17,6 +17,7 @@
 //! `files.keep_days`.
 
 use anyhow::{Context, Result, anyhow, bail};
+use sc_config::os;
 use sc_config::{Config, Paths};
 use sc_proto::api::{NodeStatus, StashEvent};
 use sc_proto::{
@@ -28,7 +29,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -48,7 +48,6 @@ const PROGRESS_STEP: u64 = 8 * MB;
 /// Most offers whose file lists may be arriving in parts at once, and from any one node.
 const MAX_LISTS: usize = 4;
 const MAX_LISTS_PER_NODE: usize = 1;
-const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
 
 /// `meta.json` on the holder, one line of `stash.jsonl` on the origin.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -834,16 +833,12 @@ impl Stash {
 		if !drop && self.held_bytes().saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB) {
 			bail!("no room: {} holds at most {} GB for others", self.cfg.name, st.max_gb)
 		}
-		fs::DirBuilder::new()
-			.recursive(true)
-			.mode(0o700)
-			.create(base.join(from))?;
+		os::private_dirs(fs::DirBuilder::new().recursive(true)).create(base.join(from))?;
 		// Offers still arriving have room promised already, drops included.
 		let promised = held.values().map(|h| h.inc.total).sum::<u64>();
 		let entries = held.values().map(|h| h.inc.files.len() as u64).sum::<u64>() + files.len() as u64;
-		let vfs = rustix::fs::statvfs(&base)?;
-		let free = vfs.f_bavail.saturating_mul(vfs.f_frsize);
-		if free.saturating_sub(promised).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
+		let vfs = os::disk_space(&base).with_context(|| format!("free disk at {}", base.display()))?;
+		if vfs.free.saturating_sub(promised).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
 			bail!(
 				"not enough free disk: {} keeps {} GB free",
 				self.cfg.name,
@@ -851,7 +846,7 @@ impl Stash {
 			)
 		}
 		// Empty files cost no space but an inode each: keep a twentieth of them free.
-		if vfs.f_files > 0 && vfs.f_favail.saturating_sub(entries) < vfs.f_files / 20 {
+		if vfs.inodes > 0 && vfs.inodes_free.saturating_sub(entries) < vfs.inodes / 20 {
 			bail!("not enough free inodes on {}", self.cfg.name)
 		}
 		let partial = base.join(from).join(format!(".partial-{item}"));
@@ -1196,7 +1191,7 @@ impl Incoming {
 		check_list(&files)?;
 		// Private from the start: what other nodes send is nobody else's business on this machine.
 		let mut mkdir = fs::DirBuilder::new();
-		mkdir.recursive(true).mode(0o700);
+		os::private_dirs(mkdir.recursive(true));
 		mkdir.create(&root)?;
 		for f in &files {
 			if let Some(d) = f
@@ -1209,11 +1204,7 @@ impl Incoming {
 		}
 		let mut recv = HashMap::new();
 		for f in files.iter().filter(|f| is_data(f)) {
-			fs::OpenOptions::new()
-				.write(true)
-				.create_new(true)
-				.mode(0o600)
-				.open(root.join(&f.path))?;
+			os::private_file(fs::OpenOptions::new().write(true).create_new(true)).open(root.join(&f.path))?;
 			if f.size == 0 && Sha256::digest(b"").as_slice() != f.hash.as_slice() {
 				bail!("{} does not match its hash", f.path)
 			}
@@ -1229,7 +1220,7 @@ impl Incoming {
 		}
 		for f in &files {
 			if let Some(t) = &f.link {
-				std::os::unix::fs::symlink(t, root.join(&f.path))?;
+				os::symlink(t, &root.join(&f.path))?;
 			}
 		}
 		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum();
@@ -1257,10 +1248,7 @@ impl Incoming {
 		if n == 0 {
 			return Ok(None);
 		}
-		let mut f = fs::OpenOptions::new()
-			.append(true)
-			.custom_flags(NOFOLLOW)
-			.open(self.root.join(path))?;
+		let mut f = os::refuse_link(os::no_follow(fs::OpenOptions::new().append(true)).open(self.root.join(path))?)?;
 		f.write_all(data)?;
 		r.sha.update(data);
 		r.done += n;
@@ -1288,6 +1276,7 @@ fn check_list(files: &[FileEntry]) -> Result<()> {
 		}
 		match (&f.link, f.path.ends_with('/')) {
 			(Some(_), true) => bail!("{rel} is both a folder and a link"),
+			(Some(_), false) if !os::SYMLINKS => bail!("{rel} is a symlink, which this node cannot hold"),
 			(None, true) => continue,
 			(Some(t), false) => check_link(rel, t)?,
 			(None, false) if f.hash.len() != 32 => bail!("{rel} has no SHA-256"),
@@ -1309,7 +1298,11 @@ fn check_list(files: &[FileEntry]) -> Result<()> {
 }
 
 fn check_rel(rel: &str) -> Result<()> {
-	if rel.contains('\0') || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+	if rel.contains('\0')
+		|| rel
+			.split('/')
+			.any(|c| c.is_empty() || c == "." || c == ".." || !os::safe_part(c))
+	{
 		bail!("unsafe path {rel:?}")
 	}
 	Ok(())
@@ -1364,9 +1357,13 @@ fn visit(abs: &Path, rel: String, out: &mut Vec<Local>, dirs: &mut Vec<PathBuf>)
 	let ft = md.file_type();
 	let mut entry = FileEntry {
 		path: rel,
-		mode: md.permissions().mode() & 0o7777,
+		mode: os::mode_of(&md) & 0o7777,
 		..Default::default()
 	};
+	if !os::SYMLINKS && os::is_link(&md) {
+		tracing::warn!("skipping {}: links are not stashed from this OS", abs.display());
+		return Ok(());
+	}
 	if ft.is_symlink() {
 		let t = fs::read_link(abs)?
 			.into_os_string()
@@ -1512,12 +1509,7 @@ fn remove_local_copy(locals: &[Local], dirs: &[PathBuf]) -> u64 {
 /// Send the first `size` bytes of `abs` as `Blob`s of `path`; `tick` hears each chunk's length.
 async fn send_file(out: &Out, abs: &Path, path: &str, size: u64, mut tick: impl FnMut(u64)) -> Result<()> {
 	use tokio::io::AsyncReadExt;
-	let file = tokio::fs::OpenOptions::new()
-		.read(true)
-		.custom_flags(NOFOLLOW)
-		.open(abs)
-		.await
-		.with_context(|| format!("opening {}", abs.display()))?;
+	let file = tokio::fs::File::from_std(os::open_nofollow(abs).with_context(|| format!("opening {}", abs.display()))?);
 	let mut file = file.take(size);
 	let mut offset = 0;
 	loop {
@@ -1688,7 +1680,7 @@ fn beside(p: &Path) -> Result<PathBuf> {
 
 fn set_mode(p: &Path, mode: u32) -> Result<()> {
 	if mode & 0o777 != 0 {
-		fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o777))?;
+		sc_config::set_mode(p, mode & 0o777)?;
 	}
 	Ok(())
 }
@@ -1775,13 +1767,15 @@ mod tests {
 		fs::create_dir_all(data.join("empty")).unwrap();
 		fs::write(data.join(".hidden"), "secret-ish").unwrap();
 		fs::write(data.join("a/b/c.txt"), "nested").unwrap();
-		fs::set_permissions(data.join("a/b/c.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+		sc_config::set_mode(&data.join("a/b/c.txt"), 0o755).unwrap();
 		fs::write(
 			data.join("big.bin"),
 			(0..700_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
 		)
 		.unwrap();
-		std::os::unix::fs::symlink("a/b/c.txt", data.join("link")).unwrap();
+		if os::SYMLINKS {
+			os::symlink("a/b/c.txt", &data.join("link")).unwrap();
+		}
 		let single = root.join("src/single.txt");
 		fs::write(&single, "one").unwrap();
 		(data, single)
@@ -1875,11 +1869,13 @@ mod tests {
 		assert!(drain(&mut rx).iter().any(|e| matches!(e, StashEvent::Fetched { .. })));
 		assert_eq!(fs::read_to_string(data.join(".hidden")).unwrap(), "secret-ish");
 		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "nested");
-		assert_eq!(
-			fs::metadata(data.join("a/b/c.txt")).unwrap().permissions().mode() & 0o777,
-			0o755
-		);
-		assert_eq!(fs::read_link(data.join("link")).unwrap(), Path::new("a/b/c.txt"));
+		if cfg!(unix) {
+			assert_eq!(
+				os::mode_of(&fs::metadata(data.join("a/b/c.txt")).unwrap()) & 0o777,
+				0o755
+			);
+			assert_eq!(fs::read_link(data.join("link")).unwrap(), Path::new("a/b/c.txt"));
+		}
 		assert!(data.join("empty").is_dir());
 		assert_eq!(fs::read(data.join("big.bin")).unwrap().len(), 700_000);
 		assert_eq!(fs::read_to_string(&single).unwrap(), "one");
@@ -1911,7 +1907,7 @@ mod tests {
 		assert!(format!("{err:#}").contains("does not match its hash"), "{err:#}");
 		assert!(matches!(drain(&mut rx).last(), Some(StashEvent::Failed { .. })));
 		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "nested");
-		assert!(data.join("big.bin").exists() && data.join("link").exists());
+		assert!(data.join("big.bin").exists() && (!os::SYMLINKS || data.join("link").exists()));
 		assert_eq!(p.a.list()[0].state, "failed");
 		let held = p.home_b.path().join("cache/stash/a");
 		assert_eq!(
@@ -1988,6 +1984,12 @@ mod tests {
 			vec![file("a/../../evil")],
 			vec![file("a//b")],
 			vec![file("x"), file("x")],
+			#[cfg(windows)]
+			vec![file("a\\..\\..\\evil")],
+			#[cfg(windows)]
+			vec![file("data:stream")],
+			#[cfg(windows)]
+			vec![file("dir/NUL.txt")],
 			vec![link("l", "/etc")],
 			vec![link("d/l", "../../out")],
 			vec![link("l", "sub/../..")],
@@ -2263,11 +2265,13 @@ mod tests {
 		assert!(p.b.take_arrived().is_empty());
 		assert_eq!(fs::read(dir.join("shot.png")).unwrap(), image);
 		assert_eq!(fs::read_to_string(dir.join("docs/sub/b.pdf")).unwrap(), "%PDF-1.7 fake");
-		let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-		assert_eq!(
-			(mode(&dir), mode(&dir.join("docs/sub")), mode(&dir.join("notes.txt"))),
-			(0o700, 0o700, 0o600)
-		);
+		if cfg!(unix) {
+			let mode = |p: &Path| os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
+			assert_eq!(
+				(mode(&dir), mode(&dir.join("docs/sub")), mode(&dir.join("notes.txt"))),
+				(0o700, 0o700, 0o600)
+			);
+		}
 		assert!(
 			root.join("notes.txt").exists() && root.join("docs/sub/b.pdf").exists(),
 			"the local copy stays"
@@ -2324,10 +2328,7 @@ mod tests {
 		};
 		c.files.max_files = 2;
 		c.files.max_mb = 1 << 20;
-		let free = || {
-			let v = rustix::fs::statvfs(home.path()).unwrap();
-			v.f_bavail * v.f_frsize
-		};
+		let free = || os::free_disk(home.path()).unwrap();
 		// Between 2 and 3 GB to spare: one 1.5 GB drop fits, a second one while the first is arriving does not.
 		c.stash.min_free_gb = (free() / GB).saturating_sub(2);
 		let room = free() >= 4 * GB;

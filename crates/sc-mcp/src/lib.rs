@@ -39,7 +39,7 @@ pub async fn connect(paths: &Paths, autostart: bool) -> Result<Client> {
 /// The git top level of `dir` when it is inside a work tree, else `dir`; resolved to a real path either way, so a
 /// working folder reached through a symlink still lies inside its root.
 pub fn find_root(dir: &Path) -> PathBuf {
-	let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+	let real = sc_config::os::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
 	let out = std::process::Command::new("git")
 		.arg("-C")
 		.arg(&real)
@@ -52,7 +52,7 @@ pub fn find_root(dir: &Path) -> PathBuf {
 			let top = String::from_utf8_lossy(&o.stdout)
 				.trim_end_matches(['\n', '\r'])
 				.to_string();
-			std::fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(top))
+			sc_config::os::canonical(&top).unwrap_or_else(|_| PathBuf::from(top))
 		}
 		_ => real,
 	}
@@ -338,10 +338,10 @@ mod tests {
 		let d = tempfile::tempdir().unwrap();
 		let sub = d.path().join("a/b");
 		std::fs::create_dir_all(&sub).unwrap();
-		let real = std::fs::canonicalize(d.path()).unwrap();
+		let real = sc_config::os::canonical(d.path()).unwrap();
 		// Only meaningful when the temp folder is not inside some other work tree.
 		if find_root(d.path()) == real {
-			assert_eq!(find_root(&sub), std::fs::canonicalize(&sub).unwrap());
+			assert_eq!(find_root(&sub), sc_config::os::canonical(&sub).unwrap());
 		}
 		let git = std::process::Command::new("git")
 			.arg("init")

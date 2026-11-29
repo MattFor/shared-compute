@@ -1,5 +1,7 @@
 //! In-process tests: an origin ("alpha") and an executor ("beta"), each with its own home, wired by pumping each
-//! side's `FrameTx` into the other side's `deliver`. Commands are real `sh -c` runs.
+//! side's `FrameTx` into the other side's `deliver`. Commands are real `sh -c` runs (on Windows `cmd` and
+//! PowerShell ones, in `windows`).
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::place::declared;
 use crate::{Executor, Origin, workspace_key};
@@ -14,7 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
 mod sandbox;
+#[cfg(windows)]
+mod windows;
 
 fn cfg(name: &str, max_jobs: u32) -> Config {
 	Config {
@@ -241,9 +246,13 @@ async fn job_and_pid(rx: &mut mpsc::Receiver<JobEvent>) -> (JobId, u32) {
 }
 
 fn alive(pid: u32) -> bool {
+	if !cfg!(target_os = "linux") {
+		return sc_config::os::pid_alive(pid);
+	}
 	fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_job_output_exit_code_and_clean_env() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -279,6 +288,7 @@ async fn remote_job_output_exit_code_and_clean_env() {
 	assert!(n.origin.running().is_empty() && n.exec.running().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn second_run_sends_only_changes_and_keeps_build_output() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -307,6 +317,7 @@ async fn second_run_sends_only_changes_and_keeps_build_output() {
 	assert!(!n.ws().join("b.txt").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn artefacts_outputs_links_and_local_changes() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -401,6 +412,7 @@ async fn answer(rx: &mut mpsc::Receiver<(String, JobFrame)>) -> JobMsg {
 		.msg
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn executor_refuses_traversal_and_symlink_escapes() {
 	let home = tempfile::tempdir().unwrap();
@@ -466,6 +478,7 @@ async fn executor_refuses_traversal_and_symlink_escapes() {
 	assert!(fs::read_link(ws.join("d")).is_ok() && !ws.join("sub").exists());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn origin_refuses_hostile_artefacts() {
 	let home = tempfile::tempdir().unwrap();
@@ -592,6 +605,7 @@ async fn origin_refuses_hostile_artefacts() {
 	assert_eq!(mode("tool.sh"), 0o755, "an executable stays executable");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn runner_stages_run_in_order_with_placeholders() {
 	let mut beta = cfg("beta", 2);
@@ -671,6 +685,7 @@ async fn runner_stages_run_in_order_with_placeholders() {
 	);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_and_no_free_slot() {
 	let n = net(cfg("alpha", 0), cfg("beta", 1));
@@ -690,6 +705,7 @@ async fn queue_and_no_free_slot() {
 	first.await.unwrap().unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_capability_runs_one_job_at_a_time() {
 	let mut beta = cfg("beta", 2);
@@ -721,6 +737,7 @@ async fn exclusive_capability_runs_one_job_at_a_time() {
 	}
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_whole_process_group() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -734,6 +751,7 @@ async fn cancel_kills_the_whole_process_group() {
 	eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn orphaned_job_is_killed() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -746,6 +764,7 @@ async fn orphaned_job_is_killed() {
 	h.abort();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn no_inputs_runs_in_scratch_and_brings_everything_back() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -766,6 +785,7 @@ async fn no_inputs_runs_in_scratch_and_brings_everything_back() {
 	assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "scratch removed");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -780,6 +800,7 @@ async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
 	assert_eq!(synced_files(&evs), 30_000);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn keep_remote_stashes_on_the_executor() {
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
@@ -885,6 +906,7 @@ async fn check_refuses_what_it_cannot_run() {
 	assert_eq!(e.slots().max, 2);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn wakes_an_offline_node() {
 	let tmp = tempfile::tempdir().unwrap();

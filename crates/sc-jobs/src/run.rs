@@ -3,12 +3,10 @@
 use crate::FrameTx;
 use crate::sandbox::Sandbox;
 use base64::Engine;
-use sc_config::CapabilityConfig;
+use sc_config::{CapabilityConfig, JobShell, os};
 use sc_proto::api::JobEvent;
 use sc_proto::{BLOB_CHUNK, JobFrame, JobId, JobMsg, Stream};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -186,11 +184,28 @@ pub(crate) fn cpu_list(slot: u32, n: u32) -> String {
 
 /// A program on `path_env`, if there is one.
 pub(crate) fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
-	path_env
-		.split(':')
-		.filter(|d| !d.is_empty())
-		.map(|d| Path::new(d).join(prog))
-		.find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+	os::which(prog, path_env)
+}
+
+/// Words that run shell text given after them, or `None` for `cmd`, which takes the text as written (see
+/// `os::shell`). Unix always uses `sh`; on Windows `jobs.shell` decides (`auto` is `cmd`).
+fn shell_words(kind: JobShell, path_env: &str) -> Option<Vec<String>> {
+	let words = |w: &[&str]| Some(w.iter().map(|s| s.to_string()).collect());
+	if cfg!(unix) {
+		return words(&["sh", "-c"]);
+	}
+	match kind {
+		JobShell::Auto | JobShell::Cmd => None,
+		JobShell::Powershell => words(&["powershell", "-NoProfile", "-NonInteractive", "-Command"]),
+		JobShell::Sh => {
+			let git = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\sh.exe"));
+			let sh = which(path_env, "sh").or(git.filter(|p| p.is_file()));
+			Some(vec![
+				sh.map_or_else(|| "sh".into(), |p| p.to_string_lossy().into_owned()),
+				"-c".into(),
+			])
+		}
+	}
 }
 
 /// Limits and environment shared by every command of a job.
@@ -202,23 +217,34 @@ pub(crate) struct Launch<'a> {
 	pub env: &'a BTreeMap<String, String>,
 	/// Run the command in this sandbox (only the job's own command, never a runner stage).
 	pub sandbox: Option<&'a Sandbox>,
+	/// What runs a job's shell text on Windows.
+	pub shell: JobShell,
 }
 
 impl Launch<'_> {
-	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present), in its own process group, with a
-	/// clean environment. In a sandbox, the job's variables are set only inside it, and the programs on this
-	/// machine start in `/`, out of the workspace's reach.
-	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
-		let mut all: Vec<String> = Vec::new();
-		if let Some(p) = which(self.path_env, "nice") {
-			all.extend([p.to_string_lossy().into_owned(), "-n".into(), self.nice.to_string()]);
+	/// The job's shell text: `sh -c TEXT` on Unix (through `command`), on Windows what `jobs.shell` says.
+	pub fn shell(&self, text: &str, dir: &Path) -> Command {
+		match shell_words(self.shell, self.path_env) {
+			Some(mut w) => {
+				w.push(text.into());
+				self.command(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir)
+			}
+			None => self.plain(os::shell(Path::new("sh"), text), dir),
 		}
-		if let Some(p) = which(self.path_env, "ionice") {
-			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
+	}
+
+	/// A configured command (a runner stage, a probe): `sh -c TEXT` on Unix (through `command`), `cmd` on Windows.
+	pub fn config_shell(&self, text: &str, dir: &Path) -> Command {
+		if cfg!(unix) {
+			self.command(&["sh", "-c", text], dir)
+		} else {
+			self.plain(os::shell(Path::new("sh"), text), dir)
 		}
-		if let (Some(p), Some(c)) = (which(self.path_env, "taskset"), &self.cpus) {
-			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
-		}
+	}
+
+	/// The variables every command of the job gets: the build parallelism, a few of the daemon's own (on Windows
+	/// also those programs cannot start without, see `os::KEEP_ENV`) and `PATH`.
+	fn base_env(&self) -> Vec<(&'static str, String)> {
 		let n = self.jobs.to_string();
 		let mut base: Vec<(&str, String)> = [
 			"CARGO_BUILD_JOBS",
@@ -229,41 +255,61 @@ impl Launch<'_> {
 		.map(|k| (k, n.clone()))
 		.to_vec();
 		base.push(("MAKEFLAGS", format!("-j{n}")));
-		for k in ["HOME", "LANG", "TERM"] {
+		for k in os::KEEP_ENV {
 			if let Ok(v) = std::env::var(k) {
 				base.push((k, v));
 			}
 		}
 		base.push(("PATH", self.path_env.into()));
-		let mut cmd = match self.sandbox {
+		base
+	}
+
+	/// `c` in `dir` with a clean environment (`base_env` and the job's), its output piped, in its own process
+	/// group.
+	fn plain(&self, mut c: std::process::Command, dir: &Path) -> Command {
+		c.current_dir(dir).env_clear().envs(self.base_env()).envs(self.env);
+		c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+		os::own_group(&mut c);
+		Command::from(c)
+	}
+
+	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present; Unix only), in its own process group,
+	/// with a clean environment. In a sandbox, the job's variables are set only inside it, and the programs on
+	/// this machine start in `/`, out of the workspace's reach.
+	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
+		let mut all: Vec<String> = Vec::new();
+		let wrap = |p: &str| which(self.path_env, p).filter(|_| cfg!(unix));
+		if let Some(p) = wrap("nice") {
+			all.extend([p.to_string_lossy().into_owned(), "-n".into(), self.nice.to_string()]);
+		}
+		if let Some(p) = wrap("ionice") {
+			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
+		}
+		if let (Some(p), Some(c)) = (wrap("taskset"), &self.cpus) {
+			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
+		}
+		match self.sandbox {
 			None => {
 				all.extend(words.iter().map(|w| w.to_string()));
-				let mut cmd = Command::new(&all[0]);
-				cmd.args(&all[1..])
-					.current_dir(dir)
-					.env_clear()
-					.envs(base)
-					.envs(self.env);
-				cmd
+				let mut c = std::process::Command::new(&all[0]);
+				c.args(&all[1..]);
+				self.plain(c, dir)
 			}
 			Some(sb) => {
-				all.extend(sb.wrap(self, words, dir, &base));
-				let mut cmd = Command::new(&all[0]);
-				cmd.args(&all[1..]).current_dir("/").env("PATH", self.path_env);
-				cmd
+				all.extend(sb.wrap(self, words, dir, &self.base_env()));
+				let mut c = std::process::Command::new(&all[0]);
+				c.args(&all[1..]).current_dir("/").env("PATH", self.path_env);
+				c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+				os::own_group(&mut c);
+				Command::from(c)
 			}
-		};
-		cmd.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.process_group(0);
-		cmd
+		}
 	}
 }
 
-fn kill_group(pid: Option<rustix::process::Pid>) {
+fn kill_group(pid: Option<u32>) {
 	if let Some(p) = pid {
-		let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
+		os::kill_tree(p);
 	}
 }
 
@@ -291,7 +337,7 @@ pub(crate) async fn run_cmd(
 	kill: &mut KillRx,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
-	let pid = child.id().and_then(|p| rustix::process::Pid::from_raw(p as i32));
+	let pid = child.id();
 	let (otx, mut orx) = mpsc::channel(8);
 	let readers = [
 		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
@@ -323,7 +369,7 @@ pub(crate) async fn run_cmd(
 		return Err(Stop::Kill(k));
 	}
 	let st = status.map_err(|e| Stop::Fail(format!("waiting for the command: {e}")))?;
-	Ok((st.code(), st.signal()))
+	Ok((st.code(), os::exit_signal(&st)))
 }
 
 /// Fill `{name}` placeholders in one pass, so text a value brings in is never filled again.
@@ -374,12 +420,8 @@ fn describe(code: Option<i32>, signal: Option<i32>) -> String {
 /// `sync_in`, `run`, `sync_out`). Sends `Started` for each step, `Output`, and `Exited` for the command.
 pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> Result<(), Stop> {
 	let cwd = crate::fsx::make_dir(j.root, j.cwd).map_err(|e| Stop::Fail(format!("cwd: {e:#}")))?;
-	let shell_words;
 	let words: Vec<&str> = match j.shell {
-		Some(s) => {
-			shell_words = ["sh", "-c", s];
-			shell_words.to_vec()
-		}
+		Some(s) => vec!["sh", "-c", s],
 		None => j.argv.iter().map(String::as_str).collect(),
 	};
 	let Some((cap, r)) = j.runner.and_then(|c| Some((c, c.runner.as_ref()?))) else {
@@ -389,7 +431,11 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		})
 		.await;
 		let t = Instant::now();
-		let r = run_cmd(j.launch.command(&words, &cwd), sink, kill).await;
+		let cmd = match j.shell {
+			Some(s) => j.launch.shell(s, &cwd),
+			None => j.launch.command(&words, &cwd),
+		};
+		let r = run_cmd(cmd, sink, kill).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
 		}
@@ -492,13 +538,13 @@ impl Stage<'_> {
 		})
 		.await;
 		let text = fill(template, self.vars);
-		run_cmd(self.j.launch.command(&["sh", "-c", &text], self.j.root), sink, kill).await
+		run_cmd(self.j.launch.config_shell(&text, self.j.root), sink, kill).await
 	}
 }
 
 /// Whether a capability's probe says it is up (exit 0 within 30 s).
 async fn probe_ok(launch: &Launch<'_>, probe: &str, dir: &Path) -> bool {
-	let mut cmd = launch.command(&["sh", "-c", probe], dir);
+	let mut cmd = launch.config_shell(probe, dir);
 	cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
 	let Ok(mut child) = cmd.spawn() else { return false };
 	matches!(tokio::time::timeout(Duration::from_secs(30), child.wait()).await, Ok(Ok(s)) if s.success())
@@ -506,7 +552,7 @@ async fn probe_ok(launch: &Launch<'_>, probe: &str, dir: &Path) -> bool {
 
 /// Run a stage's command outside any job (`stop`), with a 10-minute ceiling.
 pub(crate) async fn run_plain(launch: &Launch<'_>, text: &str, dir: &Path) -> bool {
-	let mut cmd = launch.command(&["sh", "-c", text], dir);
+	let mut cmd = launch.config_shell(text, dir);
 	cmd.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
 	let Ok(mut child) = cmd.spawn() else { return false };
 	matches!(tokio::time::timeout(Duration::from_secs(600), child.wait()).await, Ok(Ok(s)) if s.success())

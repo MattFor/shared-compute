@@ -1,26 +1,27 @@
 //! Path safety, hashing, the hash cache and verified incoming files, shared by both sides of a job.
 
 use anyhow::{Context, Result, bail};
+use sc_config::os;
 use sc_proto::FileEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The record a workspace keeps of the paths synced into it.
 pub const MANIFEST_FILE: &str = ".shared-compute-manifest";
 
 /// Check a `/`-separated relative path that came from another node: not absolute, no empty, `.`, `..` or `.git`
-/// parts, not the workspace record.
+/// parts, not the workspace record, and every part a name this OS writes as it is (`os::safe_part`; on Windows
+/// no `\`, `:`, device names). `.git` and the record are matched ignoring case where file systems do.
 pub fn check_rel(p: &str) -> Result<()> {
-	if p.is_empty() || p.len() > 4096 || p.starts_with('/') || p.contains('\0') || p == MANIFEST_FILE {
+	if p.is_empty() || p.len() > 4096 || p.starts_with('/') || p.contains('\0') || os::name_is(p, MANIFEST_FILE) {
 		bail!("refused path {p:?}")
 	}
 	if p.split('/')
-		.any(|c| c.is_empty() || c == "." || c == ".." || c == ".git")
+		.any(|c| c.is_empty() || c == "." || c == ".." || os::name_is(c, ".git") || !os::safe_part(c))
 	{
 		bail!("refused path {p:?}")
 	}
@@ -45,7 +46,7 @@ pub fn check_link(path: &str, target: &str) -> Result<()> {
 				}
 			}
 			".." => bail!("link {path:?} -> {target:?}: `..` after a folder name"),
-			".git" => bail!("link {path:?} -> {target:?} points into .git"),
+			c if os::name_is(c, ".git") => bail!("link {path:?} -> {target:?} points into .git"),
 			_ => descended = true,
 		}
 	}
@@ -59,7 +60,7 @@ fn dirs(root: &Path, parts: &[&str], create: bool) -> Result<Option<PathBuf>> {
 	for c in parts {
 		p.push(c);
 		match fs::symlink_metadata(&p) {
-			Ok(m) if m.is_dir() => {}
+			Ok(m) if m.is_dir() && !os::is_link(&m) => {}
 			Ok(_) => bail!("{} is a symlink or not a folder", p.display()),
 			Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
 				fs::create_dir(&p).with_context(|| format!("creating {}", p.display()))?
@@ -99,17 +100,13 @@ pub fn make_dir(root: &Path, rel: &str) -> Result<PathBuf> {
 
 /// Make folder `p` (and missing parents) mode 700, and make it 700 if it was there already.
 pub fn private_dir(p: &Path) -> io::Result<()> {
-	use std::os::unix::fs::DirBuilderExt;
-	fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
-	fs::set_permissions(p, fs::Permissions::from_mode(0o700))
+	os::private_dirs(fs::DirBuilder::new().recursive(true)).create(p)?;
+	sc_config::set_mode(p, 0o700).map_err(io::Error::other)
 }
 
 /// Open a file for reading without following a symlink in its last component.
 pub fn open_nofollow(p: &Path) -> io::Result<fs::File> {
-	fs::OpenOptions::new()
-		.read(true)
-		.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-		.open(p)
+	os::open_nofollow(p)
 }
 
 /// SHA-256 of a file's contents.
@@ -133,13 +130,14 @@ struct Stamp {
 
 impl Stamp {
 	fn of(m: &fs::Metadata) -> Self {
+		let (mtime, mtime_ns, ctime, ctime_ns, ino) = os::stamp(m);
 		Self {
 			size: m.len(),
-			mtime: m.mtime(),
-			mtime_ns: m.mtime_nsec(),
-			ctime: m.ctime(),
-			ctime_ns: m.ctime_nsec(),
-			ino: m.ino(),
+			mtime,
+			mtime_ns,
+			ctime,
+			ctime_ns,
+			ino,
 		}
 	}
 }
@@ -203,9 +201,9 @@ impl HashCache {
 	/// Write the cache, dropping entries under `root` that were not used since it was loaded.
 	pub fn save(&mut self, root: &Path) -> Result<()> {
 		let Some(file) = &self.file else { return Ok(()) };
-		let prefix = format!("{}/", root.to_string_lossy());
 		let seen = &self.seen;
-		self.map.retain(|k, _| !k.starts_with(&prefix) || seen.contains(k));
+		self.map
+			.retain(|k, _| Path::new(k) == root || !Path::new(k).starts_with(root) || seen.contains(k));
 		let mut out = String::new();
 		for (path, (stamp, h)) in &self.map {
 			let l = CacheLine {
@@ -254,7 +252,7 @@ pub struct Arrived {
 impl Arrived {
 	/// Rename into place with the entry's permissions (setuid and friends dropped).
 	pub fn place(self) -> Result<()> {
-		fs::set_permissions(self.tmp.path(), fs::Permissions::from_mode(self.entry.mode & 0o777))?;
+		sc_config::set_mode(self.tmp.path(), self.entry.mode & 0o777)?;
 		self.tmp
 			.persist(&self.abs)
 			.with_context(|| format!("writing {}", self.entry.path))?;
@@ -361,6 +359,25 @@ mod tests {
 		assert!(check_link("l", ".git/config").is_err());
 	}
 
+	#[cfg(windows)]
+	#[test]
+	fn windows_names_are_refused() {
+		for bad in [
+			"a\\..\\..\\x",
+			"a/b:c",
+			"NUL",
+			"a/con.txt",
+			"x./y",
+			".GIT/config",
+			"GIT~1/hooks/x",
+			"a/b ",
+		] {
+			assert!(check_rel(bad).is_err(), "{bad}");
+		}
+		assert!(check_rel("a/b.txt").is_ok());
+	}
+
+	#[cfg(unix)]
 	#[test]
 	fn never_through_symlinked_parents() {
 		let d = tempfile::tempdir().unwrap();
@@ -393,7 +410,12 @@ mod tests {
 			.place()
 			.unwrap();
 		assert_eq!(fs::read(d.path().join("x/y")).unwrap(), data);
-		assert_eq!(fs::metadata(d.path().join("x/y")).unwrap().mode() & 0o7777, 0o755);
+		if cfg!(unix) {
+			assert_eq!(
+				os::mode_of(&fs::metadata(d.path().join("x/y")).unwrap()) & 0o7777,
+				0o755
+			);
+		}
 		inc.expect(e);
 		assert!(inc.blob(d.path(), "x/y", 0, b"HELLO", true).is_err(), "hash mismatch");
 		assert_eq!(inc.pending(), 0);

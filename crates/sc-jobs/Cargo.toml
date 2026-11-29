@@ -22,7 +22,6 @@ ignore.workspace = true
 globset.workspace = true
 shlex.workspace = true
 tracing.workspace = true
-rustix.workspace = true
 base64.workspace = true
 tempfile.workspace = true
 

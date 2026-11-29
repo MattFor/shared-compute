@@ -5,13 +5,13 @@
 
 use anyhow::{Context, Result};
 use sc_config::Paths;
+use sc_config::os::private_file;
 use sc_proto::api::InboxItem;
 use sc_proto::{Dest, MAX_AGE_MS, MAX_SKEW_MS, MsgId, SessionAddr, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -481,10 +481,7 @@ fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 }
 
 fn open_append(path: &Path) -> Result<File> {
-	OpenOptions::new()
-		.create(true)
-		.append(true)
-		.mode(0o600)
+	private_file(OpenOptions::new().create(true).append(true))
 		.open(path)
 		.with_context(|| format!("opening {}", path.display()))
 }
@@ -498,11 +495,7 @@ fn rewrite<T: Serialize>(path: &Path, lines: impl Iterator<Item = T>) -> Result<
 		serde_json::to_writer(&mut buf, &l)?;
 		buf.push(b'\n');
 	}
-	let mut f = OpenOptions::new()
-		.create(true)
-		.write(true)
-		.truncate(true)
-		.mode(0o600)
+	let mut f = private_file(OpenOptions::new().create(true).write(true).truncate(true))
 		.open(&tmp)
 		.with_context(|| format!("writing {}", tmp.display()))?;
 	f.write_all(&buf)?;

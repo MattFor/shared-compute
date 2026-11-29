@@ -6,7 +6,7 @@ use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, s
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result};
-use sc_config::{Config, Paths, is_name};
+use sc_config::{Config, Paths, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
@@ -237,6 +237,7 @@ impl Executor {
 			jobs: 1,
 			env: &env,
 			sandbox: None,
+			shell: self.s.cfg.jobs.shell,
 		};
 		let dir = self.s.cfg.workdir(&self.s.paths);
 		let _ = fs::create_dir_all(&dir);
@@ -280,7 +281,7 @@ impl Shared {
 			runner_for(&self.cfg, &needs),
 		)?;
 		if let Some(m) = spec.mem_mb
-			&& let Some(avail) = mem_avail_mb()
+			&& let Some(avail) = sc_config::os::mem_avail_mb()
 			&& avail < m
 		{
 			return Err(format!("needs {m} MB memory, {avail} MB available"));
@@ -345,18 +346,10 @@ fn validate(spec: &JobSpec) -> Result<(), String> {
 	Ok(())
 }
 
-/// Available memory, where the OS says.
-fn mem_avail_mb() -> Option<u64> {
-	let text = fs::read_to_string("/proc/meminfo").ok()?;
-	let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-	Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
-}
-
 /// Free disk at `p` or its nearest existing parent.
 fn disk_free_mb(p: &Path) -> Option<u64> {
 	let p = p.ancestors().find(|a| a.exists())?;
-	let s = rustix::fs::statvfs(p).ok()?;
-	Some(s.f_bavail.saturating_mul(s.f_frsize) >> 20)
+	Some(sc_config::os::free_disk(p)? >> 20)
 }
 
 fn named_lock<K: std::hash::Hash + Eq>(
@@ -634,6 +627,7 @@ async fn run_job(
 				&spec.env
 			},
 			sandbox: sb.as_ref(),
+			shell: s.cfg.jobs.shell,
 		},
 		root: &root,
 		cwd,
@@ -735,10 +729,14 @@ async fn sync_in(
 		}
 	}
 	let mut need: Vec<&FileEntry> = Vec::new();
-	let mut cached = 0;
+	let (mut cached, mut no_links) = (0, 0);
 	for e in &spec.manifest {
 		let abs = fsx::prepare(root, &e.path).map_err(fail)?;
 		let meta = fs::symlink_metadata(&abs).ok();
+		if e.link.is_some() && !os::SYMLINKS {
+			no_links += 1;
+			continue;
+		}
 		if let Some(t) = &e.link {
 			if meta.as_ref().is_some_and(|m| m.is_symlink())
 				&& fs::read_link(&abs).ok().is_some_and(|x| x.as_os_str() == t.as_str())
@@ -750,15 +748,14 @@ async fn sync_in(
 				return Err(fail(format!("{}: a folder is in the way", e.path)));
 			}
 			let _ = fs::remove_file(&abs);
-			std::os::unix::fs::symlink(t, &abs).map_err(|err| fail(format!("{}: {err}", e.path)))?;
+			os::symlink(t, &abs).map_err(|err| fail(format!("{}: {err}", e.path)))?;
 			continue;
 		}
 		match meta {
 			Some(m) if m.is_file() && m.len() == e.size && hashes.hash(&abs, &m).is_ok_and(|h| h[..] == e.hash[..]) => {
 				cached += 1;
-				use std::os::unix::fs::PermissionsExt;
-				if m.permissions().mode() & 0o777 != e.mode & 0o777 {
-					let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(e.mode & 0o777));
+				if os::MODES && os::mode_of(&m) & 0o777 != e.mode & 0o777 {
+					let _ = sc_config::set_mode(&abs, e.mode & 0o777);
 				}
 			}
 			_ => need.push(e),
@@ -767,6 +764,17 @@ async fn sync_in(
 	let paths: Vec<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
 	fs::write(&record, serde_json::to_vec(&paths).map_err(fail)?).map_err(fail)?;
 	sink.send(JobMsg::Accepted { cached_files: cached }).await;
+	if no_links > 0 {
+		let note = format!(
+			"shared-compute: {no_links} symlinks skipped: {} makes none\n",
+			std::env::consts::OS
+		);
+		sink.send(JobMsg::Output {
+			stream: sc_proto::Stream::Stderr,
+			data: note.into_bytes(),
+		})
+		.await;
+	}
 
 	let mut inc = Incoming::default();
 	let mut batches: Vec<Vec<String>> = Vec::new();
@@ -824,9 +832,19 @@ fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<Fi
 		return crate::manifest::walk(root, false, &|_| true, hashes);
 	}
 	let mut out: BTreeMap<String, FileEntry> = BTreeMap::new();
+	let before: HashMap<&str, &FileEntry> = spec.manifest.iter().map(|e| (e.path.as_str(), e)).collect();
+	// Without modes here, a file the origin sent keeps the mode it came with (an executable stays one).
+	let mode_kept = |mut e: FileEntry| {
+		if let Some(b) = before.get(e.path.as_str()).filter(|_| !os::MODES) {
+			e.mode = b.mode;
+		}
+		e
+	};
 	if spec.return_changed && !spec.no_inputs {
-		let before: HashMap<&str, &FileEntry> = spec.manifest.iter().map(|e| (e.path.as_str(), e)).collect();
-		for e in crate::manifest::walk(root, true, &|_| true, hashes)? {
+		for e in crate::manifest::walk(root, true, &|_| true, hashes)?
+			.into_iter()
+			.map(mode_kept)
+		{
 			let same = before
 				.get(e.path.as_str())
 				.is_some_and(|b| b.hash == e.hash && b.link == e.link && b.mode == e.mode);
@@ -837,7 +855,10 @@ fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<Fi
 	}
 	if !spec.outputs.is_empty() {
 		let globs = outputs_globs(&spec.outputs)?;
-		for e in crate::manifest::walk(root, false, &|p| globs.is_match(p), hashes)? {
+		for e in crate::manifest::walk(root, false, &|p| globs.is_match(p), hashes)?
+			.into_iter()
+			.map(mode_kept)
+		{
 			out.insert(e.path.clone(), e);
 		}
 	}
@@ -882,7 +903,7 @@ fn keep(s: &Shared, origin: &str, job: JobId, root: &Path, files: &[FileEntry], 
 		let dst = fsx::prepare(&fdir, &e.path)?;
 		let src = root.join(&e.path);
 		if let Some(t) = &e.link {
-			std::os::unix::fs::symlink(t, &dst)?;
+			os::symlink(t, &dst)?;
 		} else if !(scratch && fs::rename(&src, &dst).is_ok()) {
 			fs::copy(&src, &dst).with_context(|| format!("copying {}", e.path))?;
 		}

@@ -186,9 +186,8 @@ impl Shared {
 		let cwd = cwd_abs
 			.strip_prefix(&root)
 			.ok()
-			.and_then(Path::to_str)
-			.ok_or_else(|| anyhow!("cwd {} is not inside the root {}", cwd_abs.display(), root.display()))?
-			.to_string();
+			.and_then(sc_config::os::rel_string)
+			.ok_or_else(|| anyhow!("cwd {} is not inside the root {}", cwd_abs.display(), root.display()))?;
 		if !cwd.is_empty() {
 			fsx::check_rel(&cwd).context("cwd")?;
 		}
@@ -318,6 +317,7 @@ impl Shared {
 					&spec.env
 				},
 				sandbox: sb.as_ref(),
+				shell: self.cfg.jobs.shell,
 			},
 			root,
 			cwd,
@@ -391,6 +391,7 @@ impl Shared {
 			jobs: 1,
 			env: &env,
 			sandbox: None,
+			shell: self.cfg.jobs.shell,
 		};
 		let dir = std::env::temp_dir();
 		if !run::run_plain(&launch, &cmd, &dir).await {
@@ -680,6 +681,6 @@ fn write_link(root: &Path, rel: &str, target: &str) -> Result<()> {
 		bail!("a folder is in the way")
 	}
 	let _ = fs::remove_file(&abs);
-	std::os::unix::fs::symlink(target, &abs)?;
+	sc_config::os::symlink(target, &abs)?;
 	Ok(())
 }

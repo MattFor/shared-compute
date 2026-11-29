@@ -265,6 +265,7 @@ mod tests {
 			jobs: 2,
 			env,
 			sandbox: Some(sb),
+			shell: Default::default(),
 		}
 	}
 

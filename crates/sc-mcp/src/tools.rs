@@ -293,7 +293,7 @@ async fn run_job(c: &mut sc_client::Client, args: &Value) -> Result<String> {
 		bail!("give `command` or `argv`");
 	}
 	let root = find_root(Path::new(&cwd));
-	let cwd = std::fs::canonicalize(&cwd).map_err(|e| anyhow!("cwd {cwd}: {e}"))?;
+	let cwd = sc_config::os::canonical(&cwd).map_err(|e| anyhow!("cwd {cwd}: {e}"))?;
 	let req = ApiRequest::Run(RunRequest {
 		root: root.to_string_lossy().into_owned(),
 		cwd: cwd.to_string_lossy().into_owned(),

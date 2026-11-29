@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 use sc_proto::crypto::{PREKEY_MAX_AGE_MS, PREKEY_ROTATE_MS};
 use sc_proto::{Identity, MAX_SKEW_MS, PreKey};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 /// Prekeys published at once (the newest and the one before, for nodes holding a slightly older `NodeInfo`).
@@ -20,7 +19,7 @@ pub(crate) struct Prekeys {
 impl Prekeys {
 	pub(crate) fn open(dir: PathBuf, identity: &Identity) -> Result<Self> {
 		std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-		std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+		sc_config::set_mode(&dir, 0o700)?;
 		let mut keys = Vec::new();
 		for e in std::fs::read_dir(&dir)?.flatten() {
 			let name = e.file_name().to_string_lossy().to_string();
@@ -72,11 +71,7 @@ impl Prekeys {
 		getrandom::getrandom(&mut secret).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
 		let pk = PreKey::new(identity, &secret, now)?;
 		let (path, tmp) = (self.path(now), self.dir.join(format!("{now}.tmp")));
-		let mut f = std::fs::OpenOptions::new()
-			.create(true)
-			.write(true)
-			.truncate(true)
-			.mode(0o600)
+		let mut f = sc_config::os::private_file(std::fs::OpenOptions::new().create(true).write(true).truncate(true))
 			.open(&tmp)?;
 		f.write_all(format!("{}\n", hex::encode(secret)).as_bytes())?;
 		f.sync_all()?;
@@ -121,12 +116,16 @@ mod tests {
 		assert_eq!(p.published().len(), 2);
 		assert_ne!(p.published()[0].id, first.id, "the newest comes first");
 		let mut p = Prekeys::open(dir.clone(), &id).unwrap();
-		let mode = std::fs::metadata(dir.join(format!("{t0}.key")))
-			.unwrap()
-			.permissions()
-			.mode()
-			& 0o777;
-		assert_eq!(mode, 0o600);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = std::fs::metadata(dir.join(format!("{t0}.key")))
+				.unwrap()
+				.permissions()
+				.mode()
+				& 0o777;
+			assert_eq!(mode, 0o600);
+		}
 		let secret = p.secret(first.id).expect("kept across a reopen");
 		assert_eq!(
 			open_sealed(&secret, msg, "a", "c", &sealed).unwrap().1,
