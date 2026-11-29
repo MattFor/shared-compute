@@ -140,31 +140,27 @@ async fn a_sandboxed_job_dies_with_its_whole_tree() {
 	let Some(n) = sandboxed(cfg("beta", 2)).await else {
 		return;
 	};
-	let mut req = sandboxed_req(&n, "sleep 31337 & wait");
+	// Sleeps no other test run on this machine starts.
+	let (a, b) = (format!("{}1", std::process::id()), format!("{}2", std::process::id()));
+	let mut req = sandboxed_req(&n, &format!("sleep {a} & wait"));
 	let (h, mut rx) = n.start(req.clone());
 	let job = loop {
 		if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
 			break job;
 		}
 	};
-	eventually("the sandboxed sleep", || !pids_running(&["sleep", "31337"]).is_empty()).await;
+	eventually("the sandboxed sleep", || !pids_running(&["sleep", &a]).is_empty()).await;
 	assert!(n.origin.cancel(job));
 	let err = h.await.unwrap().unwrap_err();
 	assert!(err.to_string().contains("cancelled"), "{err}");
-	eventually("the cancelled tree to die", || {
-		pids_running(&["sleep", "31337"]).is_empty()
-	})
-	.await;
+	eventually("the cancelled tree to die", || pids_running(&["sleep", &a]).is_empty()).await;
 
-	req.shell = Some("sleep 31338 & wait".into());
+	req.shell = Some(format!("sleep {b} & wait"));
 	req.timeout_s = Some(1);
 	let (r, _) = n.run(req).await;
 	let err = r.unwrap_err().to_string();
 	assert!(err.contains("timed out"), "{err}");
-	eventually("the timed-out tree to die", || {
-		pids_running(&["sleep", "31338"]).is_empty()
-	})
-	.await;
+	eventually("the timed-out tree to die", || pids_running(&["sleep", &b]).is_empty()).await;
 	eventually("the executor to forget the jobs", || n.exec.running().is_empty()).await;
 }
 

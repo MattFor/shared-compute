@@ -423,9 +423,10 @@ machines the operator does not control (group peers); the owner's own machines k
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
 - **podman**: `podman run --rm --name sc-JOB` with the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
-  relabelling of the workspace), `--cpus N`, `--cpuset-cpus` with the job's CPUs, `--memory`, `--pids-limit`, the
-  same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`, which must contain the toolchains the
-  jobs need. Killing the client leaves the container running, so `podman rm --force` follows every end of the job.
+  relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
+  `--cpuset-cpus` with the job's CPUs, `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the
+  image's), and `[sandbox] image`, which must contain the toolchains the jobs need. Killing the client leaves the
+  container running, so `podman rm --force` follows every end of the job.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
@@ -434,8 +435,9 @@ machines the operator does not control (group peers); the owner's own machines k
   inside the sandbox, which caps each process's address space, not the job's total; with podman the container's
   memory. Processes and threads `[sandbox] pids` (default 4096): `prlimit --nproc` inside the sandbox's user
   namespace, which counts only the job's own tasks (Linux 5.14 and later; older kernels count all of the user's);
-  `--pids-limit` with podman. Without `prlimit` on a bound path, bubblewrap jobs run without these two. Time as for
-  any job. `systemd-run --user --scope` (a cgroup cap on the job's total memory) is not used.
+  `--pids-limit` with podman. The spec's `env` is applied after `prlimit`, through `env`, so a peer's `LD_PRELOAD`
+  cannot run before the limits; without `prlimit` and `env` on a bound path, bubblewrap jobs run without these two
+  limits. Time as for any job. `systemd-run --user --scope` (a cgroup cap on the job's total memory) is not used.
 - **Runners**: a sandboxed job may go through a runner only when its capability says `sandbox_ok = true` (the
   environment, such as a VM, is a sandbox itself) and none of its stages uses `{cmd}`; the stages then run on the
   host without the spec's `env`. Otherwise the job is refused with the reason. sc-caps adds `sandbox_ok=true` to such

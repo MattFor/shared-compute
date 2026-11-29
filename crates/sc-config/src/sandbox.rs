@@ -85,6 +85,7 @@ impl Default for SandboxConfig {
 				"/etc/os-release",
 				"/etc/passwd",
 				"/etc/pki",
+				"/etc/profile.d",
 				"/etc/resolv.conf",
 				"/etc/ssl",
 			]

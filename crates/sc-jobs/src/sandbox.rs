@@ -140,26 +140,28 @@ impl Sandbox {
 					s(dir),
 					"--clearenv".into(),
 				]);
+				// Inside the sandbox: its user namespace counts only the job's own processes against --nproc. The
+				// job's variables follow the limits (through `env`), so nothing of theirs (LD_PRELOAD) runs first.
+				let bound = |p: &str| which(l.path_env, p).filter(|p| binds.iter().any(|b| p.starts_with(b)));
+				let limits = (mem.is_some() || self.cfg.pids > 0)
+					.then(|| bound("prlimit").zip(bound("env")))
+					.flatten();
 				let home = std::iter::once(("HOME", "/tmp".to_string()));
-				for (k, v) in base
-					.iter()
-					.filter(|(k, _)| *k != "HOME")
-					.cloned()
-					.chain(home)
-					.chain(job_env)
-				{
+				let early = base.iter().filter(|(k, _)| *k != "HOME").cloned().chain(home);
+				let late: Vec<(&str, String)> = job_env.collect();
+				let setenv = if limits.is_some() { &[][..] } else { &late[..] };
+				for (k, v) in early.chain(setenv.iter().cloned()) {
 					w.extend(["--setenv".into(), k.into(), v]);
 				}
 				w.push("--".into());
-				// Inside the sandbox: its user namespace counts only the job's own processes against --nproc.
-				let prlimit = which(l.path_env, "prlimit").filter(|p| binds.iter().any(|b| p.starts_with(b)));
-				if let Some(p) = prlimit.filter(|_| mem.is_some() || self.cfg.pids > 0) {
-					w.push(s(&p));
+				if let Some((prlimit, env)) = limits {
+					w.push(s(&prlimit));
 					w.extend(mem.map(|m| format!("--as={}", m << 20)));
 					if self.cfg.pids > 0 {
 						w.push(format!("--nproc={}", self.cfg.pids));
 					}
-					w.push("--".into());
+					w.extend(["--".into(), s(&env), "--".into()]);
+					w.extend(late.iter().map(|(k, v)| format!("{k}={v}")));
 				}
 				w.extend(words.iter().map(|x| x.to_string()));
 				w
@@ -177,6 +179,7 @@ impl Sandbox {
 					"no-new-privileges",
 					"--security-opt",
 					"label=disable",
+					"--http-proxy=false",
 					"--cpus",
 					&l.jobs.to_string(),
 					"--volume",
@@ -304,11 +307,17 @@ mod tests {
 			assert!(args.iter().any(|a| a == flag), "{flag}");
 		}
 		assert!(!args.iter().any(|a| a == "--share-net"));
-		assert!(has(&args, &["--setenv", "LD_PRELOAD", "./evil.so"]) && has(&args, &["--setenv", "HOME", "/tmp"]));
+		assert!(has(&args, &["--setenv", "HOME", "/tmp"]));
 		assert!(has(&args, &["--chdir", &root.join("sub").to_string_lossy()]));
 		assert!(args.ends_with(&["sh".into(), "-c".into(), "true".into()]));
-		if args.iter().any(|a| a.ends_with("/prlimit")) {
-			assert!(args.iter().any(|a| a.starts_with("--as=")) && has(&args, &["--nproc=4096", "--"]));
+		match args.iter().position(|a| a.ends_with("/prlimit")) {
+			// The limits come first: the job's variables only after them, through `env`.
+			Some(p) => {
+				assert!(args[p + 1].starts_with("--as=") && args[p + 2] == "--nproc=4096" && args[p + 3] == "--");
+				assert!(args[p + 4].ends_with("/env") && args[p + 5] == "--" && args[p + 6] == "LD_PRELOAD=./evil.so");
+				assert!(!args[..p].iter().any(|a| a.contains("LD_PRELOAD")), "{args:?}");
+			}
+			None => assert!(has(&args, &["--setenv", "LD_PRELOAD", "./evil.so"])),
 		}
 	}
 
@@ -343,6 +352,7 @@ mod tests {
 			&["--env", "FOO=bar"],
 			&["--env", "LANG=C"],
 			&["--cap-drop", "all"],
+			&["--http-proxy=false"],
 		] {
 			assert!(has(&args, seq), "{seq:?} in {args:?}");
 		}

@@ -62,8 +62,9 @@ Sandboxed jobs, for what that does and does not cover).
 
 `ro_binds` defaults to `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32` and, from `/etc`, `alternatives`,
 `ca-certificates`, `group`, `hosts`, `ld.so.cache`, `ld.so.conf`, `ld.so.conf.d`, `localtime`, `nsswitch.conf`,
-`os-release`, `passwd`, `pki`, `resolv.conf`, `ssl`. Setting it replaces the whole list. The two caps need `prlimit`
-(util-linux) on a bound path; without it bubblewrap jobs run uncapped.
+`os-release`, `passwd`, `pki`, `profile.d`, `resolv.conf`, `ssl`. Setting it replaces the whole list. The two caps
+need `prlimit` (util-linux) and `env` on a bound path (the job's variables are set after the limits, through `env`);
+without them bubblewrap jobs run uncapped.
 
 ## `[stash]`
 
