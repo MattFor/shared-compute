@@ -106,6 +106,15 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - A tunnel target `127.0.0.1:PORT` makes a service that listens only on loopback reachable to that peer. List only
   what you mean to share.
 
+## Limits
+
+A peer allowed only `message` can still send traffic. What it may cost is bounded per node: chat by
+`limits.chat_per_hour`, `chat_mb_per_hour`, `chat_text_kb` and `unread_per_node`; notices by `notices_per_minute`
+and `notify_commands`, and a fallback notice only from a config peer granted `notify`; drops by `files.max_mb`,
+`files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
+inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
+`Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts.
+
 ## Introductions
 
 A node lists its peers (name and key) in its gossip. Those lists are honoured only from peers allowed `introduce`,

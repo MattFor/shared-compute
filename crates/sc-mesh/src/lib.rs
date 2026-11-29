@@ -540,6 +540,11 @@ enum Class {
 	Bulk,
 }
 
+/// Kinds that may travel as broadcasts; every other kind is unicast only, sealed end to end.
+fn broadcast_kind(k: u16) -> bool {
+	matches!(k, kind::NODE_INFO | kind::HEARTBEAT | kind::CHAT | kind::PRESENCE_TOUCH)
+}
+
 fn class_of(k: u16) -> Class {
 	match k {
 		kind::NODE_INFO | kind::HEARTBEAT => Class::Gossip,
@@ -858,6 +863,7 @@ impl Mesh {
 			return Ok(id);
 		}
 		match &to {
+			Dest::Broadcast if !broadcast_kind(kind) => bail!("kind {kind} is never broadcast"),
 			Dest::Broadcast => {
 				let env = self.inner.identity.reseal(id, to.clone(), kind, body)?;
 				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind))
@@ -1621,6 +1627,9 @@ impl Mesh {
 		if let Dest::Node(n) = &s.to
 			&& *n != self.me()
 		{
+			if s.kind != kind::SEALED {
+				return debug!(from = %s.from, "dropped an unsealed unicast to relay");
+			}
 			// Relays keep no ids: an origin re-sends with the same id, and an earlier copy may have died here.
 			self.forward(n, env, s.kind).await;
 			return;
@@ -1644,11 +1653,13 @@ impl Mesh {
 					return;
 				}
 			},
-			(false, false) => (s.kind, s.body.clone()),
+			// Before the seen ids and the flood: a broadcast of any other kind costs nobody anything.
+			(false, false) if broadcast_kind(s.kind) => (s.kind, s.body.clone()),
+			(false, false) => return debug!(from = %s.from, kind = s.kind, "dropped a broadcast of a unicast kind"),
 			(true, false) => return debug!(from = %s.from, "dropped an unsealed unicast"),
 			(false, true) => return,
 		};
-		if !self.inner.store.seen_insert(s.id, s.ts_ms) {
+		if !self.inner.store.seen_insert(s.id, s.ts_ms, &s.from) {
 			if to_me && k != kind::E2E_ACK {
 				self.ack(&s, link).await;
 			}

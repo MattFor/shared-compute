@@ -67,6 +67,41 @@ pub(crate) struct Node {
 	pub reprobe: Notify,
 	pub shutdown: watch::Sender<bool>,
 	pub stash_q: mpsc::Sender<(String, StashFrame)>,
+	/// What each other node has cost this one lately (`[limits]`).
+	pub quotas: Quotas,
+	/// Notify commands that may run at once.
+	pub notify_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Per-node counters over fixed windows.
+#[derive(Default)]
+pub(crate) struct Quotas(Mutex<HashMap<(String, &'static str), Window>>);
+
+struct Window {
+	start: Instant,
+	count: u64,
+	bytes: u64,
+}
+
+impl Quotas {
+	/// Count one event of `bytes` from `node` against `what`, which allows `max.0` events and `max.1` bytes per
+	/// `every`; false (nothing counted) when it would go over.
+	pub fn take(&self, node: &str, what: &'static str, every: Duration, max: (u64, u64), bytes: u64) -> bool {
+		let mut m = lock(&self.0);
+		let w = m.entry((node.to_string(), what)).or_insert(Window {
+			start: Instant::now(),
+			count: 0,
+			bytes: 0,
+		});
+		if w.start.elapsed() >= every {
+			(w.start, w.count, w.bytes) = (Instant::now(), 0, 0);
+		}
+		if w.count >= max.0 || w.bytes.saturating_add(bytes) > max.1 {
+			return false;
+		}
+		(w.count, w.bytes) = (w.count + 1, w.bytes + bytes);
+		true
+	}
 }
 
 /// Sessions found by the adapters and sessions announced by hooks.
@@ -402,7 +437,8 @@ impl Node {
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
 			kind::CHAT => match from_cbor::<Chat>(&body) {
-				Ok(chat) => self.deliver_chat(&from, id, chat, None),
+				Ok(chat) if self.chat_fits(&from, &chat, body.len()) => self.deliver_chat(&from, id, chat, None),
+				Ok(_) => debug!(from = %from, "dropped a chat over the limits"),
 				Err(e) => debug!(from = %from, "unreadable chat: {e}"),
 			},
 			kind::CHAT_RECEIPT => {
@@ -471,6 +507,21 @@ impl Node {
 			}
 			_ => debug!(from = %from, kind, "ignored a delivery"),
 		}
+	}
+
+	/// Whether a chat from another node is within `[limits]`: its text length, that node's hourly count and bytes,
+	/// and how many of its messages wait unread here.
+	fn chat_fits(&self, from: &str, chat: &Chat, bytes: usize) -> bool {
+		let l = self.cfg().limits.clone();
+		chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
+			&& (self.store.inbox_unread_from(from) as u64) < l.unread_per_node
+			&& self.quotas.take(
+				from,
+				"chat",
+				Duration::from_secs(3600),
+				(l.chat_per_hour, l.chat_mb_per_hour.saturating_mul(1 << 20)),
+				bytes as u64,
+			)
 	}
 
 	fn deliver_job(&self, from: &str, may_run: bool, f: JobFrame) {
@@ -643,6 +694,10 @@ impl Node {
 			("[stash]", cfg.stash != e.stash),
 			("[tunnel]", cfg.tunnel != e.tunnel),
 			("[files]", cfg.files != e.files),
+			(
+				"[limits] notify_commands",
+				cfg.limits.notify_commands != e.limits.notify_commands,
+			),
 			("[env]", cfg.env != e.env),
 			("[[capability]]", cfg.capabilities != e.capabilities),
 		]
@@ -778,6 +833,25 @@ mod tests {
 		);
 		assert_eq!(peer_addr(&p(vec![], ssh("ssh u@host.lan"))), None);
 		assert_eq!(peer_addr(&p(vec![], Some(DialSpec::Unix("/x".into())))), None);
+	}
+
+	#[test]
+	fn quotas_count_per_node_and_window() {
+		let q = Quotas::default();
+		let hour = Duration::from_secs(3600);
+		assert!(
+			q.take("x", "chat", hour, (2, 100), 60) && !q.take("x", "chat", hour, (2, 100), 60),
+			"bytes"
+		);
+		assert!(
+			q.take("x", "chat", hour, (2, 100), 10) && !q.take("x", "chat", hour, (2, 100), 0),
+			"count"
+		);
+		assert!(q.take("y", "chat", hour, (2, 100), 0) && q.take("x", "notice", hour, (2, 100), 0));
+		assert!(
+			q.take("x", "chat", Duration::ZERO, (2, 100), 0),
+			"a new window starts afresh"
+		);
 	}
 
 	#[test]

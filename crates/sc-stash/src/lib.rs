@@ -45,8 +45,9 @@ const IDLE: Duration = Duration::from_secs(120);
 /// An unfinished offer idle this long is dropped.
 const STALE: Duration = Duration::from_secs(600);
 const PROGRESS_STEP: u64 = 8 * MB;
-/// Most offers whose file lists may be arriving in parts at once.
-const MAX_LISTS: usize = 2;
+/// Most offers whose file lists may be arriving in parts at once, and from any one node.
+const MAX_LISTS: usize = 4;
+const MAX_LISTS_PER_NODE: usize = 1;
 const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
 
 /// `meta.json` on the holder, one line of `stash.jsonl` on the origin.
@@ -754,6 +755,12 @@ impl Stash {
 		}
 		let mut lists = lock(&self.lists);
 		lists.retain(|_, l| l.since.elapsed() < IDLE);
+		if lists.keys().filter(|(o, _)| o == from).count() >= MAX_LISTS_PER_NODE {
+			bail!(
+				"{} is still taking another file list from {from}: try again shortly",
+				self.cfg.name
+			)
+		}
 		if lists.len() >= MAX_LISTS {
 			bail!("{} is taking other file lists: try again shortly", self.cfg.name)
 		}
@@ -791,6 +798,14 @@ impl Stash {
 		}
 		check_list(&files)?;
 		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
+		if drop && files.len() as u64 > self.cfg.files.max_files {
+			bail!(
+				"{} entries are over the {} entry limit for files sent to {}",
+				files.len(),
+				self.cfg.files.max_files,
+				self.cfg.name
+			)
+		}
 		let max = self.cfg.files.max_mb;
 		if drop && total > max.saturating_mul(MB) {
 			bail!(
@@ -823,13 +838,21 @@ impl Stash {
 			.recursive(true)
 			.mode(0o700)
 			.create(base.join(from))?;
+		// Offers still arriving have room promised already, drops included.
+		let promised = held.values().map(|h| h.inc.total).sum::<u64>();
+		let entries = held.values().map(|h| h.inc.files.len() as u64).sum::<u64>() + files.len() as u64;
 		let vfs = rustix::fs::statvfs(&base)?;
-		if vfs.f_bavail.saturating_mul(vfs.f_frsize).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
+		let free = vfs.f_bavail.saturating_mul(vfs.f_frsize);
+		if free.saturating_sub(promised).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
 			bail!(
 				"not enough free disk: {} keeps {} GB free",
 				self.cfg.name,
 				st.min_free_gb
 			)
+		}
+		// Empty files cost no space but an inode each: keep a twentieth of them free.
+		if vfs.f_files > 0 && vfs.f_favail.saturating_sub(entries) < vfs.f_files / 20 {
+			bail!("not enough free inodes on {}", self.cfg.name)
 		}
 		let partial = base.join(from).join(format!(".partial-{item}"));
 		let _ = fs::remove_dir_all(&partial);
@@ -2028,13 +2051,20 @@ mod tests {
 		};
 		b.deliver("a", offer(MAX_LIST_PARTS + 1));
 		assert!(matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { .. }));
-		for _ in 0..MAX_LISTS {
-			b.deliver("a", offer(2));
-		}
+		// One list at a time per node, so a node allowed only `message` cannot take every slot.
 		b.deliver("a", offer(2));
+		b.deliver("a", offer(2));
+		assert!(
+			matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { reason } if reason.contains("another file list from a"))
+		);
+		for from in ["c", "d", "e"] {
+			b.deliver(from, offer(2));
+		}
+		b.deliver("f", offer(2));
 		assert!(
 			matches!(rx.recv().await.unwrap().1.msg, StashMsg::Rejected { reason } if reason.contains("other file lists"))
 		);
+		assert_eq!(lock(&b.lists).len(), MAX_LISTS);
 		lock(&b.lists).clear();
 		// A part nobody announced is ignored.
 		b.deliver(
@@ -2282,6 +2312,60 @@ mod tests {
 		let received = p.home_b.path().join("cache/received/a");
 		assert_eq!(fs::read_dir(received).map(|d| d.count()).unwrap_or(0), 0);
 		assert!(p.b.take_arrived().is_empty() && big.exists());
+	}
+
+	#[tokio::test]
+	async fn drops_are_capped_in_entries_and_count_against_free_disk() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, mut rx) = mpsc::channel(16);
+		let mut c = Config {
+			name: "b".into(),
+			..Default::default()
+		};
+		c.files.max_files = 2;
+		c.files.max_mb = 1 << 20;
+		let free = || {
+			let v = rustix::fs::statvfs(home.path()).unwrap();
+			v.f_bavail * v.f_frsize
+		};
+		// Between 2 and 3 GB to spare: one 1.5 GB drop fits, a second one while the first is arriving does not.
+		c.stash.min_free_gb = (free() / GB).saturating_sub(2);
+		let room = free() >= 4 * GB;
+		let b = Stash::new(Arc::new(c), Paths::from_home(home.path()), tx);
+		let entry = |path: &str, size: u64| FileEntry {
+			path: path.into(),
+			hash: vec![0; 32],
+			size,
+			..Default::default()
+		};
+		let drop_of = |files: Vec<FileEntry>| StashFrame {
+			item: MsgId::random(),
+			seq: 0,
+			msg: StashMsg::Offer {
+				name: "x".into(),
+				total: files.iter().map(|f| f.size).sum(),
+				files,
+				drop: true,
+				parts: 0,
+			},
+		};
+		b.deliver("a", drop_of(vec![entry("1", 0), entry("2", 0), entry("3", 0)]));
+		let m = rx.recv().await.unwrap().1.msg;
+		assert!(
+			matches!(&m, StashMsg::Rejected { reason } if reason.contains("entry limit")),
+			"{m:?}"
+		);
+		if !room {
+			return eprintln!("skipped the free-disk half: under 4 GB free here");
+		}
+		b.deliver("a", drop_of(vec![entry("big", 3 * GB / 2)]));
+		assert!(matches!(rx.recv().await.unwrap().1.msg, StashMsg::Accepted));
+		b.deliver("a", drop_of(vec![entry("big", 3 * GB / 2)]));
+		let m = rx.recv().await.unwrap().1.msg;
+		assert!(
+			matches!(&m, StashMsg::Rejected { reason } if reason.contains("free disk")),
+			"{m:?}"
+		);
 	}
 
 	#[test]

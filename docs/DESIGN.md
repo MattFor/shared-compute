@@ -120,8 +120,10 @@ Dest = Node(String) | Broadcast
   they do not know) and forward the original bytes, so a newer origin's extra fields never break an older relay's
   check. Only `ttl` changes on the way.
 - `kind` + `body` keep the payload opaque to relays: a relay forwards kinds it does not understand. Every unicast
-  body travels sealed as kind `SEALED` (0x8000, see Encryption) with its real kind inside; broadcasts travel as
-  their own kind. Known kinds:
+  body travels sealed as kind `SEALED` (0x8000, see Encryption) with its real kind inside, and a relay forwards
+  nothing else to another node; broadcasts travel as their own kind, and only `NodeInfo`, `Heartbeat`, `Chat` and
+  `PresenceTouch` may: any other kind arriving as a broadcast is dropped at the first hop, before it takes a seen id
+  or is flooded. Known kinds:
 
 | kind | body | to |
 |---|---|---|
@@ -140,7 +142,9 @@ Dest = Node(String) | Broadcast
 Relays verify the signature and that `from`/`key` is a known node before forwarding; they drop expired (`ts_ms`
 older than 7 days or more than 5 minutes in the future), duplicate (seen-id cache) or zero-ttl envelopes. Default ttl
 is 8. The seen-id store is durable and keeps ids for 8 days, longer than the acceptance window, so nothing can be
-replayed after a restart. A `Submit` must also be fresh: the executor refuses one older than 5 minutes.
+replayed after a restart; it keeps at most 200,000 ids per origin, dropping that origin's oldest beyond (every blob
+chunk takes an id, so a cap that refused new ones would stall big transfers). A `Submit` must also be fresh: the
+executor refuses one older than 5 minutes.
 
 Clocks can be wrong (a machine without a real-time clock boots in 1970 until time sync): an origin re-stamps and
 re-signs an envelope each time it re-sends it from its outbox (same `id`, new `ts_ms`), so a message signed before
@@ -404,8 +408,9 @@ chosen by most free disk among online nodes this node may stash on (`send` has `
 
 A file list that would not fit one frame goes as `Offer` (or `Files`) with its first part and `parts`, followed by
 that many `FilesPart { files }` of at most 512 KiB each. A holder keeps such a list in memory, reserving and creating
-nothing until it is complete; it takes at most 32 parts per list and two lists at a time, and a list idle for 120 s
-gives way to a new one. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
+nothing until it is complete; it takes at most 32 parts per list, one list per node and four at a time, and a list
+idle for 120 s gives way to a new one. A drop is also refused beyond `files.max_files` entries, and every offer
+counts the room promised to offers still arriving (drops included) and keeps a twentieth of the inodes free. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.
 
@@ -438,7 +443,12 @@ idle time and priority are ignored otherwise, and a named route must be one of t
 
 The receiving node runs `notify.command` with the notice in `SC_*` environment variables (never pasted into the
 command text). With `notify.on_agent_finish`, an agent's stop hook (`hook AGENT Stop`) makes an `agent-finished`
-notice from the session's folder and name. Notices come only from nodes allowed `message`.
+notice from the session's folder and name. Notices come only from nodes allowed `message`, at most
+`limits.notices_per_minute` per node, with at most `limits.notify_commands` commands running; `fallback: true` is
+honoured only from a config peer whose `send` has `notify`.
+
+Chat from other nodes is capped per node by `[limits]`: text length, messages and bytes per hour, and unread
+messages kept, so a peer allowed only `message` cannot fill memory or disk.
 
 ### Traffic
 
@@ -454,8 +464,8 @@ already read from agents' message tool calls.
 - **A probe**: one function in `sc-caps` returning capabilities, or no code at all: a `[[capability]]` with a probe.
 - **An environment**: a `[[capability]]` with a `runner` (VMs, containers, remote devices, emulators).
 - **A transport**: one `DialSpec` variant and its `dial` arm in `sc-transport`.
-- **A new kind of traffic**: a new body kind; relays already forward kinds they do not know, so older nodes in the
-  middle of a path keep working.
+- **A new kind of traffic**: a new unicast body kind; relays already forward sealed kinds they do not know, so older
+  nodes in the middle of a path keep working. A new broadcast kind needs every relay to know it.
 
 ## Local API
 
@@ -553,6 +563,7 @@ dir = ""                        # default: <cache>/stash
 
 [files]
 max_mb = 256                    # largest drop (attachments, push) a peer may send here
+max_files = 10000
 keep_days = 30
 
 [tunnel]
@@ -573,6 +584,14 @@ priority = 0
 command = ""                    # shows a notice here, with SC_* variables
 fallback_command = ""
 on_agent_finish = false
+
+[limits]                        # per other node
+chat_per_hour = 600
+chat_mb_per_hour = 16
+chat_text_kb = 64
+unread_per_node = 200
+notices_per_minute = 10
+notify_commands = 2             # at once, for all nodes
 
 [[peer]]
 name = "desktop"

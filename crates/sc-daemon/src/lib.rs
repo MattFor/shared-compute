@@ -230,6 +230,7 @@ async fn serve(
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let no_desktop = desktop.is_empty();
+	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -257,6 +258,8 @@ async fn serve(
 		reprobe: Notify::new(),
 		shutdown: watch::channel(false).0,
 		stash_q,
+		quotas: Default::default(),
+		notify_slots,
 	});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));

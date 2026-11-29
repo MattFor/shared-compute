@@ -182,6 +182,8 @@ pub struct Config {
 	pub presence: PresenceConfig,
 	/// Showing notices to the person.
 	pub notify: NotifyConfig,
+	/// What one other node may cost this one.
+	pub limits: LimitsConfig,
 	/// Known nodes.
 	#[serde(rename = "peer", skip_serializing_if = "Vec::is_empty")]
 	pub peers: Vec<PeerConfig>,
@@ -332,6 +334,8 @@ pub struct NetworkConfig {
 pub struct FilesConfig {
 	/// Largest drop (attachments or push) a peer allowed `message` may send here, in MB.
 	pub max_mb: u64,
+	/// Most entries (files, folders, links) in one drop.
+	pub max_files: u64,
 	/// Received files older than this many days are deleted.
 	pub keep_days: u64,
 }
@@ -340,7 +344,39 @@ impl Default for FilesConfig {
 	fn default() -> Self {
 		Self {
 			max_mb: 256,
+			max_files: 10_000,
 			keep_days: 30,
+		}
+	}
+}
+
+/// `[limits]`: what each other node may cost this one. Traffic over a limit is dropped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+	/// Chat messages accepted from one node per hour.
+	pub chat_per_hour: u64,
+	/// Chat bytes accepted from one node per hour, in MB.
+	pub chat_mb_per_hour: u64,
+	/// Longest chat text accepted (and sent), in KB.
+	pub chat_text_kb: u64,
+	/// Unread messages kept from one node; more are dropped until some are read.
+	pub unread_per_node: u64,
+	/// Notices shown for one node per minute.
+	pub notices_per_minute: u64,
+	/// Notify commands running at once; a notice beyond that is dropped.
+	pub notify_commands: u32,
+}
+
+impl Default for LimitsConfig {
+	fn default() -> Self {
+		Self {
+			chat_per_hour: 600,
+			chat_mb_per_hour: 16,
+			chat_text_kb: 64,
+			unread_per_node: 200,
+			notices_per_minute: 10,
+			notify_commands: 2,
 		}
 	}
 }

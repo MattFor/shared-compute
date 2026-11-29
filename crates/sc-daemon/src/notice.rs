@@ -178,6 +178,15 @@ async fn send(node: &Node, to: &str, notice: &Notice, fallback: bool) -> bool {
 /// Run this node's notify (or fallback) command for a notice from `from`, in the background.
 pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 	let cfg = node.cfg();
+	if from != node.me {
+		if b.fallback && !may_fallback(&cfg, from) {
+			return debug!(from = %from, "refused a fallback notice: this node sends it no notices");
+		}
+		let per_minute = (cfg.limits.notices_per_minute, u64::MAX);
+		if !node.quotas.take(from, "notice", Duration::from_secs(60), per_minute, 0) {
+			return debug!(from = %from, "dropped a notice over notices_per_minute");
+		}
+	}
 	let cmd = if b.fallback {
 		cfg.notify.fallback_command.clone()
 	} else {
@@ -187,6 +196,10 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 		debug!(from = %from, "a notice arrived but this node shows none");
 		return;
 	}
+	// A late notice is noise: one that finds every command slot taken is dropped, not queued.
+	let Ok(slot) = node.notify_slots.clone().try_acquire_owned() else {
+		return debug!(from = %from, "dropped a notice: notify commands are all busy");
+	};
 	let n = b.notice;
 	// Values travel only in the environment, never in the command text; NUL cannot be in either.
 	let clean = |s: &str| s.replace('\0', "");
@@ -208,7 +221,15 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 		"SC_SESSION".into(),
 		n.session.map(|s| clean(&s.to_string())).unwrap_or_default(),
 	));
-	tokio::spawn(run_command(cmd, env));
+	tokio::spawn(async move {
+		run_command(cmd, env).await;
+		drop(slot);
+	});
+}
+
+/// Only a config peer this node would send notices to may make it run its fallback command (a push service, mail).
+fn may_fallback(cfg: &sc_config::Config, from: &str) -> bool {
+	cfg.peer(from).is_some_and(|p| p.send.contains(&Grant::Notify))
 }
 
 async fn run_command(cmd: String, env: Vec<(String, String)>) {
@@ -334,6 +355,19 @@ mod tests {
 		let rep = granted_only(rep, |n| n == "y");
 		assert_eq!(ranked(&rep, 300_000), ["y"]);
 		assert_eq!(fallbacks(&rep), ["y"]);
+	}
+
+	#[test]
+	fn fallbacks_only_for_config_peers_granted_notices() {
+		let key = sc_proto::Identity::generate("x").public();
+		let mut cfg = sc_config::Config::default();
+		cfg.peers.push(sc_config::PeerConfig::new("trusted", key));
+		cfg.peers.push(sc_config::PeerConfig {
+			send: vec![Grant::Jobs],
+			..sc_config::PeerConfig::new("quiet", key)
+		});
+		assert!(may_fallback(&cfg, "trusted"));
+		assert!(!may_fallback(&cfg, "quiet") && !may_fallback(&cfg, "introduced"));
 	}
 
 	#[test]

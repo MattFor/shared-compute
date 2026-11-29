@@ -61,6 +61,7 @@ only by the daemon's user.
 | key | type | default | meaning |
 |---|---|---|---|
 | `max_mb` | integer | `256` | Largest set of files one send may bring here, in MB. Needs only `message` from the sender. |
+| `max_files` | integer | `10000` | Most entries (files, folders, links) one send may bring here. |
 | `keep_days` | integer | `30` | Received files older than this many days are deleted; `0` keeps them. |
 
 ## `[tunnel]`
@@ -97,6 +98,23 @@ only by the daemon's user.
 Both commands run with the notice in environment variables, never pasted into the command text: `SC_TOPIC`,
 `SC_TITLE`, `SC_BODY`, `SC_URGENCY`, `SC_ICON`, `SC_FROM`, `SC_SESSION`, `SC_CWD`, `SC_ACTION` (what clicking it
 should open, from `notify --action`).
+
+## `[limits]`
+
+What each other node may cost this one; traffic over a limit is dropped (the sender's custody still ends: a message
+arrived and was refused, it was not lost).
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `chat_per_hour` | integer | `600` | Chat messages accepted from one node per hour. |
+| `chat_mb_per_hour` | integer | `16` | Chat bytes accepted from one node per hour, in MB. |
+| `chat_text_kb` | integer | `64` | Longest chat text accepted, in KB; `send` refuses longer text here too. |
+| `unread_per_node` | integer | `200` | Unread messages kept from one node; more are dropped until some are read. |
+| `notices_per_minute` | integer | `10` | Notices shown for one node per minute. |
+| `notify_commands` | integer | `2` | Notify commands running at once; a notice that finds them all busy is dropped. Read at start. |
+
+`notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
+`notify`.
 
 ## `[daemon]`
 
@@ -157,7 +175,7 @@ presence) count only among the nodes granted here; `--on` cannot reach past it.
 |---|---|
 | `jobs` | place jobs there (the working tree and job env go with them; results come back) |
 | `store` | stash files there, freeing the local copy on its word with `--remove-local` |
-| `notify` | route notices there |
+| `notify` | route notices there, and run `notify.fallback_command` when it asks |
 
 ## `[[capability]]`
 

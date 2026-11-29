@@ -8,15 +8,19 @@ use sc_config::Paths;
 use sc_proto::api::InboxItem;
 use sc_proto::{Dest, MAX_AGE_MS, MAX_SKEW_MS, MsgId, SessionAddr, now_ms};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Seen ids are kept a day longer than an envelope stays acceptable.
 pub const SEEN_KEEP_MS: u64 = MAX_AGE_MS + 24 * 3600 * 1000;
+/// Most ids kept per origin; one over it loses its oldest, so a flood of fresh ids costs this node bounded memory
+/// and only weakens replay protection for that origin's own oldest traffic (each blob chunk takes an id, so a cap
+/// that refused new ids would stall big transfers instead).
+pub const SEEN_PER_ORIGIN: usize = 200_000;
 /// Job records kept by `compact`, newest first.
 pub const JOBS_KEEP: usize = 1000;
 const DAY_MS: u64 = 24 * 3600 * 1000;
@@ -65,6 +69,63 @@ pub struct JobRecord {
 struct SeenLine {
 	id: MsgId,
 	ms: u64,
+	/// Origin node (empty in lines from older versions).
+	#[serde(default, skip_serializing_if = "String::is_empty")]
+	from: String,
+}
+
+/// Seen envelope ids with their origins, at most `cap` per origin.
+struct Seen {
+	/// id -> (when it stops needing to be kept, minus `SEEN_KEEP_MS`; origin).
+	ids: HashMap<MsgId, (u64, Arc<str>)>,
+	/// Each origin's ids, oldest first.
+	order: HashMap<Arc<str>, VecDeque<MsgId>>,
+	cap: usize,
+}
+
+impl Seen {
+	fn new(cap: usize) -> Self {
+		Self {
+			ids: HashMap::new(),
+			order: HashMap::new(),
+			cap,
+		}
+	}
+
+	/// Add a new id, dropping the origin's oldest beyond the cap.
+	fn add(&mut self, id: MsgId, ms: u64, from: &str) {
+		let origin = self
+			.order
+			.get_key_value(from)
+			.map_or_else(|| Arc::from(from), |(k, _)| k.clone());
+		self.ids.insert(id, (ms, origin.clone()));
+		let q = self.order.entry(origin.clone()).or_default();
+		q.push_back(id);
+		while q.len() > self.cap {
+			if let Some(old) = q.pop_front()
+				&& self.ids.get(&old).is_some_and(|(_, o)| Arc::ptr_eq(o, &origin))
+			{
+				self.ids.remove(&old);
+			}
+		}
+	}
+
+	fn retain(&mut self, now: u64) {
+		self.ids.retain(|_, (ms, _)| ms.saturating_add(SEEN_KEEP_MS) >= now);
+		let ids = &self.ids;
+		self.order.retain(|_, q| {
+			q.retain(|id| ids.contains_key(id));
+			!q.is_empty()
+		});
+	}
+
+	fn lines(&self) -> impl Iterator<Item = SeenLine> + '_ {
+		self.ids.iter().map(|(id, (ms, from))| SeenLine {
+			id: *id,
+			ms: *ms,
+			from: from.to_string(),
+		})
+	}
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,10 +143,11 @@ struct Files {
 }
 
 struct Inner {
-	/// id -> when it stops needing to be kept, minus `SEEN_KEEP_MS`.
-	seen: HashMap<MsgId, u64>,
+	seen: Seen,
 	/// Arrival order.
 	inbox: Vec<InboxRecord>,
+	/// Ids in `inbox`.
+	inbox_ids: HashSet<MsgId>,
 	outbox: HashMap<MsgId, OutboxRecord>,
 	/// First-put order.
 	jobs: Vec<JobRecord>,
@@ -114,12 +176,18 @@ impl Store {
 	pub fn open(paths: &Paths) -> Result<Self> {
 		paths.ensure()?;
 		let now = now_ms();
-		let mut seen = HashMap::new();
+		let mut newest: HashMap<MsgId, (u64, String)> = HashMap::new();
 		for l in read_lines::<SeenLine>(&paths.seen())? {
 			if l.ms.saturating_add(SEEN_KEEP_MS) >= now {
-				let e = seen.entry(l.id).or_insert(l.ms);
-				*e = (*e).max(l.ms);
+				let e = newest.entry(l.id).or_insert((l.ms, l.from));
+				e.0 = e.0.max(l.ms);
 			}
+		}
+		let mut lines: Vec<(MsgId, (u64, String))> = newest.into_iter().collect();
+		lines.sort_by_key(|(_, (ms, _))| *ms);
+		let mut seen = Seen::new(SEEN_PER_ORIGIN);
+		for (id, (ms, from)) in lines {
+			seen.add(id, ms, &from);
 		}
 		let mut inbox: Vec<InboxRecord> = Vec::new();
 		let mut at: HashMap<MsgId, usize> = HashMap::new();
@@ -149,7 +217,7 @@ impl Store {
 		}
 		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
 		let files = Files {
-			seen: rewrite(&paths.seen(), seen.iter().map(|(id, ms)| SeenLine { id: *id, ms: *ms }))?,
+			seen: rewrite(&paths.seen(), seen.lines())?,
 			inbox: rewrite(&paths.inbox(), inbox.iter())?,
 			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
 			jobs: rewrite(&paths.jobs(), jobs.iter())?,
@@ -157,6 +225,7 @@ impl Store {
 		Ok(Self {
 			inner: Mutex::new(Inner {
 				seen,
+				inbox_ids: inbox.iter().map(|r| r.item.id).collect(),
 				inbox,
 				outbox,
 				jobs,
@@ -170,27 +239,33 @@ impl Store {
 		self.inner.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// Record `id` as seen; true when it was new. Ids are kept 8 days (longer than the acceptance window).
-	pub fn seen_insert(&self, id: MsgId, ts_ms: u64) -> bool {
+	/// Record `id` from origin `from` as seen; true when it was new. Ids are kept 8 days (longer than the
+	/// acceptance window), at most [`SEEN_PER_ORIGIN`] per origin.
+	pub fn seen_insert(&self, id: MsgId, ts_ms: u64, from: &str) -> bool {
 		let now = now_ms();
 		let keep = now.max(ts_ms.min(now + MAX_SKEW_MS));
 		let mut g = self.lock();
 		let inner = &mut *g;
-		let (new, write) = match inner.seen.get_mut(&id) {
+		let (new, write) = match inner.seen.ids.get_mut(&id) {
 			// Re-stamped resends move the expiry; write only when it moved noticeably.
-			Some(old) if keep > old.saturating_add(3600 * 1000) => {
+			Some((old, _)) if keep > old.saturating_add(3600 * 1000) => {
 				*old = keep;
 				(false, true)
 			}
 			Some(_) => (false, false),
 			None => {
-				inner.seen.insert(id, keep);
+				inner.seen.add(id, keep, from);
 				(true, true)
 			}
 		};
 		if write {
+			let line = SeenLine {
+				id,
+				ms: keep,
+				from: from.into(),
+			};
 			// ponytail: a failed write only weakens replay protection across a restart; the caller has no use for it.
-			let _ = append(&mut inner.files.seen, &SeenLine { id, ms: keep });
+			let _ = append(&mut inner.files.seen, &line);
 		}
 		new
 	}
@@ -199,12 +274,22 @@ impl Store {
 	pub fn inbox_add(&self, rec: InboxRecord) -> Result<()> {
 		let mut g = self.lock();
 		let inner = &mut *g;
-		if inner.inbox.iter().any(|r| r.item.id == rec.item.id) {
+		if inner.inbox_ids.contains(&rec.item.id) {
 			return Ok(());
 		}
 		append(&mut inner.files.inbox, &rec)?;
+		inner.inbox_ids.insert(rec.item.id);
 		inner.inbox.push(rec);
 		Ok(())
+	}
+
+	/// Messages from `node` that no session has read yet.
+	pub fn inbox_unread_from(&self, node: &str) -> usize {
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.item.from_node == node && r.read_by.is_empty())
+			.count()
 	}
 
 	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
@@ -310,9 +395,10 @@ impl Store {
 		let cutoff = now.saturating_sub(outbox_days.saturating_mul(DAY_MS));
 		let mut g = self.lock();
 		let inner = &mut *g;
-		inner.seen.retain(|_, ms| ms.saturating_add(SEEN_KEEP_MS) >= now);
+		inner.seen.retain(now);
 		inner.outbox.retain(|_, r| r.created_ms >= cutoff);
 		inner.inbox.retain(|r| r.arrived_ms >= cutoff);
+		inner.inbox_ids = inner.inbox.iter().map(|r| r.item.id).collect();
 		if inner.jobs.len() > JOBS_KEEP {
 			let mut idx: Vec<usize> = (0..inner.jobs.len()).collect();
 			idx.sort_by_key(|&i| std::cmp::Reverse((inner.jobs[i].summary.started_ms, i)));
@@ -327,10 +413,7 @@ impl Store {
 			});
 		}
 		let p = &self.paths;
-		inner.files.seen = rewrite(
-			&p.seen(),
-			inner.seen.iter().map(|(id, ms)| SeenLine { id: *id, ms: *ms }),
-		)?;
+		inner.files.seen = rewrite(&p.seen(), inner.seen.lines())?;
 		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
 		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
 		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
@@ -458,13 +541,14 @@ mod tests {
 	fn seen_is_durable_and_expires() {
 		let (_d, p, s) = store();
 		let id = MsgId::random();
-		assert!(s.seen_insert(id, now_ms()));
-		assert!(!s.seen_insert(id, now_ms()));
+		assert!(s.seen_insert(id, now_ms(), "b"));
+		assert!(!s.seen_insert(id, now_ms(), "b"));
 		drop(s);
 		let old = MsgId::random();
 		let line = serde_json::to_string(&SeenLine {
 			id: old,
 			ms: now_ms() - SEEN_KEEP_MS - 1000,
+			from: String::new(),
 		})
 		.unwrap();
 		std::fs::write(
@@ -473,12 +557,32 @@ mod tests {
 		)
 		.unwrap();
 		let s = Store::open(&p).unwrap();
-		assert!(!s.seen_insert(id, now_ms()), "kept across a restart");
-		assert!(s.seen_insert(old, now_ms()), "older than 8 days is forgotten");
+		assert!(!s.seen_insert(id, now_ms(), "b"), "kept across a restart");
+		assert!(s.seen_insert(old, now_ms(), "b"), "older than 8 days is forgotten");
 		assert!(
 			std::fs::read_to_string(p.seen()).unwrap().ends_with('\n'),
 			"torn line dropped"
 		);
+	}
+
+	#[test]
+	fn a_flood_of_ids_from_one_origin_evicts_only_its_own_oldest() {
+		let (_d, p, s) = store();
+		s.lock().seen.cap = 3;
+		let theirs = MsgId::random();
+		assert!(s.seen_insert(theirs, now_ms(), "honest"));
+		let flood: Vec<MsgId> = (0..10).map(|_| MsgId::random()).collect();
+		for id in &flood {
+			assert!(s.seen_insert(*id, now_ms(), "noisy"));
+		}
+		assert_eq!(s.lock().seen.ids.len(), 4, "three of noisy's, one of honest's");
+		assert!(!s.seen_insert(theirs, now_ms(), "honest"), "another origin's ids stay");
+		assert!(!s.seen_insert(flood[9], now_ms(), "noisy"), "the newest stay");
+		assert!(s.seen_insert(flood[0], now_ms(), "noisy"), "the oldest went");
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert!(!s.seen_insert(theirs, now_ms(), "honest"), "origins survive a restart");
+		assert!(!s.seen_insert(flood[0], now_ms(), "noisy"));
 	}
 
 	#[test]

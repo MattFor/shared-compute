@@ -354,11 +354,20 @@ async fn chain_unicast_broadcast_unknown_kind_compression_and_self() {
 	);
 	assert_eq!(a.store.outbox_len(), 0);
 
-	a.mesh.send(Dest::Broadcast, 98, b"all".to_vec(), false).await.unwrap();
-	assert_eq!(delivery(&mut b).await.kind, 98);
-	assert_eq!(delivery(&mut c).await.kind, 98);
+	a.mesh
+		.send(Dest::Broadcast, kind::CHAT, b"all".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut b).await.body, b"all");
+	assert_eq!(delivery(&mut c).await.body, b"all");
 	assert!(quiet(&mut b, 300).await && quiet(&mut c, 50).await, "once each");
 	assert!(quiet(&mut a, 50).await, "the origin gets none of its own broadcast");
+	assert!(a.mesh.send(Dest::Broadcast, 98, b"x".to_vec(), false).await.is_err());
+	a.mesh
+		.send(Dest::Node("c".into()), 98, b"new".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut c).await.kind, 98, "an unknown kind passes a relay sealed");
 
 	a.mesh
 		.send(Dest::Node("a".into()), kind::CHAT, b"me".to_vec(), true)
@@ -953,6 +962,55 @@ async fn hostile_frames_drop_the_link_not_the_node() {
 	let mut x = Raw::connect(&ix, &m).await;
 	x.send(&sealed(&ix, &m, kind::CHAT, b"still here")).await;
 	assert_eq!(delivery(&mut m).await.body, b"still here");
+}
+
+#[tokio::test]
+async fn only_gossip_chat_and_presence_travel_as_broadcasts() {
+	let (im, in_, ix) = (ident("m"), ident("n"), ident("x"));
+	let p = [Permission::Message];
+	let mut m = start(&im, cfg(&im, vec![peer(&in_, &p), peer(&ix, &p)]));
+	let mut n = start(&in_, cfg(&in_, vec![peer(&im, &p), peer(&ix, &p)]));
+	link(&m, &n);
+	let mut x = Raw::connect(&ix, &m).await;
+	until("m reaches n", || m.ready("n")).await;
+	for k in [kind::JOB, kind::NOTICE, kind::STASH, kind::TUNNEL, kind::E2E_ACK, 98] {
+		x.send(&env_at(
+			&ix,
+			MsgId::random(),
+			Dest::Broadcast,
+			k,
+			b"junk",
+			now_ms(),
+			DEFAULT_TTL,
+		))
+		.await;
+	}
+	x.send(&env_at(
+		&ix,
+		MsgId::random(),
+		Dest::Node("n".into()),
+		kind::JOB,
+		b"junk",
+		now_ms(),
+		DEFAULT_TTL,
+	))
+	.await;
+	assert!(
+		quiet(&mut m, 300).await && quiet(&mut n, 50).await,
+		"dropped at the first hop"
+	);
+	x.send(&env_at(
+		&ix,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::CHAT,
+		b"hi",
+		now_ms(),
+		DEFAULT_TTL,
+	))
+	.await;
+	assert_eq!(delivery(&mut m).await.body, b"hi");
+	assert_eq!(delivery(&mut n).await.body, b"hi");
 }
 
 #[test]

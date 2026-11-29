@@ -235,6 +235,10 @@ async fn send_chat(
 	reply_to: Option<MsgId>,
 	attachments: Vec<String>,
 ) -> anyhow::Result<MsgId> {
+	let kb = node.cfg().limits.chat_text_kb;
+	if text.len() as u64 > kb.saturating_mul(1024) {
+		anyhow::bail!("a message is limited to {kb} KB (limits.chat_text_kb): send the rest as an attachment");
+	}
 	let from_session = from_session.map(|s| SessionAddr {
 		node: node.me.clone(),
 		..s

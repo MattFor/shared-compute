@@ -10,7 +10,7 @@ use sc_mesh::{Mesh, MeshEvent};
 use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest, StashEvent};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
-	ChatTarget, Dest, Heartbeat, JobFrame, JobId, JobMsg, JobSpec, NodeInfo, Notice, PublicKey, SessionAddr,
+	Chat, ChatTarget, Dest, Heartbeat, JobFrame, JobId, JobMsg, JobSpec, NodeInfo, Notice, PublicKey, SessionAddr,
 	SessionInfo, kind, now_ms,
 };
 use std::path::Path;
@@ -493,13 +493,16 @@ async fn three_nodes_end_to_end() {
 	// Reload picks up a new peer, `d`, allowed only to message: its link is accepted and its job refused.
 	let d = Home::new("d");
 	Config::upsert_peer(&a.paths, &d.peer(&[Message], false)).unwrap();
+	let mut ca = Config::load(&a.paths).unwrap();
+	(ca.limits.chat_text_kb, ca.limits.unread_per_node) = (1, 2);
+	ca.save(&a.paths).unwrap();
 	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
 	let dc = d.config(vec![a.peer(&[Message], false)]);
 	let id = Arc::new(sc_config::load_or_create_identity(&d.paths, "d").unwrap());
 	let store = Arc::new(sc_store::Store::open(&d.paths).unwrap());
 	let (_info, info_rx) = watch::channel(NodeInfo::default());
 	let (_hb, hb_rx) = watch::channel(Heartbeat::default());
-	let (dm, mut drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store, info_rx, hb_rx);
+	let (dm, mut drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store.clone(), info_rx, hb_rx);
 	let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
 		.await
 		.unwrap();
@@ -537,6 +540,47 @@ async fn three_nodes_end_to_end() {
 	.await
 	.expect("a refused the job");
 	assert!(reason.contains("may not run jobs"), "{reason}");
+
+	// A peer allowed only `message` cannot fill a's inbox: a text over the limit and unread messages beyond it go.
+	for text in ["x".repeat(2000), "one".into(), "two".into(), "three".into()] {
+		let chat = Chat {
+			target: ChatTarget {
+				node: Some("a".into()),
+				..Default::default()
+			},
+			from_session: None,
+			text,
+			reply_to: None,
+			ts_ms: now_ms(),
+			attachments: vec![],
+		};
+		dm.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
+			.await
+			.unwrap();
+	}
+	let from_d = async || {
+		let ApiResponse::Messages { messages } = a
+			.ask(ApiRequest::Inbox {
+				session: None,
+				ack: false,
+				wait_s: None,
+			})
+			.await
+		else {
+			return Vec::new();
+		};
+		messages
+			.into_iter()
+			.filter(|m| m.from_node == "d")
+			.map(|m| m.text)
+			.collect::<Vec<_>>()
+	};
+	until("a to keep d's first two short messages", async || {
+		from_d().await == ["one", "two"]
+	})
+	.await;
+	until("a to acknowledge all four", async || store.outbox_len() == 0).await;
+	assert_eq!(from_d().await, ["one", "two"], "a third unread one was kept");
 	dm.shutdown().await;
 
 	for (h, t) in [(&a, ta), (&b, tb), (&c, tc)] {
