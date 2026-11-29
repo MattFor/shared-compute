@@ -1311,9 +1311,10 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 	until("o learns q from p", || o.mesh.st().introduced.contains_key("q")).await;
 
 	let mut g = Raw::connect(&ig, &o).await;
-	// The group peer vouches for its own zed, and for q and p under keys of its own.
+	// The group peer vouches for its own zed, for q and p under keys of its own, and for q's key under a name of its own.
 	let fake = ident("q");
-	let mut info = vouch(&[&iz, &fake, &ident("p")]);
+	let alias = Arc::new(Identity::from_seed_hex("a-q", &iq.seed_hex()).unwrap());
+	let mut info = vouch(&[&iz, &fake, &ident("p"), &alias]);
 	(info.name, info.key, info.links) = ("aaa".into(), ig.public().0.to_vec(), vec!["o".into()]);
 	info.prekeys = vec![PreKey::new(&ig, &g.secret, now_ms()).unwrap()];
 	g.send(
@@ -1441,8 +1442,13 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 			.any(|n| n.info.name == "p" && n.info.peers.is_empty() && n.info.ts_ms > 0)
 	})
 	.await;
-	let st = o.mesh.st();
-	assert_eq!((st.introduced["q"].key, st.scope_of("q")), (iq.public(), None));
+	{
+		let st = o.mesh.st();
+		assert_eq!((st.introduced["q"].key, st.scope_of("q")), (iq.public(), None));
+	}
+	// And q still gets in under its own name, whatever alias the group gave its key.
+	let q_in = Raw::handshake_as(&iq, &o, false, String::new()).await;
+	assert!(q_in.is_ok(), "{:?}", q_in.err());
 }
 
 /// A TCP listener whose connections `m` takes as links; its address.

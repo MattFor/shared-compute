@@ -1634,6 +1634,10 @@ impl Mesh {
 			return Err(HsError::Rejected(format!("{} is not the name expected", shown(&name))));
 		}
 		let st = self.st();
+		let held = st.key_of(&name);
+		if held == Some(key) {
+			return Ok((name, key));
+		}
 		// A known key under another name contradicts any name it claims: that verdict says nothing about the name.
 		if let Some(other) = st.name_of_key(&key).filter(|n| *n != name) {
 			return Err(HsError::Rejected(format!(
@@ -1642,8 +1646,7 @@ impl Mesh {
 				shown(other)
 			)));
 		}
-		match st.key_of(&name) {
-			Some(k) if k == key => Ok((name, key)),
+		match held {
 			// To a key it does not know, a name another key holds must look like a name nobody holds, or anyone
 			// reaching a listener could test which names exist here; a transport that named the peer vouches for it.
 			Some(_) if expect.is_none() => Err(HsError::Unknown(format!("{} presented another key", shown(&name)))),
