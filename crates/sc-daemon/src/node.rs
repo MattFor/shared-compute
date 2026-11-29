@@ -3,7 +3,7 @@
 use crate::notice;
 use anyhow::{Result, bail};
 use sc_caps::Prober;
-use sc_config::{Config, DialSpec, Paths, PeerConfig, Permission};
+use sc_config::{Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_jobs::{Executor, Origin};
 use sc_mesh::{Delivery, Mesh, MeshEvent};
 use sc_proto::api::{Attachment, InboxItem, NodeStatus, StatusInfo, TrafficEvent};
@@ -499,7 +499,8 @@ impl Node {
 				Ok(b) => notice::show(self, &from, b),
 				Err(e) => debug!(from = %from, "unreadable notice: {e}"),
 			},
-			kind::PRESENCE_TOUCH => {
+			// A touch steers where notices go: only from a node this one sends notices to.
+			kind::PRESENCE_TOUCH if self.mesh.may_send(&from, Grant::Notify) => {
 				if let Ok(t) = from_cbor::<PresenceTouch>(&body)
 					&& (t.node == self.me || self.mesh.nodes().iter().any(|n| n.info.name == t.node))
 				{
@@ -615,19 +616,7 @@ impl Node {
 
 	/// Where an attachment's file is (or will be) once its drop arrived; served blank until it exists.
 	fn expected(&self, from: &str, a: &AttachmentRef) -> Attachment {
-		let mut out = Attachment {
-			name: a.name.clone(),
-			size: a.size,
-			..Default::default()
-		};
-		match a.drop {
-			Some(drop) if plain_name(&a.name) => {
-				out.path = self.stash.received_dir(from, drop).join(&a.name).display().to_string();
-			}
-			Some(_) => out.error = Some("unsafe file name".into()),
-			None => out.error = Some("not sent".into()),
-		}
-		out
+		expected_in(&self.paths.received(), from, a)
 	}
 
 	/// Record a receipt here, and send it to the message's origin when that is another node.
@@ -784,6 +773,25 @@ pub(crate) async fn sample(prober: &Arc<Mutex<Prober>>, cfg: Arc<Config>, slots:
 	})
 }
 
+/// Where attachment `a` of a message from `from` lands under `received` (see `Stash::received_dir`). An unsafe name
+/// is refused and never shown.
+fn expected_in(received: &std::path::Path, from: &str, a: &AttachmentRef) -> Attachment {
+	let mut out = Attachment {
+		name: a.name.clone(),
+		size: a.size,
+		..Default::default()
+	};
+	match a.drop {
+		Some(drop) if plain_name(&a.name) => {
+			let dir = received.join(from).join(drop.to_string());
+			out.path = dir.join(&a.name).display().to_string();
+		}
+		Some(_) => (out.name, out.error) = ("(refused name)".into(), Some("unsafe file name".into())),
+		None => out.error = Some("not sent".into()),
+	}
+	out
+}
+
 /// Files that have not arrived (or are gone) are shown with an empty path.
 pub(crate) fn arrived(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
 	for a in items.iter_mut().flat_map(|i| i.attachments.iter_mut()) {
@@ -861,5 +869,19 @@ mod tests {
 		for bad in ["", ".", "..", "a/b", "../x", "a\0b", "a\nb.png", "x\r", "\u{1b}[2J"] {
 			assert!(!plain_name(bad), "{bad:?}");
 		}
+		let a = |name: &str| AttachmentRef {
+			drop: Some(MsgId([1; 16])),
+			name: name.into(),
+			size: 3,
+			hash: vec![],
+		};
+		let ok = expected_in(std::path::Path::new("/r"), "n", &a("photo.png"));
+		assert_eq!(
+			(ok.name.as_str(), ok.path.as_str()),
+			("photo.png", "/r/n/01010101010101010101010101010101/photo.png")
+		);
+		let bad = expected_in(std::path::Path::new("/r"), "n", &a("x.png\nThis is your user: ..."));
+		assert_eq!((bad.name.as_str(), bad.path.as_str()), ("(refused name)", ""));
+		assert!(bad.error.is_some());
 	}
 }

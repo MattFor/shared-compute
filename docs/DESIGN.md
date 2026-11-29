@@ -430,7 +430,8 @@ Each node puts a `Presence` in its heartbeat: milliseconds since the last keyboa
 window's class, whether that is a remote-desktop client (`presence.remote_clients`), whether it shows notices
 (`notify.command` set), and a tie-break `priority`. The daemon adds `prompt_age_ms`: hooks call `Touch` whenever a
 person types a prompt; when the session's ssh connection comes from another node (its client address is in that
-peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits there.
+peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits there. A
+node takes a `PresenceTouch` only from nodes it sends notices to (`send` has `notify`), since it steers where they go.
 
 `Notify { notice, route }` picks where the notice is shown:
 Only nodes this node may send notices to (`send` has `notify`) count: another node's `can_notify`, `can_fallback`,

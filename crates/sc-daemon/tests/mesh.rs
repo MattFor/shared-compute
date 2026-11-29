@@ -492,7 +492,11 @@ async fn three_nodes_end_to_end() {
 
 	// Reload picks up a new peer, `d`, allowed only to message: its link is accepted and its job refused.
 	let d = Home::new("d");
-	Config::upsert_peer(&a.paths, &d.peer(&[Message], false)).unwrap();
+	let dp = PeerConfig {
+		send: vec![],
+		..d.peer(&[Message], false)
+	};
+	Config::upsert_peer(&a.paths, &dp).unwrap();
 	let mut ca = Config::load(&a.paths).unwrap();
 	(ca.limits.chat_text_kb, ca.limits.unread_per_node) = (1, 2);
 	ca.save(&a.paths).unwrap();
@@ -581,6 +585,21 @@ async fn three_nodes_end_to_end() {
 	.await;
 	until("a to acknowledge all four", async || store.outbox_len() == 0).await;
 	assert_eq!(from_d().await, ["one", "two"], "a third unread one was kept");
+
+	// a sends d no notices, so d cannot say a person is active at b (where a's notices would then go).
+	let touch = sc_proto::PresenceTouch {
+		node: "b".into(),
+		ts_ms: now_ms(),
+	};
+	dm.send(Dest::Broadcast, kind::PRESENCE_TOUCH, to_cbor(&touch).unwrap(), false)
+		.await
+		.unwrap();
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let ApiResponse::PresenceReport { nodes, .. } = a.ask(ApiRequest::Presence).await else {
+		panic!("no presence report")
+	};
+	let b_seen = nodes.iter().find(|(n, ..)| n == "b").map(|(_, p, _)| p.prompt_age_ms);
+	assert_eq!(b_seen, Some(None), "a took d's word that someone typed at b");
 	dm.shutdown().await;
 
 	for (h, t) in [(&a, ta), (&b, tb), (&c, tc)] {
