@@ -627,6 +627,9 @@ fn artefact_ok(
 		if hidden || e.path.contains('/') || e.link.is_some() {
 			return Err("only top-level files come back without --out".into());
 		}
+		if cfg!(windows) && windows_runs(&e.path) {
+			return Err("a file Windows would run comes back only with --out".into());
+		}
 		return Ok(false);
 	}
 	if !spec.return_changed {
@@ -639,6 +642,18 @@ fn artefact_ok(
 		return Err("a new file comes back only with --out".into());
 	}
 	Ok(false)
+}
+
+/// Whether Windows runs or opens `name` as code by its extension; `cmd` even runs such a file from the current
+/// folder before `PATH` (`git.exe` landing in a project would replace git there).
+fn windows_runs(name: &str) -> bool {
+	const RUN: [&str; 18] = [
+		"exe", "com", "bat", "cmd", "ps1", "scr", "lnk", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "msi", "hta",
+		"cpl", "pif",
+	];
+	// Windows ignores trailing dots and spaces, but `check_rel` already refuses such names.
+	name.rsplit_once('.')
+		.is_some_and(|(_, ext)| RUN.iter().any(|r| r.eq_ignore_ascii_case(ext)))
 }
 
 /// `Submit(spec)`, or when its manifest does not fit one frame, a `Submit` with the first part and
@@ -683,4 +698,37 @@ fn write_link(root: &Path, rel: &str, target: &str) -> Result<()> {
 	let _ = fs::remove_file(&abs);
 	sc_config::os::symlink(target, &abs)?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_no_inputs_job_brings_back_nothing_windows_would_run_unasked() {
+		assert!(windows_runs("git.exe") && windows_runs("Setup.MSI") && windows_runs("run.Ps1"));
+		assert!(!windows_runs("out.txt") && !windows_runs("exe") && !windows_runs("report.exe.txt"));
+		let spec = JobSpec {
+			no_inputs: true,
+			..Default::default()
+		};
+		let file = |path: &str| FileEntry {
+			path: path.into(),
+			..Default::default()
+		};
+		let none = globset::GlobSet::empty();
+		assert_eq!(artefact_ok(&file("out.txt"), &spec, &none, None), Ok(false));
+		let exe = artefact_ok(&file("git.exe"), &spec, &none, None);
+		assert_eq!(exe.is_err(), cfg!(windows), "{exe:?}");
+		let asked = JobSpec {
+			outputs: vec!["git.exe".into()],
+			..spec
+		};
+		let globs = outputs_globs(&asked.outputs).unwrap();
+		assert_eq!(
+			artefact_ok(&file("git.exe"), &asked, &globs, None),
+			Ok(true),
+			"--out names it"
+		);
+	}
 }

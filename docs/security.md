@@ -127,7 +127,9 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - Files a job brings back can change files the origin already had, never add code that runs there: unless a file
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
-  manifest copy lacked. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files.
+  manifest copy lacked. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and
+  on a Windows origin none whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the
+  like), since `cmd` runs those from the current folder before `PATH`.
 - Jobs run niced, pinned to their share of CPUs, with a clean environment (the job's own variables plus `PATH`,
   `HOME`, `LANG`, `TERM`) and a hard time limit. Returned files that would land outside the origin's root are
   refused; symlinks are recreated, never followed, and targets that are absolute or leave the root are refused.
