@@ -66,7 +66,13 @@ fn short_command(argv: &[String], shell: Option<&str>) -> String {
 fn outputs_globs(globs: &[String]) -> anyhow::Result<globset::GlobSet> {
 	let mut b = globset::GlobSetBuilder::new();
 	for g in globs {
-		b.add(globset::GlobBuilder::new(g).literal_separator(true).build()?);
+		// Escapes on every OS (globset reads `\` as a separator on Windows by default); paths use `/`.
+		b.add(
+			globset::GlobBuilder::new(g)
+				.literal_separator(true)
+				.backslash_escape(true)
+				.build()?,
+		);
 	}
 	Ok(b.build()?)
 }

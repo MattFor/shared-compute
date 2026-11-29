@@ -105,6 +105,11 @@ pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
 	})
 }
 
+/// Nothing: NTFS journals folder changes, and Windows cannot open a folder to flush it without the Win32 API.
+pub fn sync_dir(_p: &Path) -> std::io::Result<()> {
+	Ok(())
+}
+
 /// Free disk for this user on the volume holding `p` (NTFS has no fixed inode count: `inodes` is 0).
 pub fn disk_space(p: &Path) -> Option<super::DiskSpace> {
 	let disks = sysinfo::Disks::new_with_refreshed_list();
@@ -212,12 +217,37 @@ pub fn own_group(c: &mut std::process::Command) -> &mut std::process::Command {
 	c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
 }
 
-/// Start the daemon so that it outlives whatever started it: a new process group, no window, and out of the
-/// starter's job object when that allows it (an ssh session's job kills everything in it when the session ends).
+/// Start the daemon so that it outlives whatever started it and holds none of its handles. std starts every child
+/// with all of the parent's inheritable handles, the parent's own stdout pipe among them: a daemon started that way
+/// would keep the pipe of whoever reads the starter's output (an agent's hook, `$(...)`, ssh) open until it exits.
+/// PowerShell's `Start-Process` goes through `ShellExecute`, which passes on the environment and the folder but no
+/// handles. The daemon gets a hidden console of its own (it logs to its file); arguments must hold no spaces (cmd's
+/// raw text from `shell` is fine). The `Child` returned is PowerShell's, which ends at once; it leaves the starter's
+/// job object when that allows it (an ssh session's job ends everything in it with the session).
 pub fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
-	c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+	let q = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
+	let mut script = format!("Start-Process -WindowStyle Hidden -FilePath {}", q(c.get_program()));
+	let args: Vec<String> = c.get_args().map(q).collect();
+	if !args.is_empty() {
+		script += &format!(" -ArgumentList {}", args.join(","));
+	}
+	if let Some(d) = c.get_current_dir() {
+		script += &format!(" -WorkingDirectory {}", q(d.as_os_str()));
+	}
+	let mut ps = std::process::Command::new("powershell");
+	ps.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null());
+	for (k, v) in c.get_envs() {
+		match v {
+			Some(v) => ps.env(k, v),
+			None => ps.env_remove(k),
+		};
+	}
+	ps.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
 		.spawn()
-		.or_else(|_| own_group(c).spawn())
+		.or_else(|_| ps.creation_flags(CREATE_NO_WINDOW).spawn())
 }
 
 /// The daemon's variables a job keeps (with `PATH`, which the daemon builds): on Windows also those without which
@@ -314,11 +344,12 @@ mod tests {
 
 	#[test]
 	fn unsafe_parts_are_refused() {
-		for ok in ["a", "a.txt", ".cargo", "x..y", "con.d", "comet", "file-1.txt", "~x"] {
+		for ok in ["a", "a.txt", ".cargo", "x..y", "comet", "console", "file-1.txt", "~x"] {
 			assert!(safe_part(ok), "{ok}");
 		}
 		for bad in [
-			"", "a:b", "a\\b", "NUL", "nul.txt", "CON ", "Com1.log", "x.", "x ", "GIT~1", "progra~2", "a|b", "a\u{1}",
+			"", "a:b", "a\\b", "NUL", "nul.txt", "con.d", "CON ", "Com1.log", "x.", "x ", "GIT~1", "progra~2", "a|b",
+			"a\u{1}",
 		] {
 			assert!(!safe_part(bad), "{bad:?}");
 		}

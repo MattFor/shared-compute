@@ -901,7 +901,7 @@ impl Stash {
 		let commit_drop = || -> Result<()> {
 			let dst = self.received_dir(from, item);
 			fs::rename(&h.partial, &dst)?;
-			fs::File::open(self.paths.received().join(from))?.sync_all()?;
+			os::sync_dir(&self.paths.received().join(from))?;
 			lock(&self.arrived).push((from.to_string(), item, dst));
 			Ok(())
 		};
@@ -925,8 +925,10 @@ impl Stash {
 				files: h.inc.files.clone(),
 			})?)?;
 			f.sync_all()?;
+			// Windows renames no folder with a file open inside.
+			drop(f);
 			fs::rename(&h.partial, self.item_dir(from, item))?;
-			fs::File::open(self.dir.join(from))?.sync_all()?;
+			os::sync_dir(&self.dir.join(from))?;
 			Ok(())
 		};
 		match commit() {
@@ -1645,7 +1647,7 @@ fn place_all(
 	}
 	if sync {
 		for d in touched {
-			fs::File::open(&d)?.sync_all()?;
+			os::sync_dir(&d)?;
 		}
 	}
 	Ok(side)

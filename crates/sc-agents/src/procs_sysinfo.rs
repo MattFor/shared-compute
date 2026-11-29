@@ -73,8 +73,14 @@ impl Procs for Table {
 		sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), false, k);
 		sys.process(id)?.environ().iter().find_map(|e| {
 			let e = e.to_string_lossy();
-			let v = e.strip_prefix(key)?.strip_prefix('=')?;
-			(!v.is_empty()).then(|| v.to_string())
+			let (k, v) = e.split_once('=')?;
+			// Windows variable names ignore case (`Path` is `PATH`).
+			let same = if cfg!(windows) {
+				k.eq_ignore_ascii_case(key)
+			} else {
+				k == key
+			};
+			(same && !v.is_empty()).then(|| v.to_string())
 		})
 	}
 }

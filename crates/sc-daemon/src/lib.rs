@@ -49,7 +49,8 @@ use node::Node;
 pub use team::{Joined, join};
 
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
-const DETACH_WAIT: Duration = Duration::from_secs(5);
+/// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
+const DETACH_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
 /// output to the log and return at once in the parent.

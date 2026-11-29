@@ -88,6 +88,11 @@ pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
 	std::fs::canonicalize(p)
 }
 
+/// Flush a folder's entries (a rename into it) to disk.
+pub fn sync_dir(p: &Path) -> std::io::Result<()> {
+	std::fs::File::open(p)?.sync_all()
+}
+
 /// Free disk for unprivileged users, and inodes, on the file system holding `p`.
 pub fn disk_space(p: &Path) -> Option<super::DiskSpace> {
 	let s = rustix::fs::statvfs(p).ok()?;
