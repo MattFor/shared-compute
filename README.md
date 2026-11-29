@@ -27,9 +27,12 @@ Mesh daemon and CLI that lets coding agents on many machines message each other 
 ## Requirements
 
 - Linux on x86_64 or aarch64. An Android phone works through a proot Linux userland ([packaging/termux](packaging/termux)).
+- macOS or Windows (tested on macOS 15 and Windows 11, x86_64). Messages, files, jobs, stashes and tunnels work the
+  same there; what differs is under [Other operating systems](#other-operating-systems).
 - ssh between machines, or a private network. Each pair needs a way in one direction only.
 - Rust 1.89 or newer to build.
-- Optional on machines that run jobs: `nice`, `ionice`, `taskset`; `curl` for `fetch`.
+- Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` for `fetch` (Windows 10 and later
+  ship one); Git for Windows for jobs written for `sh` on Windows.
 
 ## Install
 
@@ -43,6 +46,12 @@ scripts/install --autostart systemd
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
 `--autostart` takes `desktop`, `systemd` or `runit`. Without the script:
 `cargo install --locked --path crates/shared-compute`, then `shared-compute init`.
+
+On macOS and Windows: `cargo install --locked --path crates/shared-compute` (the binary lands in `~/.cargo/bin`),
+then `shared-compute init`. To start the daemon at login, macOS uses the launchd agent in
+[packaging/launchd](packaging/launchd), Windows the scheduled task that
+[packaging/windows/register-task.ps1](packaging/windows/register-task.ps1) registers. Without autostart the CLI
+starts the daemon the first time it is needed.
 
 ## Usage
 
@@ -224,6 +233,22 @@ shared-compute integrate claude codex
 `shared-compute mcp`; any agent can call the CLI. The skill in [skill/](skill/SKILL.md) tells an agent when and how
 to use the mesh. Details: [docs/agents.md](docs/agents.md).
 
+### Other operating systems
+
+- **Folders**: macOS uses the same folders as Linux (`~/.config/shared-compute` and so on). Windows keeps the config
+  in `%APPDATA%\shared-compute` and state and cache in `%LOCALAPPDATA%\shared-compute`.
+- **Local socket**: a named pipe on Windows; `--unix PATH` dials name the peer's `link.sock` as on Unix.
+- **Jobs on Windows** run shell text with `cmd` unless `[jobs] shell` says `powershell` or `sh` (Git for Windows), and
+  a job's whole process tree is killed with `taskkill`. There is no `nice`, CPU pinning or sandbox; symlinks in a
+  workspace are skipped, and paths Windows cannot hold as written (`:`, device names such as `NUL`, trailing dots)
+  are refused.
+- **Sandboxed jobs** need bubblewrap or podman on Linux. A macOS or Windows node runs no sandboxed jobs, so group
+  peers' jobs go to Linux nodes or are refused.
+- **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery
+  and the OS version are found on both. Windows has no load average: its share of busy CPU time stands in. The kind
+  of network link (cable, Wi-Fi, cellular) is only known on Linux.
+- **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`.
+
 ## Building
 
 ```sh
@@ -232,7 +257,11 @@ cargo test
 scripts/build-release        # static x86_64 and aarch64 musl binaries in dist/
 ```
 
-No C toolchain is needed: `rust-lld` links the static binaries ([CONTRIBUTING.md](CONTRIBUTING.md)).
+No C toolchain is needed: `rust-lld` links the static binaries ([CONTRIBUTING.md](CONTRIBUTING.md)). On macOS
+`cargo build` needs Xcode's command line tools (for the linker). On Windows the MSVC toolchain needs nothing more;
+the GNU one (`x86_64-pc-windows-gnu`) also needs MinGW's `dlltool` and `as` on `PATH` (MSYS2's `ucrt64\bin`, last)
+for the import libraries of the `windows` crates, and `RUSTFLAGS=-Clink-self-contained=yes` so Rust's own linker
+is used.
 
 ## Removal
 
@@ -240,9 +269,11 @@ No C toolchain is needed: `rust-lld` links the static binaries ([CONTRIBUTING.md
    other machines take back what they stashed here.
 2. Stop the daemon and its autostart: `systemctl --user disable --now shared-compute`, or delete
    `~/.config/autostart/shared-compute.desktop` or the runit service folder, then `pkill -f 'shared-compute daemon'`.
+   On macOS `launchctl bootout gui/$(id -u)/shared-compute` and delete the plist; on Windows
+   `Unregister-ScheduledTask shared-compute` and `shared-compute daemon --stop`.
 3. Remove the hooks and MCP entries you added to each agent's settings from `shared-compute integrate`.
 4. Delete `~/.local/bin/shared-compute` and the folders `~/.config/shared-compute`, `~/.local/state/shared-compute`
-   and `~/.cache/shared-compute`.
+   and `~/.cache/shared-compute` (on Windows `%APPDATA%\shared-compute` and `%LOCALAPPDATA%\shared-compute`).
 5. On the other machines: `shared-compute peer rm NAME`, and delete this machine's line from `authorized_keys`.
 
 ## Contributing

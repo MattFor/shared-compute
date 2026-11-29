@@ -32,7 +32,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 |---|---|---|---|
 | `max_jobs` | integer | `2` | Most jobs at once here; `0` never runs jobs. |
 | `cpus_per_job` | integer | `0` | CPUs each job is pinned to; `0` means half the CPUs. |
-| `nice` | integer | `10` | Niceness of jobs. |
+| `nice` | integer | `10` | Niceness of jobs (Unix; Windows has no `nice`, `ionice` or `taskset`, so jobs there run at normal priority on any CPU). |
 | `auto_place` | boolean | `true` | Whether placement may choose this node without `--on`. |
 | `workdir` | string | `""` | Workspace root; empty means `<cache>/ws`. A leading `~/` or `$HOME/` is expanded. |
 | `max_upload_mb` | integer | `2048` | Most data sent per job, in MB; a bigger upload is refused. |
@@ -42,6 +42,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
 | `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
 | `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error. |
+| `shell` | string | `"auto"` | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
@@ -102,8 +103,8 @@ only by the daemon's user.
 
 | key | type | default | meaning |
 |---|---|---|---|
-| `source` | string | `"x11"` | How idle time is read: `x11` (idle time and focused window from the X server), `command` (`idle_command` prints idle milliseconds), `none`. |
-| `idle_command` | string | `""` | Shell command that prints milliseconds since the last input, with `source = "command"`. |
+| `source` | string | `"x11"` on Linux, `"ioreg"` on macOS, `"none"` on Windows | How idle time is read: `x11` (idle time and focused window from the X server), `ioreg` (macOS: `HIDIdleTime` from `ioreg -c IOHIDSystem`), `command` (`idle_command` prints idle milliseconds), `none`. Windows has no built-in source; `command` works there. |
+| `idle_command` | string | `""` | Shell command (`cmd` on Windows) that prints milliseconds since the last input, with `source = "command"`. |
 | `active_s` | integer | `300` | A node counts as active when its input or prompt is younger than this many seconds. |
 | `remote_clients` | list of strings | `[]` | Window classes of remote-desktop clients (lowercase substrings). While one has focus, this node is viewing another. |
 | `priority` | integer | `0` | Tie-break preference when two nodes are equally active (higher wins). |
@@ -141,15 +142,15 @@ arrived and was refused, it was not lost).
 
 | key | type | default | meaning |
 |---|---|---|---|
-| `spawn` | string | `""` | Shell command that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`). |
+| `spawn` | string | `""` | Shell command (`cmd` on Windows) that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`). |
 | `log` | string | `""` | Log filter (`info`, `debug`, `sc_mesh=trace`, ...); empty keeps the daemon's default. |
-| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700; refused when another user owns it), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. |
+| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700; refused when another user owns it), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. On Windows the two files hold the names of the daemon's named pipes. |
 
 ## `[env]`
 
 | key | type | default | meaning |
 |---|---|---|---|
-| `path` | string | `""` | `PATH` for probes and jobs; empty means the login shell's `PATH` plus `~/.local/bin` and `~/.cargo/bin`. |
+| `path` | string | `""` | `PATH` for probes and jobs; empty means the login shell's `PATH` (Unix; the daemon's own on Windows) plus `~/.local/bin` and `~/.cargo/bin`. Folders are separated by `:`, on Windows by `;`. |
 
 ## `[listen]`
 
@@ -264,15 +265,17 @@ Declared capabilities: VMs, devices, anything a built-in probe cannot find.
 Placeholders in every stage: `{workdir}` (absolute workspace path on this node), `{name}` (a short slug unique to the
 workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated; only `A-Z a-z 0-9 . _ -` in each part,
 a job in any other folder is refused), `{cmd}` (the command as one string, unquoted), `{cmd_sh}` (the command quoted
-as one word for POSIX `sh -c`). Stages run through `sh -c`, so `{cmd}` is shell text from the job's origin: pass the
-command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool) and never put `{cmd}` inside quotes.
+as one word for POSIX `sh -c`). Stages run through `sh -c` (on Windows `cmd /D /S /C`, like `probe`), so `{cmd}` is
+shell text from the job's origin: pass the command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool)
+and never put `{cmd}` inside quotes.
 
 ## Files
 
 | variable | effect |
 |---|---|
 | `SHARED_COMPUTE_HOME` | Put all three folders inside this one, as `config/`, `state/`, `cache/` (tests, several nodes on one machine). |
-| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | Otherwise the folders are `shared-compute/` inside these, else inside `~/.config`, `~/.local/state`, `~/.cache`. |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | Otherwise, on Linux and macOS, the folders are `shared-compute/` inside these, else inside `~/.config`, `~/.local/state`, `~/.cache` (macOS too, like most command-line tools, so the paths in these docs hold there). |
+| `APPDATA`, `LOCALAPPDATA` | On Windows the config folder is `%APPDATA%\shared-compute` (it roams with the profile) and state and cache are `%LOCALAPPDATA%\shared-compute\state` and `\cache` (this machine only). |
 | `SHARED_COMPUTE_NO_AUTOSTART=1` | The CLI does not start the daemon when it is not running. |
 
 - config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex).
@@ -281,3 +284,5 @@ command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool) and n
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`; mode 700.
+- Windows has no file modes: the folders take the profile's permissions, which let only this user (and
+  administrators) in. `daemon.sock` and `link.sock` are small files naming the daemon's named pipes.

@@ -10,6 +10,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 scripts/build-release        # the static musl binaries CI builds
 ```
 
+macOS and Windows code compiles from Linux too: `rustup target add x86_64-apple-darwin x86_64-pc-windows-gnu`,
+then `cargo clippy --workspace --all-targets --target TARGET -- -D warnings` for each. The `Ports` workflow builds
+and tests natively on both; it runs only when started by hand.
+
 Shell scripts pass `shellcheck` and `shfmt -d -i 4 -ci -bn`.
 
 ## Layout
@@ -27,4 +31,6 @@ listed there under Extending.
 - No `unsafe`: use a safe wrapper crate or an external command instead.
 - Nothing machine-specific: no host names, user names, addresses, home paths or keys in code, tests or examples.
   Paths come from `sc-config`.
+- What differs between operating systems goes in the per-OS modules (`sc-config::os`, `sc-transport::local`,
+  `sc-caps::sys`), chosen with `#[cfg]` at module level.
 - Public items have doc comments. Secrets and message bodies stay out of logs above `trace`.

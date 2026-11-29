@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for the shared-compute daemon on macOS. launchd expands no `~`, so put the binary's full path in:
+    sed "s|BINARY|$HOME/.cargo/bin/shared-compute|" shared-compute.plist > ~/Library/LaunchAgents/shared-compute.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/shared-compute.plist
+  Stop and remove: launchctl bootout gui/$(id -u)/shared-compute
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>shared-compute</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>BINARY</string>
+		<string>daemon</string>
+		<string>--foreground</string>
+	</array>
+	<!-- The daemon asks the login shell for PATH (Homebrew, toolchains); launchd sets no SHELL. -->
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>SHELL</key>
+		<string>/bin/zsh</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restart after a crash, not after a clean exit (another daemon already holding the lock exits cleanly). -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>

@@ -58,25 +58,28 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | crate | owns | depends on |
 |---|---|---|
 | `sc-proto` | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec | serde, ciborium, ed25519-dalek, sha2 |
-| `sc-config` | config file schema and defaults, paths, identity key load/create, peer table, policy | sc-proto |
+| `sc-config` | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto |
 | `sc-store` | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records | sc-proto, sc-config |
-| `sc-transport` | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff | sc-proto, sc-config |
-| `sc-caps` | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo` | sc-proto, sc-config |
+| `sc-transport` | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes) | sc-proto, sc-config |
+| `sc-caps` | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS | sc-proto, sc-config |
 | `sc-agents` | agent adapters: live session discovery, "which session am I", hook input/output per agent | sc-proto, sc-config |
 | `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
 | `sc-stash` | holding files for other nodes and keeping this node's stash records; verified transfers both ways | sc-proto, sc-config, sc-store |
 | `sc-tunnel` | TCP forwards across the mesh, both ends, with the target allow-list | sc-proto, sc-config |
 | `sc-mesh` | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange | sc-proto, sc-config, sc-store, sc-transport |
 | `sc-daemon` | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS | all of the above |
-| `sc-client` | local API client: connect (auto-start the daemon), request/response, event streams | sc-proto, sc-config |
+| `sc-client` | local API client: connect (auto-start the daemon), request/response, event streams | sc-proto, sc-config, sc-transport |
 | `sc-mcp` | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents) | sc-proto, sc-config, sc-client, sc-agents |
 | `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands | everything |
 
 Rules for every crate:
 - No C code anywhere in the dependency tree: the release builds are static musl binaries linked by `rust-lld`
   for x86_64 and aarch64 with no C cross-compiler. Before adding a dependency, check that it compiles nothing.
+  Dependencies only macOS or Windows need (`sysinfo`) are target-specific, so the Linux tree stays as it is.
 - `unsafe_code` is denied. Where an OS call needs it, use a safe wrapper crate or an external command
-  (`nice`, `ionice`, `taskset`).
+  (`nice`, `ionice`, `taskset`, `taskkill`, `ioreg`).
+- OS differences live in per-OS modules chosen with `#[cfg]` at module level (`sc-config::os`,
+  `sc-transport::local`, `sc-caps::sys`, `sc-agents` process tables), not scattered through the code.
 - Public items have doc comments. Errors are `anyhow::Result` at the edges and `thiserror` enums inside a crate
   only where a caller must match on them.
 - Paths never assume a user, a home layout or a machine name: everything comes from `sc-config`.
@@ -316,7 +319,7 @@ JobMsg =
   Done | Cancel | Error { reason }
 JobSpec {
   argv: Vec<String>,              // run directly; or
-  shell: Option<String>,          // run with sh -c
+  shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
   needs: Vec<String>, env: BTreeMap<String,String>,
   workspace: String,              // stable key from the origin (hash of origin node + absolute root)
   cwd: String,                    // relative to the workspace root
@@ -631,7 +634,12 @@ is logged, never fatal.
 
 ## Local API
 
-A unix socket at `<state>/daemon.sock` (or in `daemon.socket_dir`; directory mode 700, socket 600). Newline-delimited
+A unix socket at `<state>/daemon.sock` (or in `daemon.socket_dir`; directory mode 700, socket 600). On Windows a named
+pipe instead, `\\.\pipe\shared-compute-daemon-<random>`, whose name the daemon writes into `daemon.sock` at start (and
+`link.sock` names the link pipe): the random part, from a folder only this user can read, keeps other users from
+claiming the name first; `first_pipe_instance` refuses a name already taken and remote clients are rejected. A custom
+pipe ACL would need `unsafe` Win32 calls, so the default one stays, which lets another local user who learns a name
+open the pipe for reading only: such a client can send no request and gets nothing. Newline-delimited
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
 - `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
   (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result;
@@ -669,7 +677,9 @@ InboxItem { id, from_node, from_session, text, ts_ms, reply_to, read, attachment
 ## Folders
 
 Resolved by `sc-config::Paths` from `SHARED_COMPUTE_HOME` (all three below inside it, for tests and multiple
-nodes per machine), else the XDG variables, else `~/.config`, `~/.local/state`, `~/.cache`:
+nodes per machine), else the XDG variables, else `~/.config`, `~/.local/state`, `~/.cache` (Linux and macOS: macOS
+keeps the same layout as most command-line tools do, so paths in the docs hold everywhere but Windows). On Windows
+the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%\shared-compute\{state,cache}`:
 
 - config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
@@ -690,8 +700,36 @@ turns auto-start off. One daemon per state directory: `daemon.lock` (flock) deci
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
 `PATH`. At start it builds one `PATH` for probes and jobs: `env.path` from the config if set, else the user's login
-shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout), plus `~/.local/bin` and `~/.cargo/bin` when they exist,
-plus its own `PATH`. `doctor` prints it.
+shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout; Windows has none), plus `~/.local/bin` and `~/.cargo/bin` when
+they exist, plus its own `PATH`. `doctor` prints it.
+
+### Platforms
+
+Linux is the reference. macOS and Windows nodes speak the same protocol and do everything a Linux node does, with
+these differences (all inside the per-OS modules):
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| local API, `link.sock` | unix sockets | unix sockets | named pipes (see Local API) |
+| folders | XDG | XDG | `%APPDATA%`, `%LOCALAPPDATA%` |
+| file modes | kept and sent | kept and sent | none: a file the origin sent keeps its mode, new ones are `0o644` |
+| links | recreated, never followed | same | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened |
+| path parts refused from the wire | `.`, `..`, `.git`, empty | also `.GIT` and other cases | also `:`, `\`, device names, trailing dot or space, 8.3 short names |
+| configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c` | `sh -c` | `cmd /D /S /C`, the text passed as written |
+| job shell text | `sh -c` | `sh -c` | `jobs.shell`: `cmd` (default), `powershell` or `sh` (Git for Windows) |
+| job limits | `nice`, `ionice`, `taskset`, process group | `nice`, process group | none; `taskkill /T /F` kills the tree (children whose parent already exited escape it) |
+| job environment | `PATH`, `HOME`, `LANG`, `TERM` | same | also the variables Windows programs need (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...) |
+| sandbox | bubblewrap, podman | none (sandboxed jobs refused) | none (sandboxed jobs refused) |
+| load, memory | `/proc` | sysinfo, load average | sysinfo, busy CPU share times CPUs as `load1` |
+| GPUs | `nvidia-smi`, `/sys/class/drm`, `rocm-smi` | `system_profiler`, `nvidia-smi` | `Win32_VideoController` (CIM), `nvidia-smi` |
+| battery | `/sys/class/power_supply` | `pmset` (each probe refresh) | `Win32_Battery` (each probe refresh) |
+| presence | X11 | `ioreg` (`HIDIdleTime`) | `idle_command` only |
+| sessions, `whoami` | `/proc` | sysinfo (libproc) | sysinfo (process API); `.exe` dropped from names |
+| uplink kind, metered | `/sys`, `/proc/net/route`, NetworkManager | unknown | unknown |
+| hash cache stamp | size, mtime, ctime, inode | same | size, write and creation time |
+
+Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
+both need more than the safe APIs and commands used here.
 
 ## Config (complete example)
 
@@ -721,6 +759,7 @@ weight = 1.0                    # relative per-CPU speed
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
 sandbox = "group"               # never, always: which jobs run in a sandbox
+shell = "auto"                  # Windows: cmd (auto), powershell, sh; Unix always uses sh
 
 [sandbox]
 backend = "auto"                # bwrap, podman, none
@@ -748,7 +787,7 @@ metered = "auto"                # yes, no
 cellular_ifaces = []
 
 [presence]
-source = "x11"                  # command, none
+source = "x11"                  # ioreg (macOS default), command, none (Windows default)
 idle_command = ""
 active_s = 300
 remote_clients = []
