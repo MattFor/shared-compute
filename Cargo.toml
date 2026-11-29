@@ -64,6 +64,9 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 # Invite codes (DESIGN.md, Invite and join): a PAKE over the short code, then an AEAD keyed from it; both pure Rust.
 spake2 = "0.4"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# macOS and Windows only (Linux reads /proc and /sys): processes, CPU, memory and disks. Pure Rust over the OS
+# APIs (objc2 bindings, the windows crate), no C; 0.38 is the newest for Rust 1.89.
+sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 # LAN discovery (DESIGN.md, Discovery): pure Rust, its own thread, no async runtime.
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 

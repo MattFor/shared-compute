@@ -1,0 +1,334 @@
+//! Windows: no modes or process groups as Unix has them. Links and other reparse points are refused instead of
+//! followed, configured commands run in `cmd`, and a process tree is killed with `taskkill /T`.
+
+use anyhow::{Context, Result, bail};
+use std::fs::{DirBuilder, Metadata, OpenOptions};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Suffixes `which` tries after a program name without one.
+pub(crate) const EXE_SUFFIXES: [&str; 4] = [".exe", ".com", ".cmd", ".bat"];
+
+/// Refuse `p` when it is a link or another reparse point. Owners are not checked: that needs the Win32 security
+/// API, and every folder this is used on lies in the user's profile, which only that user can open.
+pub fn check_owned(p: &Path, _uid: Option<u32>) -> Result<()> {
+	let m = std::fs::symlink_metadata(p).with_context(|| format!("reading {}", p.display()))?;
+	if is_link(&m) {
+		bail!("{} is a link or reparse point", p.display())
+	}
+	Ok(())
+}
+
+/// Nothing: Windows has no permission bits (access comes from the folder's ACL).
+pub fn set_mode(_p: &Path, _mode: u32) -> Result<()> {
+	Ok(())
+}
+
+/// `0o644`, or `0o444` for a read-only file: what a Unix node should make of a file from here.
+pub fn mode_of(m: &Metadata) -> u32 {
+	if m.permissions().readonly() { 0o444 } else { 0o644 }
+}
+
+/// Any regular file may be run (`which` only tries executable suffixes).
+pub fn executable(m: &Metadata) -> bool {
+	m.is_file()
+}
+
+/// Nothing: a new file takes its folder's ACL.
+pub fn private_file(o: &mut OpenOptions) -> &mut OpenOptions {
+	o
+}
+
+/// Nothing: new folders take their parent's ACL.
+pub fn private_dirs(b: &mut DirBuilder) -> &mut DirBuilder {
+	b
+}
+
+/// Open a link or reparse point itself instead of what it points to; `refuse_link` then rejects it.
+pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
+	o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+/// Refuse a file opened with `no_follow` that turned out to be a link or another reparse point.
+pub fn refuse_link(f: std::fs::File) -> std::io::Result<std::fs::File> {
+	if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return Err(std::io::Error::other("is a link or reparse point"));
+	}
+	Ok(f)
+}
+
+/// `(last write, 0, creation, 0, 0)` in 100 ns ticks: what tells a changed file from an unchanged one. Windows
+/// keeps no change time or inode a stable API can read, so a rewrite that restores the write time and size goes
+/// unseen.
+pub fn stamp(m: &Metadata) -> (i64, i64, i64, i64, u64) {
+	(m.last_write_time() as i64, 0, m.creation_time() as i64, 0, 0)
+}
+
+/// A symlink, junction or any other reparse point (never followed, never written through).
+pub fn is_link(m: &Metadata) -> bool {
+	m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether this OS can recreate symlinks from another node: not here (making one needs a privilege or developer
+/// mode), so incoming links are skipped.
+pub const SYMLINKS: bool = false;
+
+/// Whether files carry permission bits worth sending and setting: not here. A file another node sent keeps the
+/// mode it came with.
+pub const MODES: bool = false;
+
+/// Never: see `SYMLINKS`.
+pub fn symlink(_target: &str, _link: &Path) -> std::io::Result<()> {
+	Err(std::io::Error::new(
+		std::io::ErrorKind::Unsupported,
+		"symlinks are not made on Windows",
+	))
+}
+
+/// The absolute path of `p` with links resolved, as people write it (`C:\x`, `\\server\share\x`): without the
+/// `\\?\` prefix `canonicalize` adds, under which `/` would no longer separate folders.
+pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+	let c = std::fs::canonicalize(p)?;
+	let s = c.to_string_lossy();
+	Ok(match s.strip_prefix(r"\\?\") {
+		Some(rest) if rest.starts_with(r"UNC\") => PathBuf::from(format!(r"\\{}", &rest[4..])),
+		Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+		_ => c,
+	})
+}
+
+/// Free disk for this user on the volume holding `p` (NTFS has no fixed inode count: `inodes` is 0).
+pub fn disk_space(p: &Path) -> Option<super::DiskSpace> {
+	let disks = sysinfo::Disks::new_with_refreshed_list();
+	disks
+		.list()
+		.iter()
+		.filter(|d| p.starts_with(d.mount_point()))
+		.max_by_key(|d| d.mount_point().as_os_str().len())
+		.map(|d| super::DiskSpace {
+			free: d.available_space(),
+			inodes: 0,
+			inodes_free: 0,
+		})
+}
+
+/// Names Windows keeps for devices, whatever extension follows (`NUL.txt` is `NUL`).
+const RESERVED: &[&str] = &[
+	"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+	"COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+	"LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Whether one part of a path from another node can be written here as it is. Refused: characters Windows does
+/// not allow or reads specially (`:` opens an alternate data stream, `\` is a separator), device names, a trailing
+/// dot or space (Windows drops them, so `.git.` would be `.git`), and 8.3 short names (`GIT~1` can be `.git`).
+pub fn safe_part(part: &str) -> bool {
+	let stem = part
+		.split('.')
+		.next()
+		.unwrap_or("")
+		.trim_end_matches(' ')
+		.to_uppercase();
+	let short = part
+		.char_indices()
+		.any(|(i, c)| c == '~' && part[i + 1..].starts_with(|d: char| d.is_ascii_digit()));
+	!part.is_empty()
+		&& !part.ends_with(['.', ' '])
+		&& !part
+			.chars()
+			.any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
+		&& !RESERVED.contains(&stem.as_str())
+		&& !short
+}
+
+/// The user's home folder: `%USERPROFILE%`, else `$HOME` (set by Git for Windows' shells).
+pub fn home_dir() -> Option<PathBuf> {
+	["USERPROFILE", "HOME"]
+		.iter()
+		.find_map(|k| std::env::var_os(k).filter(|h| !h.is_empty()))
+		.map(PathBuf::from)
+}
+
+/// `(config, state, cache)` folders: `%APPDATA%\shared-compute` (roams with the profile), and `state` and `cache`
+/// in `%LOCALAPPDATA%\shared-compute` (this machine only).
+pub(crate) fn default_dirs(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
+	let var = |k: &str, def: &str| {
+		std::env::var_os(k)
+			.filter(|v| !v.is_empty())
+			.map_or_else(|| home.join(def), PathBuf::from)
+			.join("shared-compute")
+	};
+	let local = var("LOCALAPPDATA", r"AppData\Local");
+	(
+		var("APPDATA", r"AppData\Roaming"),
+		local.join("state"),
+		local.join("cache"),
+	)
+}
+
+/// `[presence] source` when the config names none: idle time needs the Win32 API, which this code does not call.
+pub const PRESENCE_SOURCE: &str = "none";
+
+/// The computer name.
+pub fn hostname() -> String {
+	std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// A program's name without `.exe` (or another executable suffix), lowercased: Windows names ignore case.
+pub(crate) fn strip_exe(name: &str) -> String {
+	let lower = name.to_lowercase();
+	EXE_SUFFIXES
+		.iter()
+		.find_map(|s| lower.strip_suffix(s))
+		.map_or_else(|| lower.clone(), str::to_string)
+}
+
+/// The names `which` tries for `name`: itself when it already ends in an executable suffix, else with each one.
+pub(crate) fn exe_candidates(name: &str) -> Vec<String> {
+	if strip_exe(name) != name.to_lowercase() {
+		return vec![name.to_string()];
+	}
+	EXE_SUFFIXES.iter().map(|s| format!("{name}{s}")).collect()
+}
+
+/// `cmd /D /S /C "TEXT"`: how configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) run.
+/// The text goes to `cmd` exactly as written (`/S` strips only the outer quotes); `sh` is for Unix.
+pub fn shell(_sh: &Path, text: &str) -> std::process::Command {
+	let mut c = std::process::Command::new("cmd");
+	c.raw_arg(format!("/D /S /C \"{text}\""));
+	c
+}
+
+/// Start the command in a new process group with no console window of its own.
+pub fn own_group(c: &mut std::process::Command) -> &mut std::process::Command {
+	c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+}
+
+/// Start the daemon so that it outlives whatever started it: a new process group, no window, and out of the
+/// starter's job object when that allows it (an ssh session's job kills everything in it when the session ends).
+pub fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+	c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+		.spawn()
+		.or_else(|_| own_group(c).spawn())
+}
+
+/// The daemon's variables a job keeps (with `PATH`, which the daemon builds): on Windows also those without which
+/// programs fail to start or find the user's tools (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...).
+pub const KEEP_ENV: &[&str] = &[
+	"HOME",
+	"LANG",
+	"TERM",
+	"SystemRoot",
+	"SystemDrive",
+	"windir",
+	"ComSpec",
+	"PATHEXT",
+	"TEMP",
+	"TMP",
+	"USERPROFILE",
+	"USERNAME",
+	"USERDOMAIN",
+	"COMPUTERNAME",
+	"HOMEDRIVE",
+	"HOMEPATH",
+	"APPDATA",
+	"LOCALAPPDATA",
+	"ProgramData",
+	"ProgramFiles",
+	"ProgramFiles(x86)",
+	"ProgramW6432",
+	"CommonProgramFiles",
+	"CommonProgramFiles(x86)",
+	"CommonProgramW6432",
+	"NUMBER_OF_PROCESSORS",
+	"PROCESSOR_ARCHITECTURE",
+	"PROCESSOR_IDENTIFIER",
+	"OS",
+	"PSModulePath",
+	"CARGO_HOME",
+	"RUSTUP_HOME",
+];
+
+/// Never: Windows ends processes with an exit code.
+pub fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
+	None
+}
+
+/// Kill process `pid` and every process it started (`taskkill /T /F`). Children whose parent already ended are
+/// not found this way.
+pub fn kill_tree(pid: u32) {
+	let _ = std::process::Command::new("taskkill")
+		.args(["/T", "/F", "/PID", &pid.to_string()])
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.creation_flags(CREATE_NO_WINDOW)
+		.status();
+}
+
+/// Whether a process with this id exists.
+pub fn pid_alive(pid: u32) -> bool {
+	let mut s = sysinfo::System::new();
+	let p = sysinfo::Pid::from_u32(pid);
+	s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), false);
+	s.process(p).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn exe_names() {
+		assert_eq!(strip_exe("Claude.EXE"), "claude");
+		assert_eq!(strip_exe("npm.cmd"), "npm");
+		assert_eq!(strip_exe("node"), "node");
+		assert_eq!(exe_candidates("cargo")[0], "cargo.exe");
+		assert_eq!(exe_candidates("cargo.exe"), ["cargo.exe"]);
+	}
+
+	#[test]
+	fn links_are_refused() {
+		let d = tempfile::tempdir().unwrap();
+		let f = d.path().join("f");
+		std::fs::write(&f, "x").unwrap();
+		assert!(check_owned(&f, None).is_ok());
+		let opened = no_follow(OpenOptions::new().read(true)).open(&f).unwrap();
+		assert!(refuse_link(opened).is_ok());
+		// Making a symlink needs developer mode or a privilege; check refusal where it is allowed.
+		let l = d.path().join("l");
+		if std::os::windows::fs::symlink_file(&f, &l).is_ok() {
+			assert!(check_owned(&l, None).is_err());
+			let opened = no_follow(OpenOptions::new().read(true)).open(&l).unwrap();
+			assert!(refuse_link(opened).is_err());
+		}
+	}
+
+	#[test]
+	fn unsafe_parts_are_refused() {
+		for ok in ["a", "a.txt", ".cargo", "x..y", "con.d", "comet", "file-1.txt", "~x"] {
+			assert!(safe_part(ok), "{ok}");
+		}
+		for bad in [
+			"", "a:b", "a\\b", "NUL", "nul.txt", "CON ", "Com1.log", "x.", "x ", "GIT~1", "progra~2", "a|b", "a\u{1}",
+		] {
+			assert!(!safe_part(bad), "{bad:?}");
+		}
+	}
+
+	#[test]
+	fn shell_runs_text_as_written() {
+		let out = shell(Path::new("sh"), "echo \"a  b\"& echo c").output().unwrap();
+		let text = String::from_utf8_lossy(&out.stdout);
+		assert!(text.contains("\"a  b\""), "{text}");
+		assert!(text.contains('c'), "{text}");
+	}
+}

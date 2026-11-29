@@ -23,23 +23,15 @@ pub struct Paths {
 }
 
 impl Paths {
-	/// From `SHARED_COMPUTE_HOME` (all three folders inside it), else the XDG variables, else `~/.config`,
-	/// `~/.local/state`, `~/.cache`, each with a `shared-compute` subfolder.
+	/// From `SHARED_COMPUTE_HOME` (all three folders inside it), else on Unix the XDG variables, else `~/.config`,
+	/// `~/.local/state`, `~/.cache`, each with a `shared-compute` subfolder; on Windows `%APPDATA%\shared-compute`
+	/// and `%LOCALAPPDATA%\shared-compute\{state,cache}`.
 	pub fn resolve() -> Result<Self> {
 		if let Some(h) = std::env::var_os("SHARED_COMPUTE_HOME").filter(|h| !h.is_empty()) {
 			return Ok(Self::from_home(Path::new(&h)));
 		}
-		let home = home_dir()?;
-		let xdg = |var: &str, def: &str| {
-			std::env::var_os(var)
-				.filter(|v| !v.is_empty())
-				.map_or_else(|| home.join(def), PathBuf::from)
-		};
-		Ok(Self::with_sockets(
-			xdg("XDG_CONFIG_HOME", ".config").join("shared-compute"),
-			xdg("XDG_STATE_HOME", ".local/state").join("shared-compute"),
-			xdg("XDG_CACHE_HOME", ".cache").join("shared-compute"),
-		))
+		let (config, state, cache) = os::default_dirs(&home_dir()?);
+		Ok(Self::with_sockets(config, state, cache))
 	}
 
 	/// All three folders under one directory (tests, several nodes on one machine).
@@ -139,36 +131,14 @@ impl Paths {
 	}
 }
 
-/// The user's home folder.
+/// The user's home folder (`$HOME`; on Windows `%USERPROFILE%`).
 pub fn home_dir() -> Result<PathBuf> {
-	std::env::var_os("HOME")
-		.filter(|h| !h.is_empty())
-		.map(PathBuf::from)
-		.ok_or_else(|| anyhow!("HOME is not set"))
+	os::home_dir().ok_or_else(|| anyhow!("HOME is not set"))
 }
 
-/// Refuse `p` unless user `uid` (default: this process's) owns it, it is not a symlink, and, for a folder, nobody
-/// else may write in it: a socket, or a socket folder, someone else controls could stand in for the daemon.
-pub fn check_owned(p: &Path, uid: Option<u32>) -> Result<()> {
-	use std::os::unix::fs::MetadataExt;
-	let m = std::fs::symlink_metadata(p).with_context(|| format!("reading {}", p.display()))?;
-	let me = uid.unwrap_or_else(|| rustix::process::geteuid().as_raw());
-	if m.file_type().is_symlink() {
-		bail!("{} is a symlink", p.display())
-	}
-	if m.uid() != me {
-		bail!("{} belongs to uid {}, not to this user ({me})", p.display(), m.uid())
-	}
-	if m.is_dir() && m.mode() & 0o022 != 0 {
-		bail!("{} is writable by other users", p.display())
-	}
-	Ok(())
-}
+pub mod os;
 
-fn set_mode(p: &Path, mode: u32) -> Result<()> {
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).with_context(|| format!("chmod {}", p.display()))
-}
+pub use os::{check_owned, set_mode};
 
 /// One node's whole config.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -290,6 +260,23 @@ pub struct JobsConfig {
 	pub workspace_max_gb: u64,
 	/// Which jobs run in a sandbox (`[sandbox]` says how).
 	pub sandbox: SandboxMode,
+	/// What runs a job's shell text on Windows (`cmd` for `auto`); on Unix it is always `sh`.
+	pub shell: JobShell,
+}
+
+/// `[jobs] shell`: the shell for jobs given as text (`run -- "a && b"`, MCP `shell`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobShell {
+	/// `sh` on Unix, `cmd` on Windows.
+	#[default]
+	Auto,
+	/// A POSIX `sh` (on Windows the one from Git for Windows).
+	Sh,
+	/// `cmd /D /S /C`.
+	Cmd,
+	/// `powershell -NoProfile -NonInteractive -Command`.
+	Powershell,
 }
 
 impl Default for JobsConfig {
@@ -312,6 +299,7 @@ impl Default for JobsConfig {
 			.to_vec(),
 			workspace_max_gb: 50,
 			sandbox: SandboxMode::Group,
+			shell: JobShell::Auto,
 		}
 	}
 }
@@ -473,7 +461,9 @@ impl Default for GroupConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresenceConfig {
-	/// `x11` (idle time and focused window from the X server), `command` (`idle_command` prints idle ms), `none`.
+	/// `x11` (idle time and focused window from the X server; the default on Linux), `ioreg` (idle time from
+	/// macOS's `ioreg`; the default there), `command` (`idle_command` prints idle ms), `none` (the default on
+	/// Windows).
 	pub source: String,
 	/// Prints milliseconds since the last input (with `source = "command"`).
 	pub idle_command: String,
@@ -488,7 +478,7 @@ pub struct PresenceConfig {
 impl Default for PresenceConfig {
 	fn default() -> Self {
 		Self {
-			source: "x11".into(),
+			source: os::PRESENCE_SOURCE.into(),
 			idle_command: String::new(),
 			active_s: 300,
 			remote_clients: vec![],
@@ -856,7 +846,7 @@ pub fn is_name(s: &str) -> bool {
 pub fn default_node_name() -> String {
 	let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
 		.or_else(|_| std::fs::read_to_string("/etc/hostname"))
-		.unwrap_or_else(|_| "node".into());
+		.unwrap_or_else(|_| os::hostname());
 	let mut out = String::new();
 	for c in raw.trim().to_lowercase().chars() {
 		if c.is_ascii_alphanumeric() {
@@ -966,6 +956,7 @@ mod tests {
 		assert_eq!(Config::load(&p).unwrap().daemon.socket_dir, short.display().to_string());
 	}
 
+	#[cfg(unix)]
 	#[test]
 	fn folders_are_private_and_owned() {
 		use std::os::unix::fs::PermissionsExt;

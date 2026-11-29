@@ -1,0 +1,143 @@
+//! What differs between operating systems, behind one set of functions: file modes and ownership, opening files
+//! without following links, free disk, finding programs, the shell for configured commands, process groups and
+//! killing a whole tree of processes. One module per OS family; nothing outside this folder needs a `cfg` for these.
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod imp;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod imp;
+
+pub use imp::*;
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+/// Whether this OS's usual file systems ignore case in names (`.GIT` is `.git`).
+pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether a path part names `name` on this OS's file systems.
+pub fn name_is(part: &str, name: &str) -> bool {
+	if CASE_INSENSITIVE {
+		part.eq_ignore_ascii_case(name)
+	} else {
+		part == name
+	}
+}
+
+/// Open a file for reading without following a link in its last part.
+pub fn open_nofollow(p: &Path) -> std::io::Result<std::fs::File> {
+	refuse_link(no_follow(std::fs::OpenOptions::new().read(true)).open(p)?)
+}
+
+/// Room on one file system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskSpace {
+	/// Bytes this user may still write.
+	pub free: u64,
+	/// Inodes in all (0 when the file system has no fixed number).
+	pub inodes: u64,
+	/// Inodes this user may still take.
+	pub inodes_free: u64,
+}
+
+/// Available memory in MB: `/proc/meminfo` on Linux and Android, the OS's counters on macOS and Windows.
+pub fn mem_avail_mb() -> Option<u64> {
+	#[cfg(any(target_os = "macos", windows))]
+	{
+		let mut s = sysinfo::System::new();
+		s.refresh_memory();
+		Some(s.available_memory() >> 20)
+	}
+	#[cfg(not(any(target_os = "macos", windows)))]
+	{
+		let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+		let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+		Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+	}
+}
+
+/// Free bytes for this user on the file system holding `p`.
+pub fn free_disk(p: &Path) -> Option<u64> {
+	disk_space(p).map(|s| s.free)
+}
+
+/// The separator between folders in `PATH`.
+pub const PATH_SEP: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// The folders of a `PATH` value, empty ones left out.
+pub fn split_path(path_env: &str) -> impl Iterator<Item = PathBuf> + '_ {
+	std::env::split_paths(OsStr::new(path_env)).filter(|d| !d.as_os_str().is_empty())
+}
+
+/// An executable named `name` in one of `path_env`'s folders (on Windows `name.exe`, `.com`, `.cmd` or `.bat`).
+/// A name with a path separator is never looked up.
+pub fn which(name: &str, path_env: &str) -> Option<PathBuf> {
+	if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+		return None;
+	}
+	let names = exe_candidates(name);
+	split_path(path_env).find_map(|d| {
+		names
+			.iter()
+			.map(|n| d.join(n))
+			.find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && executable(&m)))
+	})
+}
+
+/// The last part of a path written with `/` or (on Windows) `\`, without an executable suffix, lowercased on
+/// Windows: what a process is called (`/usr/bin/node` and `C:\nodejs\node.exe` are both `node`).
+pub fn program_name(s: &str) -> String {
+	let base = s.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap_or(s);
+	strip_exe(base)
+}
+
+/// `path` with the parts of `rel` (always `/`-separated, as on the wire) joined one by one, so the result uses this
+/// OS's separators.
+pub fn join_rel(root: &Path, rel: &str) -> PathBuf {
+	let mut p = root.to_path_buf();
+	p.extend(rel.split('/').filter(|c| !c.is_empty()));
+	p
+}
+
+/// A path relative to some root, written with `/` whatever this OS uses; `None` when a part is not UTF-8.
+pub fn rel_string(rel: &Path) -> Option<String> {
+	let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+	Some(parts?.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn rel_paths_use_slashes_on_the_wire() {
+		let root = Path::new("root");
+		let p = join_rel(root, "a/b/c.txt");
+		assert_eq!(p, root.join("a").join("b").join("c.txt"));
+		assert_eq!(rel_string(p.strip_prefix(root).unwrap()).as_deref(), Some("a/b/c.txt"));
+	}
+
+	#[test]
+	fn program_names() {
+		assert_eq!(program_name("/usr/bin/node"), "node");
+		assert_eq!(program_name("claude"), "claude");
+		if cfg!(windows) {
+			assert_eq!(program_name(r"C:\Program Files\nodejs\Node.EXE"), "node");
+		}
+	}
+
+	#[test]
+	fn which_finds_executables_on_the_path() {
+		let d = tempfile::tempdir().unwrap();
+		let name = if cfg!(windows) { "tool.exe" } else { "tool" };
+		let f = d.path().join(name);
+		std::fs::write(&f, "").unwrap();
+		set_mode(&f, 0o755).unwrap();
+		let path = format!("{}{PATH_SEP}{}", d.path().join("missing").display(), d.path().display());
+		assert_eq!(which("tool", &path), Some(f));
+		assert_eq!(which("absent", &path), None);
+		assert_eq!(which("a/tool", &path), None);
+	}
+}
