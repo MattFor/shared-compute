@@ -241,7 +241,7 @@ to use the mesh. Details: [docs/agents.md](docs/agents.md).
 - **Jobs on Windows** run shell text with `cmd` unless `[jobs] shell` says `powershell` or `sh` (Git for Windows), and
   a job's whole process tree is killed with `taskkill`. There is no `nice`, CPU pinning or sandbox; symlinks in a
   workspace are skipped, and paths Windows cannot hold as written (`:`, device names such as `NUL`, trailing dots)
-  are refused.
+  are refused. Files sent from a Windows machine have no exec bits on a Unix one: run scripts there as `sh script`.
 - **Sandboxed jobs** need bubblewrap or podman on Linux. A macOS or Windows node runs no sandboxed jobs, so group
   peers' jobs go to Linux nodes or are refused.
 - **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery

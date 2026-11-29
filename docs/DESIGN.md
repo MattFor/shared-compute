@@ -712,7 +712,7 @@ these differences (all inside the per-OS modules):
 |---|---|---|---|
 | local API, `link.sock` | unix sockets | unix sockets | named pipes (see Local API) |
 | folders | XDG | XDG | `%APPDATA%`, `%LOCALAPPDATA%` |
-| file modes | kept and sent | kept and sent | none: a file the origin sent keeps its mode, new ones are `0o644` |
+| file modes | kept and sent | kept and sent | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
 | links | recreated, never followed | same | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened |
 | path parts refused from the wire | `.`, `..`, `.git`, empty | also `.GIT` and other cases | also `:`, `\`, device names, trailing dot or space, 8.3 short names |
 | configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c` | `sh -c` | `cmd /D /S /C`, the text passed as written |
