@@ -223,8 +223,10 @@ What a group peer can never learn or do through this node:
   inviter, made with `message` and `introduce` only), so an inviter cannot put itself into a group the joiner
   already has, nor bridge two teams there.
 
-What it still sees: this node's name, key, capabilities, load and hostname, and this node's own chat broadcasts. Leave a
-group (`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
+What it still sees: this node's name, key, capabilities, load, hostname and kind of uplink (not the interface's
+name), and this node's own chat broadcasts: by design, `send all` from this node reaches every group it is in as
+well as its own mesh, so address the owner's machines by name when a group must not read along. Leave a group
+(`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
 received files as for any revoked node.
 
 The listener:

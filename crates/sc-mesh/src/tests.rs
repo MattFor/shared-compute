@@ -1296,6 +1296,11 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 			focus: Some("terminal".into()),
 			..Default::default()
 		},
+		net: sc_proto::NetInfo {
+			uplink: "wifi".into(),
+			iface: "wlp3s0".into(),
+			metered: false,
+		},
 		..Default::default()
 	});
 	p.local.send_replace(NodeInfo {
@@ -1388,6 +1393,11 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 		.map(|s| from_cbor(&s.body).unwrap())
 		.expect("o's heartbeat");
 	assert_eq!((hb.links, hb.presence), (vec!["aaa".to_string()], Presence::default()));
+	assert_eq!(
+		(hb.net.uplink.as_str(), hb.net.iface.as_str()),
+		("wifi", ""),
+		"no interface name for a group"
+	);
 
 	// p hears o's own view: no group peer in it, and nothing from the group.
 	until("p sees o's newest info", || {

@@ -377,12 +377,14 @@ impl State {
 		v
 	}
 
-	/// This node's `Heartbeat` as nodes of `scope` see it: links of that scope only, and no presence for a group.
+	/// This node's `Heartbeat` as nodes of `scope` see it: links of that scope only, and for a group no presence
+	/// and no interface name.
 	fn scoped_heartbeat(&self, hb: &Heartbeat, scope: Option<&str>) -> Heartbeat {
 		let mut v = hb.clone();
 		v.links.retain(|n| self.scope_of(n) == scope);
 		if scope.is_some() {
 			v.presence = Presence::default();
+			v.net.iface.clear();
 		}
 		v
 	}
