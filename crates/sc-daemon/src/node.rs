@@ -121,9 +121,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn pid_alive(pid: u32) -> bool {
-	std::path::Path::new(&format!("/proc/{pid}")).exists()
-}
+use sc_config::os::pid_alive;
 
 fn addr_of(s: &SessionInfo) -> SessionAddr {
 	SessionAddr {

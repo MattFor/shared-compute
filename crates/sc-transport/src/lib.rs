@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+pub mod local;
+
 /// Read half of a connection.
 pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 /// Write half of a connection.
@@ -119,8 +121,8 @@ pub async fn dial(spec: &DialSpec, vars: &[(&str, &str)]) -> Result<Conn, DialEr
 		}
 		DialSpec::Unix(t) => {
 			let path = sc_config::expand_home(&sc_config::fill(t.trim(), vars));
-			let s = connect(&path.display().to_string(), tokio::net::UnixStream::connect(&path)).await?;
-			let (r, w) = s.into_split();
+			let s = connect(&path.display().to_string(), local::connect(&path)).await?;
+			let (r, w) = local::split(s);
 			Ok(from_halves(Box::new(r), Box::new(w), &format!("unix {peer}")))
 		}
 	}
@@ -263,6 +265,7 @@ mod tests {
 	use super::*;
 	use tokio::io::AsyncWriteExt;
 
+	#[cfg(unix)]
 	async fn diagnose(script: &str) -> Option<DialError> {
 		let spec = DialSpec::Exec(format!("sh -c {}", shlex::try_quote(script).unwrap()));
 		let mut c = dial(&spec, &[("peer", "x")]).await.unwrap();
@@ -271,6 +274,7 @@ mod tests {
 		c.diagnose().await
 	}
 
+	#[cfg(unix)]
 	#[tokio::test]
 	async fn diagnose_judges_exit_and_stderr() {
 		let auth = diagnose(r#"echo "user@host: Permission denied (publickey)." >&2; exit 255"#).await;
@@ -294,6 +298,7 @@ mod tests {
 		assert!(diagnose("exit 0").await.is_none());
 	}
 
+	#[cfg(unix)]
 	#[tokio::test]
 	async fn stderr_tail_is_bounded() {
 		let mut c = dial(
@@ -311,6 +316,7 @@ mod tests {
 		assert_eq!(t.last().unwrap().len(), STDERR_LINE_MAX);
 	}
 
+	#[cfg(unix)]
 	#[tokio::test]
 	async fn exec_dial_is_a_stream_and_args_keep_spaces() {
 		let Conn {
@@ -353,13 +359,30 @@ mod tests {
 		let sock = d.path().join("s.sock");
 		let e = dial(&DialSpec::Unix(sock.display().to_string()), &[]).await.err();
 		assert!(matches!(e, Some(DialError::Unreachable(_))), "{e:?}");
-		let l = tokio::net::UnixListener::bind(&sock).unwrap();
+		let mut l = local::Listener::bind(&sock).unwrap();
 		let mut c = dial(&DialSpec::Unix(sock.display().to_string()), &[]).await.unwrap();
-		let (mut s, _) = l.accept().await.unwrap();
+		let mut s = l.accept().await.unwrap();
 		c.writer.write_all(b"x").await.unwrap();
 		let mut b = [0u8; 1];
 		s.read_exact(&mut b).await.unwrap();
 		assert_eq!(&b, b"x");
+	}
+
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn exec_dial_on_windows() {
+		let mut c = dial(&DialSpec::Exec("cmd /D /C echo {peer}".into()), &[("peer", "x")])
+			.await
+			.unwrap();
+		let mut got = String::new();
+		c.reader.read_to_string(&mut got).await.unwrap();
+		assert_eq!(got.trim(), "x");
+		assert!(c.diagnose().await.is_none());
+		let spec = DialSpec::Exec("cmd /D /C \"echo Permission denied (publickey).1>&2& exit 255\"".into());
+		let mut c = dial(&spec, &[]).await.unwrap();
+		let _ = c.reader.read_to_end(&mut Vec::new()).await;
+		let e = c.diagnose().await;
+		assert!(matches!(&e, Some(DialError::Auth(_))), "{e:?}");
 	}
 
 	#[tokio::test]

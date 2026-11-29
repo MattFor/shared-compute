@@ -398,12 +398,12 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 	match std::fs::read_to_string(&idf) {
 		Ok(seed) => match sc_proto::Identity::from_seed_hex("doctor", &seed) {
 			Ok(id) => {
-				use std::os::unix::fs::PermissionsExt;
 				let mode = std::fs::metadata(&idf)
-					.map(|m| m.permissions().mode() & 0o777)
+					.map(|m| sc_config::os::mode_of(&m) & 0o777)
 					.unwrap_or(0);
 				let detail = format!("{} {}", idf.display(), id.public());
-				if mode & 0o077 == 0 {
+				// Windows has no modes: the profile folder's ACL keeps the file private.
+				if !cfg!(unix) || mode & 0o077 == 0 {
 					line(true, "identity", detail);
 				} else {
 					line(

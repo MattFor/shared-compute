@@ -4,14 +4,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::Paths;
 use sc_proto::api::{ApiRequest, ApiResponse};
+use sc_transport::local::{self, ClientStream};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 /// One connection to the local daemon.
 pub struct Client {
-	stream: BufReader<UnixStream>,
+	stream: BufReader<ClientStream>,
 	/// The current stream has ended (or none was started).
 	ended: bool,
 }
@@ -24,7 +24,7 @@ impl Client {
 		if std::fs::symlink_metadata(&sock).is_ok() {
 			sc_config::check_owned(&sock, None).context("refusing the daemon socket")?;
 		}
-		let first = match UnixStream::connect(&sock).await {
+		let first = match local::connect(&sock).await {
 			Ok(s) => return Ok(Self::new(s)),
 			Err(e) => e,
 		};
@@ -39,7 +39,7 @@ impl Client {
 		spawn_daemon(paths)?;
 		let deadline = Instant::now() + wait;
 		loop {
-			match UnixStream::connect(&sock).await {
+			match local::connect(&sock).await {
 				Ok(s) => return Ok(Self::new(s)),
 				Err(e) if Instant::now() >= deadline => return Err(not_running(paths, e)),
 				Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -47,7 +47,7 @@ impl Client {
 		}
 	}
 
-	fn new(s: UnixStream) -> Self {
+	fn new(s: ClientStream) -> Self {
 		Self {
 			stream: BufReader::new(s),
 			ended: true,
@@ -105,7 +105,7 @@ impl Client {
 	}
 
 	/// Send `AttachLink` and, after `Ok`, return the raw socket for mesh frames.
-	pub async fn into_link(mut self, claimed: &str) -> Result<UnixStream> {
+	pub async fn into_link(mut self, claimed: &str) -> Result<ClientStream> {
 		if !self.stream.buffer().is_empty() {
 			bail!("unread answers are pending on this connection")
 		}
@@ -147,7 +147,6 @@ fn not_running(paths: &Paths, e: std::io::Error) -> anyhow::Error {
 
 /// Start the daemon detached with `daemon.spawn` (or this executable's `daemon --detach`).
 pub fn spawn_daemon(paths: &Paths) -> Result<()> {
-	use std::os::unix::process::CommandExt;
 	paths.ensure()?;
 	// No config yet means the default; a broken one is the daemon's to report.
 	let spawn = sc_config::Config::load(paths)
@@ -159,22 +158,15 @@ pub fn spawn_daemon(paths: &Paths) -> Result<()> {
 		c.args(["daemon", "--detach"]);
 		c
 	} else {
-		let mut c = std::process::Command::new("sh");
-		c.args(["-c", &spawn]);
-		c
+		sc_config::os::shell(std::path::Path::new("sh"), &spawn)
 	};
 	let log = std::fs::OpenOptions::new()
 		.create(true)
 		.append(true)
 		.open(paths.log())
 		.with_context(|| format!("opening {}", paths.log().display()))?;
-	let mut child = cmd
-		.stdin(Stdio::null())
-		.stdout(log.try_clone()?)
-		.stderr(log)
-		.process_group(0)
-		.spawn()
-		.context("starting the daemon")?;
+	cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+	let mut child = sc_config::os::spawn_detached(&mut cmd).context("starting the daemon")?;
 	// `daemon --detach` returns once the daemon answers; reap it so no zombie is left behind.
 	std::thread::spawn(move || child.wait());
 	Ok(())
@@ -183,17 +175,16 @@ pub fn spawn_daemon(paths: &Paths) -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use tokio::net::UnixListener;
 
 	#[tokio::test]
 	async fn requests_streams_and_links() {
 		let d = tempfile::tempdir().unwrap();
 		let paths = Paths::from_home(d.path());
 		paths.ensure().unwrap();
-		let l = UnixListener::bind(paths.socket()).unwrap();
+		let mut l = local::Listener::bind(&paths.socket()).unwrap();
 		tokio::spawn(async move {
-			let (s, _) = l.accept().await.unwrap();
-			let (r, mut w) = s.into_split();
+			let s = l.accept().await.unwrap();
+			let (r, mut w) = local::split(s);
 			let mut r = BufReader::new(r);
 			let mut line = String::new();
 			r.read_line(&mut line).await.unwrap();

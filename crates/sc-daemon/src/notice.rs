@@ -233,14 +233,13 @@ fn may_fallback(cfg: &sc_config::Config, from: &str) -> bool {
 }
 
 async fn run_command(cmd: String, env: Vec<(String, String)>) {
-	let child = tokio::process::Command::new("sh")
-		.arg("-c")
-		.arg(&cmd)
+	let mut c = sc_config::os::shell(std::path::Path::new("sh"), &cmd);
+	sc_config::os::own_group(&mut c);
+	let child = tokio::process::Command::from(c)
 		.envs(env)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
-		.process_group(0)
 		.kill_on_drop(true)
 		.spawn();
 	let mut child = match child {
@@ -255,8 +254,8 @@ async fn run_command(cmd: String, env: Vec<(String, String)>) {
 				"the notify command ran over {} s and was killed",
 				COMMAND_LIMIT.as_secs()
 			);
-			if let Some(pid) = child.id().and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
-				let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+			if let Some(pid) = child.id() {
+				sc_config::os::kill_tree(pid);
 			}
 			let _ = child.wait().await;
 		}

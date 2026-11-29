@@ -26,13 +26,13 @@ use sc_proto::codec::to_cbor;
 use sc_proto::{Dest, JobFrame, JobId, JobMsg, kind};
 use sc_stash::Stash;
 use sc_store::Store;
+use sc_transport::local;
 use sc_tunnel::Tunnels;
 use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -41,6 +41,7 @@ mod api;
 mod mdns;
 mod node;
 mod notice;
+mod signal;
 mod team;
 
 pub use mdns::find_invite;
@@ -114,17 +115,9 @@ fn load_config(paths: &Paths) -> Result<Config> {
 	Config::load(paths)
 }
 
-/// Listen on a socket that is private from birth: made under umask 077, never reachable by another user before a
-/// chmod. The umask is the whole process's, so it is put back at once (job children must not inherit it).
-fn bind(p: &Path) -> Result<UnixListener> {
-	use std::os::unix::fs::PermissionsExt;
-	let _ = std::fs::remove_file(p);
-	let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-	let l = UnixListener::bind(p);
-	rustix::process::umask(old);
-	let l = l.with_context(|| format!("listening on {}", p.display()))?;
-	std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
-	Ok(l)
+/// Listen on a local endpoint that is private from birth (see `sc_transport::local`).
+fn bind(p: &Path) -> Result<local::Listener> {
+	local::Listener::bind(p).with_context(|| format!("listening on {}", p.display()))
 }
 
 fn rotate_log(log: &Path) {
@@ -156,23 +149,21 @@ fn init_logging(paths: &Paths, cfg: &Config) {
 
 /// Start `<this executable> daemon --foreground` in its own process group and wait until its socket answers.
 async fn spawn_detached(paths: &Paths) -> Result<()> {
-	use std::os::unix::process::CommandExt;
 	rotate_log(&paths.log());
 	let log = open_log(paths)?;
 	let mut cmd = std::process::Command::new(std::env::current_exe().context("finding this executable")?);
 	cmd.args(["daemon", "--foreground"])
 		.stdin(Stdio::null())
 		.stdout(log.try_clone()?)
-		.stderr(log)
-		.process_group(0);
+		.stderr(log);
 	// Folders given as one home (tests, extra nodes) must reach the child even when the variable did not.
 	if let Some(home) = paths.config_dir.parent().filter(|h| Paths::from_home(h) == *paths) {
 		cmd.env("SHARED_COMPUTE_HOME", home);
 	}
-	cmd.spawn().context("starting the daemon")?;
+	sc_config::os::spawn_detached(&mut cmd).context("starting the daemon")?;
 	let deadline = Instant::now() + DETACH_WAIT;
 	while Instant::now() < deadline {
-		if UnixStream::connect(paths.socket()).await.is_ok() {
+		if local::connect(&paths.socket()).await.is_ok() {
 			return Ok(());
 		}
 		tokio::time::sleep(Duration::from_millis(50)).await;
@@ -188,8 +179,8 @@ async fn serve(
 	paths: Paths,
 	cfg: Config,
 	identity: Arc<sc_proto::Identity>,
-	api: UnixListener,
-	links: UnixListener,
+	api: local::Listener,
+	links: local::Listener,
 	tcp: Vec<tokio::net::TcpListener>,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
@@ -321,12 +312,9 @@ async fn serve(
 	}
 
 	let mut stop = node.shutdown.subscribe();
-	let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-	let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 	tokio::select! {
 		_ = stop.wait_for(|s| *s) => {}
-		_ = term.recv() => info!("SIGTERM"),
-		_ = int.recv() => info!("SIGINT"),
+		r = signal::stopped()? => info!("{r}"),
 	}
 
 	let jobs: Vec<JobId> = node
@@ -354,11 +342,11 @@ async fn serve(
 	Ok(())
 }
 
-async fn accept_api(node: Arc<Node>, l: UnixListener) {
+async fn accept_api(node: Arc<Node>, mut l: local::Listener) {
 	let mut conns = JoinSet::new();
 	loop {
 		match l.accept().await {
-			Ok((s, _)) => {
+			Ok(s) => {
 				conns.spawn(api::serve(node.clone(), s));
 			}
 			Err(e) => {
@@ -370,11 +358,11 @@ async fn accept_api(node: Arc<Node>, l: UnixListener) {
 	}
 }
 
-async fn accept_links(mesh: Mesh, l: UnixListener) {
+async fn accept_links(mesh: Mesh, mut l: local::Listener) {
 	loop {
 		match l.accept().await {
-			Ok((s, _)) => {
-				let (r, w) = s.into_split();
+			Ok(s) => {
+				let (r, w) = local::split(s);
 				let conn = sc_transport::from_halves(Box::new(r), Box::new(w), "unix link");
 				mesh.accept(conn, String::new());
 			}

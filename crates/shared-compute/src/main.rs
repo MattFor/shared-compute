@@ -816,7 +816,7 @@ async fn stop_daemon(paths: &Paths) -> Result<()> {
 	};
 	let _ = c.request(&ApiRequest::Shutdown).await;
 	for _ in 0..100 {
-		if tokio::net::UnixStream::connect(paths.socket()).await.is_err() {
+		if sc_transport::local::connect(&paths.socket()).await.is_err() {
 			println!("stopped");
 			return Ok(());
 		}
@@ -852,7 +852,7 @@ async fn notify(paths: &Paths, a: NotifyArgs) -> Result<()> {
 async fn link(paths: &Paths, from: &str) -> Result<()> {
 	let c = sc_client::Client::connect(paths, true, sc_mcp::START_WAIT).await?;
 	let sock = c.into_link(from).await?;
-	let (mut r, mut w) = sock.into_split();
+	let (mut r, mut w) = sc_transport::local::split(sock);
 	let up = async {
 		let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
 	};

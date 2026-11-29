@@ -6,12 +6,11 @@ use sc_proto::api::{ApiRequest, ApiResponse, Attachment, JobEvent, JobSummary, R
 use sc_proto::codec::to_cbor;
 use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, kind, now_ms};
 use sc_store::JobRecord;
+use sc_transport::local::{self, ServerRead, ServerStream, ServerWrite as OwnedWriteHalf};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 /// Longest request line.
@@ -19,7 +18,7 @@ const MAX_LINE: usize = 1 << 20;
 /// Longest `Inbox { wait_s }`.
 const MAX_WAIT_S: u64 = 3600;
 
-type Reader = BufReader<OwnedReadHalf>;
+type Reader = BufReader<ServerRead>;
 
 async fn send(w: &mut OwnedWriteHalf, r: &ApiResponse) -> std::io::Result<()> {
 	let mut b = serde_json::to_vec(r)?;
@@ -45,8 +44,8 @@ async fn closed<R: AsyncBufRead + Unpin>(r: &mut R) {
 }
 
 /// Serve one connection until the client closes it (or it becomes a mesh link).
-pub(crate) async fn serve(node: Arc<Node>, stream: UnixStream) {
-	let (r, mut w) = stream.into_split();
+pub(crate) async fn serve(node: Arc<Node>, stream: ServerStream) {
+	let (r, mut w) = local::split(stream);
 	let mut r = BufReader::new(r);
 	loop {
 		let mut line = Vec::new();

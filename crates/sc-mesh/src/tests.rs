@@ -648,14 +648,14 @@ async fn an_unknown_key_is_retried_and_a_contradicting_one_stops_the_dialer() {
 	let b = start(&ib, cfg(&ib, vec![]));
 	let mut pa = peer(&ib, &[Permission::Message]);
 	pa.dial = Some(DialSpec::Unix(sock.display().to_string()));
-	let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+	let mut listener = sc_transport::local::Listener::bind(&sock).unwrap();
 	let a = start(&ia, cfg(&ia, vec![pa]));
 	let count = Arc::new(AtomicU64::new(0));
 	let (bm, n) = (b.mesh.clone(), count.clone());
 	tokio::spawn(async move {
-		while let Ok((s, _)) = listener.accept().await {
+		while let Ok(s) = listener.accept().await {
 			n.fetch_add(1, Ordering::Relaxed);
-			let (r, w) = s.into_split();
+			let (r, w) = sc_transport::local::split(s);
 			bm.accept(from_halves(Box::new(r), Box::new(w), "accepted"), "a".into());
 		}
 	});
