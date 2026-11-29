@@ -84,15 +84,19 @@ pub fn adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
 	adapters().into_iter().find(|a| a.name() == name)
 }
 
-/// Live sessions of every agent on this machine.
+/// Live sessions of every agent on this machine (one look at the process table for all of them).
 pub fn discover_all(home: &Path) -> Vec<SessionInfo> {
-	adapters().iter().flat_map(|a| a.discover(home)).collect()
+	let table = procs::all();
+	adapters()
+		.iter()
+		.flat_map(|a| discover_in(a.as_ref(), home, &*table))
+		.collect()
 }
 
 /// The session the calling process belongs to: walk up the process tree to the nearest process an adapter
 /// recognises, then ask it for the session.
 pub fn whoami(home: &Path) -> Option<SessionInfo> {
-	whoami_in(&adapters(), home, Path::new(PROC), std::process::id())
+	whoami_in(&adapters(), home, &*procs::some(), std::process::id())
 }
 
 /// The first line of every message shown to an agent.
@@ -124,12 +128,73 @@ pub fn format_message(item: &InboxItem) -> String {
 	)
 }
 
-const PROC: &str = "/proc";
+/// Where processes are read from: `/proc` on Linux (or a fake tree in tests), the OS's process list elsewhere.
+pub(crate) trait Procs {
+	/// Every process id, ascending.
+	fn pids(&self) -> Vec<u32>;
+	/// One process.
+	fn read(&self, pid: u32) -> Option<ProcInfo>;
+	/// `key` from the environment process `pid` started with.
+	fn env_var(&self, pid: u32, key: &str) -> Option<String>;
+}
 
-/// One process, as read from `/proc`.
+/// A proc file system at a path (on macOS and Windows only the tests' fake ones).
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) struct ProcFs<'a>(pub &'a Path);
+
+impl Procs for ProcFs<'_> {
+	fn pids(&self) -> Vec<u32> {
+		pids(self.0)
+	}
+	fn read(&self, pid: u32) -> Option<ProcInfo> {
+		ProcInfo::read(self.0, pid)
+	}
+	fn env_var(&self, pid: u32, key: &str) -> Option<String> {
+		environ_var(self.0, pid, key)
+	}
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod procs {
+	//! Linux and Android: `/proc`.
+	use super::{ProcFs, Procs};
+	use std::path::Path;
+
+	/// The whole process table.
+	pub(crate) fn all() -> Box<dyn Procs> {
+		Box::new(ProcFs(Path::new("/proc")))
+	}
+
+	/// The process table, read one process at a time.
+	pub(crate) fn some() -> Box<dyn Procs> {
+		all()
+	}
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[path = "procs_sysinfo.rs"]
+mod procs;
+
+/// The names a process goes by: its `comm`, the base name of `argv[0]`, and that of the script when `argv[0]` is
+/// an interpreter (`python3 .../vibe-app-server`). On Windows without `.exe` and lowercased.
+fn names_of(comm: Option<String>, argv: &[String]) -> Vec<String> {
+	let base = |s: &str| sc_config::os::program_name(s);
+	let mut names: Vec<String> = comm.into_iter().collect();
+	if let Some(a0) = argv.first().map(|a| base(a)) {
+		let interpreter = a0.starts_with("python") || matches!(a0.as_str(), "node" | "nodejs" | "bun" | "deno");
+		if interpreter && let Some(script) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
+			names.push(base(script));
+		}
+		names.push(a0);
+	}
+	names.retain(|n| !n.is_empty());
+	names
+}
+
+/// One process.
 #[derive(Clone, Debug, Default)]
 pub struct ProcInfo {
-	/// The proc file system it was read from (normally `/proc`).
+	/// The proc file system it was read from (normally `/proc`; empty where the OS has none).
 	pub root: PathBuf,
 	/// Process id.
 	pub pid: u32,
@@ -165,20 +230,10 @@ impl ProcInfo {
 			.filter(|a| !a.is_empty())
 			.map(|a| String::from_utf8_lossy(a).into_owned())
 			.collect();
-		let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
-		let mut names: Vec<String> = std::fs::read_to_string(dir.join("comm"))
+		let comm = std::fs::read_to_string(dir.join("comm"))
 			.ok()
-			.map(|c| c.trim().to_string())
-			.into_iter()
-			.collect();
-		if let Some(a0) = argv.first().map(|a| base(a)) {
-			let interpreter = a0.starts_with("python") || matches!(a0.as_str(), "node" | "nodejs" | "bun" | "deno");
-			if interpreter && let Some(script) = argv.iter().skip(1).find(|a| !a.starts_with('-')) {
-				names.push(base(script));
-			}
-			names.push(a0);
-		}
-		names.retain(|n| !n.is_empty());
+			.map(|c| c.trim().to_string());
+		let names = names_of(comm, &argv);
 		Some(Self {
 			root: root.to_path_buf(),
 			pid,
@@ -201,6 +256,7 @@ fn boot_ms(root: &Path) -> Option<u64> {
 		.map(|s| s * 1000)
 }
 
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn pids(root: &Path) -> Vec<u32> {
 	let mut v: Vec<u32> = std::fs::read_dir(root)
 		.into_iter()
@@ -213,6 +269,7 @@ fn pids(root: &Path) -> Vec<u32> {
 }
 
 /// `key` from the environment process `pid` started with.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 fn environ_var(root: &Path, pid: u32, key: &str) -> Option<String> {
 	let env = std::fs::read(root.join(pid.to_string()).join("environ")).ok()?;
 	env.split(|b| *b == 0).find_map(|e| {
@@ -222,9 +279,9 @@ fn environ_var(root: &Path, pid: u32, key: &str) -> Option<String> {
 }
 
 /// Sessions of the live processes `a` owns; each session id once.
-fn discover_in(a: &dyn AgentAdapter, home: &Path, root: &Path) -> Vec<SessionInfo> {
+fn discover_in(a: &dyn AgentAdapter, home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
 	let mut out: Vec<SessionInfo> = Vec::new();
-	for p in pids(root).into_iter().filter_map(|pid| ProcInfo::read(root, pid)) {
+	for p in procs.pids().into_iter().filter_map(|pid| procs.read(pid)) {
 		if a.owns(&p)
 			&& let Some(s) = a.session_of_proc(&p, home)
 			&& !out.iter().any(|x| x.id == s.id)
@@ -235,17 +292,17 @@ fn discover_in(a: &dyn AgentAdapter, home: &Path, root: &Path) -> Vec<SessionInf
 	out
 }
 
-fn whoami_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, root: &Path, start: u32) -> Option<SessionInfo> {
+fn whoami_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs, start: u32) -> Option<SessionInfo> {
 	let mut child = start;
-	let mut pid = ProcInfo::read(root, start)?.ppid;
+	let mut pid = procs.read(start)?.ppid;
 	for _ in 0..256 {
 		if pid <= 1 {
 			return None;
 		}
-		let p = ProcInfo::read(root, pid)?;
+		let p = procs.read(pid)?;
 		if let Some(a) = adapters.iter().find(|a| a.owns(&p)) {
 			let mut s = a.session_of_proc(&p, home);
-			if let Some(id) = a.session_env().and_then(|k| environ_var(root, child, k))
+			if let Some(id) = a.session_env().and_then(|k| procs.env_var(child, k))
 				&& s.as_ref().is_none_or(|s| s.id != id)
 			{
 				s = Some(SessionInfo {
@@ -399,11 +456,11 @@ impl AgentAdapter for Agent {
 	}
 
 	fn discover(&self, home: &Path) -> Vec<SessionInfo> {
-		discover_in(self, home, Path::new(PROC))
+		discover_in(self, home, &*procs::all())
 	}
 
 	fn session_of(&self, pid: u32, cwd: &Path, home: &Path) -> Option<SessionInfo> {
-		let mut p = ProcInfo::read(Path::new(PROC), pid).unwrap_or_else(|| ProcInfo {
+		let mut p = procs::some().read(pid).unwrap_or_else(|| ProcInfo {
 			pid,
 			..Default::default()
 		});
@@ -683,7 +740,8 @@ fn vibe_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 /// prompt from its cwd in `history.jsonl`.
 fn antigravity_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 	let base = home.join(".gemini/antigravity-cli");
-	let held = entries(&p.root.join(p.pid.to_string()).join("fd")).find_map(|fd| {
+	let fds = p.root.join(p.pid.to_string()).join("fd");
+	let held = entries(&fds).filter(|_| p.root.is_absolute()).find_map(|fd| {
 		let target = std::fs::read_link(fd).ok()?;
 		let dir = target.parent()?;
 		(dir == base.join("presence") || dir == base.join("conversations")).then_some(())?;

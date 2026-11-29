@@ -17,6 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+sysinfo.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

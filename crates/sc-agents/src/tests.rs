@@ -1,5 +1,6 @@
 use super::*;
 use sc_proto::{ChatTarget, MsgId, SessionAddr};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 fn item(text: &str) -> InboxItem {
@@ -180,12 +181,15 @@ fn targets_with_agent_names() {
 }
 
 /// A fake `/proc` with processes and a fake home with agent session files.
+// A fake `/proc` needs symlinks (`cwd`): Unix only.
+#[cfg(unix)]
 struct Fake {
 	_dir: tempfile::TempDir,
 	proc: PathBuf,
 	home: PathBuf,
 }
 
+#[cfg(unix)]
 impl Fake {
 	fn new() -> Self {
 		let dir = tempfile::tempdir().unwrap();
@@ -225,13 +229,14 @@ impl Fake {
 	}
 
 	fn ids(&self, agent: &str) -> Vec<String> {
-		discover_in(get(agent).as_ref(), &self.home, &self.proc)
+		discover_in(get(agent).as_ref(), &self.home, &ProcFs(&self.proc))
 			.into_iter()
 			.map(|s| s.id)
 			.collect()
 	}
 }
 
+#[cfg(unix)]
 fn age(p: &Path, secs_ago: u64) {
 	let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
 	std::fs::File::options()
@@ -242,6 +247,7 @@ fn age(p: &Path, secs_ago: u64) {
 		.unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn discovery_in_fake_home() {
 	let f = Fake::new();
@@ -339,7 +345,7 @@ fn discovery_in_fake_home() {
 		 {\"conversationId\":\"g-3\",\"workspace\":\"/work/h\",\"timestamp\":\"3\"}\n",
 	);
 
-	let claude = discover_in(get("claude").as_ref(), &f.home, &f.proc);
+	let claude = discover_in(get("claude").as_ref(), &f.home, &ProcFs(&f.proc));
 	assert_eq!(claude.len(), 1);
 	let c = &claude[0];
 	assert_eq!(
@@ -363,7 +369,7 @@ fn discovery_in_fake_home() {
 	);
 	assert_eq!(f.ids("vibe"), ["v-1"]);
 	assert_eq!(f.ids("antigravity"), ["g-1", "g-2"]);
-	let vibe = discover_in(get("vibe").as_ref(), &f.home, &f.proc);
+	let vibe = discover_in(get("vibe").as_ref(), &f.home, &ProcFs(&f.proc));
 	assert_eq!(
 		(vibe[0].pid, vibe[0].started_ms),
 		(Some(501), Some(1_005_000)),
@@ -371,6 +377,7 @@ fn discovery_in_fake_home() {
 	);
 }
 
+#[cfg(unix)]
 #[test]
 fn whoami_nearest_agent_decides() {
 	let f = Fake::new();
@@ -413,12 +420,12 @@ fn whoami_nearest_agent_decides() {
 		"/work/a",
 		&env,
 	);
-	let me = whoami_in(&adapters(), &f.home, &f.proc, 211).unwrap();
+	let me = whoami_in(&adapters(), &f.home, &ProcFs(&f.proc), 211).unwrap();
 	assert_eq!((me.agent.as_str(), me.id.as_str(), me.pid), ("codex", "x-9", Some(200)));
 
 	// Straight from Claude, without its variable: the session file decides.
 	f.process(120, 100, "shared-compute", &["shared-compute"], "/work/a", &[]);
-	let me = whoami_in(&adapters(), &f.home, &f.proc, 120).unwrap();
+	let me = whoami_in(&adapters(), &f.home, &ProcFs(&f.proc), 120).unwrap();
 	assert_eq!(
 		(me.agent.as_str(), me.id.as_str(), me.cwd.as_str()),
 		("claude", "c-1", "/work/from-file")
@@ -427,14 +434,30 @@ fn whoami_nearest_agent_decides() {
 	// No agent above.
 	f.process(300, 1, "bash", &["bash"], "/", &[]);
 	f.process(301, 300, "shared-compute", &["shared-compute"], "/", &[]);
-	assert!(whoami_in(&adapters(), &f.home, &f.proc, 301).is_none());
+	assert!(whoami_in(&adapters(), &f.home, &ProcFs(&f.proc), 301).is_none());
 }
 
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn reads_this_process() {
 	let me = ProcInfo::read(Path::new("/proc"), std::process::id()).unwrap();
 	assert!(me.ppid > 0 && !me.names.is_empty() && me.started_ms.is_some());
 	assert_eq!(me.cwd, std::env::current_dir().unwrap());
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn reads_this_process_from_the_os() {
+	for table in [procs::some(), procs::all()] {
+		let me = table.read(std::process::id()).unwrap();
+		assert!(me.ppid > 0 && me.started_ms.is_some(), "{me:?}");
+		assert!(me.names.iter().any(|n| n.starts_with("sc_agents")), "{me:?}");
+		assert_eq!(me.cwd, std::env::current_dir().unwrap());
+		assert!(table.env_var(std::process::id(), "PATH").is_some());
+		assert!(table.pids().is_empty() || table.pids().contains(&std::process::id()));
+	}
+	// Walks the real parent chain; whether an agent runs the tests is not known here.
+	let _ = whoami(Path::new("."));
 }
 
 #[test]
