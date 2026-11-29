@@ -708,7 +708,7 @@ fn jobs_across_the_chain_with_cmd() {
 				runner: Some(RunnerConfig {
 					start: Some(format!("type nul > {up} && echo start>> {log}")),
 					sync_in: Some(format!("echo sync_in>> {log}")),
-					run: format!("echo run>> {log} && cd /d {{workdir}} && {{cmd}}"),
+					run: format!("(echo run)>> {log} && cd /d {{workdir}} && {{cmd}}"),
 					sync_out: Some(format!("echo sync_out>> {log}")),
 					..Default::default()
 				}),

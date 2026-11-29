@@ -946,7 +946,7 @@ mod tests {
 		assert!(text.contains("socket_dir = \"\""), "{text}");
 		std::fs::write(
 			p.config_file(),
-			text.replace("socket_dir = \"\"", &format!("socket_dir = \"{}\"", short.display())),
+			text.replace("socket_dir = \"\"", &format!("socket_dir = '{}'", short.display())),
 		)
 		.unwrap();
 		let p = Paths::from_home(d.path());

@@ -83,7 +83,8 @@ async fn powershell_and_sh_when_asked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_whole_tree() {
 	let n = net(cfg("alpha", 0), shell_cfg(JobShell::Powershell));
-	let script = "$c = Start-Process -PassThru -NoNewWindow ping -ArgumentList '-n','60','127.0.0.1'; \
+	// A hidden window of its own: ping's output stays off the job's, which must hold only the pid.
+	let script = "$c = Start-Process -PassThru -WindowStyle Hidden ping -ArgumentList '-n','60','127.0.0.1'; \
 		Write-Output $c.Id; Wait-Process -Id $c.Id";
 	let (h, mut rx) = n.start(n.req(script));
 	let (job, pid) = job_and_pid(&mut rx).await;

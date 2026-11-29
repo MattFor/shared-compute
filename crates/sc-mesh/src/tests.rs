@@ -96,7 +96,8 @@ fn link(a: &T, b: &T) {
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
-	for _ in 0..500 {
+	// 30 s: handshakes in debug builds are slow when every test runs at once (Windows especially).
+	for _ in 0..1500 {
 		if f() {
 			return;
 		}

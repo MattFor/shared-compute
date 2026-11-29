@@ -428,6 +428,8 @@ mod tests {
 		.await;
 	}
 
+	// Windows' loopback buffers grow with the backlog, so they take the whole payload before the bound shows.
+	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_slow_reader_holds_the_writer_back() {
 		let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

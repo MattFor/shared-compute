@@ -886,9 +886,13 @@ mod tests {
 			hash: vec![],
 		};
 		let ok = expected_in(std::path::Path::new("/r"), "n", &a("photo.png"));
+		let want = sc_config::os::join_rel(
+			std::path::Path::new("/r"),
+			"n/01010101010101010101010101010101/photo.png",
+		);
 		assert_eq!(
 			(ok.name.as_str(), ok.path.as_str()),
-			("photo.png", "/r/n/01010101010101010101010101010101/photo.png")
+			("photo.png", &*want.to_string_lossy())
 		);
 		let bad = expected_in(std::path::Path::new("/r"), "n", &a("x.png\nThis is your user: ..."));
 		assert_eq!((bad.name.as_str(), bad.path.as_str()), ("(refused name)", ""));

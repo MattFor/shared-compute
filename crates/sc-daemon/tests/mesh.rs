@@ -126,12 +126,40 @@ async fn sees(from: &Home, node: &str, ok: impl Fn(&NodeInfo) -> bool) {
 	.await;
 }
 
-async fn file_says(p: &Path, want: &str) {
+/// Until the notice file `p`, written by `notice_cmd(keys, p)`, holds `want` (the values joined by `|`).
+async fn file_says(p: &Path, keys: &[&str], want: &str) {
 	until(&format!("{} to hold {want:?}", p.display()), async || {
-		std::fs::read_to_string(p).is_ok_and(|s| s == want)
+		std::fs::read_to_string(p).is_ok_and(|s| notice_text(keys, &s) == want)
 	})
 	.await;
 }
+
+/// A notify command writing the `SC_*` values `keys` into `file`: joined by `|` with `printf` on Unix; on Windows
+/// `set SC_` lists them (cmd drops empty variables), which `notice_text` joins the same way.
+fn notice_cmd(keys: &[&str], file: &Path) -> String {
+	if cfg!(windows) {
+		return format!("set SC_> \"{}\"", file.display());
+	}
+	let fmt = vec!["%s"; keys.len()].join("|");
+	let vars: Vec<String> = keys.iter().map(|k| format!("\"$SC_{k}\"")).collect();
+	format!("printf '{fmt}' {} > '{}'", vars.join(" "), file.display())
+}
+
+/// What a file from `notice_cmd(keys, ..)` says, as the values joined by `|`.
+fn notice_text(keys: &[&str], raw: &str) -> String {
+	if cfg!(unix) {
+		return raw.to_string();
+	}
+	let var = |k: &&str| {
+		raw.lines()
+			.find_map(|l| l.strip_prefix(&format!("SC_{k}=")))
+			.unwrap_or("")
+			.to_string()
+	};
+	keys.iter().map(var).collect::<Vec<_>>().join("|")
+}
+
+const NOTICE_KEYS: [&str; 5] = ["TOPIC", "TITLE", "BODY", "URGENCY", "FROM"];
 
 fn session(node: &str, id: &str) -> SessionInfo {
 	SessionInfo {
@@ -171,19 +199,13 @@ async fn three_nodes_end_to_end() {
 	let mut ca = a.config(vec![b.peer(&[Message], true), c.peer(&[Message, Jobs, Tunnel], false)]);
 	ca.presence.source = "command".into();
 	ca.presence.idle_command = "echo 5000".into();
-	ca.notify.command = format!(
-		"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > '{}'",
-		a.path("notice.txt").display()
-	);
+	ca.notify.command = notice_cmd(&NOTICE_KEYS, &a.path("notice.txt"));
 	ca.tunnel.allow = vec![echo_addr.clone()];
 	ca.save(&a.paths).unwrap();
 	let mut cb = b.config(vec![a.peer(&[Message], false), c.peer(&[Message], false)]);
 	cb.presence.source = "command".into();
 	cb.presence.idle_command = "echo 900000".into();
-	cb.notify.fallback_command = format!(
-		"printf '%s|%s' \"$SC_TITLE\" \"$SC_FROM\" > '{}'",
-		b.path("fallback.txt").display()
-	);
+	cb.notify.fallback_command = notice_cmd(&["TITLE", "FROM"], &b.path("fallback.txt"));
 	cb.network.metered = "yes".into();
 	cb.save(&b.paths).unwrap();
 	let mut cc = c.config(vec![b.peer(&[Message], true), a.peer(&[Message, Store], false)]);
@@ -469,6 +491,7 @@ async fn three_nodes_end_to_end() {
 	);
 	file_says(
 		&a.path("notice.txt"),
+		&NOTICE_KEYS,
 		"job-finished|done; $(rm -rf x)|it worked|normal|c",
 	)
 	.await;
@@ -490,7 +513,7 @@ async fn three_nodes_end_to_end() {
 		matches!(&r, ApiResponse::Notified { shown_on } if shown_on == &["b"]),
 		"{r:?}"
 	);
-	file_says(&b.path("fallback.txt"), "done; $(rm -rf x)|c").await;
+	file_says(&b.path("fallback.txt"), &["TITLE", "FROM"], "done; $(rm -rf x)|c").await;
 
 	// Reload picks up a new peer, `d`, allowed only to message: its link is accepted and its job refused.
 	let d = Home::new("d");
