@@ -13,7 +13,8 @@ Trusted:
   daemon refuses a socket folder (`daemon.socket_dir`) another user owns or can write in, and the client refuses a
   socket another user owns. Workspaces, kept results and the whole cache folder are mode 700 too.
 - Who may open a link at all: the transport under it (ssh, or a private network) decides which machines can reach
-  the daemon in the first place.
+  the daemon in the first place. A `[listen]` TCP port is the exception: anyone who can reach it can start a
+  handshake (see [Group peers and the TCP listener](#group-peers-and-the-tcp-listener)).
 
 Defended against:
 - A machine that is not a known node: it cannot complete the handshake, and its envelopes are dropped.
@@ -31,7 +32,9 @@ Not defended against:
   their folders, load, presence, peers) is signed but readable by every member.
 - The destination: the holder of a stash, and the receiver of attachments or a push, keep the files unencrypted on
   disk. Encrypt sensitive files yourself before stashing them, and keep untrusted machines out of the mesh.
-- Exposure to the public internet: never listen on a public address with the `tcp` transport.
+- Exposure to the public internet: never put a `[listen]` port on a public address.
+- A group peer is still a stranger's machine: what the group may do here (`allow`), what this node sends it
+  (`send`) and everything this node says to the group (see below) are the group's to see.
 
 ## Identity keys
 
@@ -164,6 +167,45 @@ and the nodes they name get `policy.introduced_allow` here (default `["message"]
 you trust everyone it might add. Keep `introduced_allow` at `message`, and give `jobs`, `store` or `tunnel` only in
 explicit `[[peer]]` entries.
 
+## Group peers and the TCP listener
+
+Machines of other people (a hackathon, a team) join as **group peers**: `[[peer]] group = "NAME"`, usually through
+`invite` and `join`. They are assumed hostile to everything outside what their group is given.
+
+What a group peer can never learn or do through this node:
+- See the owner's other machines: this node's gossip to a group names only that group's nodes and itself (`links`,
+  `peers`, who it takes jobs and stashes from), without its sessions (unless `share_sessions`) and presence. Gossip
+  and broadcasts of nodes outside the group are never relayed to it, unicasts are relayed only between nodes of one
+  group, and this node's presence touches (which say where its person sits) stay in the owner's mesh.
+- Inject traffic from outside its group: an envelope is taken from a link only when its origin is in that link's
+  scope, so a group peer cannot pass on (or replay) what it got elsewhere, and the owner's machines never hear the
+  group through a machine that is in it too.
+- Introduce nodes outside its group: what it vouches for joins its group, with `policy.introduced_allow` narrowed to
+  the group's `allow`; it cannot take the name of a config peer or of a node the owner's own introducers vouch for.
+- Clear the sandbox: with `sandbox = true` (the default), the executing daemon marks every job from the group's
+  peers sandboxed, whatever the job asked for.
+- Gain rights from the pairing: `join` exchanges only names, keys and a dial address; each side gives the other the
+  rights its own `[[group]]` says (a joiner that lacks the group makes it with `message` and `introduce` only).
+
+What it still sees: this node's name, key, capabilities, load and hostname, and this node's own chat broadcasts. Leave a
+group (`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
+received files as for any revoked node.
+
+The listener:
+- In a Noise `XX` handshake the responder sends its name and key before the dialer has proven anything, so anyone who
+  can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
+  answered to an unknown key.
+- Before any handshake: `listen.handshakes_per_minute` new connections per source address (more are closed at
+  once), `listen.max_pending` unauthenticated connections in all, 5 s to send the first bytes and 20 s to finish the
+  handshake.
+- Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
+  code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default), runs one exchange at a
+  time, closes after its first joiner or after three wrong codes, and with a wrong code neither side sends anything
+  about itself. Read the code out loud or show it; do not post it where strangers read.
+- A joiner's name must be new to the inviter's mesh, so it can never pose as one of the owner's machines.
+- mDNS records only ever add a first address to try for a configured peer, checked against its key fingerprint; a
+  spoofed record costs one failed dial and is skipped for 5 minutes.
+
 ## Signatures over opaque bytes
 
 The origin encodes an envelope's routed part (`id`, `from`, `key`, `to`, `ts_ms`, `kind`, `body`) once and signs
@@ -189,8 +231,9 @@ drops an envelope whose `ttl` is over 16 (origins send 8).
 
 Links are encrypted whatever carries them, but something still has to decide who may reach the daemon. ssh and
 private networks already authenticate machines and users, log access and work through NAT and firewalls the
-operator has set up; shared-compute reuses that instead of opening a port of its own. Use `tcp` only inside a
-network that is already private; prefer `ssh` everywhere else.
+operator has set up; shared-compute reuses that instead of opening a port of its own. A `[listen]` port is for a local
+or private network (a hackathon's Wi-Fi, a VPN), where its rate limits and the handshake are the only gate; prefer
+`ssh` everywhere else.
 
 ## A restricted ssh key for links
 

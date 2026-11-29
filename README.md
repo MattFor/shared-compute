@@ -69,6 +69,28 @@ one introducer. `shared-compute status`, `nodes` and `doctor` show what is linke
 
 Every key: [docs/config.md](docs/config.md). Examples: [examples/](examples).
 
+### Working with a team
+
+Other people's machines (a hackathon, a study group) join a group of their own: they see only that group and the
+machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed. On a machine
+with a TCP listener (`[listen] tcp = ["0.0.0.0:7810"]` in its config, on a local or private network):
+
+```sh
+shared-compute invite --group hack           # prints a code such as 7-crystal-orbit and waits (10 minutes)
+```
+
+On the other machine, set up or not:
+
+```sh
+shared-compute join 7-crystal-orbit          # finds the inviter on the local network; or add --at HOST:7810
+```
+
+Both sides check the code without sending it (SPAKE2), then add each other as peers in the group. A new group may
+send messages and introduce its members to each other; give it more in its `[[group]]` table (`jobs`, `send`). A name
+already taken in the inviter's mesh is refused: join again with `--name`. `shared-compute group ls` shows groups,
+`group leave hack` removes one with its peers and keys. `[discovery] mdns = true` also lets known peers on the
+same network link directly instead of over ssh.
+
 ### Messaging between agents
 
 ```sh

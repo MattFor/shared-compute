@@ -151,6 +151,42 @@ arrived and was refused, it was not lost).
 |---|---|---|---|
 | `path` | string | `""` | `PATH` for probes and jobs; empty means the login shell's `PATH` plus `~/.local/bin` and `~/.cargo/bin`. |
 
+## `[listen]`
+
+TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
+start: restart the daemon after changing them.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `tcp` | list of strings | `[]` | `host:port` addresses to listen on, such as `0.0.0.0:7810` (every interface) or a LAN address; empty listens nowhere. Never a public address. |
+| `handshakes_per_minute` | integer | `30` | New connections taken from one source address per minute; more are closed at once. |
+| `max_pending` | integer | `32` | Connections that have not finished their handshake at once, from all addresses together. |
+
+## `[discovery]`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails. Read at start. |
+
+Open invites are advertised on the local network while they last, whatever `mdns` says, so `join` can find them.
+
+## `[[group]]`
+
+A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
+other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `name` | string | required | Group name, lowercase kebab-case. |
+| `allow` | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here. |
+| `send` | list of [grants](#grants) | `[]` | What this node may send to its peers. |
+| `sandbox` | boolean | `true` | Jobs from its peers run in the sandboxed job runner (see `[sandbox]`), whatever they ask for. |
+| `share_sessions` | boolean | `false` | Its peers see this node's agent sessions. |
+
+`invite` and `join` make a group with these defaults when the config has none of that name. To give a group more
+(`allow = ["message", "introduce", "jobs"]`, `send = ["jobs"]`), edit it and restart the daemon
+(`shared-compute daemon --stop`); its peers follow unless their own `allow` or `send` narrows them.
+
 ## `[[peer]]`
 
 One table per known node.
@@ -164,6 +200,7 @@ One table per known node.
 | `dial` | table | none | How to open a link to it; absent means this node never dials it (it may still dial in). |
 | `wake` | string | none | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline. |
 | `addrs` | list of strings | `[]` | Addresses its connections come from, to tell which node an ssh session was opened from (presence). |
+| `group` | string | none | The [`[[group]]`](#group) it is in. Its `allow` and `send` then default to the group's, and its own lists may only narrow them. |
 
 `dial` takes exactly one of:
 
@@ -171,7 +208,7 @@ One table per known node.
 |---|---|
 | `{ ssh = "COMMAND" }` | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`. |
 | `{ exec = "COMMAND" }` | Any local command whose stdin and stdout are the link (wrappers, tests). |
-| `{ tcp = "HOST:PORT" }` | Frames straight over TCP, only inside a network that is already private and encrypted. |
+| `{ tcp = "HOST:PORT" }` | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
 | `{ unix = "PATH" }` | Frames straight over a unix socket. |
 
 `ssh` and `exec` are split with shell rules and run directly, not through a shell. Templates may use `{self}` (this

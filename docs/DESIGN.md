@@ -26,8 +26,10 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 ## Non-goals (v1)
 
-- No public-internet exposure. Links ride on transports the operator already trusts (ssh, a private network).
-- No sandboxing of jobs beyond the daemon user's own rights: a peer allowed to run jobs is trusted like a login.
+- No public-internet exposure. Links ride on transports the operator already trusts (ssh, a private network), or a
+  `[listen]` TCP port on a local network (see Teams).
+- No sandboxing of jobs from the owner's own machines: a peer allowed to run jobs outside a sandboxed group is
+  trusted like a login (see Sandbox).
 - No waking of idle agent sessions: a message reaches a session on its next hook or `inbox` call.
 
 ## Words
@@ -46,6 +48,8 @@ each machine's config file. The mesh has no fixed size and no central server.
   matches any Windows VM. Probed tools are named after their executable (`tool/python3`).
 - **session**: one live agent conversation on a node (`claude`, `codex`, `copilot`, `cursor`, `vibe`,
   `antigravity`, or any other adapter), addressed as `AGENT:ID@NODE` (ID may be a unique prefix).
+- **group**: peers that see only each other and this node, with shared rights (a team, a hackathon); the owner's
+  other machines stay invisible to them (see Teams). A node's **scope** is its group here, or none.
 
 ## Crates
 
@@ -62,8 +66,8 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
 | `sc-stash` | holding files for other nodes and keeping this node's stash records; verified transfers both ways | sc-proto, sc-config, sc-store |
 | `sc-tunnel` | TCP forwards across the mesh, both ends, with the target allow-list | sc-proto, sc-config |
-| `sc-mesh` | links, handshake, routing table, unicast forwarding, flooding, gossip, end-to-end acks, retries | sc-proto, sc-config, sc-store, sc-transport |
-| `sc-daemon` | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket | all of the above |
+| `sc-mesh` | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange | sc-proto, sc-config, sc-store, sc-transport |
+| `sc-daemon` | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS | all of the above |
 | `sc-client` | local API client: connect (auto-start the daemon), request/response, event streams | sc-proto, sc-config |
 | `sc-mcp` | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents) | sc-proto, sc-config, sc-client, sc-agents |
 | `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands | everything |
@@ -85,7 +89,8 @@ message. After it the link carries **frames**: a 4-byte big-endian length, then 
 encrypted as Noise transport messages of at most 64 KiB each (65519 bytes of plaintext and a 16-byte tag), as many as
 the frame needs. Maximum frame size is 1 MiB of CBOR; blob data is chunked at 256 KiB. CBOR is self-describing, so a
 newer node may add fields and an older one ignores them (never use `deny_unknown_fields` on wire types).
-`PROTO` is 2; nodes with another protocol do not link.
+`PROTO` is 2; nodes with another protocol do not link. On a `[listen]` TCP port a connection may instead open with
+`SCJ1`, which no Noise length prefix can be: that is a join (see Teams).
 
 ```text
 Frame = Envelope | Ack | Ping | Pong | Close        (Hello and Auth were protocol 1 and are never sent)
@@ -258,6 +263,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   skip nodes that would refuse.
 - A node with `jobs.max_jobs = 0` never runs jobs (for small or fragile machines). `jobs.auto_place = false` means it
   runs jobs only when targeted explicitly (`--on NAME`).
+- A peer with `group = "NAME"` has its group's `allow` and `send`; its own lists may only narrow them. What a group
+  sees and who it can introduce: see Teams.
 
 ## Bodies
 
@@ -509,6 +516,107 @@ dashboard on any node can draw who talks to whom across machines; combining the 
 because ids are unique. The MCP tool `send_message` names its arguments `to` and `message`, the names dashboards
 already read from agents' message tool calls.
 
+## Teams
+
+A team (a hackathon, a few friends) works with the owner's mesh without seeing it. Its machines are **group peers**:
+`[[peer]]` entries with `group = "NAME"`, usually added by an invite.
+
+### Groups
+
+```toml
+[[group]]
+name = "hack"
+allow = ["message", "introduce"]   # default: what its peers may do here
+send = []                          # default: what this node sends them
+sandbox = true                     # default: their jobs run sandboxed (see Sandbox)
+share_sessions = false             # default: they do not see this node's agent sessions
+
+[[peer]]
+name = "guest"
+key = "ed25519:..."
+group = "hack"                     # rights: the group's; its own allow and send may only narrow them
+dial = { tcp = "192.168.1.40:7810" }
+```
+
+A node's **scope** is its group here, or none (the owner's own mesh) for a peer outside groups; an introduced node
+takes its introducer's scope. Scopes partition everything a node passes on:
+
+- Its own `NodeInfo` and `Heartbeat` are signed once per scope and each sent only to links of that scope: `links`,
+  `peers`, `accepts_jobs_from` and `stash_from` name only nodes of that scope, and a group gets no `sessions`
+  (unless `share_sessions`) and no `presence`.
+- Gossip and broadcasts are relayed only to links of the origin's scope, and an envelope is taken from a link only
+  when its origin is in the link's scope: a group peer cannot pass on traffic of nodes outside its group, and the
+  owner's mesh never hears a group through another of its machines that is in it too. Unicasts are relayed only
+  between nodes of one scope, and routes never leave the destination's scope.
+- This node's own chat broadcasts reach every scope; its presence touches (which name the machine a person sits at)
+  only its own mesh.
+- Introductions never cross scopes. What a group peer introduces lands in its group, with
+  `policy.introduced_allow` and `introduced_send` narrowed to the group's `allow` and `send`; introducers outside
+  groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and never a config peer's.
+  A node lists group peers only to their own group, so the owner's machines never learn a guest either.
+- Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
+  `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
+  origin sent.
+- `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
+  they introduced are forgotten at once.
+
+With no `[[group]]` every node is in one scope, and nothing above changes what a node sends.
+
+### Listener
+
+`[listen] tcp = ["0.0.0.0:7810"]` takes raw mesh links over TCP, with the same Noise `XX` handshake and trust checks
+as `link.sock` (and no transport claim). Before the handshake: at most `handshakes_per_minute` (30) new connections
+from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, each slot
+freed when its handshake ends; a connection that sends no 4 bytes within 5 s is closed. One that opens with `SCJ1` is
+a join. `status` shows the bound addresses. Listeners are bound at start: changing `[listen]` needs a restart.
+
+### Invite and join
+
+`invite [--group NAME] [--ttl 10m]` asks the daemon (`ApiRequest::Invite`) for a code `SLOT-WORD-WORD`, such as
+`7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two words from a fixed list of 256
+(16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`, TXT `invite=SLOT`) and closes
+after its first joiner, its time (10 s to 24 h), three wrong codes, or when the `invite` command ends. A group the
+config lacks is made with the defaults above.
+
+`join CODE [--at HOST:PORT] [--name NAME]` runs in the CLI. It makes a node when there is no config yet (named
+`--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s) and speaks over one TCP
+connection, every message after the magic prefixed with its length (4 bytes, big-endian, at most 4 KiB):
+
+```text
+joiner -> inviter   "SCJ1", slot (u16, big-endian) || SPAKE2 message
+inviter -> joiner   SPAKE2 message                     symmetric SPAKE2 on Ed25519 (`spake2`); password: the code
+keys: HKDF-SHA256, salt SHA-256("shared-compute invite v1", slot, both messages; each length-prefixed),
+      ikm the SPAKE2 key, info "joiner to inviter" / "inviter to joiner"
+then CBOR, each sealed with ChaCha20-Poly1305 under its direction's key (nonce: a counter)
+joiner -> inviter   Hello(Card { name, key, tcp })
+inviter -> joiner   Welcome { card, group } | Refused { reason }
+joiner -> inviter   Confirm | Refused { reason }
+inviter -> joiner   Done | Refused { reason }
+```
+
+- The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
+  side having sent anything about itself, and the invite counts a failure. One exchange runs per invite at a time,
+  so parallel guesses cannot outrun the count; each guess is one connection (rate-limited) at 1 in 65,536.
+- Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
+  with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
+  there are no per-group aliases. The joiner refuses an inviter that clashes with its own peers the same way.
+  Nothing is saved before `Confirm`.
+- Then each side adds the other as a `[[peer]]` in the group, with the group's rights from its **own** config (no
+  rights cross the wire; a joiner without the group gets the defaults) and `dial = { tcp }`: the joiner the address it
+  reached, the inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came
+  from (none when the joiner has no listener on a fixed port: it dials the inviter). The inviter's daemon reloads at
+  once; `join` reloads the joiner's, starting it when it is not running.
+
+### Discovery
+
+With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-compute._tcp` with its name as the
+instance and `fp` (the first 8 bytes of the SHA-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
+pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
+the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
+connection fails; a peer without `dial` is dialed at its LAN address only. A record is only a hint: a LAN address
+whose link fails, a wrong key included, is skipped for 5 minutes and never stops the dialer. mDNS that cannot start
+is logged, never fatal.
+
 ## Extending
 
 - **An agent**: one `AgentAdapter` in `sc-agents` (process names, session discovery, hook format).
@@ -542,6 +650,7 @@ ApiRequest =
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
+  Invite { group, ttl_s }                    // Invited { code, listen }, then Joined { name } or Error, then End
   Shutdown
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
@@ -655,12 +764,33 @@ unread_per_node = 200
 notices_per_minute = 10
 notify_commands = 2             # at once, for all nodes
 
+[listen]
+tcp = ["0.0.0.0:7810"]          # default: none
+handshakes_per_minute = 30      # new connections from one address
+max_pending = 32                # unauthenticated connections at once
+
+[discovery]
+mdns = false                    # advertise the listener, dial peers found on the LAN first
+
+[[group]]
+name = "hack"
+allow = ["message", "introduce"]
+send = []
+sandbox = true
+share_sessions = false
+
 [[peer]]
 name = "desktop"
 key = "ed25519:..."
 allow = ["message", "jobs", "introduce"]
 send = ["jobs", "store", "notify"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 user@desktop.lan shared-compute link --from {self}" }
+
+[[peer]]
+name = "guest"
+key = "ed25519:..."
+group = "hack"                  # rights from the group; sees only the group and this node
+dial = { tcp = "192.168.1.40:7810" }
 
 [daemon]
 spawn = ""                      # default: `<this executable> daemon --detach`
@@ -711,10 +841,13 @@ Reply: shared-compute send --reply <id> "..."
 shared-compute [--json] COMMAND                    --json: JSON instead of text from read commands
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [--send jobs,store,notify|none]
-                   [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... | rm NAME | ls |
-                   retry NAME
+                   [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... |
+                   rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME ed25519:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
+shared-compute invite [--group NAME] [--ttl 10m]   prints a one-time code into group NAME (default team), waits
+shared-compute join CODE [--at HOST:PORT] [--name NAME]   joins with a code (sets a new machine up first)
+shared-compute group ls | leave NAME               groups; leaving removes the group's peers and their keys
 shared-compute status | nodes | caps [NEEDS...] | where NEEDS...
 shared-compute sessions [--all]                    live sessions on every node
 shared-compute whoami
@@ -749,3 +882,9 @@ shared-compute doctor                              config, keys, links, probes, 
   a runner, and a policy rejection.
 - Sandboxed jobs in sc-jobs run in real bubblewrap when a probe finds it working (and say `skipped` otherwise): the
   workspace and nothing else, no host processes, no network unless allowed, the whole tree killed.
+- Teams: in sc-mesh, a raw group peer hears only the node itself (scoped `NodeInfo` and `Heartbeat`, no relayed
+  traffic, no presence touches), cannot pass on outsiders' traffic or take a name the owner's mesh vouches for, and a
+  spoofed LAN record falls back to the configured dial; in sc-daemon, daemons over TCP on 127.0.0.1 invite and join
+  (group rights both ways), a wrong code saves nothing, three close the invite, a taken name is refused, the
+  listener limits each address, and leaving a group drops its peers; end to end, a fresh machine joins a four-node
+  mesh by `invite`/`join` and sees only its inviter.
