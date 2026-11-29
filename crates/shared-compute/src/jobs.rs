@@ -190,28 +190,52 @@ fn glob_escape(name: &str) -> String {
 		.collect()
 }
 
+/// The OS `node` runs (`linux`, `macos`, `windows`), as its gossip says; empty when unknown.
+async fn node_os(paths: &Paths, node: &str) -> Result<String> {
+	let mut c = connect(paths, true).await?;
+	match c.request(&ApiRequest::Nodes).await? {
+		ApiResponse::Nodes { nodes } => Ok(nodes
+			.into_iter()
+			.find(|n| n.info.name == node)
+			.map(|n| n.info.os)
+			.unwrap_or_default()),
+		other => Err(unexpected(other)),
+	}
+}
+
 pub async fn pull(paths: &Paths, node: String, path: &str, dest: Option<PathBuf>) -> Result<i32> {
-	if !path.starts_with('/') {
+	// A Windows node copies with PowerShell from a `C:\...` path; every other one with `cp -a` from a `/...` one.
+	let windows = node_os(paths, &node).await? == "windows";
+	let drive = |p: &str| p.as_bytes().get(1) == Some(&b':') && p[2..].starts_with(['/', '\\']);
+	if !(if windows { drive(path) } else { path.starts_with('/') }) {
 		bail!("{path:?} must be an absolute path on {node}");
 	}
-	let base = path
-		.trim_end_matches('/')
-		.rsplit('/')
-		.next()
-		.unwrap_or_default()
-		.to_string();
-	if base.is_empty() || base == "." || base == ".." {
+	let seps: &[char] = if windows { &['/', '\\'] } else { &['/'] };
+	let path = path.trim_end_matches(seps);
+	let base = path.rsplit(seps).next().unwrap_or_default().to_string();
+	if base.is_empty() || base == "." || base == ".." || base.ends_with(':') {
 		bail!("{path:?} does not name a file or folder");
 	}
 	let dest = dest.map_or_else(std::env::current_dir, Ok)?;
 	std::fs::create_dir_all(&dest)?;
 	let dest = sc_config::os::canonical(&dest)?.to_string_lossy().into_owned();
+	let (argv, shell) = if windows {
+		let copy = format!(
+			"Copy-Item -Recurse -LiteralPath '{}' -Destination .",
+			path.replace('\'', "''")
+		);
+		let argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", &copy];
+		(argv.map(String::from).to_vec(), None)
+	} else {
+		(vec![], Some(format!("cp -a -- {} ./", sh_quote(path))))
+	};
 	run_job(
 		paths,
 		RunRequest {
 			root: dest.clone(),
 			cwd: dest,
-			shell: Some(format!("cp -a -- {} ./", sh_quote(path.trim_end_matches('/')))),
+			argv,
+			shell,
 			// `*` stops at `/`, so the folder's contents need their own glob.
 			outputs: vec![glob_escape(&base), format!("{}/**", glob_escape(&base))],
 			return_changed: true,
@@ -397,14 +421,25 @@ mod tests {
 		assert_eq!(fetch_name("https://example.com/a/..%2f..%2fetc"), "_2f.._2fetc");
 		assert_eq!(fetch_name("ftp://h/-rf"), "rf");
 		assert_eq!(sh_quote("it's"), r"'it'\''s'");
-		for name in ["a[1].txt", "x*y?{z}", r"back\slash", "plain"] {
+		// Windows file names hold no `\` (globset reads it as a separator there).
+		let names = if cfg!(windows) {
+			&["a[1].txt", "x*y?{z}", "plain"][..]
+		} else {
+			&["a[1].txt", "x*y?{z}", r"back\slash", "plain"]
+		};
+		for name in names {
 			let g = globset::GlobBuilder::new(&glob_escape(name))
 				.literal_separator(true)
+				.backslash_escape(true)
 				.build()
 				.unwrap();
 			assert!(g.compile_matcher().is_match(name), "{name}");
 		}
-		let g = globset::Glob::new(&glob_escape("a[1]")).unwrap().compile_matcher();
+		let g = globset::GlobBuilder::new(&glob_escape("a[1]"))
+			.backslash_escape(true)
+			.build()
+			.unwrap()
+			.compile_matcher();
 		assert!(!g.is_match("a1"));
 	}
 

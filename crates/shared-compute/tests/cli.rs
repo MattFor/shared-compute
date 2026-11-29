@@ -220,9 +220,10 @@ fn send_plain_reply_and_attachments() {
 		(&sends[1].0, sends[1].1.as_str(), sends[1].2),
 		(&back, "thanks", Some(id(7)))
 	);
+	assert_eq!(sends[1].3.len(), 1);
 	assert_eq!(
-		sends[1].3,
-		[std::fs::canonicalize(&file).unwrap().to_string_lossy().into_owned()]
+		sc_config::os::canonical(&sends[1].3[0]).unwrap(),
+		sc_config::os::canonical(&file).unwrap()
 	);
 
 	let o = sc(f.path(), &["send", "--reply", "ffff", "x"], "", &[]);
@@ -265,6 +266,12 @@ fn inbox_shows_wrapped_messages() {
 #[test]
 fn run_streams_output_and_exits_with_the_job_code() {
 	let f = fake("", |req| {
+		// `pull` asks what OS the node runs: beta is a Linux node here.
+		if let ApiRequest::Nodes = req {
+			let mut beta = sc_proto::api::NodeStatus::default();
+			(beta.info.name, beta.info.os) = ("beta".into(), "linux".into());
+			return vec![ApiResponse::Nodes { nodes: vec![beta] }];
+		}
 		let ApiRequest::Run(r) = req else { return vec![] };
 		let mut v = vec![
 			ApiResponse::Job(JobEvent::Placed {
@@ -321,7 +328,10 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		.into_iter()
 		.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
 		.collect();
-	let root = std::fs::canonicalize(f.path()).unwrap().to_string_lossy().into_owned();
+	let root = sc_config::os::canonical(f.path())
+		.unwrap()
+		.to_string_lossy()
+		.into_owned();
 	assert_eq!(
 		(runs[0].root.as_str(), runs[0].cwd.as_str()),
 		(root.as_str(), root.as_str())
@@ -381,7 +391,7 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	let pull = &runs[5];
 	assert_eq!(pull.shell.as_deref(), Some(r"cp -a -- '/srv/it'\''s here' ./"));
 	assert_eq!(pull.outputs, ["it's here", "it's here/**"]);
-	assert!(pull.no_inputs && pull.cwd.ends_with("/got") && pull.root == pull.cwd);
+	assert!(pull.no_inputs && Path::new(&pull.cwd).ends_with("got") && pull.root == pull.cwd);
 	assert_eq!(runs.len(), 6, "refused commands send nothing");
 }
 
@@ -429,7 +439,7 @@ fn push_and_stash() {
 	let ApiRequest::Push { paths, .. } = &f.seen()[0] else {
 		panic!()
 	};
-	assert!(Path::new(&paths[0]).is_absolute() && paths[0].ends_with("/a.txt"));
+	assert!(Path::new(&paths[0]).is_absolute() && Path::new(&paths[0]).ends_with("a.txt"));
 }
 
 fn presence_fake(active: Option<&str>) -> Fake {
