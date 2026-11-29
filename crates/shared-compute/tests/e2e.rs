@@ -884,28 +884,20 @@ fn presence_and_notices() {
 		c.presence.source = "command".into();
 		c.presence.idle_command = idle.into();
 		c.notify.command = if cfg!(windows) {
-			// cmd drops empty variables: list them instead, one `SC_NAME=value` line each.
-			format!("set SC_> {}", n.path("notice.txt").display())
+			// Notify commands run in PowerShell there.
+			format!(
+				"Set-Content -NoNewline -LiteralPath '{}' -Value (@($env:SC_TOPIC,$env:SC_TITLE,$env:SC_BODY,\
+				 $env:SC_URGENCY,$env:SC_FROM) -join '|')",
+				n.path("notice.txt").display()
+			)
 		} else {
 			format!(
 				"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > {file}"
 			)
 		};
 	});
-	// What a notice file holds, in the Unix command's `TOPIC|TITLE|BODY|URGENCY|FROM` shape.
-	let notice = |p: &Path| -> Option<String> {
-		let text = std::fs::read_to_string(p).ok()?;
-		if cfg!(unix) {
-			return Some(text);
-		}
-		let var = |k: &str| {
-			text.lines()
-				.find_map(|l| l.strip_prefix(&format!("SC_{k}=")))
-				.unwrap_or("")
-				.to_string()
-		};
-		Some(["TOPIC", "TITLE", "BODY", "URGENCY", "FROM"].map(var).join("|"))
-	};
+	// What a notice file holds: `TOPIC|TITLE|BODY|URGENCY|FROM`.
+	let notice = |p: &Path| std::fs::read_to_string(p).ok();
 	let title = if cfg!(windows) {
 		"Build done & type nul > pwned"
 	} else {

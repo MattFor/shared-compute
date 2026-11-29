@@ -360,8 +360,10 @@ mod tests {
 		let e = dial(&DialSpec::Unix(sock.display().to_string()), &[]).await.err();
 		assert!(matches!(e, Some(DialError::Unreachable(_))), "{e:?}");
 		let mut l = local::Listener::bind(&sock).unwrap();
-		let mut c = dial(&DialSpec::Unix(sock.display().to_string()), &[]).await.unwrap();
-		let mut s = l.accept().await.unwrap();
+		// Together: on Windows the client waits for the listener to answer its challenge.
+		let spec = DialSpec::Unix(sock.display().to_string());
+		let (c, s) = tokio::join!(dial(&spec, &[]), l.accept());
+		let (mut c, mut s) = (c.unwrap(), s.unwrap());
 		c.writer.write_all(b"x").await.unwrap();
 		let mut b = [0u8; 1];
 		s.read_exact(&mut b).await.unwrap();
