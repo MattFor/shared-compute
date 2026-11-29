@@ -16,3 +16,10 @@ indent_size = 2
 
 [*.md]
 trim_trailing_whitespace = false
+
+# Shell scripts, with or without .sh (shfmt reads these: -i 4 -ci -bn, as in the repo standard).
+[{*.sh,scripts/*,packaging/termux/*,packaging/runit/run}]
+indent_style = space
+indent_size = 4
+switch_case_indent = true
+binary_next_line = true

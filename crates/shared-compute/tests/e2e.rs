@@ -4,14 +4,15 @@
 //!
 //! Trust: a and b are introducers. Config peers are a {b}, b {a, c, d}, c {b}, d {b, c}; a learns c and d, c learns
 //! a and d (so it accepts d's link), d learns a, all from b's introductions. `policy.introduced_allow` gives
-//! introduced nodes jobs on a and store on c; b's own entry for d allows jobs and tunnels.
+//! introduced nodes jobs on a and store on c; b's own entry for d allows jobs and tunnels. Sending is granted too:
+//! d may send jobs and notices to the nodes it learned by introduction (`policy.introduced_send`).
 //!
 //! Every test builds its own mesh; `Mesh`'s `Drop` stops every daemon (a `Shutdown`, then a kill of whatever still
 //! runs with that home) even when the test fails.
 
 #![allow(clippy::unwrap_used, missing_docs)]
 
-use sc_config::{CapabilityConfig, Config, Paths, Permission, RunnerConfig};
+use sc_config::{CapabilityConfig, Config, Grant, Paths, Permission, RunnerConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -303,6 +304,7 @@ impl Mesh {
 		match n.name {
 			"a" => c.policy.introduced_allow = vec![Permission::Message, Permission::Jobs],
 			"c" => c.policy.introduced_allow = vec![Permission::Message, Permission::Store],
+			"d" => c.policy.introduced_send = vec![Grant::Jobs, Grant::Notify],
 			_ => {}
 		}
 		tweak(n, &mut c);
@@ -557,7 +559,18 @@ fn jobs_across_the_chain() {
 	std::fs::write(ws.join("in.txt"), "v2\n").unwrap();
 	let o = d.sc_in(
 		&ws,
-		&["run", "--on", "a", "--", "sh", "-c", "tr a-z A-Z < in.txt > made.txt"],
+		// A file the manifest never listed comes back only when `--out` asks for it.
+		&[
+			"run",
+			"--on",
+			"a",
+			"--out",
+			"made.txt",
+			"--",
+			"sh",
+			"-c",
+			"tr a-z A-Z < in.txt > made.txt",
+		],
 	);
 	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	assert!(o.stderr.contains("back: made.txt"), "{}", o.stderr);
@@ -788,9 +801,6 @@ fn custody_survives_restarts_and_autostart() {
 }
 
 #[test]
-#[ignore = "bug: a restarted introducer first gossips a placeholder NodeInfo with no peers (sc-daemon lib.rs serve() \
-            starts the mesh on NodeInfo::default() before publish_loop's first build_info); c's recompute_trust \
-            (sc-mesh) then forgets d and closes its link with \"auth\", and d stops dialing c until `peer retry`"]
 fn restarted_introducer_keeps_the_links_it_introduced() {
 	let m = Mesh::new(|_, _| {});
 	let (b, d) = (m.node("b"), m.node("d"));
