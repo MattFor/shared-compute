@@ -1,0 +1,955 @@
+//! End to end: four real `shared-compute` processes, each with its own `SHARED_COMPUTE_HOME` and `HOME`, set up
+//! only through the CLI (plus `config.toml` values the CLI has no command for) and linked a–b–c–d: a dials b with
+//! `--exec`, b dials c with `--unix`, d dials c with `--exec`.
+//!
+//! Trust: a and b are introducers. Config peers are a {b}, b {a, c, d}, c {b}, d {b, c}; a learns c and d, c learns
+//! a and d (so it accepts d's link), d learns a, all from b's introductions. `policy.introduced_allow` gives
+//! introduced nodes jobs on a and store on c; b's own entry for d allows jobs and tunnels.
+//!
+//! Every test builds its own mesh; `Mesh`'s `Drop` stops every daemon (a `Shutdown`, then a kill of whatever still
+//! runs with that home) even when the test fails.
+
+#![allow(clippy::unwrap_used, missing_docs)]
+
+use sc_config::{CapabilityConfig, Config, Paths, Permission, RunnerConfig};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_shared-compute");
+const WAIT: Duration = Duration::from_secs(30);
+const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+const SID: &str = "e2e-session-1";
+
+struct Out {
+	code: Option<i32>,
+	stdout: String,
+	stderr: String,
+}
+
+impl Out {
+	fn json(&self) -> Value {
+		serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {}", self.stdout))
+	}
+}
+
+struct Node {
+	name: &'static str,
+	home: PathBuf,
+}
+
+impl Node {
+	fn command(&self, args: &[&str], autostart: bool) -> Command {
+		let mut c = Command::new(BIN);
+		c.args(args)
+			.env_clear()
+			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
+			.env("HOME", &self.home)
+			.env("SHARED_COMPUTE_HOME", &self.home)
+			.env("GIT_CEILING_DIRECTORIES", self.home.parent().unwrap())
+			.current_dir(&self.home)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped());
+		if !autostart {
+			c.env("SHARED_COMPUTE_NO_AUTOSTART", "1");
+		}
+		c
+	}
+
+	fn sc(&self, args: &[&str]) -> Out {
+		finish(self.command(args, false), "", WAIT)
+	}
+
+	fn sc_in(&self, dir: &Path, args: &[&str]) -> Out {
+		let mut c = self.command(args, false);
+		c.current_dir(dir);
+		finish(c, "", 2 * WAIT)
+	}
+
+	fn ok(&self, args: &[&str]) -> Out {
+		let o = self.sc(args);
+		assert_eq!(o.code, Some(0), "{} {args:?}: {}{}", self.name, o.stdout, o.stderr);
+		o
+	}
+
+	fn json(&self, args: &[&str]) -> Value {
+		let mut a = args.to_vec();
+		a.push("--json");
+		self.ok(&a).json()
+	}
+
+	/// Claude Code's `UserPromptSubmit` hook for session `id` (registers it, prints and acks its messages).
+	fn hook(&self, id: &str) -> Out {
+		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": "UserPromptSubmit"}).to_string();
+		finish(
+			self.command(&["hook", "claude", "UserPromptSubmit"], false),
+			&input,
+			WAIT,
+		)
+	}
+
+	fn inbox(&self, session: &str) -> Vec<Value> {
+		let v = self.json(&["inbox", "--session", session]);
+		v.as_array().unwrap().clone()
+	}
+
+	fn path(&self, rel: &str) -> PathBuf {
+		self.home.join(rel)
+	}
+
+	fn start(&self) {
+		self.ok(&["daemon", "--detach"]);
+		until(&format!("{} to answer", self.name), || {
+			self.sc(&["status"]).code == Some(0)
+		});
+	}
+
+	fn links(&self) -> Vec<String> {
+		let s = self.json(&["status"]);
+		s["links"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|l| l["peer"].as_str().unwrap().to_string())
+			.collect()
+	}
+
+	fn online(&self) -> Vec<String> {
+		let v = self.json(&["nodes"]);
+		v.as_array()
+			.unwrap()
+			.iter()
+			.filter(|n| n["online"] == true && !n["hops"].is_null() && n["info"]["os"] != "")
+			.map(|n| n["info"]["name"].as_str().unwrap().to_string())
+			.collect()
+	}
+
+	/// Kill every process running with this home (the daemon and anything it started for it).
+	fn kill(&self) {
+		for p in procs(&self.home) {
+			kill(p);
+		}
+		until(&format!("{} to die", self.name), || procs(&self.home).is_empty());
+	}
+}
+
+fn lossy(b: Vec<u8>) -> String {
+	String::from_utf8_lossy(&b).into_owned()
+}
+
+/// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
+fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
+	let mut child = cmd.spawn().unwrap();
+	let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+	let pid = child.id();
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let _ = tx.send(child.wait_with_output());
+	});
+	let Ok(o) = rx.recv_timeout(limit) else {
+		kill(pid);
+		panic!("{cmd:?} took over {limit:?}");
+	};
+	let o = o.unwrap();
+	Out {
+		code: o.status.code(),
+		stdout: lossy(o.stdout),
+		stderr: lossy(o.stderr),
+	}
+}
+
+fn kill(pid: u32) {
+	let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+/// Processes whose environment names this home: found by environment, never by command line, so a real
+/// daemon on this machine is never touched.
+fn procs(home: &Path) -> Vec<u32> {
+	let want = format!("SHARED_COMPUTE_HOME={}", home.display());
+	let Ok(dir) = std::fs::read_dir("/proc") else {
+		return vec![];
+	};
+	dir.flatten()
+		.filter_map(|e| {
+			let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+			let env = std::fs::read(e.path().join("environ")).ok()?;
+			env.split(|b| *b == 0).any(|v| v == want.as_bytes()).then_some(pid)
+		})
+		.collect()
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+	let end = Instant::now() + WAIT;
+	while Instant::now() < end {
+		if f() {
+			return;
+		}
+		std::thread::sleep(Duration::from_millis(200));
+	}
+	panic!("timed out waiting for {what}");
+}
+
+/// POSIX single quoting.
+fn q(s: &str) -> String {
+	format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A process killed when the test ends, passed or not.
+struct Bg(Child);
+
+impl Drop for Bg {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
+}
+
+struct Mesh {
+	nodes: Vec<Node>,
+	_root: tempfile::TempDir,
+}
+
+impl Mesh {
+	/// Four nodes set up through the CLI, `tweak` applied to each config before its daemon starts; returns once
+	/// every node sees all four online.
+	fn new(tweak: impl Fn(&Node, &mut Config)) -> Self {
+		// Unix socket paths are limited to about 108 bytes.
+		let tmp = std::env::temp_dir();
+		let base = if tmp.as_os_str().len() > 40 {
+			PathBuf::from("/tmp")
+		} else {
+			tmp
+		};
+		let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+		let nodes = NAMES
+			.iter()
+			.map(|n| Node {
+				name: n,
+				home: root.path().join(n),
+			})
+			.collect();
+		let m = Mesh { nodes, _root: root };
+		let mut keys = BTreeMap::new();
+		for n in &m.nodes {
+			std::fs::create_dir(&n.home).unwrap();
+			m.setup(n, &tweak);
+			let line = n.ok(&["join-line"]).stdout;
+			let w: Vec<&str> = line.split_whitespace().collect();
+			assert_eq!(w[..4], ["shared-compute", "peer", "add", n.name], "{line}");
+			keys.insert(n.name, w[4].to_string());
+		}
+		let link = |to: &str| {
+			let h = m.node(to).home.display().to_string();
+			format!(
+				"env {} {} {} link --from {{self}}",
+				q(&format!("SHARED_COMPUTE_HOME={h}")),
+				q(&format!("HOME={h}")),
+				q(BIN)
+			)
+		};
+		let sock = m.node("c").path("state/link.sock").display().to_string();
+		let add = |on: &str, peer: &str, allow: &str, dial: &[&str]| {
+			let mut a = vec!["peer", "add", peer, keys[peer].as_str(), "--allow", allow];
+			a.extend(dial);
+			m.node(on).ok(&a);
+		};
+		add("a", "b", "message,introduce", &["--exec", &link("b")]);
+		add("b", "a", "message,introduce", &[]);
+		add("b", "c", "message", &["--unix", &sock]);
+		add("b", "d", "message,jobs,tunnel", &[]);
+		add("c", "b", "message,introduce", &[]);
+		add("d", "b", "message,introduce", &[]);
+		add("d", "c", "message", &["--exec", &link("c")]);
+		let ls = m.node("d").ok(&["peer", "ls"]).stdout;
+		assert!(ls.contains("exec: env") && ls.contains("message,introduce"), "{ls}");
+
+		// Dialed nodes first (a refused dial costs a backoff), and c must have b's introductions before d dials.
+		let c = m.node("c");
+		c.start();
+		m.node("b").start();
+		until("c to hear b introduce d", || {
+			let v = c.json(&["nodes"]);
+			v.as_array().unwrap().iter().any(|n| {
+				n["info"]["name"] == "b"
+					&& n["info"]["peers"]
+						.as_array()
+						.is_some_and(|p| p.iter().any(|x| x["name"] == "d"))
+			})
+		});
+		m.node("a").start();
+		m.node("d").start();
+		m.settle();
+		m
+	}
+
+	fn setup(&self, n: &Node, tweak: &impl Fn(&Node, &mut Config)) {
+		let o = n.ok(&["init", "--name", n.name]);
+		assert!(
+			o.stdout
+				.starts_with(&format!("shared-compute peer add {} ed25519:", n.name))
+		);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.mesh.gossip_s = 1;
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.stash.min_free_gb = 0;
+		c.presence.source = "none".into();
+		match n.name {
+			"a" => c.policy.introduced_allow = vec![Permission::Message, Permission::Jobs],
+			"c" => c.policy.introduced_allow = vec![Permission::Message, Permission::Store],
+			_ => {}
+		}
+		tweak(n, &mut c);
+		c.save(&p).unwrap();
+	}
+
+	/// Until every node sees all four online, reachable, and with a built `NodeInfo` (a daemon's first gossip is a
+	/// placeholder without os, caps or `accepts_jobs_from`).
+	fn settle(&self) {
+		for n in &self.nodes {
+			until(&format!("{} to see all four nodes", n.name), || {
+				let on = n.online();
+				NAMES.iter().all(|x| on.iter().any(|o| o == x))
+			});
+		}
+	}
+
+	fn node(&self, name: &str) -> &Node {
+		self.nodes.iter().find(|n| n.name == name).unwrap()
+	}
+}
+
+impl Drop for Mesh {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			for n in &self.nodes {
+				let log = std::fs::read_to_string(n.path("state/daemon.log")).unwrap_or_default();
+				let lines: Vec<&str> = log.lines().collect();
+				eprintln!("--- {} daemon.log (tail) ---", n.name);
+				for l in &lines[lines.len().saturating_sub(40)..] {
+					eprintln!("{l}");
+				}
+			}
+		}
+		// d first: an auto-started daemon may dial c again and must not start c's daemon once c stopped.
+		for n in self.nodes.iter().rev() {
+			if let Ok(mut s) = std::os::unix::net::UnixStream::connect(n.path("state/daemon.sock")) {
+				let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+				let _ = s.write_all(b"{\"op\":\"shutdown\"}\n");
+				let _ = s.read(&mut [0u8; 256]);
+			}
+			let end = Instant::now() + Duration::from_secs(5);
+			while !procs(&n.home).is_empty() && Instant::now() < end {
+				std::thread::sleep(Duration::from_millis(50));
+			}
+		}
+		for n in &self.nodes {
+			for p in procs(&n.home) {
+				kill(p);
+			}
+		}
+	}
+}
+
+/// 300 KiB of bytes that are not text (zeros included), more than one 256 KiB blob chunk.
+fn binary_blob() -> Vec<u8> {
+	let mut x: u32 = 0x1234_5678;
+	(0..300 * 1024)
+		.map(|i| {
+			x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			if i % 7 == 0 { 0 } else { (x >> 24) as u8 }
+		})
+		.collect()
+}
+
+fn echo_server() -> String {
+	let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = l.local_addr().unwrap().to_string();
+	std::thread::spawn(move || {
+		for s in l.incoming().flatten() {
+			std::thread::spawn(move || {
+				let mut r = s.try_clone().unwrap();
+				let mut w = s;
+				let _ = std::io::copy(&mut r, &mut w);
+			});
+		}
+	});
+	addr
+}
+
+fn free_port() -> u16 {
+	std::net::TcpListener::bind("127.0.0.1:0")
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.port()
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+	for e in std::fs::read_dir(dir).ok()?.flatten() {
+		let p = e.path();
+		if p.is_dir() {
+			if let Some(f) = find_file(&p, name) {
+				return Some(f);
+			}
+		} else if p.file_name().is_some_and(|f| f == name) {
+			return Some(p);
+		}
+	}
+	None
+}
+
+fn by_id<'a>(items: &'a [Value], id: &str) -> Option<&'a Value> {
+	items.iter().find(|m| m["id"] == id)
+}
+
+#[test]
+fn messages_files_replies_and_traffic() {
+	let m = Mesh::new(|_, _| {});
+	let (a, d) = (m.node("a"), m.node("d"));
+
+	let status = d.ok(&["status"]).stdout;
+	assert!(status.contains("node") && status.contains("c (dialed"), "{status}");
+	let nodes = a.ok(&["nodes"]).stdout;
+	for n in NAMES {
+		assert!(
+			nodes
+				.lines()
+				.any(|l| l.starts_with(&format!("{n} ")) && l.contains("online")),
+			"{nodes}"
+		);
+	}
+
+	// A Claude session on a, registered by its hook; d sees it through gossip.
+	let o = a.hook(SID);
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{}", o.stderr);
+	let mine = a.json(&["sessions"]);
+	assert!(mine.as_array().unwrap().iter().any(|s| s["id"] == SID), "{mine}");
+	until("d to see a's session", || {
+		let all = d.json(&["sessions", "--all"]);
+		all.as_array()
+			.unwrap()
+			.iter()
+			.any(|s| s["id"] == SID && s["node"] == "a")
+	});
+
+	// d -> a across c and b; the next hook call shows it as additionalContext.
+	let target = format!("claude:{SID}@a");
+	let id1 = d.ok(&["send", &target, "hello", "from", "d"]).stdout.trim().to_string();
+	let got = a.json(&["inbox", "--session", &format!("claude:{SID}"), "--wait", "20"]);
+	let m1 = by_id(got.as_array().unwrap(), &id1).unwrap_or_else(|| panic!("{got}"));
+	assert_eq!(
+		(m1["text"].as_str(), m1["from_node"].as_str()),
+		(Some("hello from d"), Some("d"))
+	);
+	let o = a.hook(SID);
+	let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|_| panic!("{} {}", o.stdout, o.stderr));
+	let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+	assert!(
+		ctx.contains("hello from d") && ctx.contains("not from your user") && ctx.contains(&id1),
+		"{ctx}"
+	);
+	assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+
+	// A binary attachment arrives verified under a's received folder.
+	let blob = binary_blob();
+	std::fs::write(d.path("blob.bin"), &blob).unwrap();
+	let blob_path = d.path("blob.bin").display().to_string();
+	let id2 = d
+		.ok(&["send", &target, "file", "for", "you", "--attach", &blob_path])
+		.stdout
+		.trim()
+		.to_string();
+	let received = a.path("cache/received/d");
+	let mut at = PathBuf::new();
+	until("the attachment on a", || {
+		let items = a.inbox(&format!("claude:{SID}"));
+		let Some(p) = by_id(&items, &id2).and_then(|m| m["attachments"][0]["path"].as_str()) else {
+			return false;
+		};
+		at = PathBuf::from(p);
+		!p.is_empty() && std::fs::read(p).is_ok_and(|b| b == blob)
+	});
+	assert!(
+		at.starts_with(&received) && at.ends_with("blob.bin"),
+		"{}",
+		at.display()
+	);
+
+	// a answers the first message; the reply reaches d (whatever session d's `send` was stamped with).
+	let id3 = a
+		.ok(&["send", "--reply", &id1, "pong", "from", "a"])
+		.stdout
+		.trim()
+		.to_string();
+	until("the reply on d", || {
+		let v = d.json(&["inbox"]);
+		v.as_array()
+			.unwrap()
+			.iter()
+			.any(|m| m["id"] == id3 && m["text"] == "pong from a" && m["reply_to"] == id1 && m["from_node"] == "a")
+	});
+
+	// Traffic: out on d with a's session reached, in on a.
+	let reached = json!({"node": "a", "agent": "claude", "id": SID});
+	until("d's traffic to show the delivery", || {
+		let t = d.json(&["traffic"]);
+		t.as_array().unwrap().iter().any(|e| {
+			e["id"] == id1 && e["direction"] == "out" && e["delivered"].as_array().is_some_and(|l| l.contains(&reached))
+		})
+	});
+	let t = a.json(&["traffic", "--since", "600"]);
+	assert!(
+		t.as_array()
+			.unwrap()
+			.iter()
+			.any(|e| e["id"] == id1 && e["direction"] == "in" && e["from_node"] == "d"),
+		"{t}"
+	);
+}
+
+#[test]
+fn jobs_across_the_chain() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "b" {
+			let (log, up) = (n.path("runner.log"), n.path("env-up"));
+			let (log, up) = (q(&log.display().to_string()), q(&up.display().to_string()));
+			c.capabilities.push(CapabilityConfig {
+				id: "env/fake".into(),
+				description: "fake environment".into(),
+				probe: Some(format!("test -e {up}")),
+				runner: Some(RunnerConfig {
+					start: Some(format!("touch {up} && echo start >> {log}")),
+					sync_in: Some(format!("echo sync_in >> {log}")),
+					run: format!("echo run >> {log} && cd {{workdir}}/{{cwd}} && sh -c {{cmd_sh}}"),
+					sync_out: Some(format!("echo sync_out >> {log}")),
+					..Default::default()
+				}),
+				..Default::default()
+			});
+		}
+	});
+	let (b, d) = (m.node("b"), m.node("d"));
+	let ws = d.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::fs::write(ws.join("in.txt"), "v1\n").unwrap();
+
+	// Exit code and both streams come back across three hops.
+	let o = d.sc_in(
+		&ws,
+		&["run", "--on", "a", "--", "sh", "-c", "echo out; echo err >&2; exit 7"],
+	);
+	assert_eq!(o.code, Some(7), "{}", o.stderr);
+	assert_eq!(o.stdout, "out\n");
+	assert!(
+		o.stderr.contains("err") && o.stderr.contains("running on a"),
+		"{}",
+		o.stderr
+	);
+
+	// A changed input is synced again and the file the job made comes back.
+	std::fs::write(ws.join("in.txt"), "v2\n").unwrap();
+	let o = d.sc_in(
+		&ws,
+		&["run", "--on", "a", "--", "sh", "-c", "tr a-z A-Z < in.txt > made.txt"],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(o.stderr.contains("back: made.txt"), "{}", o.stderr);
+	assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "V2\n");
+
+	// `--needs` picks b's declared capability and runs through its runner, starting it first.
+	let o = d.sc_in(
+		&ws,
+		&[
+			"run",
+			"--needs",
+			"env/fake",
+			"--",
+			"sh",
+			"-c",
+			"echo via runner; cat in.txt",
+		],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout, "via runner\nv2\n");
+	assert!(o.stderr.contains("running on b via env/fake"), "{}", o.stderr);
+	assert_eq!(
+		std::fs::read_to_string(b.path("runner.log")).unwrap(),
+		"start\nsync_in\nrun\nsync_out\n"
+	);
+
+	// c does not let d run jobs.
+	let o = d.sc_in(&ws, &["run", "--on", "c", "--", "touch", "ran-on-c"]);
+	assert_eq!(o.code, Some(125), "{}{}", o.stdout, o.stderr);
+	assert!(o.stderr.contains("does not accept jobs from d"), "{}", o.stderr);
+	assert!(find_file(&m.node("c").home, "ran-on-c").is_none() && !ws.join("ran-on-c").exists());
+
+	// No inputs: an empty folder there, and what the job leaves comes back.
+	let o = d.sc_in(
+		&ws,
+		&[
+			"run",
+			"--on",
+			"a",
+			"--no-inputs",
+			"--",
+			"sh",
+			"-c",
+			"ls -A; printf gen > gen.txt",
+		],
+	);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout, "", "the job saw synced files");
+	assert_eq!(std::fs::read_to_string(ws.join("gen.txt")).unwrap(), "gen");
+
+	let jobs = d.json(&["jobs"]);
+	let on = |node: &str| {
+		jobs.as_array()
+			.unwrap()
+			.iter()
+			.filter(|j| j["executor"] == node)
+			.count()
+	};
+	assert_eq!((on("a"), on("b")), (3, 1), "{jobs}");
+}
+
+#[test]
+fn stash_push_and_forward() {
+	let echo = echo_server();
+	let other = echo_server();
+	let allowed = echo.clone();
+	let m = Mesh::new(move |n, c| match n.name {
+		"c" => c.stash.max_gb = 1,
+		"b" => c.tunnel.allow = vec![allowed.clone()],
+		_ => {}
+	});
+	let (a, c, d) = (m.node("a"), m.node("c"), m.node("d"));
+
+	// Stash a folder from d on c, freeing the local copy; bring it back; delete it there.
+	let keep = d.path("keep");
+	std::fs::create_dir_all(keep.join("sub")).unwrap();
+	let blob = binary_blob();
+	std::fs::write(keep.join("x.bin"), &blob).unwrap();
+	std::fs::write(keep.join("sub/y.txt"), "nested").unwrap();
+	let k = keep.display().to_string();
+	let o = d.ok(&["stash", "put", &k, "--on", "c", "--remove-local"]);
+	let id = o.stdout.lines().last().unwrap().trim().to_string();
+	assert!(!keep.exists(), "the local copy stayed: {}", o.stderr);
+	let held = c.path("cache/stash/d");
+	assert!(find_file(&held, "x.bin").is_some_and(|p| std::fs::read(p).unwrap() == blob));
+	let ls = d.json(&["stash", "ls"]);
+	let e = by_id(ls.as_array().unwrap(), &id).unwrap_or_else(|| panic!("{ls}"));
+	assert_eq!(
+		(e["holder"].as_str(), e["local_removed"].as_bool()),
+		(Some("c"), Some(true)),
+		"{e}"
+	);
+	let text = d.ok(&["stash", "ls"]).stdout;
+	assert!(text.contains(&id[..8]) && text.contains("removed"), "{text}");
+
+	d.ok(&["stash", "get", &id[..8]]);
+	assert_eq!(std::fs::read(keep.join("x.bin")).unwrap(), blob);
+	assert_eq!(std::fs::read_to_string(keep.join("sub/y.txt")).unwrap(), "nested");
+	d.ok(&["stash", "rm", &id]);
+	assert!(find_file(&held, "x.bin").is_none(), "c still holds it");
+	let ls = d.json(&["stash", "ls"]);
+	assert!(
+		by_id(ls.as_array().unwrap(), &id).is_none_or(|e| e["state"] != "stored"),
+		"{ls}"
+	);
+
+	// Push a file into a's received folder.
+	std::fs::write(d.path("note.txt"), "pushed").unwrap();
+	let o = d.ok(&["push", "a", &d.path("note.txt").display().to_string()]);
+	// The origin names the folder relative to the receiver's cache folder, which it cannot know.
+	let dir = o.stdout.trim();
+	assert!(dir.starts_with("received/d/"), "{dir}");
+	assert_eq!(
+		std::fs::read_to_string(a.path("cache").join(dir).join("note.txt")).unwrap(),
+		"pushed"
+	);
+
+	// Forward from d to an echo server through b's allow-list; a target not on it gets nothing.
+	let forward = |target: &str| {
+		let port = free_port();
+		let listen = format!("127.0.0.1:{port}");
+		let child = d.command(&["forward", "b", target, "--listen", &listen], false).spawn();
+		let bg = Bg(child.unwrap());
+		let mut s = None;
+		until("the forward to listen", || {
+			s = std::net::TcpStream::connect(&listen).ok();
+			s.is_some()
+		});
+		let mut s = s.unwrap();
+		s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+		s.write_all(b"ping").unwrap();
+		let mut buf = [0u8; 4];
+		let n = s.read(&mut buf).unwrap_or(0);
+		drop(bg);
+		buf[..n].to_vec()
+	};
+	assert_eq!(forward(&echo), b"ping");
+	assert_eq!(forward(&other), b"", "a target outside tunnel.allow answered");
+}
+
+#[test]
+fn presence_and_notices() {
+	let m = Mesh::new(|n, c| {
+		let file = q(&n.path("notice.txt").display().to_string());
+		let idle = match n.name {
+			"a" => "echo 1000",
+			"b" => "echo 900000",
+			_ => return,
+		};
+		c.presence.source = "command".into();
+		c.presence.idle_command = idle.into();
+		c.notify.command = format!(
+			"printf '%s|%s|%s|%s|%s' \"$SC_TOPIC\" \"$SC_TITLE\" \"$SC_BODY\" \"$SC_URGENCY\" \"$SC_FROM\" > {file}"
+		);
+	});
+	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
+	until("d to see a as active", || {
+		d.sc(&["presence", "--active"]).stdout == "a\n"
+	});
+	assert_eq!(a.ok(&["presence", "--active"]).stdout, "here\n");
+	let p = d.json(&["presence"]);
+	assert_eq!(p["active"], "a", "{p}");
+
+	let o = d.ok(&[
+		"notify",
+		"Build done; $(touch pwned)",
+		"all green",
+		"--topic",
+		"job-finished",
+	]);
+	assert_eq!(o.stdout.trim(), "shown on a");
+	until("the notice on a", || {
+		std::fs::read_to_string(a.path("notice.txt"))
+			.is_ok_and(|s| s == "job-finished|Build done; $(touch pwned)|all green|normal|d")
+	});
+	assert!(!b.path("notice.txt").exists());
+	assert!(find_file(&a.home, "pwned").is_none(), "the title ran as a command");
+
+	let o = d.ok(&["notify", "Direct", "--route", "b", "--urgency", "low"]);
+	assert_eq!(o.stdout.trim(), "shown on b");
+	until("the notice on b", || {
+		std::fs::read_to_string(b.path("notice.txt")).is_ok_and(|s| s == "notice|Direct||low|d")
+	});
+}
+
+#[test]
+fn custody_survives_restarts_and_autostart() {
+	let m = Mesh::new(|_, _| {});
+	let (a, c, d) = (m.node("a"), m.node("c"), m.node("d"));
+	let o = d.hook(SID);
+	assert_eq!(o.code, Some(0));
+
+	d.kill();
+	until("c to lose d", || !c.links().contains(&"d".to_string()));
+	// No send attempt while a still routes to d: each one moves the custody resend to a later tier.
+	until("a to lose its route to d", || {
+		let v = a.json(&["nodes"]);
+		v.as_array()
+			.unwrap()
+			.iter()
+			.all(|n| n["info"]["name"] != "d" || n["hops"].is_null())
+	});
+	let id = a
+		.ok(&["send", &format!("claude:{SID}@d"), "while", "you", "were", "away"])
+		.stdout
+		.trim()
+		.to_string();
+	until("a's outbox to hold it", || {
+		a.json(&["status"])["outbox"].as_u64() >= Some(1)
+	});
+
+	// The origin's custody is on disk: a killed and restarted origin still holds it.
+	a.kill();
+	a.start();
+	assert!(a.json(&["status"])["outbox"].as_u64() >= Some(1));
+
+	// d comes back by auto-start (the only command here run without SHARED_COMPUTE_NO_AUTOSTART).
+	let wait = ["inbox", "--session", &format!("claude:{SID}"), "--wait", "40", "--json"];
+	let o = finish(d.command(&wait, true), "", 3 * WAIT);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(
+		by_id(o.json().as_array().unwrap(), &id).is_some_and(|m| m["text"] == "while you were away"),
+		"{}",
+		o.stdout
+	);
+	assert!(!procs(&d.home).is_empty(), "d's daemon was not auto-started");
+	until("a's outbox to empty", || a.json(&["status"])["outbox"] == 0);
+}
+
+#[test]
+#[ignore = "bug: a restarted introducer first gossips a placeholder NodeInfo with no peers (sc-daemon lib.rs serve() \
+            starts the mesh on NodeInfo::default() before publish_loop's first build_info); c's recompute_trust \
+            (sc-mesh) then forgets d and closes its link with \"auth\", and d stops dialing c until `peer retry`"]
+fn restarted_introducer_keeps_the_links_it_introduced() {
+	let m = Mesh::new(|_, _| {});
+	let (b, d) = (m.node("b"), m.node("d"));
+	b.kill();
+	b.start();
+	until("d to see all four again", || {
+		let s = d.json(&["status"]);
+		let stopped = s["down"].as_array().unwrap().iter().find(|l| l["stopped"] == true);
+		assert!(stopped.is_none(), "d stopped dialing after b restarted: {s}");
+		let on = d.online();
+		NAMES.iter().all(|x| on.iter().any(|o| o == x))
+	});
+	m.settle();
+}
+
+struct Mcp {
+	stdin: ChildStdin,
+	lines: Receiver<String>,
+	_child: Bg,
+}
+
+impl Mcp {
+	fn new(n: &Node) -> Self {
+		let mut child = Bg(n.command(&["mcp"], false).spawn().unwrap());
+		let stdin = child.0.stdin.take().unwrap();
+		let out = child.0.stdout.take().unwrap();
+		let (tx, lines) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			for l in BufReader::new(out).lines().map_while(Result::ok) {
+				let _ = tx.send(l);
+			}
+		});
+		Self {
+			stdin,
+			lines,
+			_child: child,
+		}
+	}
+
+	fn send(&mut self, v: &Value) {
+		writeln!(self.stdin, "{v}").unwrap();
+	}
+
+	/// The reply to request `id`.
+	fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
+		self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+		loop {
+			let line = self.lines.recv_timeout(2 * WAIT).expect("an MCP reply");
+			let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+			if v["id"] == id {
+				return v;
+			}
+		}
+	}
+}
+
+#[test]
+fn mcp_server_over_the_mesh() {
+	let m = Mesh::new(|_, _| {});
+	let (a, d) = (m.node("a"), m.node("d"));
+	assert_eq!(a.hook(SID).code, Some(0));
+	let ws = d.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+
+	let mut mcp = Mcp::new(d);
+	let init = mcp.call(
+		1,
+		"initialize",
+		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}),
+	);
+	assert_eq!(init["result"]["serverInfo"]["name"], "shared-compute", "{init}");
+	mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+	let tools = mcp.call(2, "tools/list", json!({}));
+	let names: Vec<&str> = tools["result"]["tools"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|t| t["name"].as_str().unwrap())
+		.collect();
+	assert!(
+		names.contains(&"send_message") && names.contains(&"run_job"),
+		"{names:?}"
+	);
+
+	let sent = mcp.call(
+		3,
+		"tools/call",
+		json!({"name": "send_message", "arguments": {"to": format!("claude:{SID}@a"), "message": "via mcp"}}),
+	);
+	assert_eq!(sent["result"]["isError"], false, "{sent}");
+	let got = a.json(&["inbox", "--session", &format!("claude:{SID}"), "--wait", "20"]);
+	let item = got.as_array().unwrap().iter().find(|m| m["text"] == "via mcp");
+	let id = item.unwrap_or_else(|| panic!("{got}"))["id"].as_str().unwrap();
+	assert!(
+		sent["result"]["content"][0]["text"].as_str().unwrap().contains(id),
+		"{sent}"
+	);
+
+	let run = mcp.call(
+		4,
+		"tools/call",
+		json!({"name": "run_job", "arguments": {"command": "echo mcp-ok; uname -s", "cwd": ws, "on": "a"}}),
+	);
+	let t = run["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	assert_eq!(run["result"]["isError"], false, "{run}");
+	assert!(t.contains("exit code 0") && t.contains("mcp-ok"), "{t}");
+}
+
+/// The commands `shared-compute --help` (or `shared-compute CMD --help` for subcommands) lists.
+fn help_commands(args: &[&str]) -> Vec<String> {
+	let o = Command::new(BIN).args(args).arg("--help").env_clear().output().unwrap();
+	assert!(o.status.success());
+	let text = lossy(o.stdout);
+	text.lines()
+		.skip_while(|l| !l.starts_with("Commands:"))
+		.skip(1)
+		.take_while(|l| !l.trim().is_empty())
+		.filter_map(|l| l.split_whitespace().next().map(String::from))
+		.collect()
+}
+
+#[test]
+fn help_lists_every_design_command() {
+	let design = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/DESIGN.md")).unwrap();
+	let cli = design.split("\n## CLI").nth(1).expect("a CLI section");
+	let block = cli.split("```text").nth(1).unwrap().split("```").next().unwrap();
+	let top = help_commands(&[]);
+	let mut checked = 0;
+	for line in block.lines().filter_map(|l| l.strip_prefix("shared-compute ")) {
+		// The usage without the description column and bracketed options; alternatives split on `|`.
+		let usage = line.split("  ").next().unwrap();
+		let (mut depth, mut alts, mut cur) = (0i32, Vec::new(), String::new());
+		for ch in usage.chars() {
+			match ch {
+				'[' | '(' => depth += 1,
+				']' | ')' => depth -= 1,
+				'|' if depth == 0 => alts.push(std::mem::take(&mut cur)),
+				_ if depth == 0 => cur.push(ch),
+				_ => {}
+			}
+		}
+		alts.push(cur);
+		// Placeholders such as COMMAND are not commands.
+		let words: Vec<&str> = alts
+			.iter()
+			.filter_map(|a| a.split_whitespace().next())
+			.filter(|w| w.chars().any(|c| c.is_ascii_lowercase()))
+			.collect();
+		let Some(&first) = words.first() else { continue };
+		assert!(top.iter().any(|t| t == first), "`{first}` missing from --help: {top:?}");
+		for w in &words[1..] {
+			// Later alternatives are commands too, or subcommands of the first (peer, stash).
+			if !top.iter().any(|t| t == w) {
+				let sub = help_commands(&[first]);
+				assert!(sub.iter().any(|t| t == w), "`{first} {w}` missing from --help: {sub:?}");
+			}
+			checked += 1;
+		}
+		checked += 1;
+	}
+	assert!(checked > 25, "only {checked} commands found in DESIGN.md");
+}
