@@ -34,16 +34,20 @@ impl Node {
 	}
 }
 
-/// An IPv4 address when there is one (an IPv6 link-local one needs a scope a `host:port` cannot carry).
+/// A record's addresses worth dialing, private IPv4 first. Never loopback (that would be this machine, maybe its own
+/// listener on the same port), nor IPv6 link-local (it needs a scope a `host:port` cannot carry).
+fn candidates(addrs: &HashSet<ScopedIp>) -> Vec<IpAddr> {
+	let mut ips: Vec<IpAddr> = addrs
+		.iter()
+		.map(ScopedIp::to_ip_addr)
+		.filter(|ip| !ip.is_loopback() && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+		.collect();
+	ips.sort_by_key(|ip| (!ip.is_ipv4(), !matches!(ip, IpAddr::V4(v4) if v4.is_private()), *ip));
+	ips
+}
+
 fn pick(addrs: &HashSet<ScopedIp>) -> Option<IpAddr> {
-	let ips: Vec<IpAddr> = addrs.iter().map(ScopedIp::to_ip_addr).collect();
-	ips.iter()
-		.find(|ip| ip.is_ipv4())
-		.or_else(|| {
-			ips.iter()
-				.find(|ip| matches!(ip, IpAddr::V6(v6) if !v6.is_unicast_link_local()))
-		})
-		.copied()
+	candidates(addrs).first().copied()
 }
 
 /// The instance name of a record of [`SERVICE`].
@@ -120,8 +124,9 @@ pub(crate) fn advertise_invite(d: &ServiceDaemon, me: &str, slot: u16, port: u16
 	Some(full)
 }
 
-/// The address of open invite `slot` on the local network, looked for up to `wait`.
-pub async fn find_invite(slot: u16, wait: Duration) -> Result<SocketAddr> {
+/// The addresses of open invite `slot` on the local network (a machine has several: try each), looked for up to
+/// `wait`.
+pub async fn find_invite(slot: u16, wait: Duration) -> Result<Vec<SocketAddr>> {
 	let d = ServiceDaemon::new().context("mDNS cannot start here: give the inviter's address with --at HOST:PORT")?;
 	let rx = d.browse(SERVICE)?;
 	let want = slot.to_string();
@@ -129,9 +134,14 @@ pub async fn find_invite(slot: u16, wait: Duration) -> Result<SocketAddr> {
 		while let Ok(ev) = rx.recv_async().await {
 			if let ServiceEvent::ServiceResolved(s) = ev
 				&& s.txt_properties.get_property_val_str("invite") == Some(want.as_str())
-				&& let Some(ip) = pick(&s.addresses)
+				&& !candidates(&s.addresses).is_empty()
 			{
-				return Some(SocketAddr::new(ip, s.port));
+				return Some(
+					candidates(&s.addresses)
+						.into_iter()
+						.map(|ip| SocketAddr::new(ip, s.port))
+						.collect(),
+				);
 			}
 		}
 		None
@@ -151,6 +161,16 @@ mod tests {
 	fn names_and_addresses() {
 		assert_eq!(instance("laptop._shared-compute._tcp.local."), Some("laptop"));
 		assert_eq!(instance("x._http._tcp.local."), None);
+		let ip = |s: &str| ScopedIp::from(s.parse::<IpAddr>().unwrap_or(IpAddr::from([0, 0, 0, 0])));
+		let set: HashSet<ScopedIp> = ["fe80::1", "100.64.0.9", "127.0.0.1", "2001:db8::5", "192.168.1.9"]
+			.into_iter()
+			.map(ip)
+			.collect();
+		let want: Vec<IpAddr> = ["192.168.1.9", "100.64.0.9", "2001:db8::5"]
+			.iter()
+			.filter_map(|s| s.parse().ok())
+			.collect();
+		assert_eq!(candidates(&set), want);
 		let fp = fingerprint(&sc_proto::Identity::generate("x").public());
 		assert_eq!(fp.len(), 16);
 	}

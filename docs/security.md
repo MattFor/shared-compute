@@ -202,7 +202,8 @@ The listener:
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default), runs one exchange at a
   time, closes after its first joiner or after three wrong codes, and with a wrong code neither side sends anything
   about itself. Read the code out loud or show it; do not post it where strangers read.
-- A joiner's name must be new to the inviter's mesh, so it can never pose as one of the owner's machines.
+- A joiner's name must be new to the inviter's mesh, so it can never pose as one of the owner's machines, and a join
+  never rewrites an existing peer (one of the owner's machines joining by mistake is refused, its entry untouched).
 - mDNS records only ever add a first address to try for a configured peer, checked against its key fingerprint; a
   spoofed record costs one failed dial and is skipped for 5 minutes.
 

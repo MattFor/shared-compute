@@ -688,7 +688,13 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		.unwrap_err();
 	assert!(format!("{err:#}").contains("--name"), "{err:#}");
 	assert!(Config::load(&imposter.paths).unwrap().peers.is_empty());
-	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 1);
+	// One of a's own machines joining by mistake keeps both entries as they were.
+	let (before_a, before_c) = (Config::load(&a.paths).unwrap(), Config::load(&c.paths).unwrap());
+	let err = sc_daemon::join(&c.paths, &code, Some(&at), None).await.unwrap_err();
+	assert!(format!("{err:#}").contains("outside group team"), "{err:#}");
+	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
+	assert_eq!(Config::load(&c.paths).unwrap(), before_c);
+	assert_eq!(before_a.peers.len(), 1);
 
 	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None).await.unwrap();
 	assert_eq!((joined.peer.as_str(), joined.group.as_str()), ("a", "team"));

@@ -180,17 +180,17 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 		}
 		Err(e) => return Err(e),
 	};
-	let key = match check_joiner(node, &card) {
+	let group = lock(&node.invites)
+		.get(&slot)
+		.map(|i| i.group.clone())
+		.context("the invite closed")?;
+	let key = match check_joiner(node, &card, &group) {
 		Ok(k) => k,
 		Err(reason) => {
 			ch.send(&Msg::Refused { reason: reason.clone() }).await?;
 			bail!("{reason}")
 		}
 	};
-	let group = lock(&node.invites)
-		.get(&slot)
-		.map(|i| i.group.clone())
-		.context("the invite closed")?;
 	let mine = Card {
 		name: node.me.clone(),
 		key: node.key.0,
@@ -241,34 +241,44 @@ fn fail(node: &Node, slot: u16) {
 	}
 }
 
-/// A joiner's name and key, unless they clash with what this node knows: names are unique in the whole mesh.
-fn check_joiner(node: &Node, card: &Card) -> Result<PublicKey, String> {
+fn taken(name: &str) -> String {
+	format!("the name {name} is already taken here: join again with another name (`join --name NAME` on a new node)")
+}
+
+/// Why `name` with `key` cannot become a peer in `group` here, if it cannot. The name must be new, or already a
+/// peer in that same group with that key (a repeated join): never this node, another key, or a peer outside the
+/// group, whose entry a join would otherwise overwrite.
+fn clash(cfg: &Config, name: &str, key: &PublicKey, group: &str) -> Option<String> {
+	if !is_name(name) || name.len() > 64 || !is_name(group) {
+		return Some("names must be lowercase kebab-case".into());
+	}
+	match cfg.peer(name) {
+		_ if name == cfg.name => Some(taken(name)),
+		Some(p) if p.key != *key => Some(taken(name)),
+		Some(p) if p.group.as_deref() != Some(group) => Some(format!(
+			"{name} is already a peer here outside group {group}: nothing to join"
+		)),
+		_ if cfg.peer_by_key(key).is_some_and(|p| p.name != name) => {
+			Some("this node already knows that key under another name".into())
+		}
+		_ => None,
+	}
+}
+
+/// A joiner's key, unless its name clashes with this node's config or with a node it knows: names are unique in
+/// the whole mesh.
+fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<PublicKey, String> {
 	let key = PublicKey::from_slice(&card.key).map_err(|_| "a malformed key".to_string())?;
-	let taken = || {
-		format!(
-			"the name {} is already taken here: join again with another name (`join --name NAME` on a new node)",
-			card.name
-		)
-	};
-	if !is_name(&card.name) || card.name.len() > 64 {
-		return Err("the joiner's name must be lowercase kebab-case".into());
-	}
 	let cfg = node.cfg();
-	if card.name == node.me || cfg.peer(&card.name).is_some_and(|p| p.key != key) {
-		return Err(taken());
+	if let Some(why) = clash(&cfg, &card.name, &key, group) {
+		return Err(why);
 	}
-	if cfg.peer_by_key(&key).is_some_and(|p| p.name != card.name) {
-		return Err("this node already knows the joiner under another name".into());
+	let known = node.mesh.nodes().into_iter().find(|n| n.info.name == card.name);
+	match known.filter(|_| cfg.peer(&card.name).is_none()) {
+		Some(n) if n.info.key == key.0 => Err(format!("{} is already known here: nothing to join", card.name)),
+		Some(_) => Err(taken(&card.name)),
+		None => Ok(key),
 	}
-	if node
-		.mesh
-		.nodes()
-		.iter()
-		.any(|n| n.info.name == card.name && n.info.key != key.0)
-	{
-		return Err(taken());
-	}
-	Ok(key)
 }
 
 /// A peer entry for `name` in `group`, with the group's rights.
@@ -397,14 +407,27 @@ pub async fn join(paths: &Paths, code: &str, at: Option<&str>, name: Option<&str
 		sc_config::init(paths, name)?.0
 	};
 	let id = sc_config::load_or_create_identity(paths, &cfg.name)?;
-	let addr = match at {
-		Some(a) => a.to_string(),
-		None => crate::mdns::find_invite(slot, FIND_WAIT).await?.to_string(),
+	let addrs: Vec<String> = match at {
+		Some(a) => vec![a.to_string()],
+		None => crate::mdns::find_invite(slot, FIND_WAIT)
+			.await?
+			.iter()
+			.map(ToString::to_string)
+			.collect(),
 	};
-	let s = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr))
-		.await
-		.map_err(|_| anyhow!("connecting to {addr}: timed out"))?
-		.with_context(|| format!("connecting to {addr}"))?;
+	let wait = Duration::from_secs(if addrs.len() == 1 { 15 } else { 3 });
+	let (mut conn, mut why) = (None, String::new());
+	for a in &addrs {
+		match tokio::time::timeout(wait, TcpStream::connect(a)).await {
+			Ok(Ok(s)) => {
+				conn = Some(s);
+				break;
+			}
+			Ok(Err(e)) => why = format!("{a}: {e}"),
+			Err(_) => why = format!("{a}: timed out"),
+		}
+	}
+	let s = conn.ok_or_else(|| anyhow!("cannot reach the inviter ({why})"))?;
 	let seen = s.peer_addr()?;
 	let card = Card {
 		name: cfg.name.clone(),
@@ -434,16 +457,8 @@ async fn joiner_out(
 		Err(_) => bail!("the code is wrong, or the invite was closed or expired"),
 	};
 	let key = PublicKey::from_slice(&theirs.key).context("the inviter sent a malformed key")?;
-	let clash = if !is_name(&theirs.name) || !is_name(&group) {
-		Some("the inviter's name or group is not lowercase kebab-case".to_string())
-	} else if theirs.name == cfg.name || cfg.peer(&theirs.name).is_some_and(|p| p.key != key) {
-		Some(format!("the inviter's name {} is already taken here", theirs.name))
-	} else if cfg.peer_by_key(&key).is_some_and(|p| p.name != theirs.name) {
-		Some("this node already knows the inviter under another name".into())
-	} else {
-		None
-	};
-	if let Some(reason) = clash {
+	if let Some(reason) = clash(cfg, &theirs.name, &key, &group) {
+		let reason = format!("the inviter: {reason}");
 		ch.send(&Msg::Refused { reason: reason.clone() }).await?;
 		bail!("{reason}")
 	}
