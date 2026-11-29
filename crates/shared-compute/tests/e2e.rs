@@ -963,3 +963,79 @@ fn help_lists_every_design_command() {
 	}
 	assert!(checked > 25, "only {checked} commands found in DESIGN.md");
 }
+
+#[test]
+fn a_guest_joins_by_invite_and_sees_only_its_group() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.listen.tcp = vec!["127.0.0.1:0".into()];
+		}
+	});
+	let a = m.node("a");
+	let at = a.json(&["status"])["listen"][0].as_str().unwrap().to_string();
+	// A machine with nothing set up yet: `join` makes its node.
+	let e = Node {
+		name: "e",
+		home: m._root.path().join("e"),
+	};
+	std::fs::create_dir(&e.home).unwrap();
+	struct Stop<'a>(&'a Node);
+	impl Drop for Stop<'_> {
+		fn drop(&mut self) {
+			let _ = self.0.sc(&["daemon", "--stop"]);
+			for p in procs(&self.0.home) {
+				kill(p);
+			}
+		}
+	}
+	let _stop = Stop(&e);
+
+	let mut inviting = Bg(a
+		.command(&["invite", "--group", "hack", "--ttl", "2m"], false)
+		.spawn()
+		.unwrap());
+	let mut line = String::new();
+	BufReader::new(inviting.0.stdout.take().unwrap())
+		.read_line(&mut line)
+		.unwrap();
+	let code = line.trim().to_string();
+	assert!(sc_mesh::invite::parse_code(&code).is_ok(), "{code:?}");
+	// Its daemon starts with the join.
+	let joined = finish(e.command(&["join", &code, "--at", &at, "--name", "e"], true), "", WAIT);
+	assert_eq!(joined.code, Some(0), "{}{}", joined.stdout, joined.stderr);
+	assert!(
+		joined.stderr.contains("joined group hack through a"),
+		"{}",
+		joined.stderr
+	);
+	let mut err = String::new();
+	inviting.0.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+	assert!(
+		inviting.0.wait().unwrap().success() && err.contains("e joined group hack"),
+		"{err}"
+	);
+
+	// Over TCP, both ways known; the guest never hears of b, c or d, and they never hear of it.
+	until("e to see a", || e.online().contains(&"a".to_string()));
+	until("a to see e", || a.online().contains(&"e".to_string()));
+	std::thread::sleep(Duration::from_secs(3));
+	assert_eq!(e.online(), ["e", "a"]);
+	for n in ["b", "c", "d"] {
+		assert!(!m.node(n).online().contains(&"e".to_string()), "{n} heard of the guest");
+	}
+	let groups = e.ok(&["group", "ls"]).stdout;
+	assert!(
+		groups.contains("hack") && groups.contains("message,introduce"),
+		"{groups}"
+	);
+	let peers = a.ok(&["peer", "ls"]).stdout;
+	assert!(
+		peers.lines().any(|l| l.starts_with("e ") && l.contains("hack")),
+		"{peers}"
+	);
+
+	// Leaving drops the inviter and its key on the guest's side.
+	e.ok(&["group", "leave", "hack"]);
+	assert!(!e.ok(&["peer", "ls"]).stdout.contains("a "));
+	until("a to lose its link to e", || !a.links().contains(&"e".to_string()));
+}

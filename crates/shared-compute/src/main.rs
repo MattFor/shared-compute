@@ -37,6 +37,29 @@ enum Cmd {
 	/// Edit and inspect the peer table.
 	#[command(subcommand)]
 	Peer(PeerCmd),
+	/// Print a one-time code that lets another machine join a group here, and wait for it.
+	Invite {
+		/// Group the joiner goes into (made with safe defaults when the config has none).
+		#[arg(long, default_value = "team")]
+		group: String,
+		/// How long the code works: 90s, 10m, 2h (plain numbers are seconds).
+		#[arg(long, default_value = "10m", value_parser = parse_duration)]
+		ttl: u64,
+	},
+	/// Join a group with a code from `invite` (sets this machine up first when it has no config).
+	Join {
+		/// The code, such as 7-crystal-orbit.
+		code: String,
+		/// The inviter's listener, when it cannot be found on the local network.
+		#[arg(long, value_name = "HOST:PORT")]
+		at: Option<String>,
+		/// Name for a new node (default: the host name).
+		#[arg(long)]
+		name: Option<String>,
+	},
+	/// Groups of peers that see only each other and this node.
+	#[command(subcommand)]
+	Group(GroupCmd),
 	/// This node: links, peers that are down and why, jobs, outbox.
 	Status,
 	/// Every known node.
@@ -195,18 +218,34 @@ enum PeerCmd {
 	},
 }
 
+#[derive(Debug, Subcommand)]
+enum GroupCmd {
+	/// Groups with their rights and peers.
+	Ls,
+	/// Remove a group and every peer in it (their keys go with their entries).
+	Leave {
+		/// Group name.
+		name: String,
+	},
+}
+
 #[derive(Debug, Args)]
 struct PeerAddArgs {
 	/// Its node name.
 	name: String,
 	/// Its key (`ed25519:...`).
 	key: String,
-	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message).
+	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message, or the
+	/// group's rights with --group, which this may only narrow).
 	#[arg(long, value_delimiter = ',')]
 	allow: Vec<String>,
-	/// What this node may send to it: jobs, store, notify (comma-separated; default all three; `none` for nothing).
+	/// What this node may send to it: jobs, store, notify (comma-separated; default all three, or the group's with
+	/// --group; `none` for nothing).
 	#[arg(long, value_delimiter = ',')]
 	send: Vec<String>,
+	/// Put it in this `[[group]]`: it sees only that group and this node.
+	#[arg(long, value_name = "NAME")]
+	group: Option<String>,
 	#[command(flatten)]
 	dial: DialArgs,
 	/// Command that wakes it when a job needs it while it is offline.
@@ -363,6 +402,22 @@ fn parse_size(s: &str) -> Result<u64, String> {
 	}
 }
 
+/// `90s`, `10m`, `2h`, `1d`, `300` (seconds) as seconds.
+fn parse_duration(s: &str) -> Result<u64, String> {
+	let t = s.trim().to_ascii_lowercase();
+	let (num, mult) = match t.char_indices().last() {
+		Some((i, 's')) => (&t[..i], 1),
+		Some((i, 'm')) => (&t[..i], 60),
+		Some((i, 'h')) => (&t[..i], 3600),
+		Some((i, 'd')) => (&t[..i], 86400),
+		_ => (t.as_str(), 1),
+	};
+	match num.trim().parse::<u64>() {
+		Ok(n) if n > 0 => Ok(n.saturating_mul(mult)),
+		_ => Err(format!("{s:?} is not a duration like 90s, 10m or 2h")),
+	}
+}
+
 /// An absolute version of `p` (relative to the current folder), without resolving symlinks.
 fn absolute(p: &Path) -> Result<String> {
 	Ok(std::path::absolute(p)
@@ -424,6 +479,28 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			println!("shared-compute peer add {} {}", cfg.name, id.public());
 		}
 		Cmd::Peer(p) => return peer(&paths, p).await,
+		Cmd::Invite { group, ttl } => return invite(&paths, group, ttl).await,
+		Cmd::Join { code, at, name } => {
+			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref()).await?;
+			let cfg = Config::load(&paths)?;
+			let g = cfg.group(&j.group).context("the group vanished")?;
+			let list = |v: Vec<String>| if v.is_empty() { "nothing".into() } else { v.join(",") };
+			eprintln!(
+				"{} joined group {} through {}: it may {} here, this node sends it {}{}",
+				j.node,
+				j.group,
+				j.peer,
+				list(g.allow.iter().map(ToString::to_string).collect()),
+				list(g.send.iter().map(ToString::to_string).collect()),
+				if g.sandbox { "; its jobs run sandboxed" } else { "" }
+			);
+			// A new machine's daemon starts here; a running one re-reads the config.
+			match connect(&paths, true).await {
+				Ok(mut c) => expect_ok(c.request(&ApiRequest::Reload).await?)?,
+				Err(e) => eprintln!("{e:#}\nstart it with `shared-compute daemon --detach`"),
+			}
+		}
+		Cmd::Group(g) => return group(&paths, g).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes => cmds::nodes(&paths, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
@@ -491,12 +568,27 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			if !sc_config::is_name(&a.name) || a.name == cfg.name {
 				bail!("{:?} must be lowercase kebab-case and not this node's own name", a.name);
 			}
-			let allow = if a.allow.is_empty() {
-				vec!["message".to_string()]
-			} else {
-				a.allow
+			let group = match &a.group {
+				Some(g) => Some(
+					cfg.group(g)
+						.cloned()
+						.with_context(|| format!("there is no [[group]] {g}"))?,
+				),
+				None => None,
 			};
-			let allow = allow.iter().map(|p| parse_permission(p)).collect::<Result<Vec<_>>>()?;
+			let allow = match (&group, a.allow.is_empty()) {
+				(Some(g), true) => g.allow.clone(),
+				(None, true) => vec![Permission::Message],
+				(_, false) => a
+					.allow
+					.iter()
+					.map(|p| parse_permission(p))
+					.collect::<Result<Vec<_>>>()?,
+			};
+			let send = match (&group, a.send.is_empty()) {
+				(Some(g), true) => g.send.clone(),
+				_ => parse_grants(&a.send)?,
+			};
 			let d = a.dial;
 			let dial = (d.ssh.map(DialSpec::Ssh))
 				.or(d.exec.map(DialSpec::Exec))
@@ -507,11 +599,11 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				name: a.name.clone(),
 				key,
 				allow,
-				send: parse_grants(&a.send)?,
+				send,
 				dial,
 				wake: a.wake,
 				addrs: a.addrs,
-				group: None,
+				group: a.group,
 			};
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
@@ -527,7 +619,9 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 		}
 		PeerCmd::Ls => {
 			let cfg = Config::load(paths)?;
-			let mut rows = vec![out::row(["PEER", "ALLOW", "SEND", "DIAL", "WAKE", "ADDRS", "KEY"])];
+			let mut rows = vec![out::row([
+				"PEER", "GROUP", "ALLOW", "SEND", "DIAL", "WAKE", "ADDRS", "KEY",
+			])];
 			for p in &cfg.peers {
 				let dial = match &p.dial {
 					None => "-".to_string(),
@@ -541,6 +635,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				let key = p.key.to_string();
 				rows.push(vec![
 					p.name.clone(),
+					p.group.clone().unwrap_or_else(|| "-".into()),
 					allow.join(","),
 					if send.is_empty() { "-".into() } else { send.join(",") },
 					dial,
@@ -559,6 +654,76 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			let mut c = connect(paths, false).await?;
 			expect_ok(c.request(&ApiRequest::Retry { peer: name.clone() }).await?)?;
 			eprintln!("dialing {name} again");
+		}
+	}
+	Ok(0)
+}
+
+async fn invite(paths: &Paths, group: String, ttl_s: u64) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	c.start(&ApiRequest::Invite {
+		group: group.clone(),
+		ttl_s,
+	})
+	.await?;
+	match c.next().await? {
+		Some(ApiResponse::Invited { code, listen }) => {
+			println!("{code}");
+			eprintln!(
+				"on the machine joining group {group}: shared-compute join {code}\n(when it is not on this local \
+				 network, add --at HOST:PORT; this node listens on {})\nwaiting...",
+				listen.join(", ")
+			);
+		}
+		Some(other) => return Err(unexpected(other)),
+		None => bail!("the daemon closed the connection"),
+	}
+	match c.next().await? {
+		Some(ApiResponse::Joined { name }) => {
+			eprintln!("{name} joined group {group}");
+			Ok(0)
+		}
+		Some(ApiResponse::Error { message }) => {
+			eprintln!("shared-compute: {message}");
+			Ok(1)
+		}
+		Some(other) => Err(unexpected(other)),
+		None => bail!("the daemon closed the connection"),
+	}
+}
+
+async fn group(paths: &Paths, cmd: GroupCmd) -> Result<i32> {
+	match cmd {
+		GroupCmd::Ls => {
+			let cfg = Config::load(paths)?;
+			let mut rows = vec![out::row(["GROUP", "ALLOW", "SEND", "SANDBOX", "SESSIONS", "PEERS"])];
+			let list = |v: Vec<String>| if v.is_empty() { "-".into() } else { v.join(",") };
+			for g in &cfg.groups {
+				let peers = cfg.peers.iter().filter(|p| p.group.as_ref() == Some(&g.name));
+				rows.push(vec![
+					g.name.clone(),
+					list(g.allow.iter().map(ToString::to_string).collect()),
+					list(g.send.iter().map(ToString::to_string).collect()),
+					g.sandbox.to_string(),
+					if g.share_sessions { "shared" } else { "hidden" }.into(),
+					list(peers.map(|p| p.name.clone()).collect()),
+				]);
+			}
+			out::table(&rows);
+		}
+		GroupCmd::Leave { name } => {
+			let Some(gone) = Config::remove_group(paths, &name)? else {
+				bail!("no group {name}");
+			};
+			eprintln!(
+				"group {name} removed{}",
+				if gone.is_empty() {
+					String::new()
+				} else {
+					format!(" with its peers {}", gone.join(", "))
+				}
+			);
+			reload(paths).await;
 		}
 	}
 	Ok(0)
@@ -825,6 +990,31 @@ mod tests {
 			panic!()
 		};
 		assert_eq!(output.as_deref(), Some("z"));
+	}
+
+	#[test]
+	fn team_args() {
+		assert_eq!((parse_duration("90s"), parse_duration("10m")), (Ok(90), Ok(600)));
+		assert_eq!((parse_duration("2h"), parse_duration("300")), (Ok(7200), Ok(300)));
+		assert!(parse_duration("0m").is_err() && parse_duration("soon").is_err() && parse_duration("").is_err());
+		let Cmd::Invite { group, ttl } = parse(&["invite"]).cmd else {
+			panic!()
+		};
+		assert_eq!((group.as_str(), ttl), ("team", 600));
+		let Cmd::Join { code, at, name } = parse(&["join", "7-crystal-orbit", "--at", "10.0.0.2:7810"]).cmd else {
+			panic!()
+		};
+		assert_eq!(
+			(code.as_str(), at.as_deref(), name),
+			("7-crystal-orbit", Some("10.0.0.2:7810"), None)
+		);
+		let Cmd::Peer(PeerCmd::Add(a)) = parse(&["peer", "add", "x", "ed25519:k", "--group", "hack"]).cmd else {
+			panic!()
+		};
+		assert_eq!(a.group.as_deref(), Some("hack"));
+		assert!(
+			matches!(parse(&["group", "leave", "hack"]).cmd, Cmd::Group(GroupCmd::Leave { name }) if name == "hack")
+		);
 	}
 
 	#[test]
