@@ -14,6 +14,11 @@ macOS and Windows code compiles from Linux too: `rustup target add x86_64-apple-
 then `cargo clippy --workspace --all-targets --target TARGET -- -D warnings` for each. The `Ports` workflow builds
 and tests natively on both; it runs only when started by hand.
 
+No C toolchain is needed: `rust-lld` links the static binaries. On macOS `cargo build` needs Xcode's command line
+tools (for the linker). On Windows the MSVC toolchain needs nothing more; the GNU one (`x86_64-pc-windows-gnu`) also
+needs MinGW's `dlltool` and `as` on `PATH` (MSYS2's `ucrt64\bin`, last) for the import libraries of the `windows`
+crates, and `RUSTFLAGS=-Clink-self-contained=yes` so Rust's own linker is used.
+
 Shell scripts pass `shellcheck` and `shfmt -d -i 4 -ci -bn`.
 
 ## Layout
