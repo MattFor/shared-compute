@@ -209,12 +209,12 @@ impl HashCache {
 			out.push_str(&serde_json::to_string(&l)?);
 			out.push('\n');
 		}
-		if let Some(d) = file.parent() {
-			fs::create_dir_all(d)?;
-		}
-		let tmp = file.with_extension("tmp");
-		fs::write(&tmp, out)?;
-		fs::rename(&tmp, file)?;
+		let dir = file.parent().context("hash cache without a folder")?;
+		fs::create_dir_all(dir)?;
+		// A temp file of its own: two jobs from one origin may save at once.
+		let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+		tmp.write_all(out.as_bytes())?;
+		tmp.persist(file)?;
 		Ok(())
 	}
 }

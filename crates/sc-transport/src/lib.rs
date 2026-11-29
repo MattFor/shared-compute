@@ -341,10 +341,12 @@ mod tests {
 
 	#[tokio::test]
 	async fn tcp_and_unix_dial() {
-		let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = l.local_addr().unwrap().to_string();
-		drop(l);
+		// Bound but not listening: the port stays ours (no parallel test can take it) and refuses connections.
+		let s = tokio::net::TcpSocket::new_v4().unwrap();
+		s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+		let addr = s.local_addr().unwrap().to_string();
 		let e = dial(&DialSpec::Tcp(addr), &[]).await.err();
+		drop(s);
 		assert!(matches!(e, Some(DialError::Unreachable(_))), "{e:?}");
 
 		let d = tempfile::tempdir().unwrap();
