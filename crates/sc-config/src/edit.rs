@@ -1,6 +1,6 @@
-//! Comment-preserving edits of `config.toml` (peer add and remove).
+//! Comment-preserving edits of `config.toml` (peers and groups).
 
-use crate::PeerConfig;
+use crate::{GroupConfig, PeerConfig};
 use anyhow::{Context, Result};
 use std::path::Path;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
@@ -18,16 +18,34 @@ fn write(f: &Path, doc: &DocumentMut) -> Result<()> {
 	Ok(())
 }
 
-fn peer_table(p: &PeerConfig) -> Result<Table> {
+fn load(f: &Path) -> Result<crate::Config> {
+	crate::Config::load(&crate::Paths {
+		config_dir: f.parent().map(Path::to_path_buf).unwrap_or_default(),
+		state_dir: Default::default(),
+		cache_dir: Default::default(),
+		run_dir: Default::default(),
+	})
+}
+
+fn list<T: ToString>(items: &[T]) -> Item {
+	value(items.iter().map(ToString::to_string).collect::<toml_edit::Array>())
+}
+
+/// `group`: the peer's group. `allow` and `send` equal to the group's are left out, so the peer follows later
+/// changes to the group.
+fn peer_table(p: &PeerConfig, group: Option<&GroupConfig>) -> Table {
 	let mut t = Table::new();
 	t["name"] = value(p.name.as_str());
 	t["key"] = value(p.key.to_string());
-	let mut allow = toml_edit::Array::new();
-	for a in &p.allow {
-		allow.push(a.to_string());
+	if let Some(g) = &p.group {
+		t["group"] = value(g.as_str());
 	}
-	t["allow"] = value(allow);
-	t["send"] = value(p.send.iter().map(ToString::to_string).collect::<toml_edit::Array>());
+	if group.is_none_or(|g| g.allow != p.allow) {
+		t["allow"] = list(&p.allow);
+	}
+	if group.is_none_or(|g| g.send != p.send) {
+		t["send"] = list(&p.send);
+	}
 	if let Some(d) = &p.dial {
 		let (k, v) = match d {
 			crate::DialSpec::Ssh(s) => ("ssh", s),
@@ -43,41 +61,50 @@ fn peer_table(p: &PeerConfig) -> Result<Table> {
 		t["wake"] = value(w.as_str());
 	}
 	if !p.addrs.is_empty() {
-		t["addrs"] = value(p.addrs.iter().map(String::as_str).collect::<toml_edit::Array>());
+		t["addrs"] = list(&p.addrs);
 	}
-	Ok(t)
+	t
 }
 
-pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
-	let mut doc = read(f)?;
-	let new = peer_table(p)?;
-	// An empty inline `peer = []` becomes a list of tables.
+/// The `[[name]]` list of tables, made when missing (an empty inline `name = []` becomes one).
+fn tables<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut ArrayOfTables> {
 	if doc
-		.get("peer")
+		.get(name)
 		.and_then(Item::as_array)
 		.is_some_and(toml_edit::Array::is_empty)
 	{
-		doc.remove("peer");
+		doc.remove(name);
 	}
-	let peers = doc.entry("peer").or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
-	let arr = peers
+	doc.entry(name)
+		.or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
 		.as_array_of_tables_mut()
-		.context("`peer` in config.toml is not a list of [[peer]] tables")?;
-	let at = arr
-		.iter()
-		.position(|t| t.get("name").and_then(|v| v.as_str()) == Some(p.name.as_str()));
+		.with_context(|| format!("`{name}` in config.toml is not a list of [[{name}]] tables"))
+}
+
+fn named(t: &Table, name: &str) -> bool {
+	t.get("name").and_then(|v| v.as_str()) == Some(name)
+}
+
+pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
+	let group = match &p.group {
+		Some(g) => Some(
+			load(f)?
+				.group(g)
+				.cloned()
+				.with_context(|| format!("there is no [[group]] {g}"))?,
+		),
+		None => None,
+	};
+	let mut doc = read(f)?;
+	let new = peer_table(p, group.as_ref());
+	let arr = tables(&mut doc, "peer")?;
+	let at = arr.iter().position(|t| named(t, &p.name));
 	match at {
 		Some(i) => *arr.get_mut(i).context("peer vanished")? = new,
 		None => arr.push(new),
 	}
 	write(f, &doc)?;
-	crate::Config::load(&crate::Paths {
-		config_dir: f.parent().map(Path::to_path_buf).unwrap_or_default(),
-		state_dir: Default::default(),
-		cache_dir: Default::default(),
-		run_dir: Default::default(),
-	})
-	.context("the edited config.toml does not load")?;
+	load(f).context("the edited config.toml does not load")?;
 	Ok(())
 }
 
@@ -87,12 +114,53 @@ pub(crate) fn remove_peer(f: &Path, name: &str) -> Result<bool> {
 		return Ok(false);
 	};
 	let before = arr.len();
-	arr.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
+	arr.retain(|t| !named(t, name));
 	let removed = arr.len() != before;
 	if removed {
 		write(f, &doc)?;
 	}
 	Ok(removed)
+}
+
+pub(crate) fn ensure_group(f: &Path, g: &GroupConfig) -> Result<bool> {
+	if load(f)?.group(&g.name).is_some() {
+		return Ok(false);
+	}
+	let mut doc = read(f)?;
+	let mut t = Table::new();
+	t["name"] = value(g.name.as_str());
+	t["allow"] = list(&g.allow);
+	t["send"] = list(&g.send);
+	t["sandbox"] = value(g.sandbox);
+	t["share_sessions"] = value(g.share_sessions);
+	tables(&mut doc, "group")?.push(t);
+	write(f, &doc)?;
+	load(f).context("the edited config.toml does not load")?;
+	Ok(true)
+}
+
+pub(crate) fn remove_group(f: &Path, name: &str) -> Result<Option<Vec<String>>> {
+	let mut doc = read(f)?;
+	let Some(groups) = doc.get_mut("group").and_then(Item::as_array_of_tables_mut) else {
+		return Ok(None);
+	};
+	let before = groups.len();
+	groups.retain(|t| !named(t, name));
+	if groups.len() == before {
+		return Ok(None);
+	}
+	let mut gone = Vec::new();
+	if let Some(peers) = doc.get_mut("peer").and_then(Item::as_array_of_tables_mut) {
+		peers.retain(|t| {
+			let member = t.get("group").and_then(|v| v.as_str()) == Some(name);
+			if member && let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+				gone.push(n.to_string());
+			}
+			!member
+		});
+	}
+	write(f, &doc)?;
+	Ok(Some(gone))
 }
 
 #[cfg(test)]
@@ -123,5 +191,95 @@ mod tests {
 		assert!(Config::remove_peer(&p, "beta").unwrap());
 		assert!(!Config::remove_peer(&p, "beta").unwrap());
 		assert!(Config::load(&p).unwrap().peers.is_empty());
+	}
+
+	#[test]
+	fn group_peers_inherit_and_leave_with_their_group() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let g = GroupConfig {
+			name: "team".into(),
+			allow: vec![Permission::Message, Permission::Jobs],
+			send: vec![Grant::Jobs],
+			..Default::default()
+		};
+		let member = |n: &str| PeerConfig {
+			group: Some("team".into()),
+			allow: g.allow.clone(),
+			send: g.send.clone(),
+			..PeerConfig::new(n, Identity::generate(n).public())
+		};
+		assert!(
+			Config::upsert_peer(&p, &member("beta")).is_err(),
+			"the group must exist first"
+		);
+		assert!(Config::ensure_group(&p, &g).unwrap());
+		let other = GroupConfig {
+			name: "team".into(),
+			..Default::default()
+		};
+		assert!(!Config::ensure_group(&p, &other).unwrap(), "an existing group is kept");
+		Config::upsert_peer(&p, &member("beta")).unwrap();
+		let narrow = PeerConfig {
+			allow: vec![Permission::Message],
+			..member("gamma")
+		};
+		Config::upsert_peer(&p, &narrow).unwrap();
+		Config::upsert_peer(&p, &PeerConfig::new("home", Identity::generate("home").public())).unwrap();
+		let text = std::fs::read_to_string(p.config_file()).unwrap();
+		let entry = |n: &str| text.split("[[").find(|t| t.contains(n)).unwrap().to_string();
+		assert!(
+			!entry("beta").contains("allow") && !entry("beta").contains("send"),
+			"{text}"
+		);
+		assert!(
+			entry("gamma").contains("allow") && !entry("gamma").contains("send"),
+			"{text}"
+		);
+		let c = Config::load(&p).unwrap();
+		assert_eq!(c.peer("beta").unwrap().allow, g.allow);
+		assert_eq!(c.peer("gamma").unwrap().allow, [Permission::Message]);
+		// The group loses jobs; gamma asks for tunnel on top of what it had.
+		let edited = text
+			.replacen("allow = [\"message\", \"jobs\"]", "allow = [\"message\"]", 1)
+			.replace(
+				"group = \"team\"\nallow = [\"message\"]",
+				"group = \"team\"\nallow = [\"message\", \"tunnel\"]",
+			);
+		assert_ne!(edited, text);
+		std::fs::write(p.config_file(), edited).unwrap();
+		let c = Config::load(&p).unwrap();
+		assert_eq!(
+			c.peer("beta").unwrap().allow,
+			[Permission::Message],
+			"a narrower group narrows its peers"
+		);
+		assert_eq!(
+			c.peer("gamma").unwrap().allow,
+			[Permission::Message],
+			"a peer cannot widen its group"
+		);
+		assert_eq!(c.peer("beta").unwrap().send, [Grant::Jobs]);
+		assert_eq!(
+			c.peer("home").unwrap().send,
+			ALL_GRANTS,
+			"peers outside groups are unchanged"
+		);
+		let mut gone = Config::remove_group(&p, "team").unwrap().unwrap();
+		gone.sort();
+		assert_eq!(gone, ["beta", "gamma"]);
+		let c = Config::load(&p).unwrap();
+		assert!(c.groups.is_empty() && c.peers.len() == 1);
+		assert_eq!(Config::remove_group(&p, "team").unwrap(), None);
+		std::fs::write(
+			p.config_file(),
+			format!(
+				"name = \"alpha\"\n[[peer]]\nname = \"x\"\nkey = \"{}\"\ngroup = \"nope\"\n",
+				c.peers[0].key
+			),
+		)
+		.unwrap();
+		assert!(Config::load(&p).is_err(), "a peer in a missing group");
 	}
 }

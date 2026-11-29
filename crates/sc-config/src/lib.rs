@@ -202,6 +202,13 @@ pub struct Config {
 	pub notify: NotifyConfig,
 	/// What one other node may cost this one.
 	pub limits: LimitsConfig,
+	/// TCP listeners for raw mesh links and invite joins.
+	pub listen: ListenConfig,
+	/// Finding peers on the local network.
+	pub discovery: DiscoveryConfig,
+	/// Groups of peers that see only each other (teams, hackathons).
+	#[serde(rename = "group", skip_serializing_if = "Vec::is_empty")]
+	pub groups: Vec<GroupConfig>,
 	/// Known nodes.
 	#[serde(rename = "peer", skip_serializing_if = "Vec::is_empty")]
 	pub peers: Vec<PeerConfig>,
@@ -402,6 +409,66 @@ impl Default for LimitsConfig {
 	}
 }
 
+/// `[listen]`: TCP addresses that take raw mesh links (the same Noise handshake and trust checks as `link.sock`)
+/// and invite joins.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenConfig {
+	/// `host:port` addresses to listen on (`0.0.0.0:7810`); empty listens nowhere.
+	pub tcp: Vec<String>,
+	/// New connections taken from one source address per minute; more are closed at once.
+	pub handshakes_per_minute: u32,
+	/// Connections that have not finished their handshake at once, from all addresses together.
+	pub max_pending: u32,
+}
+
+impl Default for ListenConfig {
+	fn default() -> Self {
+		Self {
+			tcp: Vec::new(),
+			handshakes_per_minute: 30,
+			max_pending: 32,
+		}
+	}
+}
+
+/// `[discovery]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryConfig {
+	/// Advertise the TCP listener on the local network (mDNS, name and key fingerprint only) and dial peers found
+	/// there directly, before their configured `dial`.
+	pub mdns: bool,
+}
+
+/// `[[group]]`: peers that see only each other and this node, with shared default rights.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupConfig {
+	/// Group name (lowercase kebab-case).
+	pub name: String,
+	/// What its peers may do here; a peer's own `allow` may only narrow it.
+	pub allow: Vec<Permission>,
+	/// What this node may send to its peers; a peer's own `send` may only narrow it.
+	pub send: Vec<Grant>,
+	/// Jobs from its peers run in the executor's sandbox.
+	pub sandbox: bool,
+	/// Its peers see this node's agent sessions.
+	pub share_sessions: bool,
+}
+
+impl Default for GroupConfig {
+	fn default() -> Self {
+		Self {
+			name: String::new(),
+			allow: vec![Permission::Message, Permission::Introduce],
+			send: Vec::new(),
+			sandbox: true,
+			share_sessions: false,
+		}
+	}
+}
+
 /// `[presence]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -540,6 +607,9 @@ pub struct PeerConfig {
 	/// Addresses its connections come from, to tell which node an ssh session was opened from (presence).
 	#[serde(default)]
 	pub addrs: Vec<String>,
+	/// The `[[group]]` it belongs to: it sees only that group and this node, and its rights default to the group's.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
 }
 
 fn default_allow() -> Vec<Permission> {
@@ -566,6 +636,7 @@ impl PeerConfig {
 			dial: None,
 			wake: None,
 			addrs: Vec::new(),
+			group: None,
 		}
 	}
 }
@@ -629,7 +700,39 @@ impl Config {
 	pub fn load(paths: &Paths) -> Result<Self> {
 		let f = paths.config_file();
 		let text = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
-		let c: Self = toml::from_str(&text).with_context(|| format!("parsing {}", f.display()))?;
+		Self::parse(&text).with_context(|| format!("parsing {}", f.display()))
+	}
+
+	/// Parse and check config text. A group peer without `allow` or `send` gets its group's; with them, only what
+	/// the group also has.
+	pub fn parse(text: &str) -> Result<Self> {
+		let mut c: Self = toml::from_str(text)?;
+		let raw: toml::Table = text.parse()?;
+		let given: Vec<(bool, bool)> = raw
+			.get("peer")
+			.and_then(toml::Value::as_array)
+			.map(|a| {
+				a.iter()
+					.map(|p| (p.get("allow").is_some(), p.get("send").is_some()))
+					.collect()
+			})
+			.unwrap_or_default();
+		let groups = c.groups.clone();
+		for (p, (allow, send)) in c.peers.iter_mut().zip(given) {
+			let Some(g) = p.group.as_ref().and_then(|n| groups.iter().find(|g| g.name == *n)) else {
+				continue;
+			};
+			if allow {
+				p.allow.retain(|a| g.allow.contains(a));
+			} else {
+				p.allow = g.allow.clone();
+			}
+			if send {
+				p.send.retain(|s| g.send.contains(s));
+			} else {
+				p.send = g.send.clone();
+			}
+		}
 		c.validate()?;
 		Ok(c)
 	}
@@ -639,6 +742,12 @@ impl Config {
 		if !is_name(&self.name) {
 			bail!("name {:?} must be lowercase kebab-case", self.name)
 		}
+		let mut groups = std::collections::BTreeSet::new();
+		for g in &self.groups {
+			if !is_name(&g.name) || !groups.insert(&g.name) {
+				bail!("group name {:?} must be lowercase kebab-case and listed once", g.name)
+			}
+		}
 		let mut seen = std::collections::BTreeSet::new();
 		for p in &self.peers {
 			if !is_name(&p.name) {
@@ -646,6 +755,9 @@ impl Config {
 			}
 			if p.name == self.name || !seen.insert(&p.name) {
 				bail!("peer {} is listed twice or is this node", p.name)
+			}
+			if let Some(g) = p.group.as_ref().filter(|g| !groups.contains(g)) {
+				bail!("peer {} is in group {g}, which has no [[group]] table", p.name)
 			}
 		}
 		for c in &self.capabilities {
@@ -679,6 +791,11 @@ impl Config {
 		self.peers.iter().find(|p| p.key == *key)
 	}
 
+	/// A group by name.
+	pub fn group(&self, name: &str) -> Option<&GroupConfig> {
+		self.groups.iter().find(|g| g.name == name)
+	}
+
 	/// CPUs per job after defaults.
 	pub fn cpus_per_job(&self, cpus: u32) -> u32 {
 		if self.jobs.cpus_per_job == 0 {
@@ -705,6 +822,18 @@ impl Config {
 	/// Remove a peer from `config.toml`, keeping the rest of the file as it is. Returns whether it was there.
 	pub fn remove_peer(paths: &Paths, name: &str) -> Result<bool> {
 		edit::remove_peer(&paths.config_file(), name)
+	}
+
+	/// Add a `[[group]]` with `group`'s values unless one with its name exists (which is kept as it is). Returns
+	/// whether it was added.
+	pub fn ensure_group(paths: &Paths, group: &GroupConfig) -> Result<bool> {
+		edit::ensure_group(&paths.config_file(), group)
+	}
+
+	/// Remove a `[[group]]` and every peer in it. Returns the removed peers' names, or `None` when there was no
+	/// such group.
+	pub fn remove_group(paths: &Paths, name: &str) -> Result<Option<Vec<String>>> {
+		edit::remove_group(&paths.config_file(), name)
 	}
 }
 

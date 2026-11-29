@@ -511,6 +511,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				dial,
 				wake: a.wake,
 				addrs: a.addrs,
+				group: None,
 			};
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
