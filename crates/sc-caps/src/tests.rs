@@ -18,7 +18,7 @@ fn find<'a>(caps: &'a [Capability], id: &str) -> &'a Capability {
 
 #[test]
 fn slugs_and_versions() {
-	assert_eq!(slug("NVIDIA GeForce RTX 2070 SUPER"), "nvidia-geforce-rtx-2070-super");
+	assert_eq!(slug("NVIDIA GeForce RTX 9999 SUPER"), "nvidia-geforce-rtx-9999-super");
 	assert_eq!(slug("llama3:8b"), "llama3-8b");
 	assert_eq!(slug("  A__b  "), "a-b");
 	assert_eq!(

@@ -132,7 +132,7 @@ mod tests {
 
 	#[test]
 	fn prefix_and_attrs() {
-		let gpu = cap("gpu/nvidia/rtx-2070-super", &[("mem_mb", "8192")], CapState::Ready);
+		let gpu = cap("gpu/nvidia/rtx-9999-super", &[("mem_mb", "8192")], CapState::Ready);
 		assert!(Requirement::parse("gpu").unwrap().matches(&gpu));
 		assert!(Requirement::parse("gpu/nvidia").unwrap().matches(&gpu));
 		assert!(!Requirement::parse("gpu/amd").unwrap().matches(&gpu));
@@ -142,7 +142,7 @@ mod tests {
 		);
 		assert!(Requirement::parse("gpu/nvidia:mem_mb>=6000").unwrap().matches(&gpu));
 		assert!(!Requirement::parse("gpu/nvidia:mem_mb>=9000").unwrap().matches(&gpu));
-		assert!(!Requirement::parse("gpu/nvidia/rtx-2070-super/x").unwrap().matches(&gpu));
+		assert!(!Requirement::parse("gpu/nvidia/rtx-9999-super/x").unwrap().matches(&gpu));
 	}
 
 	#[test]

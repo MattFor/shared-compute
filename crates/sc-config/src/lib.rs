@@ -859,10 +859,15 @@ mod tests {
 
 	#[test]
 	fn names_and_fill() {
-		assert!(is_name("pc") && is_name("my-node-2") && !is_name("Pc") && !is_name("a--b") && !is_name("-a"));
+		assert!(
+			is_name("desktop") && is_name("my-node-2") && !is_name("Desktop") && !is_name("a--b") && !is_name("-a")
+		);
 		assert_eq!(
-			fill("ssh {peer} link --from {self}", &[("peer", "pi"), ("self", "pc")]),
-			"ssh pi link --from pc"
+			fill(
+				"ssh {peer} link --from {self}",
+				&[("peer", "server"), ("self", "desktop")]
+			),
+			"ssh server link --from desktop"
 		);
 	}
 
@@ -875,10 +880,10 @@ name = "laptop"
 [jobs]
 max_jobs = 0
 [[peer]]
-name = "pc"
+name = "desktop"
 key = "{k}"
 allow = ["message", "jobs"]
-dial = {{ ssh = "ssh pc shared-compute link --from {{self}}" }}
+dial = {{ ssh = "ssh desktop shared-compute link --from {{self}}" }}
 [[capability]]
 id = "vm/windows-11"
 probe = "true"
@@ -892,14 +897,14 @@ stop_idle_min = 30
 		c.validate().unwrap();
 		assert_eq!(c.jobs.max_jobs, 0);
 		assert_eq!(c.jobs.nice, 10, "defaults fill the rest of a table");
-		assert!(c.peer("pc").unwrap().may(Permission::Jobs));
+		assert!(c.peer("desktop").unwrap().may(Permission::Jobs));
 		assert_eq!(
-			c.peer("pc").unwrap().send,
+			c.peer("desktop").unwrap().send,
 			ALL_GRANTS,
 			"existing configs keep sending everything"
 		);
 		assert!(c.policy.introduced_send.is_empty(), "introduced nodes get nothing");
-		assert!(matches!(c.peer("pc").unwrap().dial, Some(DialSpec::Ssh(_))));
+		assert!(matches!(c.peer("desktop").unwrap().dial, Some(DialSpec::Ssh(_))));
 		assert_eq!(c.capabilities[0].runner.as_ref().unwrap().stop_idle_min, Some(30));
 	}
 }
