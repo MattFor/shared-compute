@@ -79,7 +79,7 @@ pub struct Delivery {
 	pub body: Vec<u8>,
 	/// What the origin may do here (from config or introduction).
 	pub allow: Vec<sc_config::Permission>,
-	/// The origin is in a `[[group]]` with `sandbox = true`: its jobs run sandboxed.
+	/// The origin's `[[peer]]` entry or its `[[group]]` has `sandbox = true`: its jobs run sandboxed.
 	pub sandbox: bool,
 }
 
@@ -355,11 +355,13 @@ impl State {
 		}
 	}
 
-	/// Whether jobs from `name` run sandboxed here (its group says so).
+	/// Whether jobs from `name` run sandboxed here (its peer entry or its group says so).
 	fn sandboxed(&self, name: &str) -> bool {
-		self.scope_of(name)
-			.and_then(|g| self.cfg.group(g))
-			.is_some_and(|g| g.sandbox)
+		self.cfg.peer(name).is_some_and(|p| p.sandbox)
+			|| self
+				.scope_of(name)
+				.and_then(|g| self.cfg.group(g))
+				.is_some_and(|g| g.sandbox)
 	}
 
 	/// This node's `NodeInfo` as nodes of `scope` see it: only nodes of that scope in `links`, `peers`,

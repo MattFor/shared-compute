@@ -600,6 +600,9 @@ pub struct PeerConfig {
 	/// The `[[group]]` it belongs to: it sees only that group and this node, and its rights default to the group's.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub group: Option<String>,
+	/// Jobs from it run in the executor's sandbox, as a sandboxed group's do.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub sandbox: bool,
 }
 
 fn default_allow() -> Vec<Permission> {
@@ -627,6 +630,7 @@ impl PeerConfig {
 			wake: None,
 			addrs: Vec::new(),
 			group: None,
+			sandbox: false,
 		}
 	}
 }

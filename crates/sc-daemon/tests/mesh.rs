@@ -956,6 +956,16 @@ fn ran(events: &[ApiResponse]) -> (String, Option<i32>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_peers_jobs_run_sandboxed_whatever_it_asks() {
+	guests_jobs_run_sandboxed(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_marked_sandbox_has_its_jobs_run_sandboxed() {
+	guests_jobs_run_sandboxed(false).await;
+}
+
+/// b's jobs on a run sandboxed, because b is in a group (`in_group`) or its own peer entry says `sandbox = true`.
+async fn guests_jobs_run_sandboxed(in_group: bool) {
 	use Permission::{Jobs, Message};
 	let sandbox = sc_config::SandboxConfig {
 		backend: sc_config::SandboxBackend::Bwrap,
@@ -971,13 +981,19 @@ async fn a_group_peers_jobs_run_sandboxed_whatever_it_asks() {
 	std::fs::write(&marker, "outside the workspace").unwrap();
 	let (a, b) = (Home::new("a"), Home::new("b"));
 	let mut guest = b.peer(&[Message, Jobs], false);
-	guest.group = Some("team".into());
+	if in_group {
+		guest.group = Some("team".into());
+	} else {
+		guest.sandbox = true;
+	}
 	let mut ca = a.config(vec![guest]);
-	ca.groups = vec![sc_config::GroupConfig {
-		name: "team".into(),
-		allow: vec![Message, Jobs],
-		..Default::default()
-	}];
+	if in_group {
+		ca.groups = vec![sc_config::GroupConfig {
+			name: "team".into(),
+			allow: vec![Message, Jobs],
+			..Default::default()
+		}];
+	}
 	ca.save(&a.paths).unwrap();
 	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
 	let (ta, tb) = (a.start().await, b.start().await);

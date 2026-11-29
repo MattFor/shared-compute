@@ -259,6 +259,9 @@ struct PeerAddArgs {
 	/// Address its connections come from (repeatable).
 	#[arg(long = "addr", value_name = "IP")]
 	addrs: Vec<String>,
+	/// Run its jobs in the sandbox, whatever they ask for.
+	#[arg(long)]
+	sandbox: bool,
 }
 
 #[derive(Debug, Args)]
@@ -614,6 +617,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				wake: a.wake,
 				addrs: a.addrs,
 				group: a.group,
+				sandbox: a.sandbox,
 			};
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
@@ -630,7 +634,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 		PeerCmd::Ls => {
 			let cfg = Config::load(paths)?;
 			let mut rows = vec![out::row([
-				"PEER", "GROUP", "ALLOW", "SEND", "DIAL", "WAKE", "ADDRS", "KEY",
+				"PEER", "GROUP", "SANDBOX", "ALLOW", "SEND", "DIAL", "WAKE", "ADDRS", "KEY",
 			])];
 			for p in &cfg.peers {
 				let dial = match &p.dial {
@@ -646,6 +650,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				rows.push(vec![
 					p.name.clone(),
 					p.group.clone().unwrap_or_else(|| "-".into()),
+					if p.sandbox { "yes" } else { "-" }.into(),
 					allow.join(","),
 					if send.is_empty() { "-".into() } else { send.join(",") },
 					dial,

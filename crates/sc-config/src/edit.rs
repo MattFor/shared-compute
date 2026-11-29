@@ -63,6 +63,9 @@ fn peer_table(p: &PeerConfig, group: Option<&GroupConfig>) -> Table {
 	if !p.addrs.is_empty() {
 		t["addrs"] = list(&p.addrs);
 	}
+	if p.sandbox {
+		t["sandbox"] = value(true);
+	}
 	t
 }
 
@@ -180,13 +183,14 @@ mod tests {
 			allow: vec![Permission::Message, Permission::Jobs],
 			send: vec![Grant::Notify],
 			dial: Some(DialSpec::Exec("true".into())),
+			sandbox: true,
 			..PeerConfig::new("beta", key)
 		};
 		Config::upsert_peer(&p, &peer).unwrap();
 		Config::upsert_peer(&p, &peer).unwrap();
 		let c = Config::load(&p).unwrap();
 		assert_eq!(c.peers.len(), 1);
-		assert_eq!(c.peers[0], peer);
+		assert_eq!(c.peers[0], peer, "every field survives, sandbox included");
 		assert!(std::fs::read_to_string(&f).unwrap().contains("# keep me"));
 		assert!(Config::remove_peer(&p, "beta").unwrap());
 		assert!(!Config::remove_peer(&p, "beta").unwrap());

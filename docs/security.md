@@ -28,8 +28,9 @@ Defended against:
 - Replays of old traffic, including after a restart (see [Replay window](#replay-window)).
 
 Not defended against:
-- A peer allowed `jobs` whose jobs are not sandboxed: it runs commands as the daemon's user, like a login. Sandboxed
-  jobs are contained, within the limits in [Sandboxed jobs](#sandboxed-jobs).
+- A peer allowed `jobs` whose jobs are not sandboxed: it runs commands as the daemon's user, like a login. If that
+  user is in the `docker` or `libvirt` group, that is root. Give such a peer `sandbox = true`; sandboxed jobs are
+  contained, within the limits in [Sandboxed jobs](#sandboxed-jobs).
 - What relays still learn: who talks to whom, when, and how much. Gossip (each node's capabilities, sessions with
   their folders, load, presence, peers) is signed but readable by every member.
 - The destination: the holder of a stash, and the receiver of attachments or a push, keep the files unencrypted on
@@ -158,9 +159,10 @@ inodes; part-by-part file lists one per node; seen envelope ids 200,000 per orig
 
 ## Sandboxed jobs
 
-Jobs from group peers (and any job, with `jobs.sandbox = "always"`) run in bubblewrap or podman (`[sandbox]` in
-`docs/config.md`). The executing node decides: the origin's own flag can only ask for a sandbox, never skip one, and
-a node with no working sandbox refuses the job instead of running it unsandboxed.
+Jobs from group peers and from peers with `sandbox = true` (and any job, with `jobs.sandbox = "always"`) run in
+bubblewrap or podman (`[sandbox]` in `docs/config.md`). The executing node decides: the origin's own flag can only
+ask for a sandbox, never skip one, and a node with no working sandbox refuses the job instead of running it
+unsandboxed.
 
 What a sandboxed job cannot do:
 - Read anything outside its workspace except the read-only system folders in `[sandbox] ro_binds` (by default

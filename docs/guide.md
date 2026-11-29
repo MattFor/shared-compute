@@ -130,8 +130,10 @@ back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs
 
 Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
 see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows
-it; a machine with neither refuses them instead of running them unsandboxed. `jobs.sandbox = "always"` sandboxes
-every job on a machine. See [security.md](security.md) for what the sandbox does and does not protect.
+it; a machine with neither refuses them instead of running them unsandboxed. A peer entry with `sandbox = true`
+does the same for one of your own machines that is easier to break into, such as a server or a phone. Its jobs then
+cannot reach anything the daemon's user can, such as the Docker socket. `jobs.sandbox = "always"` sandboxes every
+job on a machine. See [security.md](security.md) for what the sandbox does and does not protect.
 
 ## Runners (VMs, containers, devices)
 

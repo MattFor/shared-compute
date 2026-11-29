@@ -41,7 +41,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
 | `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
 | `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
-| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error. |
+| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer with `sandbox = true` or whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error. |
 | `shell` | string | `"auto"` | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
@@ -211,6 +211,7 @@ One table per known node.
 | `wake` | string | none | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline. |
 | `addrs` | list of strings | `[]` | Addresses its connections come from, to tell which node an ssh session was opened from (presence). |
 | `group` | string | none | The [`[[group]]`](#group) it is in. Its `allow` and `send` then default to the group's, and its own lists may only narrow them. |
+| `sandbox` | bool | `false` | Its jobs run in the [sandbox](#sandbox), whatever they ask for, as a sandboxed group's do. For a machine of yours that is easier to break into than this one, such as a server or a phone. `peer add --sandbox` sets it. |
 
 `dial` takes exactly one of:
 

@@ -1502,3 +1502,32 @@ async fn lan_addresses_come_first_and_a_spoofed_one_falls_back_to_the_dial() {
 	until("b falls back to a's own dial", || b.mesh.st().link_to("a").is_some()).await;
 	assert_eq!(b.mesh.st().link_to("a").unwrap().key, ia.public());
 }
+
+#[tokio::test]
+async fn a_peer_marked_sandbox_has_its_traffic_flagged() {
+	let (io, ip, iq) = (ident("o"), ident("p"), ident("q"));
+	let jobs = [Permission::Message, Permission::Jobs];
+	let marked = PeerConfig {
+		sandbox: true,
+		..peer(&ip, &jobs)
+	};
+	let mut o = start(&io, cfg(&io, vec![marked, peer(&iq, &jobs)]));
+	let p = start(&ip, cfg(&ip, vec![peer(&io, &jobs)]));
+	let q = start(&iq, cfg(&iq, vec![peer(&io, &jobs)]));
+	link(&p, &o);
+	link(&q, &o);
+	until("p and q can seal to o", || p.ready("o") && q.ready("o")).await;
+	for (from, want) in [(&p, true), (&q, false)] {
+		from.mesh
+			.send(Dest::Node("o".into()), kind::CHAT, b"x".to_vec(), false)
+			.await
+			.unwrap();
+		let d = loop {
+			let d = delivery(&mut o).await;
+			if d.kind == kind::CHAT {
+				break d;
+			}
+		};
+		assert_eq!((d.from, d.sandbox), (from.name(), want));
+	}
+}
