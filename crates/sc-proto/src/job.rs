@@ -153,6 +153,11 @@ pub struct JobSpec {
 	pub queue_s: Option<u64>,
 	/// When the origin made this request (freshness check).
 	pub ts_ms: u64,
+	/// Run in a sandbox (only the workspace visible, no network unless the executor allows it). Only tightens: the
+	/// executing daemon sets it for jobs from group peers whatever the origin sent, and `false` never lifts its
+	/// own `jobs.sandbox = "always"`.
+	#[serde(default)]
+	pub sandbox: bool,
 }
 
 /// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.

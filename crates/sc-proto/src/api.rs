@@ -463,6 +463,8 @@ pub struct RunRequest {
 	pub queue_s: Option<u64>,
 	/// Only show where it would run.
 	pub dry_run: bool,
+	/// Run in a sandbox: placement keeps only nodes that offer one (`sandbox/...`, or a `sandbox_ok` runner).
+	pub sandbox: bool,
 }
 
 /// One event of a job, as the client sees it.

@@ -182,6 +182,8 @@ pub struct Config {
 	pub policy: PolicyConfig,
 	/// Running jobs here.
 	pub jobs: JobsConfig,
+	/// How sandboxed jobs are contained.
+	pub sandbox: SandboxConfig,
 	/// How the daemon is started.
 	pub daemon: DaemonConfig,
 	/// Environment for probes and jobs.
@@ -279,6 +281,8 @@ pub struct JobsConfig {
 	pub probe_tools: Vec<String>,
 	/// Workspaces beyond this total size are removed, least recently used first.
 	pub workspace_max_gb: u64,
+	/// Which jobs run in a sandbox (`[sandbox]` says how).
+	pub sandbox: SandboxMode,
 }
 
 impl Default for JobsConfig {
@@ -300,6 +304,7 @@ impl Default for JobsConfig {
 			.map(String::from)
 			.to_vec(),
 			workspace_max_gb: 50,
+			sandbox: SandboxMode::Group,
 		}
 	}
 }
@@ -595,6 +600,8 @@ pub struct CapabilityConfig {
 	pub probe: Option<String>,
 	/// One job at a time.
 	pub exclusive: bool,
+	/// Sandboxed jobs may use its runner: the environment is a sandbox itself (a VM), and no stage uses `{cmd}`.
+	pub sandbox_ok: bool,
 	/// Commands that move a job into this environment and back.
 	pub runner: Option<RunnerConfig>,
 }
@@ -702,6 +709,9 @@ impl Config {
 }
 
 mod edit;
+mod sandbox;
+
+pub use sandbox::{SandboxBackend, SandboxConfig, SandboxMode};
 
 /// Lowercase kebab-case: `[a-z0-9]+(-[a-z0-9]+)*`.
 pub fn is_name(s: &str) -> bool {
