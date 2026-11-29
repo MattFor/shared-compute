@@ -41,9 +41,29 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
 | `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
 | `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
+| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (none: flagged jobs run like any other). An unknown value is a config error. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
+
+## `[sandbox]`
+
+How sandboxed jobs are contained: they see and change nothing here but their workspace (see `docs/security.md`,
+Sandboxed jobs, for what that does and does not cover).
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `backend` | string | `"auto"` | `bwrap` (bubblewrap), `podman`, `none` (refuse sandboxed jobs) or `auto` (bubblewrap, then podman). A backend is used only when this node's probe found it working (it then advertises `sandbox/bwrap` or `sandbox/podman`); without one, sandboxed jobs are refused, never run unsandboxed. |
+| `network` | boolean | `false` | Let sandboxed jobs use the network: bubblewrap shares this machine's (loopback services included), podman uses its own default network. |
+| `ro_binds` | list of strings | system folders, see below | Paths bound read-only into a bubblewrap sandbox; missing ones are skipped. Absolute, or starting with `~/`. Add toolchains that live in the home folder (`~/.rustup`, `~/.cargo/bin`) here: nothing else of it is visible. |
+| `image` | string | `"docker.io/library/debian:stable-slim"` | podman image for sandboxed jobs. It must contain the toolchains the jobs need; podman pulls it when missing. |
+| `mem_mb` | integer | `0` | Memory cap in MB; `0` means half of this machine's memory. With bubblewrap it is each process's address space (`prlimit --as`), not the job's total; with podman, the container's memory (rootless podman needs the cgroup memory controller delegated). |
+| `pids` | integer | `4096` | Most processes and threads in one sandboxed job (`prlimit --nproc` inside bubblewrap, `--pids-limit` with podman); `0` means no limit. |
+
+`ro_binds` defaults to `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32` and, from `/etc`, `alternatives`,
+`ca-certificates`, `group`, `hosts`, `ld.so.cache`, `ld.so.conf`, `ld.so.conf.d`, `localtime`, `nsswitch.conf`,
+`os-release`, `passwd`, `pki`, `resolv.conf`, `ssl`. Setting it replaces the whole list. The two caps need `prlimit`
+(util-linux) on a bound path; without it bubblewrap jobs run uncapped.
 
 ## `[stash]`
 
@@ -189,6 +209,7 @@ Declared capabilities: VMs, devices, anything a built-in probe cannot find.
 | `attrs` | table of strings | `{}` | Extra attributes to advertise, matched by `--needs ID:ATTR=VALUE` or `ATTR>=NUMBER`. |
 | `probe` | string | none | Shell command; exit 0 means ready now. Absent: always ready. |
 | `exclusive` | boolean | `false` | One job at a time. |
+| `sandbox_ok` | boolean | `false` | Sandboxed jobs may use its runner, because the environment is a sandbox itself (a VM). Its stages then run without the job's variables, and a runner whose stages use `{cmd}` is refused. |
 | `runner` | table | none | Commands that move a job into this environment and back. |
 
 ### `[capability.runner]`

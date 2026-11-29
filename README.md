@@ -126,6 +126,11 @@ changed files come back afterwards (`--no-return` turns that off). New files, hi
 back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
 
+Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
+see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows
+it; a machine with neither refuses them instead of running them unsandboxed. `jobs.sandbox = "always"` sandboxes
+every job on a machine. See `docs/security.md` for what the sandbox does and does not protect.
+
 ### Runners (VMs, containers, devices)
 
 A declared capability with a `runner` carries a job into another environment with your own commands:

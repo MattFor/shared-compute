@@ -25,7 +25,8 @@ Defended against:
 - Replays of old traffic, including after a restart (see [Replay window](#replay-window)).
 
 Not defended against:
-- A peer allowed `jobs`: it runs commands as the daemon's user, like a login (no sandbox).
+- A peer allowed `jobs` whose jobs are not sandboxed: it runs commands as the daemon's user, like a login. Sandboxed
+  jobs are contained, within the limits in [Sandboxed jobs](#sandboxed-jobs).
 - What relays still learn: who talks to whom, when, and how much. Gossip (each node's capabilities, sessions with
   their folders, load, presence, peers) is signed but readable by every member.
 - The destination: the holder of a stash, and the receiver of attachments or a push, keep the files unencrypted on
@@ -79,7 +80,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 | permission | what the peer can do here |
 |---|---|
 | `message` | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node |
-| `jobs` | run any command as the daemon's user, including through declared runners (VMs, devices) |
+| `jobs` | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace |
 | `introduce` | make other nodes known here, with `policy.introduced_allow` |
 | `store` | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free |
 | `tunnel` | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else |
@@ -116,6 +117,45 @@ and `notify_commands`, and a fallback notice only from a config peer granted `no
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
 inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
 `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts.
+
+## Sandboxed jobs
+
+Jobs from group peers (and any job, with `jobs.sandbox = "always"`) run in bubblewrap or podman (`[sandbox]` in
+`docs/config.md`). The executing node decides: the origin's own flag can only ask for a sandbox, never skip one, and
+a node with no working sandbox refuses the job instead of running it unsandboxed.
+
+What a sandboxed job cannot do:
+- Read anything outside its workspace except the read-only system folders in `[sandbox] ro_binds` (by default
+  `/usr`, `/bin`, `/lib*` and the `/etc` files toolchains read). The home folder, other workspaces, stashes, keys
+  and the config do not exist inside; `/tmp` is its own.
+- Change anything outside its workspace and its private `/tmp`.
+- See or signal this machine's processes (its own pid namespace), or reach its network, loopback and
+  abstract-namespace sockets (an X server, D-Bus) included, unless `[sandbox] network = true`.
+- Gain privileges: no capabilities, `no_new_privs` (setuid programs do not elevate).
+- Reach a program on this machine with its environment: `LD_PRELOAD`, `PATH` and the rest are set only inside, and
+  the programs that start the sandbox run in `/`.
+- Outlive a cancel, a timeout or a lost origin: the pid namespace (podman: `podman rm --force`) takes every process.
+- Leave something the daemon follows afterwards: symlinks in the workspace are copied as links or removed, never
+  followed, and its forged records only delete inside it.
+
+What it does not cover:
+- The kernel: namespaces share this machine's kernel, so a kernel exploit escapes any of them. Keep the kernel
+  updated, or give untrusted peers a `sandbox_ok` VM runner instead.
+- Everything readable in `ro_binds`: whatever they hold (installed software, `/etc/passwd`, `/etc/hosts`) is
+  visible. Bind only what jobs need.
+- Exhaustion. With bubblewrap, memory is capped per process (`prlimit --as`), not in total, so many processes can
+  still use more; `/tmp` is a tmpfs held in memory and not under that cap; the pid cap counts only the job's tasks
+  on Linux 5.14 and later. The workspace can fill the disk (`jobs.workspace_max_gb` is enforced after the job).
+  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, `--cpuset-cpus`).
+- `[sandbox] network = true` with bubblewrap: the job shares this machine's network, so it reaches services
+  listening on loopback and abstract unix sockets such as an X display. Give it network only through podman, or
+  only to peers you would give a login.
+- Its own results: files it writes go back to the origin, which applies the artefact rules above, and stay in the
+  workspace for that origin's next job. Never run a workspace's files on this machine yourself.
+- A `sandbox_ok` runner is trusted to be a sandbox: its stages run on this machine with the job's workspace and
+  command (as `{cmd_sh}`), only without the job's variables.
+- `jobs.sandbox = "never"`, or a peer outside any sandboxing group: its jobs run unsandboxed, like a login.
+- podman: the image is whatever `[sandbox] image` names, pulled by podman here; choose one you trust.
 
 ## Introductions
 

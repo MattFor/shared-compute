@@ -57,9 +57,9 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-config` | config file schema and defaults, paths, identity key load/create, peer table, policy | sc-proto |
 | `sc-store` | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records | sc-proto, sc-config |
 | `sc-transport` | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff | sc-proto, sc-config |
-| `sc-caps` | capability probes (built-in and declared), load sampling, building this node's `NodeInfo` | sc-proto, sc-config |
+| `sc-caps` | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo` | sc-proto, sc-config |
 | `sc-agents` | agent adapters: live session discovery, "which session am I", hook input/output per agent | sc-proto, sc-config |
-| `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
+| `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
 | `sc-stash` | holding files for other nodes and keeping this node's stash records; verified transfers both ways | sc-proto, sc-config, sc-store |
 | `sc-tunnel` | TCP forwards across the mesh, both ends, with the target allow-list | sc-proto, sc-config |
 | `sc-mesh` | links, handshake, routing table, unicast forwarding, flooding, gossip, end-to-end acks, retries | sc-proto, sc-config, sc-store, sc-transport |
@@ -320,13 +320,15 @@ JobSpec {
   timeout_s: Option<u64>, mem_mb: Option<u64>, disk_mb: Option<u64>,
   no_inputs: bool, keep_remote: bool, queue_s: Option<u64>,
   ts_ms: u64,                     // when the origin made it (freshness)
+  sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
 }
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
 
 - **Placement** (sc-jobs, at the origin): keep online nodes this node may send jobs to (`send`, see Trust), whose
   capabilities satisfy every `needs` entry, that accept jobs from the origin, have a free slot, and either
-  `auto_place` or were named with `--on`. Score:
+  `auto_place` or were named with `--on`; for a sandboxed request (`RunRequest.sandbox`) also a working sandbox
+  (`sandbox/...`), or, when the job goes through a runner, that runner capability's `sandbox_ok=true`. Score:
   `free_cpus * weight + 4 * cached_workspace - 8 * on_battery - transfer_s / 2 - 20 * (metered and moved_mb > 50)`,
   with free_cpus = `min(cpus_per_job, cpus - load1)` and the clamps from Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
   when the node holds the workspace) plus a tenth of the manifest for results when `return_changed` or `outputs` is
@@ -362,7 +364,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
   with `taskset` where present, with `CARGO_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
-  `HOME`, `LANG`, `TERM` from the daemon.
+  `HOME`, `LANG`, `TERM` from the daemon (a sandboxed job: see Sandbox).
 - **Artefacts**: after exit, the executor sends back new or changed non-ignored files (when `return_changed`) and
   files matching `outputs`. The origin writes them under its root, refusing paths that escape it, and reports files
   it skipped because they changed locally during the job. Unless a file matches `outputs`, the origin also refuses
@@ -397,6 +399,49 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
   origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once.
   Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
+
+### Sandbox
+
+A sandboxed job sees and changes nothing on the executing machine but its own workspace. It is for jobs from
+machines the operator does not control (group peers); the owner's own machines keep the plain path.
+
+- **Which jobs**: `jobs.sandbox` on the executing node: `group` (default) sandboxes jobs flagged `JobSpec.sandbox`,
+  `always` every job (its own in-place runs too), `never` none (flagged jobs then run like any other: the operator
+  trusts every peer allowed `jobs`). The executing daemon sets the flag for jobs from a peer in a group whose
+  `sandbox` is on, before `Executor::check` and `deliver`, whatever the origin sent; an origin may also ask for it
+  (`RunRequest.sandbox`), so the flag only ever tightens.
+- **Backends**, `[sandbox] backend`: `bwrap`, `podman`, `none` (refuse sandboxed jobs) or `auto` (bwrap, then podman).
+  A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
+  `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when `podman info` answers.
+  Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
+- **bubblewrap**: `--unshare-all` (new user, pid, ipc, uts, network and cgroup namespaces; `--share-net` only with
+  `[sandbox] network = true`), `--die-with-parent`, `--new-session`; `[sandbox] ro_binds` bound read-only (`/usr`,
+  `/bin`, `/lib*` and the `/etc` files toolchains read, by default; missing ones skipped); a fresh `/proc`, a minimal
+  `/dev`, a private tmpfs `/tmp`, then the workspace bound read-write at its own path, the cwd inside it. Nothing
+  else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
+  The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
+  `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
+- **podman**: `podman run --rm --name sc-JOB` with the workspace as a volume at its own path, `--network none`
+  unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
+  relabelling of the workspace), `--cpus N`, `--cpuset-cpus` with the job's CPUs, `--memory`, `--pids-limit`, the
+  same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`, which must contain the toolchains the
+  jobs need. Killing the client leaves the container running, so `podman rm --force` follows every end of the job.
+- **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
+  is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
+  that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
+  symlinks are recorded or removed, never followed, and the workspace record only deletes inside the workspace.
+- **Limits**: memory `[sandbox] mem_mb` (default half of this machine's memory): with bubblewrap `prlimit --as`
+  inside the sandbox, which caps each process's address space, not the job's total; with podman the container's
+  memory. Processes and threads `[sandbox] pids` (default 4096): `prlimit --nproc` inside the sandbox's user
+  namespace, which counts only the job's own tasks (Linux 5.14 and later; older kernels count all of the user's);
+  `--pids-limit` with podman. Without `prlimit` on a bound path, bubblewrap jobs run without these two. Time as for
+  any job. `systemd-run --user --scope` (a cgroup cap on the job's total memory) is not used.
+- **Runners**: a sandboxed job may go through a runner only when its capability says `sandbox_ok = true` (the
+  environment, such as a VM, is a sandbox itself) and none of its stages uses `{cmd}`; the stages then run on the
+  host without the spec's `env`. Otherwise the job is refused with the reason. sc-caps adds `sandbox_ok=true` to such
+  a capability's attributes, so placement can see it.
+- **Killing**: the job's process group as always; in bubblewrap the pid namespace and `--die-with-parent` take every
+  process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
 
 ### Stash
 
@@ -561,6 +606,15 @@ max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
+sandbox = "group"               # never, always: which jobs run in a sandbox
+
+[sandbox]
+backend = "auto"                # bwrap, podman, none
+network = false
+ro_binds = ["/usr", "/bin", "/lib", "/lib64", "/etc/ssl", "~/.rustup"]   # bubblewrap; default: system folders
+image = "docker.io/library/debian:stable-slim"                            # podman; must hold the toolchains
+mem_mb = 0                      # 0: half of this machine's memory
+pids = 4096
 
 [stash]
 max_gb = 0                      # 0: hold nothing for others
@@ -619,6 +673,7 @@ id = "vm/windows/11"
 description = "Windows 11 test VM"
 probe = "vm-is-up win"          # exit 0 = available now; re-checked every 5 minutes
 exclusive = true
+sandbox_ok = true               # sandboxed jobs may use it (a VM is a sandbox; stages use {cmd_sh}, never {cmd})
 [capability.runner]
 start = "vm start win"
 sync_in = "vm sync win {workdir} {name}"
@@ -690,3 +745,5 @@ shared-compute doctor                              config, keys, links, probes, 
   `SHARED_COMPUTE_HOME`, linked with `memory` or `exec` transports: messages across a chain, broadcast, origin
   custody while a node is down, introductions, rejected keys, a job with sync and artefacts, capability placement,
   a runner, and a policy rejection.
+- Sandboxed jobs in sc-jobs run in real bubblewrap when a probe finds it working (and say `skipped` otherwise): the
+  workspace and nothing else, no host processes, no network unless allowed, the whole tree killed.
