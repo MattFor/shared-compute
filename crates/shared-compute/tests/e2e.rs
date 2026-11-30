@@ -578,6 +578,13 @@ fn messages_files_replies_and_traffic() {
 #[test]
 fn jobs_across_the_chain() {
 	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			// a takes jobs only when named, and its PATH holds a fake agent and no real one.
+			c.jobs.auto_place = false;
+			if cfg!(unix) {
+				c.env.path = format!("{}:/usr/bin:/bin", n.path("bin").display());
+			}
+		}
 		if n.name == "b" {
 			let (log, up) = (n.path("runner.log"), n.path("env-up"));
 			let (log, up) = (q(&log.display().to_string()), q(&up.display().to_string()));
@@ -689,6 +696,53 @@ fn jobs_across_the_chain() {
 			.count()
 	};
 	assert_eq!((on("a"), on("b")), (3, 1), "{jobs}");
+
+	// A dry run ranks every node the way a run would: a only with --on.
+	let o = d.sc_in(&ws, &["run", "--dry-run", "--json", "--", "true"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	let cands = o.json();
+	let a = by_node(&cands, "a");
+	assert_eq!(a["eligible"], false, "{cands}");
+	assert!(a["notes"].to_string().contains("takes jobs only with --on"), "{cands}");
+	let o = d.sc_in(&ws, &["run", "--dry-run", "--json", "--on", "a", "--", "true"]);
+	assert_eq!(by_node(&o.json(), "a")["eligible"], true, "{}", o.stdout);
+
+	// An agent runs headless in a's home folder, the prompt one argument, nothing sent back.
+	if cfg!(unix) {
+		let a = m.node("a");
+		std::fs::create_dir_all(a.path("bin")).unwrap();
+		let fake = a.path("bin/claude");
+		std::fs::write(&fake, "#!/bin/sh\npwd\nfor x; do echo \"[$x]\"; done\n").unwrap();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		// The agent's job is rooted at d's home folder, where anything sent back would land.
+		let before = std::fs::read_dir(&d.home).unwrap().count();
+		let o = d.sc_in(&ws, &["agent", "--on", "a", "say", "it's", "$HOME"]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		assert_eq!(
+			o.stdout,
+			format!(
+				"{}\n[-p]\n[--dangerously-skip-permissions]\n[say it's $HOME]\n",
+				a.home.display()
+			)
+		);
+		assert_eq!(std::fs::read_dir(&d.home).unwrap().count(), before);
+		let o = d.sc_in(&ws, &["agent", "--on", "a", "--agent", "vibe", "hi"]);
+		assert_eq!(o.code, Some(127), "{}", o.stderr);
+		assert!(o.stderr.contains("vibe is not installed on"), "{}", o.stderr);
+	}
+}
+
+fn by_node<'a>(cands: &'a Value, node: &str) -> &'a Value {
+	cands
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|c| c["node"] == node)
+		.unwrap_or_else(|| panic!("no {node} in {cands}"))
 }
 
 /// `jobs_across_the_chain` with `cmd` on Windows: the default shell, runner stages in `cmd` too.

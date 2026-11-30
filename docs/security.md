@@ -7,6 +7,7 @@ does not make an untrusted machine safe.
 ## Threat model
 
 Trusted:
+
 - Each node's operator, and every process running as the daemon's user on that node. The local API socket
   (`daemon.sock`, folder mode 700, socket mode 600) accepts anything that user runs, including reading the
   daemon's record of recent messages. The socket is made under umask 077 (never open to others, even briefly); the
@@ -19,6 +20,7 @@ Trusted:
   handshake (see [Group peers and the TCP listener](#group-peers-and-the-tcp-listener)).
 
 Defended against:
+
 - A machine that is not a known node: it cannot complete the handshake, and its envelopes are dropped.
 - Anyone watching or changing a link: every link is encrypted and authenticated (Noise), even over plain TCP.
 - A relay reading or forging traffic: every unicast body (messages, attachments, job files and output, stash and
@@ -28,6 +30,7 @@ Defended against:
 - Replays of old traffic, including after a restart (see [Replay window](#replay-window)).
 
 Not defended against:
+
 - A peer allowed `jobs` whose jobs are not sandboxed: it runs commands as the daemon's user, like a login. If that
   user is in the `docker` or `libvirt` group, that is root. Give such a peer `sandbox = true`; sandboxed jobs are
   contained, within the limits in [Sandboxed jobs](#sandboxed-jobs).
@@ -113,13 +116,13 @@ has no other path, but not hold it for the whole custody time when another path 
 
 Each `[[peer]]` entry says what that peer may do on this node. Nothing is implied by what this node may do there.
 
-| permission | what the peer can do here |
-|---|---|
-| `message` | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node |
-| `jobs` | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace |
-| `introduce` | make other nodes known here, with `policy.introduced_allow` |
-| `store` | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free |
-| `tunnel` | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else |
+| permission  | what the peer can do here                                                                                                     |
+|-------------|-------------------------------------------------------------------------------------------------------------------------------|
+| `message`   | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node                       |
+| `jobs`      | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace |
+| `introduce` | make other nodes known here, with `policy.introduced_allow`                                                                   |
+| `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                               |
+| `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                            |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -165,6 +168,7 @@ ask for a sandbox, never skip one, and a node with no working sandbox refuses th
 unsandboxed.
 
 What a sandboxed job cannot do:
+
 - Read anything outside its workspace except the read-only system folders in `[sandbox] ro_binds` (by default
   `/usr`, `/bin`, `/lib*` and the `/etc` files toolchains read). The home folder, other workspaces, stashes, keys
   and the config do not exist inside; `/tmp` is its own.
@@ -180,6 +184,7 @@ What a sandboxed job cannot do:
   or link left where older versions kept it is removed, never followed).
 
 What it does not cover:
+
 - The kernel: namespaces share this machine's kernel, so a kernel exploit escapes any of them. Keep the kernel
   updated, or give untrusted peers a `sandbox_ok` VM runner instead.
 - Everything readable in `ro_binds`: whatever they hold (installed software, `/etc/passwd`, `/etc/hosts`) is
@@ -211,6 +216,7 @@ Machines of other people (a hackathon, a team) join as **group peers**: `[[peer]
 `invite` and `join`. They are assumed hostile to everything outside what their group is given.
 
 What a group peer can never learn or do through this node:
+
 - See the owner's other machines: this node's gossip to a group names only that group's nodes and itself (`links`,
   `peers`, who it takes jobs and stashes from), without its sessions (unless `share_sessions`) and presence. Gossip
   and broadcasts of nodes outside the group are never relayed to it, unicasts are relayed only between nodes of one
@@ -238,6 +244,7 @@ well as its own mesh, so address the owner's machines by name when a group must 
 received files as for any revoked node.
 
 The listener:
+
 - In a Noise `XX` handshake the responder sends its name and key before the dialer has proven anything, so anyone who
   can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
   answered to an unknown key.

@@ -6,43 +6,45 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 
 ## Top level
 
-| key | type | default | meaning |
-|---|---|---|---|
+| key    | type   | default                                                     | meaning                                                     |
+|--------|--------|-------------------------------------------------------------|-------------------------------------------------------------|
 | `name` | string | the host name, lowercased, other characters turned into `-` | This node's name: lowercase kebab-case, unique in the mesh. |
 
 ## `[mesh]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `gossip_s` | integer | `15` | Heartbeat interval, in seconds. |
-| `offline_s` | integer | `60` | A node is offline after this many seconds without news. |
-| `outbox_days` | integer | `7` | Undelivered messages are dropped after this many days. |
-| `compression` | string | `"auto"` | End-to-end compression of what this node sends: `auto` (per body, from the path: `lz4` on fast links, brotli on slow, far, metered or relayed ones, nothing for small or incompressible bodies), `off`, `lz4`, `brotli`. |
+| key           | type    | default  | meaning                                                                                                                                                                                                                  |
+|---------------|---------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `gossip_s`    | integer | `15`     | Heartbeat interval, in seconds.                                                                                                                                                                                          |
+| `offline_s`   | integer | `60`     | A node is offline after this many seconds without news.                                                                                                                                                                  |
+| `outbox_days` | integer | `7`      | Undelivered messages are dropped after this many days.                                                                                                                                                                   |
+| `compression` | string  | `"auto"` | End-to-end compression of what this node sends: `auto` (per body, from the path: `lz4` on fast links, brotli on slow, far, metered or relayed ones, nothing for small or incompressible bodies), `off`, `lz4`, `brotli`. |
 
 ## `[policy]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here. |
-| `introduced_send` | list of [grants](#grants) | `[]` | What this node may send to nodes introduced by an introducer. |
+| key                | type                                | default       | meaning                                                       |
+|--------------------|-------------------------------------|---------------|---------------------------------------------------------------|
+| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here.           |
+| `introduced_send`  | list of [grants](#grants)           | `[]`          | What this node may send to nodes introduced by an introducer. |
 
 ## `[jobs]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `max_jobs` | integer | `2` | Most jobs at once here; `0` never runs jobs. |
-| `cpus_per_job` | integer | `0` | CPUs each job is pinned to; `0` means half the CPUs. |
-| `nice` | integer | `10` | Niceness of jobs (Unix; Windows has no `nice`, `ionice` or `taskset`, so jobs there run at normal priority on any CPU). |
-| `auto_place` | boolean | `true` | Whether placement may choose this node without `--on`. |
-| `workdir` | string | `""` | Workspace root; empty means `<cache>/ws`. A leading `~/` or `$HOME/` is expanded. |
-| `max_upload_mb` | integer | `2048` | Most data sent per job, in MB; a bigger upload is refused. |
-| `orphan_grace_s` | integer | `60` | Kill a job whose origin has been unreachable this many seconds. |
-| `max_runtime_s` | integer | `21600` | Hard ceiling on any job, in seconds. |
-| `weight` | float | `1.0` | Relative per-CPU speed advertised to placement. |
-| `probe_tools` | list of strings | see below | Programs probed as `tool/NAME` with their versions. |
-| `workspace_max_gb` | integer | `50` | After each job, workspaces beyond this total size are removed, least recently used first; never one in use. |
-| `sandbox` | string | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer with `sandbox = true` or whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error. |
-| `shell` | string | `"auto"` | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
+| key                | type            | default   | meaning                                                                                                                                                                                                                                                                                                                                                                           |
+|--------------------|-----------------|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `max_jobs`         | integer         | `2`       | Most jobs at once here; `0` never runs jobs.                                                                                                                                                                                                                                                                                                                                      |
+| `cpus_per_job`     | integer         | `0`       | CPUs each job is pinned to; `0` means half the CPUs.                                                                                                                                                                                                                                                                                                                              |
+| `nice`             | integer         | `10`      | Niceness of jobs (Unix; Windows has no `nice`, `ionice` or `taskset`, so jobs there run at normal priority on any CPU).                                                                                                                                                                                                                                                           |
+| `auto_place`       | boolean         | `true`    | Whether placement may choose this node without `--on`.                                                                                                                                                                                                                                                                                                                            |
+| `workdir`          | string          | `""`      | Workspace root; empty means `<cache>/ws`. A leading `~/` or `$HOME/` is expanded.                                                                                                                                                                                                                                                                                                 |
+| `max_upload_mb`    | integer         | `2048`    | Most data sent per job, in MB; a bigger upload is refused.                                                                                                                                                                                                                                                                                                                        |
+| `orphan_grace_s`   | integer         | `60`      | Kill a job whose origin has been unreachable this many seconds.                                                                                                                                                                                                                                                                                                                   |
+| `max_runtime_s`    | integer         | `21600`   | Hard ceiling on any job, in seconds.                                                                                                                                                                                                                                                                                                                                              |
+| `min_mem_mb`       | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped.                                                                                                                                                                                                                                 |
+| `max_load`         | float           | `0.0`     | Refuse a new job while the 1-minute load average here is above this; `0` never refuses. Windows has no load average, and Android hides it (proot-distro shows a fixed value), so there only `min_mem_mb` applies.                                                                                                                                                                 |
+| `weight`           | float           | `1.0`     | Relative per-CPU speed advertised to placement.                                                                                                                                                                                                                                                                                                                                   |
+| `probe_tools`      | list of strings | see below | Programs probed as `tool/NAME` with their versions.                                                                                                                                                                                                                                                                                                                               |
+| `workspace_max_gb` | integer         | `50`      | After each job, workspaces beyond this total size are removed, least recently used first; never one in use.                                                                                                                                                                                                                                                                       |
+| `sandbox`          | string          | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer with `sandbox = true` or whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error.             |
+| `shell`            | string          | `"auto"`  | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
@@ -52,14 +54,14 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 How sandboxed jobs are contained: they see and change nothing here but their workspace (see `docs/security.md`,
 Sandboxed jobs, for what that does and does not cover).
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `backend` | string | `"auto"` | `bwrap` (bubblewrap), `podman`, `none` (refuse sandboxed jobs) or `auto` (bubblewrap, then podman). A backend is used only when this node's probe found it working (it then advertises `sandbox/bwrap` or `sandbox/podman`); without one, sandboxed jobs are refused, never run unsandboxed. |
-| `network` | boolean | `false` | Let sandboxed jobs use the network: bubblewrap shares this machine's (loopback services included), podman uses its own default network. |
-| `ro_binds` | list of strings | system folders, see below | Paths bound read-only into a bubblewrap sandbox; missing ones are skipped. Absolute, or starting with `~/`. Add toolchains that live in the home folder (`~/.rustup`, `~/.cargo/bin`) here: nothing else of it is visible. |
-| `image` | string | `"docker.io/library/debian:stable-slim"` | podman image for sandboxed jobs. It must contain the toolchains the jobs need; podman pulls it when missing. |
-| `mem_mb` | integer | `0` | Memory cap in MB; `0` means half of this machine's memory. With bubblewrap it is each process's address space (`prlimit --as`), not the job's total; with podman, the container's memory (rootless podman needs the cgroup memory controller delegated). |
-| `pids` | integer | `4096` | Most processes and threads in one sandboxed job (`prlimit --nproc` inside bubblewrap, `--pids-limit` with podman); `0` means no limit. |
+| key        | type            | default                                  | meaning                                                                                                                                                                                                                                                                                      |
+|------------|-----------------|------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `backend`  | string          | `"auto"`                                 | `bwrap` (bubblewrap), `podman`, `none` (refuse sandboxed jobs) or `auto` (bubblewrap, then podman). A backend is used only when this node's probe found it working (it then advertises `sandbox/bwrap` or `sandbox/podman`); without one, sandboxed jobs are refused, never run unsandboxed. |
+| `network`  | boolean         | `false`                                  | Let sandboxed jobs use the network: bubblewrap shares this machine's (loopback services included), podman uses its own default network.                                                                                                                                                      |
+| `ro_binds` | list of strings | system folders, see below                | Paths bound read-only into a bubblewrap sandbox; missing ones are skipped. Absolute, or starting with `~/`. Add toolchains that live in the home folder (`~/.rustup`, `~/.cargo/bin`) here: nothing else of it is visible.                                                                   |
+| `image`    | string          | `"docker.io/library/debian:stable-slim"` | podman image for sandboxed jobs. It must contain the toolchains the jobs need; podman pulls it when missing.                                                                                                                                                                                 |
+| `mem_mb`   | integer         | `0`                                      | Memory cap in MB; `0` means half of this machine's memory. With bubblewrap it is each process's address space (`prlimit --as`), not the job's total; with podman, the container's memory (rootless podman needs the cgroup memory controller delegated).                                     |
+| `pids`     | integer         | `4096`                                   | Most processes and threads in one sandboxed job (`prlimit --nproc` inside bubblewrap, `--pids-limit` with podman); `0` means no limit.                                                                                                                                                       |
 
 `ro_binds` defaults to `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32` and, from `/etc`, `alternatives`,
 `ca-certificates`, `group`, `hosts`, `ld.so.cache`, `ld.so.conf`, `ld.so.conf.d`, `localtime`, `nsswitch.conf`,
@@ -69,53 +71,53 @@ without them bubblewrap jobs run uncapped.
 
 ## `[stash]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `max_gb` | integer | `0` | Most this node holds for others, in GB; `0` holds nothing. |
-| `min_free_gb` | integer | `20` | Refuse a stash that would leave less free disk than this, in GB. |
-| `dir` | string | `""` | Folder for held files; empty means `<cache>/stash`. A leading `~/` or `$HOME/` is expanded. |
+| key           | type    | default | meaning                                                                                     |
+|---------------|---------|---------|---------------------------------------------------------------------------------------------|
+| `max_gb`      | integer | `0`     | Most this node holds for others, in GB; `0` holds nothing.                                  |
+| `min_free_gb` | integer | `20`    | Refuse a stash that would leave less free disk than this, in GB.                            |
+| `dir`         | string  | `""`    | Folder for held files; empty means `<cache>/stash`. A leading `~/` or `$HOME/` is expanded. |
 
 ## `[files]`
 
 Files sent here with a message (`send --attach`) or by `push`. They land in `<cache>/received/<node>/<id>/`, readable
 only by the daemon's user.
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `max_mb` | integer | `256` | Largest set of files one send may bring here, in MB. Needs only `message` from the sender. |
-| `max_files` | integer | `10000` | Most entries (files, folders, links) one send may bring here. |
-| `keep_days` | integer | `30` | Received files older than this many days are deleted; `0` keeps them. |
+| key         | type    | default | meaning                                                                                    |
+|-------------|---------|---------|--------------------------------------------------------------------------------------------|
+| `max_mb`    | integer | `256`   | Largest set of files one send may bring here, in MB. Needs only `message` from the sender. |
+| `max_files` | integer | `10000` | Most entries (files, folders, links) one send may bring here.                              |
+| `keep_days` | integer | `30`    | Received files older than this many days are deleted; `0` keeps them.                      |
 
 ## `[tunnel]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `allow` | list of strings | `[]` | `host:port` targets that peers allowed `tunnel` may reach through this node; empty allows none. |
+| key     | type            | default | meaning                                                                                         |
+|---------|-----------------|---------|-------------------------------------------------------------------------------------------------|
+| `allow` | list of strings | `[]`    | `host:port` targets that peers allowed `tunnel` may reach through this node; empty allows none. |
 
 ## `[network]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `metered` | string | `"auto"` | Whether this node's uplink costs by the byte: `auto` (the system's view: NetworkManager where present, cellular interfaces otherwise), `yes`, `no`. A metered end makes paths to and from this node use the strongest compression, placement avoid moving much data over them, and heartbeats go out half as often. |
-| `cellular_ifaces` | list of strings | `[]` | Interface names or prefixes to treat as cellular or a phone hotspot, for systems that cannot tell (`wwan`, `rmnet`, `usb` and `ccmni` always are). |
+| key               | type            | default  | meaning                                                                                                                                                                                                                                                                                                             |
+|-------------------|-----------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `metered`         | string          | `"auto"` | Whether this node's uplink costs by the byte: `auto` (the system's view: NetworkManager where present, cellular interfaces otherwise), `yes`, `no`. A metered end makes paths to and from this node use the strongest compression, placement avoid moving much data over them, and heartbeats go out half as often. |
+| `cellular_ifaces` | list of strings | `[]`     | Interface names or prefixes to treat as cellular or a phone hotspot, for systems that cannot tell (`wwan`, `rmnet`, `usb` and `ccmni` always are).                                                                                                                                                                  |
 
 ## `[presence]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `source` | string | `"x11"` on Linux, `"ioreg"` on macOS, `"none"` on Windows | How idle time is read: `x11` (idle time and focused window from the X server), `ioreg` (macOS: `HIDIdleTime` from `ioreg -c IOHIDSystem`), `command` (`idle_command` prints idle milliseconds), `none`. Windows has no built-in source; `command` works there. |
-| `idle_command` | string | `""` | Shell command (`cmd` on Windows) that prints milliseconds since the last input, with `source = "command"`. |
-| `active_s` | integer | `300` | A node counts as active when its input or prompt is younger than this many seconds. |
-| `remote_clients` | list of strings | `[]` | Window classes of remote-desktop clients (lowercase substrings). While one has focus, this node is viewing another. |
-| `priority` | integer | `0` | Tie-break preference when two nodes are equally active (higher wins). |
+| key              | type            | default                                                   | meaning                                                                                                                                                                                                                                                        |
+|------------------|-----------------|-----------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `source`         | string          | `"x11"` on Linux, `"ioreg"` on macOS, `"none"` on Windows | How idle time is read: `x11` (idle time and focused window from the X server), `ioreg` (macOS: `HIDIdleTime` from `ioreg -c IOHIDSystem`), `command` (`idle_command` prints idle milliseconds), `none`. Windows has no built-in source; `command` works there. |
+| `idle_command`   | string          | `""`                                                      | Shell command (`cmd` on Windows) that prints milliseconds since the last input, with `source = "command"`.                                                                                                                                                     |
+| `active_s`       | integer         | `300`                                                     | A node counts as active when its input or prompt is younger than this many seconds.                                                                                                                                                                            |
+| `remote_clients` | list of strings | `[]`                                                      | Window classes of remote-desktop clients (lowercase substrings). While one has focus, this node is viewing another.                                                                                                                                            |
+| `priority`       | integer         | `0`                                                       | Tie-break preference when two nodes are equally active (higher wins).                                                                                                                                                                                          |
 
 ## `[notify]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `command` | string | `""` | Shell command that shows a notice here; empty means this node never shows notices. |
-| `fallback_command` | string | `""` | Shell command run on the node a notice starts from when no node is active (a push service, mail). |
-| `on_agent_finish` | boolean | `false` | Send an `agent-finished` notice when an agent's stop hook fires on this node. |
+| key                | type    | default | meaning                                                                                           |
+|--------------------|---------|---------|---------------------------------------------------------------------------------------------------|
+| `command`          | string  | `""`    | Shell command that shows a notice here; empty means this node never shows notices.                |
+| `fallback_command` | string  | `""`    | Shell command run on the node a notice starts from when no node is active (a push service, mail). |
+| `on_agent_finish`  | boolean | `false` | Send an `agent-finished` notice when an agent's stop hook fires on this node.                     |
 
 Both commands run with the notice in environment variables, never pasted into the command text: `SC_TOPIC`,
 `SC_TITLE`, `SC_BODY`, `SC_URGENCY`, `SC_ICON`, `SC_FROM`, `SC_SESSION`, `SC_CWD`, `SC_ACTION` (what clicking it
@@ -134,47 +136,47 @@ command = 'Add-Content -LiteralPath "$HOME\notices.log" -Value ($env:SC_TITLE + 
 What each other node may cost this one; traffic over a limit is dropped (the sender's custody still ends: a message
 arrived and was refused, it was not lost).
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `chat_per_hour` | integer | `600` | Chat messages accepted from one node per hour. |
-| `chat_mb_per_hour` | integer | `16` | Chat bytes accepted from one node per hour, in MB. |
-| `chat_text_kb` | integer | `64` | Longest chat text accepted, in KB; `send` refuses longer text here too. |
-| `unread_per_node` | integer | `200` | Unread messages kept from one node; more are dropped until some are read. |
-| `notices_per_minute` | integer | `10` | Notices shown for one node per minute. |
-| `notify_commands` | integer | `2` | Notify commands running at once; a notice that finds them all busy is dropped. Read at start. |
+| key                  | type    | default | meaning                                                                                       |
+|----------------------|---------|---------|-----------------------------------------------------------------------------------------------|
+| `chat_per_hour`      | integer | `600`   | Chat messages accepted from one node per hour.                                                |
+| `chat_mb_per_hour`   | integer | `16`    | Chat bytes accepted from one node per hour, in MB.                                            |
+| `chat_text_kb`       | integer | `64`    | Longest chat text accepted, in KB; `send` refuses longer text here too.                       |
+| `unread_per_node`    | integer | `200`   | Unread messages kept from one node; more are dropped until some are read.                     |
+| `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                        |
+| `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start. |
 
 `notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
 `notify`.
 
 ## `[daemon]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `spawn` | string | `""` | Shell command (`cmd` on Windows) that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`). |
-| `log` | string | `""` | Log filter (`info`, `debug`, `sc_mesh=trace`, ...); empty keeps the daemon's default. |
-| `socket_dir` | string | `""` | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700; refused when another user owns it), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. On Windows the two files hold the names of the daemon's named pipes. |
+| key          | type   | default | meaning                                                                                                                                                                                                                                                                                                                 |
+|--------------|--------|---------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `spawn`      | string | `""`    | Shell command (`cmd` on Windows) that starts the daemon detached; empty means `<this executable> daemon --detach`. Override it where children die with their parent (see `examples/phone-proot.toml`).                                                                                                                  |
+| `log`        | string | `""`    | Log filter (`info`, `debug`, `sc_mesh=trace`, ...); empty keeps the daemon's default.                                                                                                                                                                                                                                   |
+| `socket_dir` | string | `""`    | Folder for `daemon.sock` and `link.sock` instead of the state folder (made mode 700; refused when another user owns it), where real paths are too long for a unix socket (about 100 bytes), as under proot on Android. A leading `~/` is expanded. On Windows the two files hold the names of the daemon's named pipes. |
 
 ## `[env]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `path` | string | `""` | `PATH` for probes and jobs; empty means the login shell's `PATH` (Unix; the daemon's own on Windows) plus `~/.local/bin` and `~/.cargo/bin`. Folders are separated by `:`, on Windows by `;`. |
+| key    | type   | default | meaning                                                                                                                                                                                       |
+|--------|--------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `path` | string | `""`    | `PATH` for probes and jobs; empty means the login shell's `PATH` (Unix; the daemon's own on Windows) plus `~/.local/bin` and `~/.cargo/bin`. Folders are separated by `:`, on Windows by `;`. |
 
 ## `[listen]`
 
 TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
 start: restart the daemon after changing them.
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `tcp` | list of strings | `[]` | `host:port` addresses to listen on, such as `0.0.0.0:7810` (every interface) or a LAN address; empty listens nowhere. Never a public address. |
-| `handshakes_per_minute` | integer | `30` | New connections taken from one source address per minute; more are closed at once. |
-| `max_pending` | integer | `32` | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
+| key                     | type            | default | meaning                                                                                                                                        |
+|-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
+| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as `0.0.0.0:7810` (every interface) or a LAN address; empty listens nowhere. Never a public address.  |
+| `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                             |
+| `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
 
 ## `[discovery]`
 
-| key | type | default | meaning |
-|---|---|---|---|
+| key    | type    | default | meaning                                                                                                                                                                                                                                                               |
+|--------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails. Read at start. |
 
 Open invites are advertised on the local network while they last, whatever `mdns` says, so `join` can find them.
@@ -184,13 +186,13 @@ Open invites are advertised on the local network while they last, whatever `mdns
 A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
 other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `name` | string | required | Group name, lowercase kebab-case. |
-| `allow` | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here. |
-| `send` | list of [grants](#grants) | `[]` | What this node may send to its peers. |
-| `sandbox` | boolean | `true` | Jobs from its peers run in the sandboxed job runner (see `[sandbox]`), whatever they ask for. |
-| `share_sessions` | boolean | `false` | Its peers see this node's agent sessions. |
+| key              | type                                | default                    | meaning                                                                                       |
+|------------------|-------------------------------------|----------------------------|-----------------------------------------------------------------------------------------------|
+| `name`           | string                              | required                   | Group name, lowercase kebab-case.                                                             |
+| `allow`          | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                   |
+| `send`           | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                         |
+| `sandbox`        | boolean                             | `true`                     | Jobs from its peers run in the sandboxed job runner (see `[sandbox]`), whatever they ask for. |
+| `share_sessions` | boolean                             | `false`                    | Its peers see this node's agent sessions.                                                     |
 
 `invite` and `join` make a group with these defaults when the config has none of that name (`join` joins an existing
 group only when named with `--group`; otherwise it makes a new one named after the inviter). To give a group more
@@ -201,76 +203,76 @@ group only when named with `--group`; otherwise it makes a new one named after t
 
 One table per known node.
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `name` | string | required | Its node name. |
-| `key` | string | required | Its identity key, `ed25519:BASE64`, from its `shared-compute join-line`. |
-| `allow` | list of [permissions](#permissions) | `["message"]` | What it may do here. |
-| `send` | list of [grants](#grants) | `["jobs", "store", "notify"]` | What this node may send to it. |
-| `dial` | table | none | How to open a link to it; absent means this node never dials it (it may still dial in). |
-| `wake` | string | none | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline. |
-| `addrs` | list of strings | `[]` | Addresses its connections come from, to tell which node an ssh session was opened from (presence). |
-| `group` | string | none | The [`[[group]]`](#group) it is in. Its `allow` and `send` then default to the group's, and its own lists may only narrow them. |
-| `sandbox` | bool | `false` | Its jobs run in the [sandbox](#sandbox), whatever they ask for, as a sandboxed group's do. For a machine of yours that is easier to break into than this one, such as a server or a phone. `peer add --sandbox` sets it. |
+| key       | type                                | default                       | meaning                                                                                                                                                                                                                  |
+|-----------|-------------------------------------|-------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `name`    | string                              | required                      | Its node name.                                                                                                                                                                                                           |
+| `key`     | string                              | required                      | Its identity key, `ed25519:BASE64`, from its `shared-compute join-line`.                                                                                                                                                 |
+| `allow`   | list of [permissions](#permissions) | `["message"]`                 | What it may do here.                                                                                                                                                                                                     |
+| `send`    | list of [grants](#grants)           | `["jobs", "store", "notify"]` | What this node may send to it.                                                                                                                                                                                           |
+| `dial`    | table                               | none                          | How to open a link to it; absent means this node never dials it (it may still dial in).                                                                                                                                  |
+| `wake`    | string                              | none                          | Shell command that wakes it (Wake-on-LAN, a power switch), run when a job needs it while it is offline.                                                                                                                  |
+| `addrs`   | list of strings                     | `[]`                          | Addresses its connections come from, to tell which node an ssh session was opened from (presence).                                                                                                                       |
+| `group`   | string                              | none                          | The [`[[group]]`](#group) it is in. Its `allow` and `send` then default to the group's, and its own lists may only narrow them.                                                                                          |
+| `sandbox` | bool                                | `false`                       | Its jobs run in the [sandbox](#sandbox), whatever they ask for, as a sandboxed group's do. For a machine of yours that is easier to break into than this one, such as a server or a phone. `peer add --sandbox` sets it. |
 
 `dial` takes exactly one of:
 
-| form | meaning |
-|---|---|
-| `{ ssh = "COMMAND" }` | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`. |
-| `{ exec = "COMMAND" }` | Any local command whose stdin and stdout are the link (wrappers, tests). |
+| form                    | meaning                                                                                                                                  |
+|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `{ ssh = "COMMAND" }`   | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`.                                 |
+| `{ exec = "COMMAND" }`  | Any local command whose stdin and stdout are the link (wrappers, tests).                                                                 |
 | `{ tcp = "HOST:PORT" }` | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
-| `{ unix = "PATH" }` | Frames straight over a unix socket. |
+| `{ unix = "PATH" }`     | Frames straight over a unix socket.                                                                                                      |
 
 `ssh` and `exec` are split with shell rules and run directly, not through a shell. Templates may use `{self}` (this
 node's name), `{peer}` (the peer's name) and `{config}` (this node's config folder).
 
 ### Permissions
 
-| permission | the peer may |
-|---|---|
-| `message` | send messages and gossip here, and relay through here |
-| `jobs` | run jobs here |
+| permission  | the peer may                                                                  |
+|-------------|-------------------------------------------------------------------------------|
+| `message`   | send messages and gossip here, and relay through here                         |
+| `jobs`      | run jobs here                                                                 |
 | `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow` |
-| `store` | stash files here, within `stash.max_gb` and `stash.min_free_gb` |
-| `tunnel` | open tunnels to the targets in `tunnel.allow` |
+| `store`     | stash files here, within `stash.max_gb` and `stash.min_free_gb`               |
+| `tunnel`    | open tunnels to the targets in `tunnel.allow`                                 |
 
 ### Grants
 
 The other direction: what this node trusts the peer with. A node's own claims (capabilities, load, free disk,
 presence) count only among the nodes granted here; `--on` cannot reach past it.
 
-| grant | this node may |
-|---|---|
-| `jobs` | place jobs there (the working tree and job env go with them; results come back) |
-| `store` | stash files there, freeing the local copy on its word with `--remove-local` |
-| `notify` | route notices there, and run `notify.fallback_command` when it asks |
+| grant    | this node may                                                                   |
+|----------|---------------------------------------------------------------------------------|
+| `jobs`   | place jobs there (the working tree and job env go with them; results come back) |
+| `store`  | stash files there, freeing the local copy on its word with `--remove-local`     |
+| `notify` | route notices there, and run `notify.fallback_command` when it asks             |
 
 ## `[[capability]]`
 
 Declared capabilities: VMs, devices, anything a built-in probe cannot find.
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `id` | string | required | Path id of lowercase segments joined by `/`, general to specific (`vm/windows/11`, `device/usb-serial`), so `--needs vm/windows` matches any Windows VM. |
-| `description` | string | `""` | One line for people. |
-| `version` | string | none | Version to advertise. |
-| `attrs` | table of strings | `{}` | Extra attributes to advertise, matched by `--needs ID:ATTR=VALUE` or `ATTR>=NUMBER`. |
-| `probe` | string | none | Shell command; exit 0 means ready now. Absent: always ready. |
-| `exclusive` | boolean | `false` | One job at a time. |
-| `sandbox_ok` | boolean | `false` | Sandboxed jobs may use its runner, because the environment is a sandbox itself (a VM). Its stages then run without the job's variables, and a runner whose stages use `{cmd}` is refused. Ignored on Windows, which runs no sandboxed jobs. |
-| `runner` | table | none | Commands that move a job into this environment and back. |
+| key           | type             | default  | meaning                                                                                                                                                                                                                                     |
+|---------------|------------------|----------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `id`          | string           | required | Path id of lowercase segments joined by `/`, general to specific (`vm/windows/11`, `device/usb-serial`), so `--needs vm/windows` matches any Windows VM.                                                                                    |
+| `description` | string           | `""`     | One line for people.                                                                                                                                                                                                                        |
+| `version`     | string           | none     | Version to advertise.                                                                                                                                                                                                                       |
+| `attrs`       | table of strings | `{}`     | Extra attributes to advertise, matched by `--needs ID:ATTR=VALUE` or `ATTR>=NUMBER`.                                                                                                                                                        |
+| `probe`       | string           | none     | Shell command; exit 0 means ready now. Absent: always ready.                                                                                                                                                                                |
+| `exclusive`   | boolean          | `false`  | One job at a time.                                                                                                                                                                                                                          |
+| `sandbox_ok`  | boolean          | `false`  | Sandboxed jobs may use its runner, because the environment is a sandbox itself (a VM). Its stages then run without the job's variables, and a runner whose stages use `{cmd}` is refused. Ignored on Windows, which runs no sandboxed jobs. |
+| `runner`      | table            | none     | Commands that move a job into this environment and back.                                                                                                                                                                                    |
 
 ### `[capability.runner]`
 
-| key | type | default | meaning |
-|---|---|---|---|
-| `start` | string | none | Bring the environment up, when `probe` says it is down. |
-| `sync_in` | string | none | Copy the synced workspace into the environment. |
-| `run` | string | required | Run the job; its output and exit code are the job's. |
-| `sync_out` | string | none | Copy results back into `{workdir}`. |
-| `stop` | string | none | Bring the environment down. |
-| `stop_idle_min` | integer | none | Run `stop` after this many idle minutes. |
+| key             | type    | default  | meaning                                                 |
+|-----------------|---------|----------|---------------------------------------------------------|
+| `start`         | string  | none     | Bring the environment up, when `probe` says it is down. |
+| `sync_in`       | string  | none     | Copy the synced workspace into the environment.         |
+| `run`           | string  | required | Run the job; its output and exit code are the job's.    |
+| `sync_out`      | string  | none     | Copy results back into `{workdir}`.                     |
+| `stop`          | string  | none     | Bring the environment down.                             |
+| `stop_idle_min` | integer | none     | Run `stop` after this many idle minutes.                |
 
 Placeholders in every stage: `{workdir}` (absolute workspace path on this node), `{name}` (a short slug unique to the
 workspace, safe as a folder name anywhere), `{cwd}` (relative, `/`-separated; only `A-Z a-z 0-9 . _ -` in each part,
@@ -281,12 +283,12 @@ and never put `{cmd}` inside quotes.
 
 ## Files
 
-| variable | effect |
-|---|---|
-| `SHARED_COMPUTE_HOME` | Put all three folders inside this one, as `config/`, `state/`, `cache/` (tests, several nodes on one machine). |
+| variable                                              | effect                                                                                                                                                                                                                 |
+|-------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `SHARED_COMPUTE_HOME`                                 | Put all three folders inside this one, as `config/`, `state/`, `cache/` (tests, several nodes on one machine).                                                                                                         |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | Otherwise, on Linux and macOS, the folders are `shared-compute/` inside these, else inside `~/.config`, `~/.local/state`, `~/.cache` (macOS too, like most command-line tools, so the paths in these docs hold there). |
-| `APPDATA`, `LOCALAPPDATA` | On Windows the config folder is `%APPDATA%\shared-compute` (it roams with the profile) and state and cache are `%LOCALAPPDATA%\shared-compute\state` and `\cache` (this machine only). |
-| `SHARED_COMPUTE_NO_AUTOSTART=1` | The CLI does not start the daemon when it is not running. |
+| `APPDATA`, `LOCALAPPDATA`                             | On Windows the config folder is `%APPDATA%\shared-compute` (it roams with the profile) and state and cache are `%LOCALAPPDATA%\shared-compute\state` and `\cache` (this machine only).                                 |
+| `SHARED_COMPUTE_NO_AUTOSTART=1`                       | The CLI does not start the daemon when it is not running.                                                                                                                                                              |
 
 - config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex).
 - config also holds `prekeys/` (mode 700): the private halves of this node's encryption prekeys, deleted after 8

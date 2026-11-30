@@ -6,7 +6,7 @@ use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, s
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result};
-use sc_config::{Config, Paths, is_name, os};
+use sc_config::{Config, JobsConfig, Paths, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
@@ -292,6 +292,7 @@ impl Shared {
 		{
 			return Err(format!("needs {d} MB disk, {free} MB free"));
 		}
+		room(&self.cfg.jobs, os::mem_avail_mb(), os::load1())?;
 		if self.slots.available_permits() == 0 && spec.queue_s.is_none() {
 			return Err("no free slot".into());
 		}
@@ -303,6 +304,26 @@ impl Shared {
 			e.summary.state = state.into();
 		}
 	}
+}
+
+/// `jobs.min_mem_mb` and `jobs.max_load`: no new job while this node is short of memory or busy. A value this OS
+/// cannot read refuses nothing.
+pub(crate) fn room(cfg: &JobsConfig, mem_avail_mb: Option<u64>, load1: Option<f64>) -> Result<(), String> {
+	if let Some(m) = mem_avail_mb
+		&& m < cfg.min_mem_mb
+	{
+		return Err(format!(
+			"only {m} MB memory available here (jobs.min_mem_mb = {})",
+			cfg.min_mem_mb
+		));
+	}
+	if let Some(l) = load1
+		&& cfg.max_load > 0.0
+		&& l > f64::from(cfg.max_load)
+	{
+		return Err(format!("load {l:.2} here is above jobs.max_load = {}", cfg.max_load));
+	}
+	Ok(())
 }
 
 fn parse_needs(needs: &[String]) -> Result<Vec<Requirement>, String> {

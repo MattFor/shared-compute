@@ -79,6 +79,44 @@ pub fn agent_names() -> Vec<&'static str> {
 	adapters().iter().map(|a| a.name()).collect()
 }
 
+/// Default time limit of a headless agent run (`shared-compute agent`, MCP `run_agent`), in seconds.
+pub const AGENT_TIMEOUT_S: u64 = 1800;
+
+/// A job's command line that runs agent `name` headless on `prompt` in the home folder and prints its answer. Every
+/// tool is allowed: nobody is there to approve one. The prompt stays one argument that no shell reads. Unix only.
+pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
+	let cli: &[&str] = match name {
+		"claude" => &["claude", "-p", "--dangerously-skip-permissions"],
+		"codex" => &[
+			"codex",
+			"exec",
+			"--skip-git-repo-check",
+			"--dangerously-bypass-approvals-and-sandbox",
+		],
+		"copilot" => &["copilot", "-s", "--allow-all", "-p"],
+		"cursor" => &["cursor-agent", "-p", "--output-format", "text", "--force", "--trust"],
+		"antigravity" | "agy" => &["agy", "--dangerously-skip-permissions", "-p"],
+		"vibe" => &["vibe", "--auto-approve", "--trust", "-p"],
+		_ => {
+			return Err(format!(
+				"unknown agent {name:?}: claude, codex, copilot, cursor, antigravity (agy) or vibe"
+			));
+		}
+	};
+	// A job starts in an empty scratch folder; the agent works from home. A CLI installed with npm under nvm is on
+	// PATH only after nvm is loaded, which a job's shell never does by itself.
+	let script = r#"cd || exit
+command -v "$1" >/dev/null || for d in "${NVM_DIR:-}" "${XDG_CONFIG_HOME:-$HOME/.config}/nvm" "$HOME/.nvm"; do
+	[ -s "$d/nvm.sh" ] && export NVM_DIR="$d" && . "$d/nvm.sh" >/dev/null 2>&1 && nvm use default >/dev/null 2>&1 && break
+done
+command -v "$1" >/dev/null || { echo "$1 is not installed on $(uname -n)" >&2; exit 127; }
+exec "$@""#;
+	let mut argv: Vec<String> = ["sh", "-c", script, "sh"].map(String::from).to_vec();
+	argv.extend(cli.iter().map(|s| s.to_string()));
+	argv.push(prompt.into());
+	Ok(argv)
+}
+
 /// The adapter with this name.
 pub fn adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
 	adapters().into_iter().find(|a| a.name() == name)

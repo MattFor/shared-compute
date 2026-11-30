@@ -135,6 +135,25 @@ does the same for one of your own machines that is easier to break into, such as
 cannot reach anything the daemon's user can, such as the Docker socket. `jobs.sandbox = "always"` sandboxes every
 job on a machine. See [security.md](security.md) for what the sandbox does and does not protect.
 
+A small server or a phone can take jobs only when they name it: `max_jobs = 1`, `auto_place = false`, and `jobs` in
+the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_load` make it refuse a new job while
+it is short of memory or busy ([config.md](config.md#jobs)). Run such jobs from an empty folder or with
+`--no-inputs`: from a folder outside git, `run` sends the whole folder.
+
+## Coding agents on other machines
+
+```sh
+shared-compute agent --on server 'Why is the web service down? Fix it if the fix is a restart.'
+shared-compute agent --on laptop --agent codex 'Update the dependencies in ~/src/app and run its tests.'
+```
+
+`agent` starts a coding agent headless on that machine and prints its answer: `claude` (default), `codex`,
+`copilot`, `cursor`, `antigravity` (`agy`) or `vibe`. It is a job with `--no-inputs` that starts in the home
+folder, with a 30-minute time limit (`--timeout SECS` changes it). The agent may use every tool without asking,
+because nobody is there to answer. It needs only what any job needs there: the `jobs` permission and the agent's
+CLI on that machine's job `PATH`, logged in. Without `--on`, placement picks the machine, as for `run`. MCP clients
+have the same as `run_agent`.
+
 ## Runners (VMs, containers, devices)
 
 A declared capability with a `runner` carries a job into another environment with your own commands:

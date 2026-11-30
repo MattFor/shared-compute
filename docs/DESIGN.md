@@ -55,24 +55,25 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 All crates live in `crates/`, are `publish = false`, and depend only downwards in this list.
 
-| crate | owns | depends on |
-|---|---|---|
-| `sc-proto` | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec | serde, ciborium, ed25519-dalek, sha2 |
-| `sc-config` | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto |
-| `sc-store` | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records | sc-proto, sc-config |
-| `sc-transport` | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes) | sc-proto, sc-config |
-| `sc-caps` | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS | sc-proto, sc-config |
-| `sc-agents` | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent | sc-proto, sc-config |
-| `sc-jobs` | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts | sc-proto, sc-config, sc-store |
-| `sc-stash` | holding files for other nodes and keeping this node's stash records; verified transfers both ways | sc-proto, sc-config, sc-store |
-| `sc-tunnel` | TCP forwards across the mesh, both ends, with the target allow-list | sc-proto, sc-config |
-| `sc-mesh` | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange | sc-proto, sc-config, sc-store, sc-transport |
-| `sc-daemon` | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS | all of the above |
-| `sc-client` | local API client: connect (auto-start the daemon), request/response, event streams | sc-proto, sc-config, sc-transport |
-| `sc-mcp` | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents) | sc-proto, sc-config, sc-client, sc-agents |
-| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands | everything |
+| crate            | owns                                                                                                                                                                                          | depends on                                  |
+|------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, ed25519-dalek, sha2        |
+| `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
+| `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
+| `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
+| `sc-caps`        | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS                                                 | sc-proto, sc-config                         |
+| `sc-agents`      | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent                                                           | sc-proto, sc-config                         |
+| `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config, sc-store               |
+| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store               |
+| `sc-tunnel`      | TCP forwards across the mesh, both ends, with the target allow-list                                                                                                                           | sc-proto, sc-config                         |
+| `sc-mesh`        | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange                                        | sc-proto, sc-config, sc-store, sc-transport |
+| `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
+| `sc-client`      | local API client: connect (auto-start the daemon), request/response, event streams                                                                                                            | sc-proto, sc-config, sc-transport           |
+| `sc-mcp`         | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents)                                                                                                                    | sc-proto, sc-config, sc-client, sc-agents   |
+| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands                                                                                                                       | everything                                  |
 
 Rules for every crate:
+
 - No C code anywhere in the dependency tree: the release builds are static musl binaries linked by `rust-lld`
   for x86_64 and aarch64 with no C cross-compiler. Before adding a dependency, check that it compiles nothing.
   Dependencies only macOS or Windows need (`sysinfo`) are target-specific, so the Linux tree stays as it is.
@@ -133,19 +134,19 @@ Dest = Node(String) | Broadcast
   `PresenceTouch` may: any other kind arriving as a broadcast is dropped at the first hop, before it takes a seen id
   or is flooded. Known kinds:
 
-| kind | body | to |
-|---|---|---|
-| 1 | `NodeInfo` | Broadcast, when it changes (and every 10 minutes) |
-| 6 | `Heartbeat { seq, load, slots, links, presence, net }` | Broadcast, every 15 s (30 s on a metered uplink) |
-| 7 | `StashFrame` | Node |
-| 8 | `TunnelFrame` | Node |
-| 9 | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it) | Node (the one chosen to show it) |
-| 10 | `PresenceTouch` | Broadcast |
-| 2 | `Chat` | Node or Broadcast |
-| 3 | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender) |
-| 4 | `JobFrame` | Node |
-| 5 | `E2eAck { id }` | Node (the origin of `id`) |
-| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end | Node |
+| kind   | body                                                                                                                                                                          | to                                                |
+|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------|
+| 1      | `NodeInfo`                                                                                                                                                                    | Broadcast, when it changes (and every 10 minutes) |
+| 6      | `Heartbeat { seq, load, slots, links, presence, net }`                                                                                                                        | Broadcast, every 15 s (30 s on a metered uplink)  |
+| 7      | `StashFrame`                                                                                                                                                                  | Node                                              |
+| 8      | `TunnelFrame`                                                                                                                                                                 | Node                                              |
+| 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)                  |
+| 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                         |
+| 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                                 |
+| 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                                 |
+| 4      | `JobFrame`                                                                                                                                                                    | Node                                              |
+| 5      | `E2eAck { id }`                                                                                                                                                               | Node (the origin of `id`)                         |
+| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end                                                                                            | Node                                              |
 
 Relays verify the signature and that `from`/`key` is a known node before forwarding; they drop expired (`ts_ms`
 older than 7 days or more than 5 minutes in the future), duplicate (seen-id cache), zero-ttl envelopes and those with
@@ -207,6 +208,7 @@ Three layers, all pure Rust (RustCrypto, `snow`, `hpke`):
 Bodies are compressed inside the end-to-end seal (compressing ciphertext gains nothing), so only the destination
 decompresses. Each sealed payload names its codec (`none`, `lz4` via `lz4_flex`, `brotli` with its quality); both
 are pure Rust. With `mesh.compression = "auto"` the origin picks per body:
+
 - under 512 bytes, or a 4 KiB sample that LZ4 shrinks by less than 5% (JPEG, PNG, video, archives): `none`;
 - a metered path (either end's uplink: this node's own, or the destination's from its heartbeat's `net`) or a
   relayed one: the slowest tier below;
@@ -355,13 +357,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Runners**: a declared capability may carry a `runner`, a set of shell command templates that move the job into
   another environment (a VM, a container, a device) and back:
 
-  | stage | when | required |
-  |---|---|---|
-  | `start` | before a job when `probe` says the environment is down (may take minutes) | no |
-  | `sync_in` | after the workspace is synced on the host, to copy it into the environment | no |
-  | `run` | the job itself; its stdout, stderr and exit code are the job's | yes |
-  | `sync_out` | after `run`, to copy results back into `{workdir}` so artefacts can be collected | no |
-  | `stop` | after `stop_idle_min` minutes without a job, if set | no |
+  | stage      | when                                                                             | required |
+  |------------|----------------------------------------------------------------------------------|----------|
+  | `start`    | before a job when `probe` says the environment is down (may take minutes)        | no       |
+  | `sync_in`  | after the workspace is synced on the host, to copy it into the environment       | no       |
+  | `run`      | the job itself; its stdout, stderr and exit code are the job's                   | yes      |
+  | `sync_out` | after `run`, to copy results back into `{workdir}` so artefacts can be collected | no       |
+  | `stop`     | after `stop_idle_min` minutes without a job, if set                              | no       |
 
   Placeholders in every stage: `{workdir}` (absolute workspace path on the host), `{name}` (a short slug unique to
   the workspace, safe as a directory name anywhere), `{cwd}` (relative, `/`-separated, only `[A-Za-z0-9._-]` parts:
@@ -371,6 +373,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   template. A job whose needs match a runner capability runs through that runner; if several
   match, the most specific id wins. `exclusive = true` allows one job at a time on that capability. Stages run
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
+
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
   with `taskset` where present, with `CARGO_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
@@ -384,7 +387,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   runs here.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
-  loses 10 points, the origin included, so a machine running short sends work elsewhere by itself.
+  loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
+  with `jobs.min_mem_mb` or `jobs.max_load` set refuses a new job while its own live reading (`MemAvailable`, the
+  1-minute load average) passes the limit; the origin then tries the next candidate.
+- **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
+  uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
   manifest and no sync; with no `outputs` given, the regular files the job leaves at the top of that folder come
   back (nothing hidden, no folders, no links, no executable bits). `fetch URL` is
@@ -494,6 +501,7 @@ node takes a `PresenceTouch` only from nodes it sends notices to (`send` has `no
 `Notify { notice, route }` picks where the notice is shown:
 Only nodes this node may send notices to (`send` has `notify`) count: another node's `can_notify`, `can_fallback`,
 idle time and priority are ignored otherwise, and a named route must be one of them.
+
 - `active` (default): among online nodes with `can_notify`, those whose freshest sign (`idle_ms` or
   `prompt_age_ms`) is younger than `presence.active_s`; the freshest wins; within 10 s of each other a
   `remote_viewer` node beats the one it is viewing, then higher `priority`, then name. The notice is sent there
@@ -652,6 +660,7 @@ SHA-256("shared-compute pipe v1" || secret || those bytes) back before it sends 
 would need `unsafe` Win32 calls, so the default one stays, which lets another local user who learns a name open the
 pipe for reading only: such a client can send no challenge and gets nothing. Newline-delimited
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
+
 - `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
   (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
@@ -719,25 +728,25 @@ they exist, plus its own `PATH`. `doctor` prints it.
 Linux is the reference. macOS and Windows nodes speak the same protocol and do everything a Linux node does, with
 these differences (all inside the per-OS modules):
 
-| | Linux | macOS | Windows |
-|---|---|---|---|
-| local API, `link.sock` | unix sockets | unix sockets | named pipes (see Local API) |
-| folders | XDG | XDG | `%APPDATA%`, `%LOCALAPPDATA%` |
-| file modes | kept and sent | kept and sent | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
-| links | recreated, never followed | same | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened |
-| path parts refused from the wire | `.`, `..`, `.git`, empty | also `.GIT` and other cases | also `:`, `\`, device names, trailing dot or space, 8.3 short names |
-| configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c` | `sh -c` | `cmd /D /S /C`, the text passed as written |
-| job shell text | `sh -c` | `sh -c` | `jobs.shell`: `cmd` (default), `powershell` or `sh` (Git for Windows) |
-| job limits | `nice`, `ionice`, `taskset`, process group | `nice`, process group | none; `taskkill /T /F` kills the tree (children whose parent already exited escape it) |
-| job environment | `PATH`, `HOME`, `LANG`, `TERM` | same | also the variables Windows programs need (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...) |
-| sandbox | bubblewrap, podman | none (sandboxed jobs refused) | none (sandboxed jobs refused) |
-| load, memory | `/proc` | sysinfo, load average | sysinfo, busy CPU share times CPUs as `load1` |
-| GPUs | `nvidia-smi`, `/sys/class/drm`, `rocm-smi` | `system_profiler`, `nvidia-smi` | `Win32_VideoController` (CIM), `nvidia-smi` |
-| battery | `/sys/class/power_supply` | `pmset` (each probe refresh) | `Win32_Battery` (each probe refresh) |
-| presence | X11 | `ioreg` (`HIDIdleTime`) | `idle_command` only |
-| sessions, `whoami` | `/proc` | sysinfo (libproc) | sysinfo (process API); `.exe` dropped from names |
-| uplink kind, metered | `/sys`, `/proc/net/route`, NetworkManager | unknown | unknown |
-| hash cache stamp | size, mtime, ctime, inode | same | size, write and creation time |
+|                                                                                 | Linux                                      | macOS                           | Windows                                                                                                                                                      |
+|---------------------------------------------------------------------------------|--------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| local API, `link.sock`                                                          | unix sockets                               | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
+| folders                                                                         | XDG                                        | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
+| file modes                                                                      | kept and sent                              | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
+| links                                                                           | recreated, never followed                  | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
+| path parts refused from the wire                                                | `.`, `..`, `.git`, empty                   | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |
+| configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c`                                    | `sh -c`                         | `cmd /D /S /C`, the text passed as written                                                                                                                   |
+| job shell text                                                                  | `sh -c`                                    | `sh -c`                         | `jobs.shell`: `cmd` (default), `powershell` or `sh` (Git for Windows)                                                                                        |
+| job limits                                                                      | `nice`, `ionice`, `taskset`, process group | `nice`, process group           | none; `taskkill /T /F` kills the tree (children whose parent already exited escape it)                                                                       |
+| job environment                                                                 | `PATH`, `HOME`, `LANG`, `TERM`             | same                            | also the variables Windows programs need (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...)                                                               |
+| sandbox                                                                         | bubblewrap, podman                         | none (sandboxed jobs refused)   | none (sandboxed jobs refused)                                                                                                                                |
+| load, memory                                                                    | `/proc`                                    | sysinfo, load average           | sysinfo, busy CPU share times CPUs as `load1`                                                                                                                |
+| GPUs                                                                            | `nvidia-smi`, `/sys/class/drm`, `rocm-smi` | `system_profiler`, `nvidia-smi` | `Win32_VideoController` (CIM), `nvidia-smi`                                                                                                                  |
+| battery                                                                         | `/sys/class/power_supply`                  | `pmset` (each probe refresh)    | `Win32_Battery` (each probe refresh)                                                                                                                         |
+| presence                                                                        | X11                                        | `ioreg` (`HIDIdleTime`)         | `idle_command` only                                                                                                                                          |
+| sessions, `whoami`                                                              | `/proc`                                    | sysinfo (libproc)               | sysinfo (process API); `.exe` dropped from names                                                                                                             |
+| uplink kind, metered                                                            | `/sys`, `/proc/net/route`, NetworkManager  | unknown                         | unknown                                                                                                                                                      |
+| hash cache stamp                                                                | size, mtime, ctime, inode                  | same                            | size, write and creation time                                                                                                                                |
 
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
@@ -909,6 +918,8 @@ shared-compute send --reply ID TEXT                answer a message: its sender 
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] -- CMD...
+shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] PROMPT...
+                                                   headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
 shared-compute jobs | cancel JOB
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID

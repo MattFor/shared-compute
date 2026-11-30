@@ -33,6 +33,7 @@ shared-compute sessions --all                          # agent sessions on every
 shared-compute send claude@laptop "tests pass" --attach shot.png
 shared-compute run --needs vm/windows -- cargo test    # wherever a Windows VM is
 shared-compute run --needs gpu/nvidia -- python train.py
+shared-compute agent --on server 'Why is the web service down?'   # a coding agent there answers
 shared-compute stash put ~/videos/raw --remove-local   # to the machine with the most free disk
 shared-compute forward desktop 127.0.0.1:11434         # desktop's port 11434, reachable here
 ```

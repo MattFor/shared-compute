@@ -10,27 +10,27 @@ ones examined. Recheck an agent after a major update.
 
 ## Summary
 
-| agent | adapter | events registered | injects text | output shape |
-|---|---|---|---|---|
-| Claude Code | `claude` | `SessionStart`, `UserPromptSubmit`, `PostToolUse` | yes | `{"hookSpecificOutput": {"hookEventName": E, "additionalContext": T}}` |
-| OpenAI Codex CLI | `codex` | `SessionStart`, `UserPromptSubmit`, `PostToolUse` | yes | same as Claude Code |
-| GitHub Copilot CLI | `copilot` | `sessionStart`, `userPromptSubmitted`, `postToolUse` | yes | `{"additionalContext": T}` |
-| Cursor (`cursor-agent`) | `cursor` | `sessionStart`, `beforeSubmitPrompt`, `postToolUse` | yes | `{"additional_context": T}` |
-| Mistral Vibe | `vibe` | `session_start`, `pre_agent`, `post_tool` | yes | `{"hook_specific_output": {"additional_context": T}}` |
-| Google Antigravity (`agy`) | `antigravity` | `SessionStart`, `PreInvocation` | yes | `{"injectSteps": [{"systemMessage": {"systemMessage": T}}]}` |
+| agent                      | adapter       | events registered                                    | injects text | output shape                                                           |
+|----------------------------|---------------|------------------------------------------------------|--------------|------------------------------------------------------------------------|
+| Claude Code                | `claude`      | `SessionStart`, `UserPromptSubmit`, `PostToolUse`    | yes          | `{"hookSpecificOutput": {"hookEventName": E, "additionalContext": T}}` |
+| OpenAI Codex CLI           | `codex`       | `SessionStart`, `UserPromptSubmit`, `PostToolUse`    | yes          | same as Claude Code                                                    |
+| GitHub Copilot CLI         | `copilot`     | `sessionStart`, `userPromptSubmitted`, `postToolUse` | yes          | `{"additionalContext": T}`                                             |
+| Cursor (`cursor-agent`)    | `cursor`      | `sessionStart`, `beforeSubmitPrompt`, `postToolUse`  | yes          | `{"additional_context": T}`                                            |
+| Mistral Vibe               | `vibe`        | `session_start`, `pre_agent`, `post_tool`            | yes          | `{"hook_specific_output": {"additional_context": T}}`                  |
+| Google Antigravity (`agy`) | `antigravity` | `SessionStart`, `PreInvocation`                      | yes          | `{"injectSteps": [{"systemMessage": {"systemMessage": T}}]}`           |
 
 `hook_output` returns `None` for any other event and when there are no messages: the hook then prints nothing.
 
 Not registered by `hook_events`, offered separately by `integrate`:
 
-| agent | `prompt_events` (user sent a prompt) | `stop_events` (turn finished) | JSON required on stdout |
-|---|---|---|---|
-| claude | `UserPromptSubmit` | `Stop` | no |
-| codex | `UserPromptSubmit` | `Stop` | no |
-| copilot | `userPromptSubmitted` | `agentStop` | no |
-| cursor | `beforeSubmitPrompt` | `stop` | no (an empty reply blocks only `failClosed` hooks) |
-| vibe | `pre_agent` | `post_agent` | no (empty stdout is a no-op) |
-| antigravity | none (`PreInvocation` also fires after every tool result) | `Stop` | yes, every event: print `{}` |
+| agent       | `prompt_events` (user sent a prompt)                      | `stop_events` (turn finished) | JSON required on stdout                            |
+|-------------|-----------------------------------------------------------|-------------------------------|----------------------------------------------------|
+| claude      | `UserPromptSubmit`                                        | `Stop`                        | no                                                 |
+| codex       | `UserPromptSubmit`                                        | `Stop`                        | no                                                 |
+| copilot     | `userPromptSubmitted`                                     | `agentStop`                   | no                                                 |
+| cursor      | `beforeSubmitPrompt`                                      | `stop`                        | no (an empty reply blocks only `failClosed` hooks) |
+| vibe        | `pre_agent`                                               | `post_agent`                  | no (empty stdout is a no-op)                       |
+| antigravity | none (`PreInvocation` also fires after every tool result) | `Stop`                        | yes, every event: print `{}`                       |
 
 ## Claude Code (`claude`)
 
@@ -75,6 +75,9 @@ Not registered by `hook_events`, offered separately by `integrate`:
   not seen live). Discovery uses the lock, else the newest `workspace.yaml` with a matching cwd.
 - Hook config: any `*.json` in `~/.copilot/hooks/`: `{"version": 1, "hooks": {"sessionStart": [{"type":
   "command", "bash": "..."}]}}` (`command` sets the commands for every OS). Default timeout 30 s.
+- Copilot also runs the same `hooks` object from `~/.copilot/settings.json`, with no `hooks/` folder at all
+  (seen live with 1.0.117: a `copilot -p` run's `sessionStart` hook there reached the mesh). `doctor` counts
+  both places.
 - Events (camelCase): `sessionStart`, `sessionEnd`, `userPromptSubmitted`, `preToolUse`, `postToolUse`,
   `postToolUseFailure`, `agentStop`, `subagentStart`, `permissionRequest`, `notification`, ... Claude Code's
   PascalCase names also work, but those hooks get Claude Code's snake_case field names.

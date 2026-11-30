@@ -32,10 +32,12 @@ start_daemon() {
 
 case ${1:-} in
     daemon)
-        if [ "${2:-}" = --foreground ]; then
-            exec proot-distro login "$distro" -- sh -c "$run" sh daemon --foreground
-        fi
-        start_daemon
+        case ${2:-} in
+            --foreground) exec proot-distro login "$distro" -- sh -c "$run" sh daemon --foreground ;;
+            '' | --detach) start_daemon ;;
+            # --stop and the rest talk to the running daemon.
+            *) exec proot-distro login "$distro" -- sh -c "$run" sh "$@" ;;
+        esac
         ;;
     link)
         start_daemon

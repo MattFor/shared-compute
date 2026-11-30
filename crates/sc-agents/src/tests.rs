@@ -514,3 +514,71 @@ fn prompt_and_stop_events() {
 		assert_eq!(a.requires_json_stdout("Stop"), a.name() == "antigravity");
 	}
 }
+
+#[test]
+fn every_agent_runs_headless() {
+	for a in agent_names() {
+		let argv = headless_argv(a, "the prompt").unwrap();
+		assert_eq!((argv[0].as_str(), argv[1].as_str()), ("sh", "-c"), "{a}");
+		assert_eq!(argv.last().unwrap(), "the prompt", "{a}");
+	}
+	assert_eq!(
+		headless_argv("agy", "p").unwrap(),
+		headless_argv("antigravity", "p").unwrap()
+	);
+	assert!(headless_argv("nope", "p").unwrap_err().contains("unknown agent"));
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_agent_starts_at_home_with_the_prompt_untouched() {
+	use std::os::unix::fs::PermissionsExt;
+	let home = tempfile::tempdir().unwrap();
+	let bin = home.path().join("bin");
+	std::fs::create_dir(&bin).unwrap();
+	let fake = bin.join("claude");
+	std::fs::write(&fake, "#!/bin/sh\npwd\nfor a; do echo \"[$a]\"; done\n").unwrap();
+	std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let run = |agent: &str, prompt: &str| {
+		let argv = headless_argv(agent, prompt).unwrap();
+		std::process::Command::new(&argv[0])
+			.args(&argv[1..])
+			.env_clear()
+			.env("HOME", home.path())
+			.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+			.current_dir("/")
+			.output()
+			.unwrap()
+	};
+	let prompt = "it's $HOME; `false` \"q\"";
+	let o = run("claude", prompt);
+	assert!(o.status.success(), "{o:?}");
+	assert_eq!(
+		String::from_utf8_lossy(&o.stdout),
+		format!(
+			"{}\n[-p]\n[--dangerously-skip-permissions]\n[{prompt}]\n",
+			home.path().display()
+		)
+	);
+	let o = run("codex", prompt);
+	assert_eq!(o.status.code(), Some(127));
+	assert!(
+		String::from_utf8_lossy(&o.stderr).contains("codex is not installed on"),
+		"{o:?}"
+	);
+	// A CLI that only nvm puts on PATH is found once nvm is loaded.
+	let nvm = home.path().join(".config/nvm");
+	std::fs::create_dir_all(nvm.join("bin")).unwrap();
+	std::fs::write(
+		nvm.join("nvm.sh"),
+		format!(
+			"nvm() {{ PATH=\"{}:$PATH\"; export PATH; }}\n",
+			nvm.join("bin").display()
+		),
+	)
+	.unwrap();
+	std::fs::copy(&fake, nvm.join("bin/codex")).unwrap();
+	let o = run("codex", "hi");
+	assert!(o.status.success(), "{o:?}");
+	assert!(String::from_utf8_lossy(&o.stdout).ends_with("[hi]\n"), "{o:?}");
+}

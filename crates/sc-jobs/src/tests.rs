@@ -957,3 +957,35 @@ async fn wakes_an_offline_node() {
 	assert!(mark.exists());
 	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
 }
+
+#[test]
+fn no_new_job_while_short_of_memory_or_busy() {
+	use crate::executor::room;
+	let off = JobsConfig::default();
+	assert!(room(&off, Some(0), Some(1e9)).is_ok(), "off by default");
+	let guard = JobsConfig {
+		min_mem_mb: 1536,
+		max_load: 2.0,
+		..Default::default()
+	};
+	assert!(
+		room(&guard, Some(1536), Some(2.0)).is_ok(),
+		"the limits themselves pass"
+	);
+	let e = room(&guard, Some(1535), Some(0.1)).unwrap_err();
+	assert!(e.contains("1535 MB") && e.contains("jobs.min_mem_mb"), "{e}");
+	let e = room(&guard, Some(4000), Some(2.01)).unwrap_err();
+	assert!(e.contains("load 2.01") && e.contains("jobs.max_load"), "{e}");
+	assert!(room(&guard, None, None).is_ok(), "what cannot be read refuses nothing");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn executor_short_of_memory_refuses_the_job() {
+	let mut beta = cfg("beta", 2);
+	beta.jobs.min_mem_mb = u64::MAX;
+	let n = net(cfg("alpha", 0), beta);
+	let (r, _) = n.run(n.req("echo ran")).await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("beta: only") && e.contains("jobs.min_mem_mb"), "{e}");
+}

@@ -58,6 +58,28 @@ pub fn mem_avail_mb() -> Option<u64> {
 	}
 }
 
+/// The 1-minute load average: `/proc/loadavg` on Linux and Android, the OS's counter on macOS; `None` on Windows,
+/// which has none.
+pub fn load1() -> Option<f64> {
+	#[cfg(target_os = "macos")]
+	{
+		Some(sysinfo::System::load_average().one)
+	}
+	#[cfg(windows)]
+	{
+		None
+	}
+	#[cfg(not(any(target_os = "macos", windows)))]
+	{
+		std::fs::read_to_string("/proc/loadavg")
+			.ok()?
+			.split_whitespace()
+			.next()?
+			.parse()
+			.ok()
+	}
+}
+
 /// Free bytes for this user on the file system holding `p`.
 pub fn free_disk(p: &Path) -> Option<u64> {
 	disk_space(p).map(|s| s.free)

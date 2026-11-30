@@ -104,6 +104,21 @@ enum Cmd {
 	},
 	/// Run a command on the best node for its needs, files synced both ways.
 	Run(RunArgs),
+	/// Start a coding agent headless in NODE's home folder, every tool allowed, and print its answer.
+	Agent {
+		/// Node to run it on (default: where placement puts a job).
+		#[arg(long, value_name = "NODE")]
+		on: Option<String>,
+		/// claude, codex, copilot, cursor, antigravity (agy) or vibe.
+		#[arg(long, value_name = "NAME", default_value = "claude")]
+		agent: String,
+		/// Hard time limit.
+		#[arg(long, value_name = "SECS", default_value_t = sc_agents::AGENT_TIMEOUT_S)]
+		timeout: u64,
+		/// What to ask; several words are joined with spaces.
+		#[arg(required = true, trailing_var_arg = true, value_name = "PROMPT")]
+		prompt: Vec<String>,
+	},
 	/// Download a URL on another node and bring the file here (or keep it there).
 	Fetch {
 		/// http(s) or ftp URL.
@@ -523,6 +538,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Send(a) => send(&paths, a).await?,
 		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,
 		Cmd::Run(a) => return jobs::run(&paths, a, json).await,
+		Cmd::Agent {
+			on,
+			agent,
+			timeout,
+			prompt,
+		} => return jobs::agent(&paths, on, &agent, timeout, &prompt.join(" ")).await,
 		Cmd::Fetch {
 			url,
 			on,
@@ -902,6 +923,22 @@ mod tests {
 
 	fn parse(args: &[&str]) -> Cli {
 		Cli::try_parse_from(std::iter::once("shared-compute").chain(args.iter().copied())).unwrap()
+	}
+
+	#[test]
+	fn agent_args() {
+		let Cmd::Agent {
+			on,
+			agent,
+			timeout,
+			prompt,
+		} = parse(&["agent", "--on", "pi", "fix", "the", "--help", "text"]).cmd
+		else {
+			panic!("not agent")
+		};
+		assert_eq!((on.as_deref(), agent.as_str()), (Some("pi"), "claude"));
+		assert_eq!(timeout, sc_agents::AGENT_TIMEOUT_S);
+		assert_eq!(prompt, ["fix", "the", "--help", "text"], "the prompt may hold flags");
 	}
 
 	#[test]

@@ -5,6 +5,12 @@ name = "phone"
 
 [jobs]
 max_jobs = 0
+# Or take only jobs sent to it by name, one at a time, while it has memory to spare (its peers then need `jobs` in
+# `allow`). Android hides the load average, so `max_load` does not protect a phone:
+# max_jobs = 1
+# auto_place = false
+# nice = 19
+# min_mem_mb = 1536
 
 [presence]
 source = "none"

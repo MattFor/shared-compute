@@ -5,6 +5,13 @@ name = "server"
 
 [jobs]
 max_jobs = 0                    # 0: never run jobs here
+# Or take only jobs sent to it by name (`run --on server`, `agent --on server`), one at a time, and only while it
+# has room; its peers then need `jobs` in `allow`:
+# max_jobs = 1
+# auto_place = false
+# nice = 19
+# min_mem_mb = 1536             # refuse a new job under 1.5 GB available memory
+# max_load = 2.0                # or above this 1-minute load average
 
 [stash]
 max_gb = 200

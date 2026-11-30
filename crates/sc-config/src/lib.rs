@@ -262,6 +262,10 @@ pub struct JobsConfig {
 	pub sandbox: SandboxMode,
 	/// What runs a job's shell text on Windows (`cmd` for `auto`); on Unix it is always `sh`.
 	pub shell: JobShell,
+	/// Refuse a new job while less memory than this is available, in MB; 0 never refuses.
+	pub min_mem_mb: u64,
+	/// Refuse a new job while the 1-minute load average is above this; 0 never refuses.
+	pub max_load: f32,
 }
 
 /// `[jobs] shell`: the shell for jobs given as text (`run -- "a && b"`, MCP `shell`).
@@ -300,6 +304,8 @@ impl Default for JobsConfig {
 			workspace_max_gb: 50,
 			sandbox: SandboxMode::Group,
 			shell: JobShell::Auto,
+			min_mem_mb: 0,
+			max_load: 0.0,
 		}
 	}
 }

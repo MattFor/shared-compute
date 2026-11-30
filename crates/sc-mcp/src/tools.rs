@@ -64,6 +64,17 @@ pub(crate) fn list() -> Value {
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
 				"keep_remote": boolean("Leave the results on that machine as a stashed item."),
 			}), &["cwd"]),
+		tool("run_agent", "Start a coding agent headless on another machine, in its home folder with nothing synced, \
+			and return its answer. Use it to act on that machine (read or edit its files, check its services) when you \
+			cannot reach it otherwise. The agent there may use every tool without asking.",
+			json!({
+				"prompt": string("The task; self-contained, since that agent knows nothing of this session."),
+				"agent": {"type": "string", "enum": ["claude", "codex", "copilot", "cursor", "antigravity", "vibe"],
+					"description": "Which agent (default claude)."},
+				"on": string("Machine to run it on."),
+				"timeout_s": {"type": "integer", "minimum": 1,
+					"description": format!("Hard time limit in seconds (default {}).", sc_agents::AGENT_TIMEOUT_S)},
+			}), &["prompt"]),
 		tool("list_jobs", "Recent and running jobs this node asked for or runs.", json!({}), &[]),
 		tool("cancel_job", "Stop a running job.", json!({"job": string("Job id or a unique prefix.")}), &["job"]),
 		tool("stash_put", "Move files or folders to the machine with the most free disk (or `on`); the holder checks \
@@ -126,7 +137,7 @@ fn pretty(v: &impl serde::Serialize) -> Result<String> {
 
 /// `tools/call`: the text to show, or an error that becomes an `isError` result.
 pub(crate) async fn call(paths: &Paths, name: &str, args: &Value) -> Result<String> {
-	const NAMES: [&str; 14] = [
+	const NAMES: [&str; 15] = [
 		"mesh_status",
 		"list_nodes",
 		"list_sessions",
@@ -134,6 +145,7 @@ pub(crate) async fn call(paths: &Paths, name: &str, args: &Value) -> Result<Stri
 		"read_inbox",
 		"find_environment",
 		"run_job",
+		"run_agent",
 		"list_jobs",
 		"cancel_job",
 		"stash_put",
@@ -222,6 +234,20 @@ pub(crate) async fn call(paths: &Paths, name: &str, args: &Value) -> Result<Stri
 			}
 		}
 		"run_job" => return run_job(&mut c, args).await,
+		"run_agent" => {
+			let prompt = s(args, "prompt").ok_or_else(|| anyhow!("give a prompt"))?;
+			let agent = s(args, "agent").unwrap_or_else(|| "claude".into());
+			let argv = sc_agents::headless_argv(&agent, &prompt).map_err(|e| anyhow!(e))?;
+			let timeout = args.get("timeout_s").and_then(Value::as_u64);
+			let job = json!({
+				"cwd": sc_config::home_dir()?,
+				"argv": argv,
+				"on": s(args, "on"),
+				"timeout_s": timeout.unwrap_or(sc_agents::AGENT_TIMEOUT_S),
+				"no_inputs": true,
+			});
+			return run_job(&mut c, &job).await;
+		}
 		"stash_put" => {
 			let req = ApiRequest::StashPut {
 				paths: absolute(strs(args, "paths"))?,

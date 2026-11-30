@@ -316,6 +316,28 @@ pub fn integrate(names: &[String]) -> Result<()> {
 	Ok(())
 }
 
+/// The files that may register `agent`'s hooks, with their text; missing ones are left out. Copilot runs both the
+/// files in its `hooks/` folder and the `hooks` of its `settings.json`.
+fn hook_files(agent: &str, f: &Files) -> Vec<(PathBuf, String)> {
+	let mut paths: Vec<PathBuf> = if f.hooks.is_dir() {
+		std::fs::read_dir(&f.hooks)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.map(|e| e.path())
+			.collect()
+	} else {
+		vec![f.hooks.clone()]
+	};
+	if agent == "copilot" {
+		paths.push(f.dir.join("settings.json"));
+	}
+	paths
+		.into_iter()
+		.filter_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)))
+		.collect()
+}
+
 /// For `doctor`: each installed agent and how many of its hook events name `shared-compute hook`.
 pub fn hook_report() -> Vec<(String, String)> {
 	let Ok(home) = sc_config::home_dir() else { return vec![] };
@@ -325,28 +347,21 @@ pub fn hook_report() -> Vec<(String, String)> {
 		if !f.dir.is_dir() {
 			continue;
 		}
-		let text = if f.hooks.is_dir() {
-			let files = std::fs::read_dir(&f.hooks)
-				.into_iter()
-				.flatten()
-				.flatten()
-				.map(|e| e.path());
-			files
-				.filter_map(|p| std::fs::read_to_string(p).ok())
-				.collect::<Vec<_>>()
-				.join("\n")
-		} else {
-			std::fs::read_to_string(&f.hooks).unwrap_or_default()
-		};
+		let found = hook_files(a.name(), &f);
+		let text = found.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+		// Where the registrations are, not where they could be.
+		let at = found
+			.iter()
+			.filter(|(_, t)| a.hook_events().iter().any(|e| registered(t, a.name(), e)))
+			.map(|(p, _)| p.display().to_string())
+			.collect::<Vec<_>>()
+			.join(", ");
 		let count = |events: &[&str]| events.iter().filter(|e| registered(&text, a.name(), e)).count();
 		let (got, want) = (count(a.hook_events()), a.hook_events().len());
 		let mut state = match got {
 			0 => format!("not registered (`shared-compute integrate {}`)", a.name()),
-			n if n == want => format!("{n}/{want} events registered in {}", f.hooks.display()),
-			n => format!(
-				"{n}/{want} events registered in {}: re-check with `integrate`",
-				f.hooks.display()
-			),
+			n if n == want => format!("{n}/{want} events registered in {at}"),
+			n => format!("{n}/{want} events registered in {at}: re-check with `integrate`"),
 		};
 		if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
 			state.push_str(", finish notice on");
@@ -376,6 +391,36 @@ mod tests {
 		));
 		assert!(!registered(quoted, "claude", "PostToolUse"));
 		assert!(!registered(quoted, "codex", "SessionStart"));
+	}
+
+	#[test]
+	fn copilot_hooks_count_from_its_folder_and_its_settings() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path().join(".copilot");
+		std::fs::create_dir(&dir).unwrap();
+		let f = Files {
+			hooks: dir.join("hooks"),
+			dir: dir.clone(),
+			mcp: String::new(),
+		};
+		let events = ["sessionStart", "userPromptSubmitted", "postToolUse"];
+		let has = |agent: &str, e: &str| hook_files(agent, &f).iter().any(|(_, t)| registered(t, "copilot", e));
+		// settings.json alone, no hooks folder, with the quoted command form.
+		let settings = json!({"showReasoning": true, "hooks": {"sessionStart": [{"type": "command",
+			"bash": "\"$HOME/.local/bin/shared-compute\" hook copilot sessionStart 2>/dev/null || true"}]}});
+		std::fs::write(dir.join("settings.json"), pretty(&settings)).unwrap();
+		assert!(has("copilot", "sessionStart"));
+		assert!(!has("copilot", "postToolUse"));
+		assert!(!has("cursor", "sessionStart"), "only Copilot reads its settings.json");
+		// Plus a file in the hooks folder: both count.
+		std::fs::create_dir(&f.hooks).unwrap();
+		std::fs::write(
+			f.hooks.join("shared-compute.json"),
+			hook_snippet("copilot", &events[1..], "shared-compute"),
+		)
+		.unwrap();
+		assert!(events.iter().all(|e| has("copilot", e)));
+		assert_eq!(hook_files("copilot", &f).len(), 2);
 	}
 
 	#[test]

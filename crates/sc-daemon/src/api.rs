@@ -115,6 +115,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			Ok(()) => ApiResponse::Ok,
 			Err(e) => error(e),
 		},
+		ApiRequest::Run(req) if req.dry_run => match node.origin.plan(&req, &node.nodes()).await {
+			Ok(candidates) => ApiResponse::Placement { candidates },
+			Err(e) => error(format!("{e:#}")),
+		},
 		ApiRequest::Run(req) => return run_job(node, req, r, w).await,
 		ApiRequest::Jobs => {
 			let mut jobs = node.executor.running();
@@ -502,7 +506,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 		}
 	}
 	let result = run.await;
-	let Some(job) = job.filter(|_| !req.dry_run) else {
+	let Some(job) = job else {
 		return send(w, &ApiResponse::End).await;
 	};
 	if let Some(mut entry) = node.origin.take_kept(job) {

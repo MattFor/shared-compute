@@ -52,6 +52,17 @@ enum Outcome {
 	Rejected(String),
 }
 
+/// What `prepare` found for a run.
+struct Plan {
+	root: PathBuf,
+	cwd_abs: PathBuf,
+	cwd: String,
+	manifest: Vec<FileEntry>,
+	total: u64,
+	ws: String,
+	cands: Vec<Candidate>,
+}
+
 /// What one run needs everywhere.
 struct Ctx<'a> {
 	job: JobId,
@@ -114,6 +125,11 @@ impl Origin {
 		r
 	}
 
+	/// `run --dry-run`: every node ranked for `req` exactly as a run would rank them, the excluded ones with why.
+	pub async fn plan(&self, req: &RunRequest, nodes: &[NodeStatus]) -> Result<Vec<Candidate>> {
+		Ok(self.s.prepare(req, nodes).await?.cands)
+	}
+
 	/// A frame for one of this node's jobs arrived from `executor`.
 	pub fn deliver(&self, executor: &str, frame: JobFrame) {
 		match lock(&self.s.jobs).get(&frame.job) {
@@ -166,14 +182,9 @@ impl Shared {
 		}
 	}
 
-	async fn run(
-		&self,
-		job: JobId,
-		req: &RunRequest,
-		nodes: Vec<NodeStatus>,
-		events: &mpsc::Sender<JobEvent>,
-	) -> Result<()> {
-		let me = self.cfg.name.clone();
+	/// The folders, the manifest and the ranked nodes a run starts from.
+	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus]) -> Result<Plan> {
+		let me = &self.cfg.name;
 		let root = PathBuf::from(&req.root);
 		if !root.is_absolute() {
 			bail!("the root must be an absolute path")
@@ -198,25 +209,41 @@ impl Shared {
 			tokio::task::spawn_blocking(move || crate::manifest::build(&r, &c)).await??
 		};
 		let total: u64 = manifest.iter().map(|e| e.size).sum();
-		let ws = workspace_key(&me, &root);
+		let ws = workspace_key(me, &root);
+		let synced = lock(&self.synced).clone();
+		let cands = place(nodes, me, req, total as f64 / MB, &|n: &str| {
+			synced.contains(&(n.to_string(), ws.clone()))
+		});
+		Ok(Plan {
+			root,
+			cwd_abs,
+			cwd,
+			manifest,
+			total,
+			ws,
+			cands,
+		})
+	}
+
+	async fn run(
+		&self,
+		job: JobId,
+		req: &RunRequest,
+		nodes: Vec<NodeStatus>,
+		events: &mpsc::Sender<JobEvent>,
+	) -> Result<()> {
+		let me = self.cfg.name.clone();
+		let Plan {
+			root,
+			cwd_abs,
+			cwd,
+			manifest,
+			total,
+			ws,
+			mut cands,
+		} = self.prepare(req, &nodes).await?;
 		let synced = lock(&self.synced).clone();
 		let cached = |n: &str| synced.contains(&(n.to_string(), ws.clone()));
-		let mut cands = place(&nodes, &me, req, total as f64 / MB, &cached);
-		if req.dry_run {
-			return match cands.iter().find(|c| c.eligible) {
-				Some(c) => {
-					let ev = JobEvent::Placed {
-						job,
-						node: c.node.clone(),
-						score: c.score,
-						runner: c.runner.clone(),
-					};
-					let _ = events.send(ev).await;
-					Ok(())
-				}
-				None => Err(no_node(&cands)),
-			};
-		}
 		if !cands.iter().any(|c| c.eligible) {
 			cands = vec![
 				self.wake(job, &nodes, req, total as f64 / MB, &cached)

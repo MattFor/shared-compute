@@ -50,6 +50,7 @@ shared-compute run --needs 'gpu/nvidia:mem_mb>=12000' -- python train.py # quote
 shared-compute run --mem 16G -- cargo build --release                    # memory-hungry build
 shared-compute run --disk 50G --out 'target/release/*' -- cargo build --release
 shared-compute run --on NODE -- make test                                # a named node
+shared-compute agent --on NODE 'Restart the web service and say why it died.'  # a coding agent there
 ```
 
 - Take capability ids from `caps`; a need matches whole segments from the left (`gpu/nvidia` matches
@@ -62,6 +63,9 @@ shared-compute run --on NODE -- make test                                # a nam
 - Files changed locally during the job are not overwritten; the run reports them.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
+- `agent --on NODE "task"` (MCP `run_agent`) acts on a machine you cannot reach otherwise: a headless agent
+  (`--agent claude|codex|copilot|cursor|antigravity|vibe`) in its home folder, every tool allowed, 30-minute limit.
+  Write the task self-contained. Run `run --on NODE` from an empty folder or with `--no-inputs`.
 
 ## Files between machines
 
