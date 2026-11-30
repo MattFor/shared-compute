@@ -189,6 +189,12 @@ fn command(agent: &str, event: &str) -> String {
 	format!("shared-compute hook {agent} {event}")
 }
 
+/// Whether hook config `text` runs `command(agent, event)`, also through a quoted path such as
+/// `"\"$HOME/.local/bin/shared-compute\" hook claude SessionStart"`.
+fn registered(text: &str, agent: &str, event: &str) -> bool {
+	text.replace(['\\', '"'], "").contains(&command(agent, event))
+}
+
 /// The hook config registering `events`, in the agent's format.
 fn hook_snippet(agent: &str, events: &[&str], name: &str) -> String {
 	let entries = |f: &dyn Fn(&str) -> Value| -> Value {
@@ -332,7 +338,7 @@ pub fn hook_report() -> Vec<(String, String)> {
 		} else {
 			std::fs::read_to_string(&f.hooks).unwrap_or_default()
 		};
-		let count = |events: &[&str]| events.iter().filter(|e| text.contains(&command(a.name(), e))).count();
+		let count = |events: &[&str]| events.iter().filter(|e| registered(&text, a.name(), e)).count();
 		let (got, want) = (count(a.hook_events()), a.hook_events().len());
 		let mut state = match got {
 			0 => format!("not registered (`shared-compute integrate {}`)", a.name()),
@@ -353,6 +359,24 @@ pub fn hook_report() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn registered_sees_bare_and_quoted_commands() {
+		assert!(registered(
+			r#""command": "shared-compute hook claude SessionStart""#,
+			"claude",
+			"SessionStart"
+		));
+		let quoted = r#""command": "\"$HOME/.local/bin/shared-compute\" hook claude SessionStart 2>/dev/null || true""#;
+		assert!(registered(quoted, "claude", "SessionStart"));
+		assert!(registered(
+			r#"command = "\"$HOME/.local/bin/shared-compute\" hook vibe post_tool""#,
+			"vibe",
+			"post_tool"
+		));
+		assert!(!registered(quoted, "claude", "PostToolUse"));
+		assert!(!registered(quoted, "codex", "SessionStart"));
+	}
 
 	#[test]
 	fn snippets_parse_and_name_every_event() {
