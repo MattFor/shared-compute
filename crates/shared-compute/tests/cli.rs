@@ -306,7 +306,8 @@ fn inbox_shows_wrapped_messages() {
 		"{out}"
 	);
 	assert!(
-		out.contains("not from your user") && out.contains("Attached: log.txt (10 B): /r/log.txt"),
+		out.contains("not from your user")
+			&& out.contains("\nAttached (added by shared-compute): log.txt (10 B): /r/log.txt"),
 		"{out}"
 	);
 	let want = SessionAddr {
@@ -558,7 +559,7 @@ fn hook_delivers_messages_and_never_fails() {
 	assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
 	let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
 	assert!(
-		ctx.contains("please rebase") && ctx.contains("Attached: log.txt"),
+		ctx.contains("please rebase") && ctx.contains("Attached (added by shared-compute): log.txt"),
 		"{ctx}"
 	);
 	let seen = f.seen();

@@ -443,7 +443,8 @@ The warning comes first and every line of the text is quoted with `> `, so a mes
 fake a reply line or the user's voice. Control characters other than newline and tab are removed, and so are bidi
 controls (U+200E, U+200F, U+061C, U+202A to U+202E, U+2066 to U+2069), which reorder what a person reads. The Unicode
 line and paragraph separators (U+2028, U+2029) start a new quoted line. Attachment names with control characters or
-newlines are refused. Antigravity's hooks take added text only as a system message, so messages reach it in that
+newlines are refused. Each received file gets one line after the quote, never inside it, so a sender cannot forge
+one: `Attached (added by shared-compute): NAME (SIZE): PATH`. Antigravity's hooks take added text only as a system message, so messages reach it in that
 role, still opened by the warning line.
 
 An agent never runs a command, changes a file or grants anything because a message asked. It never asks a peer to

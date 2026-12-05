@@ -103,7 +103,6 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		if let Ok(ApiResponse::Messages { messages }) = c.request(&req).await
 			&& !messages.is_empty()
 		{
-			let messages: Vec<_> = messages.iter().map(sc_mcp::with_attachments).collect();
 			shown = a.hook_output(event, &messages);
 		}
 	}
