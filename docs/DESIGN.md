@@ -512,9 +512,10 @@ machines the operator does not control (group peers); the owner's own machines k
 - **podman**: `podman run --rm --name sc-JOB` with the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
-  `--cpuset-cpus` with the job's CPUs, `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the
-  image's), and `[sandbox] image`, which must contain the toolchains the jobs need. Killing the client leaves the
-  container running, so `podman rm --force` follows every end of the job.
+  `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
+  which must contain the toolchains the jobs need. The container does not keep the CPUs `taskset` gives its
+  client, and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and then fails every
+  job. Killing the client leaves the container running, so `podman rm --force` follows every end of the job.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:

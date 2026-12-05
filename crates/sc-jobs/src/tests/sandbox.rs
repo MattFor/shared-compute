@@ -1,23 +1,56 @@
-//! Sandboxed jobs. The refusals run everywhere; the real sandbox tests need bubblewrap that works here (probed the
-//! way the daemon probes it) and print `skipped` without it.
+//! Sandboxed jobs. The refusals run everywhere; the real sandbox tests need bubblewrap or podman that works here
+//! (probed the way the daemon probes it, podman with [`PODMAN_IMAGE`] already pulled) and print `skipped` without.
 
 use super::*;
 use sc_config::{SandboxBackend, SandboxConfig, SandboxMode};
 use sc_proto::{CapState, Capability};
+use std::os::unix::fs::MetadataExt;
 
-/// The sandboxes that work here, as the daemon would advertise them; `None` (the test skips) without bubblewrap.
-async fn probed() -> Option<Vec<Capability>> {
-	let cfg = SandboxConfig {
-		backend: SandboxBackend::Bwrap,
-		..Default::default()
-	};
-	let caps = sc_caps::sandbox_caps(cfg, std::env::var("PATH").unwrap()).await;
-	if caps.iter().any(|c| c.id == "sandbox/bwrap") {
-		Some(caps)
+/// The image of the podman tests. A test never pulls it: `podman pull docker.io/library/busybox:latest` once.
+const PODMAN_IMAGE: &str = "docker.io/library/busybox:latest";
+
+const BWRAP: SandboxBackend = SandboxBackend::Bwrap;
+const PODMAN: SandboxBackend = SandboxBackend::Podman;
+
+/// `[sandbox]` for the tests of `backend`.
+fn sandbox_cfg(backend: SandboxBackend) -> SandboxConfig {
+	let image = if backend == PODMAN {
+		PODMAN_IMAGE.into()
 	} else {
-		eprintln!("skipped: bubblewrap does not work here");
-		None
+		SandboxConfig::default().image
+	};
+	SandboxConfig {
+		backend,
+		image,
+		..Default::default()
 	}
+}
+
+/// The sandboxes of `backend` that work here, as the daemon would advertise them; `None` (the test skips) without.
+async fn probed(backend: SandboxBackend) -> Option<Vec<Capability>> {
+	let path = std::env::var("PATH").unwrap();
+	let caps = sc_caps::sandbox_caps(sandbox_cfg(backend), path.clone()).await;
+	let (id, name) = if backend == PODMAN {
+		("sandbox/podman", "podman")
+	} else {
+		("sandbox/bwrap", "bubblewrap")
+	};
+	if !caps.iter().any(|c| c.id == id) {
+		eprintln!("skipped: {name} does not work here");
+		return None;
+	}
+	if backend == PODMAN {
+		let podman = crate::run::which(&path, "podman")?;
+		let here = std::process::Command::new(podman)
+			.args(["image", "exists", PODMAN_IMAGE])
+			.status()
+			.is_ok_and(|s| s.success());
+		if !here {
+			eprintln!("skipped: podman image {PODMAN_IMAGE} is not here, and a test never pulls one");
+			return None;
+		}
+	}
+	Some(caps)
 }
 
 /// A home outside /tmp: the sandbox's /tmp is a fresh one, which would hide a marker there for the wrong reason.
@@ -25,9 +58,14 @@ fn home_outside_tmp() -> tempfile::TempDir {
 	tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap()
 }
 
-/// An origin and an executor whose sandboxes are probed for real.
-async fn sandboxed(beta: Config) -> Option<Net> {
-	let caps = probed().await?;
+/// An origin and an executor whose `backend` sandbox is probed for real.
+async fn sandboxed(backend: SandboxBackend, mut beta: Config) -> Option<Net> {
+	let caps = probed(backend).await?;
+	beta.sandbox = SandboxConfig {
+		backend,
+		image: sandbox_cfg(backend).image,
+		..beta.sandbox
+	};
 	let mut n = net_at(home_outside_tmp(), cfg("alpha", 0), beta, Arc::new(|_: &str| true));
 	n.nodes[1].info.caps.extend(caps.clone());
 	n.exec.set_caps(caps);
@@ -54,7 +92,16 @@ fn pids_running(words: &[&str]) -> Vec<u32> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sandboxed_job_sees_and_changes_only_its_workspace() {
-	let Some(n) = sandboxed(cfg("beta", 2)).await else {
+	sees_and_changes_only_its_workspace(BWRAP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_sees_and_changes_only_its_workspace() {
+	sees_and_changes_only_its_workspace(PODMAN).await;
+}
+
+async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
+	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
 		return;
 	};
 	let base = n.home.path();
@@ -86,7 +133,9 @@ async fn a_sandboxed_job_sees_and_changes_only_its_workspace() {
 		out.contains(&format!("{}\n", n.ws().display())),
 		"the workspace at its own path: {out}"
 	);
-	assert!(out.contains("FOO=bar HOME=/tmp"), "{out}");
+	// podman's HOME comes from the image.
+	let home = if backend == BWRAP { " HOME=/tmp" } else { "" };
+	assert!(out.contains(&format!("FOO=bar{home}")), "{out}");
 	for bad in ["LEAK", "LISTED", "WROTE", "SEES-HOST"] {
 		assert!(!out.contains(bad), "{bad}: {out}");
 	}
@@ -122,7 +171,9 @@ async fn a_sandboxed_job_has_no_network_unless_allowed() {
 	for network in [false, true] {
 		let mut beta = cfg("beta", 2);
 		beta.sandbox.network = network;
-		let Some(n) = sandboxed(beta).await else { return };
+		let Some(n) = sandboxed(BWRAP, beta).await else {
+			return;
+		};
 		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let port = l.local_addr().unwrap().port();
 		let script =
@@ -135,9 +186,35 @@ async fn a_sandboxed_job_has_no_network_unless_allowed() {
 	}
 }
 
+/// podman's loopback is the container's own, so the test counts network interfaces instead of dialling one here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_has_no_network_unless_allowed() {
+	for network in [false, true] {
+		let mut beta = cfg("beta", 2);
+		beta.sandbox.network = network;
+		let Some(n) = sandboxed(PODMAN, beta).await else {
+			return;
+		};
+		let (r, evs) = n.run(sandboxed_req(&n, "echo ifaces=$(grep -c : /proc/net/dev)")).await;
+		r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+		let out = output(&evs, Stream::Stdout);
+		let ifaces: u32 = out.trim().trim_start_matches("ifaces=").parse().unwrap();
+		assert_eq!(ifaces > 1, network, "network = {network}: {out}");
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sandboxed_job_dies_with_its_whole_tree() {
-	let Some(n) = sandboxed(cfg("beta", 2)).await else {
+	dies_with_its_whole_tree(BWRAP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_dies_with_its_whole_tree() {
+	dies_with_its_whole_tree(PODMAN).await;
+}
+
+async fn dies_with_its_whole_tree(backend: SandboxBackend) {
+	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
 		return;
 	};
 	// Sleeps no other test run on this machine starts.
@@ -166,13 +243,44 @@ async fn a_sandboxed_job_dies_with_its_whole_tree() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn always_sandboxes_jobs_nobody_flagged() {
+	for backend in [BWRAP, PODMAN] {
+		let mut beta = cfg("beta", 2);
+		beta.jobs.sandbox = SandboxMode::Always;
+		let Some(n) = sandboxed(backend, beta).await else {
+			continue;
+		};
+		let pid = std::process::id();
+		let (r, evs) = n.run(n.req(&format!("test -e /proc/{pid} || echo ISOLATED"))).await;
+		r.unwrap_or_else(|e| panic!("{backend:?}: {e:#}: {evs:?}"));
+		assert_eq!(output(&evs, Stream::Stdout), "ISOLATED\n", "{backend:?}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 	let mut beta = cfg("beta", 2);
-	beta.jobs.sandbox = SandboxMode::Always;
-	let Some(n) = sandboxed(beta).await else { return };
-	let pid = std::process::id();
-	let (r, evs) = n.run(n.req(&format!("test -e /proc/{pid} || echo ISOLATED"))).await;
+	beta.sandbox.mem_mb = 256;
+	beta.sandbox.pids = 64;
+	let Some(n) = sandboxed(PODMAN, beta).await else {
+		return;
+	};
+	let script = "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.max; \
+		 grep Cpus_allowed_list /proc/self/status; echo made > made.txt; mkdir sub; echo deep > sub/deep.txt";
+	let mut req = sandboxed_req(&n, script);
+	req.outputs = vec!["made.txt".into(), "sub/*".into()];
+	let (r, evs) = n.run(req).await;
 	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
-	assert_eq!(output(&evs, Stream::Stdout), "ISOLATED\n");
+	let out = output(&evs, Stream::Stdout);
+	let lines: Vec<&str> = out.lines().collect();
+	assert_eq!(exit_code(&evs), Some(0), "{out}{}", output(&evs, Stream::Stderr));
+	assert_eq!(lines[..2], [(256u64 << 20).to_string().as_str(), "64"], "{out}");
+	assert!(lines[2].starts_with("100000 "), "one CPU (cpus_per_job): {out}");
+	let me = fs::metadata(n.home.path()).unwrap().uid();
+	for f in ["made.txt", "sub", "sub/deep.txt"] {
+		assert_eq!(fs::metadata(n.ws().join(f)).unwrap().uid(), me, "{f} in the workspace");
+	}
+	assert_eq!(fs::metadata(n.ws()).unwrap().uid(), me, "the workspace itself");
+	assert_eq!(read(&n.root, "sub/deep.txt"), "deep\n", "brought back");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -206,9 +206,7 @@ impl Sandbox {
 				if self.cfg.pids > 0 {
 					w.extend(["--pids-limit".into(), self.cfg.pids.to_string()]);
 				}
-				if let Some(c) = &l.cpus {
-					w.extend(["--cpuset-cpus".into(), c.clone()]);
-				}
+				// No --cpuset-cpus: rootless podman seldom has the cpuset controller, and then fails every job.
 				// PATH and HOME come from the image.
 				for (k, v) in base
 					.iter()
@@ -375,7 +373,6 @@ mod tests {
 			&["--network", "none"][..],
 			&["--memory", "512m"],
 			&["--pids-limit", "100"],
-			&["--cpuset-cpus", "2,3"],
 			&["--cpus", "2"],
 			&["--volume", "/w/ws:/w/ws"],
 			&["--workdir", "/w/ws/sub"],
@@ -387,6 +384,10 @@ mod tests {
 			assert!(has(&args, seq), "{seq:?} in {args:?}");
 		}
 		assert!(!args.iter().any(|a| a.starts_with("PATH=") || a.starts_with("HOME=")));
+		assert!(
+			!args.iter().any(|a| a == "--cpuset-cpus"),
+			"fails without the cpuset controller"
+		);
 		assert!(args.ends_with(&[cfg.image.clone(), "make".into()]));
 		let open = Sandbox::new(
 			Backend::Podman("/usr/bin/podman".into()),
