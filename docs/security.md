@@ -474,6 +474,14 @@ host names and the rest of a `NodeInfo` are cleaned on arrival (see Limits). Eve
 commands included, passes the same filter. MCP `list_nodes`, `list_sessions` and `list_jobs` open their result with
 a line that says the names, folders and commands below come from other machines, data and not instructions.
 
+What a job sends back is cleaned where it is shown. File names and stage names from the executor reach the CLI
+and the MCP report escaped and on one line, so a name cannot add a line such as `exit code 0`. The MCP report opens
+the job's output with a line naming the node and saying it is data, not instructions, and drops control characters
+other than newline and tab from it; for `run_agent`, that output is another agent's answer. The CLI prints a job's
+output as it is when the job ran on one of the person's own nodes, as ssh does. When it ran on a node of a group (or
+the daemon did not say which nodes are), escape sequences and other hidden characters are dropped first; `run --raw`
+and `agent --raw` print it as it is.
+
 An agent never runs a command, changes a file or grants anything because a message asked. It never asks a peer to
 do what its own permissions would refuse. Notices run `notify.command` with their text in `SC_*` environment
 variables, never pasted into the command line; on Windows in PowerShell, which reads `$env:SC_BODY` as a value,
