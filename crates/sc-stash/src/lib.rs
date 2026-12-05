@@ -2308,13 +2308,10 @@ mod tests {
 		entry
 	}
 
-	fn mode(p: &Path) -> u32 {
-		os::mode_of(&fs::symlink_metadata(p).unwrap()) & 0o777
-	}
-
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn kept_results_land_only_by_the_jobs_artefact_rules() {
+		let mode = |p: &Path| os::mode_of(&fs::symlink_metadata(p).unwrap()) & 0o777;
 		let p = pair(cfg("b", 1, 0), None);
 		let project = p.home_a.path().join("project");
 		let outside = p.home_a.path().join("outside");
