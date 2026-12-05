@@ -461,7 +461,8 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	);
 	assert!(fetch.no_inputs && fetch.on.as_deref() == Some("beta"));
 	let pull = &runs[5];
-	assert_eq!(pull.shell.as_deref(), Some(r"cp -a -- '/srv/it'\''s here' ./"));
+	assert_eq!(pull.shell.as_deref(), Some(r#"cp -a -- "$SC_PULL_PATH" ./"#));
+	assert_eq!(pull.env["SC_PULL_PATH"], "/srv/it's here");
 	assert_eq!(pull.outputs, ["it's here", "it's here/**"]);
 	assert!(pull.no_inputs && Path::new(&pull.cwd).ends_with("got") && pull.root == pull.cwd);
 	agent_job_asks_for_nothing(&runs[6], f.path());

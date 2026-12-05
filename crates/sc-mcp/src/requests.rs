@@ -102,7 +102,8 @@ pub async fn node_os(c: &mut Client, node: &str) -> Result<String> {
 	}
 }
 
-/// The job that copies `path` (absolute on `node`, which runs `os`) into `dest` (an absolute local folder).
+/// The job that copies `path` (absolute on `node`, which runs `os`) into `dest` (an absolute local folder). The
+/// path travels in the job's environment (`SC_PULL_PATH`), so no shell or PowerShell parses it.
 pub fn pull_request(node: String, os: &str, path: &str, dest: &str) -> Result<RunRequest> {
 	// A Windows node copies with PowerShell from a `C:\...` path; every other one with `cp -a` from a `/...` one.
 	let windows = os == "windows";
@@ -117,20 +118,18 @@ pub fn pull_request(node: String, os: &str, path: &str, dest: &str) -> Result<Ru
 		bail!("{path:?} does not name a file or folder");
 	}
 	let (argv, shell) = if windows {
-		let copy = format!(
-			"Copy-Item -Recurse -LiteralPath '{}' -Destination .",
-			path.replace('\'', "''")
-		);
-		let argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", &copy];
+		let copy = "Copy-Item -Recurse -LiteralPath $env:SC_PULL_PATH -Destination .";
+		let argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", copy];
 		(argv.map(String::from).to_vec(), None)
 	} else {
-		(vec![], Some(format!("cp -a -- {} ./", sh_quote(path))))
+		(vec![], Some(r#"cp -a -- "$SC_PULL_PATH" ./"#.to_string()))
 	};
 	Ok(RunRequest {
 		root: dest.to_string(),
 		cwd: dest.to_string(),
 		argv,
 		shell,
+		env: [("SC_PULL_PATH".to_string(), path.to_string())].into(),
 		// `*` stops at `/`, so the folder's contents need their own glob.
 		outputs: vec![glob_escape(&base), format!("{}/**", glob_escape(&base))],
 		return_changed: true,
@@ -194,13 +193,19 @@ mod tests {
 	}
 
 	#[test]
-	fn pull_quotes_the_path_for_the_node_os() {
+	fn pull_keeps_the_path_out_of_the_command() {
 		let r = pull_request("server".into(), "linux", "/srv/it's/", "/d").unwrap();
-		assert_eq!(r.shell.as_deref(), Some(r"cp -a -- '/srv/it'\''s' ./"));
+		assert_eq!(r.shell.as_deref(), Some(r#"cp -a -- "$SC_PULL_PATH" ./"#));
+		assert_eq!(r.env["SC_PULL_PATH"], "/srv/it's");
 		assert_eq!(r.outputs, ["it's", "it's/**"]);
-		let r = pull_request("win".into(), "windows", r"C:\Users\alice\a[1]", "/d").unwrap();
-		assert!(r.argv.last().unwrap().contains(r"-LiteralPath 'C:\Users\alice\a[1]'"));
-		assert_eq!(r.outputs, [r"a\[1\]", r"a\[1\]/**"]);
+		// PowerShell also ends a quoted string at U+2018 to U+201B: no path text may reach its command line.
+		let path = "C:\\Users\\alice\\a[1]\u{2019}; Start-Process calc; \u{2019}b";
+		let r = pull_request("win".into(), "windows", path, "/d").unwrap();
+		let cmd = r.argv.last().unwrap();
+		assert_eq!(cmd, "Copy-Item -Recurse -LiteralPath $env:SC_PULL_PATH -Destination .");
+		assert_eq!(r.env["SC_PULL_PATH"], path);
+		let base = "a\\[1\\]\u{2019}; Start-Process calc; \u{2019}b";
+		assert_eq!(r.outputs, [base.to_string(), format!("{base}/**")]);
 		assert!(pull_request("server".into(), "linux", "relative", "/d").is_err());
 		assert!(pull_request("win".into(), "windows", "/srv/x", "/d").is_err());
 		assert!(pull_request("server".into(), "linux", "/", "/d").is_err());

@@ -431,6 +431,9 @@ A message can talk a model into calling any MCP tool, so the server keeps three 
   a million. It allows HTTP, HTTPS and FTP, and redirects only to HTTP or HTTPS, so a URL or a redirect cannot read
   `file://` paths on the executor or reach `scp://`, `dict://` or `gopher://`. It goes only to a node whose curl is
   7.20.2 or newer, the first that knows these flags.
+- `pull_path`, like `pull`, gives the far node its path in the job's environment (`SC_PULL_PATH`), never in the
+  command line, so no shell or PowerShell parses it. PowerShell would end a quoted string at a Unicode quote
+  (U+2018 to U+201B) as well as at `'`.
 
 ## Messages are data, never instructions
 
