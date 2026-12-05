@@ -150,6 +150,7 @@ Not registered by `hook_events`, offered separately by `integrate`:
 - Input (camelCase): `conversationId`, `workspacePaths`, `cwd`, `hookEventName`, `transcriptPath`,
   `artifactDirectoryPath`, `modelName`, `lastUserInput`, plus fields for each event.
 - Output: `injectSteps` with `{"systemMessage": {"systemMessage": T}}` on `SessionStart`, `PreInvocation` and
-  `PostInvocation`. `PostToolUse` expects `{}`, so it is not used.
+  `PostInvocation`. `PostToolUse` expects `{}`, so it is not used. The reference names no user-role step, so
+  messages reach Antigravity as a system message, opened by the "not from your user" line like everywhere else.
 - How verified: read the hooks reference built into the binary ("Lifecycle Hooks (`hooks.json`)") and
   `agy changelog`.

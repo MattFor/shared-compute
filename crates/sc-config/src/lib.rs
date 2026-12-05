@@ -973,6 +973,7 @@ impl Config {
 
 mod edit;
 mod sandbox;
+pub mod text;
 
 pub use sandbox::{SandboxBackend, SandboxConfig, SandboxMode};
 
