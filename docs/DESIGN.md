@@ -469,8 +469,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   another folder takes new files too, but still no hidden path and no new executable bit unless `outputs`
   matched. As with every `get`, a different file in the way stays, and the fetched copy goes beside it as
   `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
-  `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none: `get`
-  refuses it in the job's folder and asks for `--to`.
+  `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
+  from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
+  asks for `--to`. With no file list to match, a holder may send at most the entries and bytes it reported in
+  `Kept`.
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000

@@ -101,6 +101,8 @@ struct Waiter {
 struct Fetch {
 	dir: PathBuf,
 	expect: Option<Vec<FileEntry>>,
+	/// Without `expect`: the most entries and bytes the holder may send, as it reported when it kept the item.
+	most: Option<(u64, u64)>,
 	inc: Option<Incoming>,
 	/// The holder's file list so far and the parts still to come.
 	list: Option<(Vec<FileEntry>, u32)>,
@@ -553,8 +555,10 @@ impl Stash {
 		};
 		fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
 		// A kept job result is the executor's output: it lands only by the artefact rules (DESIGN.md, Kept results).
+		// Only kept results are recorded without a file list, those from before `kept` existed included.
+		let unlisted = rec.entry.kept || rec.files.is_empty();
 		let kept = match (&rec.rules, rec.entry.source.first()) {
-			_ if !rec.entry.kept => None,
+			_ if !unlisted => None,
 			(rules, Some(folder)) if to.is_none() || overlap(&base, Path::new(folder)) => Some((
 				rules.clone().with_context(|| {
 					format!(
@@ -576,6 +580,7 @@ impl Stash {
 			Some(Fetch {
 				dir: tmp.0.clone(),
 				expect,
+				most: unlisted.then_some((rec.entry.files, rec.entry.size)),
 				inc: None,
 				list: None,
 			}),
@@ -1187,6 +1192,19 @@ impl Fetch {
 	}
 
 	fn start(&mut self, files: Vec<FileEntry>) -> Result<bool> {
+		if let Some((count, size)) = self.most {
+			let total = files
+				.iter()
+				.filter(|f| is_data(f))
+				.map(|f| f.size)
+				.fold(0u64, u64::saturating_add);
+			if files.len() as u64 > count || total > size {
+				bail!(
+					"the holder now lists {} entries and {total} bytes, more than the {count} and {size} it kept",
+					files.len()
+				)
+			}
+		}
 		if let Some(e) = &self.expect {
 			let sorted = |v: &[FileEntry]| {
 				let mut v = v.to_vec();
@@ -2230,6 +2248,8 @@ mod tests {
 			name: "job".into(),
 			holder: "b".into(),
 			state: "stored".into(),
+			size: 13,
+			files: 1,
 			..Default::default()
 		};
 		let files = vec![FileEntry {
@@ -2297,6 +2317,8 @@ mod tests {
 			source: vec![s(&p.home_a.path().join("project"))],
 			holder: "b".into(),
 			state: "stored".into(),
+			size: list.iter().map(|f| f.size).sum(),
+			files: list.len() as u64,
 			..Default::default()
 		};
 		let meta = Record {
@@ -2359,11 +2381,16 @@ mod tests {
 		assert_eq!(mode(&project.join("out/report.bin")), 0o755, "--out asked for it");
 		assert_eq!(left.len(), 4, "{left:?}");
 
-		// `--to` a folder inside the job's folder is the job's folder too.
-		let (tx, _rx) = events();
-		let left = p.a.get(&e.id, Some(s(&project.join("sub"))), false, tx).await.unwrap();
-		assert!(!project.join("sub/build.rs").exists() && !project.join("sub/.envrc").exists());
-		assert!(left.iter().any(|l| l.starts_with("left out build.rs: ")), "{left:?}");
+		// `--to` a folder inside the job's folder, or one above it, is the job's folder too.
+		for (to, rel) in [(project.join("sub"), "sub/"), (p.home_a.path().to_path_buf(), "")] {
+			let (tx, _rx) = events();
+			let left = p.a.get(&e.id, Some(s(&to)), false, tx).await.unwrap();
+			assert!(!to.join("build.rs").exists() && !to.join(".envrc").exists(), "{rel}");
+			assert!(
+				left.iter().any(|l| l.starts_with("left out build.rs: ")),
+				"{rel}: {left:?}"
+			);
+		}
 
 		// Another folder takes new files, but still no hidden path and no new executable bit.
 		let inspect = p.home_a.path().join("inspect");
@@ -2413,6 +2440,37 @@ mod tests {
 		let dest = p.home_a.path().join("elsewhere");
 		p.a.get(&e.id, Some(s(&dest)), false, tx).await.unwrap();
 		assert_eq!(fs::read_to_string(dest.join("result.txt")).unwrap(), "r");
+
+		// One from before `kept` existed has neither the flag nor a file list: the same holds for it.
+		p.a.upsert(Record {
+			entry: StashEntry {
+				kept: false,
+				..e.clone()
+			},
+			files: Vec::new(),
+			rules: None,
+		})
+		.unwrap();
+		let (tx, _rx) = events();
+		let err = p.a.get(&e.id, None, false, tx).await.unwrap_err();
+		assert!(format!("{err:#}").contains("give --to DIR"), "{err:#}");
+		assert!(!p.home_a.path().join("project/result.txt").exists());
+
+		// A holder that sends more than it reported when it kept the item gets nothing written.
+		let big = hold_kept(&p, &[("a.txt", b"a", 0o644), ("b.txt", b"b", 0o644)]);
+		p.a.record(
+			StashEntry {
+				files: 1,
+				..big.clone()
+			},
+			KeptRules::default(),
+		)
+		.unwrap();
+		let (tx, _rx) = events();
+		let dest = p.home_a.path().join("big");
+		let err = p.a.get(&big.id, Some(s(&dest)), false, tx).await.unwrap_err();
+		assert!(format!("{err:#}").contains("more than the 1 and 2 it kept"), "{err:#}");
+		assert!(!dest.join("a.txt").exists() && !dest.join("b.txt").exists());
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2428,6 +2486,8 @@ mod tests {
 		let entry = StashEntry {
 			id: item.to_string(),
 			holder: "a".into(),
+			size: 9,
+			files: 1,
 			..Default::default()
 		};
 		let files = vec![FileEntry {

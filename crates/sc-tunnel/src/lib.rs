@@ -475,25 +475,39 @@ mod tests {
 		relay_losing(rx, from, to, usize::MAX);
 	}
 
-	/// [`relay`] that loses the `lose`th non-empty `Data` frame, as a mesh without custody may.
-	fn relay_losing(mut rx: mpsc::Receiver<(String, TunnelFrame)>, from: &'static str, to: Arc<Tunnels>, lose: usize) {
+	/// [`relay`] that loses the `lose`th non-empty `Data` frame, as a mesh without custody may, and then notifies.
+	fn relay_losing(
+		mut rx: mpsc::Receiver<(String, TunnelFrame)>,
+		from: &'static str,
+		to: Arc<Tunnels>,
+		lose: usize,
+	) -> Arc<tokio::sync::Notify> {
+		let lost = Arc::new(tokio::sync::Notify::new());
+		let l2 = lost.clone();
 		tokio::spawn(async move {
 			let mut data = 0;
 			while let Some((_, f)) = rx.recv().await {
 				if matches!(&f.msg, TunnelMsg::Data(d) if !d.is_empty()) {
 					data += 1;
 					if data == lose {
+						l2.notify_one();
 						continue;
 					}
 				}
 				to.deliver(from, f);
 			}
 		});
+		lost
 	}
 
-	/// Client node `a`, server node `b` allowing `allow`, wired by relays; the one from `a` loses its `lose`th data
-	/// frame.
-	fn pair(allow: &str, lose: usize) -> (Arc<Tunnels>, Arc<Tunnels>) {
+	/// Client node `a`, server node `b` allowing `allow`, wired by relays.
+	fn pair(allow: &str) -> (Arc<Tunnels>, Arc<Tunnels>) {
+		let (a, b, _) = pair_losing(allow, usize::MAX);
+		(a, b)
+	}
+
+	/// [`pair`] whose relay from `a` loses its `lose`th data frame; the notify fires when it has.
+	fn pair_losing(allow: &str, lose: usize) -> (Arc<Tunnels>, Arc<Tunnels>, Arc<tokio::sync::Notify>) {
 		let mk = |name: &str, allow: Vec<String>| {
 			let mut c = Config {
 				name: name.into(),
@@ -507,9 +521,9 @@ mod tests {
 		let up: Reachable = Arc::new(|_| true);
 		let a = Arc::new(Tunnels::new(mk("a", vec![]), ta, up.clone()));
 		let b = Arc::new(Tunnels::new(mk("b", vec![allow.to_string()]), tb, up));
-		relay_losing(ra, "a", b.clone(), lose);
+		let lost = relay_losing(ra, "a", b.clone(), lose);
 		relay(rb, "b", a.clone());
-		(a, b)
+		(a, b, lost)
 	}
 
 	/// A forward from `a` on an ephemeral port to `target` on `b`: its address, its stop and its notes.
@@ -525,7 +539,7 @@ mod tests {
 
 	/// [`pair`] and [`serve`] without losses.
 	async fn setup(allow: &str, target: &str) -> (String, oneshot::Sender<()>, Arc<Tunnels>, Arc<Tunnels>) {
-		let (a, b) = pair(allow, usize::MAX);
+		let (a, b) = pair(allow);
 		let (addr, stop, _) = serve(&a, target).await;
 		(addr, stop, a, b)
 	}
@@ -567,7 +581,7 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn the_probe_gives_the_far_nodes_reason() {
 		let (target, mut eofs) = echo().await;
-		let (a, b) = pair(&target, usize::MAX);
+		let (a, b) = pair(&target);
 		wait_for(a.probe("b", &target)).await.unwrap();
 		wait_for(eofs.recv())
 			.await
@@ -579,7 +593,7 @@ mod tests {
 		let nothing = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let closed = nothing.local_addr().unwrap().to_string();
 		drop(nothing);
-		let (a, b) = pair(&closed, usize::MAX);
+		let (a, b) = pair(&closed);
 		let err = wait_for(a.probe("b", &closed)).await.unwrap_err().to_string();
 		assert!(err.starts_with(&format!("b refused: connecting to {closed}")), "{err}");
 		no_conns(&a, &b).await;
@@ -593,7 +607,7 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_refused_connection_sends_a_note() {
 		let (target, _eofs) = echo().await;
-		let (a, _b) = pair("127.0.0.1:1", usize::MAX);
+		let (a, _b) = pair("127.0.0.1:1");
 		let (addr, _stop, mut notes) = serve(&a, &target).await;
 		let mut c = TcpStream::connect(&addr).await.unwrap();
 		let mut buf = Vec::new();
@@ -652,7 +666,7 @@ mod tests {
 				let _ = s.write_all(b"bye").await;
 			}
 		});
-		let (a, b) = pair(&target, usize::MAX);
+		let (a, b) = pair(&target);
 		let (addr, _stop, mut notes) = serve(&a, &target).await;
 		let mut c = TcpStream::connect(&addr).await.unwrap();
 		let mut back = Vec::new();
@@ -666,7 +680,7 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_client_that_leaves_mid_transfer_frees_both_sides() {
 		let (target, mut eofs) = echo().await;
-		let (a, b) = pair(&target, usize::MAX);
+		let (a, b) = pair(&target);
 		let (addr, _stop, _notes) = serve(&a, &target).await;
 		let mut c = TcpStream::connect(&addr).await.unwrap();
 		// More than the window, never read back, then gone.
@@ -718,7 +732,7 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_lost_frame_closes_both_sides() {
 		let (target, mut eofs) = echo().await;
-		let (a, b) = pair(&target, 2);
+		let (a, b, lost) = pair_losing(&target, 2);
 		let (addr, _stop, mut notes) = serve(&a, &target).await;
 		let mut c = TcpStream::connect(&addr).await.unwrap();
 		c.write_all(b"one").await.unwrap();
@@ -726,7 +740,7 @@ mod tests {
 		wait_for(c.read_exact(&mut buf)).await.unwrap();
 		// The second chunk never reaches b, so the third arrives out of order.
 		c.write_all(b"two").await.unwrap();
-		tokio::time::sleep(Duration::from_millis(100)).await;
+		wait_for(lost.notified()).await;
 		c.write_all(b"three").await.unwrap();
 		let mut rest = Vec::new();
 		let _ = wait_for(c.read_to_end(&mut rest)).await;
