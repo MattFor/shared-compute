@@ -2109,12 +2109,8 @@ async fn a_member_loses_its_lan_dialer_and_link_when_its_introducer_leaves_the_c
 		..Default::default()
 	}];
 	a.mesh.reload(Arc::new(without_h));
-	let st = a.mesh.st();
-	assert!(
-		!st.introduced.contains_key("b") && !st.dials.contains_key("b"),
-		"at once"
-	);
-	drop(st);
+	let gone = |st: &State| !st.introduced.contains_key("b") && !st.dials.contains_key("b");
+	assert!(gone(&a.mesh.st()), "at once");
 	until("a's link to b to close", || a.mesh.st().link_to("b").is_none()).await;
 }
 
