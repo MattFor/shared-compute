@@ -315,9 +315,10 @@ fn plan_rate(measured: Option<f64>, rtt_ms: Option<u32>, hint: Option<&PathInfo>
 pub fn introduced_allow(cfg: &Config, group: Option<&str>) -> Vec<Permission> {
 	match group {
 		None => cfg.policy.introduced_allow.clone(),
+		// The same function `group show` prints.
 		Some(g) => cfg
 			.group(g)
-			.map(|g| narrowed(g.introduced_allow.as_ref(), &cfg.policy.introduced_allow, &g.allow))
+			.map(|g| g.introduced_rights(&cfg.policy).0)
 			.unwrap_or_default(),
 	}
 }
@@ -330,18 +331,9 @@ pub fn introduced_send(cfg: &Config, group: Option<&str>) -> Vec<Grant> {
 		None => cfg.policy.introduced_send.clone(),
 		Some(g) => cfg
 			.group(g)
-			.map(|g| narrowed(g.introduced_send.as_ref(), &cfg.policy.introduced_send, &g.send))
+			.map(|g| g.introduced_rights(&cfg.policy).1)
 			.unwrap_or_default(),
 	}
-}
-
-/// `own` (or `policy` when unset), keeping only what `cap` has.
-fn narrowed<T: PartialEq + Clone>(own: Option<&Vec<T>>, policy: &[T], cap: &[T]) -> Vec<T> {
-	own.map_or(policy, Vec::as_slice)
-		.iter()
-		.filter(|x| cap.contains(x))
-		.cloned()
-		.collect()
 }
 
 /// A name from the wire, safe to log.

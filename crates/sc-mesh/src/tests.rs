@@ -1060,6 +1060,14 @@ async fn introduced_members_get_their_groups_introduced_rights() {
 	assert_eq!(st.send_of("b"), [Grant::Jobs], "notify is not in the group's send");
 	assert_eq!(st.send_of("c"), [Grant::Store]);
 	assert!(st.send_of("d").is_empty() && st.send_of("e").is_empty());
+	for (n, g) in [("b", "open"), ("c", "plain"), ("d", "mute")] {
+		let shown = st.cfg.group(g).unwrap().introduced_rights(&st.cfg.policy);
+		assert_eq!(
+			(st.allow_of(n), st.send_of(n)),
+			shown,
+			"what `group show` prints for {g}"
+		);
+	}
 	let may: Vec<bool> = [None, Some("open"), Some("plain"), Some("mute")]
 		.into_iter()
 		.map(|g| st.introduced_may_introduce(g))
