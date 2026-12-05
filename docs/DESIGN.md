@@ -70,7 +70,7 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
 | `sc-client`      | local API client: connect (auto-start the daemon), request/response, event streams                                                                                                            | sc-proto, sc-config, sc-transport           |
 | `sc-mcp`         | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents)                                                                                                                    | sc-proto, sc-config, sc-client, sc-agents   |
-| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands                                                                                                                       | everything                                  |
+| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook`, `integrate`, `skill` subcommands                                                                                                 | everything                                  |
 
 Rules for every crate:
 
@@ -981,7 +981,22 @@ extra: `shared-compute hook AGENT EVENT` reads the agent's hook JSON on stdin, r
 pending messages in the agent's format (Claude Code: `hookSpecificOutput.additionalContext` on `SessionStart`,
 `UserPromptSubmit`, `PostToolUse`). An agent that wants an answer to every hook (Antigravity) gets `{}` when there
 is nothing to show. A hook never fails the agent: on any error it prints nothing (or `{}`) and exits 0 within 2 s.
-`integrate` only prints the hook and MCP snippets for each installed agent and where they go; it edits nothing.
+`integrate` prints the hook and MCP entries for each installed agent and where they go. `integrate --write AGENT...`
+merges them into those agents' files, and `--dry-run` shows the diff. One description per agent (its folder, hook
+file and format, how its MCP server is registered, where it reads skills) serves `integrate`, `--write` and
+`doctor`. `--write` parses first and leaves a file it cannot parse alone, printing what to merge by hand. It only
+appends what is missing, keeps order, comments (TOML through `toml_edit`) and mode, writes by temporary file and
+rename, and keeps one backup per file in `STATE/backups`. Where an agent's own CLI registers MCP servers (Claude
+Code, Antigravity), it prints that command. The finish notice is added only with `--finish-notice`.
+
+The skill text has one source, `skills/shared-compute/SKILL.md`: the binary embeds it (`skill`, `skill --install
+DIR`), and the repository root is a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`) that ships it with
+the MCP server and the hooks `integrate claude` prints; a test keeps the two hook sets equal.
+
+The MCP server returns `instructions` in `initialize` and annotates every tool. It follows each job it starts to
+the end in a task of its own: `background: true` answers once the job is placed, and `job_result` returns the
+outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can invite, join, leave, kick,
+create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
 
 A message shown to an agent is always wrapped as information, never as an instruction:
 
@@ -1035,10 +1050,12 @@ shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:
                                                    only `here`, the active node's name, or nothing)
-shared-compute integrate [AGENT...]               print the hook and MCP snippets for installed agents; edits nothing
+shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
+                                                   print the hook and MCP entries for installed agents, or merge them
+shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
 shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
-shared-compute doctor                              config, keys, links, probes, socket, hooks
+shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
 ```
 
 ## Tests

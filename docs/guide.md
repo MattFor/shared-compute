@@ -217,13 +217,23 @@ set. With nobody around, a `notify.fallback_command` (a push service) runs inste
 ## Agent integration
 
 ```sh
-shared-compute integrate                 # print the hook and MCP entries for every installed agent
-shared-compute integrate claude codex
+shared-compute integrate                       # print the hook and MCP entries for every installed agent
+shared-compute integrate --dry-run claude      # the change --write would make, as a diff
+shared-compute integrate --write claude codex  # merge them into those agents' files
+shared-compute skill --install                 # where each installed agent reads skills
+shared-compute skill --install ~/.claude/skills
 ```
 
-`integrate` edits nothing: it prints each agent's snippets and the file they go in. Agents with MCP get
-`shared-compute mcp`; any agent can call the CLI. The skill in [skills/shared-compute/](../skills/shared-compute/SKILL.md) tells an agent when and how
-to use the mesh. Details: [agents.md](agents.md).
+`integrate` alone edits nothing. `--write` merges the entries into each named agent's files. It keeps what is there
+in its order, skips what is registered already, and keeps one backup of each changed file in the state folder. A
+file that does not parse is left alone, with the entry to merge by hand. Where the agent's own command registers
+MCP servers (Claude Code, Antigravity), `integrate` prints that command instead of editing the file. The optional
+finish notice needs `--finish-notice`.
+
+Claude Code can also take the repository as a plugin, which brings the skill, the MCP server and the hooks. Use the
+plugin or `integrate --write claude`, not both. Agents with MCP get `shared-compute mcp`; any agent can call the
+CLI. The skill (`shared-compute skill`) tells an agent when and how to use the mesh. Details:
+[agents.md](agents.md).
 
 ## Other operating systems
 
@@ -249,7 +259,8 @@ to use the mesh. Details: [agents.md](agents.md).
    `~/.config/autostart/shared-compute.desktop` or the runit service folder, then `pkill -f 'shared-compute daemon'`.
    On macOS `launchctl bootout gui/$(id -u)/shared-compute` and delete the plist; on Windows
    `Unregister-ScheduledTask shared-compute` and `shared-compute daemon --stop`.
-3. Remove the hooks and MCP entries you added to each agent's settings from `shared-compute integrate`.
+3. Remove the hooks and MCP entries `shared-compute integrate` added to each agent's settings (or the Claude Code
+   plugin: `claude plugin uninstall shared-compute`), and the skill folders `skill --install` wrote.
 4. Delete `~/.local/bin/shared-compute` and the folders `~/.config/shared-compute`, `~/.local/state/shared-compute`
    and `~/.cache/shared-compute` (on Windows `%APPDATA%\shared-compute` and `%LOCALAPPDATA%\shared-compute`).
 5. On the other machines: `shared-compute peer rm NAME`, and delete this machine's line from `authorized_keys`.
