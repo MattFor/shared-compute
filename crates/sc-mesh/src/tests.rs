@@ -1957,3 +1957,156 @@ async fn a_peer_marked_sandbox_has_its_traffic_flagged() {
 		assert_eq!((d.from, d.sandbox, d.group), (from.name(), want, None));
 	}
 }
+
+/// h's peers a and b, each with h as a group peer in `team`, so h introduces each to the other as a member.
+async fn members_of_h() -> (T, T, T, Arc<Identity>, Arc<Identity>) {
+	let (ih, ia, ib) = (ident("h"), ident("a"), ident("b"));
+	let m = [Permission::Message, Permission::Introduce];
+	let h = start(&ih, cfg(&ih, vec![peer(&ia, &m), peer(&ib, &m)]));
+	h.local.send_replace(vouch(&[&ia, &ib]));
+	let member = |me: &Arc<Identity>| {
+		let mut c = cfg(
+			me,
+			vec![PeerConfig {
+				group: Some("team".into()),
+				..peer(&ih, &m)
+			}],
+		);
+		c.groups = vec![GroupConfig {
+			name: "team".into(),
+			..Default::default()
+		}];
+		start(me, c)
+	};
+	let (a, b) = (member(&ia), member(&ib));
+	link(&a, &h);
+	link(&b, &h);
+	until("a and b to know each other through h", || {
+		a.ready("b") && b.ready("a") && a.mesh.st().introduced.contains_key("b")
+	})
+	.await;
+	(a, b, h, ia, ib)
+}
+
+/// Links between `x` and `peer` at `x`'s end, with who dialed each.
+fn links_to(x: &T, peer: &str) -> Vec<String> {
+	x.mesh
+		.st()
+		.links
+		.values()
+		.filter(|l| l.peer == peer)
+		.map(|l| l.dialer.clone())
+		.collect()
+}
+
+#[tokio::test]
+async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_nothing() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	assert_eq!(hops(&a, "b"), Some(2), "through h at first");
+	let (at_a, at_b) = (tcp_for(&a.mesh).await, tcp_for(&b.mesh).await);
+	let record = |addr: &str, fp: String| BTreeMap::from([("b".to_string(), LanRecord { addr: addr.into(), fp })]);
+
+	// The right name with another key's fingerprint: not even dialed.
+	a.mesh.set_lan_members(record(&at_b, fingerprint(&ident("b").public())));
+	assert!(!a.mesh.st().dials.contains_key("b"));
+	// b's own fingerprint (it is public) at an address where someone else answers as b: refused, a hint only.
+	let fake_id = ident("b");
+	let fake = start(&fake_id, cfg(&fake_id, vec![peer(&ia, &[Permission::Message])]));
+	a.mesh
+		.set_lan_members(record(&tcp_for(&fake.mesh).await, fingerprint(&ib.public())));
+	until("a's LAN dial to the spoofer to fail", || {
+		a.mesh.st().dials.get("b").is_some_and(|d| d.error.is_some())
+	})
+	.await;
+	let (stopped, err) = {
+		let st = a.mesh.st();
+		(st.dials["b"].stopped, st.dials["b"].error.clone().unwrap_or_default())
+	};
+	assert!(
+		err.contains("found on the local network") && err.contains("another key"),
+		"{err}"
+	);
+	assert!(!stopped && links_to(&a, "b").is_empty() && hops(&a, "b") == Some(2));
+
+	// The real records, both ways at once: one link, the same at both ends, one hop.
+	a.mesh.set_lan_members(record(&at_b, fingerprint(&ib.public())));
+	assert_eq!(
+		a.mesh.lan_addr("b"),
+		Some(at_b),
+		"the spoofer's failure stays with its address"
+	);
+	let to_a = BTreeMap::from([(
+		"a".to_string(),
+		LanRecord {
+			addr: at_a,
+			fp: fingerprint(&ia.public()),
+		},
+	)]);
+	b.mesh.set_lan_members(to_a);
+	until("a direct link between a and b", || {
+		hops(&a, "b") == Some(1) && hops(&b, "a") == Some(1)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let (at_a_end, at_b_end) = (links_to(&a, "b"), links_to(&b, "a"));
+	assert_eq!(at_a_end.len(), 1, "{at_a_end:?}");
+	assert_eq!(at_a_end, at_b_end, "both ends keep the same link");
+	assert_eq!(a.mesh.st().link_to("b").unwrap().key, ib.public());
+}
+
+#[tokio::test]
+async fn a_forgotten_member_loses_its_lan_dialer_and_link_at_once() {
+	let (a, b, h, ia, ib) = members_of_h().await;
+	let at_b = tcp_for(&b.mesh).await;
+	let rec = LanRecord {
+		addr: at_b,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	until("a links to b on the LAN", || a.mesh.st().link_to("b").is_some()).await;
+	a.mesh.st().intro_grace_ms = 0;
+	// h stops listing b.
+	h.local.send_replace(vouch(&[&ia]));
+	until("a to forget b, its dialer and its link", || {
+		let st = a.mesh.st();
+		!st.introduced.contains_key("b") && !st.dials.contains_key("b") && st.link_to("b").is_none()
+	})
+	.await;
+	// b still knows a and dials it at its LAN address: a refuses, and b keeps the address, which reached a.
+	let rec = LanRecord {
+		addr: tcp_for(&a.mesh).await,
+		fp: fingerprint(&ia.public()),
+	};
+	b.mesh.set_lan_members(BTreeMap::from([("a".to_string(), rec)]));
+	until("a to refuse b", || {
+		b.mesh
+			.st()
+			.dials
+			.get("a")
+			.and_then(|d| d.error.clone())
+			.is_some_and(|e| e.contains("does not know"))
+	})
+	.await;
+	assert!(b.mesh.lan_addr("a").is_some(), "not skipped for 5 minutes");
+	assert!(a.mesh.st().link_to("b").is_none() && !a.mesh.st().dials.contains_key("b"));
+}
+
+#[tokio::test]
+async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
+	let (ih, ia, ib) = (ident("h"), ident("a"), ident("b"));
+	let m = [Permission::Message, Permission::Introduce];
+	let h = start(&ih, cfg(&ih, vec![peer(&ia, &m), peer(&ib, &m)]));
+	h.local.send_replace(vouch(&[&ia, &ib]));
+	let a = start(&ia, cfg(&ia, vec![peer(&ih, &m)]));
+	link(&a, &h);
+	until("a to know b through h", || a.mesh.st().introduced.contains_key("b")).await;
+	let rec = LanRecord {
+		addr: "127.0.0.1:9".into(),
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	assert!(
+		!a.mesh.st().dials.contains_key("b"),
+		"the owner's own introduced nodes go through h"
+	);
+}

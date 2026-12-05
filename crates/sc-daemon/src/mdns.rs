@@ -1,11 +1,12 @@
 //! Local network discovery (DESIGN.md, Discovery): the TCP listener advertised as `_shared-compute._tcp` with the
-//! node's name and key fingerprint only, peers found that way dialed there first, and open invites advertised by
-//! their slot number. mDNS failing to start is logged, never fatal.
+//! node's name and key fingerprint only, peers (and introduced group members) found that way dialed there first, and
+//! open invites advertised by their slot number. mDNS failing to start is logged, never fatal.
 
 use crate::node::Node;
 use anyhow::{Context, Result};
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
-use sc_proto::PublicKey;
+use sc_mesh::fingerprint;
+use sc_mesh::{LanRecord, MAX_LAN_RECORDS};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,11 +15,6 @@ use tracing::{debug, warn};
 
 /// The DNS-SD service type.
 pub const SERVICE: &str = "_shared-compute._tcp.local.";
-
-/// What a node's record says about its key: the first 8 bytes of its SHA3-256, in hex.
-pub fn fingerprint(key: &PublicKey) -> String {
-	hex::encode(&key.fingerprint()[..8])
-}
 
 impl Node {
 	/// The mDNS daemon, started on first use; `None` when it cannot run here.
@@ -55,7 +51,8 @@ fn instance(fullname: &str) -> Option<&str> {
 }
 
 /// Advertise this node's listener on `port`, then hand every config peer found on the local network (its name and
-/// key fingerprint matching its entry) to the mesh as a LAN address.
+/// key fingerprint matching its entry) to the mesh as a LAN address, and the records of other nodes to the mesh to
+/// match against the group members it knows (now or later).
 pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 	let Some(d) = node.mdns() else { return };
 	let fp = fingerprint(&node.key);
@@ -73,33 +70,49 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 		Err(e) => return warn!("cannot look for peers on the local network: {e}"),
 	};
 	let mut found: BTreeMap<String, String> = BTreeMap::new();
+	let mut others: BTreeMap<String, LanRecord> = BTreeMap::new();
 	while let Ok(ev) = rx.recv_async().await {
 		match ev {
 			ServiceEvent::ServiceResolved(s) => {
 				let Some(name) = instance(&s.fullname).filter(|n| sc_config::is_name(n)) else {
 					continue;
 				};
-				let cfg = node.cfg();
-				// A protocol 2 key never matches the v2 key's record; the handshake pins or refuses it.
-				let matches = cfg.peer(name).is_some_and(|p| {
-					p.key.is_legacy()
-						|| s.txt_properties.get_property_val_str("fp") == Some(fingerprint(&p.key).as_str())
-				});
-				let Some(ip) = pick(&s.addresses).filter(|_| matches) else {
+				let (Some(ip), fp) = (pick(&s.addresses), s.txt_properties.get_property_val_str("fp")) else {
 					continue;
 				};
 				let addr = SocketAddr::new(ip, s.port).to_string();
-				debug!(peer = %name, addr = %addr, "found on the local network");
-				found.insert(name.to_string(), addr);
+				let cfg = node.cfg();
+				match cfg.peer(name) {
+					// A protocol 2 key never matches the v2 key's record; the handshake pins or refuses it.
+					Some(p) if p.key.is_legacy() || fp == Some(fingerprint(&p.key).as_str()) => {
+						debug!(peer = %name, addr = %addr, "found on the local network");
+						found.insert(name.to_string(), addr);
+						node.mesh.set_lan_addrs(found.clone());
+					}
+					Some(_) => {}
+					// Anyone on the network can advertise: kept up to a bound, matched by the mesh against keys only.
+					None => {
+						let Some(fp) = fp.filter(|_| others.len() < MAX_LAN_RECORDS || others.contains_key(name))
+						else {
+							continue;
+						};
+						let fp = fp.to_string();
+						others.insert(name.to_string(), LanRecord { addr, fp });
+						node.mesh.set_lan_members(others.clone());
+					}
+				}
 			}
 			ServiceEvent::ServiceRemoved(_, fullname) => {
-				if instance(&fullname).and_then(|n| found.remove(n)).is_none() {
-					continue;
+				let Some(name) = instance(&fullname) else { continue };
+				if found.remove(name).is_some() {
+					node.mesh.set_lan_addrs(found.clone());
+				}
+				if others.remove(name).is_some() {
+					node.mesh.set_lan_members(others.clone());
 				}
 			}
 			_ => continue,
 		}
-		node.mesh.set_lan_addrs(found.clone());
 	}
 }
 
