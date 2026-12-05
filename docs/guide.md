@@ -222,7 +222,7 @@ shared-compute integrate claude codex
 ```
 
 `integrate` edits nothing: it prints each agent's snippets and the file they go in. Agents with MCP get
-`shared-compute mcp`; any agent can call the CLI. The skill in [skill/](../skill/SKILL.md) tells an agent when and how
+`shared-compute mcp`; any agent can call the CLI. The skill in [skills/shared-compute/](../skills/shared-compute/SKILL.md) tells an agent when and how
 to use the mesh. Details: [agents.md](agents.md).
 
 ## Other operating systems

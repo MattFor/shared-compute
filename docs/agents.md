@@ -7,7 +7,7 @@ Any coding agent can use shared-compute. Only the CLI is required; the rest make
 | CLI        | everything                                                                                   | `shared-compute ...` from the agent's shell |
 | MCP server | the main operations as tools                                                                 | `shared-compute mcp` over stdio             |
 | hooks      | the session announced, messages delivered into the agent's context, presence, finish notices | `shared-compute hook AGENT EVENT`           |
-| skill      | when and how to use the mesh                                                                 | [skill/SKILL.md](../skill/SKILL.md)         |
+| skill      | when and how to use the mesh                                                                 | `shared-compute skill`                      |
 
 `shared-compute integrate [AGENT...]` prints, for every installed agent (or the ones named), the hook and MCP
 snippets and the file each goes in; it edits nothing, so you merge them yourself. `shared-compute doctor` shows what
@@ -103,9 +103,8 @@ Without hooks, nothing interrupts a session: a message waits until the agent run
 
 ## Skill
 
-[skill/SKILL.md](../skill/SKILL.md) is an agent skill in the common `SKILL.md` format. Copy the `skill` folder into
-the agent's skills folder as `shared-compute` (for Claude Code, `~/.claude/skills/shared-compute/`). An agent without
-skills can take the same text into its instructions file.
+[skills/shared-compute/SKILL.md](../skills/shared-compute/SKILL.md) is an agent skill in the common `SKILL.md` format.
+The binary carries it: `shared-compute skill` prints it.
 
 ## How a message looks
 

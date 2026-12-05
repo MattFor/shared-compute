@@ -1,0 +1,39 @@
+{
+  "description": "Register the session with shared-compute and show messages from other agents",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shared-compute hook claude SessionStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shared-compute hook claude UserPromptSubmit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shared-compute hook claude PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
