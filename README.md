@@ -38,7 +38,7 @@ shared-compute stash put ~/videos/raw --remove-local   # to the machine with the
 shared-compute forward desktop 127.0.0.1:11434         # desktop's port 11434, reachable here
 ```
 
-`shared-compute integrate` shows the hook and MCP entries for your agents. The [skill](skill/SKILL.md) tells agents when to use the mesh. The [guide](docs/guide.md) has all other usage. Each config key is in [config.md](docs/config.md), the agent setup is in [agents.md](docs/agents.md), and the security model is in [security.md](docs/security.md).
+`shared-compute integrate` shows the hook and MCP entries for your agents. The [skill](skills/shared-compute/SKILL.md) tells agents when to use the mesh. The [guide](docs/guide.md) has all other usage. Each config key is in [config.md](docs/config.md), the agent setup is in [agents.md](docs/agents.md), and the security model is in [security.md](docs/security.md).
 
 ## Contributing
 

@@ -15,7 +15,7 @@ sc-config.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 sysinfo.workspace = true

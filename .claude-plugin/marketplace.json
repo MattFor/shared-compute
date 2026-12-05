@@ -1,0 +1,15 @@
+{
+  "name": "shared-compute",
+  "description": "The shared-compute plugin: skill, MCP server and hooks for the shared-compute mesh",
+  "owner": {
+    "name": "MattFor",
+    "url": "https://github.com/MattFor"
+  },
+  "plugins": [
+    {
+      "name": "shared-compute",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}

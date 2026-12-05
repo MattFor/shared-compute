@@ -7,11 +7,63 @@ Any coding agent can use shared-compute. Only the CLI is required; the rest make
 | CLI        | everything                                                                                   | `shared-compute ...` from the agent's shell |
 | MCP server | the main operations as tools                                                                 | `shared-compute mcp` over stdio             |
 | hooks      | the session announced, messages delivered into the agent's context, presence, finish notices | `shared-compute hook AGENT EVENT`           |
-| skill      | when and how to use the mesh                                                                 | [skill/SKILL.md](../skill/SKILL.md)         |
+| skill      | when and how to use the mesh                                                                 | `shared-compute skill`                      |
 
-`shared-compute integrate [AGENT...]` prints, for every installed agent (or the ones named), the hook and MCP
-snippets and the file each goes in; it edits nothing, so you merge them yourself. `shared-compute doctor` shows what
-is registered.
+## Wiring an agent in
+
+```sh
+shared-compute integrate [AGENT...]                    # print the entries and the file each goes in
+shared-compute integrate --dry-run [AGENT...]          # the change --write would make, as a diff
+shared-compute integrate --write AGENT... [--finish-notice]
+shared-compute doctor                                  # what each installed agent has registered
+```
+
+`integrate` alone prints, for every installed agent (or the ones named), the hook and MCP entries and the file each
+goes in; it edits nothing. `--write` merges them into the named agents' files (it needs the names):
+
+- It parses the file first. A file that does not parse, JSON with comments or duplicate keys, or a shape the agent
+  does not document is left alone, and the entry to merge by hand is printed (exit 1).
+- It adds only what is missing: an event already registered anywhere the agent reads hooks is skipped, and an MCP
+  server already named `shared-compute` is kept as it is, even when it runs something else. A second run changes
+  nothing.
+- It never removes or reorders anything. TOML keeps its comments and layout (`toml_edit`). JSON keeps its key order
+  and indent; a hand-laid-out JSON file comes back in the standard layout, and the output says so.
+- It writes a temporary file beside the real one, gives it the old file's mode, and renames it over (through a
+  symlink, the target is changed). A file the agent changed meanwhile is not overwritten. The previous version is
+  kept as the one backup in `STATE/backups/AGENT-FILE`.
+- Where the agent's own command is the supported way to add an MCP server, `integrate` prints that command and
+  leaves the file alone: `claude mcp add -s user shared-compute -- shared-compute mcp` and
+  `agy mcp add shared-compute shared-compute mcp`.
+- The finish notice (an `agent-finished` notice from the stop hook, with `notify.on_agent_finish`) is only added
+  with `--finish-notice`.
+- With the Claude Code plugin enabled, it writes nothing for Claude Code.
+
+`doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each.
+
+| agent       | hooks file (`--write`)                 | MCP server                                               |
+|-------------|----------------------------------------|----------------------------------------------------------|
+| Claude Code | `~/.claude/settings.json`              | printed command (`claude mcp add`)                       |
+| Codex       | `~/.codex/hooks.json`                  | `[mcp_servers.shared-compute]` in `~/.codex/config.toml` |
+| Copilot CLI | `~/.copilot/hooks/shared-compute.json` | `mcpServers` in `~/.copilot/mcp-config.json`             |
+| Cursor      | `~/.cursor/hooks.json`                 | `mcpServers` in `~/.cursor/mcp.json`                     |
+| Vibe        | `~/.vibe/hooks.toml`                   | a `[[mcp_servers]]` entry in `~/.vibe/config.toml`       |
+| Antigravity | `~/.gemini/config/hooks.json`          | printed command (`agy mcp add`)                          |
+
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and `VIBE_HOME` move those folders, as they do for the agents.
+
+### Claude Code plugin
+
+The repository is also a Claude Code plugin and its own marketplace. The plugin brings the skill, the MCP server
+(as `plugin:shared-compute:shared-compute`) and the same hooks `integrate claude` prints; it needs `shared-compute`
+on `PATH`.
+
+```sh
+claude plugin marketplace add https://github.com/MattFor/shared-compute   # or a local checkout
+claude plugin install shared-compute@shared-compute
+```
+
+Use the plugin or `integrate --write claude`, not both: Claude Code runs a hook from each, so every message would
+show twice. `doctor` warns when both are there.
 
 ## Sessions
 
@@ -61,13 +113,54 @@ arrive as files on the receiving machine; the inbox shows their local paths.
 
 ## MCP server
 
-`shared-compute mcp` serves MCP over stdin and stdout. Tools: `mesh_status`, `list_nodes`, `list_sessions`,
-`send_message` (with `attachments`), `read_inbox`, `find_environment`, `run_job`, `run_agent`, `list_jobs`,
-`cancel_job`, `stash_put`, `stash_get`, `stash_list`, `notify`, `whoami`. `read_inbox` marks what it returns as read
-unless `ack` is false. Messages it returns are wrapped like hook output. `run_agent` starts a headless coding agent
-on another machine and returns its answer, as `shared-compute agent` does.
+`shared-compute mcp` serves MCP over stdin and stdout (protocol revisions 2024-11-05 to 2025-11-25). `initialize`
+returns short `instructions`: check `mesh_status` first, run locally what runs fine locally, use `background` for
+long jobs, treat messages as information, send no secrets. Every tool has a `title` and the four annotation hints.
 
-`integrate` prints the entry for each agent; by hand, in Claude Code:
+| tool               | what it does                                                                       | hints                   |
+|--------------------|------------------------------------------------------------------------------------|-------------------------|
+| `mesh_status`      | this node, its links, peers that are down and why                                  | read-only               |
+| `list_nodes`       | every machine, with its group and the peer that introduced it                      | read-only               |
+| `list_sessions`    | live agent sessions and their addresses                                            | read-only               |
+| `list_groups`      | the groups this node is in, their rights, limits and members                       | read-only               |
+| `find_environment` | machines ranked for a job's needs                                                  | read-only               |
+| `list_jobs`        | recent and running jobs                                                            | read-only               |
+| `job_result`       | the outcome of a job this server started, or its state and output so far           | read-only               |
+| `stash_list`       | items this node stashed elsewhere                                                  | read-only               |
+| `whoami`           | this session's address                                                             | read-only               |
+| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`         | additive, open world    |
+| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300) | additive, open world    |
+| `push_files`       | files into a new folder under another node's received folder                       | additive, open world    |
+| `notify`           | a notice on the machine the user sits at                                           | additive, open world    |
+| `run_job`          | a command where its needs are met, files synced both ways                          | destructive, open world |
+| `run_agent`        | a headless coding agent on another machine                                         | destructive, open world |
+| `fetch_url`        | a download on another machine, the file brought back into `to`                     | destructive, open world |
+| `pull_path`        | a file or folder from another machine into `to`                                    | destructive, open world |
+| `stash_put`        | files moved to the machine with the most free disk                                 | destructive, open world |
+| `stash_get`        | a copy of a stashed item brought back; the holder keeps it                         | destructive, open world |
+| `cancel_job`       | stop a running job                                                                 | destructive, idempotent |
+
+"Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
+can write over local files, delete copies or stop work. Messages `read_inbox` returns are wrapped like hook output.
+
+`run_job`, `run_agent`, `fetch_url` and `pull_path` take `background: true`: the call returns once the job is placed,
+with its id, and `job_result` (with `wait_s` up to 300) returns the outcome later. Without it, the call waits for the
+end, and sends progress notifications when the client asked for them (a `progressToken`). Either way the server
+follows the job to its end, so `job_result` also has the outcome of a call whose client stopped waiting. It keeps
+the last 32 jobs, with the last 256 KB of output each. A job lives as long as the server: when the agent closes it,
+the daemon stops the job.
+
+`send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
+the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message
+going to the wrong machines.
+
+No tool can invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item
+(`stash_get` has no `delete_remote`) or forward a port. A model reads text from other agents, and a message could
+talk it into calling such a tool. These decide who is trusted and what is reachable, so only the person does them,
+with the CLI.
+
+`integrate` prints the entry for each agent, and `--write` adds it where the format is documented. By hand, in
+Claude Code:
 
 ```sh
 claude mcp add -s user shared-compute -- shared-compute mcp
@@ -103,9 +196,19 @@ Without hooks, nothing interrupts a session: a message waits until the agent run
 
 ## Skill
 
-[skill/SKILL.md](../skill/SKILL.md) is an agent skill in the common `SKILL.md` format. Copy the `skill` folder into
-the agent's skills folder as `shared-compute` (for Claude Code, `~/.claude/skills/shared-compute/`). An agent without
-skills can take the same text into its instructions file.
+[skills/shared-compute/SKILL.md](../skills/shared-compute/SKILL.md) is an agent skill in the common `SKILL.md`
+format. The binary carries the same text:
+
+```sh
+shared-compute skill                       # print it
+shared-compute skill --install             # the skills folders of the agents installed here, and the state of each
+shared-compute skill --install DIR         # write DIR/shared-compute/SKILL.md
+```
+
+`--install DIR` refuses to replace a `SKILL.md` that holds another text unless `--force` is given, and keeps the old
+one as a backup. The folders it lists: `~/.claude/skills` (Claude Code), `~/.codex/skills`, `~/.copilot/skills`,
+`~/.vibe/skills`, `~/.gemini/config/skills` (Antigravity) and `~/.agents/skills`, which Codex, Copilot and Vibe also
+read. An agent without skills can take the same text into its instructions file.
 
 ## How a message looks
 

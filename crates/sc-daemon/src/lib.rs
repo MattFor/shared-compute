@@ -187,6 +187,7 @@ async fn serve(
 	let cfg = Arc::new(cfg);
 	let listen: Vec<std::net::SocketAddr> = tcp.iter().filter_map(|l| l.local_addr().ok()).collect();
 	let gate = team::Gate::new(&cfg);
+	let listen_cfg = cfg.listen.clone();
 	let mdns_on = cfg.discovery.mdns;
 	let path_env = sc_caps::resolve_path(&cfg).await;
 	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
@@ -213,7 +214,7 @@ async fn serve(
 		job_tx.clone(),
 	);
 	executor.set_caps(caps.clone());
-	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable);
+	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -241,7 +242,7 @@ async fn serve(
 		hb_rx,
 	);
 	let _ = mesh_cell.set(mesh.clone());
-	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx);
+	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let no_desktop = desktop.is_empty();
@@ -275,7 +276,9 @@ async fn serve(
 		stash_q,
 		quotas: Default::default(),
 		notify_slots,
-		listen,
+		listen: RwLock::new(listen),
+		listen_cfg: Mutex::new(listen_cfg),
+		gate: gate.clone(),
 		invites: Default::default(),
 		mdns: Default::default(),
 	});
@@ -308,7 +311,7 @@ async fn serve(
 	for l in tcp {
 		tasks.spawn(team::serve(node.clone(), l, gate.clone()));
 	}
-	if let Some(port) = node.listen.first().map(|a| a.port()).filter(|_| mdns_on) {
+	if let Some(port) = node.listening().first().map(|a| a.port()).filter(|_| mdns_on) {
 		tasks.spawn(mdns::discovery(node.clone(), port));
 	}
 

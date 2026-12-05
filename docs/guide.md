@@ -50,26 +50,47 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 
 ## Working with a team
 
-Other people's machines (a hackathon, a study group) join a group of their own: they see only that group and the
-machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed. On a machine
-with a TCP listener (`[listen] tcp = ["0.0.0.0:7810"]` in its config, on a local or private network):
+Other people's machines (a hackathon, a study group) join a group of their own. They see only that group and the
+machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed.
+
+A hackathon in five commands: `desktop` invites the laptops `alice` and `bob` on the same network.
 
 ```sh
-shared-compute invite --group hack           # prints a code such as 7-crystal-orbit and waits (10 minutes)
+shared-compute init                          # desktop: identity and config
+shared-compute invite --listen --uses 2      # desktop: opens 0.0.0.0:7810, prints a code such as 7-crystal-orbit
+shared-compute join 7-crystal-orbit          # alice: sets the machine up and joins
+shared-compute join 7-crystal-orbit          # bob: the same code, its second use
+shared-compute group show team               # desktop: alice and bob, online and linked
 ```
 
-On the other machine, set up or not:
+- `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
+  works from another network too). It reports each machine that joins and the uses left. It closes after its last
+  use, its time (`--ttl`, 10 minutes), three failed attempts, or Ctrl-C.
+- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`. Without it, `invite` on a machine
+  with no listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the
+  daemon.
+- Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
+  (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
+  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with `--name`.
+  Joining again from the same machine changes nothing and takes no use.
+- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
+  `[discovery] mdns = true` they link directly on the same network.
+
+A new group may send messages and introduce its members to each other, nothing more. `group set` changes only the keys
+it names. Each machine decides for itself: `allow` is what others may do on it, `send` is what it sends them. For
+`alice` to run jobs on `desktop`, both sides say so:
 
 ```sh
-shared-compute join 7-crystal-orbit          # finds the inviter on the local network; or add --at HOST:7810
+shared-compute group set team --allow message,introduce,jobs --max-jobs 2    # desktop: members may run 2 jobs here
+shared-compute group set desktop --send jobs                                 # alice: may send jobs to desktop
 ```
 
-Both sides check the code without sending it (SPAKE2), then add each other as peers in a group: the inviter in
-`hack`, the joiner in a new group named after the inviter, or in the group it names with `join --group NAME` (the only
-way into a group it already has). A new group may send messages and introduce its members to each other; give it more
-in its `[[group]]` table (`jobs`, `send`). A name already taken in the inviter's mesh is refused: join again with
-`--name`. `shared-compute group ls` shows groups, `group leave NAME` removes one with its peers and keys. `[discovery] mdns = true` also lets known peers on the
-same network link directly instead of over ssh.
+`group set` says in one line what members can now do here, and names each peer that keeps narrower rights of its own.
+For `alice` and `bob` to run jobs on each other as well, each adds
+`--allow message,introduce,jobs --introduced-allow message,jobs --introduced-send jobs` on its group for `desktop`.
+`group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
+and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
+it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
 
 ### Sharing compute in a team
 
@@ -251,7 +272,10 @@ shared-compute fetch https://example.com/big.iso --keep-remote   # kept there as
 shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 ```
 
-Results kept remotely come back into the folder the job ran in with `stash get ID`.
+Results kept remotely come back into the folder the job ran in with `stash get ID`, by the same rules as files a
+job brings back: a new file only when `--out` asked for it (or at the top of a `--no-inputs` job's folder), nothing
+hidden, no new executable bit. `stash get` names each file it left out; `stash get ID --to DIR` puts new files in
+another folder.
 
 ## Tunnels
 
@@ -261,6 +285,10 @@ On the far machine, put the target in `tunnel.allow` and `tunnel` in your entry.
 shared-compute forward desktop 127.0.0.1:11434                          # localhost:11434 here reaches it
 shared-compute forward desktop 127.0.0.1:5173 --listen 127.0.0.1:8080
 ```
+
+`forward` connects to the target once before it listens. When the far machine refuses (no `tunnel` in your entry,
+the target not in `tunnel.allow`, nothing listening), it stops with the reason. A connection refused later prints
+the reason on stderr while the forward goes on.
 
 ## Notices
 
@@ -276,13 +304,23 @@ set. With nobody around, a `notify.fallback_command` (a push service) runs inste
 ## Agent integration
 
 ```sh
-shared-compute integrate                 # print the hook and MCP entries for every installed agent
-shared-compute integrate claude codex
+shared-compute integrate                       # print the hook and MCP entries for every installed agent
+shared-compute integrate --dry-run claude      # the change --write would make, as a diff
+shared-compute integrate --write claude codex  # merge them into those agents' files
+shared-compute skill --install                 # where each installed agent reads skills
+shared-compute skill --install ~/.claude/skills
 ```
 
-`integrate` edits nothing: it prints each agent's snippets and the file they go in. Agents with MCP get
-`shared-compute mcp`; any agent can call the CLI. The skill in [skill/](../skill/SKILL.md) tells an agent when and how
-to use the mesh. Details: [agents.md](agents.md).
+`integrate` alone edits nothing. `--write` merges the entries into each named agent's files. It keeps what is there
+in its order, skips what is registered already, and keeps one backup of each changed file in the state folder. A
+file that does not parse is left alone, with the entry to merge by hand. Where the agent's own command registers
+MCP servers (Claude Code, Antigravity), `integrate` prints that command instead of editing the file. The optional
+finish notice needs `--finish-notice`.
+
+Claude Code can also take the repository as a plugin, which brings the skill, the MCP server and the hooks. Use the
+plugin or `integrate --write claude`, not both. Agents with MCP get `shared-compute mcp`; any agent can call the
+CLI. The skill (`shared-compute skill`) tells an agent when and how to use the mesh. Details:
+[agents.md](agents.md).
 
 ## Other operating systems
 
@@ -308,7 +346,8 @@ to use the mesh. Details: [agents.md](agents.md).
    `~/.config/autostart/shared-compute.desktop` or the runit service folder, then `pkill -f 'shared-compute daemon'`.
    On macOS `launchctl bootout gui/$(id -u)/shared-compute` and delete the plist; on Windows
    `Unregister-ScheduledTask shared-compute` and `shared-compute daemon --stop`.
-3. Remove the hooks and MCP entries you added to each agent's settings from `shared-compute integrate`.
+3. Remove the hooks and MCP entries `shared-compute integrate` added to each agent's settings (or the Claude Code
+   plugin: `claude plugin uninstall shared-compute`), and the skill folders `skill --install` wrote.
 4. Delete `~/.local/bin/shared-compute` and the folders `~/.config/shared-compute`, `~/.local/state/shared-compute`
    and `~/.cache/shared-compute` (on Windows `%APPDATA%\shared-compute` and `%LOCALAPPDATA%\shared-compute`).
 5. On the other machines: `shared-compute peer rm NAME`, and delete this machine's line from `authorized_keys`.

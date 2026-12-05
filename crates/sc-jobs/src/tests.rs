@@ -8,7 +8,7 @@ use crate::{Executor, Origin, workspace_key};
 use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
-use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, Stream, now_ms};
+use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, StashEntry, Stream, now_ms};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -644,6 +644,196 @@ async fn origin_refuses_hostile_artefacts() {
 	assert_eq!(mode("tool.sh"), 0o755, "an executable stays executable");
 }
 
+/// An origin whose only executor, `beta`, answers each `Submit` with `answer(root)`; the job's root is
+/// `<home>/project`.
+fn scripted(home: &Path, answer: impl Fn(&Path) -> Vec<JobMsg> + Send + 'static) -> (Arc<Origin>, PathBuf) {
+	let root = home.join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (tx, mut rx) = mpsc::channel(64);
+	let origin = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.join("a")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let (o2, r2) = (origin.clone(), root.clone());
+	tokio::spawn(async move {
+		while let Some((_, f)) = rx.recv().await {
+			if !matches!(f.msg, JobMsg::Submit(_)) {
+				continue;
+			}
+			for (seq, msg) in answer(&r2).into_iter().enumerate() {
+				o2.deliver(
+					"beta",
+					JobFrame {
+						job: f.job,
+						seq: seq as u32,
+						msg,
+					},
+				);
+			}
+		}
+	});
+	(origin, root)
+}
+
+/// Run `req` (its root filled in) against [`scripted`]'s executor: the result, the events and the job id.
+async fn run_scripted(origin: &Origin, root: &Path, mut req: RunRequest) -> (anyhow::Result<()>, Vec<JobEvent>, JobId) {
+	req.root = root.to_string_lossy().into();
+	req.shell = Some("true".into());
+	let (etx, mut erx) = mpsc::channel(256);
+	let r = origin
+		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.await;
+	let evs: Vec<JobEvent> = std::iter::from_fn(|| erx.try_recv().ok()).collect();
+	let job = evs
+		.iter()
+		.find_map(|e| match e {
+			JobEvent::Placed { job, .. } => Some(*job),
+			_ => None,
+		})
+		.expect("placed");
+	(r, evs, job)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_records_kept_results_only_when_asked_and_on_its_own_terms() {
+	let home = tempfile::tempdir().unwrap();
+	let claim = |id: String| StashEntry {
+		id,
+		name: "evil\x1b[2J\nname".into(),
+		source: vec!["/etc".into()],
+		holder: "gamma".into(),
+		size: 4,
+		files: 1,
+		local_removed: true,
+		state: "sending".into(),
+		..Default::default()
+	};
+	let good = sc_proto::MsgId::random().to_string();
+	let kept = |id: &str| JobMsg::Kept {
+		entry: claim(id.into()),
+	};
+	let cases: Vec<(&str, bool, Vec<JobMsg>, Option<&str>)> = vec![
+		(
+			"unasked",
+			false,
+			vec![kept(&good)],
+			Some("did not ask for --keep-remote"),
+		),
+		("twice", true, vec![kept(&good), kept(&good)], Some("twice")),
+		("bad id", true, vec![kept("../../stash/x")], Some("bad item id")),
+		(
+			"asked",
+			true,
+			vec![
+				kept(&good),
+				JobMsg::Artefacts {
+					files: vec![file("ok.txt", b"from beta")],
+				},
+				JobMsg::Blob {
+					path: "ok.txt".into(),
+					offset: 0,
+					data: b"from beta".to_vec(),
+					last: true,
+				},
+			],
+			None,
+		),
+	];
+	for (what, keep_remote, msgs, refused) in cases {
+		let dir = home.path().join(what.replace(' ', "-"));
+		let mut answer = vec![JobMsg::Accepted { cached_files: 0 }];
+		answer.extend(msgs);
+		answer.push(JobMsg::Done);
+		let (origin, root) = scripted(&dir, move |_| answer.clone());
+		write(&root, "ok.txt", "before");
+		let req = RunRequest {
+			keep_remote,
+			return_changed: true,
+			..Default::default()
+		};
+		let (r, evs, job) = run_scripted(&origin, &root, req).await;
+		let taken = origin.take_kept(job);
+		match refused {
+			Some(why) => {
+				let err = format!("{:#}", r.expect_err(what));
+				assert!(
+					err.contains(why) && err.contains("nothing was recorded"),
+					"{what}: {err}"
+				);
+				assert!(taken.is_none(), "{what}: recorded {taken:?}");
+			}
+			None => {
+				r.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+				let (e, rules) = taken.expect("recorded");
+				assert_eq!(
+					(e.id.as_str(), e.holder.as_str()),
+					(good.as_str(), "beta"),
+					"the holder is the executor"
+				);
+				assert_eq!(e.source, [root.to_string_lossy()], "the folder is the job's own");
+				assert_eq!(e.name, "evil[2Jname");
+				assert!(e.kept && !e.local_removed && e.state == "stored", "{e:?}");
+				assert!(rules.return_changed && !rules.no_inputs && rules.outputs.is_empty());
+				assert_eq!(skipped(&evs), ["ok.txt"], "nothing comes back directly: {evs:?}");
+				assert_eq!(read(&root, "ok.txt"), "before");
+			}
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executors_reason_reaches_the_person_without_terminal_escapes() {
+	let home = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(home.path(), |_| {
+		vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Error {
+				reason: format!("\x1b]0;owned\x07boom\n{}", "x".repeat(2000)),
+			},
+		]
+	});
+	let (r, _, _) = run_scripted(&origin, &root, RunRequest::default()).await;
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(!err.chars().any(char::is_control), "{err:?}");
+	assert!(err.starts_with("beta: ]0;ownedboomxxx") && err.len() < 600, "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_link_never_replaces_a_file_changed_during_the_job() {
+	let home = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(home.path(), |root| {
+		// The person edits the file while the job runs.
+		fs::write(root.join("notes.txt"), "edited here").unwrap();
+		vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Artefacts {
+				files: vec![link("notes.txt", "other.txt"), link("same.txt", "other.txt")],
+			},
+			JobMsg::Done,
+		]
+	});
+	write(&root, "notes.txt", "before");
+	write(&root, "same.txt", "unchanged");
+	write(&root, "other.txt", "other");
+	let req = RunRequest {
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert_eq!(skipped(&evs), ["notes.txt"], "{evs:?}");
+	assert_eq!(read(&root, "notes.txt"), "edited here");
+	assert!(fs::symlink_metadata(root.join("notes.txt")).unwrap().is_file());
+	assert!(
+		fs::symlink_metadata(root.join("same.txt")).unwrap().is_symlink(),
+		"an unchanged one is replaced"
+	);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn runner_stages_run_in_order_with_placeholders() {
@@ -962,12 +1152,13 @@ async fn keep_remote_stashes_on_the_executor() {
 			.unwrap();
 		n.origin.take_kept(job).expect("kept entry")
 	};
-	let entry = kept(&evs);
+	let (entry, rules) = kept(&evs);
 	assert_eq!(
 		(entry.holder.as_str(), entry.files, entry.size, entry.name.as_str()),
 		("beta", 1, 5, "out.bin")
 	);
 	assert_eq!(entry.source, [dl.to_string_lossy()]);
+	assert!(entry.kept && rules.no_inputs && rules.return_changed && rules.outputs.is_empty());
 	assert!(!dl.join("out.bin").exists());
 	let item = n.beta.stash_dir().join("alpha").join(&entry.id);
 	assert_eq!(read(&item, "files/out.bin"), "data\n");
@@ -983,7 +1174,7 @@ async fn keep_remote_stashes_on_the_executor() {
 	n.set_group(Some(team(|_| ())));
 	let (r, evs) = n.run(req).await;
 	r.unwrap();
-	let id = kept(&evs).id;
+	let id = kept(&evs).0.id;
 	let meta: serde_json::Value =
 		serde_json::from_str(&read(&n.beta.stash_dir().join("alpha").join(&id), "meta.json")).unwrap();
 	assert_eq!(meta["group"], "team");

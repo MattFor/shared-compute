@@ -1,7 +1,7 @@
-//! Comment-preserving edits of `config.toml` (peers and groups).
+//! Comment-preserving edits of `config.toml` (peers, groups and listeners).
 
-use crate::{GroupConfig, PeerConfig};
-use anyhow::{Context, Result};
+use crate::{GroupConfig, GroupEdit, PeerConfig};
+use anyhow::{Context, Result, bail};
 use sc_proto::PublicKey;
 use std::path::Path;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
@@ -12,10 +12,23 @@ fn read(f: &Path) -> Result<DocumentMut> {
 		.with_context(|| format!("parsing {}", f.display()))
 }
 
+/// Replace `f` through a temporary file and a rename, keeping `f`'s permission bits.
 fn write(f: &Path, doc: &DocumentMut) -> Result<()> {
+	use std::io::Write;
 	let tmp = f.with_extension("toml.tmp");
-	std::fs::write(&tmp, doc.to_string())?;
-	std::fs::rename(&tmp, f)?;
+	let mode = std::fs::metadata(f)
+		.ok()
+		.filter(|_| crate::os::MODES)
+		.map(|m| crate::os::mode_of(&m) & 0o7777);
+	let mut out = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+	// Before any text goes in, so a private config is never readable by others, not even briefly.
+	if let Some(m) = mode {
+		crate::os::set_mode(&tmp, m)?;
+	}
+	out.write_all(doc.to_string().as_bytes())?;
+	out.sync_all()?;
+	drop(out);
+	std::fs::rename(&tmp, f).with_context(|| format!("writing {}", f.display()))?;
 	Ok(())
 }
 
@@ -142,18 +155,148 @@ pub(crate) fn remove_peer(f: &Path, name: &str) -> Result<bool> {
 	Ok(removed)
 }
 
-pub(crate) fn ensure_group(f: &Path, g: &GroupConfig) -> Result<bool> {
-	if load(f)?.group(&g.name).is_some() {
-		return Ok(false);
+/// A limit as a TOML integer.
+fn int(n: u64) -> Result<Item> {
+	Ok(value(i64::try_from(n).context("a limit is too large")?))
+}
+
+/// Set (or, when unset, remove) the group keys that may be left out: `introduced_*`, and limits that are 0.
+fn optional_keys(t: &mut Table, g: &GroupConfig) -> Result<()> {
+	match &g.introduced_allow {
+		Some(v) => t["introduced_allow"] = list(v),
+		None => drop(t.remove("introduced_allow")),
 	}
-	let mut doc = read(f)?;
+	match &g.introduced_send {
+		Some(v) => t["introduced_send"] = list(v),
+		None => drop(t.remove("introduced_send")),
+	}
+	let limits = [
+		("max_jobs", u64::from(g.max_jobs)),
+		("cpus_per_job", u64::from(g.cpus_per_job)),
+		("max_runtime_s", g.max_runtime_s),
+		("files_max_mb", g.files_max_mb),
+		("stash_max_gb", g.stash_max_gb),
+	];
+	for (k, n) in limits {
+		if n == 0 {
+			t.remove(k);
+		} else {
+			t[k] = int(n)?;
+		}
+	}
+	Ok(())
+}
+
+fn group_table(g: &GroupConfig) -> Result<Table> {
 	let mut t = Table::new();
 	t["name"] = value(g.name.as_str());
 	t["allow"] = list(&g.allow);
 	t["send"] = list(&g.send);
 	t["sandbox"] = value(g.sandbox);
 	t["share_sessions"] = value(g.share_sessions);
-	tables(&mut doc, "group")?.push(t);
+	optional_keys(&mut t, g)?;
+	Ok(t)
+}
+
+fn push_group(f: &Path, g: &GroupConfig) -> Result<()> {
+	let mut doc = read(f)?;
+	tables(&mut doc, "group")?.push(group_table(g)?);
+	write(f, &doc)?;
+	load(f).context("the edited config.toml does not load")?;
+	Ok(())
+}
+
+pub(crate) fn ensure_group(f: &Path, g: &GroupConfig) -> Result<bool> {
+	if load(f)?.group(&g.name).is_some() {
+		return Ok(false);
+	}
+	push_group(f, g)?;
+	Ok(true)
+}
+
+pub(crate) fn create_group(f: &Path, g: &GroupConfig) -> Result<()> {
+	if !crate::is_name(&g.name) {
+		bail!("group name {:?} must be lowercase kebab-case", g.name)
+	}
+	if load(f)?.group(&g.name).is_some() {
+		bail!(
+			"group {} exists already: change it with `shared-compute group set {}`",
+			g.name,
+			g.name
+		)
+	}
+	push_group(f, g)
+}
+
+pub(crate) fn set_group(f: &Path, name: &str, e: &GroupEdit) -> Result<(GroupConfig, GroupConfig)> {
+	let before = load(f)?
+		.group(name)
+		.cloned()
+		.with_context(|| format!("no group {name}: `shared-compute group create {name}` makes one"))?;
+	let after = e.apply(&before);
+	let mut doc = read(f)?;
+	let t = doc
+		.get_mut("group")
+		.and_then(Item::as_array_of_tables_mut)
+		.and_then(|a| a.iter_mut().find(|t| named(t, name)))
+		.with_context(|| format!("[[group]] {name} is not a table in config.toml"))?;
+	if let Some(v) = &e.allow {
+		t["allow"] = list(v);
+	}
+	if let Some(v) = &e.send {
+		t["send"] = list(v);
+	}
+	if let Some(v) = e.sandbox {
+		t["sandbox"] = value(v);
+	}
+	if let Some(v) = e.share_sessions {
+		t["share_sessions"] = value(v);
+	}
+	optional_keys(t, &after)?;
+	write(f, &doc)?;
+	let loaded = load(f).context("the edited config.toml does not load")?;
+	Ok((before, loaded.group(name).cloned().unwrap_or(after)))
+}
+
+pub(crate) fn kick(f: &Path, group: &str, peer: &str) -> Result<()> {
+	let cfg = load(f)?;
+	if cfg.group(group).is_none() {
+		bail!("no group {group}: `shared-compute group ls` lists them")
+	}
+	match cfg.peer(peer).map(|p| p.group.as_deref()) {
+		None => bail!(
+			"{peer} is not a peer in this node's config: a node another member introduced goes when that member goes \
+			 (`shared-compute group show {group}` says who introduced it)"
+		),
+		Some(None) => {
+			bail!("{peer} is one of this node's own peers, in no group: `shared-compute peer rm {peer}` removes it")
+		}
+		Some(Some(g)) if g != group => {
+			bail!("{peer} is in group {g}, not {group}: `shared-compute group kick {g} {peer}`")
+		}
+		Some(Some(_)) => {}
+	}
+	remove_peer(f, peer)?;
+	load(f).context("the edited config.toml does not load")?;
+	Ok(())
+}
+
+pub(crate) fn add_listen(f: &Path, addr: &str) -> Result<bool> {
+	let mut doc = read(f)?;
+	let listen = doc
+		.entry("listen")
+		.or_insert(toml_edit::table())
+		.as_table_like_mut()
+		.context("`listen` in config.toml is not a table")?;
+	let tcp = listen
+		.entry("tcp")
+		.or_insert(value(toml_edit::Array::new()))
+		.as_array_mut()
+		.context("`[listen] tcp` in config.toml is not a list")?;
+	if tcp.iter().any(|v| v.as_str() == Some(addr)) {
+		return Ok(false);
+	}
+	tcp.push(addr);
 	write(f, &doc)?;
 	load(f).context("the edited config.toml does not load")?;
 	Ok(true)
@@ -329,5 +472,187 @@ mod tests {
 		)
 		.unwrap();
 		assert!(Config::load(&p).is_err(), "a peer in a missing group");
+	}
+
+	#[test]
+	fn groups_are_created_and_changed_key_by_key() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let hack = GroupConfig {
+			name: "hack".into(),
+			max_jobs: 2,
+			introduced_send: Some(vec![]),
+			..Default::default()
+		};
+		Config::create_group(&p, &hack).unwrap();
+		assert_eq!(Config::load(&p).unwrap().group("hack"), Some(&hack));
+		let again = Config::create_group(&p, &hack).unwrap_err();
+		assert!(format!("{again:#}").contains("group set hack"), "{again:#}");
+		let bad = GroupConfig {
+			name: "Hack".into(),
+			..Default::default()
+		};
+		assert!(Config::create_group(&p, &bad).is_err());
+		let member = |n: &str, allow: Vec<Permission>| PeerConfig {
+			group: Some("hack".into()),
+			allow,
+			send: vec![],
+			..PeerConfig::new(n, Identity::generate(n).public())
+		};
+		Config::upsert_peer(&p, &member("beta", hack.allow.clone())).unwrap();
+		Config::upsert_peer(&p, &member("gamma", vec![Permission::Message])).unwrap();
+		let f = p.config_file();
+		let text = std::fs::read_to_string(&f).unwrap();
+		std::fs::write(&f, format!("# keep me\n{text}")).unwrap();
+
+		let edit = GroupEdit {
+			allow: Some(vec![Permission::Message, Permission::Introduce, Permission::Jobs]),
+			sandbox: Some(false),
+			introduced_send: Some(None),
+			max_jobs: Some(0),
+			stash_max_gb: Some(5),
+			..Default::default()
+		};
+		let (before, after) = Config::set_group(&p, "hack", &edit).unwrap();
+		assert_eq!(before, hack);
+		let want = GroupConfig {
+			allow: vec![Permission::Message, Permission::Introduce, Permission::Jobs],
+			sandbox: false,
+			introduced_send: None,
+			max_jobs: 0,
+			stash_max_gb: 5,
+			..hack.clone()
+		};
+		assert_eq!(after, want);
+		let c = Config::load(&p).unwrap();
+		assert_eq!(c.group("hack"), Some(&want));
+		assert_eq!(
+			c.peer("beta").unwrap().allow,
+			want.allow,
+			"a peer without its own list follows"
+		);
+		assert_eq!(
+			c.peer("gamma").unwrap().allow,
+			[Permission::Message],
+			"a narrower peer stays narrow"
+		);
+		let text = std::fs::read_to_string(&f).unwrap();
+		let table = text.split("[[group]]").nth(1).unwrap().split("[[").next().unwrap();
+		assert!(
+			!table.contains("max_jobs") && !table.contains("introduced_send"),
+			"{table}"
+		);
+		assert!(
+			text.starts_with("# keep me") && text.contains("share_sessions = false"),
+			"untouched keys and comments stay: {text}"
+		);
+		assert!(Config::set_group(&p, "nope", &edit).is_err());
+
+		// Back to the policy, and nothing else moves.
+		let (_, after) = Config::set_group(
+			&p,
+			"hack",
+			&GroupEdit {
+				introduced_allow: Some(Some(vec![Permission::Message, Permission::Jobs])),
+				..Default::default()
+			},
+		)
+		.unwrap();
+		assert_eq!(
+			after.introduced_allow,
+			Some(vec![Permission::Message, Permission::Jobs])
+		);
+		assert_eq!(after.stash_max_gb, 5);
+		let narrowed = GroupConfig {
+			allow: vec![Permission::Message],
+			send: vec![Grant::Jobs],
+			..after.clone()
+		};
+		assert_eq!(
+			narrowed.introduced_rights(&c.policy),
+			(vec![Permission::Message], vec![]),
+			"introduced rights never exceed the group's"
+		);
+	}
+
+	#[test]
+	fn kick_takes_only_a_peer_of_that_group() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		for g in ["hack", "other"] {
+			Config::create_group(
+				&p,
+				&GroupConfig {
+					name: g.into(),
+					..Default::default()
+				},
+			)
+			.unwrap();
+		}
+		let peer = |n: &str, g: Option<&str>| PeerConfig {
+			group: g.map(String::from),
+			..PeerConfig::new(n, Identity::generate(n).public())
+		};
+		Config::upsert_peer(&p, &peer("guest", Some("hack"))).unwrap();
+		Config::upsert_peer(&p, &peer("stranger", Some("other"))).unwrap();
+		Config::upsert_peer(&p, &peer("home", None)).unwrap();
+		for (who, why) in [
+			("stranger", "group kick other"),
+			("home", "peer rm"),
+			("ghost", "introduced"),
+		] {
+			let e = Config::kick(&p, "hack", who).unwrap_err();
+			assert!(format!("{e:#}").contains(why), "{who}: {e:#}");
+		}
+		assert!(Config::kick(&p, "nope", "guest").is_err());
+		assert_eq!(Config::load(&p).unwrap().peers.len(), 3, "nothing removed");
+		Config::kick(&p, "hack", "guest").unwrap();
+		let c = Config::load(&p).unwrap();
+		assert!(c.peer("guest").is_none() && c.group("hack").is_some() && c.peers.len() == 2);
+	}
+
+	#[test]
+	fn listeners_are_added_once() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let f = p.config_file();
+		let text = std::fs::read_to_string(&f).unwrap();
+		assert!(text.contains("tcp = []"), "{text}");
+		std::fs::write(&f, format!("# keep me\n{text}")).unwrap();
+		assert!(Config::add_listen(&p, "0.0.0.0:7810").unwrap());
+		assert!(!Config::add_listen(&p, "0.0.0.0:7810").unwrap());
+		assert!(Config::add_listen(&p, "127.0.0.1:7811").unwrap());
+		let c = Config::load(&p).unwrap();
+		assert_eq!(c.listen.tcp, ["0.0.0.0:7810", "127.0.0.1:7811"]);
+		assert_eq!(c.listen.max_pending, 32);
+		assert!(std::fs::read_to_string(&f).unwrap().starts_with("# keep me"));
+		// A config without a [listen] table gets one.
+		std::fs::write(&f, "name = \"alpha\"\n").unwrap();
+		assert!(Config::add_listen(&p, "0.0.0.0:7810").unwrap());
+		assert_eq!(Config::load(&p).unwrap().listen.tcp, ["0.0.0.0:7810"]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn edits_keep_the_files_mode() {
+		use std::os::unix::fs::PermissionsExt;
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let f = p.config_file();
+		let mode = || std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
+		let id = Identity::generate("beta");
+		for want in [0o600, 0o640] {
+			set_mode(&f, want).unwrap();
+			Config::upsert_peer(&p, &PeerConfig::new("beta", id.legacy_public())).unwrap();
+			assert_eq!(mode(), want, "upsert_peer");
+			assert!(Config::set_peer_key(&p, "beta", &id.public()).unwrap());
+			assert_eq!(mode(), want, "set_peer_key");
+			assert!(Config::remove_peer(&p, "beta").unwrap());
+			assert_eq!(mode(), want, "remove_peer");
+		}
 	}
 }

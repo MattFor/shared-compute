@@ -6,13 +6,15 @@ use crate::run::{self, Job, Kill, KillTx, Launch, Sink, Stop, set_kill, to_event
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, short_command, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
+use sc_config::os;
 use sc_config::{Config, Paths};
 use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
-	Capability, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, Requirement, StashEntry,
-	now_ms, split_list,
+	Capability, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MsgId, Requirement,
+	StashEntry, now_ms, split_list,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,7 +39,7 @@ struct Shared {
 	reachable: Reachable,
 	jobs: Mutex<HashMap<JobId, Entry>>,
 	synced: Mutex<HashSet<(String, String)>>,
-	kept: Mutex<HashMap<JobId, StashEntry>>,
+	kept: Mutex<HashMap<JobId, (StashEntry, KeptRules)>>,
 }
 
 struct Entry {
@@ -165,8 +167,9 @@ impl Origin {
 	}
 
 	/// The stashed item a `keep_remote` job left on its executor (taken once, after `run` returned), so the daemon
-	/// can record it and answer `ApiResponse::Kept`. `source` is the folder the files would have gone to.
-	pub fn take_kept(&self, job: JobId) -> Option<StashEntry> {
+	/// can record it and answer `ApiResponse::Kept`: the entry, with `holder` the executor and `source` the folder
+	/// the files would have gone to, and what the job asked to have brought back.
+	pub fn take_kept(&self, job: JobId) -> Option<(StashEntry, KeptRules)> {
 		lock(&self.s.kept).remove(&job)
 	}
 }
@@ -467,6 +470,7 @@ impl Shared {
 			ctx.root.clone()
 		};
 		let globs = outputs_globs(&spec.outputs)?;
+		let rules = KeptRules::of(spec);
 		let mut hashes: Option<HashCache> = None;
 		let mut inc = Incoming::default();
 		let mut accepted = false;
@@ -491,7 +495,7 @@ impl Shared {
 				}
 			};
 			match msg {
-				JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(reason)),
+				JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(said(&reason))),
 				JobMsg::Accepted { .. } => {
 					accepted = true;
 					self.update(ctx.job, |e| e.summary.state = "syncing".into());
@@ -535,13 +539,23 @@ impl Shared {
 					for mut e in files {
 						let path = e.path.clone();
 						let was = by_path.get(path.as_str()).copied();
-						match artefact_ok(&e, spec, &globs, was) {
+						let verdict = if spec.keep_remote {
+							Err("this job keeps its results there (--keep-remote)".into())
+						} else {
+							artefact_ok(&e, &rules, &globs, was)
+						};
+						match verdict {
 							Err(why) => {
 								let _ = ev(JobEvent::Skipped { path, reason: why }).await;
 							}
 							Ok(asked) => match &e.link {
 								Some(t) => {
-									let r = write_link(&target, &e.path, t);
+									let cache = hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
+									let r = if changed_locally(&target, was, cache) {
+										Err(anyhow!("changed here during the job"))
+									} else {
+										write_link(&target, &e.path, t)
+									};
 									let _ = ev(match r {
 										Ok(()) => JobEvent::Artefact { path, size: 0 },
 										Err(err) => JobEvent::Skipped {
@@ -602,15 +616,23 @@ impl Shared {
 					};
 					let _ = ev(event).await;
 				}
-				JobMsg::Kept { mut entry } => {
-					entry.source = vec![target.to_string_lossy().into_owned()];
-					lock(&self.kept).insert(ctx.job, entry);
+				JobMsg::Kept { entry } => {
+					if !spec.keep_remote {
+						bail!(
+							"{node} kept the results there, but this job did not ask for --keep-remote: nothing was recorded"
+						)
+					}
+					let mut kept = lock(&self.kept);
+					if kept.remove(&ctx.job).is_some() {
+						bail!("{node} kept the results twice: nothing was recorded")
+					}
+					kept.insert(ctx.job, (kept_entry(node, entry, &target)?, rules.clone()));
 				}
 				JobMsg::Done => {
 					lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 					return Ok(Outcome::Done);
 				}
-				JobMsg::Error { reason } => bail!("{node}: {reason}"),
+				JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
 				other => tracing::debug!("ignoring {other:?} from {node}"),
 			}
 		}
@@ -638,7 +660,7 @@ fn no_node(cands: &[Candidate]) -> anyhow::Error {
 /// regular files. `Ok(true)` when `outputs` asked for it by name.
 fn artefact_ok(
 	e: &FileEntry,
-	spec: &JobSpec,
+	rules: &KeptRules,
 	globs: &globset::GlobSet,
 	was: Option<&FileEntry>,
 ) -> Result<bool, String> {
@@ -646,32 +668,150 @@ fn artefact_ok(
 	if let Some(t) = &e.link {
 		fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
 	}
-	if globs.is_match(&e.path) {
+	returned(&e.path, e.link.is_some(), globs.is_match(&e.path), was.is_some(), rules)
+}
+
+/// The artefact rules (DESIGN.md, Artefacts) for a checked path: `asked` when an `outputs` glob matches it, `known`
+/// when the origin has that file already. `Ok(true)` when `outputs` asked for it.
+fn returned(path: &str, link: bool, asked: bool, known: bool, rules: &KeptRules) -> Result<bool, String> {
+	if asked {
 		return Ok(true);
 	}
-	let hidden = e.path.split('/').any(|c| c.starts_with('.'));
-	if spec.no_inputs {
-		if !spec.outputs.is_empty() {
+	let hidden = path.split('/').any(|c| c.starts_with('.'));
+	if rules.no_inputs {
+		if !rules.outputs.is_empty() {
 			return Err("not asked for".into());
 		}
-		if hidden || e.path.contains('/') || e.link.is_some() {
+		if hidden || path.contains('/') || link {
 			return Err("only top-level files come back without --out".into());
 		}
-		if cfg!(windows) && windows_runs(&e.path) {
+		if cfg!(windows) && windows_runs(path) {
 			return Err("a file Windows would run comes back only with --out".into());
 		}
 		return Ok(false);
 	}
-	if !spec.return_changed {
+	if !rules.return_changed {
 		return Err("not asked for".into());
 	}
 	if hidden {
 		return Err("a hidden path comes back only with --out".into());
 	}
-	if was.is_none() {
+	if !known {
 		return Err("a new file comes back only with --out".into());
 	}
 	Ok(false)
+}
+
+/// What a job asked to have brought back. The origin records it with a job's kept results (`keep_remote`), so that
+/// `stash get` applies the same artefact rules to them as to files that come back directly (DESIGN.md, Kept
+/// results).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptRules {
+	/// The job's `outputs` globs.
+	pub outputs: Vec<String>,
+	/// Changed files come back (`return_changed`).
+	pub return_changed: bool,
+	/// The job had no inputs: its folder held nothing of the origin's.
+	pub no_inputs: bool,
+}
+
+impl KeptRules {
+	fn of(spec: &JobSpec) -> Self {
+		Self {
+			outputs: spec.outputs.clone(),
+			return_changed: spec.return_changed,
+			no_inputs: spec.no_inputs,
+		}
+	}
+
+	/// The `outputs` globs, for [`KeptRules::check`].
+	pub fn globs(&self) -> Result<globset::GlobSet> {
+		outputs_globs(&self.outputs)
+	}
+
+	/// Whether kept file `e` may land at `root`/`e.path`, judged against the tree as it is now (the manifest the job
+	/// started from is gone). Never through a symlinked folder, never a folder entry. When `own` (`root` is the
+	/// job's folder or overlaps it), the artefact rules: without a match in `outputs` a file or link must be at that
+	/// path already and the path must not be hidden, or it is a top-level file of a no-inputs job. Elsewhere only a
+	/// hidden path needs a match. Returns the entry with only the executable bits it may keep: unless `outputs`
+	/// asked for it, those of the local file at that path.
+	pub fn check(&self, globs: &globset::GlobSet, root: &Path, e: &FileEntry, own: bool) -> Result<FileEntry, String> {
+		if e.path.ends_with('/') {
+			return Err("a folder never comes back on its own".into());
+		}
+		fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
+		if let Some(t) = &e.link {
+			fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
+		}
+		let here = local_at(root, &e.path)?;
+		let matched = globs.is_match(&e.path);
+		let asked = if own {
+			let known = here.as_ref().is_some_and(|m| !m.is_dir());
+			returned(&e.path, e.link.is_some(), matched, known, self)?
+		} else if !matched && e.path.split('/').any(|c| c.starts_with('.')) {
+			return Err("a hidden path comes back only with --out".into());
+		} else {
+			matched
+		};
+		let mut e = e.clone();
+		if !asked {
+			let keep = here
+				.filter(|m| m.is_file() && !(own && self.no_inputs))
+				.map_or(0, |m| os::mode_of(&m) & 0o111);
+			e.mode &= !0o111 | keep;
+		}
+		Ok(e)
+	}
+}
+
+/// What the origin has at `rel` under `root` now: `None` when nothing is there (or a folder on the way is missing),
+/// an error when a folder on the way is a symlink or a file.
+fn local_at(root: &Path, rel: &str) -> Result<Option<fs::Metadata>, String> {
+	let parts: Vec<&str> = rel.split('/').collect();
+	let (last, parents) = parts.split_last().ok_or("empty path")?;
+	let mut p = root.to_path_buf();
+	for c in parents {
+		p.push(c);
+		match fs::symlink_metadata(&p) {
+			Ok(m) if m.is_dir() && !os::is_link(&m) => {}
+			Ok(_) => return Err("a folder on its way is a symlink or a file here".into()),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(e) => return Err(e.to_string()),
+		}
+	}
+	Ok(fs::symlink_metadata(p.join(last)).ok())
+}
+
+/// An executor's reason as it may be shown here: no control characters (no terminal escapes), at most 500.
+fn said(reason: &str) -> String {
+	reason.chars().filter(|c| !c.is_control()).take(500).collect()
+}
+
+/// The record of a job's kept results, from the executor's `Kept` answer. Only the item's id and its size come from
+/// the executor: the holder is the executor itself, the folder is the job's own, and the name is cleaned.
+fn kept_entry(node: &str, claim: StashEntry, folder: &Path) -> Result<StashEntry> {
+	let id: MsgId = claim
+		.id
+		.parse()
+		.map_err(|_| anyhow!("{node} kept the results under a bad item id: nothing was recorded"))?;
+	let name: String = claim.name.chars().filter(|c| !c.is_control()).take(100).collect();
+	Ok(StashEntry {
+		id: id.to_string(),
+		name: if name.trim().is_empty() {
+			"job results".into()
+		} else {
+			name
+		},
+		source: vec![folder.to_string_lossy().into_owned()],
+		holder: node.into(),
+		size: claim.size,
+		files: claim.files,
+		created_ms: now_ms(),
+		local_removed: false,
+		state: "stored".into(),
+		kept: true,
+	})
 }
 
 /// Whether Windows runs or opens `name` as code by its extension; `cmd` even runs such a file from the current
@@ -747,8 +887,9 @@ mod tests {
 			..Default::default()
 		};
 		let none = globset::GlobSet::empty();
-		assert_eq!(artefact_ok(&file("out.txt"), &spec, &none, None), Ok(false));
-		let exe = artefact_ok(&file("git.exe"), &spec, &none, None);
+		let rules = KeptRules::of(&spec);
+		assert_eq!(artefact_ok(&file("out.txt"), &rules, &none, None), Ok(false));
+		let exe = artefact_ok(&file("git.exe"), &rules, &none, None);
 		assert_eq!(exe.is_err(), cfg!(windows), "{exe:?}");
 		let asked = JobSpec {
 			outputs: vec!["git.exe".into()],
@@ -756,7 +897,7 @@ mod tests {
 		};
 		let globs = outputs_globs(&asked.outputs).unwrap();
 		assert_eq!(
-			artefact_ok(&file("git.exe"), &asked, &globs, None),
+			artefact_ok(&file("git.exe"), &KeptRules::of(&asked), &globs, None),
 			Ok(true),
 			"--out names it"
 		);

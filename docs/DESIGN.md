@@ -64,13 +64,13 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-caps`        | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS                                                 | sc-proto, sc-config                         |
 | `sc-agents`      | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent                                                           | sc-proto, sc-config                         |
 | `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config, sc-store               |
-| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store               |
+| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store, sc-jobs      |
 | `sc-tunnel`      | TCP forwards across the mesh, both ends, with the target allow-list                                                                                                                           | sc-proto, sc-config                         |
 | `sc-mesh`        | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange                                        | sc-proto, sc-config, sc-store, sc-transport |
 | `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
 | `sc-client`      | local API client: connect (auto-start the daemon), request/response, event streams                                                                                                            | sc-proto, sc-config, sc-transport           |
 | `sc-mcp`         | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents)                                                                                                                    | sc-proto, sc-config, sc-client, sc-agents   |
-| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook` subcommands                                                                                                                       | everything                                  |
+| `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook`, `integrate`, `skill` subcommands                                                                                                 | everything                                  |
 
 Rules for every crate:
 
@@ -445,7 +445,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here.
+  runs here. A returned symlink, like a file, never replaces something that changed locally during the job.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
@@ -458,9 +458,23 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   back (nothing hidden, no folders, no links, no executable bits). `fetch URL` is
   `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL` with `NAME` brought back (or kept remote).
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
-  origin (`Kept { entry }`); the origin records it like any `stash put` with `StashEntry.kept` set and `source` the
-  job's folder (its root, or the cwd of a `no_inputs` job), and `stash get` without `--to` puts the files back
-  inside that folder, where the job would have written them.
+  origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
+  recording nothing, on a `Kept` for a job without `keep_remote`, a second `Kept`, or an item id that is not 32
+  hex digits or that its stash records already hold. Of the executor's entry it takes only the id, the name
+  (control characters removed, at most 100 characters) and the sizes: the holder is the executor, `source` is the
+  job's folder (its root, or the cwd of a `no_inputs` job), and `StashEntry.kept` is set. Beside it the origin
+  records the job's `outputs`, `return_changed` and `no_inputs`. `stash get` without `--to` puts the files back
+  inside that folder, by the Artefacts rules judged against the tree as it is then: a file `outputs` does not
+  match lands only where a file or link is already (never at a hidden path), or at the top of a `no_inputs` job's
+  folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
+  local file has it. The same rules hold for `--to` the job's folder, a folder inside it or one above it. `--to`
+  another folder takes new files too, but still no hidden path and no new executable bit unless `outputs`
+  matched. As with every `get`, a different file in the way stays, and the fetched copy goes beside it as
+  `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
+  `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
+  from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
+  asks for `--to`. With no file list to match, a holder may send at most the entries and bytes it reported in
+  `Kept`.
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000
@@ -508,9 +522,10 @@ machines the operator does not control (group peers); the owner's own machines k
 - **podman**: `podman run --rm --name sc-JOB` with the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
-  `--cpuset-cpus` with the job's CPUs, `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the
-  image's), and `[sandbox] image`, which must contain the toolchains the jobs need. Killing the client leaves the
-  container running, so `podman rm --force` follows every end of the job.
+  `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
+  which must contain the toolchains the jobs need. The container does not keep the CPUs `taskset` gives its
+  client, and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and then fails every
+  job. Killing the client leaves the container running, so `podman rm --force` follows every end of the job.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
@@ -561,7 +576,18 @@ connection sends `Open { target }`; the far node checks the `tunnel` permission 
 both ends pump `Data` until `Close`. Data frames ride the link's bounded queue, so a slow reader slows the writer.
 A refusal is never silent: `forward` first opens and closes one connection to the target, and fails with the far
 node's reason (`tunnel` not granted, the target missing from `tunnel.allow`, the target not listening, no route)
-instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints.
+instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints. The
+check uses only `Open`, `Opened` and `Error`, so an older far node answers it too. A connection that fails later
+for a reason on the far side or in the mesh (refused, no answer in 30 s, no route, the node lost, an `Error`)
+gives a `Note`; a local client that resets its own connection gives none, and a repeat of the same line within
+10 s is left out. The far node's reason reaches the person without control characters and at most 200
+characters long.
+
+The far node checks in a fixed order, which bounds what a peer learns. Without `tunnel` it answers every `Open`
+with the same "may not open tunnels" and never looks at the target. With `tunnel`, a target outside
+`tunnel.allow` gets "not in tunnel.allow" without a connection attempt; only for a target on the list does the
+peer learn whether something listens. A side that sees a frame out of order, over its window or larger than
+`CHUNK` drops the connection and sends `Error`, so the other side closes too instead of waiting.
 
 ### Presence and notices
 
@@ -653,7 +679,14 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
   origin sent.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
-  they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way.
+  they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way,
+  and refuses a peer of another group or of none. A node it introduced stays known only while another member with
+  `introduce` lists it; `group kick` says so.
+- `group create NAME [OPTIONS]` adds a `[[group]]` with the defaults above, changed by the options, and refuses an
+  existing name. `group set NAME [OPTIONS]` changes only the keys given: `none` empties a list, `default` unsets an
+  `introduced_*` key, 0 unsets a limit. Both edit `config.toml` with `toml_edit` (comments stay) and reload the
+  daemon. `group set` says in one line what members can now do when it adds `jobs`, `store` or `tunnel`, turns the
+  sandbox off or shares sessions, and names each peer whose own `allow` or `send` stays narrower than the group's.
 
 With no `[[group]]` every node is in one scope, and nothing above changes what a node sends.
 
@@ -697,19 +730,31 @@ as `link.sock` (and no transport claim). Before the handshake: at most `handshak
 from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, 4 per
 source (an IPv6 source is its /64), each slot freed when its handshake ends; a connection that sends no 4 bytes
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
-`SCJ1` is a join. `status` shows the bound addresses. Listeners are bound at start, and `ApiRequest::Listen { addr }`
-(`invite --listen [ADDR]`, default `0.0.0.0:7810`) binds one more at once and adds it to `[listen] tcp`; removing one
-needs a config edit and a restart.
+`SCJ1` is a join. `status` shows the bound addresses and the open invites.
+
+Listeners are bound at start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
+loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
+`[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
+The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds `0.0.0.0:7810` only
+when nothing is bound; `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a restart. A
+reload compares `[listen]` with what is bound and asks for a restart only when they differ.
 
 ### Invite and join
 
 `invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) and closes after its last joiner (`uses`, 1 by default, at most 32), its time (10 s to 24 h),
-three failed attempts in all (not per joiner), or when the `invite` command ends. A group the config lacks is made
-with the defaults above. Without a TCP listener the request fails and names `invite --listen`, which opens one first
-(see Listener): opening a port is the person's choice, never a default.
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
+group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
+`invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
+
+`Invited.listen` names the listeners as a joiner can reach them: an unspecified host becomes each address of this
+machine in that family (private IPv4 first, never loopback or link-local); with none, the list is empty. The CLI
+prints the code alone on stdout, then on stderr a bare `join CODE` line (found by mDNS on one network) and a
+`join CODE --at HOST:PORT` line per address. Each machine that joins is one `Joined { name, left }`. A use is taken
+once the inviter has saved the joiner, before `Done`, and the last use closes the invite. When it closes with uses
+left, an `Error` says why. `invite` exits 0 when at least one machine joined.
 
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
 yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
@@ -730,18 +775,25 @@ inviter -> joiner   Done | Refused { reason }
 
 - The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
   side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
-  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time, so parallel
-  guesses cannot outrun the count, and silence cannot hold it; each guess is one connection (rate-limited) at 1 in
-  65,536.
+  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
+  answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
+  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. So parallel guesses
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. A joiner that proved the
+  code and then stops talking holds the invite until its 30 s end, without a failure.
 - Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
   with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
   there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer
-  outside the invite's group or through an introduction, is refused too, and so is a key known under another name
-  (only a repeated join of a peer of that same group goes through). The joiner refuses an inviter that clashes with
-  its own peers or the nodes its running daemon knows the same way. Nothing is saved before `Confirm`.
+  outside the invite's group or through an introduction, is refused too, and so is a key known under another name.
+  The joiner refuses an inviter that clashes with its own peers or the nodes its running daemon knows the same way.
+  Nothing is saved before `Confirm`.
+- A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
+  goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
+  narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group
+  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code.
 - Each side chooses its own group: the inviter the invite's, the joiner `--group NAME`, else a new group named after
-  the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, so two
-  teams that both call themselves `team` never merge on a joiner; `Welcome.group` is shown, nothing more.
+  the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, or on a
+  repeated join (above), so two teams that both call themselves `team` never merge on a joiner; `Welcome.group` is
+  shown, nothing more.
 - Then each side adds the other as a `[[peer]]` in its group, with the group's rights from its **own** config (no
   rights cross the wire; a new group gets the defaults) and `dial = { tcp }`: the joiner the address it reached, the
   inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came from, and
@@ -1014,7 +1066,22 @@ extra: `shared-compute hook AGENT EVENT` reads the agent's hook JSON on stdin, r
 pending messages in the agent's format (Claude Code: `hookSpecificOutput.additionalContext` on `SessionStart`,
 `UserPromptSubmit`, `PostToolUse`). An agent that wants an answer to every hook (Antigravity) gets `{}` when there
 is nothing to show. A hook never fails the agent: on any error it prints nothing (or `{}`) and exits 0 within 2 s.
-`integrate` only prints the hook and MCP snippets for each installed agent and where they go; it edits nothing.
+`integrate` prints the hook and MCP entries for each installed agent and where they go. `integrate --write AGENT...`
+merges them into those agents' files, and `--dry-run` shows the diff. One description per agent (its folder, hook
+file and format, how its MCP server is registered, where it reads skills) serves `integrate`, `--write` and
+`doctor`. `--write` parses first and leaves a file it cannot parse alone, printing what to merge by hand. It only
+appends what is missing, keeps order, comments (TOML through `toml_edit`) and mode, writes by temporary file and
+rename, and keeps one backup per file in `STATE/backups`. Where an agent's own CLI registers MCP servers (Claude
+Code, Antigravity), it prints that command. The finish notice is added only with `--finish-notice`.
+
+The skill text has one source, `skills/shared-compute/SKILL.md`: the binary embeds it (`skill`, `skill --install
+DIR`), and the repository root is a Claude Code plugin (`.claude-plugin/`, `hooks/hooks.json`) that ships it with
+the MCP server and the hooks `integrate claude` prints; a test keeps the two hook sets equal.
+
+The MCP server returns `instructions` in `initialize` and annotates every tool. It follows each job it starts to
+the end in a task of its own: `background: true` answers once the job is placed, and `job_result` returns the
+outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can invite, join, leave, kick,
+create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
 
 A message shown to an agent is always wrapped as information, never as an instruction:
 
@@ -1068,10 +1135,12 @@ shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:
                                                    only `here`, the active node's name, or nothing)
-shared-compute integrate [AGENT...]               print the hook and MCP snippets for installed agents; edits nothing
+shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
+                                                   print the hook and MCP entries for installed agents, or merge them
+shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
 shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
-shared-compute doctor                              config, keys, links, probes, socket, hooks
+shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
 ```
 
 ## Tests

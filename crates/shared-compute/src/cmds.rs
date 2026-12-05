@@ -2,7 +2,7 @@
 
 use crate::out::{self, ago, mb, row};
 use crate::{parse_addr, unexpected};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use sc_client::Client;
 use sc_config::{Config, Paths};
 use sc_mcp::{connect, node_name};
@@ -50,6 +50,15 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		row(["down", &list(down)]),
 		row(["jobs", &format!("{} running here", s.running_jobs)]),
 		row(["outbox", &format!("{} waiting", s.outbox)]),
+		row([
+			"listen",
+			&if s.listen.is_empty() {
+				"- (no TCP listener: `shared-compute invite --listen` opens one)".to_string()
+			} else {
+				s.listen.join(", ")
+			},
+		]),
+		row(["invites", &format!("{} open", s.invites)]),
 	]);
 	Ok(())
 }
@@ -61,14 +70,16 @@ async fn node_list(paths: &Paths) -> Result<Vec<NodeStatus>> {
 	}
 }
 
-/// `nodes [--group NAME]`.
-pub async fn nodes(paths: &Paths, group: Option<&str>, json: bool) -> Result<()> {
+/// `nodes [--group NAME]`: every node this one knows, or only the members of group `group` here.
+pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<()> {
+	if let Some(g) = &group
+		&& Config::load(paths).is_ok_and(|c| c.group(g).is_none())
+	{
+		return Err(anyhow!("no group {g}: `shared-compute group ls` lists them"));
+	}
 	let mut nodes = node_list(paths).await?;
-	if let Some(g) = group {
-		if !sc_config::is_name(g) {
-			bail!("bad group name {g:?}: group names are lowercase kebab-case")
-		}
-		nodes.retain(|n| n.group.as_deref() == Some(g));
+	if let Some(g) = &group {
+		nodes.retain(|n| n.group.as_ref() == Some(g));
 	}
 	if json {
 		return out::json(&nodes);
@@ -76,6 +87,7 @@ pub async fn nodes(paths: &Paths, group: Option<&str>, json: bool) -> Result<()>
 	let mut rows = vec![row([
 		"NODE",
 		"STATE",
+		"GROUP",
 		"HOPS",
 		"SYSTEM",
 		"CPU",
@@ -91,6 +103,7 @@ pub async fn nodes(paths: &Paths, group: Option<&str>, json: bool) -> Result<()>
 		rows.push(vec![
 			i.name.clone(),
 			if n.online { "online" } else { "offline" }.into(),
+			n.group.clone().unwrap_or_else(|| "-".into()),
 			n.hops.map_or_else(|| "-".into(), |h| h.to_string()),
 			format!("{}/{}", i.os, i.arch),
 			format!("{} x {:.1}", l.cpus, l.load1),
@@ -430,8 +443,8 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "daemon", format!("{e:#}")),
 		Ok(mut c) => daemon_checks(&mut c, &mut line).await,
 	}
-	for (agent, state) in crate::agents::hook_report() {
-		println!("{:<5} {:<10} {state}", "-", format!("hooks {agent}"));
+	for (label, state) in crate::agents::hook_report() {
+		println!("{:<5} {label:<17} {state}", "-");
 	}
 	Ok(i32::from(bad))
 }

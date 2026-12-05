@@ -129,7 +129,13 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Err(e) => error(format!("{e:#}")),
 			},
 		},
-		ApiRequest::Groups | ApiRequest::Listen { .. } => todo_group(),
+		ApiRequest::Groups => ApiResponse::Groups {
+			groups: crate::team::groups(node),
+		},
+		ApiRequest::Listen { addr } => match crate::team::listen(node, &addr).await {
+			Ok(_) => ApiResponse::Ok,
+			Err(e) => error(format!("{e:#}")),
+		},
 		ApiRequest::Push { node: to, paths } => return push(node, to, paths, w).await,
 		ApiRequest::Inbox { session, ack, wait_s } => return inbox(node, session, ack, wait_s, r, w).await,
 		ApiRequest::Register { session } => match node.register(session) {
@@ -192,7 +198,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			let (tx, rx) = mpsc::channel(64);
 			let task = tokio::spawn(async move { stash.get(&id, to, delete_remote, tx).await });
 			drain(rx, w).await?;
-			if let Ok(Ok(())) = task.await {
+			if let Ok(Ok(left)) = task.await {
+				for message in left {
+					send(w, &ApiResponse::Note { message }).await?;
+				}
 				send(w, &ApiResponse::Ok).await?;
 			}
 			ApiResponse::End
@@ -240,49 +249,58 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
-		ApiRequest::Invite { uses, .. } if uses != 1 => todo_group(),
-		ApiRequest::Invite { group, ttl_s, .. } => return invite(node, group, ttl_s, r, w).await,
+		ApiRequest::Invite { group, ttl_s, uses } => return invite(node, group, ttl_s, uses, r, w).await,
 	};
 	send(w, &answer).await
 }
 
-/// Placeholder for the team requests of DESIGN.md that are not built yet.
-fn todo_group() -> ApiResponse {
-	error("not implemented yet")
-}
-
-/// `Invite`: the code at once, then who joined (or why nobody did), then `End`. The invite lasts as long as the
-/// client stays connected, up to its time.
+/// `Invite`: the code at once, then one `Joined` per joiner, then why it closed when uses were left, then `End`.
+/// The invite lasts as long as the client stays connected, up to its time.
 async fn invite(
 	node: &Arc<Node>,
 	group: String,
 	ttl_s: u64,
+	uses: u32,
 	r: &mut Reader,
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
-	let (slot, code, outcome) = match crate::team::open(node, &group) {
+	use crate::team::{self, Event};
+	let (slot, code, mut events) = match team::open(node, &group, uses) {
 		Ok(x) => x,
 		Err(e) => return send(w, &error(format!("{e:#}"))).await,
 	};
-	let listen = node.listen.iter().map(ToString::to_string).collect();
+	let listen = team::reachable_at(&node.listening());
 	if let Err(e) = send(w, &ApiResponse::Invited { code, listen }).await {
-		crate::team::withdraw(node, slot, "the client went away");
+		team::withdraw(node, slot, "the client went away");
 		return Err(e);
 	}
-	let answer = tokio::select! {
-		o = outcome => match o {
-			Ok(Ok(name)) => ApiResponse::Joined { name, left: 0 },
-			Ok(Err(why)) => error(why),
-			Err(_) => error("the invite closed"),
-		},
-		() = tokio::time::sleep(crate::team::ttl(ttl_s)) => error("the invite expired"),
-		() = closed(r) => {
-			crate::team::withdraw(node, slot, "the client went away");
-			return Ok(());
+	let deadline = tokio::time::Instant::now() + team::ttl(ttl_s);
+	let why = loop {
+		tokio::select! {
+			ev = events.recv() => match ev {
+				Some(Event::Joined { name, left }) => {
+					if let Err(e) = send(w, &ApiResponse::Joined { name, left }).await {
+						team::withdraw(node, slot, "the client went away");
+						return Err(e);
+					}
+					if left == 0 {
+						break None;
+					}
+				}
+				Some(Event::Closed(why)) => break Some(why),
+				None => break Some("the invite closed".to_string()),
+			},
+			() = tokio::time::sleep_until(deadline) => break Some("the invite expired".to_string()),
+			() = closed(r) => {
+				team::withdraw(node, slot, "the client went away");
+				return Ok(());
+			}
 		}
 	};
-	crate::team::withdraw(node, slot, "the invite ended");
-	send(w, &answer).await?;
+	team::withdraw(node, slot, "the invite ended");
+	if let Some(why) = why {
+		send(w, &error(why)).await?;
+	}
 	send(w, &ApiResponse::End).await
 }
 
@@ -532,27 +550,63 @@ async fn forward(
 	let Some(listen) = listen.or_else(|| target.rsplit_once(':').map(|(_, port)| format!("127.0.0.1:{port}"))) else {
 		return send(w, &error("the target must be host:port")).await;
 	};
+	if !node.mesh.nodes().iter().any(|n| n.info.name == far) {
+		let e = format!("no node named {far}: 'shared-compute nodes' lists the nodes this one knows");
+		return send(w, &error(e)).await;
+	}
+	if !node.mesh.reachable(&far) {
+		let e = format!("no route to {far} now: 'shared-compute status' shows this node's links");
+		return send(w, &error(e)).await;
+	}
+	// Nothing listens here until the far node has connected to the target once.
+	if let Err(e) = node.tunnels.probe(&far, &target).await {
+		let e = format!(
+			"{e:#}. Nothing listens on {listen}. On {far}, the peer entry for {} needs 'tunnel', [tunnel] allow \
+			 needs {target}, and something must listen there",
+			node.me
+		);
+		return send(w, &error(e)).await;
+	}
 	let listener = match tokio::net::TcpListener::bind(&listen).await {
 		Ok(l) => l,
 		Err(e) => return send(w, &error(format!("listening on {listen}: {e}"))).await,
 	};
 	send(w, &ApiResponse::Ok).await?;
 	let (stop, stop_rx) = oneshot::channel();
-	let serve = node.tunnels.serve(listener, far, target, stop_rx);
+	let (notes, mut notes_rx) = mpsc::channel(16);
+	let serve = node.tunnels.serve(listener, far, target, stop_rx, notes);
 	tokio::pin!(serve);
-	tokio::select! {
-		res = &mut serve => {
-			if let Err(e) = res {
-				send(w, &error(format!("{e:#}"))).await?;
+	let closed = closed(r);
+	tokio::pin!(closed);
+	// The same line again within NOTE_REPEAT is left out: a client retrying in a loop would flood the person.
+	let mut last: Option<(String, Instant)> = None;
+	loop {
+		tokio::select! {
+			res = &mut serve => {
+				if let Err(e) = res {
+					send(w, &error(format!("{e:#}"))).await?;
+				}
+				return Ok(());
 			}
-		}
-		_ = closed(r) => {
-			let _ = stop.send(());
-			let _ = serve.await;
+			Some(message) = notes_rx.recv() => {
+				if last.as_ref().is_some_and(|(m, at)| *m == message && at.elapsed() < NOTE_REPEAT) {
+					continue;
+				}
+				last = Some((message.clone(), Instant::now()));
+				if send(w, &ApiResponse::Note { message }).await.is_err() {
+					break;
+				}
+			}
+			_ = &mut closed => break,
 		}
 	}
+	let _ = stop.send(());
+	let _ = serve.await;
 	Ok(())
 }
+
+/// How long `forward` leaves out a note that repeats the one before.
+const NOTE_REPEAT: Duration = Duration::from_secs(10);
 
 async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	let (tx, mut rx) = mpsc::channel(256);
@@ -593,17 +647,21 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	let Some(job) = job else {
 		return send(w, &ApiResponse::End).await;
 	};
-	if let Some(mut entry) = node.origin.take_kept(job) {
-		if entry.source.is_empty() {
-			entry.source = vec![req.root.clone()];
-		}
-		if let Err(e) = node.stash.record(entry.clone()) {
-			tracing::warn!("could not record kept results of job {}: {e:#}", job.short());
-		}
-		send(w, &ApiResponse::Job(JobEvent::Kept { entry })).await?;
+	let mut unrecorded = false;
+	if let Some((entry, rules)) = node.origin.take_kept(job) {
+		let ev = match node.stash.record(entry.clone(), rules) {
+			Ok(()) => JobEvent::Kept { entry },
+			Err(e) => {
+				unrecorded = true;
+				JobEvent::Failed {
+					reason: format!("{e:#}"),
+				}
+			}
+		};
+		send(w, &ApiResponse::Job(ev)).await?;
 	}
 	let state = match &result {
-		Ok(Ok(())) => "exited",
+		Ok(Ok(())) if !unrecorded => "exited",
 		Ok(Err(e)) if format!("{e:#}").contains("cancelled") => "cancelled",
 		_ => "failed",
 	};

@@ -903,27 +903,34 @@ fn stash_push_and_forward() {
 		"pushed"
 	);
 
-	// Forward from d to an echo server through b's allow-list; a target not on it gets nothing.
-	let forward = |target: &str| {
-		let port = free_port();
-		let listen = format!("127.0.0.1:{port}");
-		let child = d.command(&["forward", "b", target, "--listen", &listen], false).spawn();
-		let bg = Bg(child.unwrap());
-		let mut s = None;
-		until("the forward to listen", || {
-			s = std::net::TcpStream::connect(&listen).ok();
-			s.is_some()
-		});
-		let mut s = s.unwrap();
-		s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-		s.write_all(b"ping").unwrap();
-		let mut buf = [0u8; 4];
-		let n = s.read(&mut buf).unwrap_or(0);
-		drop(bg);
-		buf[..n].to_vec()
-	};
-	assert_eq!(forward(&echo), b"ping");
-	assert_eq!(forward(&other), b"", "a target outside tunnel.allow answered");
+	// Forward from d to an echo server through b's allow-list.
+	let port = free_port();
+	let listen = format!("127.0.0.1:{port}");
+	let child = d.command(&["forward", "b", &echo, "--listen", &listen], false).spawn();
+	let bg = Bg(child.unwrap());
+	let mut s = None;
+	until("the forward to listen", || {
+		s = std::net::TcpStream::connect(&listen).ok();
+		s.is_some()
+	});
+	let mut s = s.unwrap();
+	s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+	s.write_all(b"ping").unwrap();
+	let mut buf = [0u8; 4];
+	let n = s.read(&mut buf).unwrap_or(0);
+	drop(bg);
+	assert_eq!(&buf[..n], b"ping");
+
+	// A target not on the list fails at once with b's reason, and nothing listens.
+	let listen = format!("127.0.0.1:{}", free_port());
+	let o = d.sc(&["forward", "b", &other, "--listen", &listen]);
+	assert_ne!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert!(
+		o.stderr.contains(&format!("b refused: {other} is not in tunnel.allow")),
+		"{}",
+		o.stderr
+	);
+	assert!(std::net::TcpStream::connect(&listen).is_err(), "it listened anyway");
 }
 
 #[test]
@@ -1290,4 +1297,179 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	e.ok(&["group", "leave", "a"]);
 	assert!(!e.ok(&["peer", "ls"]).stdout.contains("a "));
 	until("a to lose its link to e", || !a.links().contains(&"e".to_string()));
+}
+
+/// Daemons started for these nodes outside a `Mesh`, stopped when the test ends, passed or not.
+struct Stopping<'a>(Vec<&'a Node>);
+
+impl Drop for Stopping<'_> {
+	fn drop(&mut self) {
+		for n in &self.0 {
+			if std::thread::panicking() {
+				let log = std::fs::read_to_string(n.path("state/daemon.log")).unwrap_or_default();
+				let lines: Vec<&str> = log.lines().collect();
+				eprintln!("--- {} daemon.log (tail) ---", n.name);
+				for l in &lines[lines.len().saturating_sub(30)..] {
+					eprintln!("{l}");
+				}
+			}
+			shutdown(&n.path("state/daemon.sock"));
+		}
+		for n in &self.0 {
+			let end = Instant::now() + Duration::from_secs(5);
+			while !procs(&n.home).is_empty() && Instant::now() < end {
+				std::thread::sleep(Duration::from_millis(50));
+			}
+			for p in procs(&n.home) {
+				kill(p);
+			}
+		}
+	}
+}
+
+/// The first run of a team: three fresh machines, five commands, no config edited by hand except a faster gossip.
+#[test]
+fn first_run_a_team_of_three_in_five_commands() {
+	let tmp = std::env::temp_dir();
+	let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
+		PathBuf::from("/tmp")
+	} else {
+		tmp
+	};
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+	let node = |name| Node {
+		name,
+		home: root.path().join(name),
+	};
+	let (a, b, c) = (node("a"), node("b"), node("c"));
+	for n in [&a, &b, &c] {
+		std::fs::create_dir(&n.home).unwrap();
+	}
+	let _stop = Stopping(vec![&c, &b, &a]);
+
+	// 1. a: init. It says what comes next.
+	let init = a.ok(&["init", "--name", "a"]);
+	assert!(
+		init.stderr.contains("next: `shared-compute invite --listen`"),
+		"{}",
+		init.stderr
+	);
+	let p = Paths::from_home(&a.home);
+	let mut cfg = Config::load(&p).unwrap();
+	assert!(
+		cfg.listen.tcp.is_empty() && !cfg.discovery.mdns,
+		"nothing listens by default"
+	);
+	// Only so that a's introductions reach b within the test's wait.
+	cfg.mesh.gossip_s = 1;
+	cfg.save(&p).unwrap();
+
+	// 2. a: invite --listen --uses 2 (its daemon starts with it). It prints the code, then the join lines.
+	let mut inviting = Bg(a
+		.command(
+			&["invite", "--listen", "127.0.0.1:0", "--uses", "2", "--ttl", "2m"],
+			true,
+		)
+		.spawn()
+		.unwrap());
+	let mut code = String::new();
+	BufReader::new(inviting.0.stdout.take().unwrap())
+		.read_line(&mut code)
+		.unwrap();
+	let code = code.trim().to_string();
+	let mut err = BufReader::new(inviting.0.stderr.take().unwrap());
+	let mut said = String::new();
+	while !said.contains("waiting") {
+		assert!(err.read_line(&mut said).unwrap() > 0, "{said}");
+	}
+	assert!(said.contains("opened a TCP listener on 127.0.0.1:"), "{said}");
+	assert!(said.contains("into group team for up to 2 machines"), "{said}");
+	let at = said
+		.lines()
+		.find_map(|l| l.trim().strip_prefix(&format!("shared-compute join {code} --at ")))
+		.unwrap_or_else(|| panic!("no join line: {said}"))
+		.to_string();
+	assert!(at.starts_with("127.0.0.1:") && !at.ends_with(":0"), "{at}");
+	assert_eq!(
+		Config::load(&p).unwrap().listen.tcp,
+		std::slice::from_ref(&at),
+		"kept in [listen]"
+	);
+
+	// 3 and 4. b and c: join. Each is set up by the join, and its daemon starts.
+	for n in [&b, &c] {
+		let j = finish(
+			n.command(&["join", &code, "--at", &at, "--name", n.name], true),
+			"",
+			WAIT,
+		);
+		assert_eq!(j.code, Some(0), "{}{}", j.stdout, j.stderr);
+		assert!(
+			j.stderr
+				.contains(&format!("{} joined group a through a (its group team there)", n.name)),
+			"{}",
+			j.stderr
+		);
+	}
+	let mut rest = String::new();
+	err.read_to_string(&mut rest).unwrap();
+	assert!(inviting.0.wait().unwrap().success(), "{rest}");
+	for want in [
+		"b joined group team (1 of 2 uses left)",
+		"c joined group team (0 of 2 uses left)",
+		"all 2 uses taken: the invite is closed",
+	] {
+		assert!(rest.contains(want), "{want:?} in:\n{rest}");
+	}
+
+	// 5. a: group show team. Both machines are members, linked to a.
+	let members = |n: &Node, g: &str| -> Vec<(String, Option<String>, bool)> {
+		n.json(&["group", "show", g])["members"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|m| {
+				(
+					m["name"].as_str().unwrap().to_string(),
+					m["introduced_by"].as_str().map(String::from),
+					m["linked"] == true,
+				)
+			})
+			.collect()
+	};
+	until("a to link b and c", || {
+		members(&a, "team") == [("b".to_string(), None, true), ("c".to_string(), None, true)]
+	});
+	let shown = a.ok(&["group", "show", "team"]).stdout;
+	assert!(shown.contains("2 (2 peers, 0 introduced)"), "{shown}");
+	let status = a.ok(&["status"]).stdout;
+	assert!(
+		status.lines().any(|l| l.starts_with("listen") && l.ends_with(&at)),
+		"{status}"
+	);
+	assert!(
+		status
+			.lines()
+			.any(|l| l.starts_with("invites") && l.ends_with("0 open")),
+		"{status}"
+	);
+	// b sees a, and c through a's introduction; c likewise sees b.
+	until("b to see c through a", || {
+		members(&b, "a")
+			== [
+				("a".to_string(), None, true),
+				("c".to_string(), Some("a".to_string()), false),
+			]
+	});
+	until("c to see b through a", || {
+		members(&c, "a").contains(&("b".to_string(), Some("a".to_string()), false))
+	});
+	let nodes = b.ok(&["nodes", "--group", "a"]).stdout;
+	let names: Vec<&str> = nodes
+		.lines()
+		.skip(1)
+		.filter_map(|l| l.split_whitespace().next())
+		.collect();
+	assert_eq!(names.len(), 2, "{nodes}");
+	assert!(names.contains(&"a") && names.contains(&"c"), "{nodes}");
 }

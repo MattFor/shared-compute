@@ -32,6 +32,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+
       - name: Shellcheck
         run: shellcheck scripts/* packaging/runit/run packaging/termux/*
 

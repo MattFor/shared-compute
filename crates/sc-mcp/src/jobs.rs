@@ -1,0 +1,410 @@
+//! Jobs started through the MCP server. Each streams to its end in a task of its own, so a call can return as soon
+//! as the job is placed (`background`), and `job_result` still has the outcome when the call that started it
+//! returned early or its client stopped waiting. A job lives as long as this server: the daemon stops a job whose
+//! client connection closes.
+
+use crate::{JobOutcome, human_bytes, stream};
+use anyhow::{Result, bail};
+use base64::Engine;
+use sc_client::Client;
+use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+/// Output kept from a job: the tail is what an agent reads.
+pub(crate) const TAIL_LINES: usize = 200;
+const TAIL_BYTES: usize = 256 << 10;
+/// Jobs remembered for `job_result`; the oldest finished one is forgotten first.
+const MAX_TRACKED: usize = 32;
+/// Longest wait of `job_result`.
+pub(crate) const MAX_WAIT_S: u64 = 300;
+/// A waiting call sends a progress notification at least this often, so clients that drop quiet servers do not.
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Progress notifications for one `tools/call` that carried a `progressToken`.
+pub(crate) struct Progress {
+	token: Value,
+	out: mpsc::UnboundedSender<String>,
+	count: AtomicU64,
+}
+
+impl Progress {
+	pub(crate) fn new(token: Value, out: mpsc::UnboundedSender<String>) -> Self {
+		Self {
+			token,
+			out,
+			count: AtomicU64::new(0),
+		}
+	}
+
+	/// One `notifications/progress`; `progress` counts up with each.
+	pub(crate) fn send(&self, message: &str) {
+		let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+		let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+			"params": {"progressToken": self.token, "progress": n, "message": message}});
+		let _ = self.out.send(note.to_string());
+	}
+}
+
+#[derive(Default)]
+struct State {
+	/// The job id, once placed.
+	id: Option<String>,
+	outcome: JobOutcome,
+	tail: Vec<u8>,
+	/// What it is doing, in a few words.
+	note: String,
+	/// The final report, and whether it failed.
+	done: Option<(String, bool)>,
+}
+
+/// One job and what is known of it so far.
+pub(crate) struct Tracked {
+	/// What it runs, for the list (never a prompt or a URL, which may hold secrets).
+	what: String,
+	started: Instant,
+	state: Mutex<State>,
+	seq: watch::Sender<u64>,
+}
+
+impl Tracked {
+	fn update(&self, f: impl FnOnce(&mut State)) {
+		f(&mut lock(&self.state));
+		self.seq.send_modify(|n| *n = n.wrapping_add(1));
+	}
+
+	fn done(&self) -> Option<(String, bool)> {
+		lock(&self.state).done.clone()
+	}
+
+	/// Where it stands, for a job still running: its state and the output so far.
+	fn running(&self) -> String {
+		let s = lock(&self.state);
+		let id = s.id.as_deref().unwrap_or("(not placed yet)");
+		let node = s.outcome.node.as_deref().unwrap_or("?");
+		let mut text = format!(
+			"job {id} still running on {node} after {} s",
+			self.started.elapsed().as_secs()
+		);
+		if !s.note.is_empty() && !s.note.starts_with("running on") {
+			text.push_str(&format!(" ({})", s.note));
+		}
+		text.push_str(&format!(
+			"\noutput so far (last {TAIL_LINES} lines):\n{}",
+			tail(&s.tail)
+		));
+		text
+	}
+
+	/// One line for the list.
+	fn line(&self) -> String {
+		let s = lock(&self.state);
+		let id = s.id.clone().unwrap_or_else(|| "(not placed yet)".into());
+		let node = s.outcome.node.as_deref().unwrap_or("?");
+		let state = match (&s.done, s.outcome.exited) {
+			(Some((_, true)), _) => "failed".to_string(),
+			(Some(_), Some((Some(c), _, _))) => format!("exit code {c}"),
+			(Some(_), _) => "ended".to_string(),
+			(None, _) => format!("running for {} s", self.started.elapsed().as_secs()),
+		};
+		format!("{id}  {node}  {state}  {}", self.what)
+	}
+}
+
+/// The jobs this server started, newest last.
+#[derive(Default)]
+pub(crate) struct Jobs(Mutex<VecDeque<Arc<Tracked>>>);
+
+impl Jobs {
+	fn add(&self, t: Arc<Tracked>) {
+		let mut q = lock(&self.0);
+		if q.len() >= MAX_TRACKED {
+			let i = q.iter().position(|t| t.done().is_some()).unwrap_or(0);
+			q.remove(i);
+		}
+		q.push_back(t);
+	}
+
+	/// The job whose id is or starts with `prefix`.
+	fn find(&self, prefix: &str) -> Result<Arc<Tracked>> {
+		let p = prefix.trim().to_lowercase();
+		if p.is_empty() {
+			bail!("give the job id");
+		}
+		let q = lock(&self.0);
+		let hits: Vec<_> = q
+			.iter()
+			.filter(|t| lock(&t.state).id.as_deref().is_some_and(|id| id.starts_with(&p)))
+			.collect();
+		match hits.as_slice() {
+			[t] => Ok(Arc::clone(t)),
+			[] => bail!(
+				"job {p} was not started through this MCP server, or is no longer remembered: list_jobs shows its \
+				 state, and its output went to whoever started it"
+			),
+			_ => bail!("{p} matches several jobs: give more of the id"),
+		}
+	}
+
+	fn list(&self) -> String {
+		let q = lock(&self.0);
+		if q.is_empty() {
+			return "No jobs started through this server.".into();
+		}
+		q.iter().map(|t| t.line()).collect::<Vec<_>>().join("\n")
+	}
+}
+
+/// The last `TAIL_LINES` lines of `bytes`.
+fn tail(bytes: &[u8]) -> String {
+	let all = String::from_utf8_lossy(bytes);
+	let lines: Vec<&str> = all.lines().collect();
+	lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
+}
+
+/// Take one answer of a `Run` stream into account.
+fn take(s: &mut State, r: &ApiResponse) {
+	if let ApiResponse::Job(ev) = r {
+		match ev {
+			JobEvent::Output { data_b64, .. } => {
+				s.tail.extend(
+					base64::engine::general_purpose::STANDARD
+						.decode(data_b64)
+						.unwrap_or_default(),
+				);
+				if s.tail.len() > 2 * TAIL_BYTES {
+					s.tail.drain(..s.tail.len() - TAIL_BYTES);
+				}
+			}
+			JobEvent::Placed { job, node, .. } => {
+				s.id = Some(job.to_string());
+				s.note = format!("running on {node}");
+			}
+			JobEvent::Queued { ahead } => s.note = format!("queued, {ahead} ahead"),
+			JobEvent::Syncing { files, bytes } => s.note = format!("sending {files} files, {}", human_bytes(*bytes)),
+			JobEvent::Started { node, stage: Some(st) } => s.note = format!("{st} on {node}"),
+			JobEvent::Exited { .. } => s.note = "bringing files back".into(),
+			_ => {}
+		}
+	}
+	s.outcome.apply(r);
+}
+
+/// The report of a finished job, and whether it failed.
+fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
+	let mut text = match (&out.failed, out.exited) {
+		(Some(f), _) => format!("job failed: {f}"),
+		(None, Some((code, signal, ms))) => {
+			let how = code.map_or_else(
+				|| format!("killed by signal {}", signal.unwrap_or(0)),
+				|c| format!("exit code {c}"),
+			);
+			format!(
+				"{how} on {} after {:.1} s",
+				out.node.as_deref().unwrap_or("?"),
+				ms as f64 / 1000.0
+			)
+		}
+		(None, None) => "job ended without an exit status".into(),
+	};
+	if !out.artefacts.is_empty() {
+		let files: Vec<_> = out.artefacts.iter().map(|(p, _)| p.as_str()).collect();
+		text.push_str(&format!("\nfiles back: {}", files.join(", ")));
+	}
+	for (p, why) in &out.skipped {
+		text.push_str(&format!("\nnot brought back: {p} ({why})"));
+	}
+	if let Some(k) = &out.kept {
+		text.push_str(&format!("\nresults kept on {} as stash item {}", k.holder, k.id));
+	}
+	text.push_str(&format!("\noutput (last {TAIL_LINES} lines):\n{}", tail(output)));
+	(text, out.failed.is_some() || out.exited.is_none())
+}
+
+/// Run `req` to its end in a task of its own. With `background`, answer once it is placed (with the id for
+/// `job_result`); else wait for the end, sending `progress` notifications meanwhile.
+pub(crate) async fn run(
+	jobs: &Jobs,
+	mut c: Client,
+	req: RunRequest,
+	what: String,
+	background: bool,
+	progress: Option<&Progress>,
+) -> Result<String> {
+	let t = Arc::new(Tracked {
+		what,
+		started: Instant::now(),
+		state: Mutex::default(),
+		seq: watch::channel(0).0,
+	});
+	jobs.add(t.clone());
+	let mut seen = t.seq.subscribe();
+	let task = t.clone();
+	tokio::spawn(async move {
+		let res = stream(&mut c, &ApiRequest::Run(req), |r| {
+			task.update(|s| take(s, &r));
+			true
+		})
+		.await;
+		task.update(|s| {
+			if let Err(e) = res {
+				s.outcome.failed = Some(format!("{e:#}"));
+			}
+			s.done = Some(report(&s.outcome, &s.tail));
+		});
+	});
+	if let Some(p) = progress {
+		p.send("placing the job");
+	}
+	let (mut shown, mut sent) = (String::new(), Instant::now());
+	loop {
+		let note = {
+			let s = lock(&t.state);
+			if let Some((text, failed)) = &s.done {
+				let text = match (&s.id, background) {
+					(Some(id), true) => format!("job {id} already ended: {text}"),
+					_ => text.clone(),
+				};
+				if *failed {
+					bail!(text);
+				}
+				return Ok(text);
+			}
+			if background && let Some(id) = &s.id {
+				let node = s.outcome.node.as_deref().unwrap_or("?");
+				return Ok(format!(
+					"job {id} is running on {node}. Call job_result with job \"{}\" for its outcome (wait_s waits up to \
+					 {MAX_WAIT_S} s); cancel_job stops it.",
+					&id[..id.len().min(8)]
+				));
+			}
+			s.note.clone()
+		};
+		if let Some(p) = progress
+			&& (note != shown || sent.elapsed() >= HEARTBEAT)
+		{
+			let secs = t.started.elapsed().as_secs();
+			p.send(&if note.is_empty() {
+				format!("{secs} s")
+			} else {
+				format!("{note}, {secs} s")
+			});
+			(shown, sent) = (note, Instant::now());
+		}
+		// A change, or the next heartbeat.
+		let _ = tokio::time::timeout(HEARTBEAT, seen.changed()).await;
+	}
+}
+
+/// `job_result`: the outcome of job `job` (waiting up to `wait_s` for it to end), or with no job, every job this
+/// server remembers.
+pub(crate) async fn result(jobs: &Jobs, job: Option<String>, wait_s: u64) -> Result<String> {
+	let Some(job) = job else { return Ok(jobs.list()) };
+	let t = jobs.find(&job)?;
+	let mut seen = t.seq.subscribe();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s.min(MAX_WAIT_S));
+	loop {
+		if let Some((text, failed)) = t.done() {
+			if failed {
+				bail!(text);
+			}
+			return Ok(text);
+		}
+		if tokio::time::timeout_at(deadline, seen.changed()).await.is_err() {
+			return Ok(t.running());
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sc_proto::JobId;
+
+	fn tracked(id: Option<&str>, done: bool) -> Arc<Tracked> {
+		let t = Arc::new(Tracked {
+			what: "make".into(),
+			started: Instant::now(),
+			state: Mutex::default(),
+			seq: watch::channel(0).0,
+		});
+		t.update(|s| {
+			s.id = id.map(String::from);
+			s.done = done.then(|| ("ok".to_string(), false));
+		});
+		t
+	}
+
+	#[test]
+	fn the_list_is_bounded_and_forgets_finished_jobs_first() {
+		let jobs = Jobs::default();
+		jobs.add(tracked(Some("aa01"), false));
+		jobs.add(tracked(Some("aa02"), true));
+		for i in 0..MAX_TRACKED - 2 {
+			jobs.add(tracked(Some(&format!("b{i:03}")), false));
+		}
+		assert_eq!(lock(&jobs.0).len(), MAX_TRACKED);
+		jobs.add(tracked(Some("cc01"), false));
+		assert_eq!(lock(&jobs.0).len(), MAX_TRACKED);
+		assert!(jobs.find("aa02").is_err(), "the finished one went first");
+		assert!(jobs.find("aa01").is_ok() && jobs.find("cc").is_ok());
+		assert!(jobs.find("aa").is_ok(), "aa01 is the only aa left");
+		let err = |p: &str| jobs.find(p).err().map(|e| e.to_string()).unwrap_or_default();
+		assert!(err("b0").contains("several"));
+		assert!(err("ff").contains("list_jobs"));
+	}
+
+	#[test]
+	fn events_build_the_report() {
+		let mut s = State::default();
+		let job = JobId([0xab; 16]);
+		take(
+			&mut s,
+			&ApiResponse::Job(JobEvent::Placed {
+				job,
+				node: "server".into(),
+				score: 1.0,
+				runner: None,
+			}),
+		);
+		assert_eq!(
+			(s.id.clone(), s.note.as_str()),
+			(Some(job.to_string()), "running on server")
+		);
+		let lines: String = (0..300).map(|i| format!("line {i}\n")).collect();
+		let data_b64 = base64::engine::general_purpose::STANDARD.encode(lines);
+		take(
+			&mut s,
+			&ApiResponse::Job(JobEvent::Output {
+				stream: sc_proto::Stream::Stdout,
+				data_b64,
+			}),
+		);
+		take(
+			&mut s,
+			&ApiResponse::Job(JobEvent::Exited {
+				code: Some(2),
+				signal: None,
+				ms: 1500,
+			}),
+		);
+		let (text, failed) = report(&s.outcome, &s.tail);
+		assert!(!failed, "a command's own exit code is not a job failure");
+		assert!(text.starts_with("exit code 2 on server after 1.5 s"), "{text}");
+		assert!(text.ends_with("line 299"), "{text}");
+		assert!(
+			text.contains("\nline 100\n") && !text.contains("\nline 99\n"),
+			"the last 200 lines"
+		);
+		let (text, failed) = report(&JobOutcome::default(), b"");
+		assert!(failed && text.starts_with("job ended without an exit status"));
+	}
+}

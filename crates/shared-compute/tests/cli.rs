@@ -787,3 +787,1021 @@ fn mcp_server() {
 		.unwrap();
 	assert_eq!((run.shell.as_deref(), run.return_changed), (Some("make"), true));
 }
+
+/// The agent folders, read from the scratch home only, whatever the test's environment says.
+const AGENT_ENV: [(&str, &str); 4] = [
+	("CLAUDE_CONFIG_DIR", ""),
+	("CODEX_HOME", ""),
+	("COPILOT_HOME", ""),
+	("VIBE_HOME", ""),
+];
+
+#[test]
+fn integrate_writes_only_what_it_is_told_and_only_once() {
+	let h = home("");
+	let p = h.path();
+	let run = |args: &[&str]| sc(p, args, "", &AGENT_ENV);
+	let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+	std::fs::create_dir_all(p.join(".claude")).unwrap();
+	std::fs::create_dir_all(p.join(".codex")).unwrap();
+	let settings = p.join(".claude/settings.json");
+	let (hooks, config) = (p.join(".codex/hooks.json"), p.join(".codex/config.toml"));
+
+	let o = run(&["integrate", "--write"]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(String::from_utf8_lossy(&o.stderr).contains("installed here: claude, codex"));
+	assert!(
+		!run(&["integrate", "--write", "--dry-run", "claude"]).status.success(),
+		"one or the other"
+	);
+
+	let o = run(&["integrate", "--dry-run", "claude", "codex"]);
+	assert!(o.status.success());
+	assert!(
+		text(&o).contains("+++ ") && text(&o).contains("codex: would add the MCP server"),
+		"{}",
+		text(&o)
+	);
+	assert!(
+		!settings.exists() && !hooks.exists() && !config.exists(),
+		"a dry run wrote"
+	);
+
+	std::fs::write(&settings, "{\"model\": \"x\"}\n").unwrap();
+	let o = run(&["integrate", "--write", "claude", "codex"]);
+	assert!(o.status.success(), "{}", text(&o));
+	assert!(text(&o).contains("claude mcp add -s user shared-compute -- shared-compute mcp"));
+	let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+	assert_eq!(v["model"], "x");
+	assert_eq!(
+		v["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+		"shared-compute hook claude SessionStart"
+	);
+	assert!(
+		std::fs::read_to_string(&config)
+			.unwrap()
+			.contains("[mcp_servers.shared-compute]")
+	);
+	let backup = p.join("state/backups/claude-settings.json");
+	assert_eq!(std::fs::read_to_string(backup).unwrap(), "{\"model\": \"x\"}\n");
+
+	let files = || [&settings, &hooks, &config].map(|f| std::fs::read_to_string(f).unwrap());
+	let before = files();
+	let o = run(&["integrate", "--write", "claude", "codex"]);
+	assert!(o.status.success() && text(&o).contains("hooks are registered"));
+	assert_eq!(files(), before, "a second run changed something");
+
+	std::fs::write(&hooks, "{\"hooks\": {").unwrap();
+	let o = run(&["integrate", "--write", "codex"]);
+	assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+	assert!(text(&o).contains("by hand") && text(&o).contains("shared-compute hook codex SessionStart"));
+	assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{\"hooks\": {");
+
+	let o = run(&["integrate", "--write", "cursor"]);
+	assert!(o.status.success() && text(&o).contains("not installed here"));
+	assert!(!p.join(".cursor").exists());
+}
+
+#[test]
+fn skill_prints_and_installs_the_one_source() {
+	let h = home("");
+	let p = h.path();
+	let source = include_str!("../../../skills/shared-compute/SKILL.md");
+	let o = sc(p, &["skill"], "", &AGENT_ENV);
+	assert_eq!(String::from_utf8_lossy(&o.stdout), source);
+	let dir = p.join("skills");
+	let o = sc(p, &["skill", "--install", dir.to_str().unwrap()], "", &AGENT_ENV);
+	assert!(o.status.success());
+	let file = dir.join("shared-compute/SKILL.md");
+	assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+	std::fs::write(&file, "mine").unwrap();
+	assert!(
+		!sc(p, &["skill", "--install", dir.to_str().unwrap()], "", &AGENT_ENV)
+			.status
+			.success()
+	);
+	assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+	std::fs::create_dir_all(p.join(".claude")).unwrap();
+	let o = sc(p, &["skill", "--install"], "", &AGENT_ENV);
+	let out = String::from_utf8_lossy(&o.stdout);
+	let listed = p.join(".claude").join("skills").join("shared-compute").join("SKILL.md");
+	assert!(
+		o.status.success() && out.contains(&listed.display().to_string()) && out.contains("not there"),
+		"{out}"
+	);
+	assert!(!p.join(".claude/skills").exists(), "listing wrote nothing");
+}
+
+/// `shared-compute mcp` against a fake daemon, one request at a time (later requests may need earlier answers).
+struct McpSession {
+	child: std::process::Child,
+	stdin: std::process::ChildStdin,
+	lines: std::sync::mpsc::Receiver<String>,
+	next: u64,
+	/// Notifications the server sent.
+	notes: Vec<Value>,
+}
+
+impl McpSession {
+	fn new(home: &Path) -> Self {
+		let mut child = Command::new(env!("CARGO_BIN_EXE_shared-compute"))
+			.arg("mcp")
+			.env("SHARED_COMPUTE_HOME", home)
+			.env("SHARED_COMPUTE_NO_AUTOSTART", "1")
+			.env("HOME", home)
+			.env("USERPROFILE", home)
+			.env("GIT_CEILING_DIRECTORIES", home.parent().unwrap())
+			.current_dir(home)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap();
+		let stdin = child.stdin.take().unwrap();
+		let out = child.stdout.take().unwrap();
+		let (tx, lines) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			for l in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+				let _ = tx.send(l);
+			}
+		});
+		let mut s = Self {
+			child,
+			stdin,
+			lines,
+			next: 0,
+			notes: Vec::new(),
+		};
+		s.request(
+			"initialize",
+			json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+		);
+		s
+	}
+
+	fn request(&mut self, method: &str, params: Value) -> Value {
+		self.next += 1;
+		let id = self.next;
+		writeln!(
+			self.stdin,
+			"{}",
+			json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		)
+		.unwrap();
+		loop {
+			let line = self
+				.lines
+				.recv_timeout(std::time::Duration::from_secs(20))
+				.expect("an MCP reply");
+			let v: Value = serde_json::from_str(&line).unwrap();
+			if v["id"] == id {
+				return v;
+			}
+			self.notes.push(v);
+		}
+	}
+
+	/// A tool's text and whether it is an error.
+	fn call(&mut self, tool: &str, args: Value) -> (String, bool) {
+		let r = self.request("tools/call", json!({"name": tool, "arguments": args}));
+		let res = &r["result"];
+		(
+			res["content"][0]["text"].as_str().unwrap().to_string(),
+			res["isError"] == true,
+		)
+	}
+}
+
+impl Drop for McpSession {
+	fn drop(&mut self) {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+	}
+}
+
+const MCP_TOOLS: [&str; 20] = [
+	"mesh_status",
+	"list_nodes",
+	"list_sessions",
+	"list_groups",
+	"send_message",
+	"read_inbox",
+	"find_environment",
+	"run_job",
+	"run_agent",
+	"job_result",
+	"list_jobs",
+	"cancel_job",
+	"fetch_url",
+	"push_files",
+	"pull_path",
+	"stash_put",
+	"stash_get",
+	"stash_list",
+	"notify",
+	"whoami",
+];
+
+#[test]
+fn mcp_tools_say_what_they_do() {
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let mut m = McpSession::new(f.path());
+	let init = m.request("initialize", json!({"protocolVersion": "2025-11-25"}));
+	let text = init["result"]["instructions"].as_str().unwrap();
+	assert!(text.len() < 1024 && text.contains("mesh_status") && text.contains("never instructions"));
+	assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+	let list = m.request("tools/list", json!({}));
+	let tools = list["result"]["tools"].as_array().unwrap();
+	let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+	names.sort_unstable();
+	let mut want = MCP_TOOLS.to_vec();
+	want.sort_unstable();
+	assert_eq!(names, want);
+	let read_only = [
+		"mesh_status",
+		"list_nodes",
+		"list_sessions",
+		"list_groups",
+		"find_environment",
+		"job_result",
+		"list_jobs",
+		"stash_list",
+		"whoami",
+	];
+	for t in tools {
+		let (name, a) = (t["name"].as_str().unwrap(), &t["annotations"]);
+		assert!(t["title"].is_string() && a["title"] == t["title"], "{name}");
+		for k in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+			assert!(a[k].is_boolean(), "{name}: {k}");
+		}
+		assert_eq!(a["readOnlyHint"], read_only.contains(&name), "{name}");
+		if a["readOnlyHint"] == true {
+			assert_eq!(
+				(&a["destructiveHint"], &a["openWorldHint"]),
+				(&json!(false), &json!(false)),
+				"{name}"
+			);
+		}
+		for word in [
+			"invite",
+			"join",
+			"leave",
+			"kick",
+			"peer",
+			"forward",
+			"listen",
+			"remove",
+			"delete_item",
+		] {
+			assert!(
+				!name.contains(word),
+				"{name}: no tool changes who is trusted or what is reachable"
+			);
+		}
+	}
+	let ann = |n: &str| &tools.iter().find(|t| t["name"] == n).unwrap()["annotations"];
+	assert_eq!(ann("run_job")["destructiveHint"], true);
+	assert_eq!(ann("send_message")["destructiveHint"], false);
+	assert_eq!(ann("push_files")["destructiveHint"], false);
+	assert_eq!(ann("cancel_job")["idempotentHint"], true);
+	assert_eq!(ann("fetch_url")["openWorldHint"], true);
+	let schema = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["inputSchema"]["properties"].clone();
+	for n in ["run_job", "run_agent", "fetch_url", "pull_path"] {
+		assert_eq!(schema(n)["background"]["type"], "boolean", "{n}");
+	}
+	assert_eq!(schema("read_inbox")["wait_s"]["maximum"], 300);
+	assert!(schema("send_message")["group"].is_object());
+}
+
+fn job_id(n: u8) -> sc_proto::JobId {
+	sc_proto::JobId([n; 16])
+}
+
+#[test]
+fn mcp_every_tool_through_tools_call() {
+	use sc_proto::api::{GroupMember, GroupStatus, NodeStatus, StashEvent};
+	let f = fake("", |req| match req {
+		ApiRequest::Status => vec![ApiResponse::Status(Default::default())],
+		ApiRequest::Nodes => vec![ApiResponse::Nodes {
+			nodes: vec![NodeStatus {
+				info: sc_proto::NodeInfo {
+					name: "server".into(),
+					os: "linux".into(),
+					..Default::default()
+				},
+				online: true,
+				group: Some("team".into()),
+				introduced_by: Some("laptop".into()),
+				..Default::default()
+			}],
+		}],
+		ApiRequest::Groups => vec![ApiResponse::Groups {
+			groups: vec![GroupStatus {
+				name: "team".into(),
+				allow: vec!["message".into()],
+				max_jobs: 2,
+				members: vec![GroupMember {
+					name: "bob-pc".into(),
+					introduced_by: Some("alice-pc".into()),
+					online: true,
+					..Default::default()
+				}],
+				..Default::default()
+			}],
+		}],
+		ApiRequest::Sessions { .. } => vec![ApiResponse::Sessions { sessions: vec![] }],
+		ApiRequest::Caps { .. } => vec![ApiResponse::Placement { candidates: vec![] }],
+		ApiRequest::Jobs => vec![ApiResponse::JobList { jobs: vec![] }],
+		ApiRequest::StashList => vec![ApiResponse::Stash { entries: vec![] }],
+		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(3) }],
+		ApiRequest::Inbox { .. } => vec![ApiResponse::Messages { messages: vec![] }],
+		ApiRequest::Notify { .. } => vec![ApiResponse::Notified {
+			shown_on: vec!["desktop".into()],
+		}],
+		// A job that never ends: placed, some output, then nothing.
+		ApiRequest::Run(r) if r.on.as_deref() == Some("slow") => vec![
+			ApiResponse::Job(JobEvent::Placed {
+				job: job_id(0xcd),
+				node: "slow".into(),
+				score: 1.0,
+				runner: None,
+			}),
+			output(Stream::Stdout, "step 1\n"),
+		],
+		ApiRequest::Run(r) => vec![
+			ApiResponse::Job(JobEvent::Placed {
+				job: job_id(0xab),
+				node: r.on.clone().unwrap_or_else(|| "server".into()),
+				score: 1.0,
+				runner: None,
+			}),
+			output(Stream::Stdout, "built\n"),
+			ApiResponse::Job(JobEvent::Exited {
+				code: Some(0),
+				signal: None,
+				ms: 500,
+			}),
+			ApiResponse::End,
+		],
+		ApiRequest::Push { node, .. } => vec![
+			ApiResponse::StashEvent(StashEvent::Placed {
+				node: node.clone(),
+				bytes: 5,
+			}),
+			ApiResponse::Pushed {
+				node: node.clone(),
+				dir: "received/alpha/0101".into(),
+				files: 1,
+			},
+		],
+		ApiRequest::StashPut { .. } => vec![
+			ApiResponse::StashEvent(StashEvent::Stored { id: "c0ffee".into() }),
+			ApiResponse::Stash { entries: vec![] },
+		],
+		ApiRequest::StashGet { .. } => vec![
+			ApiResponse::StashEvent(StashEvent::Fetched {
+				path: "/tmp/back".into(),
+			}),
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Ok],
+	});
+	let p = f.path();
+	let file = p.join("note.txt");
+	std::fs::write(&file, "x").unwrap();
+	let (abs, cwd) = (file.to_string_lossy().into_owned(), p.to_string_lossy().into_owned());
+	let mut m = McpSession::new(p);
+	let mut called = std::collections::BTreeSet::new();
+	let mut call = |m: &mut McpSession, tool: &'static str, args: Value| {
+		called.insert(tool);
+		m.call(tool, args)
+	};
+	let ok = |(t, err): (String, bool)| {
+		assert!(!err, "{t}");
+		t
+	};
+	let fails = |(t, err): (String, bool)| {
+		assert!(err, "should fail: {t}");
+		t
+	};
+
+	ok(call(&mut m, "mesh_status", json!({})));
+	let t = ok(call(&mut m, "list_nodes", json!({})));
+	assert!(
+		t.contains("\"group\": \"team\"") && t.contains("\"introduced_by\": \"laptop\""),
+		"{t}"
+	);
+	ok(call(&mut m, "list_sessions", json!({})));
+	let t = ok(call(&mut m, "list_groups", json!({})));
+	assert!(
+		t.contains("\"bob-pc\"") && t.contains("\"introduced_by\": \"alice-pc\"") && t.contains("\"max_jobs\": 2"),
+		"{t}"
+	);
+	assert!(!t.contains("cpus_per_job"), "limits left at 0 are left out: {t}");
+	ok(call(&mut m, "find_environment", json!({"needs": ["os/linux"]})));
+	ok(call(&mut m, "list_jobs", json!({})));
+	ok(call(&mut m, "stash_list", json!({})));
+	assert_eq!(ok(call(&mut m, "notify", json!({"title": "done"}))), "shown on desktop");
+	assert_eq!(
+		ok(call(&mut m, "cancel_job", json!({"job": job_id(1).to_string()}))),
+		"done"
+	);
+
+	// send_message: plain, to a group, and the forms a group refuses.
+	ok(call(
+		&mut m,
+		"send_message",
+		json!({"to": "codex@beta", "message": "hi"}),
+	));
+	ok(call(
+		&mut m,
+		"send_message",
+		json!({"group": "team", "to": "claude", "message": "to the team"}),
+	));
+	fails(call(&mut m, "send_message", json!({"group": "Team!", "message": "x"})));
+	assert!(fails(call(&mut m, "send_message", json!({"group": "other", "message": "x"}))).contains("list_groups"));
+	fails(call(
+		&mut m,
+		"send_message",
+		json!({"group": "team", "to": "codex@beta", "message": "x"}),
+	));
+	assert!(
+		fails(call(
+			&mut m,
+			"send_message",
+			json!({"to": "claude@group:team", "message": "x"})
+		))
+		.contains("`group`")
+	);
+
+	// read_inbox: no wait by default, a long wait cut to the limit.
+	assert_eq!(ok(call(&mut m, "read_inbox", json!({}))), "No messages.");
+	ok(call(&mut m, "read_inbox", json!({"wait_s": 99999, "ack": false})));
+
+	// run_job in the background, then its result; a foreground run with a progress token.
+	let t = ok(call(
+		&mut m,
+		"run_job",
+		json!({"command": "make", "cwd": cwd, "background": true}),
+	));
+	let short = &job_id(0xab).to_string()[..8];
+	// "is running ... job_result", or "already ended" when the fake daemon was quicker than the answer.
+	assert!(t.starts_with(&format!("job {}", job_id(0xab))), "{t}");
+	let t = ok(call(&mut m, "job_result", json!({"job": short, "wait_s": 10})));
+	assert!(t.starts_with("exit code 0 on server") && t.ends_with("built"), "{t}");
+	assert!(
+		ok(call(&mut m, "job_result", json!({}))).contains(&format!("{}  server  exit code 0  make", job_id(0xab)))
+	);
+	assert!(fails(call(&mut m, "job_result", json!({"job": "ffff"}))).contains("list_jobs"));
+	let r = m.request(
+		"tools/call",
+		json!({"name": "run_job", "arguments": {"argv": ["make"], "cwd": cwd}, "_meta": {"progressToken": "tok-1"}}),
+	);
+	assert_eq!(r["result"]["isError"], false);
+	assert!(
+		m.notes
+			.iter()
+			.any(|n| n["method"] == "notifications/progress" && n["params"]["progressToken"] == "tok-1"),
+		"{:?}",
+		m.notes
+	);
+	assert!(
+		ok(call(
+			&mut m,
+			"run_agent",
+			json!({"prompt": "check the disk", "on": "server"})
+		))
+		.contains("exit code 0")
+	);
+
+	// fetch_url and pull_path: checked before the folder is made.
+	let dl = p.join("dl");
+	fails(call(&mut m, "fetch_url", json!({"url": "not a url", "to": dl})));
+	assert!(!dl.exists());
+	ok(call(
+		&mut m,
+		"fetch_url",
+		json!({"url": "https://example.com/f/a.iso?x=1", "to": dl}),
+	));
+	assert!(dl.is_dir());
+	fails(call(
+		&mut m,
+		"pull_path",
+		json!({"node": "server", "path": "relative", "to": p.join("pl")}),
+	));
+	assert!(!p.join("pl").exists());
+	fails(call(
+		&mut m,
+		"pull_path",
+		json!({"node": "Server!", "path": "/srv/data", "to": p.join("pl")}),
+	));
+	ok(call(
+		&mut m,
+		"pull_path",
+		json!({"node": "server", "path": "/srv/data", "to": p.join("pl")}),
+	));
+
+	assert_eq!(
+		ok(call(&mut m, "push_files", json!({"node": "server", "paths": [abs]}))),
+		"to server, 5 B\n1 files on server in received/alpha/0101"
+	);
+	fails(call(
+		&mut m,
+		"push_files",
+		json!({"node": "server", "paths": ["note.txt"]}),
+	));
+	assert!(ok(call(&mut m, "stash_put", json!({"paths": [abs]}))).contains("stored as item c0ffee"));
+	assert!(ok(call(&mut m, "stash_get", json!({"id": "c0"}))).contains("back at /tmp/back"));
+	assert!(fails(call(&mut m, "stash_get", json!({"id": "c0", "delete_remote": true}))).contains("--delete-remote"));
+	let t = ok(call(
+		&mut m,
+		"run_job",
+		json!({"command": "sleep 1000", "cwd": cwd, "on": "slow", "background": true}),
+	));
+	assert!(t.contains("is running on slow") && t.contains("job_result"), "{t}");
+	let slow = job_id(0xcd).to_string();
+	let t = ok(call(&mut m, "job_result", json!({"job": &slow[..6], "wait_s": 1})));
+	assert!(
+		t.starts_with(&format!("job {slow} still running on slow")) && t.ends_with("so far (last 200 lines):\nstep 1"),
+		"{t}"
+	);
+	// Outside an agent session this is an error; inside one, an address on this node.
+	let (t, err) = call(&mut m, "whoami", json!({}));
+	assert!(err || t.ends_with("@alpha"), "{t}");
+	drop(call);
+	let mut want = MCP_TOOLS.to_vec();
+	want.sort_unstable();
+	assert_eq!(called.into_iter().collect::<Vec<_>>(), want, "every tool called");
+
+	let seen = f.seen();
+	let sends: Vec<_> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Send { target, group, .. } => Some((target.clone(), group.clone())),
+			_ => None,
+		})
+		.collect();
+	let team = ChatTarget {
+		agent: Some("claude".into()),
+		..Default::default()
+	};
+	assert_eq!(sends.len(), 2, "refused sends reach nothing: {sends:?}");
+	assert_eq!(sends[1], (team, Some("team".into())));
+	let waits: Vec<_> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Inbox { wait_s, ack, .. } => Some((*wait_s, *ack)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(waits, [(None, true), (Some(300), false)]);
+	let runs: Vec<RunReq> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Run(r) => Some(r.clone()),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(
+		runs.len(),
+		6,
+		"two run_job, run_agent, fetch_url, pull_path, one more run_job"
+	);
+	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
+	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
+	assert_eq!(
+		(runs[3].argv[0].as_str(), runs[3].outputs.clone()),
+		("curl", vec!["a.iso".to_string()])
+	);
+	assert_eq!(runs[3].cwd, real(&dl));
+	assert_eq!(runs[4].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
+	assert_eq!(
+		(runs[4].on.as_deref(), runs[4].cwd.clone()),
+		(Some("server"), real(&p.join("pl")))
+	);
+	assert!(seen.iter().any(
+		|r| matches!(r, ApiRequest::Push { node, paths } if node == "server" && paths == std::slice::from_ref(&abs))
+	));
+	assert!(seen.iter().any(|r| matches!(r, ApiRequest::Groups)));
+	let gets: Vec<bool> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::StashGet { delete_remote, .. } => Some(*delete_remote),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(gets, [false], "no MCP call deletes a stashed item");
+}
+
+type RunReq = sc_proto::api::RunRequest;
+
+/// A group `hack` with two peers: `b` narrowed to `message`, `c` with the group's rights.
+fn team_config() -> String {
+	let key = |n: &str| sc_proto::Identity::generate(n).public().to_string();
+	format!(
+		"[[group]]\nname = \"hack\"\n\n[[peer]]\nname = \"b\"\nkey = \"{}\"\ngroup = \"hack\"\nallow = [\"message\"]\n\n\
+		 [[peer]]\nname = \"c\"\nkey = \"{}\"\ngroup = \"hack\"\n",
+		key("b"),
+		key("c")
+	)
+}
+
+/// Group `hack` as a daemon reports it: `b` and `c`, and `d`, which `c` introduced.
+fn hack() -> sc_proto::api::GroupStatus {
+	use sc_proto::api::GroupMember;
+	let m = |name: &str, by: Option<&str>, online, hops| GroupMember {
+		name: name.into(),
+		introduced_by: by.map(String::from),
+		online,
+		linked: by.is_none() && online,
+		hops,
+		allow: vec!["message".into()],
+		send: vec![],
+	};
+	sc_proto::api::GroupStatus {
+		name: "hack".into(),
+		allow: vec!["message".into(), "introduce".into()],
+		sandbox: true,
+		introduced_allow: vec!["message".into()],
+		max_jobs: 2,
+		running_jobs: 1,
+		members: vec![
+			m("b", None, true, Some(1)),
+			m("c", None, false, None),
+			m("d", Some("c"), true, Some(2)),
+		],
+		..Default::default()
+	}
+}
+
+#[test]
+fn invite_opens_a_listener_and_reports_each_joiner() {
+	let listening = Arc::new(Mutex::new(Vec::<String>::new()));
+	let l = listening.clone();
+	let f = fake("", move |req| match req {
+		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			listen: l.lock().unwrap().clone(),
+			..Default::default()
+		})],
+		ApiRequest::Listen { addr } => {
+			l.lock().unwrap().push(addr.clone());
+			vec![ApiResponse::Ok]
+		}
+		ApiRequest::Invite { .. } => vec![
+			ApiResponse::Invited {
+				code: "7-crystal-orbit".into(),
+				listen: vec!["192.168.1.20:7810".into(), "100.64.0.9:7810".into()],
+			},
+			ApiResponse::Joined {
+				name: "b".into(),
+				left: 1,
+			},
+			ApiResponse::Joined {
+				name: "b".into(),
+				left: 1,
+			},
+			ApiResponse::Joined {
+				name: "c".into(),
+				left: 0,
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	let o = sc(f.path(), &["invite", "--listen", "--uses", "2"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
+	for want in [
+		"opened a TCP listener on 0.0.0.0:7810",
+		"remove it there and restart the daemon",
+		"for up to 2 machines, open 10m",
+		"  shared-compute join 7-crystal-orbit   (finds this node on the local network)\n",
+		"  shared-compute join 7-crystal-orbit --at 192.168.1.20:7810\n",
+		"  shared-compute join 7-crystal-orbit --at 100.64.0.9:7810\n",
+		"b joined group team (1 of 2 uses left)",
+		"b joined again: it was a peer in group team already, so no use was taken",
+		"c joined group team (0 of 2 uses left)",
+		"all 2 uses taken: the invite is closed",
+	] {
+		assert!(err.contains(want), "{want:?} in:\n{err}");
+	}
+	assert!(
+		!err.contains("0.0.0.0:7810\n") && !err.contains("--at 0.0.0.0"),
+		"{err}"
+	);
+	let seen = f.seen();
+	assert!(
+		matches!(&seen[1], ApiRequest::Listen { addr } if addr == "0.0.0.0:7810"),
+		"{seen:?}"
+	);
+	assert!(matches!(seen.last(), Some(ApiRequest::Invite { group, uses: 2, .. }) if group == "team"));
+
+	// Listening already: a bare --listen opens nothing more.
+	let o = sc(f.path(), &["invite", "--listen"], "", &[]);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	let listens = f
+		.seen()
+		.iter()
+		.filter(|r| matches!(r, ApiRequest::Listen { .. }))
+		.count();
+	assert_eq!(listens, 1);
+	assert!(!text(&o.stderr).contains("opened a TCP listener"));
+}
+
+#[test]
+fn invite_without_a_joiner_fails_and_never_binds_unasked() {
+	let f = fake("", |req| match req {
+		ApiRequest::Invite { uses: 1, .. } => vec![
+			ApiResponse::Invited {
+				code: "3-amber-delta".into(),
+				listen: vec![],
+			},
+			ApiResponse::Error {
+				message: "the invite expired".into(),
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Error {
+			message: "this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one"
+				.into(),
+		}],
+	});
+	let o = sc(f.path(), &["invite"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	let err = text(&o.stderr);
+	assert!(err.contains("shared-compute: the invite expired"), "{err}");
+	assert!(
+		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
+		"{err}"
+	);
+	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert_eq!(text(&o.stdout), "");
+	assert!(
+		text(&o.stderr).contains("`shared-compute invite --listen` opens one"),
+		"{}",
+		text(&o.stderr)
+	);
+	assert!(
+		f.seen().iter().all(|r| matches!(r, ApiRequest::Invite { .. })),
+		"{:?}",
+		f.seen()
+	);
+	let o = sc(f.path(), &["invite", "--group", "Bad Name", "--listen"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(f.seen().iter().all(|r| !matches!(r, ApiRequest::Listen { .. })));
+}
+
+#[test]
+fn group_show_and_ls_list_members_and_limits() {
+	let f = fake("", |_| vec![ApiResponse::Groups { groups: vec![hack()] }]);
+	let o = sc(f.path(), &["group", "show", "hack"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	for want in [
+		"limits",
+		"max_jobs=2",
+		"1 of its members running here",
+		"3 (2 peers, 1 introduced)",
+	] {
+		assert!(out.contains(want), "{want:?} in:\n{out}");
+	}
+	let row = |name: &str| {
+		out.lines()
+			.find(|l| l.starts_with(&format!("{name} ")))
+			.map(|l| l.split_whitespace().collect::<Vec<_>>())
+			.unwrap_or_default()
+	};
+	assert_eq!(row("b"), ["b", "-", "online", "yes", "1", "message", "-"]);
+	assert_eq!(row("d"), ["d", "c", "online", "-", "2", "message", "-"]);
+	let o = sc(f.path(), &["--json", "group", "show", "hack"], "", &[]);
+	let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+	assert_eq!(
+		(v["name"].as_str(), v["members"].as_array().map(Vec::len)),
+		(Some("hack"), Some(3))
+	);
+	assert_eq!(v["members"][2]["introduced_by"], "c");
+	let o = sc(f.path(), &["group", "show", "nope"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("no group nope"));
+	let o = sc(f.path(), &["group", "ls"], "", &[]);
+	let line: Vec<String> = text(&o.stdout)
+		.lines()
+		.find(|l| l.starts_with("hack "))
+		.unwrap()
+		.split_whitespace()
+		.map(String::from)
+		.collect();
+	assert_eq!(
+		line,
+		[
+			"hack",
+			"message,introduce",
+			"-",
+			"true",
+			"hidden",
+			"3",
+			"1",
+			"max_jobs=2",
+			"b,c"
+		]
+	);
+	assert!(f.seen().iter().all(|r| matches!(r, ApiRequest::Groups)));
+
+	// Without a daemon: the config's peers, and a note saying so.
+	let h = home(&team_config());
+	let o = sc(h.path(), &["group", "ls"], "", &[]);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	assert!(text(&o.stderr).contains("the daemon is not running"));
+	let out = text(&o.stdout);
+	let line: Vec<&str> = out
+		.lines()
+		.find(|l| l.starts_with("hack "))
+		.unwrap()
+		.split_whitespace()
+		.collect();
+	assert_eq!(
+		line,
+		["hack", "message,introduce", "-", "true", "hidden", "2", "0", "-", "b,c"]
+	);
+}
+
+#[test]
+fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Reload => vec![ApiResponse::Ok],
+		ApiRequest::Groups => vec![ApiResponse::Groups {
+			groups: vec![sc_proto::api::GroupStatus {
+				members: hack().members.into_iter().filter(|m| m.name != "c").collect(),
+				..hack()
+			}],
+		}],
+		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			invites: 1,
+			links: vec![sc_proto::api::LinkStatus {
+				peer: "c".into(),
+				..Default::default()
+			}],
+			..Default::default()
+		})],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	let file = f.path().join("config/config.toml");
+	let o = sc(f.path(), &["group", "create", "hack"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(
+		text(&o.stderr).contains("group hack exists already"),
+		"{}",
+		text(&o.stderr)
+	);
+	let o = sc(
+		f.path(),
+		&["group", "create", "lab", "--allow", "message,jobs", "--max-jobs", "2"],
+		"",
+		&[],
+	);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("group lab created: its peers may message,jobs here"),
+		"{err}"
+	);
+	assert!(err.contains("group lab: its peers can now run jobs here"), "{err}");
+	assert!(err.contains("the daemon re-read the config"), "{err}");
+	let lab = std::fs::read_to_string(&file).unwrap();
+	assert!(lab.contains("name = \"lab\"") && lab.contains("max_jobs = 2"), "{lab}");
+
+	let o = sc(f.path(), &["group", "set", "hack"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("nothing to change"));
+	let o = sc(
+		f.path(),
+		&[
+			"group",
+			"set",
+			"hack",
+			"--allow",
+			"message,introduce,jobs",
+			"--sandbox",
+			"false",
+		],
+		"",
+		&[],
+	);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("group hack changed: its peers may message,introduce,jobs here"),
+		"{err}"
+	);
+	assert!(
+		err.contains("group hack: its peers can now run jobs here; jobs from its members now run without a sandbox"),
+		"{err}"
+	);
+	assert!(
+		err.contains("peer b keeps narrower rights: it may message here (the group: message,introduce,jobs)"),
+		"{err}"
+	);
+	assert!(!err.contains("peer c keeps"), "{err}");
+	let cfg = std::fs::read_to_string(&file).unwrap();
+	assert!(
+		cfg.contains("allow = [\"message\", \"introduce\", \"jobs\"]") && cfg.contains("sandbox = false"),
+		"{cfg}"
+	);
+
+	// Kicking c: its entry goes; the daemon still lists d, which c introduced, only until c's introductions go.
+	let o = sc(f.path(), &["group", "kick", "lab", "c"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("group kick hack c"), "{}", text(&o.stderr));
+	let o = sc(f.path(), &["group", "kick", "hack", "c"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(err.contains("c removed from group hack"), "{err}");
+	assert!(err.contains("its link is closing"), "{err}");
+	assert!(err.contains("with its code c could join again"), "{err}");
+	assert!(!std::fs::read_to_string(&file).unwrap().contains("name = \"c\""));
+	let o = sc(f.path(), &["group", "kick", "hack", "d"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("group show"), "{}", text(&o.stderr));
+}
+
+#[test]
+fn kick_says_when_another_member_still_introduces_the_peer() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Reload => vec![ApiResponse::Ok],
+		ApiRequest::Groups => {
+			let mut g = hack();
+			g.members[0].introduced_by = Some("c".into());
+			vec![ApiResponse::Groups { groups: vec![g] }]
+		}
+		_ => vec![ApiResponse::Status(Default::default())],
+	});
+	let o = sc(f.path(), &["group", "kick", "hack", "b"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("b is still a member through an introduction by c: kick c too"),
+		"{err}"
+	);
+	assert!(!err.contains("could join again") && !err.contains("its link"), "{err}");
+}
+
+#[test]
+fn nodes_and_status_show_groups_listeners_and_invites() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Nodes => {
+			let n = |name: &str, group: Option<&str>| sc_proto::api::NodeStatus {
+				info: sc_proto::NodeInfo {
+					name: name.into(),
+					..Default::default()
+				},
+				group: group.map(String::from),
+				online: true,
+				..Default::default()
+			};
+			vec![ApiResponse::Nodes {
+				nodes: vec![n("alpha", None), n("b", Some("hack")), n("x", None)],
+			}]
+		}
+		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			listen: vec!["127.0.0.1:7810".into()],
+			invites: 2,
+			..Default::default()
+		})],
+	});
+	let o = sc(f.path(), &["nodes"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(out.lines().next().unwrap().starts_with("NODE"), "{out}");
+	assert!(out.lines().next().unwrap().contains(" GROUP "), "{out}");
+	let row = |out: &str, n: &str| out.lines().find(|l| l.starts_with(&format!("{n} "))).map(String::from);
+	assert!(
+		row(&out, "b").unwrap().split_whitespace().nth(2) == Some("hack"),
+		"{out}"
+	);
+	assert!(row(&out, "x").is_some());
+	let o = sc(f.path(), &["nodes", "--group", "hack"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(
+		row(&out, "b").is_some() && row(&out, "x").is_none() && row(&out, "alpha").is_none(),
+		"{out}"
+	);
+	let o = sc(f.path(), &["nodes", "--group", "nope"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("no group nope"));
+	let o = sc(f.path(), &["status"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(
+		out.lines()
+			.any(|l| l.starts_with("listen") && l.ends_with("127.0.0.1:7810")),
+		"{out}"
+	);
+	assert!(
+		out.lines().any(|l| l.starts_with("invites") && l.ends_with("2 open")),
+		"{out}"
+	);
+}

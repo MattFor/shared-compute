@@ -19,6 +19,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
 use sc_config::{Config, GroupConfig, Paths};
+use sc_jobs::KeptRules;
 use sc_proto::api::{NodeStatus, StashEvent};
 use sc_proto::{
 	AttachmentRef, BLOB_CHUNK, FRAME_ROOM, FileEntry, MAX_LIST_PARTS, MsgId, StashEntry, StashFrame, StashMsg, now_ms,
@@ -48,6 +49,8 @@ const PROGRESS_STEP: u64 = 8 * MB;
 /// Most offers whose file lists may be arriving in parts at once, and from any one node.
 const MAX_LISTS: usize = 4;
 const MAX_LISTS_PER_NODE: usize = 1;
+/// Most files of a kept job result that `get` names one by one as left out.
+const LEFT_OUT_LINES: usize = 50;
 
 /// `meta.json` on the holder, one line of `stash.jsonl` on the origin.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -58,6 +61,10 @@ struct Record {
 	/// On the holder: the origin's group when it was stored, whose `stash_max_gb` the item counts against.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	group: Option<String>,
+	/// A kept job result's artefact rules, set by this node from its own job; `None` in records written before
+	/// `get` checked kept results.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	rules: Option<KeptRules>,
 }
 
 /// Both roles of one node.
@@ -97,6 +104,8 @@ struct Waiter {
 struct Fetch {
 	dir: PathBuf,
 	expect: Option<Vec<FileEntry>>,
+	/// Without `expect`: the most entries and bytes the holder may send, as it reported when it kept the item.
+	most: Option<(u64, u64)>,
 	inc: Option<Incoming>,
 	/// The holder's file list so far and the parts still to come.
 	list: Option<(Vec<FileEntry>, u32)>,
@@ -233,13 +242,14 @@ impl Stash {
 	}
 
 	/// Fetch an item back (into its source folder unless `to`), verify hashes, then optionally delete it remotely.
+	/// Returns what was left out of a kept job result (`path: reason`), by the rules in [`vet_kept`].
 	pub async fn get(
 		&self,
 		id: &str,
 		to: Option<String>,
 		delete_remote: bool,
 		events: mpsc::Sender<StashEvent>,
-	) -> Result<()> {
+	) -> Result<Vec<String>> {
 		let r = self.get_inner(id, to, delete_remote, &events).await;
 		if let Err(e) = &r {
 			let _ = events
@@ -265,12 +275,25 @@ impl Stash {
 
 	/// Record a job's kept results (`JobMsg::Kept`), stored on the executor, so `list`, `get` and `remove` know
 	/// them. Without `--to`, `get` puts the files inside `source[0]`, so the caller should set `source` to the
-	/// job's folder itself rather than take it from the executor.
-	pub fn record(&self, entry: StashEntry) -> Result<()> {
-		self.upsert(Record {
-			entry: StashEntry { kept: true, ..entry },
-			..Default::default()
-		})
+	/// job's folder itself rather than take it from the executor. `rules` is what the job asked to have brought
+	/// back; `get` applies it. An id this node knows already is refused: the executor chose it.
+	pub fn record(&self, entry: StashEntry, rules: KeptRules) -> Result<()> {
+		let (id, mut known) = (entry.id.clone(), false);
+		self.update(|recs| {
+			known = recs.iter().any(|r| r.entry.id == entry.id);
+			if !known {
+				recs.push(Record {
+					entry: StashEntry { kept: true, ..entry },
+					files: Vec::new(),
+					rules: Some(rules),
+					group: None,
+				});
+			}
+		})?;
+		if known {
+			bail!("item {id} is already in this node's stash records: the kept results were not recorded")
+		}
+		Ok(())
 	}
 
 	/// A stash frame arrived from `from` (the daemon already checked `store` where [`needs_store`] says so, and
@@ -367,6 +390,7 @@ impl Stash {
 			},
 			files,
 			group: None,
+			rules: None,
 		};
 		self.upsert(rec.clone())?;
 		let _ = events
@@ -536,7 +560,7 @@ impl Stash {
 		to: Option<String>,
 		delete_remote: bool,
 		events: &mpsc::Sender<StashEvent>,
-	) -> Result<()> {
+	) -> Result<Vec<String>> {
 		let mut rec = self.find(id)?;
 		let item: MsgId = rec.entry.id.parse()?;
 		let to = to.map(PathBuf::from);
@@ -550,6 +574,22 @@ impl Stash {
 			(None, None) => bail!("item {} has no source path: give a destination", rec.entry.id),
 		};
 		fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
+		// A kept job result is the executor's output: it lands only by the artefact rules (DESIGN.md, Kept results).
+		// Only kept results are recorded without a file list, those from before `kept` existed included.
+		let unlisted = rec.entry.kept || rec.files.is_empty();
+		let kept = match (&rec.rules, rec.entry.source.first()) {
+			_ if !unlisted => None,
+			(rules, Some(folder)) if to.is_none() || overlap(&base, Path::new(folder)) => Some((
+				rules.clone().with_context(|| {
+					format!(
+						"item {} was kept before stash get checked kept results: give --to DIR, a folder outside the job's folder",
+						item.short()
+					)
+				})?,
+				true,
+			)),
+			(rules, _) => Some((rules.clone().unwrap_or_default(), false)),
+		};
 		let tmp = TempDir(base.join(format!(".{}.stash-partial", item.short())));
 		let _ = fs::remove_dir_all(&tmp.0);
 		let holder = rec.entry.holder.clone();
@@ -560,6 +600,7 @@ impl Stash {
 			Some(Fetch {
 				dir: tmp.0.clone(),
 				expect,
+				most: unlisted.then_some((rec.entry.files, rec.entry.size)),
 				inc: None,
 				list: None,
 			}),
@@ -588,8 +629,14 @@ impl Stash {
 		}
 		drop(w);
 		let (dir, entry, dest) = (tmp.0.clone(), rec.entry.clone(), to.clone());
-		let side = tokio::task::spawn_blocking(move || place_all(&dir, &files, &entry, dest.as_deref(), delete_remote))
-			.await??;
+		let (side, mut left) = tokio::task::spawn_blocking(move || {
+			let (files, left) = match kept {
+				Some((rules, own)) => vet_kept(files, &rules, &base, own)?,
+				None => (files, Vec::new()),
+			};
+			anyhow::Ok((place_all(&dir, &files, &entry, dest.as_deref(), delete_remote)?, left))
+		})
+		.await??;
 		drop(tmp);
 		for path in side {
 			tracing::warn!("a different file was in the way; the stashed copy is {path}");
@@ -599,11 +646,16 @@ impl Stash {
 		let _ = events.send(StashEvent::Fetched { path }).await;
 		rec.entry.local_removed = false;
 		self.upsert(rec.clone())?;
-		if delete_remote {
+		if delete_remote && !left.is_empty() {
+			left.push(format!(
+				"the item stays on {holder}, since files were left out: 'stash get {} --to DIR' fetches them all",
+				item.short()
+			));
+		} else if delete_remote {
 			self.delete_remote(&holder, item).await?;
 			self.forget(&rec.entry.id)?;
 		}
-		Ok(())
+		Ok(left)
 	}
 
 	async fn delete_remote(&self, holder: &str, item: MsgId) -> Result<()> {
@@ -984,6 +1036,7 @@ impl Stash {
 				entry,
 				files: h.inc.files.clone(),
 				group: h.group.clone(),
+				rules: None,
 			})?)?;
 			f.sync_all()?;
 			// Windows renames no folder with a file open inside.
@@ -1202,6 +1255,19 @@ impl Fetch {
 	}
 
 	fn start(&mut self, files: Vec<FileEntry>) -> Result<bool> {
+		if let Some((count, size)) = self.most {
+			let total = files
+				.iter()
+				.filter(|f| is_data(f))
+				.map(|f| f.size)
+				.fold(0u64, u64::saturating_add);
+			if files.len() as u64 > count || total > size {
+				bail!(
+					"the holder now lists {} entries and {total} bytes, more than the {count} and {size} it kept",
+					files.len()
+				)
+			}
+		}
 		if let Some(e) = &self.expect {
 			let sorted = |v: &[FileEntry]| {
 				let mut v = v.to_vec();
@@ -1666,6 +1732,32 @@ fn make_dirs(root: &Path, rel: &str) -> Result<PathBuf> {
 		}
 	}
 	Ok(p)
+}
+
+/// Whether `a` and `b` are the same folder or one holds the other.
+fn overlap(a: &Path, b: &Path) -> bool {
+	let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+	let (a, b) = (real(a), real(b));
+	a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// The files of a kept job result that may land under `root`, by [`KeptRules::check`]: the job's own artefact rules
+/// when `own` (`root` is the job's folder, inside it or above it), else no hidden path and no new executable bit
+/// unless `outputs` asked for it. Returns them and a line for each one left out (at most [`LEFT_OUT_LINES`]).
+fn vet_kept(files: Vec<FileEntry>, rules: &KeptRules, root: &Path, own: bool) -> Result<(Vec<FileEntry>, Vec<String>)> {
+	let globs = rules.globs()?;
+	let (mut keep, mut left, mut more) = (Vec::new(), Vec::new(), 0);
+	for f in files {
+		match rules.check(&globs, root, &f, own) {
+			Ok(f) => keep.push(f),
+			Err(_) if left.len() == LEFT_OUT_LINES => more += 1,
+			Err(why) => left.push(format!("left out {}: {why}", f.path.escape_debug())),
+		}
+	}
+	if more > 0 {
+		left.push(format!("left out {more} more files"));
+	}
+	Ok((keep, left))
 }
 
 /// Move verified files from `tmp` into place. A different file in the way is never overwritten: the fetched copy
@@ -2219,6 +2311,8 @@ mod tests {
 			name: "job".into(),
 			holder: "b".into(),
 			state: "stored".into(),
+			size: 13,
+			files: 1,
 			..Default::default()
 		};
 		let files = vec![FileEntry {
@@ -2233,12 +2327,13 @@ mod tests {
 				entry: entry.clone(),
 				files,
 				group: None,
+				rules: None,
 			})
 			.unwrap(),
 		)
 		.unwrap();
 		assert_eq!(p.b.used_mb(), 1);
-		p.a.record(entry).unwrap();
+		p.a.record(entry, KeptRules::default()).unwrap();
 		let dest = p.home_a.path().join("dest");
 		let (tx, _rx) = events();
 		p.a.get(&item.to_string()[..8], Some(s(&dest)), false, tx)
@@ -2261,6 +2356,190 @@ mod tests {
 		assert!(!dir.exists() && p.a.list().is_empty());
 	}
 
+	/// A kept job result on hostile holder `b`, for the job folder `<home_a>/project`: `(path, data, mode)`.
+	fn hold_kept(p: &Pair, files: &[(&str, &[u8], u32)]) -> StashEntry {
+		let item = MsgId::random();
+		let dir = p.home_b.path().join("cache/stash/a").join(item.to_string());
+		let list: Vec<FileEntry> = files
+			.iter()
+			.map(|(path, data, mode)| {
+				let f = dir.join("files").join(path);
+				fs::create_dir_all(f.parent().unwrap()).unwrap();
+				fs::write(f, data).unwrap();
+				FileEntry {
+					path: (*path).into(),
+					hash: Sha256::digest(data).to_vec(),
+					size: data.len() as u64,
+					mode: *mode,
+					link: None,
+				}
+			})
+			.collect();
+		let entry = StashEntry {
+			id: item.to_string(),
+			name: "job".into(),
+			source: vec![s(&p.home_a.path().join("project"))],
+			holder: "b".into(),
+			state: "stored".into(),
+			size: list.iter().map(|f| f.size).sum(),
+			files: list.len() as u64,
+			..Default::default()
+		};
+		let meta = Record {
+			entry: entry.clone(),
+			files: list,
+			rules: None,
+			group: None,
+		};
+		fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+		entry
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn kept_results_land_only_by_the_jobs_artefact_rules() {
+		let mode = |p: &Path| os::mode_of(&fs::symlink_metadata(p).unwrap()) & 0o777;
+		let p = pair(cfg("b", 1, 0), None);
+		let project = p.home_a.path().join("project");
+		let outside = p.home_a.path().join("outside");
+		for d in [project.join(".git/hooks"), outside.clone()] {
+			fs::create_dir_all(d).unwrap();
+		}
+		fs::write(project.join("ok.txt"), "before").unwrap();
+		fs::write(project.join("tool.sh"), "before").unwrap();
+		sc_config::set_mode(&project.join("tool.sh"), 0o755).unwrap();
+		os::symlink(&s(&outside), &project.join("linked")).unwrap();
+		let sent: &[(&str, &[u8], u32)] = &[
+			("build.rs", b"fn main() {}", 0o644),
+			(".envrc", b"evil", 0o644),
+			(".git/hooks/pre-commit", b"evil", 0o755),
+			("linked/evil.txt", b"evil", 0o644),
+			("ok.txt", b"now executable", 0o755),
+			("tool.sh", b"still executable", 0o755),
+			("out/report.bin", b"asked for", 0o755),
+		];
+		let rules = KeptRules {
+			outputs: vec!["out/*".into()],
+			return_changed: true,
+			no_inputs: false,
+		};
+		let (tx, _rx) = events();
+		let e = hold_kept(&p, sent);
+		p.a.record(e.clone(), rules.clone()).unwrap();
+		let left = p.a.get(&e.id, None, false, tx).await.unwrap();
+		for gone in ["build.rs", ".envrc", ".git/hooks/pre-commit", "linked/evil.txt"] {
+			assert!(
+				left.iter().any(|l| l.starts_with(&format!("left out {gone}: "))),
+				"{gone}: {left:?}"
+			);
+			assert!(!project.join(format!("{gone}.from-stash")).exists(), "{gone}");
+		}
+		assert!(!project.join("build.rs").exists() && !project.join(".envrc").exists());
+		assert!(!project.join(".git/hooks/pre-commit").exists() && !outside.join("evil.txt").exists());
+		assert_eq!(fs::read_to_string(project.join("ok.txt")).unwrap(), "before");
+		assert_eq!(mode(&project.join("ok.txt.from-stash")), 0o644, "no new executable bit");
+		assert_eq!(
+			mode(&project.join("tool.sh.from-stash")),
+			0o755,
+			"the local file has it"
+		);
+		assert_eq!(mode(&project.join("out/report.bin")), 0o755, "--out asked for it");
+		assert_eq!(left.len(), 4, "{left:?}");
+
+		// `--to` a folder inside the job's folder, or one above it, is the job's folder too.
+		for (to, rel) in [(project.join("sub"), "sub/"), (p.home_a.path().to_path_buf(), "")] {
+			let (tx, _rx) = events();
+			let left = p.a.get(&e.id, Some(s(&to)), false, tx).await.unwrap();
+			assert!(!to.join("build.rs").exists() && !to.join(".envrc").exists(), "{rel}");
+			assert!(
+				left.iter().any(|l| l.starts_with("left out build.rs: ")),
+				"{rel}: {left:?}"
+			);
+		}
+
+		// Another folder takes new files, but still no hidden path and no new executable bit.
+		let inspect = p.home_a.path().join("inspect");
+		let (tx, _rx) = events();
+		let left = p.a.get(&e.id, Some(s(&inspect)), true, tx).await.unwrap();
+		assert_eq!(fs::read_to_string(inspect.join("build.rs")).unwrap(), "fn main() {}");
+		assert_eq!(mode(&inspect.join("ok.txt")), 0o644);
+		assert_eq!(mode(&inspect.join("out/report.bin")), 0o755);
+		assert!(!inspect.join(".envrc").exists() && !inspect.join(".git").exists());
+		assert!(
+			left.last().is_some_and(|l| l.contains("the item stays on b")),
+			"a delete that would lose files left out: {left:?}"
+		);
+		assert_eq!(p.a.list().len(), 1);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn kept_records_are_never_overwritten_and_old_ones_need_another_folder() {
+		let p = pair(cfg("b", 1, 0), None);
+		let e = hold_kept(&p, &[("result.txt", b"r", 0o644)]);
+		p.a.record(e.clone(), KeptRules::default()).unwrap();
+		let again = p.a.record(
+			StashEntry {
+				holder: "c".into(),
+				..e.clone()
+			},
+			KeptRules::default(),
+		);
+		assert!(format!("{:#}", again.unwrap_err()).contains("already in this node's stash records"));
+		assert_eq!(p.a.list()[0].holder, "b", "the first record stands");
+
+		// A record from before `get` checked kept results has no rules.
+		p.a.upsert(Record {
+			entry: StashEntry {
+				kept: true,
+				..e.clone()
+			},
+			files: Vec::new(),
+			rules: None,
+			group: None,
+		})
+		.unwrap();
+		let (tx, _rx) = events();
+		let err = p.a.get(&e.id, None, false, tx).await.unwrap_err();
+		assert!(format!("{err:#}").contains("give --to DIR"), "{err:#}");
+		assert!(!p.home_a.path().join("project/result.txt").exists());
+		let (tx, _rx) = events();
+		let dest = p.home_a.path().join("elsewhere");
+		p.a.get(&e.id, Some(s(&dest)), false, tx).await.unwrap();
+		assert_eq!(fs::read_to_string(dest.join("result.txt")).unwrap(), "r");
+
+		// One from before `kept` existed has neither the flag nor a file list: the same holds for it.
+		p.a.upsert(Record {
+			entry: StashEntry {
+				kept: false,
+				..e.clone()
+			},
+			files: Vec::new(),
+			rules: None,
+			group: None,
+		})
+		.unwrap();
+		let (tx, _rx) = events();
+		let err = p.a.get(&e.id, None, false, tx).await.unwrap_err();
+		assert!(format!("{err:#}").contains("give --to DIR"), "{err:#}");
+		assert!(!p.home_a.path().join("project/result.txt").exists());
+
+		// A holder that sends more than it reported when it kept the item gets nothing written.
+		let big = hold_kept(&p, &[("a.txt", b"a", 0o644), ("b.txt", b"b", 0o644)]);
+		p.a.record(
+			StashEntry {
+				files: 1,
+				..big.clone()
+			},
+			KeptRules::default(),
+		)
+		.unwrap();
+		let (tx, _rx) = events();
+		let dest = p.home_a.path().join("big");
+		let err = p.a.get(&big.id, Some(s(&dest)), false, tx).await.unwrap_err();
+		assert!(format!("{err:#}").contains("more than the 1 and 2 it kept"), "{err:#}");
+		assert!(!dest.join("a.txt").exists() && !dest.join("b.txt").exists());
+	}
+
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn item_held_by_this_node_itself() {
 		let home = tempfile::tempdir().unwrap();
@@ -2274,6 +2553,8 @@ mod tests {
 		let entry = StashEntry {
 			id: item.to_string(),
 			holder: "a".into(),
+			size: 9,
+			files: 1,
 			..Default::default()
 		};
 		let files = vec![FileEntry {
@@ -2288,11 +2569,12 @@ mod tests {
 				entry: entry.clone(),
 				files,
 				group: None,
+				rules: None,
 			})
 			.unwrap(),
 		)
 		.unwrap();
-		a.record(entry).unwrap();
+		a.record(entry, KeptRules::default()).unwrap();
 		let dest = home.path().join("dest");
 		let (etx, _erx) = events();
 		a.get(&item.to_string(), Some(s(&dest)), true, etx).await.unwrap();

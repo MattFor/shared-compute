@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 base64.workspace = true
 serde.workspace = true
 mdns-sd.workspace = true
+if-addrs.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 

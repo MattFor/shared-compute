@@ -5,7 +5,11 @@
 //! Flow control on top of the frame types: each side may have at most [`WINDOW`] `Data` frames of at most
 //! [`CHUNK`] bytes unacknowledged; the receiver answers every `Data` it has written to its socket with an empty
 //! `Data`, which grants one more. A slow reader therefore slows the writer without blocking the link for other
-//! traffic. Frames of a connection must arrive in `seq` order; a gap, an overrun or an oversized `Data` drops it.
+//! traffic. Frames of a connection must arrive in `seq` order; a gap, an overrun or an oversized `Data` drops it,
+//! and the side that saw it says so with an `Error`, so neither side waits on a connection the other has dropped.
+//!
+//! A refusal is never silent: [`Tunnels::probe`] lets `forward` fail with the far node's reason before it listens,
+//! and a connection that fails later for a reason on the far side or in the mesh sends a line to [`Notes`].
 
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::Config;
@@ -21,12 +25,21 @@ use tokio::task::JoinSet;
 /// Outgoing tunnel frames: `(destination node, frame)`.
 pub type FrameTx = mpsc::Sender<(String, TunnelFrame)>;
 
+/// Whether the mesh has a route to a node now.
+pub type Reachable = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Lines for the person who started a forward: why a connection through it failed. Sent with `try_send`, so a full
+/// channel drops lines rather than slowing the tunnel.
+pub type Notes = mpsc::Sender<String>;
+
 /// Largest `Data` payload.
 pub const CHUNK: usize = 64 << 10;
 /// `Data` frames a side may have in flight before the far side grants more.
 pub const WINDOW: usize = 64;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest reason from the far side that is passed on.
+const REASON_CHARS: usize = 200;
 
 /// Both ends of every tunnel on this node.
 pub struct Tunnels {
@@ -36,6 +49,7 @@ pub struct Tunnels {
 struct Inner {
 	cfg: Arc<Config>,
 	tx: FrameTx,
+	reachable: Reachable,
 	/// Live connections by far node and connection id, both roles.
 	conns: Mutex<HashMap<(String, MsgId), Conn>>,
 }
@@ -48,18 +62,70 @@ struct Conn {
 	credit: Arc<Semaphore>,
 	/// The `seq` expected next from the far side.
 	next_seq: u32,
+	/// Frames to the far side.
+	link: Arc<Link>,
+}
+
+/// A failure the far node or the mesh caused, not this side's socket: worth a line in [`Notes`].
+#[derive(Debug)]
+struct FarSide(String);
+
+impl std::fmt::Display for FarSide {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for FarSide {}
+
+fn far(msg: String) -> anyhow::Error {
+	FarSide(msg).into()
+}
+
+/// A reason from the far side as it may be shown here: no control characters, at most [`REASON_CHARS`].
+fn clean(reason: &str) -> String {
+	reason.chars().filter(|c| !c.is_control()).take(REASON_CHARS).collect()
 }
 
 impl Tunnels {
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, tx: FrameTx) -> Self {
+	pub fn new(cfg: Arc<Config>, tx: FrameTx, reachable: Reachable) -> Self {
 		Self {
 			inner: Arc::new(Inner {
 				cfg,
 				tx,
+				reachable,
 				conns: Mutex::default(),
 			}),
 		}
+	}
+
+	/// Open one connection to `target` on `node` and close it again, so `forward` fails with the far node's reason
+	/// before it listens: no `tunnel` permission there, `target` not in its `tunnel.allow`, nothing listening, no
+	/// route, no answer. It uses only `Open`, `Opened` and `Error`, so a far node of any version answers it.
+	pub async fn probe(&self, node: &str, target: &str) -> Result<()> {
+		if node == self.inner.cfg.name {
+			bail!("{node} is this node: connect to {target} directly")
+		}
+		if !(self.inner.reachable)(node) {
+			bail!("no route to {node}: 'shared-compute status' shows this node's links")
+		}
+		let key = (node.to_string(), MsgId::random());
+		let (mut rx, _credit, link) = self.inner.register(key.clone(), 0);
+		let r = async {
+			link.send(TunnelMsg::Open { target: target.into() }).await?;
+			opened(node, &mut rx).await
+		}
+		.await;
+		// Still ours: opened, or no answer yet; either way the far side must let go of the target.
+		if self.inner.forget(&key).is_some() {
+			let _ = link
+				.send(TunnelMsg::Error {
+					reason: "the check is done".into(),
+				})
+				.await;
+		}
+		r
 	}
 
 	/// Listen on `listen` and forward every accepted connection to `target` on `node` until `stop` resolves.
@@ -68,22 +134,25 @@ impl Tunnels {
 		node: String,
 		target: String,
 		listen: String,
-		stop: tokio::sync::oneshot::Receiver<()>,
+		stop: oneshot::Receiver<()>,
+		notes: Notes,
 	) -> Result<()> {
 		let listener = TcpListener::bind(&listen)
 			.await
 			.with_context(|| format!("listening on {listen}"))?;
-		self.serve(listener, node, target, stop).await
+		self.serve(listener, node, target, stop, notes).await
 	}
 
 	/// [`Tunnels::forward`] on a listener the caller bound (an ephemeral port, a socket handed over). When `stop`
-	/// resolves or its sender is dropped, every connection of this forward is closed on both sides.
+	/// resolves or its sender is dropped, every connection of this forward is closed on both sides. A connection
+	/// the far node refuses, or that fails there or in the mesh, sends a line to `notes`.
 	pub async fn serve(
 		&self,
 		listener: TcpListener,
 		node: String,
 		target: String,
 		mut stop: oneshot::Receiver<()>,
+		notes: Notes,
 	) -> Result<()> {
 		if node == self.inner.cfg.name {
 			bail!("{node} is this node: connect to {target} directly")
@@ -99,9 +168,10 @@ impl Tunnels {
 					Ok((sock, _)) => {
 						let conn = MsgId::random();
 						ids.insert(conn);
-						let (inner, node, target) = (self.inner.clone(), node.clone(), target.clone());
+						let (inner, node, target, notes) =
+							(self.inner.clone(), node.clone(), target.clone(), notes.clone());
 						live.spawn(async move {
-							inner.client(node, target, sock, conn).await;
+							inner.client(node, target, sock, conn, notes).await;
 							conn
 						});
 					}
@@ -116,9 +186,9 @@ impl Tunnels {
 		live.shutdown().await;
 		// Aborted pumps cannot tell the far side, so say it here.
 		for conn in ids {
-			if self.inner.forget(&(node.clone(), conn)) {
-				let link = Link::new(self.inner.tx.clone(), node.clone(), conn);
-				let _ = link
+			if let Some(c) = self.inner.forget(&(node.clone(), conn)) {
+				let _ = c
+					.link
 					.send(TunnelMsg::Error {
 						reason: "forward stopped".into(),
 					})
@@ -137,26 +207,48 @@ impl Tunnels {
 		}
 		let mut conns = lock(&self.inner.conns);
 		let Some(c) = conns.get_mut(&key) else { return };
-		let ok = frame.seq == c.next_seq
-			&& match frame.msg {
+		// `Some(broken)` ends the connection: `true` when the far side broke the protocol.
+		let end = if frame.seq != c.next_seq {
+			Some(true)
+		} else {
+			match frame.msg {
 				TunnelMsg::Data(d) if d.is_empty() => {
 					if c.credit.available_permits() < WINDOW {
 						c.credit.add_permits(1);
 					}
-					true
+					None
 				}
-				TunnelMsg::Data(d) if d.len() > CHUNK => false,
+				TunnelMsg::Data(d) if d.len() > CHUNK => Some(true),
 				TunnelMsg::Error { reason } => {
 					let _ = c.to_sock.try_send(TunnelMsg::Error { reason });
-					false
+					Some(false)
 				}
 				// The channel holds a full window plus the closing frames, so it is only full when the far side
 				// sent more than it was granted.
-				msg => c.to_sock.try_send(msg).is_ok(),
-			};
+				msg => c.to_sock.try_send(msg).is_err().then_some(true),
+			}
+		};
 		c.next_seq = c.next_seq.wrapping_add(1);
-		if !ok && let Some(c) = conns.remove(&key) {
-			c.credit.close();
+		let Some(broken) = end else { return };
+		let Some(c) = conns.remove(&key) else { return };
+		c.credit.close();
+		if broken {
+			tracing::info!(
+				"dropped tunnel {} with {from}: a frame out of order or over its window",
+				key.1.short()
+			);
+			let _ = c.to_sock.try_send(TunnelMsg::Error {
+				reason: format!("{from} sent a frame out of order or over its window"),
+			});
+			// Tell the far side too, or it would wait on a connection that is gone here.
+			tokio::spawn(async move {
+				let _ = c
+					.link
+					.send(TunnelMsg::Error {
+						reason: "a frame came out of order or over the window".into(),
+					})
+					.await;
+			});
 		}
 	}
 
@@ -192,9 +284,8 @@ impl Tunnels {
 			});
 			return;
 		}
-		let (rx, credit) = inner.register(key.clone(), 1);
+		let (rx, credit, link) = inner.register(key.clone(), 1);
 		tokio::spawn(async move {
-			let link = Link::new(inner.tx.clone(), key.0.clone(), key.1);
 			let r = async {
 				let sock = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
 					.await
@@ -209,48 +300,62 @@ impl Tunnels {
 	}
 }
 
+/// The far side's answer to `Open`: `Opened`, or why not.
+async fn opened(node: &str, rx: &mut mpsc::Receiver<TunnelMsg>) -> Result<()> {
+	match tokio::time::timeout(OPEN_TIMEOUT, rx.recv()).await {
+		Ok(Some(TunnelMsg::Opened)) => Ok(()),
+		Ok(Some(TunnelMsg::Error { reason })) => Err(far(format!("{node} refused: {}", clean(&reason)))),
+		Ok(_) => Err(far(format!("{node} dropped the connection"))),
+		Err(_) => Err(far(format!("no answer from {node} in {} s", OPEN_TIMEOUT.as_secs()))),
+	}
+}
+
 impl Inner {
 	/// Client end: one accepted local connection.
-	async fn client(self: Arc<Self>, node: String, target: String, sock: TcpStream, conn: MsgId) {
+	async fn client(self: Arc<Self>, node: String, target: String, sock: TcpStream, conn: MsgId, notes: Notes) {
 		let key = (node.clone(), conn);
-		let (mut rx, credit) = self.register(key.clone(), 0);
-		let link = Link::new(self.tx.clone(), node.clone(), conn);
+		let (mut rx, credit, link) = self.register(key.clone(), 0);
 		let r = async {
-			link.send(TunnelMsg::Open { target }).await?;
-			match tokio::time::timeout(OPEN_TIMEOUT, rx.recv()).await {
-				Ok(Some(TunnelMsg::Opened)) => {}
-				Ok(Some(TunnelMsg::Error { reason })) => bail!("{node} refused: {reason}"),
-				Ok(_) => bail!("{node} dropped the connection"),
-				Err(_) => bail!("no answer from {node}"),
+			if !(self.reachable)(&node) {
+				return Err(far(format!("no route to {node}")));
 			}
+			link.send(TunnelMsg::Open { target: target.clone() }).await?;
+			opened(&node, &mut rx).await?;
 			pump(sock, rx, credit, &link).await
 		}
 		.await;
+		if let Err(e) = &r
+			&& let Some(f) = e.downcast_ref::<FarSide>()
+		{
+			let _ = notes.try_send(format!("a connection to {target} on {node} failed: {f}"));
+		}
 		self.finish(&key, &link, r).await;
 	}
 
-	fn register(&self, key: (String, MsgId), next_seq: u32) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>) {
+	fn register(&self, key: (String, MsgId), next_seq: u32) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>, Arc<Link>) {
 		let (to_sock, rx) = mpsc::channel(WINDOW + 4);
 		let credit = Arc::new(Semaphore::new(WINDOW));
+		let link = Arc::new(Link::new(self.tx.clone(), key.0.clone(), key.1));
 		lock(&self.conns).insert(
 			key,
 			Conn {
 				to_sock,
 				credit: credit.clone(),
 				next_seq,
+				link: link.clone(),
 			},
 		);
-		(rx, credit)
+		(rx, credit, link)
 	}
 
-	/// Drop a connection's entry; whether it was still there.
-	fn forget(&self, key: &(String, MsgId)) -> bool {
-		lock(&self.conns).remove(key).is_some()
+	/// Drop a connection's entry, if it was still there.
+	fn forget(&self, key: &(String, MsgId)) -> Option<Conn> {
+		lock(&self.conns).remove(key)
 	}
 
 	async fn finish(&self, key: &(String, MsgId), link: &Link, r: Result<()>) {
 		// An entry already gone means the far side ended it, so it needs no `Error` back.
-		let ours = self.forget(key);
+		let ours = self.forget(key).is_some();
 		if let Err(e) = r {
 			tracing::debug!("tunnel {} with {} ended: {e:#}", key.1.short(), key.0);
 			if ours {
@@ -312,7 +417,7 @@ async fn pump(sock: TcpStream, mut rx: mpsc::Receiver<TunnelMsg>, credit: Arc<Se
 			credit
 				.acquire()
 				.await
-				.map_err(|_| anyhow!("connection dropped"))?
+				.map_err(|_| far("the far side ended the connection".into()))?
 				.forget();
 			link.send(TunnelMsg::Data(buf[..n].to_vec())).await?;
 		}
@@ -325,11 +430,11 @@ async fn pump(sock: TcpStream, mut rx: mpsc::Receiver<TunnelMsg>, credit: Arc<Se
 					link.send(TunnelMsg::Data(Vec::new())).await?;
 				}
 				TunnelMsg::Close => return wr.shutdown().await.map_err(Into::into),
-				TunnelMsg::Error { reason } => bail!("far side: {reason}"),
+				TunnelMsg::Error { reason } => return Err(far(clean(&reason))),
 				_ => {}
 			}
 		}
-		bail!("connection dropped")
+		Err(far("the tunnel broke".into()))
 	};
 	tokio::try_join!(up, down).map(|_| ())
 }
@@ -366,16 +471,43 @@ mod tests {
 		(addr, rx)
 	}
 
-	fn relay(mut rx: mpsc::Receiver<(String, TunnelFrame)>, from: &'static str, to: Arc<Tunnels>) {
+	fn relay(rx: mpsc::Receiver<(String, TunnelFrame)>, from: &'static str, to: Arc<Tunnels>) {
+		relay_losing(rx, from, to, usize::MAX);
+	}
+
+	/// [`relay`] that loses the `lose`th non-empty `Data` frame, as a mesh without custody may, and then notifies.
+	fn relay_losing(
+		mut rx: mpsc::Receiver<(String, TunnelFrame)>,
+		from: &'static str,
+		to: Arc<Tunnels>,
+		lose: usize,
+	) -> Arc<tokio::sync::Notify> {
+		let lost = Arc::new(tokio::sync::Notify::new());
+		let l2 = lost.clone();
 		tokio::spawn(async move {
+			let mut data = 0;
 			while let Some((_, f)) = rx.recv().await {
+				if matches!(&f.msg, TunnelMsg::Data(d) if !d.is_empty()) {
+					data += 1;
+					if data == lose {
+						l2.notify_one();
+						continue;
+					}
+				}
 				to.deliver(from, f);
 			}
 		});
+		lost
 	}
 
-	/// Client node `a`, server node `b` allowing `allow`; a forward on an ephemeral port to `target` on `b`.
-	async fn setup(allow: &str, target: &str) -> (String, oneshot::Sender<()>, Arc<Tunnels>, Arc<Tunnels>) {
+	/// Client node `a`, server node `b` allowing `allow`, wired by relays.
+	fn pair(allow: &str) -> (Arc<Tunnels>, Arc<Tunnels>) {
+		let (a, b, _) = pair_losing(allow, usize::MAX);
+		(a, b)
+	}
+
+	/// [`pair`] whose relay from `a` loses its `lose`th data frame; the notify fires when it has.
+	fn pair_losing(allow: &str, lose: usize) -> (Arc<Tunnels>, Arc<Tunnels>, Arc<tokio::sync::Notify>) {
 		let mk = |name: &str, allow: Vec<String>| {
 			let mut c = Config {
 				name: name.into(),
@@ -386,16 +518,39 @@ mod tests {
 		};
 		let (ta, ra) = mpsc::channel(16);
 		let (tb, rb) = mpsc::channel(16);
-		let a = Arc::new(Tunnels::new(mk("a", vec![]), ta));
-		let b = Arc::new(Tunnels::new(mk("b", vec![allow.to_string()]), tb));
-		relay(ra, "a", b.clone());
+		let up: Reachable = Arc::new(|_| true);
+		let a = Arc::new(Tunnels::new(mk("a", vec![]), ta, up.clone()));
+		let b = Arc::new(Tunnels::new(mk("b", vec![allow.to_string()]), tb, up));
+		let lost = relay_losing(ra, "a", b.clone(), lose);
 		relay(rb, "b", a.clone());
+		(a, b, lost)
+	}
+
+	/// A forward from `a` on an ephemeral port to `target` on `b`: its address, its stop and its notes.
+	async fn serve(a: &Arc<Tunnels>, target: &str) -> (String, oneshot::Sender<()>, mpsc::Receiver<String>) {
 		let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = l.local_addr().unwrap().to_string();
 		let (stop, stop_rx) = oneshot::channel();
+		let (notes, notes_rx) = mpsc::channel(16);
 		let (fa, target) = (a.clone(), target.to_string());
-		tokio::spawn(async move { fa.serve(l, "b".into(), target, stop_rx).await.unwrap() });
+		tokio::spawn(async move { fa.serve(l, "b".into(), target, stop_rx, notes).await.unwrap() });
+		(addr, stop, notes_rx)
+	}
+
+	/// [`pair`] and [`serve`] without losses.
+	async fn setup(allow: &str, target: &str) -> (String, oneshot::Sender<()>, Arc<Tunnels>, Arc<Tunnels>) {
+		let (a, b) = pair(allow);
+		let (addr, stop, _) = serve(&a, target).await;
 		(addr, stop, a, b)
+	}
+
+	async fn no_conns(a: &Tunnels, b: &Tunnels) {
+		wait_for(async {
+			while !lock(&a.inner.conns).is_empty() || !lock(&b.inner.conns).is_empty() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await;
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -420,12 +575,123 @@ mod tests {
 		writer.await.unwrap();
 		assert!(back == payload, "echoed {} of {} bytes", back.len(), payload.len());
 		wait_for(eofs.recv()).await.unwrap();
-		wait_for(async {
-			while !lock(&a.inner.conns).is_empty() || !lock(&b.inner.conns).is_empty() {
-				tokio::time::sleep(Duration::from_millis(10)).await;
+		no_conns(&a, &b).await;
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_probe_gives_the_far_nodes_reason() {
+		let (target, mut eofs) = echo().await;
+		let (a, b) = pair(&target);
+		wait_for(a.probe("b", &target)).await.unwrap();
+		wait_for(eofs.recv())
+			.await
+			.expect("the probe closed its connection to the target");
+		no_conns(&a, &b).await;
+
+		let err = wait_for(a.probe("b", "127.0.0.1:1")).await.unwrap_err().to_string();
+		assert_eq!(err, "b refused: 127.0.0.1:1 is not in tunnel.allow");
+		let nothing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let closed = nothing.local_addr().unwrap().to_string();
+		drop(nothing);
+		let (a, b) = pair(&closed);
+		let err = wait_for(a.probe("b", &closed)).await.unwrap_err().to_string();
+		assert!(err.starts_with(&format!("b refused: connecting to {closed}")), "{err}");
+		no_conns(&a, &b).await;
+
+		let (tx, _rx) = mpsc::channel(1);
+		let alone = Tunnels::new(Arc::new(Config::default()), tx, Arc::new(|_| false));
+		let err = alone.probe("b", &target).await.unwrap_err().to_string();
+		assert!(err.starts_with("no route to b"), "{err}");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_refused_connection_sends_a_note() {
+		let (target, _eofs) = echo().await;
+		let (a, _b) = pair("127.0.0.1:1");
+		let (addr, _stop, mut notes) = serve(&a, &target).await;
+		let mut c = TcpStream::connect(&addr).await.unwrap();
+		let mut buf = Vec::new();
+		assert_eq!(wait_for(c.read_to_end(&mut buf)).await.unwrap_or(0), 0);
+		let note = wait_for(notes.recv()).await.unwrap();
+		assert_eq!(
+			note,
+			format!("a connection to {target} on b failed: b refused: {target} is not in tunnel.allow")
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_far_reason_is_cleaned_before_it_is_shown() {
+		// `b` never answers: a hostile far side's frames are delivered here by hand.
+		let (ta, mut ra) = mpsc::channel(16);
+		tokio::spawn(async move { while ra.recv().await.is_some() {} });
+		let me = Config {
+			name: "a".into(),
+			..Default::default()
+		};
+		let a = Arc::new(Tunnels::new(Arc::new(me), ta, Arc::new(|_| true)));
+		let (addr, _stop, mut notes) = serve(&a, "127.0.0.1:9").await;
+		let _c = TcpStream::connect(&addr).await.unwrap();
+		let conn = wait_for(async {
+			loop {
+				if let Some(k) = lock(&a.inner.conns).keys().next() {
+					break k.1;
+				}
+				tokio::time::sleep(Duration::from_millis(5)).await;
 			}
 		})
 		.await;
+		let reason = format!("\x1b]0;evil\x07{}", "x".repeat(1000));
+		a.deliver(
+			"b",
+			TunnelFrame {
+				conn,
+				seq: 0,
+				msg: TunnelMsg::Error { reason },
+			},
+		);
+		let note = wait_for(notes.recv()).await.unwrap();
+		assert!(!note.chars().any(char::is_control), "{note:?}");
+		assert!(
+			note.ends_with(&format!("b refused: ]0;evil{}", "x".repeat(REASON_CHARS - 7))),
+			"{note}"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_target_that_closes_early_ends_the_client_cleanly() {
+		let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let target = l.local_addr().unwrap().to_string();
+		tokio::spawn(async move {
+			while let Ok((mut s, _)) = l.accept().await {
+				let _ = s.write_all(b"bye").await;
+			}
+		});
+		let (a, b) = pair(&target);
+		let (addr, _stop, mut notes) = serve(&a, &target).await;
+		let mut c = TcpStream::connect(&addr).await.unwrap();
+		let mut back = Vec::new();
+		wait_for(c.read_to_end(&mut back)).await.unwrap();
+		assert_eq!(back, b"bye");
+		drop(c);
+		no_conns(&a, &b).await;
+		assert!(notes.try_recv().is_err(), "an orderly close is no failure");
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_client_that_leaves_mid_transfer_frees_both_sides() {
+		let (target, mut eofs) = echo().await;
+		let (a, b) = pair(&target);
+		let (addr, _stop, _notes) = serve(&a, &target).await;
+		let mut c = TcpStream::connect(&addr).await.unwrap();
+		// More than the window, never read back, then gone.
+		let w = tokio::spawn(async move {
+			let _ = c.write_all(&vec![7u8; 12 << 20]).await;
+		});
+		tokio::time::sleep(Duration::from_millis(300)).await;
+		w.abort();
+		let _ = w.await;
+		wait_for(eofs.recv()).await.expect("the target saw the client leave");
+		no_conns(&a, &b).await;
 	}
 
 	// Windows' loopback buffers grow with the backlog, so they take the whole payload before the bound shows.
@@ -461,6 +727,27 @@ mod tests {
 		let n = wait_for(c.read_to_end(&mut buf)).await.unwrap_or(0);
 		assert_eq!(n, 0, "closed without data");
 		assert!(lock(&a.inner.conns).is_empty());
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_lost_frame_closes_both_sides() {
+		let (target, mut eofs) = echo().await;
+		let (a, b, lost) = pair_losing(&target, 2);
+		let (addr, _stop, mut notes) = serve(&a, &target).await;
+		let mut c = TcpStream::connect(&addr).await.unwrap();
+		c.write_all(b"one").await.unwrap();
+		let mut buf = [0u8; 3];
+		wait_for(c.read_exact(&mut buf)).await.unwrap();
+		// The second chunk never reaches b, so the third arrives out of order.
+		c.write_all(b"two").await.unwrap();
+		wait_for(lost.notified()).await;
+		c.write_all(b"three").await.unwrap();
+		let mut rest = Vec::new();
+		let _ = wait_for(c.read_to_end(&mut rest)).await;
+		wait_for(eofs.recv()).await.expect("the target connection was closed");
+		no_conns(&a, &b).await;
+		let note = wait_for(notes.recv()).await.unwrap();
+		assert!(note.contains("out of order or over the window"), "{note}");
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]

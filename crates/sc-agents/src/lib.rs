@@ -149,9 +149,13 @@ pub fn format_message(item: &InboxItem) -> String {
 		.as_ref()
 		.map_or_else(|| item.from_node.clone(), ToString::to_string);
 	let from: String = from.chars().filter(|c| !c.is_control()).collect();
-	let at = chrono::DateTime::from_timestamp_millis(item.ts_ms as i64).map_or_else(
-		|| "--:--".into(),
-		|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+	let at = jiff::Timestamp::from_millisecond(item.ts_ms as i64).map_or_else(
+		|_| "--:--".into(),
+		|t| {
+			t.to_zoned_datetime(jiff::tz::TimeZone::system())
+				.strftime("%H:%M")
+				.to_string()
+		},
 	);
 	let text: String = item
 		.text

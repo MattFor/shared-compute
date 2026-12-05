@@ -72,8 +72,12 @@ pub(crate) struct Node {
 	pub quotas: Quotas,
 	/// Notify commands that may run at once.
 	pub notify_slots: Arc<tokio::sync::Semaphore>,
-	/// Addresses the TCP listeners are bound to.
-	pub listen: Vec<std::net::SocketAddr>,
+	/// Addresses the TCP listeners are bound to (more once `Listen` binds one).
+	pub listen: RwLock<Vec<std::net::SocketAddr>>,
+	/// `[listen]` as the bound listeners follow it: the start's, plus each address `Listen` added.
+	pub listen_cfg: Mutex<sc_config::ListenConfig>,
+	/// The limits every TCP listener shares.
+	pub gate: Arc<crate::team::Gate>,
 	/// Open invites by slot.
 	pub invites: Mutex<HashMap<u16, crate::team::OpenInvite>>,
 	/// mDNS, started on first use (`None` when it cannot start here).
@@ -201,6 +205,11 @@ impl Node {
 		Ok(())
 	}
 
+	/// Addresses the TCP listeners are bound to now.
+	pub fn listening(&self) -> Vec<std::net::SocketAddr> {
+		self.listen.read().unwrap_or_else(|e| e.into_inner()).clone()
+	}
+
 	/// The mesh's nodes with the path facts known here laid over its measured ones.
 	pub fn nodes(&self) -> Vec<NodeStatus> {
 		let hints = self.path_hints();
@@ -319,10 +328,10 @@ impl Node {
 			down,
 			running_jobs: self.executor.running().len() as u32,
 			outbox: self.store.outbox_len() as u32,
-			invites: 0,
+			invites: lock(&self.invites).len() as u32,
 			paths,
 			path_env: self.path_env.clone(),
-			listen: self.listen.iter().map(ToString::to_string).collect(),
+			listen: self.listening().iter().map(ToString::to_string).collect(),
 		}
 	}
 
@@ -796,7 +805,7 @@ impl Node {
 				cfg.limits.notify_commands != e.limits.notify_commands,
 			),
 			("[env]", cfg.env != e.env),
-			("[listen]", cfg.listen != e.listen),
+			("[listen]", !same_listen(&cfg.listen, &lock(&self.listen_cfg))),
 			("[discovery]", cfg.discovery != e.discovery),
 			("[[capability]]", cfg.capabilities != e.capabilities),
 		]
@@ -814,6 +823,20 @@ impl Node {
 		info!("config reloaded");
 		Ok(())
 	}
+}
+
+/// Whether `[listen]` in a re-read config is what the listeners run with: the same limits and the same addresses, in
+/// any order.
+fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig) -> bool {
+	let set = |l: &sc_config::ListenConfig| {
+		l.tcp
+			.iter()
+			.map(|a| a.trim().to_string())
+			.collect::<std::collections::BTreeSet<_>>()
+	};
+	cfg.handshakes_per_minute == running.handshakes_per_minute
+		&& cfg.max_pending == running.max_pending
+		&& set(cfg) == set(running)
 }
 
 /// A `NodeInfo` from the config (`engines`: what jobs and stash started with) and what the node knows now.
@@ -932,6 +955,19 @@ pub(crate) fn stash_worker(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_listener_bound_on_demand_needs_no_restart() {
+		let l = |tcp: &[&str], max_pending| sc_config::ListenConfig {
+			tcp: tcp.iter().map(ToString::to_string).collect(),
+			max_pending,
+			..Default::default()
+		};
+		let running = l(&["127.0.0.1:7810", "0.0.0.0:7811"], 32);
+		assert!(same_listen(&l(&["0.0.0.0:7811", " 127.0.0.1:7810"], 32), &running));
+		assert!(!same_listen(&l(&["127.0.0.1:7810"], 32), &running));
+		assert!(!same_listen(&l(&["127.0.0.1:7810", "0.0.0.0:7811"], 8), &running));
+	}
 
 	#[test]
 	fn peer_addresses() {
