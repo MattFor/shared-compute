@@ -184,10 +184,28 @@ enum Cmd {
 		#[arg(long, value_name = "SECS")]
 		since: Option<u64>,
 	},
-	/// Print the hook and MCP config for installed agents (or the named ones); edits nothing.
+	/// Print the hook and MCP config for installed agents (or the named ones); `--write` merges it into their files.
 	Integrate {
 		/// Agent names (claude, codex, copilot, cursor, vibe, antigravity).
 		agents: Vec<String>,
+		/// Merge the entries into the named agents' files (a backup of each changed file is kept).
+		#[arg(long, conflicts_with = "dry_run")]
+		write: bool,
+		/// Show the changes `--write` would make, as a diff; write nothing.
+		#[arg(long)]
+		dry_run: bool,
+		/// Also register the optional finish notice (with `notify.on_agent_finish`).
+		#[arg(long)]
+		finish_notice: bool,
+	},
+	/// Print the agent skill, or install it into a skills folder.
+	Skill {
+		/// Write DIR/shared-compute/SKILL.md; without DIR, list where the installed agents read skills.
+		#[arg(long, value_name = "DIR", num_args = 0..=1)]
+		install: Option<Option<PathBuf>>,
+		/// Replace a SKILL.md that holds another text.
+		#[arg(long, requires = "install")]
+		force: bool,
 	},
 	/// Check config, keys, daemon, links, probes, presence and agent hooks.
 	Doctor,
@@ -564,7 +582,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
-		Cmd::Integrate { agents: names } => agents::integrate(&names)?,
+		Cmd::Integrate {
+			agents: names,
+			write,
+			dry_run,
+			finish_notice,
+		} => {
+			let mode = match (write, dry_run) {
+				(true, _) => agents::Mode::Write,
+				(_, true) => agents::Mode::DryRun,
+				_ => agents::Mode::Print,
+			};
+			return agents::integrate(&paths, &names, mode, finish_notice);
+		}
+		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
