@@ -725,7 +725,7 @@ fn jobs_across_the_chain() {
 		assert_eq!(
 			o.stdout,
 			format!(
-				"{}\n[-p]\n[--dangerously-skip-permissions]\n[say it's $HOME]\n",
+				"{}\n[-p]\n[--dangerously-skip-permissions]\n[--]\n[say it's $HOME]\n",
 				a.home.display()
 			)
 		);
