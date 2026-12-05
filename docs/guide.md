@@ -206,6 +206,10 @@ shared-compute forward desktop 127.0.0.1:11434                          # localh
 shared-compute forward desktop 127.0.0.1:5173 --listen 127.0.0.1:8080
 ```
 
+`forward` connects to the target once before it listens. When the far machine refuses (no `tunnel` in your entry,
+the target not in `tunnel.allow`, nothing listening), it stops with the reason. A connection refused later prints
+the reason on stderr while the forward goes on.
+
 ## Notices
 
 ```sh

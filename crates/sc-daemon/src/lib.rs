@@ -213,7 +213,7 @@ async fn serve(
 		job_tx.clone(),
 	);
 	executor.set_caps(caps.clone());
-	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable);
+	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -241,7 +241,7 @@ async fn serve(
 		hb_rx,
 	);
 	let _ = mesh_cell.set(mesh.clone());
-	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx);
+	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let no_desktop = desktop.is_empty();

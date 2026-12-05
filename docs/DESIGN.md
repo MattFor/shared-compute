@@ -561,7 +561,18 @@ connection sends `Open { target }`; the far node checks the `tunnel` permission 
 both ends pump `Data` until `Close`. Data frames ride the link's bounded queue, so a slow reader slows the writer.
 A refusal is never silent: `forward` first opens and closes one connection to the target, and fails with the far
 node's reason (`tunnel` not granted, the target missing from `tunnel.allow`, the target not listening, no route)
-instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints.
+instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints. The
+check uses only `Open`, `Opened` and `Error`, so an older far node answers it too. A connection that fails later
+for a reason on the far side or in the mesh (refused, no answer in 30 s, no route, the node lost, an `Error`)
+gives a `Note`; a local client that resets its own connection gives none, and a repeat of the same line within
+10 s is left out. The far node's reason reaches the person without control characters and at most 200
+characters long.
+
+The far node checks in a fixed order, which bounds what a peer learns. Without `tunnel` it answers every `Open`
+with the same "may not open tunnels" and never looks at the target. With `tunnel`, a target outside
+`tunnel.allow` gets "not in tunnel.allow" without a connection attempt; only for a target on the list does the
+peer learn whether something listens. A side that sees a frame out of order, over its window or larger than
+`CHUNK` drops the connection and sends `Error`, so the other side closes too instead of waiting.
 
 ### Presence and notices
 

@@ -413,6 +413,7 @@ pub async fn forward(paths: &Paths, node: String, target: String, listen: Option
 			r = c.next() => match r? {
 				None | Some(ApiResponse::End) => bail!("the forward ended"),
 				Some(ApiResponse::Error { message }) => bail!(message),
+				Some(ApiResponse::Note { message }) => eprintln!("shared-compute: {message}"),
 				Some(_) => {}
 			},
 		}
