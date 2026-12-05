@@ -29,8 +29,9 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
 - It never removes or reorders anything. TOML keeps its comments and layout (`toml_edit`). JSON keeps its key order
   and indent; a hand-laid-out JSON file comes back in the standard layout, and the output says so.
 - It writes a temporary file beside the real one, gives it the old file's mode, and renames it over (through a
-  symlink, the target is changed). A file the agent changed meanwhile is not overwritten. The previous version is
-  kept as the one backup in `STATE/backups/AGENT-FILE`.
+  symlink, the target is changed; a link to a missing file is left alone). A file the agent changed meanwhile is
+  not overwritten. The previous version is kept in `STATE/backups/AGENT-FILE-HASH.STAMP`, where HASH comes from the
+  file's real path and STAMP is the time in milliseconds. The newest three backups of each file stay.
 - Where the agent's own command is the supported way to add an MCP server, `integrate` prints that command and
   leaves the file alone: `claude mcp add -s user shared-compute -- shared-compute mcp` and
   `agy mcp add shared-compute shared-compute mcp`.
@@ -226,7 +227,8 @@ shared-compute skill --install DIR         # write DIR/shared-compute/SKILL.md
 ```
 
 `--install DIR` refuses to replace a `SKILL.md` that holds another text unless `--force` is given, and keeps the old
-one as a backup. The folders it lists: `~/.claude/skills` (Claude Code), `~/.codex/skills`, `~/.copilot/skills`,
+one as a backup (`STATE/backups/skill-SKILL.md-HASH.STAMP`, the newest three per folder). It refuses a `SKILL.md`
+that is a link to a missing file. The folders it lists: `~/.claude/skills` (Claude Code), `~/.codex/skills`, `~/.copilot/skills`,
 `~/.vibe/skills`, `~/.gemini/config/skills` (Antigravity) and `~/.agents/skills`, which Codex, Copilot and Vibe also
 read. An agent without skills can take the same text into its instructions file.
 

@@ -798,7 +798,10 @@ fn merge_file(
 	backups: &Path,
 	change: impl FnOnce(&mut Doc) -> Result<Option<String>>,
 ) -> Result<Outcome> {
-	let real = edit::real_path(t.path);
+	let real = match edit::real_path(t.path) {
+		Ok(p) => p,
+		Err(_) => return Ok(manual(t, "it is a link to a missing file; fix or remove the link")),
+	};
 	let old = match std::fs::read(&real) {
 		Ok(b) => match String::from_utf8(b) {
 			Ok(s) => Some(s),
@@ -847,17 +850,10 @@ fn merge_file(
 		print!("{}", edit::diff(&real.display().to_string(), text, &new));
 		return Ok(Outcome::Changed(format!("would add {what} to {shown}{relaid}")));
 	}
-	let file = real
-		.file_name()
-		.map(|n| n.to_string_lossy().into_owned())
+	let backup = edit::Backup::new(backups, agent, &real);
+	let kept = edit::write(&real, old.as_deref(), &new, Some(&backup))?
+		.map(|b| format!(" (the previous file is in {})", b.display()))
 		.unwrap_or_default();
-	let backup = backups.join(format!("{agent}-{file}"));
-	edit::write(&real, old.as_deref(), &new, Some(&backup))?;
-	let kept = if old.is_some() {
-		format!(" (the previous file is in {})", backup.display())
-	} else {
-		String::new()
-	};
 	Ok(Outcome::Changed(format!("added {what} to {shown}{kept}{relaid}")))
 }
 
@@ -1009,7 +1005,7 @@ fn list_skill_folders(home: &Path) {
 
 fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
 	let target = dir.join(NAME).join("SKILL.md");
-	let real = edit::real_path(&target);
+	let real = edit::real_path(&target)?;
 	let old = match std::fs::read_to_string(&real) {
 		Ok(t) => Some(t),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1028,11 +1024,11 @@ fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
 		}
 		_ => {}
 	}
-	let backup = paths.state_dir.join("backups/skill-SKILL.md");
-	edit::write(&real, old.as_deref(), SKILL, Some(&backup))?;
+	let backup = edit::Backup::new(&paths.state_dir.join("backups"), "skill", &real);
+	let saved = edit::write(&real, old.as_deref(), SKILL, Some(&backup))?;
 	println!("{}", target.display());
-	if old.is_some() {
-		eprintln!("the previous file is in {}", backup.display());
+	if let Some(b) = saved {
+		eprintln!("the previous file is in {}", b.display());
 	}
 	Ok(())
 }
@@ -1229,11 +1225,7 @@ mod tests {
 		);
 		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], command("claude", "Stop"));
 		assert!(text.contains("\n    \"model\""), "the file's indent is kept: {text}");
-		assert_eq!(
-			read(&backups.join("claude-settings.json")),
-			other,
-			"one backup of the previous file"
-		);
+		assert_eq!(backed_up(&backups), [other], "one backup of the previous file");
 		// A file that does not parse: left alone, false returned.
 		// A number that would be spelled differently: left alone.
 		let spelled = "{\"model\": \"x\", \"cleanupPeriodDays\": 3e1}\n";
@@ -1558,6 +1550,48 @@ mod tests {
 		assert_eq!(read(&file), "my notes");
 		install_skill(&paths, &dir, true).unwrap();
 		assert_eq!(read(&file), SKILL);
-		assert_eq!(read(&paths.state_dir.join("backups/skill-SKILL.md")), "my notes");
+		assert_eq!(backed_up(&paths.state_dir.join("backups")), ["my notes"]);
+	}
+
+	/// The text of every backup in `dir`, sorted.
+	fn backed_up(dir: &Path) -> Vec<String> {
+		let mut all: Vec<String> = std::fs::read_dir(dir)
+			.unwrap()
+			.map(|e| read(&e.unwrap().path()))
+			.collect();
+		all.sort();
+		all
+	}
+
+	#[test]
+	fn skill_installs_into_two_folders_keep_both_backups() {
+		let tmp = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(&tmp.path().join("sc"));
+		for (dir, text) in [("one", "notes one"), ("two", "notes two")] {
+			let file = tmp.path().join(dir).join("shared-compute/SKILL.md");
+			std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+			std::fs::write(&file, text).unwrap();
+			install_skill(&paths, &tmp.path().join(dir), true).unwrap();
+		}
+		assert_eq!(backed_up(&paths.state_dir.join("backups")), ["notes one", "notes two"]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_link_to_a_missing_file_is_left_alone() {
+		let (tmp, files) = home();
+		let f = files("claude");
+		let gone = tmp.path().join("dotfiles/settings.json");
+		std::os::unix::fs::symlink(&gone, &f.hooks).unwrap();
+		assert!(!write_mode(&f, "claude", false, &tmp.path().join("b")));
+		assert!(std::fs::symlink_metadata(&f.hooks).unwrap().file_type().is_symlink());
+		assert!(!gone.exists());
+		let skills = tmp.path().join("skills");
+		std::fs::create_dir_all(skills.join("shared-compute")).unwrap();
+		std::os::unix::fs::symlink(&gone, skills.join("shared-compute/SKILL.md")).unwrap();
+		let paths = Paths::from_home(&tmp.path().join("sc"));
+		let e = install_skill(&paths, &skills, true).unwrap_err();
+		assert!(format!("{e:#}").contains("missing file"), "{e:#}");
+		assert!(!gone.exists());
 	}
 }

@@ -315,7 +315,8 @@ shared-compute skill --install ~/.claude/skills
 ```
 
 `integrate` alone edits nothing. `--write` merges the entries into each named agent's files. It keeps what is there
-in its order, skips what is registered already, and keeps one backup of each changed file in the state folder. A
+in its order, skips what is registered already, and keeps the newest three backups of each changed file in the
+state folder. A
 file that does not parse is left alone, with the entry to merge by hand. Where the agent's own command registers
 MCP servers (Claude Code, Antigravity), `integrate` prints that command instead of editing the file. The optional
 finish notice needs `--finish-notice`.

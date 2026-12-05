@@ -1077,7 +1077,8 @@ merges them into those agents' files, and `--dry-run` shows the diff. One descri
 file and format, how its MCP server is registered, where it reads skills) serves `integrate`, `--write` and
 `doctor`. `--write` parses first and leaves a file it cannot parse alone, printing what to merge by hand. It only
 appends what is missing, keeps order, comments (TOML through `toml_edit`) and mode, writes by temporary file and
-rename, and keeps one backup per file in `STATE/backups`. Where an agent's own CLI registers MCP servers (Claude
+rename, and keeps the newest three backups per file in `STATE/backups`, named after the file's real path. A link to
+a missing file is left alone. Where an agent's own CLI registers MCP servers (Claude
 Code, Antigravity), it prints that command. The finish notice is added only with `--finish-notice`.
 
 The skill text has one source, `skills/shared-compute/SKILL.md`: the binary embeds it (`skill`, `skill --install
