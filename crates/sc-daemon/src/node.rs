@@ -881,7 +881,7 @@ pub(crate) fn info_of(
 				key: p.key.as_bytes().to_vec(),
 			})
 			.collect(),
-		accepts_jobs_from: allowed(Permission::Jobs, engines.jobs.max_jobs > 0),
+		accepts_jobs_from: allowed(Permission::Jobs, engines.jobs.max_jobs != Some(0)),
 		auto_place: cfg.jobs.auto_place,
 		stash_from: allowed(Permission::Store, engines.stash.max_gb > 0),
 		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
@@ -1015,7 +1015,7 @@ mod tests {
 	#[test]
 	fn introduced_nodes_are_offered_jobs_when_any_scope_lets_them() {
 		let mut cfg = Config::default();
-		cfg.jobs.max_jobs = 1;
+		cfg.jobs.max_jobs = Some(1);
 		cfg.stash.max_gb = 1;
 		let star = |cfg: &Config| {
 			let i = info_of(cfg, cfg, vec![], Default::default(), Default::default(), 0, vec![]);

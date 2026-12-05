@@ -30,10 +30,8 @@ pub(crate) fn ranked(nodes: &[(String, Presence, bool)], active_ms: u64) -> Vec<
 	let mut left: Vec<(&str, u64, &Presence)> = nodes
 		.iter()
 		.filter(|(_, p, online)| *online && p.can_notify)
-		.filter_map(|(n, p, _)| {
-			let age = p.idle_ms.into_iter().chain(p.prompt_age_ms).min()?;
-			(age < active_ms).then_some((n.as_str(), age, p))
-		})
+		.filter(|(_, p, _)| p.active_within(active_ms))
+		.filter_map(|(n, p, _)| Some((n.as_str(), p.freshest_ms()?, p)))
 		.collect();
 	let mut out = Vec::new();
 	while let Some(freshest) = left.iter().map(|x| x.1).min() {

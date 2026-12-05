@@ -579,3 +579,62 @@ fn route_table_without_ip() {
 async fn classify_path_runs_off_the_runtime() {
 	assert_eq!(classify_path("127.0.0.1", None).await.kind, "local");
 }
+
+#[test]
+fn proc_stat_gives_busy_and_total_jiffies() {
+	let text = "cpu  100 5 45 800 50 0 0 0 7 0\ncpu0 50 2 20 400 25 0 0 0 3 0\ncpu1 50 3 25 400 25 0 0 0 4 0\nintr 9\n";
+	assert_eq!(
+		parse_proc_stat(text),
+		Some((150, 1000, 2)),
+		"idle and iowait are not busy"
+	);
+	assert_eq!(parse_proc_stat("cpu  1 2\n"), None);
+	assert_eq!(parse_proc_stat("intr 1\n"), None);
+}
+
+#[test]
+fn the_meter_reads_this_machine_and_smooths_between_readings() {
+	let mut m = Meter::new();
+	let first = m.read();
+	assert!(first.cpus >= 1);
+	if Path::new("/proc/stat").exists() {
+		assert_eq!(first.busy, None, "nothing to compare the first reading with");
+		std::thread::sleep(Duration::from_millis(50));
+		let b = m.read().busy.expect("a second reading measures");
+		assert!((0.0..=f64::from(first.cpus.max(512))).contains(&b), "{b}");
+	}
+}
+
+#[test]
+fn a_test_load_file_replaces_what_is_measured_and_is_read_every_time() {
+	let f = meter::parse_fake("cpus=0 busy=-1 load1=NaN mem_total_mb=x junk cpus=12 busy=2.5 other=1");
+	assert_eq!(
+		f,
+		meter::parse_fake("cpus=12 busy=2.5"),
+		"bad values and unknown keys are left out"
+	);
+	let d = tempfile::tempdir().unwrap();
+	let file = d.path().join("load");
+	std::fs::write(&file, "cpus=16 busy=2.5 mem_total_mb=16000 mem_avail_mb=4000").unwrap();
+	let mut m = Meter::with_fake(file.clone());
+	let r = m.read();
+	assert_eq!(
+		(r.cpus, r.busy, r.mem_total_mb, r.mem_avail_mb),
+		(16, Some(2.5), Some(16000), Some(4000))
+	);
+	std::fs::write(&file, "busy=12").unwrap();
+	let r = m.read();
+	assert_eq!(r.busy, Some(12.0));
+	assert_eq!(
+		r.cpus,
+		std::thread::available_parallelism().unwrap().get() as u32,
+		"the rest is measured"
+	);
+	let mut l = Load::default();
+	meter::parse_fake("cpus=8 busy=6 mem_avail_mb=100").apply_load(&mut l);
+	assert_eq!(
+		(l.cpus, l.load1, l.mem_avail_mb),
+		(8, 6.0, 100),
+		"busy stands in for load1"
+	);
+}

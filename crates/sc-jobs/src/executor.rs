@@ -1,12 +1,13 @@
 //! The executor: runs jobs other nodes (or this one) asked for.
 
+use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::place::{declared, runner_for};
 use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result};
-use sc_config::{Config, GroupConfig, JobsConfig, Paths, is_name, os};
+use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
@@ -28,6 +29,11 @@ const POLL: Duration = Duration::from_millis(250);
 const BATCH_BYTES: usize = 256 << 10;
 /// The rest of a manifest follows its `Submit` at once; a job still missing parts after this is refused.
 const PARTS_WAIT: Duration = Duration::from_secs(60);
+/// A job waiting for room looks again at least this often (and at once when a job ends or a reading arrives).
+const RECHECK: Duration = Duration::from_secs(5);
+
+/// The time admission reads (a test sets its own).
+pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Runs jobs other nodes (or this one) asked for.
 pub struct Executor {
@@ -46,6 +52,11 @@ struct Shared {
 	st: Mutex<State>,
 	/// Woken when a group's job ends, for jobs queued on that group's `max_jobs`.
 	group_free: Notify,
+	/// Admission by measured room (`jobs.admit = "load"`) instead of the slots semaphore.
+	load: bool,
+	/// Woken when room may have appeared (load mode): a job ended or a reading arrived.
+	room_free: Notify,
+	clock: Mutex<Clock>,
 }
 
 #[derive(Default)]
@@ -57,6 +68,20 @@ struct State {
 	runners: HashMap<String, RunnerUse>,
 	/// Jobs of each group holding one of its `max_jobs` slots here.
 	groups: HashMap<String, u32>,
+	/// Load mode: the newest reading of this machine and when it came.
+	reading: Option<(Reading, Instant)>,
+	/// Load mode: the jobs admitted here, by ticket.
+	admitted: HashMap<u64, Held>,
+	next_ticket: u64,
+	/// Load mode: how many jobs are pinned to each CPU, and where the next search for the least pinned begins.
+	pins: Vec<u32>,
+	next_cpu: usize,
+}
+
+/// A job admitted by measured room: what it is charged and the CPUs it is pinned to.
+struct Held {
+	charge: Charge,
+	cpus: Vec<usize>,
 }
 
 struct Entry {
@@ -96,7 +121,14 @@ fn fail(e: impl std::fmt::Display) -> End {
 impl Executor {
 	/// One per daemon.
 	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: FrameTx) -> Self {
-		let max = cfg.jobs.max_jobs as usize;
+		let load = cfg.jobs.admit == Admit::Load;
+		// Load mode counts its jobs itself and pins them to CPUs of its choosing.
+		let max = if load {
+			0
+		} else {
+			cfg.jobs.ceiling(run::ncpus()) as usize
+		};
+		let pins = if load { run::ncpus() as usize } else { 0 };
 		Self {
 			s: Arc::new(Shared {
 				cfg,
@@ -109,11 +141,55 @@ impl Executor {
 				caps: Mutex::new(None),
 				st: Mutex::new(State {
 					cpu_slots: vec![false; max],
+					pins: vec![0; pins],
 					..Default::default()
 				}),
 				group_free: Notify::new(),
+				load,
+				room_free: Notify::new(),
+				clock: Mutex::new(Arc::new(Instant::now)),
 			}),
 		}
+	}
+
+	/// The newest reading of this machine, for admission by measured room: the daemon sends one every few seconds,
+	/// a test any load it likes. Jobs waiting for room look again at once. Slots mode ignores it.
+	pub fn set_reading(&self, r: Reading) {
+		let now = self.s.now();
+		lock(&self.s.st).reading = Some((r, now));
+		self.s.room_free.notify_waiters();
+	}
+
+	/// The clock admission reads from now on.
+	#[cfg(all(test, unix))]
+	pub(crate) fn set_clock(&self, c: Clock) {
+		*lock(&self.s.clock) = c;
+		self.s.room_free.notify_waiters();
+	}
+
+	/// Whether this node would start one more job of its usual size now: `Ok(n)` with room for `n` more, or why not.
+	/// Load mode measures it, keeping room for a person at the machine (DESIGN.md, Resources); slots mode counts
+	/// free slots. `jobs.min_mem_mb` and `jobs.max_load` apply in both.
+	pub fn has_room(&self) -> Result<u32, String> {
+		let s = &self.s;
+		if s.cfg.jobs.max_jobs == Some(0) {
+			return Err("this node runs no jobs".into());
+		}
+		s.limits()?;
+		if !s.load {
+			return match s.slots.available_permits() as u32 {
+				0 => Err("no free slot".into()),
+				n => Ok(n),
+			};
+		}
+		let width = s.cfg.cpus_per_job(run::ncpus());
+		s.with_room(|rm, in_use| {
+			let ask = rm.ask(width, None);
+			match rm.more(ask, in_use) {
+				0 => Err(rm.fits(ask, in_use).err().unwrap_or_else(|| "no room now".into())),
+				n => Ok(n),
+			}
+		})
 	}
 
 	/// This node's capabilities, so a `Submit` is checked against its needs too (until the first call, only the
@@ -122,13 +198,31 @@ impl Executor {
 		*lock(&self.s.caps) = Some(caps);
 	}
 
-	/// Current slots, for `NodeInfo` and heartbeats.
+	/// Current slots, for `NodeInfo` and heartbeats. In load mode `room` leaves out the room kept for a person at
+	/// this machine, so what it advertises never shows whether a person is here (groups never see presence).
 	pub fn slots(&self) -> Slots {
-		let max = self.s.cfg.jobs.max_jobs;
+		let cpus_per_job = self.s.cfg.cpus_per_job(run::ncpus());
+		if self.s.load {
+			let (max, busy, room) = self.s.with_room(|rm, _| {
+				let ask = rm.ask(cpus_per_job, None);
+				(rm.jobs.ceiling(rm.cpus), rm.charges.len() as u32, rm.more(ask, false))
+			});
+			return Slots {
+				max,
+				busy,
+				cpus_per_job,
+				auto: true,
+				room,
+			};
+		}
+		let max = self.s.cfg.jobs.ceiling(run::ncpus());
+		let busy = max.saturating_sub(self.s.slots.available_permits() as u32);
 		Slots {
 			max,
-			busy: max.saturating_sub(self.s.slots.available_permits() as u32),
-			cpus_per_job: self.s.cfg.cpus_per_job(run::ncpus()),
+			busy,
+			cpus_per_job,
+			auto: false,
+			room: max - busy,
 		}
 	}
 
@@ -287,7 +381,7 @@ impl Shared {
 		caps: Option<&[Capability]>,
 		group: Option<&GroupConfig>,
 	) -> Result<(), String> {
-		if self.cfg.jobs.max_jobs == 0 {
+		if self.cfg.jobs.max_jobs == Some(0) {
 			return Err("this node runs no jobs".into());
 		}
 		if !is_name(origin) {
@@ -316,9 +410,12 @@ impl Shared {
 			spec.sandbox,
 			runner_for(&self.cfg, &needs),
 		)?;
+		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
+		let waits = self.load && spec.queue_s.is_some();
 		if let Some(m) = spec.mem_mb
 			&& let Some(avail) = sc_config::os::mem_avail_mb()
 			&& avail < m
+			&& !waits
 		{
 			return Err(format!("needs {m} MB memory, {avail} MB available"));
 		}
@@ -328,18 +425,122 @@ impl Shared {
 		{
 			return Err(format!("needs {d} MB disk, {free} MB free"));
 		}
-		room(&self.cfg.jobs, os::mem_avail_mb(), os::load1())?;
+		if !waits {
+			self.limits()?;
+		}
 		if spec.queue_s.is_none() {
 			if let Some(g) = group
 				&& self.group_full(g)
 			{
 				return Err(group_full(g));
 			}
-			if self.slots.available_permits() == 0 {
+			if self.load {
+				self.room_for(self.width(group), spec.mem_mb)?;
+			} else if self.slots.available_permits() == 0 {
 				return Err("no free slot".into());
 			}
 		}
 		Ok(())
+	}
+
+	/// CPUs a job of `group` is pinned to at most: `jobs.cpus_per_job`, lowered by the group's.
+	fn width(&self, group: Option<&GroupConfig>) -> u32 {
+		lowered(self.cfg.cpus_per_job(run::ncpus()), group.map_or(0, |g| g.cpus_per_job))
+	}
+
+	fn now(&self) -> Instant {
+		(lock(&self.clock))()
+	}
+
+	/// `jobs.min_mem_mb` and `jobs.max_load` against this machine: in load mode its newest reading, while fresh.
+	fn limits(&self) -> Result<(), String> {
+		let read = self
+			.load
+			.then(|| self.with_room(|rm, _| rm.reading.map(|r| (r.mem_avail_mb, r.load1.or(r.busy)))));
+		let (mem, load) = read.flatten().unwrap_or((None, None));
+		room(&self.cfg.jobs, mem.or_else(os::mem_avail_mb), load.or_else(os::load1))
+	}
+
+	/// `f` of the admission inputs as they are now (load mode), and whether a person is using this machine.
+	fn with_room<T>(&self, f: impl FnOnce(&Room<'_>, bool) -> T) -> T {
+		let now = self.now();
+		let st = lock(&self.st);
+		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
+		f(&room_of(&self.cfg.jobs, &st, &charges, now), in_use(&st))
+	}
+
+	/// Load mode: whether a job of `width` CPUs asking `mem_mb` would be admitted now, or why not.
+	fn room_for(&self, width: u32, mem_mb: Option<u64>) -> Result<(), String> {
+		self.with_room(|rm, in_use| rm.fits(rm.ask(width, mem_mb), in_use))
+	}
+
+	/// Load mode: admit a job of `width` CPUs asking `mem_mb` now, deciding, charging it and choosing its CPUs
+	/// under one lock (so a burst cannot slip in between), or say why not.
+	fn admit(&self, width: u32, mem_mb: Option<u64>) -> Result<RoomSlot<'_>, String> {
+		let now = self.now();
+		let mut st = lock(&self.st);
+		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
+		let busy = in_use(&st);
+		let ask = {
+			let rm = room_of(&self.cfg.jobs, &st, &charges, now);
+			let ask = rm.ask(width, mem_mb);
+			rm.fits(ask, busy)?;
+			ask
+		};
+		let State { pins, next_cpu, .. } = &mut *st;
+		let cpus = admit::pick_cpus(pins, next_cpu, width, busy);
+		let id = st.next_ticket;
+		st.next_ticket += 1;
+		let slot = RoomSlot {
+			s: self,
+			id,
+			list: cpus.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+			width: cpus.len().max(1) as u32,
+		};
+		st.admitted.insert(
+			id,
+			Held {
+				charge: Charge { ask, started: None },
+				cpus,
+			},
+		);
+		Ok(slot)
+	}
+
+	/// A node slot now (slots mode) or admitted room (load mode), or why there is none.
+	fn try_node_slot(&self, width: u32, mem_mb: Option<u64>) -> Result<NodeSlot<'_>, String> {
+		if self.load {
+			return self.admit(width, mem_mb).map(NodeSlot::Room);
+		}
+		self.slots
+			.clone()
+			.try_acquire_owned()
+			.map(NodeSlot::Slot)
+			.map_err(|_| "no free slot".into())
+	}
+
+	/// Wait for a node slot or for room: looked at again when a job ends, a reading arrives, and every few seconds.
+	async fn node_slot(&self, width: u32, mem_mb: Option<u64>) -> Result<NodeSlot<'_>, End> {
+		if !self.load {
+			return self
+				.slots
+				.clone()
+				.acquire_owned()
+				.await
+				.map(NodeSlot::Slot)
+				.map_err(|_| fail("slots closed"));
+		}
+		loop {
+			// Made before the check: `notify_waiters` wakes every future made before it, polled or not.
+			let freed = self.room_free.notified();
+			if let Ok(r) = self.admit(width, mem_mb) {
+				return Ok(NodeSlot::Room(r));
+			}
+			tokio::select! {
+				_ = freed => {}
+				_ = tokio::time::sleep(RECHECK) => {}
+			}
+		}
 	}
 
 	/// Whether `g` already holds all its `max_jobs` slots here.
@@ -363,6 +564,28 @@ impl Shared {
 			e.summary.state = state.into();
 		}
 	}
+}
+
+/// The admission inputs in `st` at `now`: the reading's CPUs (else this machine's), and the reading itself unless
+/// it is stale.
+fn room_of<'a>(jobs: &'a JobsConfig, st: &'a State, charges: &'a [Charge], now: Instant) -> Room<'a> {
+	let cpus = st.reading.as_ref().map_or(0, |(r, _)| r.cpus);
+	Room {
+		jobs,
+		cpus: if cpus > 0 { cpus } else { run::ncpus() },
+		reading: st
+			.reading
+			.as_ref()
+			.filter(|(_, at)| now.saturating_duration_since(*at) < admit::STALE)
+			.map(|(r, _)| r),
+		charges,
+		now,
+	}
+}
+
+/// A person is using this machine, by the newest reading.
+fn in_use(st: &State) -> bool {
+	st.reading.as_ref().is_some_and(|(r, _)| r.in_use)
 }
 
 /// `jobs.min_mem_mb` and `jobs.max_load`: no new job while this node is short of memory or busy. A value this OS
@@ -613,6 +836,46 @@ impl Drop for GroupSlot<'_> {
 	}
 }
 
+/// A job's hold on this node: a slot (slots mode) or admitted room (load mode).
+enum NodeSlot<'a> {
+	Slot(#[allow(dead_code)] OwnedSemaphorePermit),
+	Room(RoomSlot<'a>),
+}
+
+/// A job's admitted room (load mode): its charge and its CPUs go back when the job ends.
+struct RoomSlot<'a> {
+	s: &'a Shared,
+	id: u64,
+	/// Its CPUs as a `taskset` list, and how many.
+	list: String,
+	width: u32,
+}
+
+impl RoomSlot<'_> {
+	/// Its command starts now: the warm-up counts from here.
+	fn started(&self) {
+		let now = self.s.now();
+		if let Some(h) = lock(&self.s.st).admitted.get_mut(&self.id) {
+			h.charge.started = Some(now);
+		}
+	}
+}
+
+impl Drop for RoomSlot<'_> {
+	fn drop(&mut self) {
+		let mut st = lock(&self.s.st);
+		if let Some(h) = st.admitted.remove(&self.id) {
+			for i in h.cpus {
+				if let Some(p) = st.pins.get_mut(i) {
+					*p = p.saturating_sub(1);
+				}
+			}
+		}
+		drop(st);
+		self.s.room_free.notify_waiters();
+	}
+}
+
 /// Gives the CPU slot back when the job ends.
 struct CpuSlot<'a>(&'a Shared, usize);
 
@@ -635,31 +898,37 @@ impl Drop for Scratch {
 	}
 }
 
-/// A job slot, and before it one of its group's slots: at once, or both within the job's `queue_s`.
+/// A job slot (or, in load mode, room for `width` CPUs), and before it one of its group's slots: at once, or both
+/// within the job's `queue_s`.
 async fn acquire_slot<'a>(
 	s: &'a Shared,
+	job: JobId,
 	spec: &JobSpec,
 	group: Option<&GroupConfig>,
+	width: u32,
 	kill: &mut KillRx,
 	sink: &mut Sink,
-) -> Result<(Option<GroupSlot<'a>>, OwnedSemaphorePermit), End> {
+) -> Result<(Option<GroupSlot<'a>>, NodeSlot<'a>), End> {
 	// `None`: the group is full; `Some(None)`: the job has no group.
 	let gs: Option<Option<GroupSlot<'a>>> = match group {
 		Some(g) => s.take_group_slot(g).map(Some),
 		None => Some(None),
 	};
-	if gs.is_some()
-		&& let Ok(p) = s.slots.clone().try_acquire_owned()
-	{
-		return Ok((gs.flatten(), p));
+	let mut why = None;
+	if gs.is_some() {
+		match s.try_node_slot(width, spec.mem_mb) {
+			Ok(n) => return Ok((gs.flatten(), n)),
+			Err(w) => why = Some(w),
+		}
 	}
 	let Some(q) = spec.queue_s else {
 		return Err(End::Rejected(match (group, &gs) {
 			(Some(g), None) => group_full(g),
-			_ => "no free slot".into(),
+			_ => why.unwrap_or_else(|| "no free slot".into()),
 		}));
 	};
 	let ahead = s.waiting.fetch_add(1, Ordering::SeqCst);
+	s.set_state(job, "queued");
 	sink.send(JobMsg::Queued { ahead }).await;
 	let wait = async {
 		let gs = match (gs, group) {
@@ -667,15 +936,18 @@ async fn acquire_slot<'a>(
 			(None, Some(g)) => Some(group_slot(s, g).await),
 			(None, None) => None,
 		};
-		s.slots.clone().acquire_owned().await.map(|p| (gs, p))
+		s.node_slot(width, spec.mem_mb).await.map(|n| (gs, n))
 	};
 	let r = or_kill(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
 	match r? {
-		Ok(Ok(x)) => Ok(x),
-		Ok(Err(_)) => Err(fail("slots closed")),
+		Ok(x) => x,
 		Err(_) => Err(End::Rejected(match group {
 			Some(g) if s.group_full(g) => format!("{} within {q} s", group_full(g)),
+			_ if s.load => match s.room_for(width, spec.mem_mb) {
+				Err(why) => format!("{why} (waited {q} s)"),
+				Ok(()) => format!("no room within {q} s"),
+			},
 			_ => format!("no free slot within {q} s"),
 		})),
 	}
@@ -716,16 +988,26 @@ async fn run_job(
 	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
 	let runner = runner_for(&s.cfg, &needs);
 	let mode = sandbox::mode(&s.cfg, &s.path_env, caps.as_deref(), spec.sandbox, runner).map_err(End::Rejected)?;
-	let (_group_slot, _permit) = acquire_slot(s, &spec, group, &mut kill, sink).await?;
-	let slot = {
-		let mut st = lock(&s.st);
-		let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(0);
-		if let Some(b) = st.cpu_slots.get_mut(i) {
-			*b = true;
+	let (_group_slot, node_slot) = acquire_slot(s, job, &spec, group, s.width(group), &mut kill, sink).await?;
+	let (_slot, cpus, n) = match &node_slot {
+		NodeSlot::Slot(_) => {
+			let slot = {
+				let mut st = lock(&s.st);
+				let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(0);
+				if let Some(b) = st.cpu_slots.get_mut(i) {
+					*b = true;
+				}
+				i
+			};
+			// A group's lower `cpus_per_job` takes the first CPUs of the slot's usual set.
+			let width = s.cfg.cpus_per_job(run::ncpus());
+			let n = s.width(group);
+			let all = run::cpu_list(slot as u32, width);
+			let cpus = all.split(',').take(n as usize).collect::<Vec<_>>().join(",");
+			(Some(CpuSlot(s, slot)), cpus, n)
 		}
-		i
+		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
-	let _slot = CpuSlot(s, slot);
 	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group));
 	let _timer = AbortOnDrop(timer);
 	s.set_state(job, "syncing");
@@ -771,11 +1053,6 @@ async fn run_job(
 		held.push(or_kill(&mut kill, l.lock_owned()).await?);
 	}
 	s.set_state(job, "running");
-	// A group's lower `cpus_per_job` takes the first CPUs of the slot's usual set.
-	let width = s.cfg.cpus_per_job(run::ncpus());
-	let n = lowered(width, group.map_or(0, |g| g.cpus_per_job));
-	let all = run::cpu_list(slot as u32, width);
-	let cpus = all.split(',').take(n as usize).collect::<Vec<_>>().join(",");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
 	let no_env = BTreeMap::new();
 	let sb = match &mode {
@@ -805,6 +1082,9 @@ async fn run_job(
 	};
 	if let Some(c) = runner {
 		lock(&s.st).runners.entry(c.id.clone()).or_default().busy += 1;
+	}
+	if let NodeSlot::Room(r) = &node_slot {
+		r.started();
 	}
 	let r = run::execute(&j, sink, &mut kill).await;
 	if let Some(c) = runner

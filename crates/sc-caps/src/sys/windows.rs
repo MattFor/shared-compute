@@ -34,7 +34,7 @@ pub(crate) fn on_battery(slow: Option<bool>) -> bool {
 	slow.unwrap_or(false)
 }
 
-pub(crate) use super::shared::{cpu, os_details};
+pub(crate) use super::shared::{CpuTimes, cpu, os_details};
 
 /// What `slow` asks PowerShell for: the video controllers and the batteries' states, as JSON arrays.
 const CIM: &str = "@{g=@(Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,AdapterRAM,\

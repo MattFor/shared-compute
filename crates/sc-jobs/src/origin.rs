@@ -502,6 +502,7 @@ impl Shared {
 				}
 				JobMsg::Queued { ahead } => {
 					tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
+					self.update(ctx.job, |e| e.summary.state = "queued".into());
 					let _ = ev(JobEvent::Queued { ahead }).await;
 				}
 				JobMsg::Need { paths } => {
@@ -524,12 +525,16 @@ impl Shared {
 					sink.send(JobMsg::InputsDone).await;
 				}
 				m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
-					if let JobMsg::Exited { code, .. } = &m {
-						let code = *code;
-						self.update(ctx.job, |e| {
-							e.summary.code = code;
-							e.summary.state = "exited".into();
-						});
+					match &m {
+						JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
+						JobMsg::Exited { code, .. } => {
+							let code = *code;
+							self.update(ctx.job, |e| {
+								e.summary.code = code;
+								e.summary.state = "exited".into();
+							});
+						}
+						_ => {}
 					}
 					if let Some(e) = to_event(node, m) {
 						let _ = ev(e).await;

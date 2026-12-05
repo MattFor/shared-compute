@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod meter;
 mod net;
 mod parse;
 mod presence;
@@ -20,6 +21,7 @@ mod x11;
 #[path = "x11_none.rs"]
 mod x11;
 
+pub use meter::{Measure, Meter, TEST_LOAD_ENV};
 pub use net::{classify_path, net_info};
 
 /// The desktop session's variables (`DISPLAY` and friends on Linux) when the daemon itself has none; empty when
@@ -106,11 +108,11 @@ impl Prober {
 	}
 
 	/// Current load: CPUs, load average (on Windows the busy share of the CPUs instead), memory, free disk in the
-	/// workspace folder, battery, weight.
+	/// workspace folder, battery, weight. A [`TEST_LOAD_ENV`] file replaces the CPUs, load and memory.
 	#[allow(clippy::needless_update)] // Load may gain fields
 	pub fn load(&self) -> Load {
 		let s = self.sampler.lock().unwrap_or_else(|e| e.into_inner()).sample();
-		Load {
+		let mut l = Load {
 			cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
 			load1: s.load1,
 			mem_total_mb: s.mem_total_mb,
@@ -119,7 +121,11 @@ impl Prober {
 			on_battery: sys::on_battery(self.slow_battery),
 			weight: self.cfg.jobs.weight,
 			..Default::default()
+		};
+		if let Some(f) = meter::fake_from_env() {
+			f.apply_load(&mut l);
 		}
+		l
 	}
 
 	/// Who is at this machine now, for choosing where notices go. Cheap; called every heartbeat.
@@ -353,6 +359,33 @@ fn parse_cpuinfo(text: &str) -> Option<Capability> {
 		c.attrs.insert("model".into(), m);
 	}
 	Some(c)
+}
+
+/// `(busy, total, CPUs)` from `/proc/stat`: jiffies of all CPUs together, idle and I/O wait counting as not busy,
+/// and how many CPUs it lists.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn parse_proc_stat(text: &str) -> Option<(u64, u64, u32)> {
+	let first = text.lines().find(|l| l.starts_with("cpu "))?;
+	// user nice system idle iowait irq softirq steal (guest time is inside user already).
+	let v: Vec<u64> = first
+		.split_whitespace()
+		.skip(1)
+		.take(8)
+		.map(|x| x.parse().ok())
+		.collect::<Option<_>>()?;
+	if v.len() < 4 {
+		return None;
+	}
+	let total: u64 = v.iter().sum();
+	let idle = v[3] + v.get(4).copied().unwrap_or(0);
+	let cpus = text
+		.lines()
+		.filter(|l| {
+			l.strip_prefix("cpu")
+				.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+		})
+		.count() as u32;
+	Some((total - idle, total, cpus.max(1)))
 }
 
 /// `(MemTotal, MemAvailable)` in MB.

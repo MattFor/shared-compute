@@ -293,6 +293,7 @@ mod tests {
 					max: 2,
 					busy: 0,
 					cpus_per_job: cpus,
+					..Default::default()
 				},
 				accepts_jobs_from: vec!["*".into()],
 				auto_place: true,
