@@ -20,8 +20,8 @@ pub const MAGIC: [u8; 4] = *b"SCJ1";
 const MAX_MSG: usize = 8192;
 const CONTEXT: &[u8] = b"shared-compute invite v1";
 
-/// The words a code is made of: two of them give 16 bits, plenty for a code that is single-use, short-lived and
-/// allows three wrong guesses.
+/// The words a code is made of: two of them give 16 bits, plenty for a code that is short-lived and allows three wrong
+/// guesses in all.
 pub const WORDS: [&str; 256] = [
 	"acorn", "amber", "anchor", "apple", "arrow", "aspen", "atlas", "autumn", "badge", "bamboo", "banjo", "barley",
 	"basil", "beacon", "berry", "birch", "bison", "blossom", "bloom", "bramble", "breeze", "brick", "bridge", "brook",
