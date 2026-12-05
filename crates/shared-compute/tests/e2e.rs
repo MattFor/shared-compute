@@ -736,6 +736,7 @@ fn jobs_across_the_chain() {
 	}
 }
 
+#[cfg(unix)]
 fn by_node<'a>(cands: &'a Value, node: &str) -> &'a Value {
 	cands
 		.as_array()

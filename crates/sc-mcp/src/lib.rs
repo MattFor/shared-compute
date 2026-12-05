@@ -22,8 +22,9 @@ mod tools;
 
 pub use requests::{fetch_name, fetch_request, glob_escape, node_os, pull_request, sh_quote};
 
-/// How long a client waits for an auto-started daemon's socket.
-pub const START_WAIT: Duration = Duration::from_secs(10);
+/// How long a client waits for an auto-started daemon's socket: longer than the `daemon --detach` it starts waits
+/// itself (15 s on Windows, 5 s elsewhere), plus starting that, which on Windows goes through PowerShell.
+pub const START_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 25 } else { 10 });
 
 /// Protocol revisions this server speaks, newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

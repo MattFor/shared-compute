@@ -1541,19 +1541,20 @@ impl Mesh {
 		let mut buf = vec![0u8; link::NOISE_MSG];
 		let mut out = vec![0u8; link::NOISE_MSG];
 		if initiator {
+			// An older node takes the magic for a length over 1 GB and hangs up; a Windows pipe fails our next write.
+			fn older(e: impl std::fmt::Display) -> HsError {
+				failed(format!(
+					"no answer to the handshake ({e}): if the peer runs a shared-compute older than protocol {PROTO}, update it"
+				))
+			}
 			// -> magic, e, our ML-KEM key
 			let (dk, ek) = pq::link_kem().map_err(failed)?;
 			w.write_all(&link::LINK_MAGIC).await.map_err(failed)?;
 			let n = hs.write_message(&ek, &mut out).map_err(failed)?;
-			link::write_hs(w, &out[..n]).await.map_err(failed)?;
+			link::write_hs(w, &out[..n]).await.map_err(older)?;
 			// <- e, ee, s, es, the responder's LinkHello with the ML-KEM ciphertext
 			let h = hs.get_handshake_hash().to_vec();
-			// An older node hangs up on the magic: its length prefix would be over 1 GB.
-			let msg = link::read_hs(r).await.map_err(|e| {
-				failed(format!(
-					"no answer to the handshake ({e}): if the peer runs a shared-compute older than protocol {PROTO}, update it"
-				))
-			})?;
+			let msg = link::read_hs(r).await.map_err(older)?;
 			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
 			// A refused responder learns nothing about us: we just hang up.
 			let (peer, key, kem) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, None, expect)?;
