@@ -959,6 +959,7 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 		n.exec.running().iter().any(|j| j.state == "running")
 	})
 	.await;
+	assert_eq!(n.exec.group_jobs("team"), 1, "what `group show` reports");
 	let s = spec(vec![]);
 	let err = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err();
 	assert!(err.contains("group team") && err.contains("max_jobs"), "{err}");
@@ -971,6 +972,7 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	let (r, _) = n.run(n.req("echo refused")).await;
 	let err = format!("{:#}", r.unwrap_err());
 	assert!(err.contains("group team already runs its limit of 1 jobs"), "{err}");
+	assert_eq!(n.exec.group_jobs("team"), 1, "a refused job takes no slot");
 	n.set_group(None);
 	let (r, evs) = n.run(n.req("echo outside")).await;
 	r.unwrap();
@@ -995,6 +997,7 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	h.await.unwrap().unwrap();
 	assert_eq!(output(&evs, Stream::Stdout), "queued\n");
 	first.await.unwrap().unwrap();
+	eventually("the group's slots to free", || n.exec.group_jobs("team") == 0).await;
 }
 
 #[cfg(unix)]

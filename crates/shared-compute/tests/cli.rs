@@ -1598,7 +1598,7 @@ fn group_show_and_ls_list_members_and_limits() {
 	for want in [
 		"limits",
 		"max_jobs=2",
-		"1 of its members running here",
+		"1 of the group's here (what max_jobs counts)",
 		"3 (2 peers, 1 introduced)",
 	] {
 		assert!(out.contains(want), "{want:?} in:\n{out}");

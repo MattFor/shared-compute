@@ -268,7 +268,10 @@ fn show(g: &GroupStatus) {
 		row(["introduced allow", &dash(&g.introduced_allow)]),
 		row(["introduced send", &dash(&g.introduced_send)]),
 		row(["limits", &limits(g)]),
-		row(["jobs", &format!("{} of its members running here", g.running_jobs)]),
+		row([
+			"jobs",
+			&format!("{} of the group's here (what max_jobs counts)", g.running_jobs),
+		]),
 		row([
 			"members",
 			&format!(
