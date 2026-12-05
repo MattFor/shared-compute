@@ -500,7 +500,10 @@ impl Shared {
 					accepted = true;
 					self.update(ctx.job, |e| e.summary.state = "syncing".into());
 				}
-				JobMsg::Queued { ahead } => tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job),
+				JobMsg::Queued { ahead } => {
+					tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
+					let _ = ev(JobEvent::Queued { ahead }).await;
+				}
 				JobMsg::Need { paths } => {
 					let files: Vec<&FileEntry> = paths
 						.iter()

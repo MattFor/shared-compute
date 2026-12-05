@@ -402,7 +402,8 @@ pub struct GroupStatus {
 	pub files_max_mb: u64,
 	/// `[[group]] stash_max_gb` (0: no group limit).
 	pub stash_max_gb: u64,
-	/// Jobs from this group running here now.
+	/// Jobs of this group here now, as its `max_jobs` counts them: by the group each came in with, from when it
+	/// takes a group slot (one waiting for a node slot counts) until it ends.
 	pub running_jobs: u32,
 	/// Its nodes: config peers first, then introduced ones, each by name.
 	pub members: Vec<GroupMember>,

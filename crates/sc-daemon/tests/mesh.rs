@@ -1364,3 +1364,270 @@ async fn guests_jobs_run_sandboxed(in_group: bool) {
 		t.await.unwrap().unwrap();
 	}
 }
+
+/// A peer entry of `h` in group `team`, with the rights a parsed config would narrow it to.
+fn member(h: &Home, allow: &[Permission]) -> PeerConfig {
+	PeerConfig {
+		group: Some("team".into()),
+		..h.peer(allow, false)
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_target_reaches_every_member_and_nobody_else() {
+	use Permission::{Introduce, Message};
+	let (a, b, c, d, x) = (
+		Home::new("a"),
+		Home::new("b"),
+		Home::new("c"),
+		Home::new("d"),
+		Home::new("x"),
+	);
+	let mut ca = a.config(vec![
+		member(&b, &[Message, Introduce]),
+		member(&c, &[Message, Introduce]),
+		d.peer(&[Message], false),
+	]);
+	ca.groups = ["team", "empty"]
+		.map(|name| sc_config::GroupConfig {
+			name: name.into(),
+			sandbox: false,
+			..Default::default()
+		})
+		.to_vec();
+	ca.save(&a.paths).unwrap();
+	// x is b's own peer: a knows it only as a member b introduced.
+	b.config(vec![a.peer(&[Message], true), x.peer(&[Message], false)])
+		.save(&b.paths)
+		.unwrap();
+	for h in [&c, &d] {
+		h.config(vec![a.peer(&[Message], true)]).save(&h.paths).unwrap();
+	}
+	// b introduces a to x too, or x would not take a's messages.
+	x.config(vec![b.peer(&[Message, Introduce], true)])
+		.save(&x.paths)
+		.unwrap();
+	let (ta, tb) = (a.start().await, b.start().await);
+	let (tc, td, tx) = (c.start().await, d.start().await, x.start().await);
+	for h in [&b, &c, &d, &x] {
+		let r = h
+			.ask(ApiRequest::Register {
+				session: session(h.name, "s-1"),
+			})
+			.await;
+		assert!(matches!(r, ApiResponse::Ok), "{r:?}");
+	}
+	for n in ["b", "c", "d", "x"] {
+		sees(&a, n, |i| !i.sessions.is_empty()).await;
+	}
+	until("a to take x as a member of team", async || {
+		nodes(&a)
+			.await
+			.iter()
+			.any(|n| n.info.name == "x" && n.group.as_deref() == Some("team"))
+	})
+	.await;
+
+	let to_group = |group: &str, target: ChatTarget| ApiRequest::Send {
+		target,
+		text: "hello team".into(),
+		from_session: None,
+		reply_to: None,
+		attachments: vec![],
+		group: Some(group.into()),
+	};
+	let r = a.ask(to_group("team", ChatTarget::default())).await;
+	let ApiResponse::Sent { id } = r else { panic!("{r:?}") };
+	let mut ids = Vec::new();
+	for h in [&b, &c, &x] {
+		let got = h
+			.ask(ApiRequest::Inbox {
+				session: Some(addr(h.name, "s-1")),
+				ack: true,
+				wait_s: Some(20),
+			})
+			.await;
+		let ApiResponse::Messages { messages } = got else {
+			panic!("{got:?}")
+		};
+		assert_eq!(messages.len(), 1, "{}: {messages:?}", h.name);
+		assert_eq!(
+			(messages[0].from_node.as_str(), messages[0].text.as_str()),
+			("a", "hello team")
+		);
+		ids.push(messages[0].id);
+	}
+	assert!(ids.contains(&id), "the answer is one of the ids");
+	ids.dedup();
+	assert_eq!(ids.len(), 3, "each member its own message: {ids:?}");
+	let got = d
+		.ask(ApiRequest::Inbox {
+			session: Some(addr("d", "s-1")),
+			ack: false,
+			wait_s: Some(1),
+		})
+		.await;
+	assert!(
+		matches!(&got, ApiResponse::Messages { messages } if messages.is_empty()),
+		"{got:?}"
+	);
+
+	let refused = |r: ApiResponse, want: &str| {
+		assert!(
+			matches!(&r, ApiResponse::Error { message } if message.contains(want)),
+			"{want}: {r:?}"
+		);
+	};
+	refused(a.ask(to_group("nope", ChatTarget::default())).await, "no group nope");
+	refused(a.ask(to_group("empty", ChatTarget::default())).await, "no members");
+	let at_b = ChatTarget {
+		node: Some("b".into()),
+		..Default::default()
+	};
+	refused(a.ask(to_group("team", at_b)).await, "names no node or session");
+	let mut long = to_group("team", ChatTarget::default());
+	if let ApiRequest::Send { text, .. } = &mut long {
+		*text = "x".repeat(65 * 1024);
+	}
+	refused(a.ask(long).await, "limits.chat_text_kb");
+
+	until("a to list only the members' sessions", async || {
+		let ApiResponse::Sessions { sessions } = a
+			.ask(ApiRequest::Sessions {
+				all: false,
+				group: Some("team".into()),
+			})
+			.await
+		else {
+			return false;
+		};
+		let mut on: Vec<&str> = sessions.iter().map(|s| s.node.as_str()).collect();
+		// A node may list several sessions: compare the nodes only.
+		on.sort_unstable();
+		on.dedup();
+		on == ["b", "c", "x"]
+	})
+	.await;
+	refused(
+		a.ask(ApiRequest::Sessions {
+			all: true,
+			group: Some("nope".into()),
+		})
+		.await,
+		"no group nope",
+	);
+	let r = a
+		.ask(ApiRequest::Caps {
+			needs: vec![],
+			group: Some("team".into()),
+		})
+		.await;
+	let ApiResponse::Placement { candidates } = r else {
+		panic!("{r:?}")
+	};
+	for n in ["a", "d"] {
+		let c = candidates.iter().find(|c| c.node == n).unwrap();
+		assert!(
+			!c.eligible && c.notes.iter().any(|x| x == "not in group team (--group)"),
+			"{c:?}"
+		);
+	}
+	let outside = RunRequest {
+		shell: Some("true".into()),
+		on: Some("d".into()),
+		group: Some("team".into()),
+		..Default::default()
+	};
+	let dry = RunRequest {
+		dry_run: true,
+		..outside.clone()
+	};
+	refused(a.ask(ApiRequest::Run(dry)).await, "d is not in group team");
+	let events = a.stream(ApiRequest::Run(outside)).await;
+	assert!(
+		matches!(&events[..], [ApiResponse::Error { message }] if message.contains("d is not in group team")),
+		"{events:?}"
+	);
+
+	for h in [&a, &b, &c, &d, &x] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb, tc, td, tx] {
+		t.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
+	use Permission::{Jobs, Message};
+	let (a, b, c) = (Home::new("a"), Home::new("b"), Home::new("c"));
+	let mut ca = a.config(vec![member(&b, &[Message, Jobs]), c.peer(&[Message, Jobs], false)]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Jobs],
+		sandbox: false,
+		max_runtime_s: 1,
+		files_max_mb: 1,
+		..Default::default()
+	}];
+	ca.save(&a.paths).unwrap();
+	for h in [&b, &c] {
+		h.config(vec![a.peer(&[Message], true)]).save(&h.paths).unwrap();
+	}
+	let ta = a.start().await;
+	let (tb, tc) = (b.start().await, c.start().await);
+	for h in [&b, &c] {
+		sees(h, "a", |i| i.accepts_jobs_from.iter().any(|x| x == h.name)).await;
+	}
+	let job = |h: &Home| {
+		let ws = h.path("ws");
+		std::fs::create_dir_all(&ws).unwrap();
+		ApiRequest::Run(RunRequest {
+			root: ws.display().to_string(),
+			cwd: ws.display().to_string(),
+			shell: Some("sleep 2".into()),
+			on: Some("a".into()),
+			no_inputs: true,
+			..Default::default()
+		})
+	};
+	let events = b.stream(job(&b)).await;
+	assert!(format!("{events:?}").contains("timed out after 1 s"), "{events:?}");
+	let events = c.stream(job(&c)).await;
+	assert_eq!(ran(&events).1, Some(0), "{events:?}");
+
+	let send = |h: &Home| {
+		let big = h.path("big.bin");
+		std::fs::write(&big, vec![7u8; 2 << 20]).unwrap();
+		ApiRequest::Send {
+			target: ChatTarget::parse("@a", &[]),
+			text: "the file".into(),
+			from_session: None,
+			reply_to: None,
+			attachments: vec![big.display().to_string()],
+			group: None,
+		}
+	};
+	let r = b.ask(send(&b)).await;
+	assert!(
+		matches!(&r, ApiResponse::Error { message } if message.contains("group team") && message.contains("files_max_mb")),
+		"{r:?}"
+	);
+	let r = c.ask(send(&c)).await;
+	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
+
+	// The limits come from the live config: a reload lifts them for the next job.
+	let mut ca = Config::load(&a.paths).unwrap();
+	ca.groups[0].max_runtime_s = 0;
+	ca.save(&a.paths).unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	let events = b.stream(job(&b)).await;
+	assert_eq!(ran(&events).1, Some(0), "{events:?}");
+
+	for h in [&a, &b, &c] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb, tc] {
+		t.await.unwrap().unwrap();
+	}
+}

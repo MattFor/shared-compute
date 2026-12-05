@@ -231,6 +231,67 @@ fn send_plain_reply_and_attachments() {
 }
 
 #[test]
+fn group_targets_and_filters_reach_the_daemon() {
+	let f = fake("", |req| match req {
+		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(2) }],
+		ApiRequest::Sessions { .. } => vec![ApiResponse::Error {
+			message: "there is no group nope here".into(),
+		}],
+		ApiRequest::Caps { .. } => vec![ApiResponse::Placement {
+			candidates: vec![sc_proto::api::Candidate {
+				node: "beta".into(),
+				eligible: true,
+				..Default::default()
+			}],
+		}],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	for args in [
+		&["send", "@group:team", "hello"][..],
+		&["send", "claude@group:team", "hi"],
+		&["where", "--group", "team", "gpu/nvidia"],
+	] {
+		let o = sc(f.path(), args, "", &[]);
+		assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+	}
+	let o = sc(f.path(), &["sessions", "--group", "nope"], "", &[]);
+	assert!(
+		!o.status.success() && text(&o.stderr).contains("no group nope"),
+		"{}",
+		text(&o.stderr)
+	);
+	let o = sc(f.path(), &["send", "claude:ab@group:team", "x"], "", &[]);
+	assert!(!o.status.success() && text(&o.stderr).contains("names a session"));
+	let seen = f.seen();
+	let sends: Vec<(ChatTarget, Option<String>)> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Send { target, group, .. } => Some((target.clone(), group.clone())),
+			_ => None,
+		})
+		.collect();
+	let agent = |a: Option<&str>| ChatTarget {
+		agent: a.map(String::from),
+		..Default::default()
+	};
+	let team = Some("team".to_string());
+	assert_eq!(
+		sends,
+		[(agent(None), team.clone()), (agent(Some("claude")), team.clone())]
+	);
+	assert!(
+		seen.iter()
+			.any(|r| matches!(r, ApiRequest::Caps { group, .. } if *group == team))
+	);
+	assert!(
+		seen.iter()
+			.any(|r| matches!(r, ApiRequest::Sessions { all: false, group } if group.as_deref() == Some("nope")))
+	);
+}
+
+#[test]
 fn inbox_shows_wrapped_messages() {
 	let f = fake("", |_| {
 		vec![ApiResponse::Messages {
@@ -1212,6 +1273,39 @@ fn mcp_every_tool_through_tools_call() {
 		))
 		.contains("exit code 0")
 	);
+	// list_sessions, find_environment and run_job narrowed to a group the daemon reports; another one is refused.
+	ok(call(&mut m, "list_sessions", json!({"group": "team"})));
+	ok(call(&mut m, "find_environment", json!({"needs": [], "group": "team"})));
+	ok(call(
+		&mut m,
+		"run_job",
+		json!({"command": "make", "cwd": cwd, "group": "team"}),
+	));
+	for tool in ["list_sessions", "find_environment"] {
+		assert!(fails(call(&mut m, tool, json!({"group": "other"}))).contains("list_groups"));
+	}
+	assert!(
+		fails(call(
+			&mut m,
+			"run_job",
+			json!({"command": "make", "cwd": cwd, "group": "other"})
+		))
+		.contains("list_groups")
+	);
+	let filtered: Vec<String> = f
+		.seen()
+		.into_iter()
+		.filter_map(|r| match r {
+			ApiRequest::Sessions { group, .. } | ApiRequest::Caps { group, .. } => group,
+			ApiRequest::Run(q) => q.group,
+			_ => None,
+		})
+		.collect();
+	assert_eq!(
+		filtered,
+		["team", "team", "team"],
+		"the other group never reached the daemon"
+	);
 
 	// fetch_url and pull_path: checked before the folder is made.
 	let dl = p.join("dl");
@@ -1303,19 +1397,20 @@ fn mcp_every_tool_through_tools_call() {
 		.collect();
 	assert_eq!(
 		runs.len(),
-		6,
-		"two run_job, run_agent, fetch_url, pull_path, one more run_job"
+		7,
+		"two run_job, run_agent, a group's run_job, fetch_url, pull_path, one more run_job"
 	);
 	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
+	assert_eq!(runs[3].group.as_deref(), Some("team"));
 	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
 	assert_eq!(
-		(runs[3].argv[0].as_str(), runs[3].outputs.clone()),
+		(runs[4].argv[0].as_str(), runs[4].outputs.clone()),
 		("curl", vec!["a.iso".to_string()])
 	);
-	assert_eq!(runs[3].cwd, real(&dl));
-	assert_eq!(runs[4].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
+	assert_eq!(runs[4].cwd, real(&dl));
+	assert_eq!(runs[5].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
 	assert_eq!(
-		(runs[4].on.as_deref(), runs[4].cwd.clone()),
+		(runs[5].on.as_deref(), runs[5].cwd.clone()),
 		(Some("server"), real(&p.join("pl")))
 	);
 	assert!(seen.iter().any(
@@ -1503,7 +1598,7 @@ fn group_show_and_ls_list_members_and_limits() {
 	for want in [
 		"limits",
 		"max_jobs=2",
-		"1 of its members running here",
+		"1 of the group's here (what max_jobs counts)",
 		"3 (2 peers, 1 introduced)",
 	] {
 		assert!(out.contains(want), "{want:?} in:\n{out}");

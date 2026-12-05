@@ -306,7 +306,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   files come back), stashes files on it (its `Stored` answer may free the local copy) and routes notices to it.
   Placement, holder choice and notice routing consider only nodes granted the matching entry; others are listed as
   ineligible with the reason, and `--on` / `stash --on` / `notify --route` cannot override it. A config peer
-  without `send` gets all three; an introduced node gets `policy.introduced_send` (default none).
+  without `send` gets all three; an introduced node gets `policy.introduced_send` (default none), or in a group that
+  group's `introduced_send` (see Teams).
 - Everything a node says about itself (capabilities, `accepts_jobs_from`, `auto_place`, load, free disk,
   `stash_from`, presence) is a claim. It is used only to choose among granted nodes, and placement clamps the
   numbers: `weight` to 0.1-4, CPUs to 256 and to the node's own `cpus_per_job`, a load that is not a number counts as
@@ -316,7 +317,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   open tunnels to the `host:port` targets in `tunnel.allow` here.
 - `message`: its envelopes are accepted, relayed and delivered here. `jobs`: it may run jobs here. `introduce`: nodes
   it vouches for (its `NodeInfo.peers` list of name+key) become known here with `policy.introduced_allow`
-  (default `["message"]`), so a new machine joins the whole mesh by being added on one introducer. A node an
+  (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), so a new machine joins the whole
+  mesh by being added on one introducer. A node an
   introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
   removing the introducer, or its `introduce`, from the config ends its introductions at once.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
@@ -479,6 +481,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   files), and refuses the job when a part is more than 60 s late. A manifest that fits stays in one `Submit`.
 - **Queue**: with `queue_s`, a node with no free slot answers `Queued { ahead }` and starts the job when a slot frees,
   or rejects it after `queue_s`.
+- **Group limits**: a job from a member of a group (see Teams) also runs within that group's `[[group]]` entry on
+  the executing node, read when the `Submit` arrives: at most `max_jobs` of the group's jobs hold a slot at once
+  (inside `jobs.max_jobs`; a job with `queue_s` waits for the group's slot, then a node slot, within that one
+  `queue_s`), `cpus_per_job` CPUs (the first of the slot's usual set) and `max_runtime_s` (which also clamps the
+  job's own `timeout_s`). Each only lowers the node's value; 0 leaves it. A job whose group the config no longer
+  has is refused.
 - **Wake**: when the only eligible node is offline and its peer entry has `wake`, the origin runs that command and
   waits up to 3 minutes for the node to come online before giving up.
 - **Manifest rules**: hidden files and folders are included (`.cargo/`, `.github/`); `.git/` is never sent; ignore
@@ -552,7 +560,12 @@ A file list that would not fit one frame goes as `Offer` (or `Files`) with its f
 that many `FilesPart { files }` of at most 512 KiB each. A holder keeps such a list in memory, reserving and creating
 nothing until it is complete; it takes at most 32 parts per list, one list per node and four at a time, and a list
 idle for 120 s gives way to a new one. A drop is also refused beyond `files.max_files` entries, and every offer
-counts the room promised to offers still arriving (drops included) and keeps a twentieth of the inodes free. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
+counts the room promised to offers still arriving (drops included) and keeps a twentieth of the inodes free. An
+offer from a member of a group (see Teams) also meets that group's `[[group]]` entry: a drop at most `files_max_mb`,
+and a stash offer only while everything held for the group plus what its offers still arriving promise stays within
+`stash_max_gb`. A held item counts for the group it was stored for (`meta.json` records it, kept job results
+included), whoever stored it, so names the group introduces later cannot dodge the limit; an offer whose group the
+config no longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.
 
@@ -657,9 +670,10 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   between nodes of one scope, and routes never leave the destination's scope.
 - This node's own chat broadcasts reach every scope; its presence touches (which name the machine a person sits at)
   only its own mesh.
-- Introductions never cross scopes. What a group peer introduces lands in its group, with
-  `policy.introduced_allow` and `introduced_send` narrowed to the group's `allow` and `send`; introducers outside
-  groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and never a config peer's.
+- Introductions never cross scopes. What a group peer introduces lands in its group, with the group's
+  `introduced_allow` and `introduced_send` (unset: the `[policy]` ones) narrowed to the group's `allow` and `send`;
+  introducers outside groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and
+  never a config peer's.
   A node lists group peers only to their own group, so the owner's machines never learn a guest either.
 - Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
@@ -681,20 +695,35 @@ A group's **members** are its config peers and the nodes they introduced. What a
 - **Rights**: a config peer has the group's `allow` and `send` (its own lists may only narrow them). An introduced
   member has `introduced_allow` and `introduced_send`: the group's when set, else the `[policy]` ones, in both cases
   narrowed to the group's `allow` and `send`. So a team shares compute among all its machines only when the owner
-  writes `jobs` in both the group's `allow` and its `introduced_allow`.
-- **Limits**, checked by the executing or holding node against the origin's group, whatever the origin sent:
-  `max_jobs` jobs of the group at once (more are `Rejected`, or `Queued` with `queue_s`), `cpus_per_job` and
-  `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything its members stash here
-  together. Each only lowers the node's own limit; 0 means the node's.
+  writes `jobs` in both the group's `allow` and its `introduced_allow`. Introducing others follows the same list
+  (`introduce` in it). The `*` in `accepts_jobs_from` and `stash_from` that tells introduced nodes they may run jobs
+  or stash here goes only to the scopes whose introduced nodes have `jobs` or `store`.
+- **Limits**, checked by the executing or holding node against the origin's group as it sees it
+  (`Delivery.group`: the peer entry's group, or the introducer's), whatever the origin sent: `max_jobs` jobs of the
+  group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
+  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything held
+  for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
+  live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
+  limits) and Stash.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
-  unicast each, in custody like any chat (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged).
-  `run --group NAME`, `where --group NAME`, `sessions --group NAME` and `nodes --group NAME` keep only members.
-  A group target never widens anything: placement still needs `send` to have `jobs` for the member.
+  unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
+  the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's
+  sessions on each member. A group target that also names a node or a session, a group this config lacks, or one
+  without members is an error. With attachments only the members reachable now get the message, each its own drop.
+  When a send fails after earlier members got the message, the error names them. `run --group NAME`,
+  `where --group NAME` and `sessions --group NAME` keep only members (`RunRequest.group`, `Caps.group`,
+  `Sessions.group`; an unknown group is an error, and so is `--on` a node outside the group); placement lists the
+  others as out, "not in group NAME (--group)". `nodes --group NAME` filters in the CLI. Members are the nodes this
+  node scopes into the group (`NodeStatus.group`), never what a node says of itself. A group target never widens
+  anything: placement still needs `send` to have `jobs` for the member.
 - **Direct links**: with `[discovery] mdns = true`, an introduced member whose mDNS record carries its key's
-  fingerprint is dialed at that LAN address, like a config peer (see Discovery). Without it, members reach each
-  other through the node that introduced them. The Noise handshake checks the key either way.
+  fingerprint is dialed at that LAN address, like a config peer without `dial` (see Discovery). Without it, members
+  reach each other through the node that introduced them. The Noise handshake checks the key either way. Nodes the
+  owner's own mesh introduces (outside groups) keep going through their introducer, as before.
 - `group ls`, `group show NAME` and `ApiRequest::Groups` list each group's rights, limits, running jobs and
-  members (who introduced each, online, linked, hops).
+  members (who introduced each, online, linked, hops). The introduced rights shown come from
+  `GroupConfig::introduced_rights`, the function the mesh enforces, and the running jobs are the executor's count
+  for `max_jobs` (each job by the group it came in with, from its group slot to its end).
 
 ### Listener
 
@@ -780,9 +809,15 @@ With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-co
 instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
-connection fails; a peer without `dial` is dialed at its LAN address only. A record is only a hint: a LAN address
-whose link fails, a wrong key included, is skipped for 5 minutes and never stops the dialer. mDNS that cannot start
-is logged, never fatal.
+connection fails; a peer without `dial` is dialed at its LAN address only. Records of other nodes (at most 1024) are
+kept and matched whenever introductions change, so a record seen before its introduction still counts: one whose
+instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
+(at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
+the introducer leaves the config) loses its dialer and its link at once. A record is only a
+hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
+address its record gives next (so a spoofer cannot make this node dial more often), and the dialer never stops. An
+address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
+mDNS that cannot start is logged, never fatal.
 
 ## Extending
 

@@ -66,7 +66,8 @@ pub(crate) struct Node {
 	pub republish: Notify,
 	pub reprobe: Notify,
 	pub shutdown: watch::Sender<bool>,
-	pub stash_q: mpsc::Sender<(String, StashFrame)>,
+	/// Stash frames for the stash worker, with the live `[[group]]` entry of their origin's group.
+	pub stash_q: mpsc::Sender<(String, StashFrame, Option<sc_config::GroupConfig>)>,
 	/// What each other node has cost this one lately (`[limits]`).
 	pub quotas: Quotas,
 	/// Notify commands that may run at once.
@@ -172,6 +173,36 @@ impl Node {
 
 	pub fn caps(&self) -> Vec<Capability> {
 		lock(&self.caps).clone()
+	}
+
+	/// The members of group `g` as this node scopes them (its config peers and the nodes they introduced), for
+	/// `--group` and group targets. A bad name or a group this config lacks is an error.
+	pub fn group_members(&self, g: &str) -> Result<Vec<NodeStatus>> {
+		if !sc_config::is_name(g) {
+			bail!("bad group name {g:?}: group names are lowercase kebab-case")
+		}
+		if self.cfg().group(g).is_none() {
+			bail!("there is no group {g} here: 'shared-compute group ls' lists them")
+		}
+		Ok(self
+			.nodes()
+			.into_iter()
+			.filter(|n| n.group.as_deref() == Some(g))
+			.collect())
+	}
+
+	/// Check a `--group` filter: the group exists here and `on`, when given, is one of its members.
+	pub fn check_group_filter(&self, g: Option<&str>, on: Option<&str>) -> Result<()> {
+		let Some(g) = g else { return Ok(()) };
+		let members = self.group_members(g)?;
+		if let Some(on) = on
+			&& !members.iter().any(|n| n.info.name == on)
+		{
+			bail!(
+				"{on} is not in group {g}: pick a member ('shared-compute nodes --group {g}'), or drop --on or --group"
+			)
+		}
+		Ok(())
 	}
 
 	/// Addresses the TCP listeners are bound to now.
@@ -461,6 +492,7 @@ impl Node {
 			body,
 			allow,
 			sandbox,
+			group,
 		} = d;
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
@@ -484,14 +516,20 @@ impl Node {
 			}
 			kind::JOB => {
 				if let Ok(f) = from_cbor::<JobFrame>(&body) {
-					self.deliver_job(&from, may(Permission::Jobs), sandbox, f);
+					self.deliver_job(&from, may(Permission::Jobs), sandbox, group.as_deref(), f);
 				}
 			}
 			kind::STASH => {
 				let Ok(f) = from_cbor::<StashFrame>(&body) else { return };
-				if sc_stash::needs_store(&f.msg) && !may(Permission::Store) {
-					info!(from = %from, "refused a stash offer: no store permission");
-					let reason = format!("{from} may not store files on {}", self.me);
+				let limits = self.group_limits(group.as_deref());
+				let offer = matches!(f.msg, StashMsg::Offer { .. } | StashMsg::FilesPart { .. });
+				let refusal = if sc_stash::needs_store(&f.msg) && !may(Permission::Store) {
+					Some(format!("{from} may not store files on {}", self.me))
+				} else {
+					limits.as_ref().err().filter(|_| offer).cloned()
+				};
+				if let Some(reason) = refusal {
+					info!(from = %from, "refused a stash offer: {reason}");
 					let msg = StashMsg::Rejected { reason };
 					self.send_bg(
 						&from,
@@ -505,7 +543,7 @@ impl Node {
 					);
 				} else {
 					// Ordered, blocking writes on the stash worker; a full queue slows the links down.
-					let _ = self.stash_q.send((from, f)).await;
+					let _ = self.stash_q.send((from, f, limits.ok().flatten())).await;
 				}
 			}
 			kind::TUNNEL => {
@@ -559,17 +597,19 @@ impl Node {
 			)
 	}
 
-	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says.
-	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, mut f: JobFrame) {
+	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says. `group`: the origin's group as
+	/// this node sees it, whose limits its jobs run within.
+	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, group: Option<&str>, mut f: JobFrame) {
 		if let JobMsg::Submit(spec) = &mut f.msg {
 			spec.sandbox |= sandbox;
-			let verdict = if may_run {
-				self.executor.check(from, spec, &self.caps())
-			} else {
-				Err(format!("{from} may not run jobs on {}", self.me))
+			let limits = self.group_limits(group);
+			let verdict = match (&limits, may_run) {
+				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
+				(Err(e), true) => Err(e.clone()),
+				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),
 			};
 			match verdict {
-				Ok(()) => self.executor.deliver(from, f),
+				Ok(()) => self.executor.deliver_group(from, f, limits.ok().flatten().as_ref()),
 				Err(reason) => {
 					info!(from = %from, "refused a job: {reason}");
 					let msg = JobMsg::Rejected { reason };
@@ -590,6 +630,20 @@ impl Node {
 		// Each side ignores jobs it does not know.
 		self.executor.deliver(from, f.clone());
 		self.origin.deliver(from, f);
+	}
+
+	/// The live `[[group]]` entry of group `g` (an origin's, as this node sees it), whose limits apply to what its
+	/// nodes ask here. A group no longer in the config refuses rather than leave them unlimited.
+	fn group_limits(&self, g: Option<&str>) -> Result<Option<sc_config::GroupConfig>, String> {
+		match g {
+			None => Ok(None),
+			Some(g) => self
+				.cfg()
+				.group(g)
+				.cloned()
+				.map(Some)
+				.ok_or_else(|| format!("group {g} is no longer configured on {}", self.me)),
+		}
 	}
 
 	/// Keep a chat for the local sessions it targets and tell its sender which ones it reached. `local` are the
@@ -796,12 +850,16 @@ pub(crate) fn info_of(
 	sessions: Vec<SessionInfo>,
 ) -> NodeInfo {
 	let (os, arch) = sc_caps::os_arch();
+	// `*` when introduced nodes of any scope have `p`; each scope's copy keeps it only for its own (sc-mesh).
+	let scopes: Vec<Option<&str>> = std::iter::once(None)
+		.chain(cfg.groups.iter().map(|g| Some(g.name.as_str())))
+		.collect();
 	let allowed = |p: Permission, on: bool| -> Vec<String> {
 		if !on {
 			return Vec::new();
 		}
 		let mut v: Vec<String> = cfg.peers.iter().filter(|x| x.may(p)).map(|x| x.name.clone()).collect();
-		if cfg.policy.introduced_allow.contains(&p) {
+		if scopes.iter().any(|g| sc_mesh::introduced_allow(cfg, *g).contains(&p)) {
 			v.push("*".into());
 		}
 		v
@@ -883,11 +941,11 @@ pub(crate) fn arrived(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
 /// Stash frames in arrival order on one blocking thread (`Stash::deliver` writes and fsyncs).
 pub(crate) fn stash_worker(
 	stash: Arc<Stash>,
-	mut rx: mpsc::Receiver<(String, StashFrame)>,
+	mut rx: mpsc::Receiver<(String, StashFrame, Option<sc_config::GroupConfig>)>,
 	inbox_seq: Arc<watch::Sender<u64>>,
 ) {
-	while let Some((from, f)) = rx.blocking_recv() {
-		stash.deliver(&from, f);
+	while let Some((from, f, group)) = rx.blocking_recv() {
+		stash.deliver_group(&from, f, group.as_ref());
 		if !stash.take_arrived().is_empty() {
 			inbox_seq.send_modify(|n| *n += 1);
 		}
@@ -952,6 +1010,29 @@ mod tests {
 			q.take("x", "chat", Duration::ZERO, (2, 100), 0),
 			"a new window starts afresh"
 		);
+	}
+
+	#[test]
+	fn introduced_nodes_are_offered_jobs_when_any_scope_lets_them() {
+		let mut cfg = Config::default();
+		cfg.jobs.max_jobs = 1;
+		cfg.stash.max_gb = 1;
+		let star = |cfg: &Config| {
+			let i = info_of(cfg, cfg, vec![], Default::default(), Default::default(), 0, vec![]);
+			(i.accepts_jobs_from == ["*"], i.stash_from == ["*"])
+		};
+		assert_eq!(
+			star(&cfg),
+			(false, false),
+			"the policy gives introduced nodes messages only"
+		);
+		cfg.groups = vec![sc_config::GroupConfig {
+			name: "team".into(),
+			allow: vec![Permission::Message, Permission::Jobs],
+			introduced_allow: Some(vec![Permission::Jobs, Permission::Store]),
+			..Default::default()
+		}];
+		assert_eq!(star(&cfg), (true, false), "store is not in the group's allow");
 	}
 
 	#[test]

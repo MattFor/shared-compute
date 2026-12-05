@@ -6,7 +6,7 @@ use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, s
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result};
-use sc_config::{Config, JobsConfig, Paths, is_name, os};
+use sc_config::{Config, GroupConfig, JobsConfig, Paths, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
@@ -44,6 +44,8 @@ struct Shared {
 	waiting: AtomicU32,
 	caps: Mutex<Option<Vec<Capability>>>,
 	st: Mutex<State>,
+	/// Woken when a group's job ends, for jobs queued on that group's `max_jobs`.
+	group_free: Notify,
 }
 
 #[derive(Default)]
@@ -53,6 +55,8 @@ struct State {
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 	workspaces: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
 	runners: HashMap<String, RunnerUse>,
+	/// Jobs of each group holding one of its `max_jobs` slots here.
+	groups: HashMap<String, u32>,
 }
 
 struct Entry {
@@ -107,6 +111,7 @@ impl Executor {
 					cpu_slots: vec![false; max],
 					..Default::default()
 				}),
+				group_free: Notify::new(),
 			}),
 		}
 	}
@@ -130,6 +135,12 @@ impl Executor {
 	/// A frame for a job running here arrived from `origin` (whose permission the daemon already checked for
 	/// `Submit`). `Submit` starts the job conversation; everything else continues it.
 	pub fn deliver(&self, origin: &str, frame: JobFrame) {
+		self.deliver_group(origin, frame, None);
+	}
+
+	/// [`Executor::deliver`] for an origin in `group` as this node sees it: a `Submit` then runs within the group's
+	/// `max_jobs`, `cpus_per_job` and `max_runtime_s` (0: the node's own limit).
+	pub fn deliver_group(&self, origin: &str, frame: JobFrame, group: Option<&GroupConfig>) {
 		let JobFrame { job, msg, .. } = frame;
 		let mut st = lock(&self.s.st);
 		match msg {
@@ -163,6 +174,7 @@ impl Executor {
 					job,
 					origin.to_string(),
 					Arc::new(spec),
+					group.cloned(),
 					frx,
 					kill,
 				));
@@ -184,7 +196,25 @@ impl Executor {
 	/// sandbox for a sandboxed job). The daemon sets `spec.sandbox` for jobs from group peers before this and
 	/// [`Executor::deliver`]: the origin's own value can only ask for more.
 	pub fn check(&self, origin: &str, spec: &JobSpec, caps: &[Capability]) -> Result<(), String> {
-		self.s.check(origin, spec, Some(caps))
+		self.s.check(origin, spec, Some(caps), None)
+	}
+
+	/// [`Executor::check`] for an origin in `group` as this node sees it: also refuses when the group already runs
+	/// its `max_jobs` here and the job does not queue.
+	pub fn check_group(
+		&self,
+		origin: &str,
+		spec: &JobSpec,
+		caps: &[Capability],
+		group: Option<&GroupConfig>,
+	) -> Result<(), String> {
+		self.s.check(origin, spec, Some(caps), group)
+	}
+
+	/// Jobs of group `g` here now, as its `max_jobs` counts them: each job from the group's members, by the group
+	/// it came in with, from when it takes the group's slot (a queued job waits for one first) until it ends.
+	pub fn group_jobs(&self, g: &str) -> u32 {
+		lock(&self.s.st).groups.get(g).copied().unwrap_or(0)
 	}
 
 	/// Jobs running here.
@@ -250,7 +280,13 @@ impl Executor {
 }
 
 impl Shared {
-	fn check(&self, origin: &str, spec: &JobSpec, caps: Option<&[Capability]>) -> Result<(), String> {
+	fn check(
+		&self,
+		origin: &str,
+		spec: &JobSpec,
+		caps: Option<&[Capability]>,
+		group: Option<&GroupConfig>,
+	) -> Result<(), String> {
 		if self.cfg.jobs.max_jobs == 0 {
 			return Err("this node runs no jobs".into());
 		}
@@ -293,10 +329,33 @@ impl Shared {
 			return Err(format!("needs {d} MB disk, {free} MB free"));
 		}
 		room(&self.cfg.jobs, os::mem_avail_mb(), os::load1())?;
-		if self.slots.available_permits() == 0 && spec.queue_s.is_none() {
-			return Err("no free slot".into());
+		if spec.queue_s.is_none() {
+			if let Some(g) = group
+				&& self.group_full(g)
+			{
+				return Err(group_full(g));
+			}
+			if self.slots.available_permits() == 0 {
+				return Err("no free slot".into());
+			}
 		}
 		Ok(())
+	}
+
+	/// Whether `g` already holds all its `max_jobs` slots here.
+	fn group_full(&self, g: &GroupConfig) -> bool {
+		g.max_jobs > 0 && lock(&self.st).groups.get(&g.name).copied().unwrap_or(0) >= g.max_jobs
+	}
+
+	/// One of `g`'s `max_jobs` slots, if one is free (always, without a limit).
+	fn take_group_slot(&self, g: &GroupConfig) -> Option<GroupSlot<'_>> {
+		let mut st = lock(&self.st);
+		let n = st.groups.entry(g.name.clone()).or_default();
+		if g.max_jobs > 0 && *n >= g.max_jobs {
+			return None;
+		}
+		*n += 1;
+		Some(GroupSlot(self, g.name.clone()))
 	}
 
 	fn set_state(&self, job: JobId, state: &str) {
@@ -399,13 +458,18 @@ async fn job_task(
 	job: JobId,
 	origin: String,
 	spec: Arc<JobSpec>,
+	group: Option<GroupConfig>,
 	frx: mpsc::UnboundedReceiver<JobMsg>,
 	kill: KillTx,
 ) {
 	let mut sink = Sink::remote(s.tx.clone(), &origin, job);
 	let grace = Duration::from_secs(s.cfg.jobs.orphan_grace_s);
 	let watcher = tokio::spawn(watch_origin(s.reachable.clone(), origin.clone(), grace, kill.clone()));
-	let res = run_job(&s, job, &origin, spec.clone(), frx, &kill, &mut sink).await;
+	let asker = Asker {
+		origin: &origin,
+		group: group.as_ref(),
+	};
+	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
 	watcher.abort();
 	match res {
 		Ok(()) => sink.send(JobMsg::Done).await,
@@ -423,7 +487,7 @@ async fn job_task(
 			.await
 		}
 		Err(End::Stop(Stop::Kill(Kill::Timeout))) => {
-			let limit = time_limit(&s.cfg, &spec);
+			let limit = time_limit(&s.cfg, &spec, group.as_ref());
 			sink.send(JobMsg::Error {
 				reason: format!("timed out after {limit} s"),
 			})
@@ -513,9 +577,40 @@ fn du(p: &Path) -> u64 {
 		.sum()
 }
 
-fn time_limit(cfg: &Config, spec: &JobSpec) -> u64 {
-	spec.timeout_s
-		.map_or(cfg.jobs.max_runtime_s, |t| t.min(cfg.jobs.max_runtime_s))
+/// The refusal for a job of group `g` while the group runs its `max_jobs` here.
+fn group_full(g: &GroupConfig) -> String {
+	format!(
+		"group {} already runs its limit of {} jobs on this node (its max_jobs)",
+		g.name, g.max_jobs
+	)
+}
+
+/// The node's own limit `own`, lowered by a group's `limit` (0: no lower limit).
+fn lowered<T: Ord + Default>(own: T, limit: T) -> T {
+	if limit == T::default() { own } else { own.min(limit) }
+}
+
+/// Seconds a job may run: its `timeout_s`, within `jobs.max_runtime_s` and its group's `max_runtime_s`.
+fn time_limit(cfg: &Config, spec: &JobSpec, group: Option<&GroupConfig>) -> u64 {
+	let max = lowered(cfg.jobs.max_runtime_s, group.map_or(0, |g| g.max_runtime_s));
+	spec.timeout_s.map_or(max, |t| t.min(max))
+}
+
+/// Gives a group's `max_jobs` slot back when the job ends.
+struct GroupSlot<'a>(&'a Shared, String);
+
+impl Drop for GroupSlot<'_> {
+	fn drop(&mut self) {
+		let mut st = lock(&self.0.st);
+		if let Some(n) = st.groups.get_mut(&self.1) {
+			*n = n.saturating_sub(1);
+			if *n == 0 {
+				st.groups.remove(&self.1);
+			}
+		}
+		drop(st);
+		self.0.group_free.notify_waiters();
+	}
 }
 
 /// Gives the CPU slot back when the job ends.
@@ -540,50 +635,88 @@ impl Drop for Scratch {
 	}
 }
 
-async fn acquire_slot(
-	s: &Shared,
+/// A job slot, and before it one of its group's slots: at once, or both within the job's `queue_s`.
+async fn acquire_slot<'a>(
+	s: &'a Shared,
 	spec: &JobSpec,
+	group: Option<&GroupConfig>,
 	kill: &mut KillRx,
 	sink: &mut Sink,
-) -> Result<OwnedSemaphorePermit, End> {
-	if let Ok(p) = s.slots.clone().try_acquire_owned() {
-		return Ok(p);
+) -> Result<(Option<GroupSlot<'a>>, OwnedSemaphorePermit), End> {
+	// `None`: the group is full; `Some(None)`: the job has no group.
+	let gs: Option<Option<GroupSlot<'a>>> = match group {
+		Some(g) => s.take_group_slot(g).map(Some),
+		None => Some(None),
+	};
+	if gs.is_some()
+		&& let Ok(p) = s.slots.clone().try_acquire_owned()
+	{
+		return Ok((gs.flatten(), p));
 	}
 	let Some(q) = spec.queue_s else {
-		return Err(End::Rejected("no free slot".into()));
+		return Err(End::Rejected(match (group, &gs) {
+			(Some(g), None) => group_full(g),
+			_ => "no free slot".into(),
+		}));
 	};
 	let ahead = s.waiting.fetch_add(1, Ordering::SeqCst);
 	sink.send(JobMsg::Queued { ahead }).await;
-	let r = or_kill(
-		kill,
-		tokio::time::timeout(Duration::from_secs(q), s.slots.clone().acquire_owned()),
-	)
-	.await;
+	let wait = async {
+		let gs = match (gs, group) {
+			(Some(gs), _) => gs,
+			(None, Some(g)) => Some(group_slot(s, g).await),
+			(None, None) => None,
+		};
+		s.slots.clone().acquire_owned().await.map(|p| (gs, p))
+	};
+	let r = or_kill(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
 	match r? {
-		Ok(Ok(p)) => Ok(p),
+		Ok(Ok(x)) => Ok(x),
 		Ok(Err(_)) => Err(fail("slots closed")),
-		Err(_) => Err(End::Rejected(format!("no free slot within {q} s"))),
+		Err(_) => Err(End::Rejected(match group {
+			Some(g) if s.group_full(g) => format!("{} within {q} s", group_full(g)),
+			_ => format!("no free slot within {q} s"),
+		})),
 	}
+}
+
+/// Wait for one of `g`'s `max_jobs` slots.
+async fn group_slot<'a>(s: &'a Shared, g: &GroupConfig) -> GroupSlot<'a> {
+	loop {
+		// Made before the check: `notify_waiters` wakes every future made before it, polled or not.
+		let freed = s.group_free.notified();
+		if let Some(gs) = s.take_group_slot(g) {
+			return gs;
+		}
+		freed.await;
+	}
+}
+
+/// Who asked for a job: its origin, and the origin's group as this node sees it.
+struct Asker<'a> {
+	origin: &'a str,
+	group: Option<&'a GroupConfig>,
 }
 
 async fn run_job(
 	s: &Shared,
 	job: JobId,
-	origin: &str,
+	asker: Asker<'_>,
 	spec: Arc<JobSpec>,
 	mut frx: mpsc::UnboundedReceiver<JobMsg>,
 	kill_tx: &KillTx,
 	sink: &mut Sink,
 ) -> Result<(), End> {
+	let (origin, group) = (asker.origin, asker.group);
 	let mut kill = kill_tx.subscribe();
 	let spec = gather(spec, &mut frx, &mut kill).await?;
 	let caps = lock(&s.caps).clone();
-	s.check(origin, &spec, caps.as_deref()).map_err(End::Rejected)?;
+	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
 	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
 	let runner = runner_for(&s.cfg, &needs);
 	let mode = sandbox::mode(&s.cfg, &s.path_env, caps.as_deref(), spec.sandbox, runner).map_err(End::Rejected)?;
-	let _permit = acquire_slot(s, &spec, &mut kill, sink).await?;
+	let (_group_slot, _permit) = acquire_slot(s, &spec, group, &mut kill, sink).await?;
 	let slot = {
 		let mut st = lock(&s.st);
 		let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(0);
@@ -593,7 +726,7 @@ async fn run_job(
 		i
 	};
 	let _slot = CpuSlot(s, slot);
-	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec));
+	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group));
 	let _timer = AbortOnDrop(timer);
 	s.set_state(job, "syncing");
 
@@ -638,7 +771,11 @@ async fn run_job(
 		held.push(or_kill(&mut kill, l.lock_owned()).await?);
 	}
 	s.set_state(job, "running");
-	let n = s.cfg.cpus_per_job(run::ncpus());
+	// A group's lower `cpus_per_job` takes the first CPUs of the slot's usual set.
+	let width = s.cfg.cpus_per_job(run::ncpus());
+	let n = lowered(width, group.map_or(0, |g| g.cpus_per_job));
+	let all = run::cpu_list(slot as u32, width);
+	let cpus = all.split(',').take(n as usize).collect::<Vec<_>>().join(",");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
 	let no_env = BTreeMap::new();
 	let sb = match &mode {
@@ -649,7 +786,7 @@ async fn run_job(
 		launch: Launch {
 			path_env: &s.path_env,
 			nice: s.cfg.jobs.nice,
-			cpus: Some(run::cpu_list(slot as u32, n)),
+			cpus: Some(cpus),
 			jobs: n,
 			env: if matches!(mode, Mode::Runner) {
 				&no_env
@@ -689,7 +826,7 @@ async fn run_job(
 	};
 	hashes.save(&root).map_err(fail)?;
 	if spec.keep_remote {
-		let entry = keep(s, origin, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
+		let entry = keep(s, &asker, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
 		sink.send(JobMsg::Kept { entry }).await;
 	} else {
 		send_artefacts(sink, &root, &files).await?;
@@ -925,8 +1062,10 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Re
 	Ok(())
 }
 
-/// Turn the artefacts into a stashed item held here for `origin` (layout shared with sc-stash).
-fn keep(s: &Shared, origin: &str, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
+/// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
+/// group so it counts against that group's `stash_max_gb`.
+fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
+	let origin = asker.origin;
 	let dir = if s.cfg.stash.dir.is_empty() {
 		s.paths.stash_dir()
 	} else {
@@ -963,7 +1102,10 @@ fn keep(s: &Shared, origin: &str, job: JobId, root: &Path, files: &[FileEntry], 
 		state: "stored".into(),
 		kept: true,
 	};
-	let meta = serde_json::json!({ "entry": entry, "files": files });
+	let mut meta = serde_json::json!({ "entry": entry, "files": files });
+	if let Some(g) = asker.group {
+		meta["group"] = g.name.as_str().into();
+	}
 	fs::write(item.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
 	Ok(entry)
 }

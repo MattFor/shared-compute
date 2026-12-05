@@ -150,7 +150,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 |-------------|-------------------------------------------------------------------------------------------------------------------------------|
 | `message`   | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node                       |
 | `jobs`      | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace |
-| `introduce` | make other nodes known here, with `policy.introduced_allow`                                                                   |
+| `introduce` | make other nodes known here, with `policy.introduced_allow` (or, for a group peer, its group's `introduced_allow`)            |
 | `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                               |
 | `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                            |
 
@@ -195,7 +195,8 @@ and `notify_commands`, a fallback notice only from a config peer granted `notify
 only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`,
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
 inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
-`Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts.
+`Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
+share that group's own limits (see below).
 
 ## Sandboxed jobs
 
@@ -243,9 +244,10 @@ What it does not cover:
 ## Introductions
 
 A node lists its peers (name and key) in its gossip. Those lists are honoured only from peers allowed `introduce`,
-and the nodes they name get `policy.introduced_allow` here (default `["message"]`). Trust an introducer as much as
-you trust everyone it might add. Keep `introduced_allow` at `message`, and give `jobs`, `store` or `tunnel` only in
-explicit `[[peer]]` entries.
+and the nodes they name get `policy.introduced_allow` here (default `["message"]`), or, when a group peer named them,
+that group's `introduced_allow` (narrowed to the group's `allow`). Trust an introducer as much as you trust everyone
+it might add. Keep `introduced_allow` at `message`, and give `jobs`, `store` or `tunnel` only in explicit `[[peer]]`
+entries, or to a group whose limits bound what all its members together can cost.
 
 ## Group peers and the TCP listener
 
@@ -264,15 +266,37 @@ What a group peer can never learn or do through this node:
 - Inject traffic from outside its group: an envelope is taken from a link only when its origin is in that link's
   scope, so a group peer cannot pass on (or replay) what it got elsewhere, and the owner's machines never hear the
   group through a machine that is in it too.
-- Introduce nodes outside its group: what it vouches for joins its group, with `policy.introduced_allow` narrowed to
-  the group's `allow`; it cannot take the name of a config peer or of a node the owner's own introducers vouch for,
-  not even while such an introducer restarts and its introductions wait out their grace period.
+- Introduce nodes outside its group: what it vouches for joins its group, with the group's `introduced_allow` (unset:
+  `policy.introduced_allow`) narrowed to the group's `allow`; it cannot take the name of a config peer or of a node
+  the owner's own introducers vouch for, not even while such an introducer restarts and its introductions wait out
+  their grace period.
 - Clear the sandbox: with `sandbox = true` (the default), the executing daemon marks every job from the group's
   peers sandboxed, whatever the job asked for.
 - Gain rights from the pairing: `join` exchanges only names, keys and a dial address; each side gives the other the
   rights its own `[[group]]` says. The joiner picks that group itself (`--group`, else a new one named after the
   inviter, made with `message` and `introduce` only), so an inviter cannot put itself into a group the joiner
   already has, nor bridge two teams there.
+
+What the group's members (its peers and the nodes they introduce) can cost this node, all together:
+
+- Jobs: only with `jobs` in the group's `allow` (its peers) or in its `introduced_allow` (the nodes they
+  introduce), and sandboxed unless the group says `sandbox = false`. `max_jobs`, `cpus_per_job` and `max_runtime_s`
+  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. Without
+  `max_jobs` they can take every slot of `jobs.max_jobs`.
+- Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops have no
+  group total: only `stash.min_free_gb`, the free-inode reserve and `files.keep_days` bound them.
+- Stash: `stash_max_gb` caps what is held for the group, counting offers still arriving and every item by the
+  group it was stored for, so introducing fresh names adds no room. Kept job results (`run --keep-remote`) count
+  toward it but are written by the executor without a check, against this limit or `stash.max_gb`: a member
+  allowed `jobs` can pass both that way, up to the disk.
+- Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
+  node, so each name it adds brings its own chat budget. The group limits do not grow with the number of members.
+- Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
+  that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
+  member loses its dialer and link at once.
+
+A group this config no longer has refuses its members' jobs and offers rather than leave them unlimited. Messages
+this node sends to `@group:NAME` go to the members this node knows, each sealed to that member.
 
 What it still sees: this node's name, key, capabilities, load, hostname and kind of uplink (not the interface's
 name), and this node's own chat broadcasts: by design, `send all` from this node reaches every group it is in as
@@ -311,8 +335,9 @@ The listener:
   the same way against what it knows.
 - The inviter dials the joiner's announced listener only when it lies on the network the join came from, so a
   joiner cannot make it connect to another machine.
-- mDNS records only ever add a first address to try for a configured peer, checked against its key fingerprint; a
-  spoofed record costs one failed dial and is skipped for 5 minutes.
+- mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
+  checked against its key fingerprint; a spoofed record costs one failed dial and is skipped for 5 minutes. The
+  fingerprint is public, so it only picks whom to dial: the handshake checks the key itself.
 
 ## Signatures over opaque bytes
 

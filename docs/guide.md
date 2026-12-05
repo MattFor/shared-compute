@@ -92,6 +92,66 @@ For `alice` and `bob` to run jobs on each other as well, each adds
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
 it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
 
+### Sharing compute in a team
+
+A group's **members** are its peers and the machines they introduce. What they may do on your machine is its
+`[[group]]` table in `config.toml` (every key: [config.md](config.md#group)). `group set` writes these keys and
+reloads the daemon; after editing by hand, restart it (`shared-compute daemon --stop`). Each machine decides for
+itself: the others write their own tables.
+
+Chat only (the defaults):
+
+```toml
+[[group]]
+name = "team"
+allow = ["message", "introduce"]
+send = []
+```
+
+Members may run sandboxed jobs here, two at a time, 4 CPUs and an hour each:
+
+```toml
+[[group]]
+name = "team"
+allow = ["message", "introduce", "jobs"]
+introduced_allow = ["message", "jobs"]
+sandbox = true
+max_jobs = 2
+cpus_per_job = 4
+max_runtime_s = 3600
+```
+
+The whole team shares compute and disk: every machine in the team writes this on its own side.
+
+```toml
+[[group]]
+name = "team"
+allow = ["message", "introduce", "jobs", "store"]
+send = ["jobs", "store"]
+introduced_allow = ["message", "jobs", "store"]
+introduced_send = ["jobs", "store"]
+sandbox = true
+max_jobs = 2
+max_runtime_s = 7200
+files_max_mb = 256
+stash_max_gb = 20
+```
+
+Then work with the members only:
+
+```sh
+shared-compute nodes --group team                  # the members this machine knows
+shared-compute where --group team gpu/nvidia       # which member would run it, and why the others are out
+shared-compute run --group team -- make test       # only on a member
+shared-compute sessions --group team               # the members' agent sessions
+shared-compute send @group:team "build is green"   # every member, one message each
+shared-compute send claude@group:team "review #12" # their claude sessions
+```
+
+The limits hold for all members together on your machine, however many machines they introduce. With
+`[discovery] mdns = true` on both sides, members on the same network link to each other directly; otherwise they
+reach each other through the machine that introduced them.
+
 ## Messaging between agents
 
 ```sh

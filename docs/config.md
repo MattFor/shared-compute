@@ -177,9 +177,9 @@ remove it from `tcp` and restart the daemon.
 
 ## `[discovery]`
 
-| key    | type    | default | meaning                                                                                                                                                                                                                                                               |
-|--------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails. Read at start. |
+| key    | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
+|--------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
 
 Open invites are advertised on the local network while they last, whatever `mdns` says, so `join` can find them.
 
@@ -188,20 +188,20 @@ Open invites are advertised on the local network while they last, whatever `mdns
 A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
 other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
 
-| key                | type                                | default                    | meaning                                                                                                        |
-|--------------------|-------------------------------------|----------------------------|----------------------------------------------------------------------------------------------------------------|
-| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                              |
-| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                    |
-| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                          |
-| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                |
-| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                    |
-| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here, narrowed to `allow`. Unset: `policy.introduced_allow`.         |
-| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce, narrowed to `send`. Unset: `policy.introduced_send`. |
-| `max_jobs`         | integer                             | `0`                        | Jobs of its members at once here. 0: only `jobs.max_jobs` limits them.                                         |
-| `cpus_per_job`     | integer                             | `0`                        | CPUs for each job of a member. 0: `jobs.cpus_per_job`; it only ever lowers it.                                 |
-| `max_runtime_s`    | integer                             | `0`                        | Seconds each job of a member may run. 0: `jobs.max_runtime_s`; it only ever lowers it.                         |
-| `files_max_mb`     | integer                             | `0`                        | Megabytes per file drop from a member. 0: `files.max_mb`; it only ever lowers it.                              |
-| `stash_max_gb`     | integer                             | `0`                        | Gigabytes its members may stash here together. 0: only `stash.max_gb` limits them.                             |
+| key                | type                                | default                    | meaning                                                                                                                               |
+|--------------------|-------------------------------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                                                     |
+| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                                           |
+| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                                                 |
+| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                                       |
+| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                                           |
+| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here. Unset: `policy.introduced_allow`. Always narrowed to `allow`.                         |
+| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce. Unset: `policy.introduced_send`. Always narrowed to `send`.                 |
+| `max_jobs`         | integer                             | `0`                        | Most jobs of the group's members running here at once, counted inside `jobs.max_jobs`. 0: only `jobs.max_jobs`.                       |
+| `cpus_per_job`     | integer                             | `0`                        | CPUs for each of the members' jobs. 0: `jobs.cpus_per_job`. Only ever lowers it.                                                      |
+| `max_runtime_s`    | integer                             | `0`                        | Longest run of one of the members' jobs, in seconds; also caps a job's own `--timeout`. 0: `jobs.max_runtime_s`. Only ever lowers it. |
+| `files_max_mb`     | integer                             | `0`                        | Largest drop (`send --attach`, `push`) one member may send here, in MB. 0: `files.max_mb`. Only ever lowers it.                       |
+| `stash_max_gb`     | integer                             | `0`                        | Space all members together may fill with stashed files and kept job results here, in GB. 0: only `stash.max_gb`.                      |
 
 Its members are its peers and the nodes they introduce. `invite` and `join` make a group with these defaults when the
 config has none of that name (`join` joins an existing group only when named with `--group`, or when the inviter is in
@@ -214,6 +214,14 @@ key above is an option: `--allow`, `--send`, `--sandbox true|false`, `--share-se
 `introduced_*` key, and 0 unsets a limit. Both edit `config.toml` in place (comments stay) and reload the daemon: no
 restart is needed. Its peers follow the group's `allow` and `send` unless their own lists narrow them; `group set`
 names each peer that keeps narrower rights.
+
+The `introduced_*` keys give the introduced members their rights: a team shares compute among all its machines only
+with `jobs` in both `allow` and `introduced_allow`.
+The limits apply to all members together, on this node, keyed on the group this node puts the member in (never on
+what the member says). A job over `max_jobs` is refused with a reason that names the group's limit, or waits with
+`--queue`. A stash offer is refused when what the group holds here, plus what its offers still arriving promise,
+would pass `stash_max_gb`; an item counts for the group it was stored for. A job or offer from a group this config no
+longer has is refused. The limits are read from the config each time, so a reload applies them to the next job.
 
 ## `[[peer]]`
 

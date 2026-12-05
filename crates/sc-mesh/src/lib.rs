@@ -4,7 +4,7 @@
 //! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
 
 use anyhow::{Result, anyhow, bail};
-use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, GroupConfig, Paths, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message};
@@ -60,6 +60,10 @@ const SEAL_MARGIN: usize = 8 << 10;
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
 /// A LAN address that failed is skipped this long (the configured dial is used meanwhile).
 const LAN_RETRY: Duration = Duration::from_secs(300);
+/// Most mDNS records of nodes that are not config peers kept for matching against introduced group members.
+pub const MAX_LAN_RECORDS: usize = 1024;
+/// Most introduced group members dialed at a LAN address at once: their names and keys come from group peers.
+const MAX_MEMBER_DIALS: usize = 64;
 const ALL: [Permission; 5] = [
 	Permission::Message,
 	Permission::Jobs,
@@ -83,6 +87,9 @@ pub struct Delivery {
 	pub allow: Vec<sc_config::Permission>,
 	/// The origin's `[[peer]]` entry or its `[[group]]` has `sandbox = true`: its jobs run sandboxed.
 	pub sandbox: bool,
+	/// The origin's group as this node sees it (its peer entry's, or its introducer's): the group whose limits
+	/// apply to what it asks here. `None` outside groups.
+	pub group: Option<String>,
 }
 
 /// Something the daemon may want to react to.
@@ -129,8 +136,27 @@ struct Inner {
 #[derive(Default)]
 struct Lan {
 	addrs: BTreeMap<String, String>,
+	/// Records of other nodes, matched against introduced group members whenever the dialers are synced.
+	members: BTreeMap<String, LanRecord>,
+	/// The members whose record matched their key at the last sync, with their address.
+	matched: BTreeMap<String, String>,
 	/// When a peer's LAN address last failed.
 	failed: BTreeMap<String, Instant>,
+}
+
+/// An mDNS record of a node that is not a config peer: its listener's `host:port` and the key fingerprint it
+/// advertises ([`fingerprint`]). Only a hint: the Noise handshake checks the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanRecord {
+	/// `host:port` of its TCP listener.
+	pub addr: String,
+	/// The `fp` it advertises.
+	pub fp: String,
+}
+
+/// What a node's mDNS record says about its key: the first 8 bytes of its SHA3-256, in hex.
+pub fn fingerprint(key: &PublicKey) -> String {
+	hex::encode(&key.fingerprint()[..8])
 }
 
 struct State {
@@ -238,6 +264,9 @@ enum End {
 	Rejected(String),
 	/// Transport or protocol failure: retry with backoff.
 	Failed(String),
+	/// The other side, its key checked, does not know this node yet (or this node the other side): retry with
+	/// backoff.
+	Unknown(String),
 	/// Ended cleanly (or lost the duplicate-link tie).
 	Closed(String),
 }
@@ -278,6 +307,33 @@ fn plan_rate(measured: Option<f64>, rtt_ms: Option<u32>, hint: Option<&PathInfo>
 	}
 	let far = rtt_ms.is_some_and(|r| r > FAR_RTT_MS) || hint.is_some_and(|h| h.kind == "remote");
 	measured.or(far.then_some(FAR_PATH_BPS))
+}
+
+/// What nodes introduced into scope `group` may do here: the group's `introduced_allow` when set, else
+/// `policy.introduced_allow`, narrowed to the group's `allow` (nothing for a group the config lacks); outside groups,
+/// `policy.introduced_allow`.
+pub fn introduced_allow(cfg: &Config, group: Option<&str>) -> Vec<Permission> {
+	match group {
+		None => cfg.policy.introduced_allow.clone(),
+		// The same function `group show` prints.
+		Some(g) => cfg
+			.group(g)
+			.map(|g| g.introduced_rights(&cfg.policy).0)
+			.unwrap_or_default(),
+	}
+}
+
+/// What this node may send to nodes introduced into scope `group`: the group's `introduced_send` when set, else
+/// `policy.introduced_send`, narrowed to the group's `send` (nothing for a group the config lacks); outside groups,
+/// `policy.introduced_send`.
+pub fn introduced_send(cfg: &Config, group: Option<&str>) -> Vec<Grant> {
+	match group {
+		None => cfg.policy.introduced_send.clone(),
+		Some(g) => cfg
+			.group(g)
+			.map(|g| g.introduced_rights(&cfg.policy).1)
+			.unwrap_or_default(),
+	}
 }
 
 /// A name from the wire, safe to log.
@@ -328,35 +384,22 @@ impl State {
 			.collect()
 	}
 
-	/// `list` narrowed to what group `g` has (nothing for a group the config no longer lists); all of it outside
-	/// groups.
-	fn within<T: PartialEq + Clone>(&self, g: Option<&str>, list: &[T], of: fn(&GroupConfig) -> &Vec<T>) -> Vec<T> {
-		match g {
-			None => list.to_vec(),
-			Some(g) => self
-				.cfg
-				.group(g)
-				.map(|g| list.iter().filter(|x| of(g).contains(x)).cloned().collect())
-				.unwrap_or_default(),
-		}
-	}
-
 	/// What `name` may do here: its peer entry's `allow` (already narrowed to its group's), or for an introduced
-	/// node `policy.introduced_allow` narrowed to its group's `allow`.
+	/// node what its scope gives introduced nodes ([`introduced_allow`]).
 	fn allow_of(&self, name: &str) -> Vec<Permission> {
 		match (self.cfg.peer(name), self.introduced.get(name)) {
 			(Some(p), _) => p.allow.clone(),
-			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_allow, |g| &g.allow),
+			(None, Some(i)) => introduced_allow(&self.cfg, i.group.as_deref()),
 			(None, None) => Vec::new(),
 		}
 	}
 
-	/// What this node may send to `name`: its peer entry's `send`, `policy.introduced_send` (narrowed to the
-	/// group's `send`) for an introduced node.
+	/// What this node may send to `name`: its peer entry's `send`, or for an introduced node what its scope gives
+	/// introduced nodes ([`introduced_send`]).
 	fn send_of(&self, name: &str) -> Vec<Grant> {
 		match (self.cfg.peer(name), self.introduced.get(name)) {
 			(Some(p), _) => p.send.clone(),
-			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_send, |g| &g.send),
+			(None, Some(i)) => introduced_send(&self.cfg, i.group.as_deref()),
 			(None, None) => Vec::new(),
 		}
 	}
@@ -371,14 +414,20 @@ impl State {
 	}
 
 	/// This node's `NodeInfo` as nodes of `scope` see it: only nodes of that scope in `links`, `peers`,
-	/// `accepts_jobs_from` and `stash_from`, and no sessions for a group that does not share them.
+	/// `accepts_jobs_from` and `stash_from` (`*` only when the scope's introduced nodes have the right), and no
+	/// sessions for a group that does not share them.
 	fn scoped_info(&self, info: &NodeInfo, scope: Option<&str>) -> NodeInfo {
 		let mine = |n: &String| self.scope_of(n) == scope;
+		let introduced = introduced_allow(&self.cfg, scope);
+		let (jobs, store) = (
+			introduced.contains(&Permission::Jobs),
+			introduced.contains(&Permission::Store),
+		);
 		let mut v = info.clone();
 		v.links.retain(mine);
 		v.peers.retain(|p| mine(&p.name));
-		v.accepts_jobs_from.retain(|n| n == "*" || mine(n));
-		v.stash_from.retain(|n| n == "*" || mine(n));
+		v.accepts_jobs_from.retain(|n| if n == "*" { jobs } else { mine(n) });
+		v.stash_from.retain(|n| if n == "*" { store } else { mine(n) });
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}
@@ -530,8 +579,7 @@ impl State {
 
 	/// Whether an introduced node in group `g` (`None`: outside groups) may introduce others.
 	fn introduced_may_introduce(&self, g: Option<&str>) -> bool {
-		self.within(g, &self.cfg.policy.introduced_allow, |g| &g.allow)
-			.contains(&Permission::Introduce)
+		introduced_allow(&self.cfg, g).contains(&Permission::Introduce)
 	}
 
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
@@ -1000,6 +1048,7 @@ impl Mesh {
 				body,
 				allow: ALL.to_vec(),
 				sandbox: false,
+				group: None,
 			};
 			self.inner
 				.events
@@ -1345,15 +1394,45 @@ impl Mesh {
 	pub fn set_lan_addrs(&self, addrs: BTreeMap<String, String>) {
 		let changed: Vec<String> = {
 			let mut lan = self.lan();
-			let changed = addrs
+			let changed: Vec<String> = addrs
 				.iter()
 				.filter(|(n, a)| lan.addrs.get(*n) != Some(*a))
 				.map(|(n, _)| n.clone())
 				.collect();
-			lan.failed.retain(|n, _| addrs.contains_key(n));
-			lan.addrs = addrs;
+			let members = std::mem::take(&mut lan.members);
+			lan.failed
+				.retain(|n, _| addrs.contains_key(n) || members.contains_key(n));
+			(lan.addrs, lan.members) = (addrs, members);
 			changed
 		};
+		self.lan_changed(changed);
+	}
+
+	/// Records of other nodes found on the local network (name to record, at most [`MAX_LAN_RECORDS`]). An
+	/// introduced member of a group whose record carries its key's fingerprint is dialed at that address, like a
+	/// config peer without `dial`; the records are matched again whenever introductions change.
+	pub fn set_lan_members(&self, mut records: BTreeMap<String, LanRecord>) {
+		while records.len() > MAX_LAN_RECORDS {
+			records.pop_last();
+		}
+		let changed: Vec<String> = {
+			let mut lan = self.lan();
+			let changed: Vec<String> = records
+				.iter()
+				.filter(|(n, r)| lan.members.get(*n) != Some(*r))
+				.map(|(n, _)| n.clone())
+				.collect();
+			let addrs = std::mem::take(&mut lan.addrs);
+			lan.failed
+				.retain(|n, _| addrs.contains_key(n) || records.contains_key(n));
+			(lan.addrs, lan.members) = (addrs, records);
+			changed
+		};
+		self.lan_changed(changed);
+	}
+
+	/// Sync the dialers after a LAN change and wake those of the `changed` names.
+	fn lan_changed(&self, changed: Vec<String>) {
 		let mut st = self.st();
 		self.sync_dialers(&mut st);
 		for n in changed {
@@ -1371,20 +1450,41 @@ impl Mesh {
 	fn lan_addr(&self, peer: &str) -> Option<String> {
 		let lan = self.lan();
 		let failed = lan.failed.get(peer).is_some_and(|t| t.elapsed() < LAN_RETRY);
-		lan.addrs.get(peer).filter(|_| !failed).cloned()
+		lan.addrs
+			.get(peer)
+			.or_else(|| lan.matched.get(peer))
+			.filter(|_| !failed)
+			.cloned()
 	}
 
-	/// Make the dial loops match the config and the LAN addresses: start new ones, re-arm changed ones, let removed
-	/// ones end.
+	/// Make the dial loops match the config, the introductions and the LAN addresses: start new ones, re-arm
+	/// changed ones, let removed ones end. Call it whenever any of them changes.
 	fn sync_dialers(&self, st: &mut State) {
-		let lan: BTreeSet<String> = self.lan().addrs.keys().cloned().collect();
-		let wanted: BTreeMap<String, (Option<DialSpec>, PublicKey)> = st
+		let (lan, members) = {
+			let l = self.lan();
+			(l.addrs.keys().cloned().collect::<BTreeSet<String>>(), l.members.clone())
+		};
+		// Group members only: the owner's own introduced nodes keep reaching each other through their introducer.
+		let matched: BTreeMap<String, (String, PublicKey)> = members
+			.into_iter()
+			.filter_map(|(name, r)| {
+				let i = st.introduced.get(&name).filter(|i| i.group.is_some())?;
+				let ok = st.cfg.peer(&name).is_none() && fingerprint(&i.key) == r.fp;
+				ok.then(|| (name, (r.addr, i.key.clone())))
+			})
+			.take(MAX_MEMBER_DIALS)
+			.collect();
+		self.lan().matched = matched.iter().map(|(n, (a, _))| (n.clone(), a.clone())).collect();
+		let mut wanted: BTreeMap<String, (Option<DialSpec>, PublicKey)> = st
 			.cfg
 			.peers
 			.iter()
 			.filter(|p| p.dial.is_some() || lan.contains(&p.name))
 			.map(|p| (p.name.clone(), (p.dial.clone(), p.key.clone())))
 			.collect();
+		for (name, (_, key)) in matched {
+			wanted.entry(name).or_insert((None, key));
+		}
 		st.dials.retain(|name, d| {
 			let keep = wanted.contains_key(name);
 			if !keep {
@@ -1457,6 +1557,8 @@ impl Mesh {
 						}
 						match e {
 							End::Closed(m) => Some(End::Closed(m)),
+							// The right node answered and does not know this one yet: the address is good.
+							End::Unknown(m) => Some(End::Failed(format!("{addr} (found on the local network): {m}"))),
 							// What the LAN says is a hint: a wrong key or a failure there never stops the dial.
 							End::Rejected(m) | End::Failed(m) => {
 								self.lan().failed.insert(name.clone(), Instant::now());
@@ -1498,7 +1600,7 @@ impl Mesh {
 						warn!(peer = %name, "authentication refused ({m}); not dialing again until the config changes or a retry");
 						(d.stopped, d.error) = (true, Some(format!("authentication refused: {m}")));
 					}
-					End::Failed(m) => {
+					End::Failed(m) | End::Unknown(m) => {
 						debug!(peer = %name, "dial failed: {m}");
 						d.error = Some(m.clone());
 					}
@@ -1573,6 +1675,9 @@ impl Mesh {
 			match link::read_sealed(r, &noise, &mut received).await {
 				Ok(Some(Frame::Close { reason })) if reason == "auth" => {
 					Err(HsError::Rejected("refused by the peer".into()))
+				}
+				Ok(Some(Frame::Close { reason })) if reason == "unknown" => {
+					Err(HsError::Unknown("the peer does not know this node yet".into()))
 				}
 				Ok(Some(Frame::Close { reason })) => Err(failed(format!("closed by the peer: {}", clip(&reason)))),
 				Ok(Some(_)) => Ok(Secured {
@@ -1772,7 +1877,7 @@ impl Mesh {
 			}
 			Ok(Err(HsError::Unknown(m))) => {
 				info!(link = %label, "link refused for now: {m}");
-				return End::Failed(m);
+				return End::Unknown(m);
 			}
 			failed => {
 				let msg = match failed {
@@ -1903,7 +2008,7 @@ impl Mesh {
 		};
 		queue.close(match &end {
 			End::Rejected(_) => "auth",
-			End::Failed(_) => "error",
+			End::Failed(_) | End::Unknown(_) => "error",
 			End::Closed(r) => r.as_str(),
 		});
 		ka.abort();
@@ -1927,7 +2032,9 @@ impl Mesh {
 			writer_task.abort();
 		}
 		match &end {
-			End::Closed(r) | End::Failed(r) | End::Rejected(r) => info!(peer = %peer, "link down: {r}"),
+			End::Closed(r) | End::Failed(r) | End::Unknown(r) | End::Rejected(r) => {
+				info!(peer = %peer, "link down: {r}")
+			}
 		}
 		drop(child);
 		end
@@ -1961,9 +2068,16 @@ impl Mesh {
 				Dest::Node(n) if n != self.me() => st.key_of(n).map(|_| st.scope_of(n) == st.scope_of(&s.from)),
 				_ => Some(true),
 			};
-			ok.then(|| (st.allow_of(&s.from), st.sandboxed(&s.from), to_scope == Some(true)))
+			let rights = (
+				st.allow_of(&s.from),
+				st.sandboxed(&s.from),
+				st.scope_of(&s.from).map(String::from),
+			);
+			ok.then_some((rights, to_scope == Some(true)))
 		};
-		let Some((allow, sandbox, same_scope)) = known.filter(|(a, _, _)| a.contains(&Permission::Message)) else {
+		let Some(((allow, sandbox, group), same_scope)) =
+			known.filter(|((a, _, _), _)| a.contains(&Permission::Message))
+		else {
 			debug!(from = %shown(&s.from), "dropped an envelope from an unknown or unpermitted node");
 			return;
 		};
@@ -2045,6 +2159,7 @@ impl Mesh {
 			body,
 			allow,
 			sandbox,
+			group,
 		};
 		let _ = self.inner.events.send(MeshEvent::Delivery(d)).await;
 	}
@@ -2135,6 +2250,7 @@ impl Mesh {
 		node.last_seen_ms = now;
 		if peers_changed {
 			st.recompute_trust(self.me());
+			self.sync_dialers(&mut st);
 		}
 		Some(st.recompute(self.me()))
 	}
@@ -2383,6 +2499,7 @@ impl Mesh {
 				let mut st = self.st();
 				if st.intro_expired(now_ms()) {
 					st.recompute_trust(self.me());
+					self.sync_dialers(&mut st);
 				}
 				st.recompute(self.me())
 			};

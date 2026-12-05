@@ -212,9 +212,11 @@ pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32
 	Ok(if cands.iter().any(|c| c.eligible) { 0 } else { 1 })
 }
 
-pub async fn sessions(paths: &Paths, all: bool, json: bool) -> Result<()> {
-	let ApiResponse::Sessions { sessions } = ask(paths, ApiRequest::Sessions { all, group: None }).await? else {
-		return Err(anyhow!("unexpected answer to sessions"));
+/// `sessions [--all] [--group NAME]`.
+pub async fn sessions(paths: &Paths, all: bool, group: Option<String>, json: bool) -> Result<()> {
+	let sessions = match ask(paths, ApiRequest::Sessions { all, group }).await? {
+		ApiResponse::Sessions { sessions } => sessions,
+		other => return Err(unexpected(other)),
 	};
 	if json {
 		return out::json(&sessions);

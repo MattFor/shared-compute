@@ -1,7 +1,7 @@
 //! In-process meshes over memory and unix-socket transports, each node with its own temporary home.
 
 use super::*;
-use sc_config::PeerConfig;
+use sc_config::{GroupConfig, PeerConfig};
 use sc_proto::compress::Codec;
 use sc_proto::{DEFAULT_TTL, ENV_CONTEXT, PeerRef};
 use sc_transport::{from_halves, memory_pair};
@@ -997,6 +997,144 @@ async fn introductions_give_message_only_rights() {
 	);
 }
 
+#[tokio::test]
+async fn introduced_members_get_their_groups_introduced_rights() {
+	use Permission::{Introduce, Jobs, Message, Store, Tunnel};
+	let io = ident("o");
+	let mut co = cfg(&io, vec![]);
+	co.policy.introduced_allow = vec![Message, Store];
+	co.policy.introduced_send = vec![Grant::Store];
+	co.groups = vec![
+		GroupConfig {
+			name: "open".into(),
+			allow: vec![Message, Introduce, Jobs],
+			send: vec![Grant::Jobs],
+			introduced_allow: Some(vec![Message, Jobs, Tunnel, Introduce]),
+			introduced_send: Some(vec![Grant::Jobs, Grant::Notify]),
+			..Default::default()
+		},
+		GroupConfig {
+			name: "plain".into(),
+			allow: vec![Message, Introduce, Store],
+			send: vec![Grant::Store, Grant::Jobs],
+			..Default::default()
+		},
+		GroupConfig {
+			name: "mute".into(),
+			allow: vec![Message, Introduce],
+			introduced_allow: Some(vec![]),
+			..Default::default()
+		},
+	];
+	let o = start(&io, co);
+	let mut st = o.mesh.st();
+	for (n, g) in [
+		("a", None),
+		("b", Some("open")),
+		("c", Some("plain")),
+		("d", Some("mute")),
+		("e", Some("gone")),
+	] {
+		let intro = Intro {
+			key: ident(n).public(),
+			by: "x".into(),
+			gone_ms: None,
+			group: g.map(String::from),
+		};
+		st.introduced.insert(n.into(), intro);
+	}
+	assert_eq!(st.allow_of("a"), [Message, Store], "outside groups: the policy");
+	assert_eq!(
+		st.allow_of("b"),
+		[Message, Jobs, Introduce],
+		"the group's list, within its allow"
+	);
+	assert_eq!(
+		st.allow_of("c"),
+		[Message, Store],
+		"unset: the policy, within the group's allow"
+	);
+	assert!(st.allow_of("d").is_empty(), "set to nothing");
+	assert!(st.allow_of("e").is_empty(), "a group the config lacks gives nothing");
+	assert_eq!(st.send_of("a"), [Grant::Store]);
+	assert_eq!(st.send_of("b"), [Grant::Jobs], "notify is not in the group's send");
+	assert_eq!(st.send_of("c"), [Grant::Store]);
+	assert!(st.send_of("d").is_empty() && st.send_of("e").is_empty());
+	for (n, g) in [("b", "open"), ("c", "plain"), ("d", "mute")] {
+		let shown = st.cfg.group(g).unwrap().introduced_rights(&st.cfg.policy);
+		assert_eq!(
+			(st.allow_of(n), st.send_of(n)),
+			shown,
+			"what `group show` prints for {g}"
+		);
+	}
+	let may: Vec<bool> = [None, Some("open"), Some("plain"), Some("mute")]
+		.into_iter()
+		.map(|g| st.introduced_may_introduce(g))
+		.collect();
+	assert_eq!(may, [false, true, false, false], "introducing follows the same rights");
+	// `*` in what a scope is told: only where that scope's introduced nodes may run jobs or stash.
+	let info = NodeInfo {
+		accepts_jobs_from: vec!["*".into()],
+		stash_from: vec!["*".into()],
+		..Default::default()
+	};
+	for (scope, jobs, store) in [
+		(None, false, true),
+		(Some("open"), true, false),
+		(Some("plain"), false, true),
+		(Some("mute"), false, false),
+	] {
+		let v = st.scoped_info(&info, scope);
+		assert_eq!(
+			(v.accepts_jobs_from == ["*"], v.stash_from == ["*"]),
+			(jobs, store),
+			"{scope:?}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn an_introduced_member_of_a_sandboxed_group_has_its_traffic_flagged() {
+	use Permission::{Introduce, Jobs, Message};
+	let (io, ih, iz) = (ident("o"), ident("h"), ident("z"));
+	let mut co = cfg(&io, vec![peer(&ih, &[Message, Introduce, Jobs])]);
+	co.peers[0].group = Some("team".into());
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Introduce, Jobs],
+		introduced_allow: Some(vec![Message, Jobs]),
+		..Default::default()
+	}];
+	let mut o = start(&io, co);
+	let h = start(&ih, cfg(&ih, vec![peer(&io, &[Message]), peer(&iz, &[Message])]));
+	let z = start(&iz, cfg(&iz, vec![peer(&ih, &[Message, Introduce])]));
+	h.local.send_replace(vouch(&[&io, &iz]));
+	link(&o, &h);
+	link(&h, &z);
+	until("z can seal to o", || z.ready("o")).await;
+	z.mesh
+		.send(Dest::Node("o".into()), kind::CHAT, b"hi".to_vec(), false)
+		.await
+		.unwrap();
+	let d = loop {
+		let d = delivery(&mut o).await;
+		if d.kind == kind::CHAT {
+			break d;
+		}
+	};
+	assert_eq!((d.from.as_str(), d.allow.clone()), ("z", vec![Message, Jobs]));
+	assert!(
+		d.sandbox,
+		"an introduced member's jobs run sandboxed, as its group's peers' do"
+	);
+	assert_eq!(
+		d.group.as_deref(),
+		Some("team"),
+		"and within its introducer's group's limits"
+	);
+}
+
 fn vouch(ids: &[&Arc<Identity>]) -> NodeInfo {
 	NodeInfo {
 		peers: ids
@@ -1824,6 +1962,226 @@ async fn a_peer_marked_sandbox_has_its_traffic_flagged() {
 				break d;
 			}
 		};
-		assert_eq!((d.from, d.sandbox), (from.name(), want));
+		assert_eq!((d.from, d.sandbox, d.group), (from.name(), want, None));
 	}
+}
+
+/// h's peers a and b, each with h as a group peer in `team`, so h introduces each to the other as a member.
+async fn members_of_h() -> (T, T, T, Arc<Identity>, Arc<Identity>) {
+	let s = h_and_members(true);
+	let (a, b) = (&s.0, &s.1);
+	until("a and b to know each other through h", || {
+		a.ready("b") && b.ready("a") && a.mesh.st().introduced.contains_key("b")
+	})
+	.await;
+	s
+}
+
+/// The nodes of [`members_of_h`], linked to h; h vouches for b only when `vouch_b`.
+fn h_and_members(vouch_b: bool) -> (T, T, T, Arc<Identity>, Arc<Identity>) {
+	let (ih, ia, ib) = (ident("h"), ident("a"), ident("b"));
+	let m = [Permission::Message, Permission::Introduce];
+	let h = start(&ih, cfg(&ih, vec![peer(&ia, &m), peer(&ib, &m)]));
+	let vouched = if vouch_b { vec![&ia, &ib] } else { vec![&ia] };
+	h.local.send_replace(vouch(&vouched));
+	let member = |me: &Arc<Identity>| {
+		let mut c = cfg(
+			me,
+			vec![PeerConfig {
+				group: Some("team".into()),
+				..peer(&ih, &m)
+			}],
+		);
+		c.groups = vec![GroupConfig {
+			name: "team".into(),
+			..Default::default()
+		}];
+		start(me, c)
+	};
+	let (a, b) = (member(&ia), member(&ib));
+	link(&a, &h);
+	link(&b, &h);
+	(a, b, h, ia, ib)
+}
+
+/// Links between `x` and `peer` at `x`'s end, with who dialed each.
+fn links_to(x: &T, peer: &str) -> Vec<String> {
+	x.mesh
+		.st()
+		.links
+		.values()
+		.filter(|l| l.peer == peer)
+		.map(|l| l.dialer.clone())
+		.collect()
+}
+
+#[tokio::test]
+async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_nothing() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	assert_eq!(hops(&a, "b"), Some(2), "through h at first");
+	let (at_a, at_b) = (tcp_for(&a.mesh).await, tcp_for(&b.mesh).await);
+	let record = |addr: &str, fp: String| BTreeMap::from([("b".to_string(), LanRecord { addr: addr.into(), fp })]);
+
+	// The right name with another key's fingerprint: not even dialed.
+	a.mesh.set_lan_members(record(&at_b, fingerprint(&ident("b").public())));
+	assert!(!a.mesh.st().dials.contains_key("b"));
+	// b's own fingerprint (it is public) at an address where someone else answers as b: refused, a hint only. The
+	// spoofer knows nobody, and still cannot pass for the right node answering "unknown".
+	let fake_id = ident("b");
+	let fake = start(&fake_id, cfg(&fake_id, vec![]));
+	a.mesh
+		.set_lan_members(record(&tcp_for(&fake.mesh).await, fingerprint(&ib.public())));
+	until("a's LAN dial to the spoofer to fail", || {
+		a.mesh.st().dials.get("b").is_some_and(|d| d.error.is_some())
+	})
+	.await;
+	let (stopped, err) = {
+		let st = a.mesh.st();
+		(st.dials["b"].stopped, st.dials["b"].error.clone().unwrap_or_default())
+	};
+	assert!(
+		err.contains("found on the local network") && err.contains("another key"),
+		"{err}"
+	);
+	assert!(!stopped && links_to(&a, "b").is_empty() && hops(&a, "b") == Some(2));
+
+	// The real records, both ways at once: one link, the same at both ends, one hop. The spoofer cost b's LAN entry
+	// at a its 5 minutes, whatever address comes next, so b's record of a makes the link.
+	a.mesh.set_lan_members(record(&at_b, fingerprint(&ib.public())));
+	assert_eq!(a.mesh.lan_addr("b"), None);
+	let to_a = BTreeMap::from([(
+		"a".to_string(),
+		LanRecord {
+			addr: at_a,
+			fp: fingerprint(&ia.public()),
+		},
+	)]);
+	b.mesh.set_lan_members(to_a);
+	until("a direct link between a and b", || {
+		hops(&a, "b") == Some(1) && hops(&b, "a") == Some(1)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let (at_a_end, at_b_end) = (links_to(&a, "b"), links_to(&b, "a"));
+	assert_eq!(at_a_end, ["b"], "one link, dialed by b");
+	assert_eq!(at_a_end, at_b_end, "both ends keep the same link");
+	assert_eq!(a.mesh.st().link_to("b").unwrap().key, ib.public());
+}
+
+#[tokio::test]
+async fn members_dialing_each_other_at_once_keep_one_link() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	let rec = |addr: String, id: &Arc<Identity>| LanRecord {
+		addr,
+		fp: fingerprint(&id.public()),
+	};
+	let (at_a, at_b) = (tcp_for(&a.mesh).await, tcp_for(&b.mesh).await);
+	a.mesh
+		.set_lan_members(BTreeMap::from([("b".to_string(), rec(at_b, &ib))]));
+	b.mesh
+		.set_lan_members(BTreeMap::from([("a".to_string(), rec(at_a, &ia))]));
+	// Both ends keep one link, the one the lower name dialed.
+	until("one link between a and b, a's at both ends", || {
+		links_to(&a, "b") == ["a"] && links_to(&b, "a") == ["a"]
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(
+		(links_to(&a, "b"), links_to(&b, "a")),
+		(vec!["a".to_string()], vec!["a".to_string()])
+	);
+	assert_eq!((hops(&a, "b"), hops(&b, "a")), (Some(1), Some(1)));
+}
+
+#[tokio::test]
+async fn a_member_loses_its_lan_dialer_and_link_when_its_introducer_leaves_the_config() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	let rec = LanRecord {
+		addr: tcp_for(&b.mesh).await,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	until("a links to b on the LAN", || a.mesh.st().link_to("b").is_some()).await;
+	// As `group kick` or `group leave` leaves the config: h gone, its introductions with it.
+	let mut without_h = cfg(&ia, vec![]);
+	without_h.groups = vec![GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	a.mesh.reload(Arc::new(without_h));
+	let gone = |st: &State| !st.introduced.contains_key("b") && !st.dials.contains_key("b");
+	assert!(gone(&a.mesh.st()), "at once");
+	until("a's link to b to close", || a.mesh.st().link_to("b").is_none()).await;
+}
+
+#[tokio::test]
+async fn a_record_seen_before_the_introduction_counts_once_it_comes() {
+	let (a, b, h, ia, ib) = h_and_members(false);
+	until("a and b to link to h", || a.ready("h") && b.ready("h")).await;
+	let rec = LanRecord {
+		addr: tcp_for(&b.mesh).await,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	assert!(!a.mesh.st().dials.contains_key("b"), "not a member yet");
+	h.local.send_replace(vouch(&[&ia, &ib]));
+	until("a to link to b directly", || hops(&a, "b") == Some(1)).await;
+	assert_eq!(links_to(&a, "b"), ["a"]);
+}
+
+#[tokio::test]
+async fn a_forgotten_member_loses_its_lan_dialer_and_link_at_once() {
+	let (a, b, h, ia, ib) = members_of_h().await;
+	let at_b = tcp_for(&b.mesh).await;
+	let rec = LanRecord {
+		addr: at_b,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	until("a links to b on the LAN", || a.mesh.st().link_to("b").is_some()).await;
+	// h stops listing b; the grace period ends in a's housekeeping, not in the gossip that started it.
+	a.mesh.st().intro_grace_ms = 300;
+	h.local.send_replace(vouch(&[&ia]));
+	until("a to forget b, its dialer and its link", || {
+		let st = a.mesh.st();
+		!st.introduced.contains_key("b") && !st.dials.contains_key("b") && st.link_to("b").is_none()
+	})
+	.await;
+	// b still knows a and dials it at its LAN address: a refuses, and b keeps the address, which reached a.
+	let rec = LanRecord {
+		addr: tcp_for(&a.mesh).await,
+		fp: fingerprint(&ia.public()),
+	};
+	b.mesh.set_lan_members(BTreeMap::from([("a".to_string(), rec)]));
+	until("a to refuse b", || {
+		b.mesh
+			.st()
+			.dials
+			.get("a")
+			.and_then(|d| d.error.clone())
+			.is_some_and(|e| e.contains("does not know"))
+	})
+	.await;
+	assert!(b.mesh.lan_addr("a").is_some(), "not skipped for 5 minutes");
+	assert!(a.mesh.st().link_to("b").is_none() && !a.mesh.st().dials.contains_key("b"));
+}
+
+#[tokio::test]
+async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
+	let (ih, ia, ib) = (ident("h"), ident("a"), ident("b"));
+	let m = [Permission::Message, Permission::Introduce];
+	let h = start(&ih, cfg(&ih, vec![peer(&ia, &m), peer(&ib, &m)]));
+	h.local.send_replace(vouch(&[&ia, &ib]));
+	let a = start(&ia, cfg(&ia, vec![peer(&ih, &m)]));
+	link(&a, &h);
+	until("a to know b through h", || a.mesh.st().introduced.contains_key("b")).await;
+	let rec = LanRecord {
+		addr: "127.0.0.1:9".into(),
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	assert!(
+		!a.mesh.st().dials.contains_key("b"),
+		"the owner's own introduced nodes go through h"
+	);
 }
