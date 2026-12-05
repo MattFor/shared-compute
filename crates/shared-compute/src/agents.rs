@@ -404,6 +404,12 @@ fn mcp_entry(agent: &str) -> Json {
 			("args", args()),
 			("tools", Json::Arr(vec!["*".into()])),
 		]),
+		// Cursor's field table marks `type` as required, though its examples leave it out.
+		"cursor" => Json::obj([
+			("type", "stdio".into()),
+			("command", "shared-compute".into()),
+			("args", args()),
+		]),
 		_ => Json::obj([("command", "shared-compute".into()), ("args", args())]),
 	}
 }
@@ -776,6 +782,12 @@ fn merge_file(
 		Err(e) => return Ok(manual(t, &format!("{e:#}"))),
 	};
 	let new = doc.render(text)?;
+	if t.format == Format::Json && !edit::numbers_kept(text, &new) {
+		return Ok(manual(
+			t,
+			"writing it again would change how some of its numbers are spelled",
+		));
+	}
 	// The result must read back as what was meant, or nothing is written.
 	let back = Doc::parse(t.format, &new).context("the merged file does not parse")?;
 	if let (Doc::Json(want), Doc::Json(got)) = (&doc, &back)
@@ -789,7 +801,7 @@ fn merge_file(
 		format!("{} (through the link to {})", t.path.display(), real.display())
 	};
 	let relaid = if relaid {
-		"; the rest of the file is re-indented in the standard layout, its content unchanged"
+		"; the rest of the file is re-indented in the standard layout, its values unchanged"
 	} else {
 		""
 	};
@@ -1178,6 +1190,11 @@ mod tests {
 			"one backup of the previous file"
 		);
 		// A file that does not parse: left alone, false returned.
+		// A number that would be spelled differently: left alone.
+		let spelled = "{\"model\": \"x\", \"cleanupPeriodDays\": 3e1}\n";
+		std::fs::write(&f.hooks, spelled).unwrap();
+		assert!(!write_mode(&f, "claude", false, &backups));
+		assert_eq!(read(&f.hooks), spelled);
 		let broken = "{\n  // my settings\n  \"model\": \"x\"\n}\n";
 		std::fs::write(&f.hooks, broken).unwrap();
 		assert!(!write_mode(&f, "claude", false, &backups));
@@ -1224,12 +1241,28 @@ mod tests {
 		let (h, c) = (read(&f.hooks), read(config));
 		assert!(write_mode(&f, "codex", false, &b));
 		assert_eq!((read(&f.hooks), read(config)), (h, c));
-		// Other servers and comments: kept as written, ours appended.
-		let other = "# my codex\nmodel = \"o3\" # inline note\n\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n";
+		// Other servers, a table after them, and comments: kept as written and in order, ours appended.
+		let other = "# my codex\nmodel = \"o3\" # inline note\n\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n\n\
+			[profiles.fast]\nmodel = \"o4-mini\"\n";
 		std::fs::write(config, other).unwrap();
 		assert!(write_mode(&f, "codex", false, &b));
 		let new = read(config);
-		assert!(new.starts_with(other), "{new}");
+		let ours = "[mcp_servers.shared-compute]\ncommand = \"shared-compute\"\nargs = [\"mcp\"]\n\n";
+		assert_eq!(
+			new.replacen(ours, "", 1),
+			other,
+			"only ours added, beside the other server: {new}"
+		);
+		// Other hooks in hooks.json: kept first, ours added after them.
+		let theirs =
+			r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "direnv export json"}]}]}}"#;
+		std::fs::write(&f.hooks, theirs).unwrap();
+		assert!(write_mode(&f, "codex", false, &b));
+		let hooks: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		let start = hooks["hooks"]["SessionStart"].as_array().unwrap();
+		assert_eq!(start[0]["hooks"][0]["command"], "direnv export json");
+		assert_eq!(start[1]["hooks"][0]["command"], command("codex", "SessionStart"));
+		assert_eq!(hooks["hooks"]["PostToolUse"][0]["matcher"], "*");
 		assert!(
 			new.contains("[mcp_servers.shared-compute]\ncommand = \"shared-compute\"\nargs = [\"mcp\"]"),
 			"{new}"
@@ -1304,6 +1337,18 @@ mod tests {
 		);
 		std::fs::write(&f.hooks, "{\"version\": 1,}").unwrap();
 		assert!(!write_mode(&f, "cursor", false, &b));
+		assert_eq!(read(&f.hooks), "{\"version\": 1,}");
+		std::fs::write(&f.hooks, before).unwrap();
+		// The MCP file: made, then left alone once ours is there, and kept beside other servers.
+		let Mcp::File(mcp, _) = &f.mcp else { panic!() };
+		let m: Value = serde_json::from_str(&read(mcp)).unwrap();
+		assert_eq!(
+			m,
+			json!({"mcpServers": {NAME: {"type": "stdio", "command": "shared-compute", "args": ["mcp"]}}})
+		);
+		std::fs::write(mcp, r#"{"mcpServers": {"web": {"url": "http://127.0.0.1:9/mcp"}}}"#).unwrap();
+		assert!(write_mode(&f, "cursor", false, &b));
+		assert_eq!(ordered(&read(mcp)).get("mcpServers").unwrap().keys(), ["web", NAME]);
 	}
 
 	#[test]

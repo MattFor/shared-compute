@@ -264,6 +264,43 @@ impl Doc {
 	}
 }
 
+/// The number literals of a JSON text (outside strings), with how often each occurs.
+fn numbers(text: &str) -> std::collections::HashMap<&str, usize> {
+	let mut out = std::collections::HashMap::new();
+	let b = text.as_bytes();
+	let (mut i, mut in_str) = (0, false);
+	while i < b.len() {
+		let c = b[i];
+		if in_str {
+			match c {
+				b'\\' => i += 1,
+				b'"' => in_str = false,
+				_ => {}
+			}
+			i += 1;
+		} else if c == b'"' {
+			in_str = true;
+			i += 1;
+		} else if c == b'-' || c.is_ascii_digit() {
+			let start = i;
+			while i < b.len() && (b[i].is_ascii_digit() || b"+-.eE".contains(&b[i])) {
+				i += 1;
+			}
+			*out.entry(&text[start..i]).or_insert(0) += 1;
+		} else {
+			i += 1;
+		}
+	}
+	out
+}
+
+/// Whether every number of JSON text `old` is written the same way in `new`. Rendering again turns `1e5` into
+/// `100000.0` and rounds integers too big for 64 bits; such a file is not rewritten.
+pub fn numbers_kept(old: &str, new: &str) -> bool {
+	let (a, b) = (numbers(old), numbers(new));
+	a.iter().all(|(k, n)| b.get(k).is_some_and(|m| m >= n))
+}
+
 /// The indent unit of a pretty-printed JSON text: the leading white space of its first indented line (two spaces
 /// when there is none).
 fn json_indent(text: &str) -> String {
@@ -439,6 +476,26 @@ mod tests {
 		assert_eq!(v.keys(), ["b", "a"]);
 		let text = "{\n  \"b\": 1,\n  \"a\": [\n    2.5,\n    null,\n    \"x\"\n  ]\n}\n";
 		assert_eq!(Doc::Json(v).render("").unwrap(), text);
+	}
+
+	#[test]
+	fn numbers_must_keep_their_spelling() {
+		assert!(!numbers_kept(
+			r#"{"a": 1e5, "s": "x"}"#,
+			"{\n  \"a\": 100000.0,\n  \"s\": \"x\"\n}"
+		));
+		assert!(numbers_kept(
+			r#"{"a": 1.5, "s": "1e5", "b": -2}"#,
+			"{\n  \"a\": 1.5,\n  \"s\": \"1e5\",\n  \"b\": -2,\n  \"t\": 5\n}"
+		));
+		assert!(!numbers_kept(
+			r#"{"n": 18446744073709551616}"#,
+			r#"{"n": 1.8446744073709552e19}"#
+		));
+		assert!(
+			numbers_kept(r#"{"s": "a \" 1e5 \\", "n": 3}"#, r#"{"s": "x", "n": 3}"#),
+			"numbers in strings do not count"
+		);
 	}
 
 	#[test]
