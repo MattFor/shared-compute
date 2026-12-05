@@ -773,12 +773,16 @@ pub(crate) fn info_of(
 	sessions: Vec<SessionInfo>,
 ) -> NodeInfo {
 	let (os, arch) = sc_caps::os_arch();
+	// `*` when introduced nodes of any scope have `p`; each scope's copy keeps it only for its own (sc-mesh).
+	let scopes: Vec<Option<&str>> = std::iter::once(None)
+		.chain(cfg.groups.iter().map(|g| Some(g.name.as_str())))
+		.collect();
 	let allowed = |p: Permission, on: bool| -> Vec<String> {
 		if !on {
 			return Vec::new();
 		}
 		let mut v: Vec<String> = cfg.peers.iter().filter(|x| x.may(p)).map(|x| x.name.clone()).collect();
-		if cfg.policy.introduced_allow.contains(&p) {
+		if scopes.iter().any(|g| sc_mesh::introduced_allow(cfg, *g).contains(&p)) {
 			v.push("*".into());
 		}
 		v
@@ -916,6 +920,29 @@ mod tests {
 			q.take("x", "chat", Duration::ZERO, (2, 100), 0),
 			"a new window starts afresh"
 		);
+	}
+
+	#[test]
+	fn introduced_nodes_are_offered_jobs_when_any_scope_lets_them() {
+		let mut cfg = Config::default();
+		cfg.jobs.max_jobs = 1;
+		cfg.stash.max_gb = 1;
+		let star = |cfg: &Config| {
+			let i = info_of(cfg, cfg, vec![], Default::default(), Default::default(), 0, vec![]);
+			(i.accepts_jobs_from == ["*"], i.stash_from == ["*"])
+		};
+		assert_eq!(
+			star(&cfg),
+			(false, false),
+			"the policy gives introduced nodes messages only"
+		);
+		cfg.groups = vec![sc_config::GroupConfig {
+			name: "team".into(),
+			allow: vec![Permission::Message, Permission::Jobs],
+			introduced_allow: Some(vec![Permission::Jobs, Permission::Store]),
+			..Default::default()
+		}];
+		assert_eq!(star(&cfg), (true, false), "store is not in the group's allow");
 	}
 
 	#[test]

@@ -4,7 +4,7 @@
 //! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
 
 use anyhow::{Result, anyhow, bail};
-use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, GroupConfig, Paths, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message};
@@ -280,6 +280,41 @@ fn plan_rate(measured: Option<f64>, rtt_ms: Option<u32>, hint: Option<&PathInfo>
 	measured.or(far.then_some(FAR_PATH_BPS))
 }
 
+/// What nodes introduced into scope `group` may do here: the group's `introduced_allow` when set, else
+/// `policy.introduced_allow`, narrowed to the group's `allow` (nothing for a group the config lacks); outside groups,
+/// `policy.introduced_allow`.
+pub fn introduced_allow(cfg: &Config, group: Option<&str>) -> Vec<Permission> {
+	match group {
+		None => cfg.policy.introduced_allow.clone(),
+		Some(g) => cfg
+			.group(g)
+			.map(|g| narrowed(g.introduced_allow.as_ref(), &cfg.policy.introduced_allow, &g.allow))
+			.unwrap_or_default(),
+	}
+}
+
+/// What this node may send to nodes introduced into scope `group`: the group's `introduced_send` when set, else
+/// `policy.introduced_send`, narrowed to the group's `send` (nothing for a group the config lacks); outside groups,
+/// `policy.introduced_send`.
+pub fn introduced_send(cfg: &Config, group: Option<&str>) -> Vec<Grant> {
+	match group {
+		None => cfg.policy.introduced_send.clone(),
+		Some(g) => cfg
+			.group(g)
+			.map(|g| narrowed(g.introduced_send.as_ref(), &cfg.policy.introduced_send, &g.send))
+			.unwrap_or_default(),
+	}
+}
+
+/// `own` (or `policy` when unset), keeping only what `cap` has.
+fn narrowed<T: PartialEq + Clone>(own: Option<&Vec<T>>, policy: &[T], cap: &[T]) -> Vec<T> {
+	own.map_or(policy, Vec::as_slice)
+		.iter()
+		.filter(|x| cap.contains(x))
+		.cloned()
+		.collect()
+}
+
 /// A name from the wire, safe to log.
 fn shown(name: &str) -> &str {
 	if sc_config::is_name(name) && name.len() <= 64 {
@@ -328,35 +363,22 @@ impl State {
 			.collect()
 	}
 
-	/// `list` narrowed to what group `g` has (nothing for a group the config no longer lists); all of it outside
-	/// groups.
-	fn within<T: PartialEq + Clone>(&self, g: Option<&str>, list: &[T], of: fn(&GroupConfig) -> &Vec<T>) -> Vec<T> {
-		match g {
-			None => list.to_vec(),
-			Some(g) => self
-				.cfg
-				.group(g)
-				.map(|g| list.iter().filter(|x| of(g).contains(x)).cloned().collect())
-				.unwrap_or_default(),
-		}
-	}
-
 	/// What `name` may do here: its peer entry's `allow` (already narrowed to its group's), or for an introduced
-	/// node `policy.introduced_allow` narrowed to its group's `allow`.
+	/// node what its scope gives introduced nodes ([`introduced_allow`]).
 	fn allow_of(&self, name: &str) -> Vec<Permission> {
 		match (self.cfg.peer(name), self.introduced.get(name)) {
 			(Some(p), _) => p.allow.clone(),
-			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_allow, |g| &g.allow),
+			(None, Some(i)) => introduced_allow(&self.cfg, i.group.as_deref()),
 			(None, None) => Vec::new(),
 		}
 	}
 
-	/// What this node may send to `name`: its peer entry's `send`, `policy.introduced_send` (narrowed to the
-	/// group's `send`) for an introduced node.
+	/// What this node may send to `name`: its peer entry's `send`, or for an introduced node what its scope gives
+	/// introduced nodes ([`introduced_send`]).
 	fn send_of(&self, name: &str) -> Vec<Grant> {
 		match (self.cfg.peer(name), self.introduced.get(name)) {
 			(Some(p), _) => p.send.clone(),
-			(None, Some(i)) => self.within(i.group.as_deref(), &self.cfg.policy.introduced_send, |g| &g.send),
+			(None, Some(i)) => introduced_send(&self.cfg, i.group.as_deref()),
 			(None, None) => Vec::new(),
 		}
 	}
@@ -371,14 +393,20 @@ impl State {
 	}
 
 	/// This node's `NodeInfo` as nodes of `scope` see it: only nodes of that scope in `links`, `peers`,
-	/// `accepts_jobs_from` and `stash_from`, and no sessions for a group that does not share them.
+	/// `accepts_jobs_from` and `stash_from` (`*` only when the scope's introduced nodes have the right), and no
+	/// sessions for a group that does not share them.
 	fn scoped_info(&self, info: &NodeInfo, scope: Option<&str>) -> NodeInfo {
 		let mine = |n: &String| self.scope_of(n) == scope;
+		let introduced = introduced_allow(&self.cfg, scope);
+		let (jobs, store) = (
+			introduced.contains(&Permission::Jobs),
+			introduced.contains(&Permission::Store),
+		);
 		let mut v = info.clone();
 		v.links.retain(mine);
 		v.peers.retain(|p| mine(&p.name));
-		v.accepts_jobs_from.retain(|n| n == "*" || mine(n));
-		v.stash_from.retain(|n| n == "*" || mine(n));
+		v.accepts_jobs_from.retain(|n| if n == "*" { jobs } else { mine(n) });
+		v.stash_from.retain(|n| if n == "*" { store } else { mine(n) });
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}
@@ -530,8 +558,7 @@ impl State {
 
 	/// Whether an introduced node in group `g` (`None`: outside groups) may introduce others.
 	fn introduced_may_introduce(&self, g: Option<&str>) -> bool {
-		self.within(g, &self.cfg.policy.introduced_allow, |g| &g.allow)
-			.contains(&Permission::Introduce)
+		introduced_allow(&self.cfg, g).contains(&Permission::Introduce)
 	}
 
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an

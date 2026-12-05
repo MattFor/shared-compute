@@ -1,7 +1,7 @@
 //! In-process meshes over memory and unix-socket transports, each node with its own temporary home.
 
 use super::*;
-use sc_config::PeerConfig;
+use sc_config::{GroupConfig, PeerConfig};
 use sc_proto::compress::Codec;
 use sc_proto::{DEFAULT_TTL, ENV_CONTEXT, PeerRef};
 use sc_transport::{from_halves, memory_pair};
@@ -994,6 +994,131 @@ async fn introductions_give_message_only_rights() {
 	assert!(
 		nodes.iter().all(|n| n.info.name != "d"),
 		"only peers allowed `introduce` introduce"
+	);
+}
+
+#[tokio::test]
+async fn introduced_members_get_their_groups_introduced_rights() {
+	use Permission::{Introduce, Jobs, Message, Store, Tunnel};
+	let io = ident("o");
+	let mut co = cfg(&io, vec![]);
+	co.policy.introduced_allow = vec![Message, Store];
+	co.policy.introduced_send = vec![Grant::Store];
+	co.groups = vec![
+		GroupConfig {
+			name: "open".into(),
+			allow: vec![Message, Introduce, Jobs],
+			send: vec![Grant::Jobs],
+			introduced_allow: Some(vec![Message, Jobs, Tunnel, Introduce]),
+			introduced_send: Some(vec![Grant::Jobs, Grant::Notify]),
+			..Default::default()
+		},
+		GroupConfig {
+			name: "plain".into(),
+			allow: vec![Message, Introduce, Store],
+			send: vec![Grant::Store, Grant::Jobs],
+			..Default::default()
+		},
+		GroupConfig {
+			name: "mute".into(),
+			allow: vec![Message, Introduce],
+			introduced_allow: Some(vec![]),
+			..Default::default()
+		},
+	];
+	let o = start(&io, co);
+	let mut st = o.mesh.st();
+	for (n, g) in [
+		("a", None),
+		("b", Some("open")),
+		("c", Some("plain")),
+		("d", Some("mute")),
+		("e", Some("gone")),
+	] {
+		let intro = Intro {
+			key: ident(n).public(),
+			by: "x".into(),
+			gone_ms: None,
+			group: g.map(String::from),
+		};
+		st.introduced.insert(n.into(), intro);
+	}
+	assert_eq!(st.allow_of("a"), [Message, Store], "outside groups: the policy");
+	assert_eq!(
+		st.allow_of("b"),
+		[Message, Jobs, Introduce],
+		"the group's list, within its allow"
+	);
+	assert_eq!(
+		st.allow_of("c"),
+		[Message, Store],
+		"unset: the policy, within the group's allow"
+	);
+	assert!(st.allow_of("d").is_empty(), "set to nothing");
+	assert!(st.allow_of("e").is_empty(), "a group the config lacks gives nothing");
+	assert_eq!(st.send_of("a"), [Grant::Store]);
+	assert_eq!(st.send_of("b"), [Grant::Jobs], "notify is not in the group's send");
+	assert_eq!(st.send_of("c"), [Grant::Store]);
+	assert!(st.send_of("d").is_empty() && st.send_of("e").is_empty());
+	let may: Vec<bool> = [None, Some("open"), Some("plain"), Some("mute")]
+		.into_iter()
+		.map(|g| st.introduced_may_introduce(g))
+		.collect();
+	assert_eq!(may, [false, true, false, false], "introducing follows the same rights");
+	// `*` in what a scope is told: only where that scope's introduced nodes may run jobs or stash.
+	let info = NodeInfo {
+		accepts_jobs_from: vec!["*".into()],
+		stash_from: vec!["*".into()],
+		..Default::default()
+	};
+	for (scope, jobs, store) in [
+		(None, false, true),
+		(Some("open"), true, false),
+		(Some("plain"), false, true),
+		(Some("mute"), false, false),
+	] {
+		let v = st.scoped_info(&info, scope);
+		assert_eq!(
+			(v.accepts_jobs_from == ["*"], v.stash_from == ["*"]),
+			(jobs, store),
+			"{scope:?}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn an_introduced_member_of_a_sandboxed_group_has_its_traffic_flagged() {
+	use Permission::{Introduce, Jobs, Message};
+	let (io, ih, iz) = (ident("o"), ident("h"), ident("z"));
+	let mut co = cfg(&io, vec![peer(&ih, &[Message, Introduce, Jobs])]);
+	co.peers[0].group = Some("team".into());
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Introduce, Jobs],
+		introduced_allow: Some(vec![Message, Jobs]),
+		..Default::default()
+	}];
+	let mut o = start(&io, co);
+	let h = start(&ih, cfg(&ih, vec![peer(&io, &[Message]), peer(&iz, &[Message])]));
+	let z = start(&iz, cfg(&iz, vec![peer(&ih, &[Message, Introduce])]));
+	h.local.send_replace(vouch(&[&io, &iz]));
+	link(&o, &h);
+	link(&h, &z);
+	until("z can seal to o", || z.ready("o")).await;
+	z.mesh
+		.send(Dest::Node("o".into()), kind::CHAT, b"hi".to_vec(), false)
+		.await
+		.unwrap();
+	let d = loop {
+		let d = delivery(&mut o).await;
+		if d.kind == kind::CHAT {
+			break d;
+		}
+	};
+	assert_eq!((d.from.as_str(), d.allow.clone()), ("z", vec![Message, Jobs]));
+	assert!(
+		d.sandbox,
+		"an introduced member's jobs run sandboxed, as its group's peers' do"
 	);
 }
 
