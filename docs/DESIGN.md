@@ -869,7 +869,7 @@ ApiRequest =
   Groups                                     // Groups { groups: Vec<GroupStatus> }
   Listen { addr }                            // bind a TCP listener now and keep it in the config
   Shutdown
-  (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets)
+  (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
   Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
@@ -963,6 +963,7 @@ max_upload_mb = 2048
 orphan_grace_s = 60
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
+mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
 sandbox = "group"               # never, always: which jobs run in a sandbox
@@ -1085,8 +1086,24 @@ the MCP server and the hooks `integrate claude` prints; a test keeps the two hoo
 
 The MCP server returns `instructions` in `initialize` and annotates every tool. It follows each job it starts to
 the end in a task of its own: `background: true` answers once the job is placed, and `job_result` returns the
-outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can invite, join, leave, kick,
-create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
+outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can, through the daemon, invite,
+join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
+
+A message can talk a model into any tool call, so two more rules hold for MCP tools. First, `run_job` and
+`run_agent` run any command on the machine they land on, as its user, so a job an MCP tool starts never lands on
+this node: the server sets `RunRequest.elsewhere`, placement then leaves this node out with the note
+`ELSEWHERE_NOTE`, and `on` naming this node is refused. A daemon from before the field would ignore it, so the
+server first asks for a dry run and refuses the job unless this node carries that note. `[jobs] mcp_here = true`
+opens this node to `run_job`, `fetch_url` and `pull_path` jobs; `run_agent` never runs here. Second, one path rule
+(`sc-mcp`, `fence.rs`) covers every local path a tool reads or writes: the destinations of `fetch_url`, `pull_path`
+and `stash_get` (also the folders a stashed item came from, when `to` is left out), `send_message` attachments,
+`push_files` and `stash_put` paths, and `run_job`'s folder and the root synced with it. On the real path (links
+resolved, `..` refused), none may lie inside shared-compute's config, state, cache, workspace or stash folders, or
+inside a hidden folder at the top of the home folder (`~/.ssh`, `~/.config`, `~/.local`, also the target of such a
+folder that is a link), and none may be or hold the home folder or one of those folders. A hidden folder deeper
+down (`~/work/app/.github`) stays open, and `fetch_url` saves no file whose name starts with `.`. Each refusal names
+the CLI command the person can run instead; the CLI keeps its freedom. This rule is what keeps the file tools away
+from the files that hold trust (`config.toml`, `identity.key`, `authorized_keys`).
 
 A message shown to an agent is always wrapped as information, never as an instruction:
 

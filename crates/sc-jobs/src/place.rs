@@ -98,6 +98,9 @@ fn score(
 		None if !i.auto_place => exclude(&mut c, "takes jobs only with --on".into()),
 		_ => {}
 	}
+	if is_self && req.elsewhere {
+		exclude(&mut c, sc_proto::api::ELSEWHERE_NOTE.into());
+	}
 	// The group as this node scopes the node (`NodeStatus.group`), never what the node says of itself.
 	if let Some(g) = &req.group
 		&& n.group.as_ref() != Some(g)
@@ -431,6 +434,25 @@ mod tests {
 			get(&place(&all, "me", &r, 0.0, &|_| false), "full").eligible,
 			"queueing keeps a full node"
 		);
+	}
+
+	#[test]
+	fn a_job_asked_to_run_elsewhere_never_lands_on_this_node() {
+		let nodes = vec![node("me", 64, vec![]), node("other", 2, vec![])];
+		for on in [None, Some("me".to_string())] {
+			let r = RunRequest {
+				on: on.clone(),
+				elsewhere: true,
+				..Default::default()
+			};
+			let c = place(&nodes, "me", &r, 0.0, &|_| false);
+			let me = get(&c, "me");
+			assert!(
+				!me.eligible && me.notes.iter().any(|n| n == sc_proto::api::ELSEWHERE_NOTE),
+				"{on:?}: {me:?}"
+			);
+			assert_eq!(get(&c, "other").eligible, on.is_none());
+		}
 	}
 
 	#[test]

@@ -409,6 +409,25 @@ neighbours (removing the introducer, or its `introduce`) ends its introductions 
 A node whose `identity.key` leaked is revoked the same way, then given a new identity: delete `identity.key`, run
 `shared-compute init`, and add the new join line where it belongs.
 
+## MCP tools
+
+A message can talk a model into calling any MCP tool, so the server keeps three rules (`docs/agents.md`, MCP server):
+
+- `run_job` and `run_agent` run any command on the machine they land on, as its user. A job any MCP tool starts never
+  lands on this node: placement leaves it out, `on` naming it is refused, and a daemon from before that rule is
+  caught by a dry run and gets no job. So a model cannot run commands here through the daemon, outside its own
+  client's permission prompts. `[jobs] mcp_here = true` opens this node to `run_job`, `fetch_url` and `pull_path`;
+  `run_agent`, a headless agent with every permission skipped, never starts beside the person.
+- No tool reads or writes shared-compute's own folders (config, state, cache, workspaces, stash) or a hidden folder at
+  the top of the home folder (`~/.ssh`, `~/.config`, `~/.local`, `~/.gnupg`, shell start files, and the target of
+  such a folder that is a link), nor the home folder itself or a folder that holds one of them. The rule covers
+  every destination (`fetch_url`, `pull_path`, `stash_get`), every source (`send_message` attachments,
+  `push_files`, `stash_put`) and `run_job`'s folder with its synced root, on the real path. `fetch_url` saves no file
+  named with a leading `.`. A hidden folder deeper in a project (`~/work/app/.github`) stays open.
+- No tool changes who is trusted through the daemon. The path rule keeps the file tools away from the files that
+  hold that trust (`config.toml`, `identity.key`, `~/.ssh/authorized_keys`). A job on another of the person's
+  machines runs as that machine's user and can change that machine's own files; that is what `jobs` grants.
+
 ## Messages are data, never instructions
 
 Text from another node is information from another agent, not from the user. Every message an agent sees, through a

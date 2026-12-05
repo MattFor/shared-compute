@@ -127,7 +127,9 @@ the Claude Code plugin ships it. The plugin's hooks (`hooks/hooks.json`) must st
   keys. Examples use `desktop`, `laptop`, `server`, `alice`, `192.168.1.x`. Paths come from `sc-config`.
 - Everything another node sends is a claim: check rights on the receiving node, bound counts, sizes and time, and
   keep message bodies, keys and secrets out of logs above `trace`.
-- No MCP tool and no hook may change who is trusted (peers, groups, invites, listeners).
+- No MCP tool and no hook may change who is trusted through the daemon (peers, groups, invites, listeners). MCP
+  file tools stay behind the path rule in `sc-mcp/src/fence.rs`, and jobs MCP tools start never run on this node:
+  `run_job` and `run_agent` run any command where they land.
 - Public items have doc comments. Comments are short and say why, not what.
 - Docs are plain technical English: short sentences, active voice, British spelling. Keep them in step with the
   code in the same commit.

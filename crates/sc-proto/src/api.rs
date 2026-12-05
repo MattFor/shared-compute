@@ -588,7 +588,13 @@ pub struct RunRequest {
 	pub sandbox: bool,
 	/// Place it only on nodes of this group (`send` still decides which of them may get it).
 	pub group: Option<String>,
+	/// Never on this node: placement leaves it out with [`ELSEWHERE_NOTE`] (jobs MCP tools start).
+	pub elsewhere: bool,
 }
+
+/// The note placement gives this node for a job with `elsewhere`; a client checks a dry run for it, since a daemon
+/// from before `elsewhere` ignores the field.
+pub const ELSEWHERE_NOTE: &str = "this node: the job asked to run elsewhere";
 
 /// One event of a job, as the client sees it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
