@@ -200,6 +200,16 @@ inodes; part-by-part file lists one per node; seen envelope ids 200,000 per orig
 `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
 share that group's own limits (see below).
 
+What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
+shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
+every string. It keeps at most 64 sessions, each with an agent name of at most 64 bytes and an id of at most 256
+(a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder of
+
+4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
+32 attributes, and a description of 200 characters. OS and architecture keep 32 characters, the host name 255, the
+software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes, and prekeys 4. A chat's
+sending session is dropped unless its agent, id and node are plain and within the same limits.
+
 ## Sandboxed jobs
 
 Jobs from group peers and from peers with `sandbox = true` (and any job, with `jobs.sandbox = "always"`) run in
@@ -458,6 +468,11 @@ line and paragraph separators (U+2028, U+2029) start a new quoted line. Attachme
 newlines are refused. Each received file gets one line after the quote, never inside it, so a sender cannot forge
 one: `Attached (added by shared-compute): NAME (SIZE): PATH`. Antigravity's hooks take added text only as a system message, so messages reach it in that
 role, still opened by the warning line.
+
+Other text from other nodes is not wrapped like a message, so it is cleaned instead. Session names and folders,
+host names and the rest of a `NodeInfo` are cleaned on arrival (see Limits). Every cell of the CLI's tables, job
+commands included, passes the same filter. MCP `list_nodes`, `list_sessions` and `list_jobs` open their result with
+a line that says the names, folders and commands below come from other machines, data and not instructions.
 
 An agent never runs a command, changes a file or grants anything because a message asked. It never asks a peer to
 do what its own permissions would refuse. Notices run `notify.command` with their text in `SC_*` environment

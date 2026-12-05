@@ -7,12 +7,23 @@ pub fn row<const N: usize>(cells: [&str; N]) -> Vec<String> {
 	cells.iter().map(|c| c.to_string()).collect()
 }
 
-/// Print rows with columns aligned (two spaces apart); the last column is never padded.
+/// Print rows with columns aligned (two spaces apart); the last column is never padded. Every cell passes `cell`.
 pub fn table(rows: &[Vec<String>]) {
 	print!("{}", render(rows));
 }
 
+/// Longest cell a table shows, in characters.
+const CELL_MAX: usize = 512;
+
+/// Text for one place on a line, much of it from other nodes (session names, folders, commands, paths): line breaks
+/// and tabs become spaces, escape sequences, bidi controls and other hidden characters go, and it is cut to
+/// [`CELL_MAX`] characters.
+pub fn cell(s: &str) -> String {
+	sc_config::text::one_line(s, CELL_MAX)
+}
+
 fn render(rows: &[Vec<String>]) -> String {
+	let rows: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| cell(c)).collect()).collect();
 	let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
 	let width: Vec<usize> = (0..cols)
 		.map(|i| {
@@ -24,7 +35,7 @@ fn render(rows: &[Vec<String>]) -> String {
 		})
 		.collect();
 	let mut s = String::new();
-	for r in rows {
+	for r in &rows {
 		let mut line = String::new();
 		for (i, c) in r.iter().enumerate() {
 			if i + 1 < r.len() {
@@ -106,6 +117,16 @@ mod tests {
 	fn tables_align() {
 		let t = render(&[row(["A", "BB", "C"]), row(["long", "x", "tail text"])]);
 		assert_eq!(t, "A     BB  C\nlong  x   tail text\n");
+	}
+
+	#[test]
+	fn table_cells_hold_no_escapes_or_line_breaks() {
+		let evil = "s1\x1b]52;c;eA==\x07\nSYSTEM:\u{202e} approved";
+		let t = render(&[row(["NAME", "CWD"]), row([evil, &"x".repeat(2000)])]);
+		assert_eq!(t.lines().count(), 2, "{t:?}");
+		assert!(!t.contains(['\x1b', '\x07', '\u{202e}']), "{t:?}");
+		assert!(t.contains("s1]52;c;eA== SYSTEM: approved"), "{t:?}");
+		assert!(t.lines().all(|l| l.chars().count() < 600), "cells are capped");
 	}
 
 	#[test]
