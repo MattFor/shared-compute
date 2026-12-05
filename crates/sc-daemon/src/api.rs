@@ -87,19 +87,31 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 	let answer = match req {
 		ApiRequest::Status => ApiResponse::Status(node.status()),
 		ApiRequest::Nodes => ApiResponse::Nodes { nodes: node.nodes() },
-		ApiRequest::Sessions { group: Some(_), .. } | ApiRequest::Caps { group: Some(_), .. } => todo_group(),
 		ApiRequest::Sessions { all, group: None } => ApiResponse::Sessions {
 			sessions: node.all_sessions(all),
 		},
-		ApiRequest::Caps { needs, group: None } => {
-			let req = RunRequest {
-				needs,
-				..Default::default()
-			};
-			ApiResponse::Placement {
-				candidates: sc_jobs::place(&node.nodes(), &node.me, &req, 0.0, &|_| false),
+		ApiRequest::Sessions { group: Some(g), .. } => match node.group_members(&g) {
+			Ok(members) => {
+				let names: HashSet<String> = members.into_iter().map(|n| n.info.name).collect();
+				let mut sessions = node.all_sessions(true);
+				sessions.retain(|s| names.contains(&s.node));
+				ApiResponse::Sessions { sessions }
 			}
-		}
+			Err(e) => error(format!("{e:#}")),
+		},
+		ApiRequest::Caps { needs, group } => match node.check_group_filter(group.as_deref(), None) {
+			Ok(()) => {
+				let req = RunRequest {
+					needs,
+					group,
+					..Default::default()
+				};
+				ApiResponse::Placement {
+					candidates: sc_jobs::place(&node.nodes(), &node.me, &req, 0.0, &|_| false),
+				}
+			}
+			Err(e) => error(format!("{e:#}")),
+		},
 		ApiRequest::Send {
 			target,
 			text,
@@ -108,7 +120,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			attachments,
 			group,
 		} => match group {
-			Some(_) => todo_group(),
+			Some(g) => match send_group(node, &g, target, text, from_session, reply_to, attachments).await {
+				Ok(id) => ApiResponse::Sent { id },
+				Err(e) => error(format!("{e:#}")),
+			},
 			None => match send_chat(node, target, text, from_session, reply_to, attachments).await {
 				Ok(id) => ApiResponse::Sent { id },
 				Err(e) => error(format!("{e:#}")),
@@ -121,11 +136,14 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			Ok(()) => ApiResponse::Ok,
 			Err(e) => error(e),
 		},
-		ApiRequest::Run(req) if req.dry_run => match node.origin.plan(&req, &node.nodes()).await {
-			Ok(candidates) => ApiResponse::Placement { candidates },
+		ApiRequest::Run(req) => match node.check_group_filter(req.group.as_deref(), req.on.as_deref()) {
 			Err(e) => error(format!("{e:#}")),
+			Ok(()) if req.dry_run => match node.origin.plan(&req, &node.nodes()).await {
+				Ok(candidates) => ApiResponse::Placement { candidates },
+				Err(e) => error(format!("{e:#}")),
+			},
+			Ok(()) => return run_job(node, req, r, w).await,
 		},
-		ApiRequest::Run(req) => return run_job(node, req, r, w).await,
 		ApiRequest::Jobs => {
 			let mut jobs = node.executor.running();
 			jobs.extend(node.origin.running());
@@ -353,6 +371,60 @@ async fn send_chat(
 		first.get_or_insert(id);
 	}
 	first.ok_or_else(|| anyhow::anyhow!("nothing was sent"))
+}
+
+/// `Send` to group `g`: one chat to each member, addressed to that node with `target.agent` kept, in custody like
+/// any chat. With attachments only the members reachable now get it, each its own drop. Answers the first id.
+async fn send_group(
+	node: &Arc<Node>,
+	g: &str,
+	target: ChatTarget,
+	text: String,
+	from_session: Option<SessionAddr>,
+	reply_to: Option<MsgId>,
+	attachments: Vec<String>,
+) -> anyhow::Result<MsgId> {
+	if target.node.is_some() || target.session.is_some() {
+		anyhow::bail!("a group target names no node or session: use @group:{g} or AGENT@group:{g}")
+	}
+	let mut members: Vec<String> = node.group_members(g)?.into_iter().map(|n| n.info.name).collect();
+	if members.is_empty() {
+		anyhow::bail!("group {g} has no members yet: 'shared-compute nodes --group {g}' shows them once known")
+	}
+	if !attachments.is_empty() {
+		members.retain(|m| node.mesh.reachable(m));
+		if members.is_empty() {
+			anyhow::bail!("no member of group {g} is reachable now, and attachments need one: send the text alone")
+		}
+	}
+	let mut sent: Vec<(String, MsgId)> = Vec::new();
+	for m in members {
+		let t = ChatTarget {
+			node: Some(m.clone()),
+			..target.clone()
+		};
+		match send_chat(
+			node,
+			t,
+			text.clone(),
+			from_session.clone(),
+			reply_to,
+			attachments.clone(),
+		)
+		.await
+		{
+			Ok(id) => sent.push((m, id)),
+			Err(e) if sent.is_empty() => return Err(e),
+			// Only attachments fail midway: say who already has the message, so it is not sent twice.
+			Err(e) => {
+				let got: Vec<&str> = sent.iter().map(|(n, _)| n.as_str()).collect();
+				anyhow::bail!("sent to {} only; {m} failed: {e:#}", got.join(", "))
+			}
+		}
+	}
+	sent.first()
+		.map(|(_, id)| *id)
+		.ok_or_else(|| anyhow::anyhow!("nothing was sent"))
 }
 
 fn local_attachment(p: &str) -> Attachment {

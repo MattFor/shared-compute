@@ -171,6 +171,36 @@ impl Node {
 		lock(&self.caps).clone()
 	}
 
+	/// The members of group `g` as this node scopes them (its config peers and the nodes they introduced), for
+	/// `--group` and group targets. A bad name or a group this config lacks is an error.
+	pub fn group_members(&self, g: &str) -> Result<Vec<NodeStatus>> {
+		if !sc_config::is_name(g) {
+			bail!("bad group name {g:?}: group names are lowercase kebab-case")
+		}
+		if self.cfg().group(g).is_none() {
+			bail!("there is no group {g} here: 'shared-compute group ls' lists them")
+		}
+		Ok(self
+			.nodes()
+			.into_iter()
+			.filter(|n| n.group.as_deref() == Some(g))
+			.collect())
+	}
+
+	/// Check a `--group` filter: the group exists here and `on`, when given, is one of its members.
+	pub fn check_group_filter(&self, g: Option<&str>, on: Option<&str>) -> Result<()> {
+		let Some(g) = g else { return Ok(()) };
+		let members = self.group_members(g)?;
+		if let Some(on) = on
+			&& !members.iter().any(|n| n.info.name == on)
+		{
+			bail!(
+				"{on} is not in group {g}: pick a member ('shared-compute nodes --group {g}'), or drop --on or --group"
+			)
+		}
+		Ok(())
+	}
+
 	/// The mesh's nodes with the path facts known here laid over its measured ones.
 	pub fn nodes(&self) -> Vec<NodeStatus> {
 		let hints = self.path_hints();

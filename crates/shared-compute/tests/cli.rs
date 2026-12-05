@@ -231,6 +231,67 @@ fn send_plain_reply_and_attachments() {
 }
 
 #[test]
+fn group_targets_and_filters_reach_the_daemon() {
+	let f = fake("", |req| match req {
+		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(2) }],
+		ApiRequest::Sessions { .. } => vec![ApiResponse::Error {
+			message: "there is no group nope here".into(),
+		}],
+		ApiRequest::Caps { .. } => vec![ApiResponse::Placement {
+			candidates: vec![sc_proto::api::Candidate {
+				node: "beta".into(),
+				eligible: true,
+				..Default::default()
+			}],
+		}],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	for args in [
+		&["send", "@group:team", "hello"][..],
+		&["send", "claude@group:team", "hi"],
+		&["where", "--group", "team", "gpu/nvidia"],
+	] {
+		let o = sc(f.path(), args, "", &[]);
+		assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+	}
+	let o = sc(f.path(), &["sessions", "--group", "nope"], "", &[]);
+	assert!(
+		!o.status.success() && text(&o.stderr).contains("no group nope"),
+		"{}",
+		text(&o.stderr)
+	);
+	let o = sc(f.path(), &["send", "claude:ab@group:team", "x"], "", &[]);
+	assert!(!o.status.success() && text(&o.stderr).contains("names a session"));
+	let seen = f.seen();
+	let sends: Vec<(ChatTarget, Option<String>)> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Send { target, group, .. } => Some((target.clone(), group.clone())),
+			_ => None,
+		})
+		.collect();
+	let agent = |a: Option<&str>| ChatTarget {
+		agent: a.map(String::from),
+		..Default::default()
+	};
+	let team = Some("team".to_string());
+	assert_eq!(
+		sends,
+		[(agent(None), team.clone()), (agent(Some("claude")), team.clone())]
+	);
+	assert!(
+		seen.iter()
+			.any(|r| matches!(r, ApiRequest::Caps { group, .. } if *group == team))
+	);
+	assert!(
+		seen.iter()
+			.any(|r| matches!(r, ApiRequest::Sessions { all: false, group } if group.as_deref() == Some("nope")))
+	);
+}
+
+#[test]
 fn inbox_shows_wrapped_messages() {
 	let f = fake("", |_| {
 		vec![ApiResponse::Messages {

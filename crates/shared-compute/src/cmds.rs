@@ -2,7 +2,7 @@
 
 use crate::out::{self, ago, mb, row};
 use crate::{parse_addr, unexpected};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use sc_client::Client;
 use sc_config::{Config, Paths};
 use sc_mcp::{connect, node_name};
@@ -61,8 +61,15 @@ async fn node_list(paths: &Paths) -> Result<Vec<NodeStatus>> {
 	}
 }
 
-pub async fn nodes(paths: &Paths, json: bool) -> Result<()> {
-	let nodes = node_list(paths).await?;
+/// `nodes [--group NAME]`.
+pub async fn nodes(paths: &Paths, group: Option<&str>, json: bool) -> Result<()> {
+	let mut nodes = node_list(paths).await?;
+	if let Some(g) = group {
+		if !sc_config::is_name(g) {
+			bail!("bad group name {g:?}: group names are lowercase kebab-case")
+		}
+		nodes.retain(|n| n.group.as_deref() == Some(g));
+	}
 	if json {
 		return out::json(&nodes);
 	}
@@ -192,9 +199,11 @@ pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32
 	Ok(if cands.iter().any(|c| c.eligible) { 0 } else { 1 })
 }
 
-pub async fn sessions(paths: &Paths, all: bool, json: bool) -> Result<()> {
-	let ApiResponse::Sessions { sessions } = ask(paths, ApiRequest::Sessions { all, group: None }).await? else {
-		return Err(anyhow!("unexpected answer to sessions"));
+/// `sessions [--all] [--group NAME]`.
+pub async fn sessions(paths: &Paths, all: bool, group: Option<String>, json: bool) -> Result<()> {
+	let sessions = match ask(paths, ApiRequest::Sessions { all, group }).await? {
+		ApiResponse::Sessions { sessions } => sessions,
+		other => return Err(unexpected(other)),
 	};
 	if json {
 		return out::json(&sessions);

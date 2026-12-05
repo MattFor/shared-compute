@@ -25,6 +25,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		outputs: a.outputs,
 		return_changed: !a.no_return,
 		on: a.on,
+		group: a.group,
 		timeout_s: a.timeout,
 		mem_mb: a.mem,
 		disk_mb: a.disk,

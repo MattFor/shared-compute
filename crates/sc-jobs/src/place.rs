@@ -98,6 +98,12 @@ fn score(
 		None if !i.auto_place => exclude(&mut c, "takes jobs only with --on".into()),
 		_ => {}
 	}
+	// The group as this node scopes the node (`NodeStatus.group`), never what the node says of itself.
+	if let Some(g) = &req.group
+		&& n.group.as_ref() != Some(g)
+	{
+		exclude(&mut c, format!("not in group {g} (--group)"));
+	}
 	// What a node says about itself counts only once this node chose to send it work.
 	if !is_self && !n.send.iter().any(|g| g == "jobs") {
 		exclude(&mut c, format!("{me} sends it no jobs (peer send)"));
@@ -463,6 +469,55 @@ mod tests {
 		liar.info.load.weight = f32::NAN;
 		liar.info.slots.cpus_per_job = 8;
 		assert_eq!(place(&[liar], "me", &req(&[]), 0.0, &|_| false)[0].score, 8.0);
+	}
+
+	#[test]
+	fn a_group_filter_keeps_only_members_and_never_widens() {
+		let mut member = node("member", 4, vec![]);
+		member.group = Some("team".into());
+		let mut ungranted = node("ungranted", 8, vec![]);
+		(ungranted.group, ungranted.send) = (Some("team".into()), vec![]);
+		let mut other = node("other", 16, vec![]);
+		other.group = Some("rivals".into());
+		let nodes = [
+			node("me", 2, vec![]),
+			member,
+			ungranted,
+			other,
+			node("outside", 16, vec![]),
+		];
+		let team = RunRequest {
+			group: Some("team".into()),
+			..Default::default()
+		};
+		let c = place(&nodes, "me", &team, 0.0, &|_| false);
+		let eligible: Vec<&str> = c.iter().filter(|c| c.eligible).map(|c| c.node.as_str()).collect();
+		assert_eq!(eligible, ["member"]);
+		for n in ["me", "other", "outside"] {
+			assert!(
+				get(&c, n).notes.contains(&"not in group team (--group)".to_string()),
+				"{n}"
+			);
+		}
+		assert!(
+			get(&c, "ungranted").notes.iter().any(|n| n.contains("peer send")),
+			"send still decides"
+		);
+		let outside = RunRequest {
+			on: Some("other".into()),
+			..team
+		};
+		assert!(
+			place(&nodes, "me", &outside, 0.0, &|_| false)
+				.iter()
+				.all(|c| !c.eligible)
+		);
+		let all = place(&nodes, "me", &req(&[]), 0.0, &|_| false);
+		assert_eq!(
+			all.iter().filter(|c| c.eligible).count(),
+			4,
+			"no group: every granted node"
+		);
 	}
 
 	fn via(name: &str, cpus: u32, kind: &str, via: &str, rate_kib_s: Option<u64>, metered: bool) -> NodeStatus {

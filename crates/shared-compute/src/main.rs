@@ -68,7 +68,11 @@ enum Cmd {
 	/// This node: links, peers that are down and why, jobs, outbox.
 	Status,
 	/// Every known node.
-	Nodes,
+	Nodes {
+		/// Only the members of this group.
+		#[arg(long, value_name = "NAME")]
+		group: Option<String>,
+	},
 	/// What each node offers (only capabilities matching NEEDS, when given).
 	Caps {
 		/// Requirements such as gpu/nvidia or tool/python3:version>=3.12.
@@ -76,6 +80,9 @@ enum Cmd {
 	},
 	/// Where a job with these needs would run, and why other nodes are out.
 	Where {
+		/// Only the members of this group.
+		#[arg(long, value_name = "NAME")]
+		group: Option<String>,
 		/// Requirements.
 		#[arg(required = true)]
 		needs: Vec<String>,
@@ -85,6 +92,9 @@ enum Cmd {
 		/// Every node.
 		#[arg(long)]
 		all: bool,
+		/// Only the sessions of this group's members.
+		#[arg(long, value_name = "NAME")]
+		group: Option<String>,
 	},
 	/// The agent session this command runs in.
 	Whoami,
@@ -304,7 +314,8 @@ struct SendArgs {
 	/// Files to send with it.
 	#[arg(long, value_name = "FILE", num_args = 1..)]
 	attach: Vec<PathBuf>,
-	/// TARGET TEXT... (TARGET: AGENT:ID@NODE, AGENT@NODE, @NODE, AGENT, all), or TEXT... with --reply.
+	/// TARGET TEXT... (TARGET: AGENT:ID@NODE, AGENT@NODE, @NODE, AGENT, all, @group:NAME, AGENT@group:NAME), or
+	/// TEXT... with --reply.
 	words: Vec<String>,
 }
 
@@ -316,6 +327,9 @@ struct RunArgs {
 	/// Run on this node only.
 	#[arg(long, value_name = "NODE")]
 	on: Option<String>,
+	/// Run only on a member of this group.
+	#[arg(long, value_name = "NAME")]
+	group: Option<String>,
 	/// Memory the job needs (16G, 512M, plain numbers are MB).
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	mem: Option<u64>,
@@ -530,10 +544,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Group(g) => return group(&paths, g).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
-		Cmd::Nodes => cmds::nodes(&paths, json).await?,
+		Cmd::Nodes { group } => cmds::nodes(&paths, group.as_deref(), json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
-		Cmd::Where { needs } => return cmds::placement(&paths, ApiRequest::Caps { needs, group: None }, json).await,
-		Cmd::Sessions { all } => cmds::sessions(&paths, all, json).await?,
+		Cmd::Where { needs, group } => return cmds::placement(&paths, ApiRequest::Caps { needs, group }, json).await,
+		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
 		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,
@@ -797,14 +811,25 @@ fn parse_grants(list: &[String]) -> Result<Vec<Grant>> {
 
 async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
 	let mut c = connect(paths, true).await?;
-	let (target, reply_to, words) = match &a.reply {
+	let (target, group, reply_to, words) = match &a.reply {
 		Some(id) => {
 			let (t, id) = sc_mcp::reply_target(&mut c, id).await?;
-			(t, Some(id), &a.words[..])
+			(t, None, Some(id), &a.words[..])
 		}
 		None => {
 			let (target, rest) = a.words.split_first().ok_or_else(|| anyhow!("give TARGET and TEXT"))?;
-			(ChatTarget::parse(target, &sc_agents::agent_names()), None, rest)
+			match group_target(target)? {
+				Some((group, agent)) => (
+					ChatTarget {
+						agent,
+						..Default::default()
+					},
+					Some(group),
+					None,
+					rest,
+				),
+				None => (ChatTarget::parse(target, &sc_agents::agent_names()), None, None, rest),
+			}
 		}
 	};
 	let text = words.join(" ");
@@ -823,7 +848,7 @@ async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
 			from_session,
 			reply_to,
 			attachments,
-			group: None,
+			group,
 		})
 		.await?
 	{
@@ -831,6 +856,21 @@ async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
 		other => return Err(unexpected(other)),
 	}
 	Ok(())
+}
+
+/// A send target `@group:NAME` or `AGENT@group:NAME`: the group and the agent. `None` for any other target (node
+/// names never hold `:`, so nothing else reads this way).
+fn group_target(s: &str) -> Result<Option<(String, Option<String>)>> {
+	let Some((agent, name)) = s.rsplit_once("@group:") else {
+		return Ok(None);
+	};
+	if !sc_config::is_name(name) {
+		bail!("bad group name {name:?} in {s}: group names are lowercase kebab-case")
+	}
+	if agent.contains(':') || agent.contains('@') {
+		bail!("{s} names a session: a group target is @group:{name} or AGENT@group:{name}")
+	}
+	Ok(Some((name.to_string(), (!agent.is_empty()).then(|| agent.to_string()))))
 }
 
 /// `AGENT:ID[@NODE]` as a session address (the node defaults to this one).
@@ -996,6 +1036,47 @@ mod tests {
 		};
 		assert_eq!(s.attach, [PathBuf::from("/a.png"), PathBuf::from("/b.pdf")]);
 		assert_eq!(s.words, ["@beta", "look"]);
+	}
+
+	#[test]
+	fn group_targets() {
+		let some = |g: &str, a: Option<&str>| Some((g.to_string(), a.map(String::from)));
+		assert_eq!(group_target("@group:team").unwrap(), some("team", None));
+		assert_eq!(
+			group_target("claude@group:hack-2").unwrap(),
+			some("hack-2", Some("claude"))
+		);
+		for plain in ["@beta", "claude@beta", "claude:ab@beta", "all", "@group"] {
+			assert_eq!(group_target(plain).unwrap(), None, "{plain}");
+		}
+		for bad in [
+			"claude:ab@group:team",
+			"@group:",
+			"@group:Team",
+			"@group:a/b",
+			"x@y@group:team",
+		] {
+			assert!(group_target(bad).is_err(), "{bad}");
+		}
+		let Cmd::Run(r) = parse(&["run", "--group", "team", "--on", "beta", "make"]).cmd else {
+			panic!("not run")
+		};
+		assert_eq!((r.group.as_deref(), r.on.as_deref()), (Some("team"), Some("beta")));
+		let Cmd::Where { group, needs } = parse(&["where", "--group", "team", "gpu/nvidia"]).cmd else {
+			panic!("not where")
+		};
+		assert_eq!(
+			(group.as_deref(), needs),
+			(Some("team"), vec!["gpu/nvidia".to_string()])
+		);
+		let Cmd::Sessions { all, group } = parse(&["sessions", "--group", "team"]).cmd else {
+			panic!("not sessions")
+		};
+		assert_eq!((all, group.as_deref()), (false, Some("team")));
+		let Cmd::Nodes { group } = parse(&["nodes", "--group", "team"]).cmd else {
+			panic!("not nodes")
+		};
+		assert_eq!(group.as_deref(), Some("team"));
 	}
 
 	#[test]
