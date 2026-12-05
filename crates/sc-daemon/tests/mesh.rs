@@ -1279,6 +1279,14 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 	let r = c.ask(send(&c)).await;
 	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
 
+	// The limits come from the live config: a reload lifts them for the next job.
+	let mut ca = Config::load(&a.paths).unwrap();
+	ca.groups[0].max_runtime_s = 0;
+	ca.save(&a.paths).unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	let events = b.stream(job(&b)).await;
+	assert_eq!(ran(&events).1, Some(0), "{events:?}");
+
 	for h in [&a, &b, &c] {
 		h.ask(ApiRequest::Shutdown).await;
 	}

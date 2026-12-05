@@ -670,7 +670,8 @@ A group's **members** are its config peers and the nodes they introduced. What a
   group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
   `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
-  live config, so `group set` applies to the next job or offer. See Jobs (Group limits) and Stash.
+  live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
+  limits) and Stash.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's

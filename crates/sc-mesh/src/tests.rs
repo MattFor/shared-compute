@@ -1960,10 +1960,22 @@ async fn a_peer_marked_sandbox_has_its_traffic_flagged() {
 
 /// h's peers a and b, each with h as a group peer in `team`, so h introduces each to the other as a member.
 async fn members_of_h() -> (T, T, T, Arc<Identity>, Arc<Identity>) {
+	let s = h_and_members(true);
+	let (a, b) = (&s.0, &s.1);
+	until("a and b to know each other through h", || {
+		a.ready("b") && b.ready("a") && a.mesh.st().introduced.contains_key("b")
+	})
+	.await;
+	s
+}
+
+/// The nodes of [`members_of_h`], linked to h; h vouches for b only when `vouch_b`.
+fn h_and_members(vouch_b: bool) -> (T, T, T, Arc<Identity>, Arc<Identity>) {
 	let (ih, ia, ib) = (ident("h"), ident("a"), ident("b"));
 	let m = [Permission::Message, Permission::Introduce];
 	let h = start(&ih, cfg(&ih, vec![peer(&ia, &m), peer(&ib, &m)]));
-	h.local.send_replace(vouch(&[&ia, &ib]));
+	let vouched = if vouch_b { vec![&ia, &ib] } else { vec![&ia] };
+	h.local.send_replace(vouch(&vouched));
 	let member = |me: &Arc<Identity>| {
 		let mut c = cfg(
 			me,
@@ -1981,10 +1993,6 @@ async fn members_of_h() -> (T, T, T, Arc<Identity>, Arc<Identity>) {
 	let (a, b) = (member(&ia), member(&ib));
 	link(&a, &h);
 	link(&b, &h);
-	until("a and b to know each other through h", || {
-		a.ready("b") && b.ready("a") && a.mesh.st().introduced.contains_key("b")
-	})
-	.await;
 	(a, b, h, ia, ib)
 }
 
@@ -2009,9 +2017,10 @@ async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_not
 	// The right name with another key's fingerprint: not even dialed.
 	a.mesh.set_lan_members(record(&at_b, fingerprint(&ident("b").public())));
 	assert!(!a.mesh.st().dials.contains_key("b"));
-	// b's own fingerprint (it is public) at an address where someone else answers as b: refused, a hint only.
+	// b's own fingerprint (it is public) at an address where someone else answers as b: refused, a hint only. The
+	// spoofer knows nobody, and still cannot pass for the right node answering "unknown".
 	let fake_id = ident("b");
-	let fake = start(&fake_id, cfg(&fake_id, vec![peer(&ia, &[Permission::Message])]));
+	let fake = start(&fake_id, cfg(&fake_id, vec![]));
 	a.mesh
 		.set_lan_members(record(&tcp_for(&fake.mesh).await, fingerprint(&ib.public())));
 	until("a's LAN dial to the spoofer to fail", || {
@@ -2052,6 +2061,43 @@ async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_not
 }
 
 #[tokio::test]
+async fn members_dialing_each_other_at_once_keep_one_link() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	let rec = |addr: String, id: &Arc<Identity>| LanRecord {
+		addr,
+		fp: fingerprint(&id.public()),
+	};
+	let (at_a, at_b) = (tcp_for(&a.mesh).await, tcp_for(&b.mesh).await);
+	a.mesh
+		.set_lan_members(BTreeMap::from([("b".to_string(), rec(at_b, &ib))]));
+	b.mesh
+		.set_lan_members(BTreeMap::from([("a".to_string(), rec(at_a, &ia))]));
+	until("a direct link between a and b", || {
+		hops(&a, "b") == Some(1) && hops(&b, "a") == Some(1)
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	// Both ends keep the link the lower name dialed.
+	assert_eq!(links_to(&a, "b"), ["a"]);
+	assert_eq!(links_to(&b, "a"), ["a"]);
+}
+
+#[tokio::test]
+async fn a_record_seen_before_the_introduction_counts_once_it_comes() {
+	let (a, b, h, ia, ib) = h_and_members(false);
+	until("a and b to link to h", || a.ready("h") && b.ready("h")).await;
+	let rec = LanRecord {
+		addr: tcp_for(&b.mesh).await,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	assert!(!a.mesh.st().dials.contains_key("b"), "not a member yet");
+	h.local.send_replace(vouch(&[&ia, &ib]));
+	until("a to link to b directly", || hops(&a, "b") == Some(1)).await;
+	assert_eq!(links_to(&a, "b"), ["a"]);
+}
+
+#[tokio::test]
 async fn a_forgotten_member_loses_its_lan_dialer_and_link_at_once() {
 	let (a, b, h, ia, ib) = members_of_h().await;
 	let at_b = tcp_for(&b.mesh).await;
@@ -2061,8 +2107,8 @@ async fn a_forgotten_member_loses_its_lan_dialer_and_link_at_once() {
 	};
 	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
 	until("a links to b on the LAN", || a.mesh.st().link_to("b").is_some()).await;
-	a.mesh.st().intro_grace_ms = 0;
-	// h stops listing b.
+	// h stops listing b; the grace period ends in a's housekeeping, not in the gossip that started it.
+	a.mesh.st().intro_grace_ms = 300;
 	h.local.send_replace(vouch(&[&ia]));
 	until("a to forget b, its dialer and its link", || {
 		let st = a.mesh.st();
