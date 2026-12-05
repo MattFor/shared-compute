@@ -52,7 +52,7 @@ rustix = { version = "1", features = ["process", "fs", "system"] }
 tempfile = "3"
 x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
 # Local time for message stamps; `clock` reads the tz database in pure Rust (no C).
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jiff = "1"
 # Encryption (DESIGN.md, Encryption). snow without `std`: its `std` feature turns on `ring`, which compiles C.
 # 0.10.3: RUSTSEC-2026-0626 is fixed in 0.10.2.
 snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
