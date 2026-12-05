@@ -135,30 +135,6 @@ fn show_job(r: &ApiResponse) {
 	}
 }
 
-/// The file name `fetch` saves a URL as: its last path segment with anything unusual replaced.
-fn fetch_name(url: &str) -> String {
-	let path = url.split(['?', '#']).next().unwrap_or_default();
-	let path = path.split_once("://").map_or(path, |(_, rest)| rest);
-	let last = path
-		.split_once('/')
-		.map_or("", |(_, p)| p)
-		.rsplit('/')
-		.next()
-		.unwrap_or_default();
-	let clean: String = last
-		.chars()
-		.map(|c| {
-			if c.is_ascii_alphanumeric() || "._-".contains(c) {
-				c
-			} else {
-				'_'
-			}
-		})
-		.collect();
-	let clean = clean.trim_start_matches(['.', '-']).to_string();
-	if clean.is_empty() { "download".into() } else { clean }
-}
-
 pub async fn fetch(
 	paths: &Paths,
 	url: &str,
@@ -166,102 +142,19 @@ pub async fn fetch(
 	keep_remote: bool,
 	name: Option<String>,
 ) -> Result<i32> {
-	if !url.contains("://") || url.starts_with('-') {
-		bail!("{url:?} is not a URL (give the scheme, such as https://)");
-	}
-	let name = name.unwrap_or_else(|| fetch_name(url));
-	if name.contains('/') || name.starts_with('-') || name == "." || name == ".." || name.is_empty() {
-		bail!("{name:?} is not a plain file name");
-	}
 	let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-	let argv = ["curl", "-fL", "--retry", "3", "-o", &name, url]
-		.map(String::from)
-		.to_vec();
-	run_job(
-		paths,
-		RunRequest {
-			root: cwd.clone(),
-			cwd,
-			argv,
-			needs: vec!["tool/curl".into()],
-			outputs: vec![glob_escape(&name)],
-			return_changed: true,
-			on,
-			no_inputs: true,
-			keep_remote,
-			..Default::default()
-		},
-	)
-	.await
-}
-
-/// POSIX single quoting.
-fn sh_quote(s: &str) -> String {
-	format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// `name` as an `outputs` glob matching only itself (the executor's globs take backslash escapes).
-fn glob_escape(name: &str) -> String {
-	name.chars()
-		.flat_map(|c| ("*?[]{}\\".contains(c).then_some('\\')).into_iter().chain([c]))
-		.collect()
-}
-
-/// The OS `node` runs (`linux`, `macos`, `windows`), as its gossip says; empty when unknown.
-async fn node_os(paths: &Paths, node: &str) -> Result<String> {
-	let mut c = connect(paths, true).await?;
-	match c.request(&ApiRequest::Nodes).await? {
-		ApiResponse::Nodes { nodes } => Ok(nodes
-			.into_iter()
-			.find(|n| n.info.name == node)
-			.map(|n| n.info.os)
-			.unwrap_or_default()),
-		other => Err(unexpected(other)),
-	}
+	run_job(paths, sc_mcp::fetch_request(url, name, &cwd, on, keep_remote)?).await
 }
 
 pub async fn pull(paths: &Paths, node: String, path: &str, dest: Option<PathBuf>) -> Result<i32> {
-	// A Windows node copies with PowerShell from a `C:\...` path; every other one with `cp -a` from a `/...` one.
-	let windows = node_os(paths, &node).await? == "windows";
-	let drive = |p: &str| p.as_bytes().get(1) == Some(&b':') && p[2..].starts_with(['/', '\\']);
-	if !(if windows { drive(path) } else { path.starts_with('/') }) {
-		bail!("{path:?} must be an absolute path on {node}");
-	}
-	let seps: &[char] = if windows { &['/', '\\'] } else { &['/'] };
-	let path = path.trim_end_matches(seps);
-	let base = path.rsplit(seps).next().unwrap_or_default().to_string();
-	if base.is_empty() || base == "." || base == ".." || base.ends_with(':') {
-		bail!("{path:?} does not name a file or folder");
-	}
+	let os = sc_mcp::node_os(&mut connect(paths, true).await?, &node).await?;
+	// Checked before the destination is made.
+	let mut req = sc_mcp::pull_request(node, &os, path, "")?;
 	let dest = dest.map_or_else(std::env::current_dir, Ok)?;
 	std::fs::create_dir_all(&dest)?;
 	let dest = sc_config::os::canonical(&dest)?.to_string_lossy().into_owned();
-	let (argv, shell) = if windows {
-		let copy = format!(
-			"Copy-Item -Recurse -LiteralPath '{}' -Destination .",
-			path.replace('\'', "''")
-		);
-		let argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", &copy];
-		(argv.map(String::from).to_vec(), None)
-	} else {
-		(vec![], Some(format!("cp -a -- {} ./", sh_quote(path))))
-	};
-	run_job(
-		paths,
-		RunRequest {
-			root: dest.clone(),
-			cwd: dest,
-			argv,
-			shell,
-			// `*` stops at `/`, so the folder's contents need their own glob.
-			outputs: vec![glob_escape(&base), format!("{}/**", glob_escape(&base))],
-			return_changed: true,
-			on: Some(node),
-			no_inputs: true,
-			..Default::default()
-		},
-	)
-	.await
+	(req.root, req.cwd) = (dest.clone(), dest);
+	run_job(paths, req).await
 }
 
 /// Print a stash event: progress on stderr, fetched paths on stdout; a failure goes into `failed`.
@@ -418,6 +311,7 @@ pub async fn forward(paths: &Paths, node: String, target: String, listen: Option
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use sc_mcp::{fetch_name, glob_escape, sh_quote};
 
 	#[test]
 	fn commands_split() {
