@@ -390,7 +390,7 @@ struct RunArgs {
 	/// Also bring back files matching GLOB: new, hidden or ignored ones (repeatable).
 	#[arg(long = "out", value_name = "GLOB")]
 	outputs: Vec<String>,
-	/// Do not bring back changed files.
+	/// Do not bring back changed files (with --no-inputs, the files the job left); --out still does.
 	#[arg(long)]
 	no_return: bool,
 	/// Run in an empty folder, nothing synced in.

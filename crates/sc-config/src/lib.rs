@@ -266,6 +266,9 @@ pub struct JobsConfig {
 	pub min_mem_mb: u64,
 	/// Refuse a new job while the 1-minute load average is above this; 0 never refuses.
 	pub max_load: f32,
+	/// Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node; `run_agent`
+	/// never does.
+	pub mcp_here: bool,
 }
 
 /// `[jobs] shell`: the shell for jobs given as text (`run -- "a && b"`, MCP `shell`).
@@ -306,6 +309,7 @@ impl Default for JobsConfig {
 			shell: JobShell::Auto,
 			min_mem_mb: 0,
 			max_load: 0.0,
+			mcp_here: false,
 		}
 	}
 }

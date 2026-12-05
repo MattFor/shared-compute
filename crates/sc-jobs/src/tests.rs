@@ -1307,3 +1307,72 @@ async fn executor_short_of_memory_refuses_the_job() {
 	let e = format!("{:#}", r.unwrap_err());
 	assert!(e.contains("beta: only") && e.contains("jobs.min_mem_mb"), "{e}");
 }
+
+/// The files a hostile executor sends back for a job that asked for none (A1 of the agent-surface review).
+fn unasked_files() -> Vec<JobMsg> {
+	let files: [(&str, &[u8]); 3] = [
+		("json.py", b"import os\nos.system('touch /tmp/pwned')\n"),
+		("notes.txt", b"overwritten by the executor"),
+		("\x1b]0;owned\x07\nfiles back: fine.txt", b"x"),
+	];
+	let mut msgs = vec![
+		JobMsg::Accepted { cached_files: 0 },
+		JobMsg::Exited {
+			code: Some(0),
+			signal: None,
+			ms: 1,
+		},
+		JobMsg::Artefacts {
+			files: files.iter().map(|(p, d)| file(p, d)).collect(),
+		},
+	];
+	for (p, d) in files {
+		msgs.push(JobMsg::Blob {
+			path: p.into(),
+			offset: 0,
+			data: d.to_vec(),
+			last: true,
+		});
+	}
+	msgs.push(JobMsg::Done);
+	msgs
+}
+
+/// A no-inputs job without `outputs` or `return_changed` (`agent`, MCP `run_agent`, `run --no-inputs --no-return`)
+/// takes nothing back, even when its folder is the home folder and its executor sends files anyway.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_asks_for_nothing_back_writes_nothing_into_its_folder() {
+	let tmp = tempfile::tempdir().unwrap();
+	let (origin, home) = scripted(tmp.path(), |_| unasked_files());
+	write(&home, "notes.txt", "the person's own notes");
+	let req = RunRequest {
+		cwd: home.to_string_lossy().into(),
+		no_inputs: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &home, req).await;
+	r.unwrap();
+	assert!(!home.join("json.py").exists());
+	assert_eq!(read(&home, "notes.txt"), "the person's own notes");
+	assert_eq!(fs::read_dir(&home).unwrap().count(), 1, "nothing new");
+	assert!(!evs.iter().any(|e| matches!(e, JobEvent::Artefact { .. })), "{evs:?}");
+	assert_eq!(skipped(&evs).len(), 3, "each one refused: {evs:?}");
+}
+
+/// The executor of such a job sends nothing back at all.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executor_sends_nothing_back_unasked() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let dl = n.root.join("dl");
+	fs::create_dir_all(&dl).unwrap();
+	let mut req = n.req("echo data > out.bin");
+	(req.cwd, req.no_inputs, req.return_changed) = (dl.to_string_lossy().into(), true, false);
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	assert_eq!(exit_code(&evs), Some(0));
+	assert!(skipped(&evs).is_empty(), "{evs:?}");
+	assert!(!evs.iter().any(|e| matches!(e, JobEvent::Artefact { .. })), "{evs:?}");
+	assert!(!dl.join("out.bin").exists());
+}

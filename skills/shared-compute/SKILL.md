@@ -74,6 +74,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   minute. The call returns the job id; `job_result` with that id returns the outcome (`wait_s` waits, at most 300 s:
   keep it under your client's tool timeout). A call your client stopped waiting for keeps running: `job_result`
   without an id lists the jobs.
+- MCP jobs never run on this machine (use your own shell tool for that), and MCP file tools refuse the home folder,
+  its hidden folders (`~/.ssh`, `~/.config`, ...) and shared-compute's own. Ask the user when one is needed.
 
 ## Files between machines
 

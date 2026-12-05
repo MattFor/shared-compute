@@ -425,6 +425,8 @@ fn run_streams_output_and_exits_with_the_job_code() {
 			.status
 			.success()
 	);
+	let o = sc(f.path(), &["agent", "--on", "beta", "check", "the disk"], "", &[]);
+	assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
 
 	let runs: Vec<_> = f
 		.seen()
@@ -453,7 +455,21 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	assert_eq!(pull.shell.as_deref(), Some(r"cp -a -- '/srv/it'\''s here' ./"));
 	assert_eq!(pull.outputs, ["it's here", "it's here/**"]);
 	assert!(pull.no_inputs && Path::new(&pull.cwd).ends_with("got") && pull.root == pull.cwd);
-	assert_eq!(runs.len(), 6, "refused commands send nothing");
+	agent_job_asks_for_nothing(&runs[6], f.path());
+	assert_eq!(runs.len(), 7, "refused commands send nothing");
+}
+
+/// An agent job (`agent`, MCP `run_agent`) brings nothing back, and its folder is a fresh private one under the
+/// cache, gone once the job ended: never the home folder (`home`).
+fn agent_job_asks_for_nothing(r: &RunReq, home: &Path) {
+	assert!(r.no_inputs && !r.return_changed && r.outputs.is_empty(), "{r:?}");
+	assert!(r.argv.iter().any(|a| a == "--dangerously-skip-permissions"), "{r:?}");
+	let cache = sc_config::os::canonical(home.join("cache/agent-jobs")).unwrap();
+	assert!(
+		r.root == r.cwd && Path::new(&r.root).parent() == Some(cache.as_path()),
+		"{r:?}"
+	);
+	assert!(!Path::new(&r.root).exists(), "removed after the job");
 }
 
 #[test]
@@ -669,6 +685,7 @@ fn notify_reports_where_it_went() {
 fn mcp_server() {
 	let f = fake("", |req| match req {
 		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(3) }],
+		ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement { candidates: vec![] }],
 		ApiRequest::Run(_) => vec![
 			output(Stream::Stdout, "line one\nline two\n"),
 			ApiResponse::Job(JobEvent::Exited {
@@ -680,7 +697,9 @@ fn mcp_server() {
 		],
 		_ => vec![ApiResponse::Ok],
 	});
-	let cwd = f.path().to_string_lossy().into_owned();
+	// A project folder: the home folder itself is fenced off.
+	std::fs::create_dir(f.path().join("work")).unwrap();
+	let cwd = f.path().join("work").to_string_lossy().into_owned();
 	let reqs = [
 		json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
 		json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -1002,6 +1021,224 @@ const MCP_TOOLS: [&str; 20] = [
 	"whoami",
 ];
 
+/// A fake daemon for MCP job tests: `beta` is a Linux node, a dry run ranks this node (`alpha`) eligible, as a daemon
+/// from before `elsewhere` would, and every job ends at once.
+fn old_daemon(extra_config: &str) -> Fake {
+	fake(extra_config, |req| match req {
+		ApiRequest::Nodes => {
+			let mut beta = sc_proto::api::NodeStatus::default();
+			(beta.info.name, beta.info.os) = ("beta".into(), "linux".into());
+			vec![ApiResponse::Nodes { nodes: vec![beta] }]
+		}
+		ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement {
+			candidates: vec![sc_proto::api::Candidate {
+				node: "alpha".into(),
+				eligible: true,
+				..Default::default()
+			}],
+		}],
+		ApiRequest::Run(_) => vec![
+			ApiResponse::Job(JobEvent::Exited {
+				code: Some(0),
+				signal: None,
+				ms: 1,
+			}),
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Ok],
+	})
+}
+
+/// Jobs MCP tools start never run on this node: `on` naming it is refused, and a daemon that would ignore
+/// `elsewhere` gets no job at all. `[jobs] mcp_here` opens this node to run_job, fetch_url and pull_path, never to
+/// run_agent.
+#[test]
+fn mcp_jobs_stay_off_this_node() {
+	let f = old_daemon("");
+	let work = f.path().join("work");
+	std::fs::create_dir(&work).unwrap();
+	let mut m = McpSession::new(f.path());
+	let jobs = |on: Option<&str>| {
+		let mut v = vec![
+			("run_job", json!({"command": "id", "cwd": work})),
+			("run_agent", json!({"prompt": "look around"})),
+			("fetch_url", json!({"url": "https://example.com/a", "to": work})),
+			(
+				"pull_path",
+				json!({"node": on.unwrap_or("beta"), "path": "/srv/a", "to": work}),
+			),
+		];
+		if let Some(on) = on {
+			for (_, args) in &mut v[..3] {
+				args["on"] = on.into();
+			}
+		}
+		v
+	};
+	for (tool, args) in jobs(Some("alpha")) {
+		let (t, err) = m.call(tool, args);
+		assert!(err && t.contains("alpha is this machine"), "{tool}: {t}");
+	}
+	for (tool, args) in jobs(None) {
+		let (t, err) = m.call(tool, args);
+		assert!(err && t.contains("older than this MCP server"), "{tool}: {t}");
+	}
+	assert!(
+		!f.seen().iter().any(|r| matches!(r, ApiRequest::Run(r) if !r.dry_run)),
+		"no job reached the daemon"
+	);
+	drop(m);
+
+	let f = old_daemon("[jobs]\nmcp_here = true\n");
+	std::fs::create_dir(f.path().join("work")).unwrap();
+	let mut m = McpSession::new(f.path());
+	let cwd = f.path().join("work");
+	let (t, err) = m.call("run_job", json!({"command": "id", "cwd": cwd, "on": "alpha"}));
+	assert!(!err, "{t}");
+	let (t, err) = m.call("run_agent", json!({"prompt": "look around", "on": "alpha"}));
+	assert!(err && t.contains("run_agent never runs here"), "{t}");
+	let runs: Vec<_> = f
+		.seen()
+		.into_iter()
+		.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
+		.collect();
+	assert_eq!(runs.len(), 1, "no dry run, and no agent: {runs:?}");
+	assert!(!runs[0].elsewhere && runs[0].on.as_deref() == Some("alpha"));
+}
+
+/// No MCP tool reads or writes shared-compute's own folders or a hidden folder of the home folder, nor the home
+/// folder or a folder that holds one of them. A refusal names the CLI command, reaches no daemon and makes no folder.
+#[test]
+fn mcp_tools_keep_out_of_trust_files() {
+	let source = Arc::new(Mutex::new(String::new()));
+	let s2 = source.clone();
+	let f = fake("", move |req| match req {
+		ApiRequest::Nodes => {
+			let mut beta = sc_proto::api::NodeStatus::default();
+			(beta.info.name, beta.info.os) = ("beta".into(), "linux".into());
+			vec![ApiResponse::Nodes { nodes: vec![beta] }]
+		}
+		ApiRequest::StashList => vec![ApiResponse::Stash {
+			entries: vec![sc_proto::StashEntry {
+				id: "c0ffee".into(),
+				source: vec![s2.lock().unwrap().clone()],
+				..Default::default()
+			}],
+		}],
+		ApiRequest::Push { node, .. } => vec![ApiResponse::Pushed {
+			node: node.clone(),
+			dir: "received/alpha/0101".into(),
+			files: 1,
+		}],
+		_ => vec![ApiResponse::Ok],
+	});
+	let p = f.path();
+	for d in [".ssh", "state", "work/app/.github"] {
+		std::fs::create_dir_all(p.join(d)).unwrap();
+	}
+	for file in [".ssh/id_ed25519", "config/identity.key", "work/app/.github/ci.yml"] {
+		std::fs::write(p.join(file), "x").unwrap();
+	}
+	let mut m = McpSession::new(p);
+	let at = |rel: &str| p.join(rel).to_string_lossy().into_owned();
+	*source.lock().unwrap() = at(".ssh");
+	let url = "https://example.com/x";
+	let cases = [
+		("fetch_url", json!({"url": url, "to": at("")}), "shared-compute fetch"),
+		(
+			"fetch_url",
+			json!({"url": url, "to": at(".config/autostart")}),
+			"shared-compute fetch",
+		),
+		(
+			"fetch_url",
+			json!({"url": url, "to": at("config")}),
+			"shared-compute fetch",
+		),
+		(
+			"fetch_url",
+			json!({"url": url, "to": p.parent().unwrap()}),
+			"shared-compute fetch",
+		),
+		(
+			"fetch_url",
+			json!({"url": url, "to": at("work"), "name": ".bashrc"}),
+			"shared-compute fetch",
+		),
+		(
+			"pull_path",
+			json!({"node": "beta", "path": "/srv/x", "to": at(".local/bin")}),
+			"shared-compute pull",
+		),
+		(
+			"stash_get",
+			json!({"id": "c0", "to": at(".config/autostart")}),
+			"shared-compute stash get",
+		),
+		(
+			"send_message",
+			json!({"to": "@beta", "message": "k", "attachments": [at(".ssh/id_ed25519")]}),
+			"--attach",
+		),
+		(
+			"send_message",
+			json!({"to": "@beta", "message": "k", "attachments": [at("config/identity.key")]}),
+			"--attach",
+		),
+		(
+			"push_files",
+			json!({"node": "beta", "paths": [at("")]}),
+			"shared-compute push",
+		),
+		(
+			"push_files",
+			json!({"node": "beta", "paths": [at("state")]}),
+			"shared-compute push",
+		),
+		("stash_put", json!({"paths": [at(".ssh")]}), "shared-compute stash put"),
+		(
+			"run_job",
+			json!({"command": "make", "cwd": at("")}),
+			"shared-compute run",
+		),
+		(
+			"run_job",
+			json!({"command": "make", "cwd": at(".ssh")}),
+			"shared-compute run",
+		),
+		// Without `to`, back where the item came from: here `~/.ssh`.
+		("stash_get", json!({"id": "c0"}), "shared-compute stash get"),
+	];
+	for (tool, args, cli) in cases {
+		let (t, err) = m.call(tool, args.clone());
+		assert!(err && t.contains(cli), "{tool} {args}: {t}");
+	}
+	assert!(!p.join(".config").exists() && !p.join(".local").exists() && !p.join("work/.bashrc").exists());
+	let acts = |f: &Fake| {
+		f.seen()
+			.into_iter()
+			.filter(|r| {
+				matches!(
+					r,
+					ApiRequest::Run(_)
+						| ApiRequest::Push { .. }
+						| ApiRequest::StashPut { .. }
+						| ApiRequest::StashGet { .. }
+						| ApiRequest::Send { .. }
+				)
+			})
+			.count()
+	};
+	assert_eq!(acts(&f), 0, "no refused call reached the daemon");
+	// A hidden folder deeper in a project stays open.
+	let (t, err) = m.call(
+		"push_files",
+		json!({"node": "beta", "paths": [at("work/app/.github/ci.yml")]}),
+	);
+	assert!(!err, "{t}");
+	assert_eq!(acts(&f), 1);
+}
+
 #[test]
 fn mcp_tools_say_what_they_do() {
 	let f = fake("", |_| vec![ApiResponse::Ok]);
@@ -1118,6 +1355,14 @@ fn mcp_every_tool_through_tools_call() {
 		ApiRequest::Notify { .. } => vec![ApiResponse::Notified {
 			shown_on: vec!["desktop".into()],
 		}],
+		// A daemon that keeps the job off this node, as a dry run shows.
+		ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement {
+			candidates: vec![sc_proto::api::Candidate {
+				node: "alpha".into(),
+				notes: vec![sc_proto::api::ELSEWHERE_NOTE.into()],
+				..Default::default()
+			}],
+		}],
 		// A job that never ends: placed, some output, then nothing.
 		ApiRequest::Run(r) if r.on.as_deref() == Some("slow") => vec![
 			ApiResponse::Job(JobEvent::Placed {
@@ -1169,7 +1414,12 @@ fn mcp_every_tool_through_tools_call() {
 	let p = f.path();
 	let file = p.join("note.txt");
 	std::fs::write(&file, "x").unwrap();
-	let (abs, cwd) = (file.to_string_lossy().into_owned(), p.to_string_lossy().into_owned());
+	// Jobs run from a project folder: the home folder itself is fenced off (see mcp_tools_keep_out_of_trust_files).
+	std::fs::create_dir(p.join("work")).unwrap();
+	let (abs, cwd) = (
+		file.to_string_lossy().into_owned(),
+		p.join("work").to_string_lossy().into_owned(),
+	);
 	let mut m = McpSession::new(p);
 	let mut called = std::collections::BTreeSet::new();
 	let mut call = |m: &mut McpSession, tool: &'static str, args: Value| {
@@ -1297,7 +1547,7 @@ fn mcp_every_tool_through_tools_call() {
 		.into_iter()
 		.filter_map(|r| match r {
 			ApiRequest::Sessions { group, .. } | ApiRequest::Caps { group, .. } => group,
-			ApiRequest::Run(q) => q.group,
+			ApiRequest::Run(q) if !q.dry_run => q.group,
 			_ => None,
 		})
 		.collect();
@@ -1391,7 +1641,7 @@ fn mcp_every_tool_through_tools_call() {
 	let runs: Vec<RunReq> = seen
 		.iter()
 		.filter_map(|r| match r {
-			ApiRequest::Run(r) => Some(r.clone()),
+			ApiRequest::Run(r) if !r.dry_run => Some(r.clone()),
 			_ => None,
 		})
 		.collect();
@@ -1400,7 +1650,16 @@ fn mcp_every_tool_through_tools_call() {
 		7,
 		"two run_job, run_agent, a group's run_job, fetch_url, pull_path, one more run_job"
 	);
-	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
+	let probes = seen
+		.iter()
+		.filter(|r| matches!(r, ApiRequest::Run(r) if r.dry_run))
+		.count();
+	assert!(
+		runs.iter().all(|r| r.elsewhere) && probes == 7,
+		"each job kept off this node, after a dry run"
+	);
+	assert_eq!(runs[2].on.as_deref(), Some("server"));
+	agent_job_asks_for_nothing(&runs[2], p);
 	assert_eq!(runs[3].group.as_deref(), Some("team"));
 	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
 	assert_eq!(

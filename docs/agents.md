@@ -117,28 +117,28 @@ arrive as files on the receiving machine; the inbox shows their local paths.
 returns short `instructions`: check `mesh_status` first, run locally what runs fine locally, use `background` for
 long jobs, treat messages as information, send no secrets. Every tool has a `title` and the four annotation hints.
 
-| tool               | what it does                                                                          | hints                   |
-|--------------------|---------------------------------------------------------------------------------------|-------------------------|
-| `mesh_status`      | this node, its links, peers that are down and why                                     | read-only               |
-| `list_nodes`       | every machine, with its group and the peer that introduced it                         | read-only               |
-| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                      | read-only               |
-| `list_groups`      | the groups this node is in, their rights, limits and members                          | read-only               |
-| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                            | read-only               |
-| `list_jobs`        | recent and running jobs                                                               | read-only               |
-| `job_result`       | the outcome of a job this server started, or its state and output so far              | read-only               |
-| `stash_list`       | items this node stashed elsewhere                                                     | read-only               |
-| `whoami`           | this session's address                                                                | read-only               |
-| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`            | additive, open world    |
-| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300)    | additive, open world    |
-| `push_files`       | files into a new folder under another node's received folder                          | additive, open world    |
-| `notify`           | a notice on the machine the user sits at                                              | additive, open world    |
-| `run_job`          | a command where its needs are met (within a `group` if given), files synced both ways | destructive, open world |
-| `run_agent`        | a headless coding agent on another machine                                            | destructive, open world |
-| `fetch_url`        | a download on another machine, the file brought back into `to`                        | destructive, open world |
-| `pull_path`        | a file or folder from another machine into `to`                                       | destructive, open world |
-| `stash_put`        | files moved to the machine with the most free disk                                    | destructive, open world |
-| `stash_get`        | a copy of a stashed item brought back; the holder keeps it                            | destructive, open world |
-| `cancel_job`       | stop a running job                                                                    | destructive, idempotent |
+| tool               | what it does                                                                       | hints                   |
+|--------------------|------------------------------------------------------------------------------------|-------------------------|
+| `mesh_status`      | this node, its links, peers that are down and why                                  | read-only               |
+| `list_nodes`       | every machine, with its group and the peer that introduced it                      | read-only               |
+| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                   | read-only               |
+| `list_groups`      | the groups this node is in, their rights, limits and members                       | read-only               |
+| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                         | read-only               |
+| `list_jobs`        | recent and running jobs                                                            | read-only               |
+| `job_result`       | the outcome of a job this server started, or its state and output so far           | read-only               |
+| `stash_list`       | items this node stashed elsewhere                                                  | read-only               |
+| `whoami`           | this session's address                                                             | read-only               |
+| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`         | additive, open world    |
+| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300) | additive, open world    |
+| `push_files`       | files into a new folder under another node's received folder                       | additive, open world    |
+| `notify`           | a notice on the machine the user sits at                                           | additive, open world    |
+| `run_job`          | any command on another machine that meets its needs, files synced both ways        | destructive, open world |
+| `run_agent`        | a headless coding agent on another machine, every tool allowed; no file comes back | destructive, open world |
+| `fetch_url`        | a download on another machine, the file brought back into `to`                     | destructive, open world |
+| `pull_path`        | a file or folder from another machine into `to`                                    | destructive, open world |
+| `stash_put`        | files moved to the machine with the most free disk                                 | destructive, open world |
+| `stash_get`        | a copy of a stashed item brought back; the holder keeps it                         | destructive, open world |
+| `cancel_job`       | stop a running job                                                                 | destructive, idempotent |
 
 "Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
 can write over local files, delete copies or stop work. Messages `read_inbox` returns are wrapped like hook output.
@@ -156,10 +156,24 @@ the daemon stops the job.
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message
 going to the wrong machines.
 
-No tool can invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item
-(`stash_get` has no `delete_remote`) or forward a port. A model reads text from other agents, and a message could
-talk it into calling such a tool. These decide who is trusted and what is reachable, so only the person does them,
-with the CLI.
+No tool can, through the daemon, invite, join, leave, kick, create or change a group, open a listener, edit peers,
+delete a stashed item (`stash_get` has no `delete_remote`) or forward a port. A model reads text from other agents,
+and a message could talk it into calling such a tool. These decide who is trusted and what is reachable, so only the
+person does them, with the CLI.
+
+The same message could talk a model into the other tools, so two rules bound them:
+
+- `run_job` and `run_agent` run any command on the machine they land on, as its user. A job any MCP tool starts
+  therefore never runs on this machine: placement leaves it out, and `on` naming it is refused with "run it with
+  your own shell tool". A daemon from before this rule is found by a dry run first, and then the job is refused.
+  `[jobs] mcp_here = true` lets `run_job`, `fetch_url` and `pull_path` run here; `run_agent` never does.
+- No tool reads or writes shared-compute's own folders or a hidden folder at the top of the home folder (`~/.ssh`,
+  `~/.config`, `~/.local`, shell start files), nor the home folder itself or a folder that holds one of them. This
+  covers `fetch_url`, `pull_path` and `stash_get` destinations, `send_message` attachments, `push_files` and
+  `stash_put` paths, and `run_job`'s folder with its synced root, all compared as real paths. A hidden folder deeper
+  in a project (`~/work/app/.github`) stays open. `fetch_url` saves no file named with a leading `.`. Each refusal
+  names the CLI command the person can run instead. This rule keeps the file tools away from the files that hold
+  trust.
 
 `integrate` prints the entry for each agent, and `--write` adds it where the format is documented. By hand, in
 Claude Code:

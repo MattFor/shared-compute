@@ -718,7 +718,7 @@ fn jobs_across_the_chain() {
 			use std::os::unix::fs::PermissionsExt;
 			std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
-		// The agent's job is rooted at d's home folder, where anything sent back would land.
+		// The agent's job is rooted at a private folder under d's cache, and nothing comes back to d.
 		let before = std::fs::read_dir(&d.home).unwrap().count();
 		let o = d.sc_in(&ws, &["agent", "--on", "a", "say", "it's", "$HOME"]);
 		assert_eq!(o.code, Some(0), "{}", o.stderr);

@@ -1,16 +1,21 @@
 //! The MCP tools: their schemas, annotations and what each call does.
 //!
-//! No tool can invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed
-//! item or forward a port: a message from another agent could talk a model into calling it, and those decide who
-//! is trusted or what is reachable. The person does them with the CLI.
+//! A message from another agent could talk a model into calling any tool. So no tool can, through the daemon,
+//! invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item or forward
+//! a port: those decide who is trusted or what is reachable, and the person does them with the CLI. `run_job` and
+//! `run_agent` run any command where they land, so no job a tool starts runs on this node (`elsewhere`). Every local
+//! path a tool reads or writes passes the fence (`fence.rs`), which keeps the file tools away from the files that
+//! hold trust.
 
+use crate::fence::Fence;
 use crate::jobs::{self, Progress, TAIL_LINES};
 use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
 use anyhow::{Result, anyhow, bail};
-use sc_proto::api::{ApiRequest, ApiResponse, GroupStatus, RunRequest, StashEvent};
+use sc_config::{Config, Paths};
+use sc_proto::api::{ApiRequest, ApiResponse, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Longest wait of `read_inbox`.
 const MAX_INBOX_WAIT_S: u64 = 300;
@@ -119,17 +124,18 @@ pub(crate) fn list() -> Value {
 				"needs": strings("Requirements; empty lists every machine that takes jobs."),
 				"group": string("Only the machines of this group (see list_groups); the others show as out."),
 			}), &[]),
-		tool("run_job", "Run a job", change, true,
-			"Run a command on the best machine for its needs (another OS, a GPU, a toolchain, more memory or disk), \
-			with the git work tree of cwd synced there and changed files brought back over the local ones (new or \
-			hidden files only when they match `outputs`). Returns the exit code, the last 200 lines of output and the \
-			files that came back.",
+		tool("run_job", "Run a job on another machine", change, true,
+			"Run any command on the best other machine for its needs (another OS, a GPU, a toolchain, more memory or \
+			disk), as that machine's user, with the git work tree of cwd synced there and changed files brought back \
+			over the local ones (new or hidden files only when they match `outputs`). It never runs on this machine: \
+			use your own shell tool for that. cwd may not be the home folder, a hidden folder of it or \
+			shared-compute's own. Returns the exit code, the last 200 lines of output and the files that came back.",
 			json!({
 				"command": string("Shell command text (sh -c)."),
 				"argv": strings("Or the command as words, run directly."),
 				"cwd": string("Absolute working folder; its git top level (else itself) is synced."),
 				"needs": strings("Requirements (see find_environment)."),
-				"on": string("Run on this node only."),
+				"on": string("Run on this node only (never this machine)."),
 				"group": string("Run only on a machine of this group (see list_groups)."),
 				"outputs": strings("Globs of files to bring back besides changed ones: new, hidden or ignored files."),
 				"timeout_s": {"type": "integer", "minimum": 1, "description": "Hard time limit in seconds."},
@@ -138,9 +144,10 @@ pub(crate) fn list() -> Value {
 				"background": background(),
 			}), &["cwd"]),
 		tool("run_agent", "Run an agent on another machine", change, true,
-			"Start a coding agent headless on another machine, in its home folder with nothing synced, and return \
-			its answer. Use it to act on that machine (read or edit its files, check its services) when you cannot \
-			reach it otherwise. The agent there may use every tool without asking.",
+			"Start a coding agent headless on another machine (never this one), in its home folder there with nothing \
+			synced, and return its answer; no file comes back. Use it to act on that machine (read or edit its files, \
+			check its services) when you cannot reach it otherwise. The agent there may use every tool without \
+			asking, so it can run any command on that machine.",
 			json!({
 				"prompt": string("The task; self-contained, since that agent knows nothing of this session."),
 				"agent": {"type": "string", "enum": ["claude", "codex", "copilot", "cursor", "antigravity", "vibe"],
@@ -168,8 +175,9 @@ pub(crate) fn list() -> Value {
 			a file of the same name there. Use it for big downloads when this machine is short of disk or bandwidth.",
 			json!({
 				"url": string("The URL, with its scheme (https://...)."),
-				"to": string("Absolute local folder the file comes back to (made when missing)."),
-				"name": string("File name to save it as (default: from the URL)."),
+				"to": string("Absolute local folder the file comes back to (made when missing); not the home folder, a \
+					hidden folder of it or shared-compute's own."),
+				"name": string("File name to save it as (default: from the URL); not starting with `.`."),
 				"on": string("Download on this node."),
 				"keep_remote": boolean("Also leave the file on that machine as a stashed item."),
 				"background": background(),
@@ -179,7 +187,8 @@ pub(crate) fn list() -> Value {
 			received folder; the answer names it.",
 			json!({
 				"node": string("The machine to send them to."),
-				"paths": strings("Absolute paths of files or folders."),
+				"paths": strings("Absolute paths of files or folders; none in the home folder's hidden folders or \
+					shared-compute's own, and not the home folder itself."),
 			}), &["node", "paths"]),
 		tool("pull_path", "Copy files from a machine", change, true,
 			"Copy a file or folder from another machine into a local folder, writing over files of the same names \
@@ -187,7 +196,8 @@ pub(crate) fn list() -> Value {
 			json!({
 				"node": string("The machine to copy from."),
 				"path": string("Absolute path on that machine (C:\\... on Windows)."),
-				"to": string("Absolute local folder it comes back to (made when missing)."),
+				"to": string("Absolute local folder it comes back to (made when missing); not the home folder, a hidden \
+					folder of it or shared-compute's own."),
 				"background": background(),
 			}), &["node", "path", "to"]),
 		tool("stash_put", "Stash files", change, true,
@@ -239,11 +249,13 @@ fn flag(args: &Value, k: &str, default: bool) -> bool {
 	args.get(k).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn absolute(paths: Vec<String>) -> Result<Vec<String>> {
+/// Local paths a tool reads: absolute, and outside the fence. `cli` is the command that does it from a shell.
+fn sources(fence: &Fence, paths: Vec<String>, cli: &str) -> Result<Vec<String>> {
 	for p in &paths {
 		if !Path::new(p).is_absolute() {
 			bail!("{p} is not an absolute path");
 		}
+		fence.check(Path::new(p), cli)?;
 	}
 	Ok(paths)
 }
@@ -257,15 +269,66 @@ fn node(args: &Value, k: &str) -> Result<String> {
 	Ok(n)
 }
 
-/// The absolute local folder named by argument `k`, made when missing, as a real path.
-fn folder(args: &Value, k: &str) -> Result<String> {
+/// The absolute local folder named by argument `k`, outside the fence, as a real path (not made yet).
+fn folder(fence: &Fence, args: &Value, k: &str, cli: &str) -> Result<PathBuf> {
 	let d = s(args, k).ok_or_else(|| anyhow!("give `{k}`, an absolute folder"))?;
 	if !Path::new(&d).is_absolute() {
 		bail!("`{k}` must be an absolute path");
 	}
-	std::fs::create_dir_all(&d).map_err(|e| anyhow!("{d}: {e}"))?;
-	let real = sc_config::os::canonical(&d).map_err(|e| anyhow!("{d}: {e}"))?;
-	Ok(real.to_string_lossy().into_owned())
+	fence.check(Path::new(&d), cli)
+}
+
+/// Make folder `d` (from [`folder`]) when missing and root `req` at its real path, checked again.
+fn make(fence: &Fence, d: &Path, req: &mut RunRequest, cli: &str) -> Result<()> {
+	std::fs::create_dir_all(d).map_err(|e| anyhow!("{}: {e}", d.display()))?;
+	let real = sc_config::os::canonical(d).map_err(|e| anyhow!("{}: {e}", d.display()))?;
+	let real = fence.check(&real, cli)?.to_string_lossy().into_owned();
+	(req.root, req.cwd) = (real.clone(), real);
+	Ok(())
+}
+
+/// Keep a job an MCP tool starts off this node: a model must not run commands beside the person through the daemon,
+/// outside its own client's permission prompts. `[jobs] mcp_here` lets a `run_job`, `fetch_url` or `pull_path` job
+/// run here; an agent (`agent`) never does.
+async fn elsewhere(paths: &Paths, c: &mut sc_client::Client, req: &mut RunRequest, agent: bool) -> Result<()> {
+	if !agent && Config::load(paths).is_ok_and(|cfg| cfg.jobs.mcp_here) {
+		return Ok(());
+	}
+	let me = crate::node_name(paths, c).await?;
+	if req.on.as_deref() == Some(me.as_str()) {
+		if agent {
+			bail!(
+				"{me} is this machine, and run_agent never runs here: an agent that may use every tool without asking \
+				 must not start beside you"
+			);
+		}
+		bail!(
+			"{me} is this machine, and jobs from MCP tools do not run here: run it with your own shell tool (the \
+			 person can allow it with `[jobs] mcp_here = true`)"
+		);
+	}
+	req.elsewhere = true;
+	// A daemon from before `elsewhere` ignores it, and a job placed here starts at once: a dry run tells first.
+	let probe = RunRequest {
+		dry_run: true,
+		no_inputs: true,
+		..req.clone()
+	};
+	match c.request(&ApiRequest::Run(probe)).await? {
+		ApiResponse::Placement { candidates }
+			if candidates
+				.iter()
+				.filter(|x| x.node == me)
+				.all(|x| !x.eligible && x.notes.iter().any(|n| n == ELSEWHERE_NOTE)) =>
+		{
+			Ok(())
+		}
+		ApiResponse::Placement { .. } => bail!(
+			"the daemon here is older than this MCP server and could run the job on this machine: restart it \
+			 (`shared-compute daemon --stop`; the next call starts it again)"
+		),
+		other => Err(unexpected(other)),
+	}
 }
 
 /// At most `n` characters of `text`, for a list line.
@@ -303,6 +366,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		}
 		_ => {}
 	}
+	let fence = Fence::new(paths);
 	let mut c = connect(paths, true).await?;
 	let background = flag(args, "background", false);
 	let req = match name {
@@ -323,7 +387,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let job = resolve_job(&mut c, &s(args, "job").unwrap_or_default()).await?;
 			ApiRequest::Cancel { job }
 		}
-		"send_message" => send_request(paths, &mut c, args).await?,
+		"send_message" => send_request(paths, &fence, &mut c, args).await?,
 		"read_inbox" => {
 			let wait = args
 				.get("wait_s")
@@ -351,22 +415,23 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			}
 		}
 		"run_job" => {
-			let mut req = run_request(args)?;
+			let mut req = run_request(&fence, args)?;
 			req.group = known_group(&mut c, args).await?;
+			elsewhere(paths, &mut c, &mut req, false).await?;
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"run_agent" => {
 			let prompt = s(args, "prompt").ok_or_else(|| anyhow!("give a prompt"))?;
 			let agent = s(args, "agent").unwrap_or_else(|| "claude".into());
 			let argv = sc_agents::headless_argv(&agent, &prompt).map_err(|e| anyhow!(e))?;
-			// Nothing is synced; the origin only needs an absolute folder.
-			let home = sc_config::home_dir()?.to_string_lossy().into_owned();
+			// Nothing is synced and nothing comes back; the job's folder is a fresh private one, never the home folder.
+			let folder = crate::PrivateFolder::new(paths)?;
 			let on = s(args, "on");
 			let what = format!("{agent} agent on {}", on.as_deref().unwrap_or("the best machine"));
-			let req = RunRequest {
-				root: home.clone(),
-				cwd: home,
+			let mut req = RunRequest {
+				root: folder.path(),
+				cwd: folder.path(),
 				argv,
 				on,
 				timeout_s: Some(
@@ -375,34 +440,44 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 						.unwrap_or(sc_agents::AGENT_TIMEOUT_S),
 				),
 				no_inputs: true,
-				return_changed: true,
 				..Default::default()
 			};
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			elsewhere(paths, &mut c, &mut req, true).await?;
+			return jobs::run(&server.jobs, c, req, what, background, progress, Some(folder)).await;
 		}
 		"fetch_url" => {
+			const CLI: &str = "shared-compute fetch URL --name NAME, run in that folder";
 			let url = s(args, "url").ok_or_else(|| anyhow!("give the url"))?;
 			let on = s(args, "on").map(|_| node(args, "on")).transpose()?;
+			let name = s(args, "name");
+			if name.as_deref().is_some_and(|n| n.starts_with('.')) {
+				bail!("fetch_url saves no hidden file (a name starting with `.`): the person can run `{CLI}`");
+			}
 			// Checked before the folder is made.
-			let mut req = crate::fetch_request(&url, s(args, "name"), "", on, flag(args, "keep_remote", false))?;
-			let to = folder(args, "to")?;
-			(req.root, req.cwd) = (to.clone(), to);
+			let mut req = crate::fetch_request(&url, name, "", on, flag(args, "keep_remote", false))?;
+			let to = folder(&fence, args, "to", CLI)?;
+			(req.root, req.cwd) = (to.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+			elsewhere(paths, &mut c, &mut req, false).await?;
+			make(&fence, &to, &mut req, CLI)?;
 			let what = format!("fetch {}", req.outputs.first().map_or("", String::as_str));
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"pull_path" => {
+			const CLI: &str = "shared-compute pull NODE PATH DEST";
 			let node = node(args, "node")?;
 			let path = s(args, "path").ok_or_else(|| anyhow!("give the path on {node}"))?;
 			let os = crate::node_os(&mut c, &node).await?;
 			let mut req = crate::pull_request(node.clone(), &os, &path, "")?;
-			let to = folder(args, "to")?;
-			(req.root, req.cwd) = (to.clone(), to);
+			let to = folder(&fence, args, "to", CLI)?;
+			(req.root, req.cwd) = (to.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+			elsewhere(paths, &mut c, &mut req, false).await?;
+			make(&fence, &to, &mut req, CLI)?;
 			let what = format!("pull {} from {node}", short(&path, 60));
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"push_files" => {
 			let node = node(args, "node")?;
-			let paths = absolute(strs(args, "paths"))?;
+			let paths = sources(&fence, strs(args, "paths"), "shared-compute push NODE PATH...")?;
 			if paths.is_empty() {
 				bail!("give the paths to send");
 			}
@@ -410,22 +485,30 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		}
 		"stash_put" => {
 			let req = ApiRequest::StashPut {
-				paths: absolute(strs(args, "paths"))?,
+				paths: sources(&fence, strs(args, "paths"), "shared-compute stash put PATH...")?,
 				on: s(args, "on"),
 				remove_local: flag(args, "remove_local", false),
 			};
 			return transfer(&mut c, &req).await;
 		}
 		"stash_get" => {
-			let to = s(args, "to");
-			if to.as_deref().is_some_and(|t| !Path::new(t).is_absolute()) {
-				bail!("`to` must be an absolute path");
-			}
+			const CLI: &str = "shared-compute stash get ID --to DIR";
 			let id = s(args, "id").ok_or_else(|| anyhow!("give the item id"))?;
 			if flag(args, "delete_remote", false) {
 				bail!(
 					"no MCP tool deletes a stashed item: the person runs `shared-compute stash get ID --delete-remote`"
 				);
+			}
+			let to = s(args, "to");
+			match &to {
+				Some(t) if !Path::new(t).is_absolute() => bail!("`to` must be an absolute path"),
+				Some(t) => drop(fence.check(Path::new(t), CLI)?),
+				// Back where it came from: those folders.
+				None => {
+					for src in stash_sources(&mut c, &id).await? {
+						fence.check(Path::new(&src), CLI)?;
+					}
+				}
 			}
 			let req = ApiRequest::StashGet {
 				id,
@@ -482,10 +565,26 @@ async fn known_group(c: &mut sc_client::Client, args: &Value) -> Result<Option<S
 	}
 }
 
+/// Where the stashed items `id` (an id or a prefix) came from, as this node's list records them.
+async fn stash_sources(c: &mut sc_client::Client, id: &str) -> Result<Vec<String>> {
+	match c.request(&ApiRequest::StashList).await? {
+		ApiResponse::Stash { entries } => Ok(entries
+			.into_iter()
+			.filter(|e| e.id.starts_with(id))
+			.flat_map(|e| e.source)
+			.collect()),
+		other => Err(unexpected(other)),
+	}
+}
+
 /// `send_message`: to an address, to the sender of `reply_to`, or to every machine of `group`.
-async fn send_request(paths: &sc_config::Paths, c: &mut sc_client::Client, args: &Value) -> Result<ApiRequest> {
+async fn send_request(paths: &Paths, fence: &Fence, c: &mut sc_client::Client, args: &Value) -> Result<ApiRequest> {
 	let text = s(args, "message").unwrap_or_default();
-	let attachments = absolute(strs(args, "attachments"))?;
+	let attachments = sources(
+		fence,
+		strs(args, "attachments"),
+		"shared-compute send TARGET TEXT --attach FILE",
+	)?;
 	let group = known_group(c, args).await?;
 	let to = s(args, "to");
 	if to.as_deref().is_some_and(|t| t.contains("@group:")) {
@@ -527,8 +626,10 @@ async fn send_request(paths: &sc_config::Paths, c: &mut sc_client::Client, args:
 	})
 }
 
-/// The job `run_job` asks for.
-fn run_request(args: &Value) -> Result<RunRequest> {
+/// The job `run_job` asks for. Its folder and the root synced with it are read and written, so both stay outside
+/// the fence.
+fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
+	const CLI: &str = "shared-compute run -- CMD, run in that folder";
 	let cwd = s(args, "cwd").ok_or_else(|| anyhow!("give cwd, an absolute folder"))?;
 	if !Path::new(&cwd).is_absolute() {
 		bail!("cwd must be an absolute path");
@@ -539,6 +640,8 @@ fn run_request(args: &Value) -> Result<RunRequest> {
 	}
 	let root = find_root(Path::new(&cwd));
 	let cwd = sc_config::os::canonical(&cwd).map_err(|e| anyhow!("cwd {cwd}: {e}"))?;
+	fence.check(&cwd, CLI)?;
+	fence.check(&root, CLI)?;
 	Ok(RunRequest {
 		root: root.to_string_lossy().into_owned(),
 		cwd: cwd.to_string_lossy().into_owned(),

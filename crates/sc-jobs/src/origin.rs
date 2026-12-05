@@ -657,7 +657,7 @@ fn no_node(cands: &[Candidate]) -> anyhow::Error {
 /// Whether an artefact may be written here: a safe path, something this job asked for, and nothing that would run
 /// code here unasked. Without a match in `outputs`, only files the manifest listed (`was`) come back, never a
 /// hidden path (`.envrc`, `.cargo/config.toml`), and a no-inputs job brings back only top-level, non-hidden
-/// regular files. `Ok(true)` when `outputs` asked for it by name.
+/// regular files, and those only with `return_changed`. `Ok(true)` when `outputs` asked for it by name.
 fn artefact_ok(
 	e: &FileEntry,
 	rules: &KeptRules,
@@ -679,7 +679,7 @@ fn returned(path: &str, link: bool, asked: bool, known: bool, rules: &KeptRules)
 	}
 	let hidden = path.split('/').any(|c| c.starts_with('.'));
 	if rules.no_inputs {
-		if !rules.outputs.is_empty() {
+		if !rules.outputs.is_empty() || !rules.return_changed {
 			return Err("not asked for".into());
 		}
 		if hidden || path.contains('/') || link {
@@ -880,6 +880,7 @@ mod tests {
 		assert!(!windows_runs("out.txt") && !windows_runs("exe") && !windows_runs("report.exe.txt"));
 		let spec = JobSpec {
 			no_inputs: true,
+			return_changed: true,
 			..Default::default()
 		};
 		let file = |path: &str| FileEntry {
