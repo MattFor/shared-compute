@@ -903,27 +903,34 @@ fn stash_push_and_forward() {
 		"pushed"
 	);
 
-	// Forward from d to an echo server through b's allow-list; a target not on it gets nothing.
-	let forward = |target: &str| {
-		let port = free_port();
-		let listen = format!("127.0.0.1:{port}");
-		let child = d.command(&["forward", "b", target, "--listen", &listen], false).spawn();
-		let bg = Bg(child.unwrap());
-		let mut s = None;
-		until("the forward to listen", || {
-			s = std::net::TcpStream::connect(&listen).ok();
-			s.is_some()
-		});
-		let mut s = s.unwrap();
-		s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-		s.write_all(b"ping").unwrap();
-		let mut buf = [0u8; 4];
-		let n = s.read(&mut buf).unwrap_or(0);
-		drop(bg);
-		buf[..n].to_vec()
-	};
-	assert_eq!(forward(&echo), b"ping");
-	assert_eq!(forward(&other), b"", "a target outside tunnel.allow answered");
+	// Forward from d to an echo server through b's allow-list.
+	let port = free_port();
+	let listen = format!("127.0.0.1:{port}");
+	let child = d.command(&["forward", "b", &echo, "--listen", &listen], false).spawn();
+	let bg = Bg(child.unwrap());
+	let mut s = None;
+	until("the forward to listen", || {
+		s = std::net::TcpStream::connect(&listen).ok();
+		s.is_some()
+	});
+	let mut s = s.unwrap();
+	s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+	s.write_all(b"ping").unwrap();
+	let mut buf = [0u8; 4];
+	let n = s.read(&mut buf).unwrap_or(0);
+	drop(bg);
+	assert_eq!(&buf[..n], b"ping");
+
+	// A target not on the list fails at once with b's reason, and nothing listens.
+	let listen = format!("127.0.0.1:{}", free_port());
+	let o = d.sc(&["forward", "b", &other, "--listen", &listen]);
+	assert_ne!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert!(
+		o.stderr.contains(&format!("b refused: {other} is not in tunnel.allow")),
+		"{}",
+		o.stderr
+	);
+	assert!(std::net::TcpStream::connect(&listen).is_err(), "it listened anyway");
 }
 
 #[test]

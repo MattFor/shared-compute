@@ -12,10 +12,23 @@ fn read(f: &Path) -> Result<DocumentMut> {
 		.with_context(|| format!("parsing {}", f.display()))
 }
 
+/// Replace `f` through a temporary file and a rename, keeping `f`'s permission bits.
 fn write(f: &Path, doc: &DocumentMut) -> Result<()> {
+	use std::io::Write;
 	let tmp = f.with_extension("toml.tmp");
-	std::fs::write(&tmp, doc.to_string())?;
-	std::fs::rename(&tmp, f)?;
+	let mode = std::fs::metadata(f)
+		.ok()
+		.filter(|_| crate::os::MODES)
+		.map(|m| crate::os::mode_of(&m) & 0o7777);
+	let mut out = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+	// Before any text goes in, so a private config is never readable by others, not even briefly.
+	if let Some(m) = mode {
+		crate::os::set_mode(&tmp, m)?;
+	}
+	out.write_all(doc.to_string().as_bytes())?;
+	out.sync_all()?;
+	drop(out);
+	std::fs::rename(&tmp, f).with_context(|| format!("writing {}", f.display()))?;
 	Ok(())
 }
 
@@ -329,5 +342,26 @@ mod tests {
 		)
 		.unwrap();
 		assert!(Config::load(&p).is_err(), "a peer in a missing group");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn edits_keep_the_files_mode() {
+		use std::os::unix::fs::PermissionsExt;
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let f = p.config_file();
+		let mode = || std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
+		let id = Identity::generate("beta");
+		for want in [0o600, 0o640] {
+			set_mode(&f, want).unwrap();
+			Config::upsert_peer(&p, &PeerConfig::new("beta", id.legacy_public())).unwrap();
+			assert_eq!(mode(), want, "upsert_peer");
+			assert!(Config::set_peer_key(&p, "beta", &id.public()).unwrap());
+			assert_eq!(mode(), want, "set_peer_key");
+			assert!(Config::remove_peer(&p, "beta").unwrap());
+			assert_eq!(mode(), want, "remove_peer");
+		}
 	}
 }

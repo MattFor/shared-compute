@@ -174,7 +174,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			let (tx, rx) = mpsc::channel(64);
 			let task = tokio::spawn(async move { stash.get(&id, to, delete_remote, tx).await });
 			drain(rx, w).await?;
-			if let Ok(Ok(())) = task.await {
+			if let Ok(Ok(left)) = task.await {
+				for message in left {
+					send(w, &ApiResponse::Note { message }).await?;
+				}
 				send(w, &ApiResponse::Ok).await?;
 			}
 			ApiResponse::End
@@ -460,27 +463,63 @@ async fn forward(
 	let Some(listen) = listen.or_else(|| target.rsplit_once(':').map(|(_, port)| format!("127.0.0.1:{port}"))) else {
 		return send(w, &error("the target must be host:port")).await;
 	};
+	if !node.mesh.nodes().iter().any(|n| n.info.name == far) {
+		let e = format!("no node named {far}: 'shared-compute nodes' lists the nodes this one knows");
+		return send(w, &error(e)).await;
+	}
+	if !node.mesh.reachable(&far) {
+		let e = format!("no route to {far} now: 'shared-compute status' shows this node's links");
+		return send(w, &error(e)).await;
+	}
+	// Nothing listens here until the far node has connected to the target once.
+	if let Err(e) = node.tunnels.probe(&far, &target).await {
+		let e = format!(
+			"{e:#}. Nothing listens on {listen}. On {far}, the peer entry for {} needs 'tunnel', [tunnel] allow \
+			 needs {target}, and something must listen there",
+			node.me
+		);
+		return send(w, &error(e)).await;
+	}
 	let listener = match tokio::net::TcpListener::bind(&listen).await {
 		Ok(l) => l,
 		Err(e) => return send(w, &error(format!("listening on {listen}: {e}"))).await,
 	};
 	send(w, &ApiResponse::Ok).await?;
 	let (stop, stop_rx) = oneshot::channel();
-	let serve = node.tunnels.serve(listener, far, target, stop_rx);
+	let (notes, mut notes_rx) = mpsc::channel(16);
+	let serve = node.tunnels.serve(listener, far, target, stop_rx, notes);
 	tokio::pin!(serve);
-	tokio::select! {
-		res = &mut serve => {
-			if let Err(e) = res {
-				send(w, &error(format!("{e:#}"))).await?;
+	let closed = closed(r);
+	tokio::pin!(closed);
+	// The same line again within NOTE_REPEAT is left out: a client retrying in a loop would flood the person.
+	let mut last: Option<(String, Instant)> = None;
+	loop {
+		tokio::select! {
+			res = &mut serve => {
+				if let Err(e) = res {
+					send(w, &error(format!("{e:#}"))).await?;
+				}
+				return Ok(());
 			}
-		}
-		_ = closed(r) => {
-			let _ = stop.send(());
-			let _ = serve.await;
+			Some(message) = notes_rx.recv() => {
+				if last.as_ref().is_some_and(|(m, at)| *m == message && at.elapsed() < NOTE_REPEAT) {
+					continue;
+				}
+				last = Some((message.clone(), Instant::now()));
+				if send(w, &ApiResponse::Note { message }).await.is_err() {
+					break;
+				}
+			}
+			_ = &mut closed => break,
 		}
 	}
+	let _ = stop.send(());
+	let _ = serve.await;
 	Ok(())
 }
+
+/// How long `forward` leaves out a note that repeats the one before.
+const NOTE_REPEAT: Duration = Duration::from_secs(10);
 
 async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	let (tx, mut rx) = mpsc::channel(256);
@@ -521,17 +560,21 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	let Some(job) = job else {
 		return send(w, &ApiResponse::End).await;
 	};
-	if let Some(mut entry) = node.origin.take_kept(job) {
-		if entry.source.is_empty() {
-			entry.source = vec![req.root.clone()];
-		}
-		if let Err(e) = node.stash.record(entry.clone()) {
-			tracing::warn!("could not record kept results of job {}: {e:#}", job.short());
-		}
-		send(w, &ApiResponse::Job(JobEvent::Kept { entry })).await?;
+	let mut unrecorded = false;
+	if let Some((entry, rules)) = node.origin.take_kept(job) {
+		let ev = match node.stash.record(entry.clone(), rules) {
+			Ok(()) => JobEvent::Kept { entry },
+			Err(e) => {
+				unrecorded = true;
+				JobEvent::Failed {
+					reason: format!("{e:#}"),
+				}
+			}
+		};
+		send(w, &ApiResponse::Job(ev)).await?;
 	}
 	let state = match &result {
-		Ok(Ok(())) => "exited",
+		Ok(Ok(())) if !unrecorded => "exited",
 		Ok(Err(e)) if format!("{e:#}").contains("cancelled") => "cancelled",
 		_ => "failed",
 	};

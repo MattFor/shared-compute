@@ -362,13 +362,14 @@ async fn three_nodes_end_to_end() {
 	);
 
 	// The same with keep_remote: the results stay on a until `stash get` brings them inside c's root, even a
-	// folder named like the root itself.
+	// folder named like the root itself. New files come back only when `outputs` asks for them, as artefacts do.
 	let events = c
 		.stream(ApiRequest::Run(RunRequest {
 			root: ws.display().to_string(),
 			cwd: ws.display().to_string(),
 			shell: Some("mkdir ws && printf deep > ws/inner.txt && printf top > top.txt".into()),
 			on: Some("a".into()),
+			outputs: vec!["top.txt".into(), "ws/*".into()],
 			return_changed: true,
 			keep_remote: true,
 			..Default::default()

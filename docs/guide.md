@@ -192,7 +192,10 @@ shared-compute fetch https://example.com/big.iso --keep-remote   # kept there as
 shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 ```
 
-Results kept remotely come back into the folder the job ran in with `stash get ID`.
+Results kept remotely come back into the folder the job ran in with `stash get ID`, by the same rules as files a
+job brings back: a new file only when `--out` asked for it (or at the top of a `--no-inputs` job's folder), nothing
+hidden, no new executable bit. `stash get` names each file it left out; `stash get ID --to DIR` puts new files in
+another folder.
 
 ## Tunnels
 
@@ -202,6 +205,10 @@ On the far machine, put the target in `tunnel.allow` and `tunnel` in your entry.
 shared-compute forward desktop 127.0.0.1:11434                          # localhost:11434 here reaches it
 shared-compute forward desktop 127.0.0.1:5173 --listen 127.0.0.1:8080
 ```
+
+`forward` connects to the target once before it listens. When the far machine refuses (no `tunnel` in your entry,
+the target not in `tunnel.allow`, nothing listening), it stops with the reason. A connection refused later prints
+the reason on stderr while the forward goes on.
 
 ## Notices
 
