@@ -288,6 +288,7 @@ impl Node {
 			down,
 			running_jobs: self.executor.running().len() as u32,
 			outbox: self.store.outbox_len() as u32,
+			invites: 0,
 			paths,
 			path_env: self.path_env.clone(),
 			listen: self.listen.iter().map(ToString::to_string).collect(),

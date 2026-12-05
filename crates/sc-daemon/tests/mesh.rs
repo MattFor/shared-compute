@@ -262,6 +262,7 @@ async fn three_nodes_end_to_end() {
 			from_session: Some(addr("a", "s-a")),
 			reply_to: None,
 			attachments: vec![a.path("doc.txt").display().to_string()],
+			group: None,
 		})
 		.await;
 	let ApiResponse::Sent { id } = sent else {
@@ -639,6 +640,7 @@ async fn invite(h: &Home, group: &str) -> (String, Client) {
 	let req = ApiRequest::Invite {
 		group: group.into(),
 		ttl_s: 120,
+		uses: 1,
 	};
 	c.start(&req).await.unwrap();
 	match c.next().await.unwrap() {
@@ -729,7 +731,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		("a", "a", "team"),
 		"b names its own group, never merging a into its team"
 	);
-	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name } if name == "b"));
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, .. } if name == "b"));
 	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
 		.await
 		.unwrap_err();
@@ -760,7 +762,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	assert_eq!(names(&nodes(&b).await), ["b", "a"]);
 	let seen_by_c = names(&nodes(&c).await);
 	assert!(!seen_by_c.contains(&"b".to_string()), "{seen_by_c:?}");
-	let ApiResponse::Sessions { sessions } = b.ask(ApiRequest::Sessions { all: true }).await else {
+	let ApiResponse::Sessions { sessions } = b.ask(ApiRequest::Sessions { all: true, group: None }).await else {
 		panic!()
 	};
 	assert!(sessions.iter().all(|s| s.node == "b"), "{sessions:?}");
@@ -775,6 +777,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 				from_session: None,
 				reply_to: None,
 				attachments: vec![],
+				group: None,
 			})
 			.await;
 		let ApiResponse::Sent { id } = r else { panic!("{r:?}") };

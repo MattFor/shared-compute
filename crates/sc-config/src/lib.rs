@@ -449,6 +449,33 @@ pub struct GroupConfig {
 	pub sandbox: bool,
 	/// Its peers see this node's agent sessions.
 	pub share_sessions: bool,
+	/// What the nodes its peers introduce may do here, narrowed to `allow`; unset: `policy.introduced_allow`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub introduced_allow: Option<Vec<Permission>>,
+	/// What this node may send to the nodes its peers introduce, narrowed to `send`; unset:
+	/// `policy.introduced_send`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub introduced_send: Option<Vec<Grant>>,
+	/// Jobs from this group running here at once; 0: only `jobs.max_jobs` limits them.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub max_jobs: u32,
+	/// CPUs for each of its jobs; 0: `jobs.cpus_per_job`. It only ever lowers that.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub cpus_per_job: u32,
+	/// Longest run of one of its jobs, in seconds; 0: `jobs.max_runtime_s`. It only ever lowers that.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub max_runtime_s: u64,
+	/// Largest drop (attachments, `push`) one of its nodes may send here, in MB; 0: `files.max_mb`. It only ever
+	/// lowers that.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub files_max_mb: u64,
+	/// Space all its nodes together may fill with stashed files here, in GB; 0: only `stash.max_gb` limits them.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub stash_max_gb: u64,
+}
+
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+	*v == T::default()
 }
 
 impl Default for GroupConfig {
@@ -459,6 +486,13 @@ impl Default for GroupConfig {
 			send: Vec::new(),
 			sandbox: true,
 			share_sessions: false,
+			introduced_allow: None,
+			introduced_send: None,
+			max_jobs: 0,
+			cpus_per_job: 0,
+			max_runtime_s: 0,
+			files_max_mb: 0,
+			stash_max_gb: 0,
 		}
 	}
 }

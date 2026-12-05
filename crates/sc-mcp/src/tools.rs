@@ -169,9 +169,11 @@ pub(crate) async fn call(paths: &Paths, name: &str, args: &Value) -> Result<Stri
 		"list_nodes" => ApiRequest::Nodes,
 		"list_sessions" => ApiRequest::Sessions {
 			all: flag(args, "all", true),
+			group: None,
 		},
 		"find_environment" => ApiRequest::Caps {
 			needs: strs(args, "needs"),
+			group: None,
 		},
 		"list_jobs" => ApiRequest::Jobs,
 		"stash_list" => ApiRequest::StashList,
@@ -209,6 +211,7 @@ pub(crate) async fn call(paths: &Paths, name: &str, args: &Value) -> Result<Stri
 				from_session,
 				reply_to,
 				attachments,
+				group: None,
 			}
 		}
 		"read_inbox" => {

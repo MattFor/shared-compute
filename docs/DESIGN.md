@@ -546,6 +546,9 @@ frame.
 `TunnelFrame { conn, seq, msg }` (kind 8). `forward NODE TARGET [--listen ADDR]` listens locally; each accepted
 connection sends `Open { target }`; the far node checks the `tunnel` permission and `tunnel.allow`, connects, and
 both ends pump `Data` until `Close`. Data frames ride the link's bounded queue, so a slow reader slows the writer.
+A refusal is never silent: `forward` first opens and closes one connection to the target, and fails with the far
+node's reason (`tunnel` not granted, the target missing from `tunnel.allow`, the target not listening, no route)
+instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints.
 
 ### Presence and notices
 
@@ -601,6 +604,13 @@ allow = ["message", "introduce"]   # default: what its peers may do here
 send = []                          # default: what this node sends them
 sandbox = true                     # default: their jobs run sandboxed (see Sandbox)
 share_sessions = false             # default: they do not see this node's agent sessions
+introduced_allow = ["message"]     # default: unset, `policy.introduced_allow`; always narrowed to `allow`
+introduced_send = []               # default: unset, `policy.introduced_send`; always narrowed to `send`
+max_jobs = 1                       # default 0: only `jobs.max_jobs` limits the group's jobs here
+cpus_per_job = 4                   # default 0: `jobs.cpus_per_job`; only ever lowers it
+max_runtime_s = 3600               # default 0: `jobs.max_runtime_s`; only ever lowers it
+files_max_mb = 64                  # default 0: `files.max_mb`; only ever lowers it
+stash_max_gb = 10                  # default 0: only `stash.max_gb` limits what the group stashes here
 
 [[peer]]
 name = "guest"
@@ -629,9 +639,29 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
   origin sent.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
-  they introduced are forgotten at once.
+  they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way.
 
 With no `[[group]]` every node is in one scope, and nothing above changes what a node sends.
+
+A group's **members** are its config peers and the nodes they introduced. What applies to all of them:
+
+- **Rights**: a config peer has the group's `allow` and `send` (its own lists may only narrow them). An introduced
+  member has `introduced_allow` and `introduced_send`: the group's when set, else the `[policy]` ones, in both cases
+  narrowed to the group's `allow` and `send`. So a team shares compute among all its machines only when the owner
+  writes `jobs` in both the group's `allow` and its `introduced_allow`.
+- **Limits**, checked by the executing or holding node against the origin's group, whatever the origin sent:
+  `max_jobs` jobs of the group at once (more are `Rejected`, or `Queued` with `queue_s`), `cpus_per_job` and
+  `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything its members stash here
+  together. Each only lowers the node's own limit; 0 means the node's.
+- **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
+  unicast each, in custody like any chat (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged).
+  `run --group NAME`, `where --group NAME`, `sessions --group NAME` and `nodes --group NAME` keep only members.
+  A group target never widens anything: placement still needs `send` to have `jobs` for the member.
+- **Direct links**: with `[discovery] mdns = true`, an introduced member whose mDNS record carries its key's
+  fingerprint is dialed at that LAN address, like a config peer (see Discovery). Without it, members reach each
+  other through the node that introduced them. The Noise handshake checks the key either way.
+- `group ls`, `group show NAME` and `ApiRequest::Groups` list each group's rights, limits, running jobs and
+  members (who introduced each, online, linked, hops).
 
 ### Listener
 
@@ -640,15 +670,19 @@ as `link.sock` (and no transport claim). Before the handshake: at most `handshak
 from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, 4 per
 source (an IPv6 source is its /64), each slot freed when its handshake ends; a connection that sends no 4 bytes
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
-`SCJ1` is a join. `status` shows the bound addresses. Listeners are bound at start: changing `[listen]` needs a restart.
+`SCJ1` is a join. `status` shows the bound addresses. Listeners are bound at start, and `ApiRequest::Listen { addr }`
+(`invite --listen [ADDR]`, default `0.0.0.0:7810`) binds one more at once and adds it to `[listen] tcp`; removing one
+needs a config edit and a restart.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m]` asks the daemon (`ApiRequest::Invite`) for a code `SLOT-WORD-WORD`, such as
-`7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two words from a fixed list of 256
-(16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`, TXT `invite=SLOT`) and closes
-after its first joiner, its time (10 s to 24 h), three failed attempts, or when the `invite` command ends. A group the
-config lacks is made with the defaults above.
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
+`SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
+words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
+TXT `invite=SLOT`) and closes after its last joiner (`uses`, 1 by default, at most 32), its time (10 s to 24 h),
+three failed attempts in all (not per joiner), or when the `invite` command ends. A group the config lacks is made
+with the defaults above. Without a TCP listener the request fails and names `invite --listen`, which opens one first
+(see Listener): opening a port is the person's choice, never a default.
 
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
 yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
@@ -740,13 +774,17 @@ ApiRequest =
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
-  Invite { group, ttl_s }                    // Invited { code, listen }, then Joined { name } or Error, then End
+  Invite { group, ttl_s, uses }              // Invited { code, listen }, a Joined { name, left } per joiner, then
+                                             // Error when it closed with uses left, then End
+  Groups                                     // Groups { groups: Vec<GroupStatus> }
+  Listen { addr }                            // bind a TCP listener now and keep it in the config
   Shutdown
+  (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
   Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
-  PresenceReport { .. } | Traffic { events }
+  PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
          | Output { stream, data_b64 } | Exited { code, signal, ms } | Artefact { path, size }
          | Skipped { path, reason } | Kept { entry } | Failed { reason }
@@ -899,6 +937,7 @@ allow = ["message", "introduce"]
 send = []
 sandbox = true
 share_sessions = false
+# introduced_allow, introduced_send, max_jobs, cpus_per_job, max_runtime_s, files_max_mb, stash_max_gb: see Teams
 
 [[peer]]
 name = "desktop"
@@ -966,16 +1005,22 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [
                    rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m]   prints a one-time code into group NAME (default team), waits
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
+                                                   prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
-shared-compute group ls | leave NAME               groups; leaving removes the group's peers and their keys
-shared-compute status | nodes | caps [NEEDS...] | where NEEDS...
-shared-compute sessions [--all]                    live sessions on every node
+shared-compute group ls | show NAME | leave NAME | kick NAME PEER
+shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
+                   OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
+                            --introduced-allow LIST|default --introduced-send LIST|default
+                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N
+shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
+shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
-shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE, AGENT@NODE, AGENT, all
+shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE, AGENT@NODE, AGENT, all,
+                                                   @group:NAME, AGENT@group:NAME
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
-shared-compute run [--needs CAP]... [--on NODE] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
+shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer

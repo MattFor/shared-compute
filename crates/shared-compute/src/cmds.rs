@@ -193,7 +193,7 @@ pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32
 }
 
 pub async fn sessions(paths: &Paths, all: bool, json: bool) -> Result<()> {
-	let ApiResponse::Sessions { sessions } = ask(paths, ApiRequest::Sessions { all }).await? else {
+	let ApiResponse::Sessions { sessions } = ask(paths, ApiRequest::Sessions { all, group: None }).await? else {
 		return Err(anyhow!("unexpected answer to sessions"));
 	};
 	if json {

@@ -532,7 +532,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes => cmds::nodes(&paths, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
-		Cmd::Where { needs } => return cmds::placement(&paths, ApiRequest::Caps { needs }, json).await,
+		Cmd::Where { needs } => return cmds::placement(&paths, ApiRequest::Caps { needs, group: None }, json).await,
 		Cmd::Sessions { all } => cmds::sessions(&paths, all, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
@@ -700,6 +700,7 @@ async fn invite(paths: &Paths, group: String, ttl_s: u64) -> Result<i32> {
 	c.start(&ApiRequest::Invite {
 		group: group.clone(),
 		ttl_s,
+		uses: 1,
 	})
 	.await?;
 	match c.next().await? {
@@ -715,7 +716,7 @@ async fn invite(paths: &Paths, group: String, ttl_s: u64) -> Result<i32> {
 		None => bail!("the daemon closed the connection"),
 	}
 	match c.next().await? {
-		Some(ApiResponse::Joined { name }) => {
+		Some(ApiResponse::Joined { name, .. }) => {
 			eprintln!("{name} joined group {group}");
 			Ok(0)
 		}
@@ -822,6 +823,7 @@ async fn send(paths: &Paths, a: SendArgs) -> Result<()> {
 			from_session,
 			reply_to,
 			attachments,
+			group: None,
 		})
 		.await?
 	{

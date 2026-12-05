@@ -20,12 +20,18 @@ pub enum ApiRequest {
 		/// Every node.
 		#[serde(default)]
 		all: bool,
+		/// Only the nodes of this group (implies `all`).
+		#[serde(default)]
+		group: Option<String>,
 	},
 	/// Nodes ranked for these requirements (no job is run).
 	Caps {
 		/// Requirements.
 		#[serde(default)]
 		needs: Vec<String>,
+		/// Only the nodes of this group.
+		#[serde(default)]
+		group: Option<String>,
 	},
 	/// Send a chat message.
 	Send {
@@ -42,6 +48,10 @@ pub enum ApiRequest {
 		/// Absolute paths of files to send with it.
 		#[serde(default)]
 		attachments: Vec<String>,
+		/// Send to every node of this group (one sealed copy each) instead of `target.node`; `target.agent`
+		/// still narrows it. `target.node` and `target.session` must be unset.
+		#[serde(default)]
+		group: Option<String>,
 	},
 	/// Send files to another node without a message; they land in its received folder. Answers `StashEvent`s,
 	/// then `Pushed`.
@@ -157,14 +167,24 @@ pub enum ApiRequest {
 		#[serde(default)]
 		limit: Option<u32>,
 	},
-	/// Open a single-use invite into `group` (made with safe defaults when the config has none) for `ttl_s`
-	/// seconds. Answers `Invited`, then `Joined` or `Error` once someone joined, the invite expired or three wrong
-	/// codes closed it, then `End`. Closing the connection withdraws the invite.
+	/// Open an invite into `group` (made with safe defaults when the config has none) for `ttl_s` seconds and
+	/// `uses` joiners. Answers `Invited`, then one `Joined` per joiner, then `Error` when the invite expired or
+	/// three wrong codes closed it before its last use, then `End`. Closing the connection withdraws the invite.
 	Invite {
-		/// Group the joiner goes into.
+		/// Group the joiners go into.
 		group: String,
 		/// How long the invite stays open.
 		ttl_s: u64,
+		/// How many machines may join with it (1 to 32).
+		#[serde(default = "one")]
+		uses: u32,
+	},
+	/// Every group with its rights, limits and members (config peers and the nodes they introduced).
+	Groups,
+	/// Bind a TCP listener on `addr` now and keep it in `[listen] tcp`. Answers `Ok`; `Status` shows it.
+	Listen {
+		/// `host:port`.
+		addr: String,
 	},
 	/// Stop the daemon.
 	Shutdown,
@@ -264,6 +284,19 @@ pub enum ApiResponse {
 	Joined {
 		/// Node name.
 		name: String,
+		/// Uses the invite has left.
+		#[serde(default)]
+		left: u32,
+	},
+	/// `Groups`.
+	Groups {
+		/// Groups, in config order.
+		groups: Vec<GroupStatus>,
+	},
+	/// A line for the person on a stream that stays open (`Forward`: a connection the far node refused).
+	Note {
+		/// The line.
+		message: String,
 	},
 	/// End of a stream.
 	End,
@@ -333,6 +366,66 @@ pub struct StatusInfo {
 	pub path_env: String,
 	/// Addresses the TCP listeners are bound to (with the port the system chose for port 0).
 	pub listen: Vec<String>,
+	/// Open invites.
+	pub invites: u32,
+}
+
+fn one() -> u32 {
+	1
+}
+
+/// A group as this daemon sees it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupStatus {
+	/// Name.
+	pub name: String,
+	/// What its peers may do here.
+	pub allow: Vec<String>,
+	/// What this node may send to its peers.
+	pub send: Vec<String>,
+	/// Its jobs run sandboxed here.
+	pub sandbox: bool,
+	/// Its nodes see this node's agent sessions.
+	pub share_sessions: bool,
+	/// What introduced members may do here (already narrowed to `allow`).
+	pub introduced_allow: Vec<String>,
+	/// What this node may send to introduced members (already narrowed to `send`).
+	pub introduced_send: Vec<String>,
+	/// `[[group]] max_jobs` (0: no group limit).
+	pub max_jobs: u32,
+	/// `[[group]] cpus_per_job` (0: the node's).
+	pub cpus_per_job: u32,
+	/// `[[group]] max_runtime_s` (0: the node's).
+	pub max_runtime_s: u64,
+	/// `[[group]] files_max_mb` (0: the node's).
+	pub files_max_mb: u64,
+	/// `[[group]] stash_max_gb` (0: no group limit).
+	pub stash_max_gb: u64,
+	/// Jobs from this group running here now.
+	pub running_jobs: u32,
+	/// Its nodes: config peers first, then introduced ones, each by name.
+	pub members: Vec<GroupMember>,
+}
+
+/// A node of a group.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupMember {
+	/// Node name.
+	pub name: String,
+	/// The peer that introduced it; `None` for a config peer.
+	pub introduced_by: Option<String>,
+	/// Heard from within the offline window.
+	pub online: bool,
+	/// A live direct link.
+	pub linked: bool,
+	/// Hops away, when reachable.
+	pub hops: Option<u32>,
+	/// What it may do here.
+	pub allow: Vec<String>,
+	/// What this node may send to it.
+	pub send: Vec<String>,
 }
 
 /// A link or a configured peer without one.
@@ -370,6 +463,10 @@ pub struct NodeStatus {
 	pub send: Vec<String>,
 	/// How this node reaches it, when known.
 	pub path: Option<crate::PathInfo>,
+	/// The group it is in here; `None` for this node's own mesh.
+	pub group: Option<String>,
+	/// The peer that introduced it; `None` for a config peer and for this node.
+	pub introduced_by: Option<String>,
 }
 
 /// A message in an inbox.
@@ -488,6 +585,8 @@ pub struct RunRequest {
 	pub dry_run: bool,
 	/// Run in a sandbox: placement keeps only nodes that offer one (`sandbox/...`, or a `sandbox_ok` runner).
 	pub sandbox: bool,
+	/// Place it only on nodes of this group (`send` still decides which of them may get it).
+	pub group: Option<String>,
 }
 
 /// One event of a job, as the client sees it.
@@ -595,7 +694,7 @@ mod tests {
 	#[test]
 	fn requests_are_tagged_json() {
 		let r: ApiRequest = serde_json::from_str(r#"{"op":"sessions","all":true}"#).unwrap();
-		assert!(matches!(r, ApiRequest::Sessions { all: true }));
+		assert!(matches!(r, ApiRequest::Sessions { all: true, group: None }));
 		let r: ApiRequest = serde_json::from_str(r#"{"op":"status"}"#).unwrap();
 		assert!(matches!(r, ApiRequest::Status));
 		let s = serde_json::to_string(&ApiResponse::Job(JobEvent::Failed { reason: "x".into() })).unwrap();

@@ -1148,6 +1148,8 @@ impl Mesh {
 			allow: ALL.iter().map(Permission::to_string).collect(),
 			send: ALL_GRANTS.iter().map(Grant::to_string).collect(),
 			path: None,
+			group: None,
+			introduced_by: None,
 		}];
 		for name in self.known_names(&st) {
 			let Some(key) = st.key_of(&name) else { continue };
@@ -1181,6 +1183,11 @@ impl Mesh {
 					.first_hop(&name)
 					.filter(|_| st.reachable.contains(&name))
 					.map(|l| path_of(&l.stats)),
+				group: st.scope_of(&name).map(str::to_string),
+				introduced_by: match st.cfg.peer(&name) {
+					Some(_) => None,
+					None => st.introduced.get(&name).map(|i| i.by.clone()),
+				},
 			});
 		}
 		out

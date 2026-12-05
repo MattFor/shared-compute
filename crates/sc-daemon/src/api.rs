@@ -87,10 +87,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 	let answer = match req {
 		ApiRequest::Status => ApiResponse::Status(node.status()),
 		ApiRequest::Nodes => ApiResponse::Nodes { nodes: node.nodes() },
-		ApiRequest::Sessions { all } => ApiResponse::Sessions {
+		ApiRequest::Sessions { group: Some(_), .. } | ApiRequest::Caps { group: Some(_), .. } => todo_group(),
+		ApiRequest::Sessions { all, group: None } => ApiResponse::Sessions {
 			sessions: node.all_sessions(all),
 		},
-		ApiRequest::Caps { needs } => {
+		ApiRequest::Caps { needs, group: None } => {
 			let req = RunRequest {
 				needs,
 				..Default::default()
@@ -105,10 +106,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			from_session,
 			reply_to,
 			attachments,
-		} => match send_chat(node, target, text, from_session, reply_to, attachments).await {
-			Ok(id) => ApiResponse::Sent { id },
-			Err(e) => error(format!("{e:#}")),
+			group,
+		} => match group {
+			Some(_) => todo_group(),
+			None => match send_chat(node, target, text, from_session, reply_to, attachments).await {
+				Ok(id) => ApiResponse::Sent { id },
+				Err(e) => error(format!("{e:#}")),
+			},
 		},
+		ApiRequest::Groups | ApiRequest::Listen { .. } => todo_group(),
 		ApiRequest::Push { node: to, paths } => return push(node, to, paths, w).await,
 		ApiRequest::Inbox { session, ack, wait_s } => return inbox(node, session, ack, wait_s, r, w).await,
 		ApiRequest::Register { session } => match node.register(session) {
@@ -216,9 +222,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
-		ApiRequest::Invite { group, ttl_s } => return invite(node, group, ttl_s, r, w).await,
+		ApiRequest::Invite { uses, .. } if uses != 1 => todo_group(),
+		ApiRequest::Invite { group, ttl_s, .. } => return invite(node, group, ttl_s, r, w).await,
 	};
 	send(w, &answer).await
+}
+
+/// Placeholder for the team requests of DESIGN.md that are not built yet.
+fn todo_group() -> ApiResponse {
+	error("not implemented yet")
 }
 
 /// `Invite`: the code at once, then who joined (or why nobody did), then `End`. The invite lasts as long as the
@@ -241,7 +253,7 @@ async fn invite(
 	}
 	let answer = tokio::select! {
 		o = outcome => match o {
-			Ok(Ok(name)) => ApiResponse::Joined { name },
+			Ok(Ok(name)) => ApiResponse::Joined { name, left: 0 },
 			Ok(Err(why)) => error(why),
 			Err(_) => error("the invite closed"),
 		},
