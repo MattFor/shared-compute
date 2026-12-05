@@ -11,8 +11,8 @@ Mesh daemon and CLI that lets coding agents on many machines message each other 
 - `run --needs vm/windows -- cargo test` runs the tests on a machine that has a Windows VM. `--needs gpu/nvidia` finds a machine with a GPU. Only changed files go there, and changed files come back.
 - A machine with little free disk can stash files on another machine. Large downloads can run on a machine with a faster connection.
 - Machines connect over ssh or a private network, with no central server. Data sent to a machine is end-to-end encrypted, and each machine sets what the others can do on it.
-- Teammates join with a one-time code. They see only their own group, and their jobs run in a sandbox.
-- Any agent can use it through the CLI, an MCP server, a skill or hooks. It runs on Linux, macOS and Windows.
+- Teammates join with a short code, and one code can admit several machines. They see only their own group, their jobs run in a sandbox, and each group has its own rights and limits.
+- Any agent can use it through the CLI, an MCP server, a skill, hooks or the Claude Code plugin. It runs on Linux, macOS and Windows.
 
 ## Install
 
@@ -38,7 +38,7 @@ shared-compute stash put ~/videos/raw --remove-local   # to the machine with the
 shared-compute forward desktop 127.0.0.1:11434         # desktop's port 11434, reachable here
 ```
 
-`shared-compute integrate` shows the hook and MCP entries for your agents. The [skill](skills/shared-compute/SKILL.md) tells agents when to use the mesh. The [guide](docs/guide.md) has all other usage. Each config key is in [config.md](docs/config.md), the agent setup is in [agents.md](docs/agents.md), and the security model is in [security.md](docs/security.md).
+`shared-compute integrate --write claude` adds the hook and MCP entries to an agent's config, and `--dry-run` shows the change first. `shared-compute invite --listen --uses 3` prints a code for three teammates ([working with a team](docs/guide.md#working-with-a-team)). The [skill](skills/shared-compute/SKILL.md) tells agents when to use the mesh, and [AGENTS.md](AGENTS.md) is for agents that work in this repository. The [guide](docs/guide.md) has all other usage. Each config key is in [config.md](docs/config.md), the agent setup is in [agents.md](docs/agents.md), and the security model is in [security.md](docs/security.md).
 
 ## Contributing
 
