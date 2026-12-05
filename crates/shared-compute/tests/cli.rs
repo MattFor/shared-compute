@@ -871,8 +871,14 @@ fn integrate_writes_only_what_it_is_told_and_only_once() {
 			.unwrap()
 			.contains("[mcp_servers.shared-compute]")
 	);
-	let backup = p.join("state/backups/claude-settings.json");
-	assert_eq!(std::fs::read_to_string(backup).unwrap(), "{\"model\": \"x\"}\n");
+	let backups: Vec<_> = std::fs::read_dir(p.join("state/backups"))
+		.unwrap()
+		.map(|e| e.unwrap().path())
+		.collect();
+	assert_eq!(backups.len(), 1, "{backups:?}");
+	let name = backups[0].file_name().unwrap().to_string_lossy().into_owned();
+	assert!(name.starts_with("claude-settings.json-"), "{name}");
+	assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), "{\"model\": \"x\"}\n");
 
 	let files = || [&settings, &hooks, &config].map(|f| std::fs::read_to_string(f).unwrap());
 	let before = files();
