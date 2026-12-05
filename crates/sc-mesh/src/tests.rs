@@ -2028,13 +2028,10 @@ async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_not
 	);
 	assert!(!stopped && links_to(&a, "b").is_empty() && hops(&a, "b") == Some(2));
 
-	// The real records, both ways at once: one link, the same at both ends, one hop.
+	// The real records, both ways at once: one link, the same at both ends, one hop. The spoofer cost b's LAN entry
+	// at a its 5 minutes, whatever address comes next, so b's record of a makes the link.
 	a.mesh.set_lan_members(record(&at_b, fingerprint(&ib.public())));
-	assert_eq!(
-		a.mesh.lan_addr("b"),
-		Some(at_b),
-		"the spoofer's failure stays with its address"
-	);
+	assert_eq!(a.mesh.lan_addr("b"), None);
 	let to_a = BTreeMap::from([(
 		"a".to_string(),
 		LanRecord {
@@ -2049,7 +2046,7 @@ async fn members_found_on_the_lan_link_directly_and_a_spoofed_record_changes_not
 	.await;
 	tokio::time::sleep(Duration::from_millis(500)).await;
 	let (at_a_end, at_b_end) = (links_to(&a, "b"), links_to(&b, "a"));
-	assert_eq!(at_a_end.len(), 1, "{at_a_end:?}");
+	assert_eq!(at_a_end, ["b"], "one link, dialed by b");
 	assert_eq!(at_a_end, at_b_end, "both ends keep the same link");
 	assert_eq!(a.mesh.st().link_to("b").unwrap().key, ib.public());
 }

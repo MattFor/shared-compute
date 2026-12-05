@@ -759,9 +759,10 @@ kept and matched whenever introductions change, so a record seen before its intr
 instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
 (at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
 the introducer leaves the config) loses its dialer and its link at once. A record is only a
-hint: a LAN address whose link fails, a wrong key included, is skipped for 5 minutes and never stops the dialer; a
-new address for the same node is tried at once, and an address where the right node answers that it does not know
-this one yet is kept and retried with the usual backoff. mDNS that cannot start is logged, never fatal.
+hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
+address its record gives next (so a spoofer cannot make this node dial more often), and the dialer never stops. An
+address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
+mDNS that cannot start is logged, never fatal.
 
 ## Extending
 

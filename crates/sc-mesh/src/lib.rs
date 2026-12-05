@@ -1408,9 +1408,8 @@ impl Mesh {
 				.map(|(n, _)| n.clone())
 				.collect();
 			let members = std::mem::take(&mut lan.members);
-			// A failure belongs to an address: a new one is tried at once.
 			lan.failed
-				.retain(|n, _| (addrs.contains_key(n) || members.contains_key(n)) && !changed.contains(n));
+				.retain(|n, _| addrs.contains_key(n) || members.contains_key(n));
 			(lan.addrs, lan.members) = (addrs, members);
 			changed
 		};
@@ -1433,7 +1432,7 @@ impl Mesh {
 				.collect();
 			let addrs = std::mem::take(&mut lan.addrs);
 			lan.failed
-				.retain(|n, _| (addrs.contains_key(n) || records.contains_key(n)) && !changed.contains(n));
+				.retain(|n, _| addrs.contains_key(n) || records.contains_key(n));
 			(lan.addrs, lan.members) = (addrs, records);
 			changed
 		};
