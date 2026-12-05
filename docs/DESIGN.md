@@ -64,7 +64,7 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-caps`        | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS                                                 | sc-proto, sc-config                         |
 | `sc-agents`      | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent                                                           | sc-proto, sc-config                         |
 | `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config, sc-store               |
-| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store               |
+| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store, sc-jobs      |
 | `sc-tunnel`      | TCP forwards across the mesh, both ends, with the target allow-list                                                                                                                           | sc-proto, sc-config                         |
 | `sc-mesh`        | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange                                        | sc-proto, sc-config, sc-store, sc-transport |
 | `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
@@ -443,7 +443,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here.
+  runs here. A returned symlink, like a file, never replaces something that changed locally during the job.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
@@ -456,9 +456,21 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   back (nothing hidden, no folders, no links, no executable bits). `fetch URL` is
   `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL` with `NAME` brought back (or kept remote).
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
-  origin (`Kept { entry }`); the origin records it like any `stash put` with `StashEntry.kept` set and `source` the
-  job's folder (its root, or the cwd of a `no_inputs` job), and `stash get` without `--to` puts the files back
-  inside that folder, where the job would have written them.
+  origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
+  recording nothing, on a `Kept` for a job without `keep_remote`, a second `Kept`, or an item id that is not 32
+  hex digits or that its stash records already hold. Of the executor's entry it takes only the id, the name
+  (control characters removed, at most 100 characters) and the sizes: the holder is the executor, `source` is the
+  job's folder (its root, or the cwd of a `no_inputs` job), and `StashEntry.kept` is set. Beside it the origin
+  records the job's `outputs`, `return_changed` and `no_inputs`. `stash get` without `--to` puts the files back
+  inside that folder, by the Artefacts rules judged against the tree as it is then: a file `outputs` does not
+  match lands only where a file or link is already (never at a hidden path), or at the top of a `no_inputs` job's
+  folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
+  local file has it. The same rules hold for `--to` the job's folder, a folder inside it or one above it. `--to`
+  another folder takes new files too, but still no hidden path and no new executable bit unless `outputs`
+  matched. As with every `get`, a different file in the way stays, and the fetched copy goes beside it as
+  `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
+  `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none: `get`
+  refuses it in the job's folder and asks for `--to`.
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000

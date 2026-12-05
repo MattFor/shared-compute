@@ -22,7 +22,7 @@ mod sandbox;
 mod tests;
 
 pub use executor::{Executor, SUBMIT_MAX_AGE_MS};
-pub use origin::{Origin, WAKE_WAIT};
+pub use origin::{KeptRules, Origin, WAKE_WAIT};
 pub use place::{best_runner, place};
 pub use run::OUTPUT_CHUNK;
 

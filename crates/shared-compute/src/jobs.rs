@@ -378,6 +378,10 @@ pub async fn stash(paths: &Paths, cmd: StashCmd, json: bool) -> Result<i32> {
 			}
 			false
 		}
+		ApiResponse::Note { message } => {
+			out::note(&message);
+			true
+		}
 		_ => true,
 	})
 	.await?;

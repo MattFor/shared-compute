@@ -174,7 +174,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			let (tx, rx) = mpsc::channel(64);
 			let task = tokio::spawn(async move { stash.get(&id, to, delete_remote, tx).await });
 			drain(rx, w).await?;
-			if let Ok(Ok(())) = task.await {
+			if let Ok(Ok(left)) = task.await {
+				for message in left {
+					send(w, &ApiResponse::Note { message }).await?;
+				}
 				send(w, &ApiResponse::Ok).await?;
 			}
 			ApiResponse::End
@@ -521,17 +524,21 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	let Some(job) = job else {
 		return send(w, &ApiResponse::End).await;
 	};
-	if let Some(mut entry) = node.origin.take_kept(job) {
-		if entry.source.is_empty() {
-			entry.source = vec![req.root.clone()];
-		}
-		if let Err(e) = node.stash.record(entry.clone()) {
-			tracing::warn!("could not record kept results of job {}: {e:#}", job.short());
-		}
-		send(w, &ApiResponse::Job(JobEvent::Kept { entry })).await?;
+	let mut unrecorded = false;
+	if let Some((entry, rules)) = node.origin.take_kept(job) {
+		let ev = match node.stash.record(entry.clone(), rules) {
+			Ok(()) => JobEvent::Kept { entry },
+			Err(e) => {
+				unrecorded = true;
+				JobEvent::Failed {
+					reason: format!("{e:#}"),
+				}
+			}
+		};
+		send(w, &ApiResponse::Job(ev)).await?;
 	}
 	let state = match &result {
-		Ok(Ok(())) => "exited",
+		Ok(Ok(())) if !unrecorded => "exited",
 		Ok(Err(e)) if format!("{e:#}").contains("cancelled") => "cancelled",
 		_ => "failed",
 	};
