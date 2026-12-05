@@ -83,6 +83,9 @@ pub struct Delivery {
 	pub allow: Vec<sc_config::Permission>,
 	/// The origin's `[[peer]]` entry or its `[[group]]` has `sandbox = true`: its jobs run sandboxed.
 	pub sandbox: bool,
+	/// The origin's group as this node sees it (its peer entry's, or its introducer's): the group whose limits
+	/// apply to what it asks here. `None` outside groups.
+	pub group: Option<String>,
 }
 
 /// Something the daemon may want to react to.
@@ -1027,6 +1030,7 @@ impl Mesh {
 				body,
 				allow: ALL.to_vec(),
 				sandbox: false,
+				group: None,
 			};
 			self.inner
 				.events
@@ -1987,9 +1991,16 @@ impl Mesh {
 				Dest::Node(n) if n != self.me() => st.key_of(n).map(|_| st.scope_of(n) == st.scope_of(&s.from)),
 				_ => Some(true),
 			};
-			ok.then(|| (st.allow_of(&s.from), st.sandboxed(&s.from), to_scope == Some(true)))
+			let rights = (
+				st.allow_of(&s.from),
+				st.sandboxed(&s.from),
+				st.scope_of(&s.from).map(String::from),
+			);
+			ok.then_some((rights, to_scope == Some(true)))
 		};
-		let Some((allow, sandbox, same_scope)) = known.filter(|(a, _, _)| a.contains(&Permission::Message)) else {
+		let Some(((allow, sandbox, group), same_scope)) =
+			known.filter(|((a, _, _), _)| a.contains(&Permission::Message))
+		else {
 			debug!(from = %shown(&s.from), "dropped an envelope from an unknown or unpermitted node");
 			return;
 		};
@@ -2071,6 +2082,7 @@ impl Mesh {
 			body,
 			allow,
 			sandbox,
+			group,
 		};
 		let _ = self.inner.events.send(MeshEvent::Delivery(d)).await;
 	}

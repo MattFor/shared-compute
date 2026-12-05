@@ -66,7 +66,8 @@ pub(crate) struct Node {
 	pub republish: Notify,
 	pub reprobe: Notify,
 	pub shutdown: watch::Sender<bool>,
-	pub stash_q: mpsc::Sender<(String, StashFrame)>,
+	/// Stash frames for the stash worker, with the live `[[group]]` entry of their origin's group.
+	pub stash_q: mpsc::Sender<(String, StashFrame, Option<sc_config::GroupConfig>)>,
 	/// What each other node has cost this one lately (`[limits]`).
 	pub quotas: Quotas,
 	/// Notify commands that may run at once.
@@ -452,6 +453,7 @@ impl Node {
 			body,
 			allow,
 			sandbox,
+			group,
 		} = d;
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
@@ -475,14 +477,20 @@ impl Node {
 			}
 			kind::JOB => {
 				if let Ok(f) = from_cbor::<JobFrame>(&body) {
-					self.deliver_job(&from, may(Permission::Jobs), sandbox, f);
+					self.deliver_job(&from, may(Permission::Jobs), sandbox, group.as_deref(), f);
 				}
 			}
 			kind::STASH => {
 				let Ok(f) = from_cbor::<StashFrame>(&body) else { return };
-				if sc_stash::needs_store(&f.msg) && !may(Permission::Store) {
-					info!(from = %from, "refused a stash offer: no store permission");
-					let reason = format!("{from} may not store files on {}", self.me);
+				let limits = self.group_limits(group.as_deref());
+				let offer = matches!(f.msg, StashMsg::Offer { .. } | StashMsg::FilesPart { .. });
+				let refusal = if sc_stash::needs_store(&f.msg) && !may(Permission::Store) {
+					Some(format!("{from} may not store files on {}", self.me))
+				} else {
+					limits.as_ref().err().filter(|_| offer).cloned()
+				};
+				if let Some(reason) = refusal {
+					info!(from = %from, "refused a stash offer: {reason}");
 					let msg = StashMsg::Rejected { reason };
 					self.send_bg(
 						&from,
@@ -496,7 +504,7 @@ impl Node {
 					);
 				} else {
 					// Ordered, blocking writes on the stash worker; a full queue slows the links down.
-					let _ = self.stash_q.send((from, f)).await;
+					let _ = self.stash_q.send((from, f, limits.ok().flatten())).await;
 				}
 			}
 			kind::TUNNEL => {
@@ -550,17 +558,19 @@ impl Node {
 			)
 	}
 
-	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says.
-	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, mut f: JobFrame) {
+	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says. `group`: the origin's group as
+	/// this node sees it, whose limits its jobs run within.
+	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, group: Option<&str>, mut f: JobFrame) {
 		if let JobMsg::Submit(spec) = &mut f.msg {
 			spec.sandbox |= sandbox;
-			let verdict = if may_run {
-				self.executor.check(from, spec, &self.caps())
-			} else {
-				Err(format!("{from} may not run jobs on {}", self.me))
+			let limits = self.group_limits(group);
+			let verdict = match (&limits, may_run) {
+				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
+				(Err(e), true) => Err(e.clone()),
+				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),
 			};
 			match verdict {
-				Ok(()) => self.executor.deliver(from, f),
+				Ok(()) => self.executor.deliver_group(from, f, limits.ok().flatten().as_ref()),
 				Err(reason) => {
 					info!(from = %from, "refused a job: {reason}");
 					let msg = JobMsg::Rejected { reason };
@@ -581,6 +591,20 @@ impl Node {
 		// Each side ignores jobs it does not know.
 		self.executor.deliver(from, f.clone());
 		self.origin.deliver(from, f);
+	}
+
+	/// The live `[[group]]` entry of group `g` (an origin's, as this node sees it), whose limits apply to what its
+	/// nodes ask here. A group no longer in the config refuses rather than leave them unlimited.
+	fn group_limits(&self, g: Option<&str>) -> Result<Option<sc_config::GroupConfig>, String> {
+		match g {
+			None => Ok(None),
+			Some(g) => self
+				.cfg()
+				.group(g)
+				.cloned()
+				.map(Some)
+				.ok_or_else(|| format!("group {g} is no longer configured on {}", self.me)),
+		}
 	}
 
 	/// Keep a chat for the local sessions it targets and tell its sender which ones it reached. `local` are the
@@ -864,11 +888,11 @@ pub(crate) fn arrived(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
 /// Stash frames in arrival order on one blocking thread (`Stash::deliver` writes and fsyncs).
 pub(crate) fn stash_worker(
 	stash: Arc<Stash>,
-	mut rx: mpsc::Receiver<(String, StashFrame)>,
+	mut rx: mpsc::Receiver<(String, StashFrame, Option<sc_config::GroupConfig>)>,
 	inbox_seq: Arc<watch::Sender<u64>>,
 ) {
-	while let Some((from, f)) = rx.blocking_recv() {
-		stash.deliver(&from, f);
+	while let Some((from, f, group)) = rx.blocking_recv() {
+		stash.deliver_group(&from, f, group.as_ref());
 		if !stash.take_arrived().is_empty() {
 			inbox_seq.send_modify(|n| *n += 1);
 		}

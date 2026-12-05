@@ -18,7 +18,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
-use sc_config::{Config, Paths};
+use sc_config::{Config, GroupConfig, Paths};
 use sc_proto::api::{NodeStatus, StashEvent};
 use sc_proto::{
 	AttachmentRef, BLOB_CHUNK, FRAME_ROOM, FileEntry, MAX_LIST_PARTS, MsgId, StashEntry, StashFrame, StashMsg, now_ms,
@@ -55,6 +55,9 @@ const MAX_LISTS_PER_NODE: usize = 1;
 struct Record {
 	entry: StashEntry,
 	files: Vec<FileEntry>,
+	/// On the holder: the origin's group when it was stored, whose `stash_max_gb` the item counts against.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	group: Option<String>,
 }
 
 /// Both roles of one node.
@@ -117,11 +120,20 @@ enum Note {
 	Failed(String),
 }
 
+/// What an `Offer` (with all its list parts) asks to store.
+struct Offered {
+	name: String,
+	files: Vec<FileEntry>,
+	drop: bool,
+}
+
 struct Held {
 	inc: Incoming,
 	partial: PathBuf,
 	name: String,
 	drop: bool,
+	/// The origin's group when it offered the item.
+	group: Option<String>,
 }
 
 impl Stash {
@@ -257,21 +269,27 @@ impl Stash {
 	pub fn record(&self, entry: StashEntry) -> Result<()> {
 		self.upsert(Record {
 			entry: StashEntry { kept: true, ..entry },
-			files: Vec::new(),
+			..Default::default()
 		})
 	}
 
 	/// A stash frame arrived from `from` (the daemon already checked `store` where [`needs_store`] says so, and
 	/// `message` otherwise).
 	pub fn deliver(&self, from: &str, frame: StashFrame) {
+		self.deliver_group(from, frame, None);
+	}
+
+	/// [`Stash::deliver`] for an origin in `group` as this node sees it: its offers then also stay within the
+	/// group's `files_max_mb` (drops) and `stash_max_gb` (all the group's items here together).
+	pub fn deliver_group(&self, from: &str, frame: StashFrame, group: Option<&GroupConfig>) {
 		// These only ever go to a holder; routed first so an item this node holds for itself still works.
 		if matches!(frame.msg, StashMsg::Offer { .. } | StashMsg::Fetch | StashMsg::Delete) {
-			return self.hold(from, frame);
+			return self.hold(from, frame, group);
 		}
 		let mut ws = lock(&self.waiters);
 		let Some(w) = ws.get_mut(&frame.item).filter(|w| w.holder == from) else {
 			drop(ws);
-			return self.hold(from, frame);
+			return self.hold(from, frame, group);
 		};
 		let note = |n| {
 			let _ = w.notes.send(n);
@@ -305,7 +323,7 @@ impl Stash {
 
 	/// MB held here for others now (for `NodeInfo.stash_used_mb`).
 	pub fn used_mb(&self) -> u64 {
-		self.held_bytes().div_ceil(MB)
+		self.held_bytes(|_| true).div_ceil(MB)
 	}
 
 	// ---- origin ----
@@ -348,6 +366,7 @@ impl Stash {
 				..Default::default()
 			},
 			files,
+			group: None,
 		};
 		self.upsert(rec.clone())?;
 		let _ = events
@@ -682,7 +701,7 @@ impl Stash {
 
 	// ---- holder ----
 
-	fn hold(&self, from: &str, frame: StashFrame) {
+	fn hold(&self, from: &str, frame: StashFrame, group: Option<&GroupConfig>) {
 		let item = frame.item;
 		let refused = |e: anyhow::Error| {
 			vec![StashMsg::Rejected {
@@ -700,11 +719,18 @@ impl Stash {
 				Ok(()) => return,
 				Err(e) => refused(e),
 			},
-			StashMsg::Offer { name, files, drop, .. } => {
-				self.offer(from, item, name, files, drop).unwrap_or_else(refused)
-			}
+			StashMsg::Offer { name, files, drop, .. } => self
+				.offer(from, item, Offered { name, files, drop }, group)
+				.unwrap_or_else(refused),
 			StashMsg::FilesPart { files } => match self.list_part(from, item, files) {
-				Some(l) => self.offer(from, item, l.name, l.files, l.drop).unwrap_or_else(refused),
+				Some(l) => {
+					let o = Offered {
+						name: l.name,
+						files: l.files,
+						drop: l.drop,
+					};
+					self.offer(from, item, o, group).unwrap_or_else(refused)
+				}
 				None => return,
 			},
 			StashMsg::Blob { path, offset, data, .. } => match self.receive(from, item, &path, offset, &data) {
@@ -787,7 +813,9 @@ impl Stash {
 		lists.remove(&key)
 	}
 
-	fn offer(&self, from: &str, item: MsgId, name: String, files: Vec<FileEntry>, drop: bool) -> Result<Vec<StashMsg>> {
+	/// Check an offer against every limit here (`group`'s too) and reserve its room; the answers to send.
+	fn offer(&self, from: &str, item: MsgId, o: Offered, group: Option<&GroupConfig>) -> Result<Vec<StashMsg>> {
+		let Offered { name, files, drop } = o;
 		let st = &self.cfg.stash;
 		if st.max_gb == 0 && !drop {
 			bail!("{} does not hold files for other nodes", self.cfg.name)
@@ -813,6 +841,17 @@ impl Stash {
 				self.cfg.name
 			)
 		}
+		if let Some(g) = group.filter(|g| drop && g.files_max_mb > 0)
+			&& total > g.files_max_mb.saturating_mul(MB)
+		{
+			bail!(
+				"{} MB is over the {} MB limit for files group {} sends to {} (its files_max_mb)",
+				total.div_ceil(MB),
+				g.files_max_mb,
+				g.name,
+				self.cfg.name
+			)
+		}
 		let mut held = lock(&self.held);
 		held.retain(|_, h| {
 			let live = h.inc.last.elapsed() < STALE;
@@ -830,8 +869,28 @@ impl Stash {
 			bail!("item {item} exists")
 		}
 		let reserved = held.values().filter(|h| !h.drop).map(|h| h.inc.total).sum::<u64>();
-		if !drop && self.held_bytes().saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB) {
+		if !drop
+			&& self.held_bytes(|_| true).saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB)
+		{
 			bail!("no room: {} holds at most {} GB for others", self.cfg.name, st.max_gb)
+		}
+		// Counted by the group each item was stored for, so names a group introduces later cannot dodge it.
+		if let Some(g) = group.filter(|g| !drop && g.stash_max_gb > 0) {
+			let mine = |x: Option<&String>| x == Some(&g.name);
+			let reserved = held
+				.values()
+				.filter(|h| !h.drop && mine(h.group.as_ref()))
+				.map(|h| h.inc.total)
+				.sum::<u64>();
+			let used = self.held_bytes(|r| mine(r.group.as_ref()));
+			if used.saturating_add(reserved).saturating_add(total) > g.stash_max_gb.saturating_mul(GB) {
+				bail!(
+					"no room: {} holds at most {} GB for group {} (its stash_max_gb)",
+					self.cfg.name,
+					g.stash_max_gb,
+					g.name
+				)
+			}
 		}
 		os::private_dirs(fs::DirBuilder::new().recursive(true)).create(base.join(from))?;
 		// Offers still arriving have room promised already, drops included.
@@ -860,6 +919,7 @@ impl Stash {
 			partial,
 			name,
 			drop,
+			group: group.map(|g| g.name.clone()),
 		};
 		if h.inc.left == 0 {
 			std::mem::drop(held);
@@ -923,6 +983,7 @@ impl Stash {
 			f.write_all(&serde_json::to_vec(&Record {
 				entry,
 				files: h.inc.files.clone(),
+				group: h.group.clone(),
 			})?)?;
 			f.sync_all()?;
 			// Windows renames no folder with a file open inside.
@@ -979,13 +1040,14 @@ impl Stash {
 		self.dir.join(origin).join(item.to_string())
 	}
 
-	/// Bytes in every held item, read from disk because sc-jobs adds kept results here too.
-	fn held_bytes(&self) -> u64 {
+	/// Bytes in the held items whose record passes `keep`, read from disk because sc-jobs adds kept results here too.
+	fn held_bytes(&self, keep: impl Fn(&Record) -> bool) -> u64 {
 		let mut sum = 0u64;
 		for origin in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
 			for item in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
 				if let Ok(b) = fs::read(item.path().join("meta.json"))
 					&& let Ok(r) = serde_json::from_slice::<Record>(&b)
+					&& keep(&r)
 				{
 					sum = r
 						.files
@@ -2170,6 +2232,7 @@ mod tests {
 			serde_json::to_vec(&Record {
 				entry: entry.clone(),
 				files,
+				group: None,
 			})
 			.unwrap(),
 		)
@@ -2224,6 +2287,7 @@ mod tests {
 			serde_json::to_vec(&Record {
 				entry: entry.clone(),
 				files,
+				group: None,
 			})
 			.unwrap(),
 		)
@@ -2368,6 +2432,148 @@ mod tests {
 		assert!(
 			matches!(&m, StashMsg::Rejected { reason } if reason.contains("free disk")),
 			"{m:?}"
+		);
+	}
+
+	fn team(files_max_mb: u64, stash_max_gb: u64) -> GroupConfig {
+		GroupConfig {
+			name: "team".into(),
+			files_max_mb,
+			stash_max_gb,
+			..Default::default()
+		}
+	}
+
+	/// Holder "b" alone (`files.max_mb` 10, `stash.max_gb` 10), with its answers collected.
+	fn lone() -> (Stash, mpsc::Receiver<(String, StashFrame)>, tempfile::TempDir) {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, rx) = mpsc::channel(16);
+		let mut c = Config {
+			name: "b".into(),
+			..Default::default()
+		};
+		(c.files.max_mb, c.stash.max_gb, c.stash.min_free_gb) = (10, 10, 0);
+		(Stash::new(Arc::new(c), Paths::from_home(home.path()), tx), rx, home)
+	}
+
+	/// An offer of one file of `size` bytes (empty files with their real hash).
+	fn offer_of(size: u64, drop: bool) -> StashFrame {
+		let hash = if size == 0 {
+			Sha256::digest(b"").to_vec()
+		} else {
+			vec![0; 32]
+		};
+		let files = vec![FileEntry {
+			path: "f".into(),
+			hash,
+			size,
+			..Default::default()
+		}];
+		StashFrame {
+			item: MsgId::random(),
+			seq: 0,
+			msg: StashMsg::Offer {
+				name: "x".into(),
+				total: size,
+				files,
+				drop,
+				parts: 0,
+			},
+		}
+	}
+
+	async fn reply(rx: &mut mpsc::Receiver<(String, StashFrame)>) -> StashMsg {
+		tokio::time::timeout(Duration::from_secs(10), rx.recv())
+			.await
+			.unwrap()
+			.unwrap()
+			.1
+			.msg
+	}
+
+	fn rejected(m: &StashMsg, with: &[&str]) -> bool {
+		matches!(m, StashMsg::Rejected { reason } if with.iter().all(|w| reason.contains(w)))
+	}
+
+	#[tokio::test]
+	async fn a_groups_files_max_mb_lowers_the_drop_limit_for_its_nodes_only() {
+		let (b, mut rx, _home) = lone();
+		b.deliver_group("a", offer_of(2 * MB, true), Some(&team(1, 0)));
+		let m = reply(&mut rx).await;
+		assert!(rejected(&m, &["group team", "files_max_mb"]), "{m:?}");
+		b.deliver("c", offer_of(2 * MB, true));
+		let m = reply(&mut rx).await;
+		assert!(
+			matches!(m, StashMsg::Accepted),
+			"outside the group files.max_mb decides: {m:?}"
+		);
+		b.deliver_group("a", offer_of(2 * MB, true), Some(&team(0, 0)));
+		assert!(
+			matches!(reply(&mut rx).await, StashMsg::Accepted),
+			"0: the node's own limit"
+		);
+		b.deliver_group("a", offer_of(20 * MB, true), Some(&team(100, 0)));
+		let m = reply(&mut rx).await;
+		assert!(rejected(&m, &["over the 10 MB limit"]), "never raised: {m:?}");
+	}
+
+	#[tokio::test]
+	async fn a_groups_stash_max_gb_caps_what_all_its_nodes_hold_together() {
+		let (b, mut rx, _home) = lone();
+		let g = team(0, 1);
+		b.deliver_group("a", offer_of(600 * MB, false), Some(&g));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Accepted));
+		// Another member: what the first offer promised counts.
+		b.deliver_group("c", offer_of(600 * MB, false), Some(&g));
+		let m = reply(&mut rx).await;
+		assert!(rejected(&m, &["group team", "stash_max_gb"]), "{m:?}");
+		b.deliver("d", offer_of(600 * MB, false));
+		let m = reply(&mut rx).await;
+		assert!(
+			matches!(m, StashMsg::Accepted),
+			"outside the group stash.max_gb decides: {m:?}"
+		);
+		b.deliver_group("a", offer_of(600 * MB, false), Some(&team(0, 0)));
+		assert!(
+			matches!(reply(&mut rx).await, StashMsg::Accepted),
+			"0: the node's own limit"
+		);
+
+		// Stored items count by the group they were stored for, whoever holds them.
+		let (b, mut rx, _home) = lone();
+		b.deliver_group("a", offer_of(0, false), Some(&g));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Accepted));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Stored { ok: true, .. }));
+		let stored = fs::read_dir(b.dir.join("a")).unwrap().next().unwrap().unwrap().path();
+		let r: Record = serde_json::from_slice(&fs::read(stored.join("meta.json")).unwrap()).unwrap();
+		assert_eq!(r.group.as_deref(), Some("team"));
+		let held = |origin: &str, group: Option<&str>, size: u64| {
+			let d = b.dir.join(origin).join(MsgId::random().to_string());
+			fs::create_dir_all(&d).unwrap();
+			let rec = Record {
+				files: vec![FileEntry {
+					path: "f".into(),
+					size,
+					..Default::default()
+				}],
+				group: group.map(String::from),
+				..Default::default()
+			};
+			fs::write(d.join("meta.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+		};
+		held("gone", Some("team"), 900 * MB);
+		held("e", None, 5 * GB);
+		b.deliver_group("fresh", offer_of(200 * MB, false), Some(&g));
+		let m = reply(&mut rx).await;
+		assert!(
+			rejected(&m, &["stash_max_gb"]),
+			"a name the group never used counts too: {m:?}"
+		);
+		b.deliver_group("fresh", offer_of(100 * MB, false), Some(&g));
+		let m = reply(&mut rx).await;
+		assert!(
+			matches!(m, StashMsg::Accepted),
+			"items outside the group are not counted: {m:?}"
 		);
 	}
 

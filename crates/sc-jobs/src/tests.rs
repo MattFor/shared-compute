@@ -6,13 +6,13 @@
 use crate::place::declared;
 use crate::{Executor, Origin, workspace_key};
 use base64::Engine;
-use sc_config::{CapabilityConfig, Config, JobsConfig, Paths, PeerConfig, RunnerConfig};
+use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
 use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, Stream, now_ms};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -70,6 +70,8 @@ struct Net {
 	exec: Arc<Executor>,
 	beta_sees_alpha: Arc<AtomicBool>,
 	nodes: Vec<NodeStatus>,
+	/// alpha's group as beta sees it, for each `Submit` from now on.
+	group: Arc<Mutex<Option<GroupConfig>>>,
 }
 
 fn net(alpha: Config, beta: Config) -> Net {
@@ -103,11 +105,14 @@ fn net_at(home: tempfile::TempDir, alpha: Config, beta: Config, alpha_reach: cra
 	));
 	let origin = Arc::new(Origin::new(Arc::new(alpha), ap, atx, alpha_reach));
 	let (e2, o2) = (exec.clone(), origin.clone());
+	let group: Arc<Mutex<Option<GroupConfig>>> = Arc::default();
+	let g2 = group.clone();
 	tokio::spawn(async move {
 		while let Some((to, f)) = arx.recv().await {
 			assert_eq!(to, "beta");
 			assert!(fits_a_frame(&f), "an oversized frame");
-			e2.deliver("alpha", f);
+			let g = g2.lock().unwrap().clone();
+			e2.deliver_group("alpha", f, g.as_ref());
 		}
 	});
 	tokio::spawn(async move {
@@ -125,6 +130,7 @@ fn net_at(home: tempfile::TempDir, alpha: Config, beta: Config, alpha_reach: cra
 		exec,
 		beta_sees_alpha: sees,
 		nodes,
+		group,
 	}
 }
 
@@ -159,6 +165,11 @@ impl Net {
 			.await
 			.expect("job hung");
 		(h.await.unwrap(), evs)
+	}
+
+	/// alpha's group, as beta sees it, for the jobs started from now on (`None`: outside groups).
+	fn set_group(&self, g: Option<GroupConfig>) {
+		*self.group.lock().unwrap() = g;
 	}
 
 	fn ws(&self) -> PathBuf {
@@ -733,6 +744,89 @@ async fn queue_and_no_free_slot() {
 	first.await.unwrap().unwrap();
 }
 
+fn team(f: impl FnOnce(&mut GroupConfig)) -> GroupConfig {
+	let mut g = GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	};
+	f(&mut g);
+	g
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
+	let n = net(cfg("alpha", 0), cfg("beta", 3));
+	let g = team(|g| g.max_jobs = 1);
+	n.set_group(Some(g.clone()));
+	let (first, _rx) = n.start(n.req("sleep 3"));
+	eventually("the group's first job to run", || {
+		n.exec.running().iter().any(|j| j.state == "running")
+	})
+	.await;
+	let s = spec(vec![]);
+	let err = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err();
+	assert!(err.contains("group team") && err.contains("max_jobs"), "{err}");
+	assert!(
+		n.exec.check("alpha", &s, &[]).is_ok(),
+		"outside the group only the node's slots count"
+	);
+	let queues = JobSpec { queue_s: Some(5), ..s };
+	assert!(n.exec.check_group("alpha", &queues, &[], Some(&g)).is_ok());
+	let (r, _) = n.run(n.req("echo refused")).await;
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(err.contains("group team already runs its limit of 1 jobs"), "{err}");
+	n.set_group(None);
+	let (r, evs) = n.run(n.req("echo outside")).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "outside\n");
+	n.set_group(Some(g));
+	let mut queued = n.req("echo queued");
+	queued.queue_s = Some(20);
+	let (r, evs) = n.run(queued).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "queued\n");
+	first.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_groups_max_runtime_cuts_only_its_own_jobs_short() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	n.set_group(Some(team(|g| g.max_runtime_s = 1)));
+	let mut req = n.req("sleep 2");
+	req.timeout_s = Some(60);
+	let (r, _) = n.run(req.clone()).await;
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(
+		err.contains("timed out after 1 s"),
+		"the job's own timeout_s is clamped: {err}"
+	);
+	n.set_group(None);
+	n.run(req).await.0.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_groups_cpus_per_job_only_lowers_the_nodes() {
+	if crate::run::ncpus() < 2 {
+		return eprintln!("skipped: one CPU");
+	}
+	let mut beta = cfg("beta", 2);
+	beta.jobs.cpus_per_job = 2;
+	let n = net(cfg("alpha", 0), beta);
+	let jobs = async |g: Option<GroupConfig>| {
+		n.set_group(g);
+		let (r, evs) = n.run(n.req("echo $CARGO_BUILD_JOBS")).await;
+		r.unwrap();
+		output(&evs, Stream::Stdout)
+	};
+	assert_eq!(jobs(None).await, "2\n");
+	assert_eq!(jobs(Some(team(|g| g.cpus_per_job = 1))).await, "1\n");
+	assert_eq!(jobs(Some(team(|g| g.cpus_per_job = 8))).await, "2\n", "never raised");
+	assert_eq!(jobs(Some(team(|_| ()))).await, "2\n", "0: the node's own");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_capability_runs_one_job_at_a_time() {
@@ -838,16 +932,19 @@ async fn keep_remote_stashes_on_the_executor() {
 	req.cwd = dl.to_string_lossy().into();
 	req.no_inputs = true;
 	req.keep_remote = true;
-	let (r, evs) = n.run(req).await;
+	let (r, evs) = n.run(req.clone()).await;
 	r.unwrap();
-	let job = evs
-		.iter()
-		.find_map(|e| match e {
-			JobEvent::Placed { job, .. } => Some(*job),
-			_ => None,
-		})
-		.unwrap();
-	let entry = n.origin.take_kept(job).expect("kept entry");
+	let kept = |evs: &[JobEvent]| {
+		let job = evs
+			.iter()
+			.find_map(|e| match e {
+				JobEvent::Placed { job, .. } => Some(*job),
+				_ => None,
+			})
+			.unwrap();
+		n.origin.take_kept(job).expect("kept entry")
+	};
+	let entry = kept(&evs);
 	assert_eq!(
 		(entry.holder.as_str(), entry.files, entry.size, entry.name.as_str()),
 		("beta", 1, 5, "out.bin")
@@ -863,6 +960,15 @@ async fn keep_remote_stashes_on_the_executor() {
 	let meta: serde_json::Value = serde_json::from_str(&read(&item, "meta.json")).unwrap();
 	assert_eq!(meta["entry"]["id"], entry.id.as_str());
 	assert_eq!(meta["files"][0]["path"], "out.bin");
+	assert!(meta.get("group").is_none());
+	// A group member's kept results count against the group's stash_max_gb.
+	n.set_group(Some(team(|_| ())));
+	let (r, evs) = n.run(req).await;
+	r.unwrap();
+	let id = kept(&evs).id;
+	let meta: serde_json::Value =
+		serde_json::from_str(&read(&n.beta.stash_dir().join("alpha").join(&id), "meta.json")).unwrap();
+	assert_eq!(meta["group"], "team");
 	assert_eq!(
 		fs::read_dir(n.beta.workspaces().join("alpha")).unwrap().count(),
 		0,

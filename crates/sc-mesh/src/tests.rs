@@ -1120,6 +1120,11 @@ async fn an_introduced_member_of_a_sandboxed_group_has_its_traffic_flagged() {
 		d.sandbox,
 		"an introduced member's jobs run sandboxed, as its group's peers' do"
 	);
+	assert_eq!(
+		d.group.as_deref(),
+		Some("team"),
+		"and within its introducer's group's limits"
+	);
 }
 
 fn vouch(ids: &[&Arc<Identity>]) -> NodeInfo {
@@ -1949,6 +1954,6 @@ async fn a_peer_marked_sandbox_has_its_traffic_flagged() {
 				break d;
 			}
 		};
-		assert_eq!((d.from, d.sandbox), (from.name(), want));
+		assert_eq!((d.from, d.sandbox, d.group), (from.name(), want, None));
 	}
 }
