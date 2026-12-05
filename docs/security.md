@@ -271,9 +271,15 @@ What it still sees: this node's name, key, capabilities, load, hostname and kind
 name), and this node's own chat broadcasts: by design, `send all` from this node reaches every group it is in as
 well as its own mesh, so address the owner's machines by name when a group must not read along. Leave a group
 (`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
-received files as for any revoked node.
+received files as for any revoked node. `group kick NAME PEER` drops one peer the same way; a node it introduced stays
+only while another member still lists it, and `group kick` names that member.
 
 The listener:
+
+- Nothing listens by default. `invite --listen` opens a port only when the person asks, says which, and keeps it in
+  `[listen] tcp`: it stays open after the invite ends, and across restarts, until removed there. It takes mesh links
+  as well as joins, so anyone who can reach it can try the handshake below. Bind a LAN or private-network address,
+  never a public one.
 
 - In a Noise `XXpsk3` handshake the responder sends its name and key before the dialer has proven anything, so anyone
   who can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
@@ -283,10 +289,15 @@ The listener:
   10 s to finish the handshake (or, for a join, to prove the code). An IPv6 source counts by its /64, which one host
   can fill with addresses.
 - Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
-  code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default), runs one exchange at a
-  time, closes after its first joiner or after three failed attempts (a wrong code, or an exchange that stops before
-  proving the code, so nobody can hold the invite by starting exchanges and going quiet), and with a wrong code
-  neither side sends anything about itself. Read the code out loud or show it; do not post it where strangers read.
+  code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default) and closes after its
+  last use (`--uses`, 1 by default, at most 32) or after three failed attempts in all (a wrong code, or an exchange
+  that stops before proving the code, so nobody can hold the invite by starting exchanges and going quiet). It runs
+  one exchange at a time: other joiners wait their turn within the 30 s a join may take, each holding one of the
+  pending slots above, so parallel guesses never get more than three answers. With a wrong code neither side sends
+  anything about itself. A code for several machines works for anyone who has it until its last use: read it out
+  loud or show it, do not post it where strangers read, and end `invite` (Ctrl-C) once everyone joined.
+- A machine that joins again (already a peer of that group, same name and key) changes nothing on either side and
+  takes no use: a join never rewrites rights the owner narrowed, nor a peer's dial address.
 - A joiner's name must be new to the inviter's mesh (config peers and introduced nodes alike), and its key unknown
   under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter

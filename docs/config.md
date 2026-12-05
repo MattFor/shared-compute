@@ -165,7 +165,9 @@ arrived and was refused, it was not lost).
 ## `[listen]`
 
 TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
-start: restart the daemon after changing them.
+start: restart the daemon after changing them. `shared-compute invite --listen [ADDR]` binds one more at once
+(`0.0.0.0:7810` when ADDR is left out and nothing listens yet) and adds it to `tcp` as bound. To close a listener,
+remove it from `tcp` and restart the daemon.
 
 | key                     | type            | default | meaning                                                                                                                                        |
 |-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -186,18 +188,32 @@ Open invites are advertised on the local network while they last, whatever `mdns
 A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
 other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
 
-| key              | type                                | default                    | meaning                                                                                       |
-|------------------|-------------------------------------|----------------------------|-----------------------------------------------------------------------------------------------|
-| `name`           | string                              | required                   | Group name, lowercase kebab-case.                                                             |
-| `allow`          | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                   |
-| `send`           | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                         |
-| `sandbox`        | boolean                             | `true`                     | Jobs from its peers run in the sandboxed job runner (see `[sandbox]`), whatever they ask for. |
-| `share_sessions` | boolean                             | `false`                    | Its peers see this node's agent sessions.                                                     |
+| key                | type                                | default                    | meaning                                                                                                        |
+|--------------------|-------------------------------------|----------------------------|----------------------------------------------------------------------------------------------------------------|
+| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                              |
+| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                    |
+| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                          |
+| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                |
+| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                    |
+| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here, narrowed to `allow`. Unset: `policy.introduced_allow`.         |
+| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce, narrowed to `send`. Unset: `policy.introduced_send`. |
+| `max_jobs`         | integer                             | `0`                        | Jobs of its members at once here. 0: only `jobs.max_jobs` limits them.                                         |
+| `cpus_per_job`     | integer                             | `0`                        | CPUs for each job of a member. 0: `jobs.cpus_per_job`; it only ever lowers it.                                 |
+| `max_runtime_s`    | integer                             | `0`                        | Seconds each job of a member may run. 0: `jobs.max_runtime_s`; it only ever lowers it.                         |
+| `files_max_mb`     | integer                             | `0`                        | Megabytes per file drop from a member. 0: `files.max_mb`; it only ever lowers it.                              |
+| `stash_max_gb`     | integer                             | `0`                        | Gigabytes its members may stash here together. 0: only `stash.max_gb` limits them.                             |
 
-`invite` and `join` make a group with these defaults when the config has none of that name (`join` joins an existing
-group only when named with `--group`; otherwise it makes a new one named after the inviter). To give a group more
-(`allow = ["message", "introduce", "jobs"]`, `send = ["jobs"]`), edit it and restart the daemon
-(`shared-compute daemon --stop`); its peers follow unless their own `allow` or `send` narrows them.
+Its members are its peers and the nodes they introduce. `invite` and `join` make a group with these defaults when the
+config has none of that name (`join` joins an existing group only when named with `--group`, or when the inviter is in
+it already; otherwise it makes a new one named after the inviter).
+
+`shared-compute group create NAME [OPTIONS]` adds one; `group set NAME [OPTIONS]` changes only the keys it names. Each
+key above is an option: `--allow`, `--send`, `--sandbox true|false`, `--share-sessions true|false`,
+`--introduced-allow`, `--introduced-send`, `--max-jobs`, `--cpus-per-job`, `--max-runtime` (seconds),
+`--files-max-mb`, `--stash-max-gb`. Lists are comma-separated, `none` for an empty one; `default` unsets an
+`introduced_*` key, and 0 unsets a limit. Both edit `config.toml` in place (comments stay) and reload the daemon: no
+restart is needed. Its peers follow the group's `allow` and `send` unless their own lists narrow them; `group set`
+names each peer that keeps narrower rights.
 
 ## `[[peer]]`
 

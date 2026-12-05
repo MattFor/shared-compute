@@ -50,26 +50,44 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 
 ## Working with a team
 
-Other people's machines (a hackathon, a study group) join a group of their own: they see only that group and the
-machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed. On a machine
-with a TCP listener (`[listen] tcp = ["0.0.0.0:7810"]` in its config, on a local or private network):
+Other people's machines (a hackathon, a study group) join a group of their own. They see only that group and the
+machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed.
+
+A hackathon in five commands: `desktop` invites the laptops `alice` and `bob` on the same network.
 
 ```sh
-shared-compute invite --group hack           # prints a code such as 7-crystal-orbit and waits (10 minutes)
+shared-compute init                          # desktop: identity and config
+shared-compute invite --listen --uses 2      # desktop: opens 0.0.0.0:7810, prints a code such as 7-crystal-orbit
+shared-compute join 7-crystal-orbit          # alice: sets the machine up and joins
+shared-compute join 7-crystal-orbit          # bob: the same code, its second use
+shared-compute group show team               # desktop: alice and bob, online and linked
 ```
 
-On the other machine, set up or not:
+- `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
+  works from another network too). It reports each machine that joins and the uses left. It closes after its last
+  use, its time (`--ttl`, 10 minutes), three failed attempts, or Ctrl-C.
+- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`. Without it, `invite` on a machine
+  with no listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the
+  daemon.
+- Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
+  (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
+  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with `--name`.
+  Joining again from the same machine changes nothing and takes no use.
+- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
+  `[discovery] mdns = true` they link directly on the same network.
+
+A new group may send messages and introduce its members to each other, nothing more. `group set` changes only the keys
+it names:
 
 ```sh
-shared-compute join 7-crystal-orbit          # finds the inviter on the local network; or add --at HOST:7810
+shared-compute group set team --allow message,introduce,jobs --max-jobs 2
 ```
 
-Both sides check the code without sending it (SPAKE2), then add each other as peers in a group: the inviter in
-`hack`, the joiner in a new group named after the inviter, or in the group it names with `join --group NAME` (the only
-way into a group it already has). A new group may send messages and introduce its members to each other; give it more
-in its `[[group]]` table (`jobs`, `send`). A name already taken in the inviter's mesh is refused: join again with
-`--name`. `shared-compute group ls` shows groups, `group leave NAME` removes one with its peers and keys. `[discovery] mdns = true` also lets known peers on the
-same network link directly instead of over ssh.
+It says in one line what members can now do here, and names each peer that keeps narrower rights of its own. For
+`alice` and `bob` to run jobs on each other, each adds `jobs` to `--allow` and `--introduced-allow` of its own group
+for `desktop`. `group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
+and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
+it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
 
 ## Messaging between agents
 
