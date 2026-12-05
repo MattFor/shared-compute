@@ -495,7 +495,7 @@ impl Shared {
 				}
 			};
 			match msg {
-				JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(reason)),
+				JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(said(&reason))),
 				JobMsg::Accepted { .. } => {
 					accepted = true;
 					self.update(ctx.job, |e| e.summary.state = "syncing".into());
@@ -629,7 +629,7 @@ impl Shared {
 					lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 					return Ok(Outcome::Done);
 				}
-				JobMsg::Error { reason } => bail!("{node}: {reason}"),
+				JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
 				other => tracing::debug!("ignoring {other:?} from {node}"),
 			}
 		}
@@ -778,6 +778,11 @@ fn local_at(root: &Path, rel: &str) -> Result<Option<fs::Metadata>, String> {
 		}
 	}
 	Ok(fs::symlink_metadata(p.join(last)).ok())
+}
+
+/// An executor's reason as it may be shown here: no control characters (no terminal escapes), at most 500.
+fn said(reason: &str) -> String {
+	reason.chars().filter(|c| !c.is_control()).take(500).collect()
 }
 
 /// The record of a job's kept results, from the executor's `Kept` answer. Only the item's id and its size come from

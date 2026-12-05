@@ -773,6 +773,23 @@ async fn origin_records_kept_results_only_when_asked_and_on_its_own_terms() {
 	}
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executors_reason_reaches_the_person_without_terminal_escapes() {
+	let home = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(home.path(), |_| {
+		vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Error {
+				reason: format!("\x1b]0;owned\x07boom\n{}", "x".repeat(2000)),
+			},
+		]
+	});
+	let (r, _, _) = run_scripted(&origin, &root, RunRequest::default()).await;
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(!err.chars().any(char::is_control), "{err:?}");
+	assert!(err.starts_with("beta: ]0;ownedboomxxx") && err.len() < 600, "{err}");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_returned_link_never_replaces_a_file_changed_during_the_job() {
