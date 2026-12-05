@@ -1684,7 +1684,8 @@ fn mcp_every_tool_through_tools_call() {
 		("curl", vec!["a.iso".to_string()])
 	);
 	assert_eq!(runs[4].cwd, real(&dl));
-	assert_eq!(runs[5].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
+	assert_eq!(runs[5].shell.as_deref(), Some(r#"cp -a -- "$SC_PULL_PATH" ./"#));
+	assert_eq!(runs[5].env["SC_PULL_PATH"], "/srv/data");
 	assert_eq!(
 		(runs[5].on.as_deref(), runs[5].cwd.clone()),
 		(Some("server"), real(&p.join("pl")))
