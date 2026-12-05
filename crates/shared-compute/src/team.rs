@@ -442,13 +442,14 @@ async fn after_kick(paths: &Paths, group: &str, peer: &str) {
 			m.introduced_by.as_deref().unwrap_or("another member"),
 			m.introduced_by.as_deref().unwrap_or("that member"),
 		);
-	} else {
-		eprintln!("its link is closed");
 	}
-	if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await
-		&& s.invites > 0
-	{
-		eprintln!("an invite is still open here: with its code {peer} could join again until it closes");
+	if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await {
+		if s.links.iter().any(|l| l.peer == peer) {
+			eprintln!("its link is closing");
+		}
+		if s.invites > 0 {
+			eprintln!("an invite is still open here: with its code {peer} could join again until it closes");
+		}
 	}
 }
 
@@ -516,6 +517,12 @@ pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_
 				"  shared-compute join {code}   (finds this node on the local network)"
 			)];
 			lines.extend(listen.iter().map(|a| format!("  shared-compute join {code} --at {a}")));
+			if listen.is_empty() {
+				lines.push(format!(
+					"  shared-compute join {code} --at HOST:PORT   (HOST: an address of this machine the joiner can \
+					 reach; PORT: see `shared-compute status`)"
+				));
+			}
 			eprintln!(
 				"invite into group {group} for {machines}, open {}; on each machine joining, run one of:\n{}\nwaiting \
 				 (Ctrl-C closes the invite)...",

@@ -849,7 +849,7 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 		ApiRequest::Invite { uses: 1, .. } => vec![
 			ApiResponse::Invited {
 				code: "3-amber-delta".into(),
-				listen: vec!["127.0.0.1:7810".into()],
+				listen: vec![],
 			},
 			ApiResponse::Error {
 				message: "the invite expired".into(),
@@ -863,10 +863,11 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 	});
 	let o = sc(f.path(), &["invite"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
+	let err = text(&o.stderr);
+	assert!(err.contains("shared-compute: the invite expired"), "{err}");
 	assert!(
-		text(&o.stderr).contains("shared-compute: the invite expired"),
-		"{}",
-		text(&o.stderr)
+		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
+		"{err}"
 	);
 	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
@@ -972,6 +973,10 @@ fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
 		}],
 		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
 			invites: 1,
+			links: vec![sc_proto::api::LinkStatus {
+				peer: "c".into(),
+				..Default::default()
+			}],
 			..Default::default()
 		})],
 		_ => vec![ApiResponse::Error {
@@ -1049,7 +1054,7 @@ fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
 	let err = text(&o.stderr);
 	assert!(o.status.success(), "{err}");
 	assert!(err.contains("c removed from group hack"), "{err}");
-	assert!(err.contains("its link is closed"), "{err}");
+	assert!(err.contains("its link is closing"), "{err}");
 	assert!(err.contains("with its code c could join again"), "{err}");
 	assert!(!std::fs::read_to_string(&file).unwrap().contains("name = \"c\""));
 	let o = sc(f.path(), &["group", "kick", "hack", "d"], "", &[]);
@@ -1075,7 +1080,7 @@ fn kick_says_when_another_member_still_introduces_the_peer() {
 		err.contains("b is still a member through an introduction by c: kick c too"),
 		"{err}"
 	);
-	assert!(!err.contains("could join again"), "{err}");
+	assert!(!err.contains("could join again") && !err.contains("its link"), "{err}");
 }
 
 #[test]

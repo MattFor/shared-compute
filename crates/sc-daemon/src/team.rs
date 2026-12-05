@@ -578,7 +578,7 @@ fn until_shutdown(node: &Node, task: impl std::future::Future<Output = ()> + Sen
 }
 
 /// Where a joiner can reach the listeners at `bound`: an unspecified host becomes each of this machine's addresses of
-/// its family (private IPv4 first; never loopback or link-local), with the bound port.
+/// its family (private IPv4 first; never loopback or link-local), with the bound port, and nothing when it has none.
 pub(crate) fn reachable_at(bound: &[SocketAddr]) -> Vec<String> {
 	let own: Vec<IpAddr> = if_addrs::get_if_addrs()
 		.map(|v| v.into_iter().map(|i| i.ip()).collect())
@@ -602,9 +602,6 @@ fn expand(bound: &[SocketAddr], own: &[IpAddr]) -> Vec<String> {
 			vec![a.ip()]
 		};
 		ips.sort_by_key(|ip| (!matches!(ip, IpAddr::V4(v4) if v4.is_private()), *ip));
-		if ips.is_empty() {
-			ips.push(a.ip());
-		}
 		for ip in ips {
 			let s = SocketAddr::new(ip, a.port()).to_string();
 			if !out.contains(&s) {
@@ -799,11 +796,19 @@ async fn joiner_out(
 		.ok()
 		.filter(|k| !k.is_legacy())
 		.context("the inviter sent a malformed or protocol 2 key (update shared-compute there)")?;
-	// Never the inviter's choice: an existing group only when named here, so unrelated teams never merge.
+	// Never the inviter's choice: an existing group only when named here, or when the inviter is in it already with
+	// this key (a repeated join, which changes nothing), so unrelated teams never merge.
 	let group = match mine.group {
 		Some(g) => g.to_string(),
-		None if is_name(&theirs.name) => fresh_group(cfg, &theirs.name),
-		None => String::new(),
+		None => match cfg
+			.peer(&theirs.name)
+			.filter(|p| p.key == key)
+			.and_then(|p| p.group.clone())
+		{
+			Some(g) => g,
+			None if is_name(&theirs.name) => fresh_group(cfg, &theirs.name),
+			None => String::new(),
+		},
 	};
 	if let Some(reason) = clash(cfg, mine.known, &theirs.name, &key, &group) {
 		let reason = format!("the inviter: {reason}");
@@ -913,10 +918,9 @@ mod tests {
 			["127.0.0.1:4000", "192.168.1.20:7810"],
 			"a bound host is itself"
 		);
-		assert_eq!(
-			expand(&[sa("0.0.0.0:7810")], &[ip("127.0.0.1")]),
-			["0.0.0.0:7810"],
-			"nothing better known"
+		assert!(
+			expand(&[sa("0.0.0.0:7810")], &[ip("127.0.0.1")]).is_empty(),
+			"never 0.0.0.0, even with nothing better"
 		);
 	}
 

@@ -969,6 +969,47 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_wrong_codes_wait_their_turn_and_still_close_the_invite_at_three() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite_for(&a, "team", 5).await;
+	let bad = wrong(&code);
+	// Five guesses at once: the listener admits four from one address, they take turns, and three failures close it.
+	let (r1, r2, r3, r4, r5) = tokio::join!(
+		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+	);
+	let errors: Vec<String> = [r1, r2, r3, r4, r5]
+		.into_iter()
+		.map(|r| r.err().map_or_else(|| "joined".into(), |e| format!("{e:#}")))
+		.collect();
+	// Only three got a SPAKE2 answer to guess against; the others found the invite closed, or the listener full.
+	let answered = errors.iter().filter(|e| e.contains("the code is wrong")).count();
+	assert_eq!(answered, 3, "{errors:?}");
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	let end = tokio::time::timeout(WAIT, waiting.next()).await.unwrap().unwrap();
+	assert!(end.is_none(), "{end:?}");
+	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert!(format!("{err:#}").contains("no open invite"), "{err:#}");
+	assert!(Config::load(&a.paths).unwrap().peers.is_empty() && Config::load(&b.paths).unwrap().peers.is_empty());
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one() {
 	use Permission::Message;
 	let (a, b, c, d) = (Home::new("a"), Home::new("b"), Home::new("c"), Home::new("d"));
@@ -1028,10 +1069,9 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 	Config::upsert_peer(&a.paths, &narrowed).unwrap();
 	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
 	let (before_a, before_b) = (Config::load(&a.paths).unwrap(), Config::load(&b.paths).unwrap());
-	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, Some("a"))
-		.await
-		.unwrap();
-	assert!(again.again);
+	// As a person would run it: no --group, so b finds a in the group it is in already.
+	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	assert!(again.again && again.group == "a", "{}", again.group);
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 1 } if name == "b"));
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
 	assert_eq!(Config::load(&b.paths).unwrap(), before_b);
@@ -1075,13 +1115,23 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 		"b keeps its narrowed rights"
 	);
 	assert_eq!(team.running_jobs, 0);
-	assert!(team.members.iter().take(2).all(|m| m.online && m.hops == Some(1)));
+	until("a to see b and c online, one hop away", async || {
+		let g = groups(&a).await.into_iter().find(|g| g.name == "team").unwrap();
+		g.members.iter().take(2).all(|m| m.online && m.hops == Some(1))
+	})
+	.await;
 	until("b to see c through a", async || {
 		let m = members(&b, "a").await;
 		m.first() == Some(&("a".to_string(), None, true))
 			&& m.contains(&("c".to_string(), Some("a".to_string()), false))
 	})
 	.await;
+
+	// On b, kicking a forgets c, which only a introduced, at once.
+	Config::kick(&b.paths, "a", "a").unwrap();
+	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	assert_eq!(names(&nodes(&b).await), ["b"]);
+	assert!(members(&b, "a").await.is_empty());
 
 	// Kicking b drops its entry and its key, and a closes its link at once.
 	Config::kick(&a.paths, "team", "b").unwrap();
