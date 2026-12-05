@@ -701,7 +701,16 @@ fn group_summary(g: &GroupStatus) -> Value {
 async fn transfer(c: &mut sc_client::Client, req: &ApiRequest) -> Result<String> {
 	let mut lines = Vec::new();
 	let mut failed = None;
-	stream(c, req, |r| match r {
+	stream(c, req, |r| take_transfer(&mut lines, &mut failed, r)).await?;
+	if let Some(f) = failed {
+		bail!("{}\nfailed: {f}; nothing local was deleted", lines.join("\n"));
+	}
+	Ok(lines.join("\n"))
+}
+
+/// One answer of a stash or push request into `lines` (or `failed`); whether more answers follow.
+fn take_transfer(lines: &mut Vec<String>, failed: &mut Option<String>, r: ApiResponse) -> bool {
+	match r {
 		ApiResponse::StashEvent(ev) => {
 			match ev {
 				StashEvent::Placed { node, bytes } => lines.push(format!("to {node}, {}", crate::human_bytes(bytes))),
@@ -710,7 +719,7 @@ async fn transfer(c: &mut sc_client::Client, req: &ApiRequest) -> Result<String>
 					lines.push(format!("local copy removed, {} freed", crate::human_bytes(bytes)))
 				}
 				StashEvent::Fetched { path } => lines.push(format!("back at {path}")),
-				StashEvent::Failed { reason } => failed = Some(reason),
+				StashEvent::Failed { reason } => *failed = Some(reason),
 				StashEvent::Progress { .. } => {}
 			}
 			true
@@ -727,11 +736,39 @@ async fn transfer(c: &mut sc_client::Client, req: &ApiRequest) -> Result<String>
 			lines.push(format!("{files} files on {node} in {dir}"));
 			false
 		}
+		// A file `stash_get` left out, and why (paths already escaped by the daemon).
+		ApiResponse::Note { message } => {
+			lines.push(sc_config::text::one_line(&message, 1024));
+			true
+		}
 		_ => true,
-	})
-	.await?;
-	if let Some(f) = failed {
-		bail!("{}\nfailed: {f}; nothing local was deleted", lines.join("\n"));
 	}
-	Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stash_get_names_the_files_it_left_out() {
+		let (mut lines, mut failed) = (Vec::new(), None);
+		let answers = [
+			ApiResponse::StashEvent(StashEvent::Fetched { path: "/w/app".into() }),
+			ApiResponse::Note {
+				message: "left out .envrc: a hidden path comes back only where the job wrote it".into(),
+			},
+			ApiResponse::Ok,
+		];
+		for r in answers {
+			assert!(take_transfer(&mut lines, &mut failed, r));
+		}
+		assert_eq!(
+			lines,
+			[
+				"back at /w/app",
+				"left out .envrc: a hidden path comes back only where the job wrote it"
+			]
+		);
+		assert!(failed.is_none());
+	}
 }

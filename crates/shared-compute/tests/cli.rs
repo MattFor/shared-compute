@@ -1408,6 +1408,10 @@ fn mcp_every_tool_through_tools_call() {
 			ApiResponse::StashEvent(StashEvent::Fetched {
 				path: "/tmp/back".into(),
 			}),
+			ApiResponse::Note {
+				message: "left out .envrc: hidden".into(),
+			},
+			ApiResponse::Ok,
 			ApiResponse::End,
 		],
 		_ => vec![ApiResponse::Ok],
@@ -1595,7 +1599,10 @@ fn mcp_every_tool_through_tools_call() {
 		json!({"node": "server", "paths": ["note.txt"]}),
 	));
 	assert!(ok(call(&mut m, "stash_put", json!({"paths": [abs]}))).contains("stored as item c0ffee"));
-	assert!(ok(call(&mut m, "stash_get", json!({"id": "c0"}))).contains("back at /tmp/back"));
+	assert_eq!(
+		ok(call(&mut m, "stash_get", json!({"id": "c0"}))),
+		"back at /tmp/back\nleft out .envrc: hidden"
+	);
 	assert!(fails(call(&mut m, "stash_get", json!({"id": "c0", "delete_remote": true}))).contains("--delete-remote"));
 	let t = ok(call(
 		&mut m,
