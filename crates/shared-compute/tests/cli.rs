@@ -1159,6 +1159,7 @@ fn mcp_every_tool_through_tools_call() {
 		json!({"group": "team", "to": "claude", "message": "to the team"}),
 	));
 	fails(call(&mut m, "send_message", json!({"group": "Team!", "message": "x"})));
+	assert!(fails(call(&mut m, "send_message", json!({"group": "other", "message": "x"}))).contains("list_groups"));
 	fails(call(
 		&mut m,
 		"send_message",

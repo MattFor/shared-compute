@@ -457,10 +457,20 @@ async fn send_request(paths: &sc_config::Paths, c: &mut sc_client::Client, args:
 	let text = s(args, "message").unwrap_or_default();
 	let attachments = absolute(strs(args, "attachments"))?;
 	let group = s(args, "group");
-	if let Some(g) = &group
-		&& !sc_config::is_name(g)
-	{
-		bail!("{g:?} is not a group name");
+	if let Some(g) = &group {
+		if !sc_config::is_name(g) {
+			bail!("{g:?} is not a group name");
+		}
+		// A daemon from before group sends would ignore `group` and send to the whole own mesh.
+		match c.request(&ApiRequest::Groups).await {
+			Ok(ApiResponse::Groups { groups }) if groups.iter().any(|x| x.name == *g) => {}
+			Ok(ApiResponse::Groups { .. }) => bail!("this node is in no group {g:?}; list_groups shows its groups"),
+			Ok(other) => bail!(
+				"the daemon cannot send to groups ({}); restart it if shared-compute was upgraded",
+				unexpected(other)
+			),
+			Err(e) => return Err(e),
+		}
 	}
 	let to = s(args, "to");
 	if to.as_deref().is_some_and(|t| t.contains("@group:")) {
