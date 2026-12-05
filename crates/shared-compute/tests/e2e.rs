@@ -1383,7 +1383,11 @@ fn first_run_a_team_of_three_in_five_commands() {
 		.unwrap_or_else(|| panic!("no join line: {said}"))
 		.to_string();
 	assert!(at.starts_with("127.0.0.1:") && !at.ends_with(":0"), "{at}");
-	assert_eq!(Config::load(&p).unwrap().listen.tcp, [at.clone()], "kept in [listen]");
+	assert_eq!(
+		Config::load(&p).unwrap().listen.tcp,
+		std::slice::from_ref(&at),
+		"kept in [listen]"
+	);
 
 	// 3 and 4. b and c: join. Each is set up by the join, and its daemon starts.
 	for n in [&b, &c] {
