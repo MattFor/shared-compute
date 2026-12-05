@@ -1545,7 +1545,8 @@ impl Drop for Stops<'_> {
 
 /// A node with `jobs.admit = "load"` runs three light jobs side by side, where slots mode with `max_jobs = 1`
 /// refuses the second. The load it measures comes from a test file, so the machine running the test never matters.
-#[cfg(unix)]
+/// Only a debug build reads that file.
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn a_load_mode_node_runs_light_jobs_side_by_side() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();

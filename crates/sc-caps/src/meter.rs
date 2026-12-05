@@ -7,8 +7,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Names a file of `key=value` words (`cpus`, `busy`, `load1`, `mem_total_mb`, `mem_avail_mb`) that replace what
-/// this machine measures, read again on every reading. For tests only: a real node never sets it.
+/// this machine measures, read again on every reading. For tests only: a release build never reads it.
 pub const TEST_LOAD_ENV: &str = "SHARED_COMPUTE_TEST_LOAD";
+
+/// The file [`TEST_LOAD_ENV`] names, in a debug build.
+fn fake_file() -> Option<PathBuf> {
+	cfg!(debug_assertions)
+		.then(|| std::env::var_os(TEST_LOAD_ENV))
+		.flatten()
+		.map(PathBuf::from)
+}
 
 /// How fast the smoothed CPU use follows a change: about two thirds of a step after this many seconds.
 const SMOOTH_S: f64 = 5.0;
@@ -52,7 +60,7 @@ impl Meter {
 			cpu: sys::CpuTimes::default(),
 			smooth: None,
 			last: None,
-			fake: std::env::var_os(TEST_LOAD_ENV).map(PathBuf::from),
+			fake: fake_file(),
 		}
 	}
 
@@ -150,5 +158,5 @@ fn read_fake(p: &Path) -> Fake {
 
 /// The [`TEST_LOAD_ENV`] file's values, when it is set.
 pub(crate) fn fake_from_env() -> Option<Fake> {
-	std::env::var_os(TEST_LOAD_ENV).map(|p| read_fake(Path::new(&p)))
+	fake_file().map(|p| read_fake(&p))
 }
