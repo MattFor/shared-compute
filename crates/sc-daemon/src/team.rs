@@ -617,7 +617,6 @@ pub(crate) fn groups(node: &Node) -> Vec<GroupStatus> {
 	let cfg = node.cfg();
 	let nodes = node.mesh.nodes();
 	let linked: HashSet<String> = node.mesh.links().0.into_iter().map(|l| l.peer).collect();
-	let running = node.executor.running();
 	cfg.groups
 		.iter()
 		.map(|g| {
@@ -635,7 +634,6 @@ pub(crate) fn groups(node: &Node) -> Vec<GroupStatus> {
 				})
 				.collect();
 			members.sort_by(|a, b| (a.introduced_by.is_some(), &a.name).cmp(&(b.introduced_by.is_some(), &b.name)));
-			let ours: HashSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
 			let (ia, is) = g.introduced_rights(&cfg.policy);
 			GroupStatus {
 				name: g.name.clone(),
@@ -650,7 +648,8 @@ pub(crate) fn groups(node: &Node) -> Vec<GroupStatus> {
 				max_runtime_s: g.max_runtime_s,
 				files_max_mb: g.files_max_mb,
 				stash_max_gb: g.stash_max_gb,
-				running_jobs: running.iter().filter(|j| ours.contains(j.origin.as_str())).count() as u32,
+				// What max_jobs counts, so `group show` and the limit agree.
+				running_jobs: node.executor.group_jobs(&g.name),
 				members,
 			}
 		})

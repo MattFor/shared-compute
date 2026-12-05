@@ -211,6 +211,12 @@ impl Executor {
 		self.s.check(origin, spec, Some(caps), group)
 	}
 
+	/// Jobs of group `g` here now, as its `max_jobs` counts them: each job from the group's members, by the group
+	/// it came in with, from when it takes the group's slot (a queued job waits for one first) until it ends.
+	pub fn group_jobs(&self, g: &str) -> u32 {
+		lock(&self.s.st).groups.get(g).copied().unwrap_or(0)
+	}
+
 	/// Jobs running here.
 	pub fn running(&self) -> Vec<JobSummary> {
 		let now = now_ms();
