@@ -721,7 +721,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
   reach each other through the node that introduced them. The Noise handshake checks the key either way. Nodes the
   owner's own mesh introduces (outside groups) keep going through their introducer, as before.
 - `group ls`, `group show NAME` and `ApiRequest::Groups` list each group's rights, limits, running jobs and
-  members (who introduced each, online, linked, hops).
+  members (who introduced each, online, linked, hops). The introduced rights shown come from
+  `GroupConfig::introduced_rights`, the function the mesh enforces, and the running jobs are the executor's count
+  for `max_jobs` (each job by the group it came in with, from its group slot to its end).
 
 ### Listener
 

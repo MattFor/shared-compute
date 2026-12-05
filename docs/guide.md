@@ -95,14 +95,15 @@ it introduced; `group leave team` removes the group with all its peers. Every `[
 ### Sharing compute in a team
 
 A group's **members** are its peers and the machines they introduce. What they may do on your machine is its
-`[[group]]` table in `config.toml` (every key: [config.md](config.md#group)); edit it, then restart the daemon
-(`shared-compute daemon --stop`). Each machine decides for itself: the others write their own tables.
+`[[group]]` table in `config.toml` (every key: [config.md](config.md#group)). `group set` writes these keys and
+reloads the daemon; after editing by hand, restart it (`shared-compute daemon --stop`). Each machine decides for
+itself: the others write their own tables.
 
 Chat only (the defaults):
 
 ```toml
 [[group]]
-name = "hack"
+name = "team"
 allow = ["message", "introduce"]
 send = []
 ```
@@ -111,7 +112,7 @@ Members may run sandboxed jobs here, two at a time, 4 CPUs and an hour each:
 
 ```toml
 [[group]]
-name = "hack"
+name = "team"
 allow = ["message", "introduce", "jobs"]
 introduced_allow = ["message", "jobs"]
 sandbox = true
@@ -124,7 +125,7 @@ The whole team shares compute and disk: every machine in the team writes this on
 
 ```toml
 [[group]]
-name = "hack"
+name = "team"
 allow = ["message", "introduce", "jobs", "store"]
 send = ["jobs", "store"]
 introduced_allow = ["message", "jobs", "store"]
@@ -139,12 +140,12 @@ stash_max_gb = 20
 Then work with the members only:
 
 ```sh
-shared-compute nodes --group hack                  # the members this machine knows
-shared-compute where --group hack gpu/nvidia       # which member would run it, and why the others are out
-shared-compute run --group hack -- make test       # only on a member
-shared-compute sessions --group hack               # the members' agent sessions
-shared-compute send @group:hack "build is green"   # every member, one message each
-shared-compute send claude@group:hack "review #12" # their claude sessions
+shared-compute nodes --group team                  # the members this machine knows
+shared-compute where --group team gpu/nvidia       # which member would run it, and why the others are out
+shared-compute run --group team -- make test       # only on a member
+shared-compute sessions --group team               # the members' agent sessions
+shared-compute send @group:team "build is green"   # every member, one message each
+shared-compute send claude@group:team "review #12" # their claude sessions
 ```
 
 The limits hold for all members together on your machine, however many machines they introduce. With
