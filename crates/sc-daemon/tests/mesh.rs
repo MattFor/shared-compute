@@ -1148,6 +1148,11 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		..Default::default()
 	};
 	refused(a.ask(to_group("team", at_b)).await, "names no node or session");
+	let mut long = to_group("team", ChatTarget::default());
+	if let ApiRequest::Send { text, .. } = &mut long {
+		*text = "x".repeat(65 * 1024);
+	}
+	refused(a.ask(long).await, "limits.chat_text_kb");
 
 	until("a to list only the members' sessions", async || {
 		let ApiResponse::Sessions { sessions } = a
