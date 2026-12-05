@@ -759,7 +759,12 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	let n = net(cfg("alpha", 0), cfg("beta", 3));
 	let g = team(|g| g.max_jobs = 1);
 	n.set_group(Some(g.clone()));
-	let (first, _rx) = n.start(n.req("sleep 3"));
+	// The group's one job runs until the test lets it end, in a folder of its own (a workspace runs one job at a time).
+	let stop = n.home.path().join("stop");
+	let (first, _rx) = n.start(RunRequest {
+		no_inputs: true,
+		..n.req(&format!("while [ ! -e '{}' ]; do sleep 0.1; done", stop.display()))
+	});
 	eventually("the group's first job to run", || {
 		n.exec.running().iter().any(|j| j.state == "running")
 	})
@@ -783,8 +788,21 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	n.set_group(Some(g));
 	let mut queued = n.req("echo queued");
 	queued.queue_s = Some(20);
-	let (r, evs) = n.run(queued).await;
-	r.unwrap();
+	let (h, mut rx) = n.start(queued);
+	let mut evs = Vec::new();
+	while let Some(e) = rx.recv().await {
+		let q = matches!(e, JobEvent::Queued { .. });
+		evs.push(e);
+		if q {
+			break;
+		}
+	}
+	assert!(matches!(evs.last(), Some(JobEvent::Queued { .. })), "{evs:?}");
+	fs::write(&stop, "").unwrap();
+	while let Some(e) = rx.recv().await {
+		evs.push(e);
+	}
+	h.await.unwrap().unwrap();
 	assert_eq!(output(&evs, Stream::Stdout), "queued\n");
 	first.await.unwrap().unwrap();
 }
