@@ -215,6 +215,37 @@ pub fn with_attachments(item: &InboxItem) -> InboxItem {
 	out
 }
 
+/// A fresh folder under the cache, readable only by this user, removed when dropped: the root and working folder of
+/// a job that syncs nothing and asks for nothing back (`agent`, MCP `run_agent`), so nothing its executor sends can
+/// land among the person's own files.
+pub struct PrivateFolder(PathBuf);
+
+impl PrivateFolder {
+	/// Make one under `<cache>/agent-jobs/`.
+	pub fn new(paths: &Paths) -> Result<Self> {
+		let base = paths.cache_dir.join("agent-jobs");
+		sc_config::os::private_dirs(std::fs::DirBuilder::new().recursive(true))
+			.create(&base)
+			.with_context(|| format!("creating {}", base.display()))?;
+		let dir = base.join(MsgId::random().to_string());
+		sc_config::os::private_dirs(&mut std::fs::DirBuilder::new())
+			.create(&dir)
+			.with_context(|| format!("creating {}", dir.display()))?;
+		Ok(Self(sc_config::os::canonical(&dir)?))
+	}
+
+	/// Its real path, as a job's `root` and `cwd`.
+	pub fn path(&self) -> String {
+		self.0.to_string_lossy().into_owned()
+	}
+}
+
+impl Drop for PrivateFolder {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// One message as an agent sees it: the standard wrapper, attachments included.
 pub fn show_message(item: &InboxItem) -> String {
 	sc_agents::format_message(&with_attachments(item))

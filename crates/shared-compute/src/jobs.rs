@@ -44,11 +44,11 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 /// `agent`: a no-inputs job whose answer is its output.
 pub async fn agent(paths: &Paths, on: Option<String>, agent: &str, timeout: u64, prompt: &str) -> Result<i32> {
 	let argv = sc_agents::headless_argv(agent, prompt).map_err(|e| anyhow!(e))?;
-	// Nothing is synced; the origin only needs an absolute folder.
-	let home = sc_config::home_dir()?.to_string_lossy().into_owned();
+	// Nothing is synced and nothing comes back; the job's folder is a fresh private one, never the home folder.
+	let folder = sc_mcp::PrivateFolder::new(paths)?;
 	let req = RunRequest {
-		root: home.clone(),
-		cwd: home,
+		root: folder.path(),
+		cwd: folder.path(),
 		argv,
 		on,
 		timeout_s: Some(timeout),

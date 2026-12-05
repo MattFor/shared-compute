@@ -454,9 +454,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
-  manifest and no sync; with no `outputs` given, the regular files the job leaves at the top of that folder come
-  back (nothing hidden, no folders, no links, no executable bits). `fetch URL` is
-  `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL` with `NAME` brought back (or kept remote).
+  manifest and no sync; with no `outputs` given but `return_changed` set, the regular files the job leaves at the top
+  of that folder come back (nothing hidden, no folders, no links, no executable bits). With neither
+  (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
+  still keeps the whole folder. `fetch URL` is `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL`
+  with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
+  cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
   recording nothing, on a `Kept` for a job without `keep_remote`, a second `Kept`, or an item id that is not 32

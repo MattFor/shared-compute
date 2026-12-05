@@ -3,7 +3,7 @@
 //! returned early or its client stopped waiting. A job lives as long as this server: the daemon stops a job whose
 //! client connection closes.
 
-use crate::{JobOutcome, human_bytes, stream};
+use crate::{JobOutcome, PrivateFolder, human_bytes, stream};
 use anyhow::{Result, bail};
 use base64::Engine;
 use sc_client::Client;
@@ -230,7 +230,8 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 }
 
 /// Run `req` to its end in a task of its own. With `background`, answer once it is placed (with the id for
-/// `job_result`); else wait for the end, sending `progress` notifications meanwhile.
+/// `job_result`); else wait for the end, sending `progress` notifications meanwhile. `folder`, the job's own, goes
+/// when the job ends.
 pub(crate) async fn run(
 	jobs: &Jobs,
 	mut c: Client,
@@ -238,6 +239,7 @@ pub(crate) async fn run(
 	what: String,
 	background: bool,
 	progress: Option<&Progress>,
+	folder: Option<PrivateFolder>,
 ) -> Result<String> {
 	let t = Arc::new(Tracked {
 		what,
@@ -254,6 +256,7 @@ pub(crate) async fn run(
 			true
 		})
 		.await;
+		drop(folder);
 		task.update(|s| {
 			if let Err(e) = res {
 				s.outcome.failed = Some(format!("{e:#}"));

@@ -1005,6 +1005,10 @@ async fn sync_in(
 /// What goes back after the run (DESIGN.md, Artefacts and No inputs).
 fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<FileEntry>> {
 	if spec.no_inputs && spec.outputs.is_empty() {
+		// Asked for nothing back (`agent`, `--no-return`): kept results still hold everything.
+		if !spec.return_changed && !spec.keep_remote {
+			return Ok(Vec::new());
+		}
 		return crate::manifest::walk(root, false, &|_| true, hashes);
 	}
 	let mut out: BTreeMap<String, FileEntry> = BTreeMap::new();

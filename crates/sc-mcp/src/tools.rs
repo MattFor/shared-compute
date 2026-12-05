@@ -354,19 +354,19 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let mut req = run_request(args)?;
 			req.group = known_group(&mut c, args).await?;
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"run_agent" => {
 			let prompt = s(args, "prompt").ok_or_else(|| anyhow!("give a prompt"))?;
 			let agent = s(args, "agent").unwrap_or_else(|| "claude".into());
 			let argv = sc_agents::headless_argv(&agent, &prompt).map_err(|e| anyhow!(e))?;
-			// Nothing is synced; the origin only needs an absolute folder.
-			let home = sc_config::home_dir()?.to_string_lossy().into_owned();
+			// Nothing is synced and nothing comes back; the job's folder is a fresh private one, never the home folder.
+			let folder = crate::PrivateFolder::new(paths)?;
 			let on = s(args, "on");
 			let what = format!("{agent} agent on {}", on.as_deref().unwrap_or("the best machine"));
 			let req = RunRequest {
-				root: home.clone(),
-				cwd: home,
+				root: folder.path(),
+				cwd: folder.path(),
 				argv,
 				on,
 				timeout_s: Some(
@@ -375,10 +375,9 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 						.unwrap_or(sc_agents::AGENT_TIMEOUT_S),
 				),
 				no_inputs: true,
-				return_changed: true,
 				..Default::default()
 			};
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, Some(folder)).await;
 		}
 		"fetch_url" => {
 			let url = s(args, "url").ok_or_else(|| anyhow!("give the url"))?;
@@ -388,7 +387,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let to = folder(args, "to")?;
 			(req.root, req.cwd) = (to.clone(), to);
 			let what = format!("fetch {}", req.outputs.first().map_or("", String::as_str));
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"pull_path" => {
 			let node = node(args, "node")?;
@@ -398,7 +397,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let to = folder(args, "to")?;
 			(req.root, req.cwd) = (to.clone(), to);
 			let what = format!("pull {} from {node}", short(&path, 60));
-			return jobs::run(&server.jobs, c, req, what, background, progress).await;
+			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
 		}
 		"push_files" => {
 			let node = node(args, "node")?;

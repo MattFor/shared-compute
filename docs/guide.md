@@ -230,7 +230,8 @@ shared-compute agent --on laptop --agent codex 'Update the dependencies in ~/src
 
 `agent` starts a coding agent headless on that machine and prints its answer: `claude` (default), `codex`,
 `copilot`, `cursor`, `antigravity` (`agy`) or `vibe`. It is a job with `--no-inputs` that starts in the home
-folder, with a 30-minute time limit (`--timeout SECS` changes it). The agent may use every tool without asking,
+folder there, with a 30-minute time limit (`--timeout SECS` changes it). Its answer is its output: no file comes
+back to this machine. The agent may use every tool without asking,
 because nobody is there to answer. It needs only what any job needs there: the `jobs` permission and the agent's
 CLI on that machine's job `PATH`, logged in. Without `--on`, placement picks the machine, as for `run`. MCP clients
 have the same as `run_agent`.

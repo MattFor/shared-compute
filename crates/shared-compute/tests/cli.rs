@@ -425,6 +425,8 @@ fn run_streams_output_and_exits_with_the_job_code() {
 			.status
 			.success()
 	);
+	let o = sc(f.path(), &["agent", "--on", "beta", "check", "the disk"], "", &[]);
+	assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
 
 	let runs: Vec<_> = f
 		.seen()
@@ -453,7 +455,21 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	assert_eq!(pull.shell.as_deref(), Some(r"cp -a -- '/srv/it'\''s here' ./"));
 	assert_eq!(pull.outputs, ["it's here", "it's here/**"]);
 	assert!(pull.no_inputs && Path::new(&pull.cwd).ends_with("got") && pull.root == pull.cwd);
-	assert_eq!(runs.len(), 6, "refused commands send nothing");
+	agent_job_asks_for_nothing(&runs[6], f.path());
+	assert_eq!(runs.len(), 7, "refused commands send nothing");
+}
+
+/// An agent job (`agent`, MCP `run_agent`) brings nothing back, and its folder is a fresh private one under the
+/// cache, gone once the job ended: never the home folder (`home`).
+fn agent_job_asks_for_nothing(r: &RunReq, home: &Path) {
+	assert!(r.no_inputs && !r.return_changed && r.outputs.is_empty(), "{r:?}");
+	assert!(r.argv.iter().any(|a| a == "--dangerously-skip-permissions"), "{r:?}");
+	let cache = sc_config::os::canonical(home.join("cache/agent-jobs")).unwrap();
+	assert!(
+		r.root == r.cwd && Path::new(&r.root).parent() == Some(cache.as_path()),
+		"{r:?}"
+	);
+	assert!(!Path::new(&r.root).exists(), "removed after the job");
 }
 
 #[test]
@@ -1400,7 +1416,8 @@ fn mcp_every_tool_through_tools_call() {
 		7,
 		"two run_job, run_agent, a group's run_job, fetch_url, pull_path, one more run_job"
 	);
-	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
+	assert_eq!(runs[2].on.as_deref(), Some("server"));
+	agent_job_asks_for_nothing(&runs[2], p);
 	assert_eq!(runs[3].group.as_deref(), Some("team"));
 	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
 	assert_eq!(
