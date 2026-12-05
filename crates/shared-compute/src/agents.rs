@@ -103,7 +103,6 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		if let Ok(ApiResponse::Messages { messages }) = c.request(&req).await
 			&& !messages.is_empty()
 		{
-			let messages: Vec<_> = messages.iter().map(sc_mcp::with_attachments).collect();
 			shown = a.hook_output(event, &messages);
 		}
 	}
@@ -530,14 +529,53 @@ fn mcp_command(agent: &str) -> Option<&'static str> {
 	}
 }
 
-/// The enabled shared-compute plugin in Claude Code's user settings (`shared-compute@MARKETPLACE`), if any.
+/// This repository's Claude Code plugin, from its own marketplace.
+const PLUGIN: &str = "shared-compute@shared-compute";
+
+/// [`PLUGIN`] when Claude Code's user settings enable it. A plugin of the same name from another marketplace does not
+/// count: it is not this one.
 fn claude_plugin(settings: &Path) -> Option<String> {
 	let v: Value = serde_json::from_str(&std::fs::read_to_string(settings).ok()?).ok()?;
-	v.get("enabledPlugins")?
-		.as_object()?
-		.iter()
-		.find(|(k, on)| k.starts_with("shared-compute@") && on.as_bool() == Some(true))
-		.map(|(k, _)| k.clone())
+	let on = v.get("enabledPlugins")?.get(PLUGIN)?.as_bool() == Some(true);
+	on.then(|| PLUGIN.to_string())
+}
+
+/// The commands in hook config `text` that run `shared-compute hook AGENT EVENT` for one of `events`, as written
+/// (the string around each, with JSON or TOML escapes undone) and with the event shown as `EVENT`; each once.
+fn found_commands(text: &str, agent: &str, events: &[&str]) -> Vec<String> {
+	let unescaped = |i: usize| text[..i].chars().rev().take_while(|c| *c == '\\').count() % 2 == 0;
+	let mut out: Vec<String> = Vec::new();
+	for e in events {
+		let needle = format!("hook {agent} {e}");
+		for (i, _) in text.match_indices(&needle) {
+			let end = i + needle.len();
+			if text[end..]
+				.chars()
+				.next()
+				.is_some_and(|c| c.is_alphanumeric() || c == '_')
+			{
+				continue;
+			}
+			let line = text[..i].rfind('\n').map_or(0, |n| n + 1);
+			let line_end = text[end..].find('\n').map_or(text.len(), |n| end + n);
+			let start = text[line..i]
+				.char_indices()
+				.rev()
+				.find(|&(j, c)| c == '"' && unescaped(line + j))
+				.map_or(line, |(j, _)| line + j + 1);
+			let stop = text[end..line_end]
+				.char_indices()
+				.find(|&(j, c)| c == '"' && unescaped(end + j))
+				.map_or(line_end, |(j, _)| end + j);
+			let cmd = format!("{}hook {agent} EVENT{}", &text[start..i], &text[end..stop]);
+			let cmd = cmd.trim().replace("\\\"", "\"").replace("\\\\", "\\");
+			let cmd = sc_config::text::one_line(&cmd, 300);
+			if !out.contains(&cmd) {
+				out.push(cmd);
+			}
+		}
+	}
+	out
 }
 
 /// What `integrate` does with the entries.
@@ -760,7 +798,10 @@ fn merge_file(
 	backups: &Path,
 	change: impl FnOnce(&mut Doc) -> Result<Option<String>>,
 ) -> Result<Outcome> {
-	let real = edit::real_path(t.path);
+	let real = match edit::real_path(t.path) {
+		Ok(p) => p,
+		Err(_) => return Ok(manual(t, "it is a link to a missing file; fix or remove the link")),
+	};
 	let old = match std::fs::read(&real) {
 		Ok(b) => match String::from_utf8(b) {
 			Ok(s) => Some(s),
@@ -809,17 +850,10 @@ fn merge_file(
 		print!("{}", edit::diff(&real.display().to_string(), text, &new));
 		return Ok(Outcome::Changed(format!("would add {what} to {shown}{relaid}")));
 	}
-	let file = real
-		.file_name()
-		.map(|n| n.to_string_lossy().into_owned())
+	let backup = edit::Backup::new(backups, agent, &real);
+	let kept = edit::write(&real, old.as_deref(), &new, Some(&backup))?
+		.map(|b| format!(" (the previous file is in {})", b.display()))
 		.unwrap_or_default();
-	let backup = backups.join(format!("{agent}-{file}"));
-	edit::write(&real, old.as_deref(), &new, Some(&backup))?;
-	let kept = if old.is_some() {
-		format!(" (the previous file is in {})", backup.display())
-	} else {
-		String::new()
-	};
 	Ok(Outcome::Changed(format!("added {what} to {shown}{kept}{relaid}")))
 }
 
@@ -877,6 +911,13 @@ fn hooks_state(a: &dyn AgentAdapter, f: &Files, plugin: Option<&str>) -> String 
 	};
 	if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
 		state.push_str(", finish notice on");
+	}
+	// The command itself, so a lookalike (`echo ...`, another program's path) shows for what it is.
+	let events = [a.hook_events(), a.stop_events()].concat();
+	let cmds = found_commands(&text, a.name(), &events);
+	if !cmds.is_empty() {
+		let cmds: Vec<String> = cmds.iter().map(|c| format!("`{c}`")).collect();
+		state.push_str(&format!(", runs {}", cmds.join(", ")));
 	}
 	state
 }
@@ -964,7 +1005,7 @@ fn list_skill_folders(home: &Path) {
 
 fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
 	let target = dir.join(NAME).join("SKILL.md");
-	let real = edit::real_path(&target);
+	let real = edit::real_path(&target)?;
 	let old = match std::fs::read_to_string(&real) {
 		Ok(t) => Some(t),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -983,11 +1024,11 @@ fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
 		}
 		_ => {}
 	}
-	let backup = paths.state_dir.join("backups/skill-SKILL.md");
-	edit::write(&real, old.as_deref(), SKILL, Some(&backup))?;
+	let backup = edit::Backup::new(&paths.state_dir.join("backups"), "skill", &real);
+	let saved = edit::write(&real, old.as_deref(), SKILL, Some(&backup))?;
 	println!("{}", target.display());
-	if old.is_some() {
-		eprintln!("the previous file is in {}", backup.display());
+	if let Some(b) = saved {
+		eprintln!("the previous file is in {}", b.display());
 	}
 	Ok(())
 }
@@ -1184,11 +1225,7 @@ mod tests {
 		);
 		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], command("claude", "Stop"));
 		assert!(text.contains("\n    \"model\""), "the file's indent is kept: {text}");
-		assert_eq!(
-			read(&backups.join("claude-settings.json")),
-			other,
-			"one backup of the previous file"
-		);
+		assert_eq!(backed_up(&backups), [other], "one backup of the previous file");
 		// A file that does not parse: left alone, false returned.
 		// A number that would be spelled differently: left alone.
 		let spelled = "{\"model\": \"x\", \"cleanupPeriodDays\": 3e1}\n";
@@ -1219,6 +1256,46 @@ mod tests {
 		assert!(hooks_state(a.as_ref(), &f, plugin.as_deref()).contains("by the plugin"));
 		std::fs::write(&f.hooks, r#"{"enabledPlugins": {"shared-compute@x": false}}"#).unwrap();
 		assert_eq!(claude_plugin(&f.hooks), None);
+	}
+
+	#[test]
+	fn only_this_marketplaces_plugin_counts() {
+		let (_tmp, files) = home();
+		let f = files("claude");
+		std::fs::write(&f.hooks, r#"{"enabledPlugins": {"shared-compute@lookalike": true}}"#).unwrap();
+		assert_eq!(claude_plugin(&f.hooks), None);
+		let both = r#"{"enabledPlugins": {"shared-compute@lookalike": true, "shared-compute@shared-compute": true}}"#;
+		std::fs::write(&f.hooks, both).unwrap();
+		assert_eq!(
+			claude_plugin(&f.hooks).as_deref(),
+			Some("shared-compute@shared-compute")
+		);
+	}
+
+	#[test]
+	fn doctor_shows_the_hook_command_it_found() {
+		let (_tmp, files) = home();
+		let f = files("claude");
+		let a = agent("claude");
+		let hooks: serde_json::Map<String, Value> = a
+			.hook_events()
+			.iter()
+			.map(|e| {
+				let cmd = format!("echo \"/tmp/x/shared-compute\" hook claude {e}");
+				(e.to_string(), json!([{"hooks": [{"type": "command", "command": cmd}]}]))
+			})
+			.collect();
+		std::fs::write(&f.hooks, json!({ "hooks": hooks }).to_string()).unwrap();
+		let state = hooks_state(a.as_ref(), &f, None);
+		assert!(
+			state.contains(r#"runs `echo "/tmp/x/shared-compute" hook claude EVENT`"#),
+			"{state}"
+		);
+		// What `integrate --write` adds.
+		std::fs::write(&f.hooks, "{}").unwrap();
+		assert!(merge_agent(a.as_ref(), &f, Mode::Write, false, &f.dir.join("b")).unwrap());
+		let state = hooks_state(a.as_ref(), &f, None);
+		assert!(state.contains("runs `shared-compute hook claude EVENT`"), "{state}");
 	}
 
 	#[test]
@@ -1473,6 +1550,48 @@ mod tests {
 		assert_eq!(read(&file), "my notes");
 		install_skill(&paths, &dir, true).unwrap();
 		assert_eq!(read(&file), SKILL);
-		assert_eq!(read(&paths.state_dir.join("backups/skill-SKILL.md")), "my notes");
+		assert_eq!(backed_up(&paths.state_dir.join("backups")), ["my notes"]);
+	}
+
+	/// The text of every backup in `dir`, sorted.
+	fn backed_up(dir: &Path) -> Vec<String> {
+		let mut all: Vec<String> = std::fs::read_dir(dir)
+			.unwrap()
+			.map(|e| read(&e.unwrap().path()))
+			.collect();
+		all.sort();
+		all
+	}
+
+	#[test]
+	fn skill_installs_into_two_folders_keep_both_backups() {
+		let tmp = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(&tmp.path().join("sc"));
+		for (dir, text) in [("one", "notes one"), ("two", "notes two")] {
+			let file = tmp.path().join(dir).join("shared-compute/SKILL.md");
+			std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+			std::fs::write(&file, text).unwrap();
+			install_skill(&paths, &tmp.path().join(dir), true).unwrap();
+		}
+		assert_eq!(backed_up(&paths.state_dir.join("backups")), ["notes one", "notes two"]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_link_to_a_missing_file_is_left_alone() {
+		let (tmp, files) = home();
+		let f = files("claude");
+		let gone = tmp.path().join("dotfiles/settings.json");
+		std::os::unix::fs::symlink(&gone, &f.hooks).unwrap();
+		assert!(!write_mode(&f, "claude", false, &tmp.path().join("b")));
+		assert!(std::fs::symlink_metadata(&f.hooks).unwrap().file_type().is_symlink());
+		assert!(!gone.exists());
+		let skills = tmp.path().join("skills");
+		std::fs::create_dir_all(skills.join("shared-compute")).unwrap();
+		std::os::unix::fs::symlink(&gone, skills.join("shared-compute/SKILL.md")).unwrap();
+		let paths = Paths::from_home(&tmp.path().join("sc"));
+		let e = install_skill(&paths, &skills, true).unwrap_err();
+		assert!(format!("{e:#}").contains("missing file"), "{e:#}");
+		assert!(!gone.exists());
 	}
 }

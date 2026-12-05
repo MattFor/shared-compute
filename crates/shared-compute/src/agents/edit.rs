@@ -1,5 +1,5 @@
 //! Careful edits of other programs' config files: parse first and refuse what does not parse, keep everything that
-//! is there in its order, write through a temporary file and a rename, keep the mode, keep one backup.
+//! is there in its order, write through a temporary file and a rename, keep the mode, keep the last backups.
 
 use anyhow::{Context, Result, bail};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -312,18 +312,94 @@ fn json_indent(text: &str) -> String {
 		.to_string()
 }
 
-/// The file a write really changes: the target of a symlink (so the link stays), else `path` itself.
-pub fn real_path(path: &Path) -> PathBuf {
+/// The file a write really changes: the target of a symlink (so the link stays), else `path` itself. A link to a
+/// missing file is refused: writing would put a file where the link is.
+pub fn real_path(path: &Path) -> Result<PathBuf> {
 	match std::fs::symlink_metadata(path) {
-		Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-		_ => path.to_path_buf(),
+		Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).with_context(|| {
+			format!(
+				"{} is a link to a missing file: fix or remove the link, then run again",
+				path.display()
+			)
+		}),
+		_ => Ok(path.to_path_buf()),
+	}
+}
+
+/// How many previous versions of one file are kept.
+pub const BACKUPS_KEPT: usize = 3;
+
+/// Where previous versions of one file go: `DIR/PREFIX-NAME-HASH.STAMP`, with HASH from the file's real path (so
+/// two files of the same name never share backups) and STAMP the time in milliseconds. The newest
+/// [`BACKUPS_KEPT`] stay.
+pub struct Backup {
+	dir: PathBuf,
+	base: String,
+}
+
+impl Backup {
+	/// Backups of `real` (see `real_path`) in `dir`, named after `prefix` (the agent, or `skill`).
+	pub fn new(dir: &Path, prefix: &str, real: &Path) -> Self {
+		let name = real
+			.file_name()
+			.map(|n| n.to_string_lossy().into_owned())
+			.unwrap_or_default();
+		// FNV-1a: a name, not a secret.
+		let hash = real
+			.as_os_str()
+			.as_encoded_bytes()
+			.iter()
+			.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+				(h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+			});
+		Self {
+			dir: dir.to_path_buf(),
+			base: format!("{prefix}-{name}-{:08x}", hash >> 32),
+		}
+	}
+
+	/// Keep `text` as the newest backup (the folder private) and drop all but the newest [`BACKUPS_KEPT`]. Returns
+	/// the new backup's path.
+	fn save(&self, text: &str) -> Result<PathBuf> {
+		std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
+		sc_config::set_mode(&self.dir, 0o700)?;
+		// Always past the newest one, so the new backup sorts last even within one millisecond.
+		let mut ms = self.stamps()?.last().map_or(0, |s| s + 1).max(sc_proto::now_ms());
+		let (path, mut f) = loop {
+			let path = self.dir.join(format!("{}.{ms:013}", self.base));
+			let mut o = std::fs::OpenOptions::new();
+			match sc_config::os::private_file(o.write(true).create_new(true)).open(&path) {
+				Ok(f) => break (path, f),
+				// Another write of the same file took this stamp meanwhile.
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ms += 1,
+				Err(e) => return Err(e).with_context(|| format!("writing the backup {}", path.display())),
+			}
+		};
+		std::io::Write::write_all(&mut f, text.as_bytes())?;
+		let stamps = self.stamps()?;
+		for s in &stamps[..stamps.len().saturating_sub(BACKUPS_KEPT)] {
+			let _ = std::fs::remove_file(self.dir.join(format!("{}.{s:013}", self.base)));
+		}
+		Ok(path)
+	}
+
+	/// The stamps of this file's backups, oldest first.
+	fn stamps(&self) -> Result<Vec<u64>> {
+		let ours = format!("{}.", self.base);
+		let mut all: Vec<u64> = std::fs::read_dir(&self.dir)?
+			.flatten()
+			.filter_map(|e| e.file_name().to_str()?.strip_prefix(&ours)?.parse().ok())
+			.collect();
+		all.sort_unstable();
+		Ok(all)
 	}
 }
 
 /// Replace `path` (a real file, see `real_path`) with `text`: a temporary file beside it, the old file's mode,
 /// then a rename. `old` is the content the change was computed from: when the file holds something else now (its
-/// program wrote it meanwhile), nothing is written. A previous version goes to `backup` first.
-pub fn write(path: &Path, old: Option<&str>, text: &str, backup: Option<&Path>) -> Result<()> {
+/// program wrote it meanwhile), nothing is written. A previous version goes to `backup` first; its path is
+/// returned.
+pub fn write(path: &Path, old: Option<&str>, text: &str, backup: Option<&Backup>) -> Result<Option<PathBuf>> {
 	let dir = path.parent().context("a file without a folder")?;
 	std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 	let now = match std::fs::read(path) {
@@ -334,9 +410,10 @@ pub fn write(path: &Path, old: Option<&str>, text: &str, backup: Option<&Path>) 
 	if now.as_deref() != old {
 		bail!("{} changed while this ran: run the command again", path.display());
 	}
-	if let (Some(old), Some(b)) = (old, backup) {
-		save_backup(b, old)?;
-	}
+	let saved = match (old, backup) {
+		(Some(old), Some(b)) => Some(b.save(old)?),
+		_ => None,
+	};
 	let name = path
 		.file_name()
 		.map(|n| n.to_string_lossy().into_owned())
@@ -357,22 +434,8 @@ pub fn write(path: &Path, old: Option<&str>, text: &str, backup: Option<&Path>) 
 	if res.is_err() {
 		let _ = std::fs::remove_file(&tmp);
 	}
-	res.with_context(|| format!("writing {}", path.display()))
-}
-
-/// Keep `text` as the one backup at `path` (its folder private).
-fn save_backup(path: &Path, text: &str) -> Result<()> {
-	if let Some(dir) = path.parent() {
-		std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-		sc_config::set_mode(dir, 0o700)?;
-	}
-	let _ = std::fs::remove_file(path);
-	let mut o = std::fs::OpenOptions::new();
-	let mut f = sc_config::os::private_file(o.write(true).create_new(true))
-		.open(path)
-		.with_context(|| format!("writing the backup {}", path.display()))?;
-	std::io::Write::write_all(&mut f, text.as_bytes())?;
-	Ok(())
+	res.with_context(|| format!("writing {}", path.display()))?;
+	Ok(saved)
 }
 
 /// A unified diff of `old` and `new` with three lines of context, headed by `label`; empty when they are equal.
@@ -513,20 +576,70 @@ mod tests {
 	}
 
 	#[test]
+	fn each_file_keeps_its_own_newest_backups() {
+		let tmp = tempfile::tempdir().unwrap();
+		let dir = tmp.path().join("backups");
+		let (a, b) = (tmp.path().join("a/settings.json"), tmp.path().join("b/settings.json"));
+		for f in [&a, &b] {
+			std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+		}
+		write(&b, None, "b0", None).unwrap();
+		write(&b, Some("b0"), "b1", Some(&Backup::new(&dir, "claude", &b))).unwrap();
+		let mut was: Option<String> = None;
+		for n in 0..5 {
+			let now = format!("a{n}");
+			write(&a, was.as_deref(), &now, Some(&Backup::new(&dir, "claude", &a))).unwrap();
+			was = Some(now);
+		}
+		let mut kept: Vec<(String, String)> = std::fs::read_dir(&dir)
+			.unwrap()
+			.map(|e| {
+				let p = e.unwrap().path();
+				let name = p.file_name().unwrap().to_string_lossy().into_owned();
+				(std::fs::read_to_string(&p).unwrap(), name)
+			})
+			.collect();
+		kept.sort();
+		let texts: Vec<&str> = kept.iter().map(|(t, _)| t.as_str()).collect();
+		assert_eq!(texts, ["a1", "a2", "a3", "b0"], "the newest three of a, and b's own");
+		assert!(
+			kept.iter().all(|(_, n)| n.starts_with("claude-settings.json-")),
+			"{kept:?}"
+		);
+		assert_ne!(
+			kept[0].1[..29],
+			kept[3].1[..29],
+			"another hash for another path: {kept:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_link_to_a_missing_file_has_no_real_path() {
+		let tmp = tempfile::tempdir().unwrap();
+		let link = tmp.path().join("settings.json");
+		std::os::unix::fs::symlink(tmp.path().join("gone.json"), &link).unwrap();
+		let e = real_path(&link).unwrap_err();
+		assert!(format!("{e:#}").contains("a link to a missing file"), "{e:#}");
+	}
+
+	#[test]
 	fn writes_keep_mode_follow_links_and_back_up() {
 		let tmp = tempfile::tempdir().unwrap();
 		let f = tmp.path().join("settings.json");
-		let backup = tmp.path().join("state/backups/claude-settings.json");
-		write(&f, None, "one\n", Some(&backup)).unwrap();
+		let dir = tmp.path().join("state/backups");
+		let backup = Backup::new(&dir, "claude", &f);
+		assert_eq!(write(&f, None, "one\n", Some(&backup)).unwrap(), None);
 		assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
-		assert!(!backup.exists(), "nothing to back up for a new file");
+		assert!(!dir.exists(), "nothing to back up for a new file");
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
 			std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
 		}
-		write(&f, Some("one\n"), "two\n", Some(&backup)).unwrap();
-		assert_eq!(std::fs::read_to_string(&backup).unwrap(), "one\n");
+		let saved = write(&f, Some("one\n"), "two\n", Some(&backup)).unwrap().unwrap();
+		assert_eq!(std::fs::read_to_string(&saved).unwrap(), "one\n");
+		assert!(saved.starts_with(&dir));
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
@@ -547,7 +660,7 @@ mod tests {
 		{
 			let link = tmp.path().join("link.json");
 			std::os::unix::fs::symlink(&f, &link).unwrap();
-			let real = real_path(&link);
+			let real = real_path(&link).unwrap();
 			assert_eq!(real, std::fs::canonicalize(&f).unwrap());
 			write(&real, Some("two\n"), "four\n", None).unwrap();
 			assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());

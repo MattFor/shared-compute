@@ -1546,6 +1546,78 @@ async fn heartbeats_merge_load_links_and_presence() {
 	assert_eq!(a.mesh.net_info(), [("b".to_string(), net)], "the far end's uplink");
 }
 
+#[tokio::test]
+async fn a_peers_node_info_is_cleaned_and_capped_on_arrival() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let m = [Permission::Message];
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &m)]));
+	let b = start(&ib, cfg(&ib, vec![peer(&ia, &m)]));
+	let long = "x".repeat(10_000);
+	// Within one frame (1 MiB) in all.
+	let session = |i: usize| sc_proto::SessionInfo {
+		agent: "claude".into(),
+		id: format!("s{i}"),
+		name: Some(format!("\x1b]52;c;eA==\x07{}", "n".repeat(300))),
+		cwd: format!("/w\u{202e}\n{}", if i < 3 { long.as_str() } else { "x" }),
+		..Default::default()
+	};
+	let mut sessions: Vec<_> = (0..100).map(session).collect();
+	sessions.insert(
+		0,
+		sc_proto::SessionInfo {
+			agent: "claude\x1b[2J".into(),
+			..session(999)
+		},
+	);
+	let cap = |id: String| sc_proto::Capability {
+		id,
+		description: format!("\x1b[31m{long}"),
+		..Default::default()
+	};
+	b.local.send_replace(NodeInfo {
+		os: format!("linux\x1b]0;owned\x07{long}"),
+		arch: "x86_64\r\n".into(),
+		hostname: long.clone(),
+		software: format!("\u{2028}{long}"),
+		caps: vec![
+			cap("tool/cargo".into()),
+			cap(format!("tool/{long}")),
+			cap("tool/\x1bx".into()),
+		],
+		sessions,
+		..Default::default()
+	});
+	link(&a, &b);
+	until("a has b's info", || {
+		a.mesh
+			.nodes()
+			.iter()
+			.any(|n| n.info.name == "b" && !n.info.sessions.is_empty())
+	})
+	.await;
+	let i = a.mesh.nodes().into_iter().find(|n| n.info.name == "b").unwrap().info;
+	assert_eq!(
+		(i.os.len(), i.arch.as_str()),
+		(32, "x86_64  "),
+		"line breaks become spaces"
+	);
+	assert!(i.os.starts_with("linux]0;owned"));
+	assert!(i.hostname.chars().count() <= 255 && i.software.chars().count() <= 64);
+	assert_eq!(i.caps.len(), 1, "a cap id that is too long or not plain goes");
+	assert_eq!(i.caps[0].id, "tool/cargo");
+	assert!(i.caps[0].description.chars().count() <= 200 && !i.caps[0].description.contains('\x1b'));
+	assert_eq!(i.sessions.len(), 64, "at most 64 sessions");
+	assert!(
+		i.sessions.iter().all(|s| s.agent == "claude"),
+		"an agent name that is not plain goes"
+	);
+	for s in &i.sessions {
+		let name = s.name.as_deref().unwrap();
+		assert!(name.chars().count() <= 256 && !name.contains('\x1b'), "{name:?}");
+		assert!(s.cwd.chars().count() <= 4096 && !s.cwd.contains(['\n', '\u{202e}']));
+	}
+}
+
 #[test]
 fn a_session_moving_folders_is_not_a_node_info_change() {
 	let s = |cwd: &str, seen: u64| sc_proto::SessionInfo {

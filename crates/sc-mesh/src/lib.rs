@@ -2217,10 +2217,11 @@ impl Mesh {
 		let mut peers_changed = false;
 		match s.kind {
 			kind::NODE_INFO => {
-				let info: NodeInfo = from_cbor(&s.body).ok()?;
+				let mut info: NodeInfo = from_cbor(&s.body).ok()?;
 				if info.name != s.from || info.key[..] != *key.as_bytes() || (s.ts_ms <= node.info_ts && !back) {
 					return None;
 				}
+				tidy::node_info(&mut info);
 				if s.ts_ms >= node.links_ts || back {
 					(node.links, node.links_ts) = (info.links.clone(), s.ts_ms);
 				}
@@ -2517,3 +2518,4 @@ mod link;
 mod prekeys;
 #[cfg(test)]
 mod tests;
+pub mod tidy;

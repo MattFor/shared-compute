@@ -1,4 +1,5 @@
-//! Comment-preserving edits of `config.toml` (peers, groups and listeners).
+//! Comment-preserving edits of `config.toml` (peers, groups and listeners). The CLI and the daemon both edit it, so
+//! each read-change-write holds an exclusive lock on `config.toml.lock` (`locked`).
 
 use crate::{GroupConfig, GroupEdit, PeerConfig};
 use anyhow::{Context, Result, bail};
@@ -12,24 +13,47 @@ fn read(f: &Path) -> Result<DocumentMut> {
 		.with_context(|| format!("parsing {}", f.display()))
 }
 
-/// Replace `f` through a temporary file and a rename, keeping `f`'s permission bits.
+/// Run `edit` while holding the exclusive lock beside `f`, so no other process changes `f` between its read and its
+/// write. The lock goes when the file handle closes, also on a crash.
+fn locked<T>(f: &Path, edit: impl FnOnce() -> Result<T>) -> Result<T> {
+	let at = f.with_extension("toml.lock");
+	let lock = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(&at)
+		.with_context(|| format!("opening {}", at.display()))?;
+	lock.lock().with_context(|| format!("locking {}", at.display()))?;
+	edit()
+}
+
+/// Replace `f` through a new temporary file of its own and a rename, keeping `f`'s permission bits.
 fn write(f: &Path, doc: &DocumentMut) -> Result<()> {
 	use std::io::Write;
-	let tmp = f.with_extension("toml.tmp");
+	let tmp = f.with_extension(format!("toml.{}.tmp", sc_proto::MsgId::random()));
 	let mode = std::fs::metadata(f)
 		.ok()
 		.filter(|_| crate::os::MODES)
 		.map(|m| crate::os::mode_of(&m) & 0o7777);
-	let mut out = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-	// Before any text goes in, so a private config is never readable by others, not even briefly.
-	if let Some(m) = mode {
-		crate::os::set_mode(&tmp, m)?;
+	let mut out = std::fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&tmp)
+		.with_context(|| format!("writing {}", tmp.display()))?;
+	let done = (|| {
+		// Before any text goes in, so a private config is never readable by others, not even briefly.
+		if let Some(m) = mode {
+			crate::os::set_mode(&tmp, m)?;
+		}
+		out.write_all(doc.to_string().as_bytes())?;
+		out.sync_all()?;
+		drop(out);
+		std::fs::rename(&tmp, f).with_context(|| format!("writing {}", f.display()))
+	})();
+	if done.is_err() {
+		let _ = std::fs::remove_file(&tmp);
 	}
-	out.write_all(doc.to_string().as_bytes())?;
-	out.sync_all()?;
-	drop(out);
-	std::fs::rename(&tmp, f).with_context(|| format!("writing {}", f.display()))?;
-	Ok(())
+	done
 }
 
 fn load(f: &Path) -> Result<crate::Config> {
@@ -103,6 +127,10 @@ fn named(t: &Table, name: &str) -> bool {
 }
 
 pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
+	locked(f, || upsert_peer_unlocked(f, p))
+}
+
+fn upsert_peer_unlocked(f: &Path, p: &PeerConfig) -> Result<()> {
 	let group = match &p.group {
 		Some(g) => Some(
 			load(f)?
@@ -127,6 +155,10 @@ pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
 
 /// Change only the `key` of peer `name`, keeping the rest of its table as it is. False when there is no such peer.
 pub(crate) fn set_peer_key(f: &Path, name: &str, key: &PublicKey) -> Result<bool> {
+	locked(f, || set_peer_key_unlocked(f, name, key))
+}
+
+fn set_peer_key_unlocked(f: &Path, name: &str, key: &PublicKey) -> Result<bool> {
 	let mut doc = read(f)?;
 	let Some(t) = doc
 		.get_mut("peer")
@@ -142,6 +174,10 @@ pub(crate) fn set_peer_key(f: &Path, name: &str, key: &PublicKey) -> Result<bool
 }
 
 pub(crate) fn remove_peer(f: &Path, name: &str) -> Result<bool> {
+	locked(f, || remove_peer_unlocked(f, name))
+}
+
+fn remove_peer_unlocked(f: &Path, name: &str) -> Result<bool> {
 	let mut doc = read(f)?;
 	let Some(arr) = doc.get_mut("peer").and_then(Item::as_array_of_tables_mut) else {
 		return Ok(false);
@@ -207,28 +243,36 @@ fn push_group(f: &Path, g: &GroupConfig) -> Result<()> {
 }
 
 pub(crate) fn ensure_group(f: &Path, g: &GroupConfig) -> Result<bool> {
-	if load(f)?.group(&g.name).is_some() {
-		return Ok(false);
-	}
-	push_group(f, g)?;
-	Ok(true)
+	locked(f, || {
+		if load(f)?.group(&g.name).is_some() {
+			return Ok(false);
+		}
+		push_group(f, g)?;
+		Ok(true)
+	})
 }
 
 pub(crate) fn create_group(f: &Path, g: &GroupConfig) -> Result<()> {
 	if !crate::is_name(&g.name) {
 		bail!("group name {:?} must be lowercase kebab-case", g.name)
 	}
-	if load(f)?.group(&g.name).is_some() {
-		bail!(
-			"group {} exists already: change it with `shared-compute group set {}`",
-			g.name,
-			g.name
-		)
-	}
-	push_group(f, g)
+	locked(f, || {
+		if load(f)?.group(&g.name).is_some() {
+			bail!(
+				"group {} exists already: change it with `shared-compute group set {}`",
+				g.name,
+				g.name
+			)
+		}
+		push_group(f, g)
+	})
 }
 
 pub(crate) fn set_group(f: &Path, name: &str, e: &GroupEdit) -> Result<(GroupConfig, GroupConfig)> {
+	locked(f, || set_group_unlocked(f, name, e))
+}
+
+fn set_group_unlocked(f: &Path, name: &str, e: &GroupEdit) -> Result<(GroupConfig, GroupConfig)> {
 	let before = load(f)?
 		.group(name)
 		.cloned()
@@ -259,6 +303,10 @@ pub(crate) fn set_group(f: &Path, name: &str, e: &GroupEdit) -> Result<(GroupCon
 }
 
 pub(crate) fn kick(f: &Path, group: &str, peer: &str) -> Result<()> {
+	locked(f, || kick_unlocked(f, group, peer))
+}
+
+fn kick_unlocked(f: &Path, group: &str, peer: &str) -> Result<()> {
 	let cfg = load(f)?;
 	if cfg.group(group).is_none() {
 		bail!("no group {group}: `shared-compute group ls` lists them")
@@ -276,12 +324,16 @@ pub(crate) fn kick(f: &Path, group: &str, peer: &str) -> Result<()> {
 		}
 		Some(Some(_)) => {}
 	}
-	remove_peer(f, peer)?;
+	remove_peer_unlocked(f, peer)?;
 	load(f).context("the edited config.toml does not load")?;
 	Ok(())
 }
 
 pub(crate) fn add_listen(f: &Path, addr: &str) -> Result<bool> {
+	locked(f, || add_listen_unlocked(f, addr))
+}
+
+fn add_listen_unlocked(f: &Path, addr: &str) -> Result<bool> {
 	let mut doc = read(f)?;
 	let listen = doc
 		.entry("listen")
@@ -303,6 +355,10 @@ pub(crate) fn add_listen(f: &Path, addr: &str) -> Result<bool> {
 }
 
 pub(crate) fn remove_group(f: &Path, name: &str) -> Result<Option<Vec<String>>> {
+	locked(f, || remove_group_unlocked(f, name))
+}
+
+fn remove_group_unlocked(f: &Path, name: &str) -> Result<Option<Vec<String>>> {
 	let mut doc = read(f)?;
 	let Some(groups) = doc.get_mut("group").and_then(Item::as_array_of_tables_mut) else {
 		return Ok(None);
@@ -633,6 +689,34 @@ mod tests {
 		std::fs::write(&f, "name = \"alpha\"\n").unwrap();
 		assert!(Config::add_listen(&p, "0.0.0.0:7810").unwrap());
 		assert_eq!(Config::load(&p).unwrap().listen.tcp, ["0.0.0.0:7810"]);
+	}
+
+	#[test]
+	fn edits_at_the_same_moment_lose_nothing() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		let f = p.config_file();
+		// A temp file left by a crash, under the name an editor used to take, is neither used nor in the way.
+		std::fs::write(f.with_extension("toml.tmp"), "stale").unwrap();
+		std::thread::scope(|s| {
+			for t in 0..8 {
+				let p = &p;
+				s.spawn(move || {
+					for i in 0..5 {
+						let key = Identity::generate("x").public();
+						Config::upsert_peer(p, &PeerConfig::new(&format!("p{t}-{i}"), key)).unwrap();
+					}
+				});
+			}
+		});
+		assert_eq!(Config::load(&p).unwrap().peers.len(), 40);
+		let left: Vec<_> = std::fs::read_dir(&p.config_dir)
+			.unwrap()
+			.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+			.filter(|n| n.ends_with(".tmp") && n != "config.toml.tmp")
+			.collect();
+		assert!(left.is_empty(), "{left:?}");
 	}
 
 	#[cfg(unix)]

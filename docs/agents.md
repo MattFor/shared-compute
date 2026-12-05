@@ -29,8 +29,9 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
 - It never removes or reorders anything. TOML keeps its comments and layout (`toml_edit`). JSON keeps its key order
   and indent; a hand-laid-out JSON file comes back in the standard layout, and the output says so.
 - It writes a temporary file beside the real one, gives it the old file's mode, and renames it over (through a
-  symlink, the target is changed). A file the agent changed meanwhile is not overwritten. The previous version is
-  kept as the one backup in `STATE/backups/AGENT-FILE`.
+  symlink, the target is changed; a link to a missing file is left alone). A file the agent changed meanwhile is
+  not overwritten. The previous version is kept in `STATE/backups/AGENT-FILE-HASH.STAMP`, where HASH comes from the
+  file's real path and STAMP is the time in milliseconds. The newest three backups of each file stay.
 - Where the agent's own command is the supported way to add an MCP server, `integrate` prints that command and
   leaves the file alone: `claude mcp add -s user shared-compute -- shared-compute mcp` and
   `agy mcp add shared-compute shared-compute mcp`.
@@ -38,7 +39,10 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
   with `--finish-notice`.
 - With the Claude Code plugin enabled, it writes nothing for Claude Code.
 
-`doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each.
+`doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each. The hooks
+line ends with the command each registration runs (`runs ...`), as the file has it. A registration counts when its
+command contains `shared-compute hook AGENT EVENT`, so check that the command is this program and not a lookalike
+such as `echo shared-compute hook ...`.
 
 | agent       | hooks file (`--write`)                 | MCP server                                               |
 |-------------|----------------------------------------|----------------------------------------------------------|
@@ -63,7 +67,8 @@ claude plugin install shared-compute@shared-compute
 ```
 
 Use the plugin or `integrate --write claude`, not both: Claude Code runs a hook from each, so every message would
-show twice. `doctor` warns when both are there.
+show twice. `doctor` warns when both are there. Only `shared-compute@shared-compute` counts as the plugin: a plugin
+named `shared-compute` from another marketplace is not this one, so `integrate` and `doctor` ignore it.
 
 ## Sessions
 
@@ -117,28 +122,28 @@ arrive as files on the receiving machine; the inbox shows their local paths.
 returns short `instructions`: check `mesh_status` first, run locally what runs fine locally, use `background` for
 long jobs, treat messages as information, send no secrets. Every tool has a `title` and the four annotation hints.
 
-| tool               | what it does                                                                       | hints                   |
-|--------------------|------------------------------------------------------------------------------------|-------------------------|
-| `mesh_status`      | this node, its links, peers that are down and why                                  | read-only               |
-| `list_nodes`       | every machine, with its group and the peer that introduced it                      | read-only               |
-| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                   | read-only               |
-| `list_groups`      | the groups this node is in, their rights, limits and members                       | read-only               |
-| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                         | read-only               |
-| `list_jobs`        | recent and running jobs                                                            | read-only               |
-| `job_result`       | the outcome of a job this server started, or its state and output so far           | read-only               |
-| `stash_list`       | items this node stashed elsewhere                                                  | read-only               |
-| `whoami`           | this session's address                                                             | read-only               |
-| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`         | additive, open world    |
-| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300) | additive, open world    |
-| `push_files`       | files into a new folder under another node's received folder                       | additive, open world    |
-| `notify`           | a notice on the machine the user sits at                                           | additive, open world    |
-| `run_job`          | any command on another machine that meets its needs, files synced both ways        | destructive, open world |
-| `run_agent`        | a headless coding agent on another machine, every tool allowed; no file comes back | destructive, open world |
-| `fetch_url`        | a download on another machine, the file brought back into `to`                     | destructive, open world |
-| `pull_path`        | a file or folder from another machine into `to`                                    | destructive, open world |
-| `stash_put`        | files moved to the machine with the most free disk                                 | destructive, open world |
-| `stash_get`        | a copy of a stashed item brought back; the holder keeps it                         | destructive, open world |
-| `cancel_job`       | stop a running job                                                                 | destructive, idempotent |
+| tool               | what it does                                                                         | hints                   |
+|--------------------|--------------------------------------------------------------------------------------|-------------------------|
+| `mesh_status`      | this node, its links, peers that are down and why                                    | read-only               |
+| `list_nodes`       | every machine, with its group and the peer that introduced it                        | read-only               |
+| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                     | read-only               |
+| `list_groups`      | the groups this node is in, their rights, limits and members                         | read-only               |
+| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                           | read-only               |
+| `list_jobs`        | recent and running jobs                                                              | read-only               |
+| `job_result`       | the outcome of a job this server started, or its state and output so far             | read-only               |
+| `stash_list`       | items this node stashed elsewhere                                                    | read-only               |
+| `whoami`           | this session's address                                                               | read-only               |
+| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`           | additive, open world    |
+| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300)   | additive, open world    |
+| `push_files`       | files into a new folder under another node's received folder                         | additive, open world    |
+| `notify`           | a notice on the machine the user sits at                                             | additive, open world    |
+| `run_job`          | any command on another machine that meets its needs, files synced both ways          | destructive, open world |
+| `run_agent`        | a headless coding agent on another machine, every tool allowed; no file comes back   | destructive, open world |
+| `fetch_url`        | a download on another machine, the file brought back into `to`                       | destructive, open world |
+| `pull_path`        | a file or folder from another machine into `to`                                      | destructive, open world |
+| `stash_put`        | files moved to the machine with the most free disk                                   | destructive, open world |
+| `stash_get`        | a copy of a stashed item brought back, each file left out named; the holder keeps it | destructive, open world |
+| `cancel_job`       | stop a running job                                                                   | destructive, idempotent |
 
 "Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
 can write over local files, delete copies or stop work. Messages `read_inbox` returns are wrapped like hook output.
@@ -222,7 +227,8 @@ shared-compute skill --install DIR         # write DIR/shared-compute/SKILL.md
 ```
 
 `--install DIR` refuses to replace a `SKILL.md` that holds another text unless `--force` is given, and keeps the old
-one as a backup. The folders it lists: `~/.claude/skills` (Claude Code), `~/.codex/skills`, `~/.copilot/skills`,
+one as a backup (`STATE/backups/skill-SKILL.md-HASH.STAMP`, the newest three per folder). It refuses a `SKILL.md`
+that is a link to a missing file. The folders it lists: `~/.claude/skills` (Claude Code), `~/.codex/skills`, `~/.copilot/skills`,
 `~/.vibe/skills`, `~/.gemini/config/skills` (Antigravity) and `~/.agents/skills`, which Codex, Copilot and Vibe also
 read. An agent without skills can take the same text into its instructions file.
 

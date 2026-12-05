@@ -590,6 +590,20 @@ pub struct RunRequest {
 	pub group: Option<String>,
 	/// Never on this node: placement leaves it out with [`ELSEWHERE_NOTE`] (jobs MCP tools start).
 	pub elsewhere: bool,
+	/// What `jobs` lists in place of the command (`fetch NAME`: a URL may hold a token).
+	pub label: Option<String>,
+}
+
+impl RunRequest {
+	/// What `jobs` lists for this job: the label, else the command, cut to 80 characters.
+	pub fn listed(&self) -> String {
+		let full = self
+			.label
+			.clone()
+			.or_else(|| self.shell.clone())
+			.unwrap_or_else(|| self.argv.join(" "));
+		full.chars().take(80).collect()
+	}
 }
 
 /// The note placement gives this node for a job with `elsewhere`; a client checks a dry run for it, since a daemon
@@ -697,6 +711,23 @@ pub struct JobSummary {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn jobs_list_the_label_before_the_command() {
+		let mut r = RunRequest {
+			argv: vec!["curl".into(), "https://example.com/x?token=s3cret".into()],
+			..Default::default()
+		};
+		assert_eq!(r.listed(), "curl https://example.com/x?token=s3cret");
+		r.label = Some("fetch x".into());
+		assert_eq!(r.listed(), "fetch x");
+		r.shell = Some("y".repeat(100));
+		r.label = None;
+		assert_eq!(r.listed(), "y".repeat(80));
+		// An old client's request has no label.
+		let old: RunRequest = serde_json::from_str(r#"{"argv":["make"]}"#).unwrap();
+		assert_eq!((old.label, old.argv), (None, vec!["make".to_string()]));
+	}
 
 	#[test]
 	fn requests_are_tagged_json() {

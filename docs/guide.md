@@ -11,8 +11,8 @@ Requirements:
   same there; what differs is under [Other operating systems](#other-operating-systems).
 - ssh between machines, or a private network. Each pair needs a way in one direction only.
 - Rust 1.89 or newer to build.
-- Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` for `fetch` (Windows 10 and later
-  ship one); Git for Windows for jobs written for `sh` on Windows.
+- Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` 7.20.2 or newer for `fetch` (Windows 10
+  and later ship one); Git for Windows for jobs written for `sh` on Windows.
 
 `scripts/install` builds the binary (or takes one: `scripts/install PATH`), puts it in `~/.local/bin`, creates this
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
@@ -257,7 +257,8 @@ shared-compute agent --on laptop --agent codex 'Update the dependencies in ~/src
 ```
 
 `agent` starts a coding agent headless on that machine and prints its answer: `claude` (default), `codex`,
-`copilot`, `cursor`, `antigravity` (`agy`) or `vibe`. It is a job with `--no-inputs` that starts in the home
+`copilot`, `cursor`, `antigravity` (`agy`) or `vibe`. The prompt is never read as an option: `claude` and `codex`
+get it after `--`, and the others refuse a prompt that starts with `-`. It is a job with `--no-inputs` that starts in the home
 folder there, with a 30-minute time limit (`--timeout SECS` changes it). Its answer is its output: no file comes
 back to this machine. The agent may use every tool without asking,
 because nobody is there to answer. It needs only what any job needs there: the `jobs` permission and the agent's
@@ -342,7 +343,8 @@ shared-compute skill --install ~/.claude/skills
 ```
 
 `integrate` alone edits nothing. `--write` merges the entries into each named agent's files. It keeps what is there
-in its order, skips what is registered already, and keeps one backup of each changed file in the state folder. A
+in its order, skips what is registered already, and keeps the newest three backups of each changed file in the
+state folder. A
 file that does not parse is left alone, with the entry to merge by hand. Where the agent's own command registers
 MCP servers (Claude Code, Antigravity), `integrate` prints that command instead of editing the file. The optional
 finish notice needs `--finish-notice`.

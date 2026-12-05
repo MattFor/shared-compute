@@ -702,7 +702,10 @@ impl Node {
 		if matched.is_empty() && chat.target.node.is_none() {
 			return;
 		}
-		let from_session = chat.from_session.filter(|s| s.node == from);
+		let from_session = chat
+			.from_session
+			.filter(|s| s.node == from)
+			.and_then(sc_mesh::tidy::chat_session);
 		let attachments = local.unwrap_or_else(|| chat.attachments.iter().map(|a| self.expected(from, a)).collect());
 		let item = InboxItem {
 			id,
@@ -735,7 +738,7 @@ impl Node {
 				target: chat.target,
 				delivered: matched.clone(),
 				read: Vec::new(),
-				preview: chat.text.chars().take(120).collect(),
+				preview: sc_config::text::one_line(&chat.text, 120),
 				reply_to: chat.reply_to,
 			});
 		}

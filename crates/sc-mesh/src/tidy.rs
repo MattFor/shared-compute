@@ -1,0 +1,95 @@
+//! What other nodes say about themselves, made fit to keep and show: control characters, bidi controls and line
+//! separators dropped from every string, and every length and count capped. A node that lies in its own `NodeInfo`
+//! or `Chat` reaches no terminal or model with escapes, forged lines or megabytes of text.
+
+use sc_config::text::{is_hidden, one_line};
+use sc_proto::{Capability, NodeInfo, SessionAddr, SessionInfo};
+
+/// Most sessions kept from one node.
+pub const MAX_SESSIONS: usize = 64;
+/// Most capabilities kept from one node.
+pub const MAX_CAPS: usize = 512;
+/// Most names kept in each list of node names (links, introductions, who may run jobs or stash).
+pub const MAX_NAMES: usize = 1024;
+
+/// Whether `s` is shown as it is: not empty, at most `max` bytes, nothing hidden.
+fn plain(s: &str, max: usize) -> bool {
+	!s.is_empty() && s.len() <= max && !s.chars().any(is_hidden)
+}
+
+/// A session as `Node::register` would take it (agent at most 64 bytes, id 256), its name and folder cleaned and
+/// capped; `None` when its agent or id is not plain, since those address messages.
+fn session(mut s: SessionInfo) -> Option<SessionInfo> {
+	if !plain(&s.agent, 64) || !plain(&s.id, 256) {
+		return None;
+	}
+	s.name = s.name.map(|n| one_line(&n, 256));
+	s.cwd = one_line(&s.cwd, 4096);
+	Some(s)
+}
+
+/// A capability with a plain id of at most 128 bytes, its other text cleaned and capped; `None` otherwise. An id is
+/// never cut: a shorter one could match a requirement the real one does not.
+fn capability(mut c: Capability) -> Option<Capability> {
+	if !plain(&c.id, 128) {
+		return None;
+	}
+	c.version = c.version.map(|v| one_line(&v, 64));
+	c.description = one_line(&c.description, 200);
+	c.attrs = std::mem::take(&mut c.attrs)
+		.into_iter()
+		.filter(|(k, _)| plain(k, 64))
+		.take(32)
+		.map(|(k, v)| (k, one_line(&v, 256)))
+		.collect();
+	Some(c)
+}
+
+/// Clean and cap a `NodeInfo` another node sent, before this node keeps it. The signed original is kept apart for
+/// relaying; this is what this node shows and decides on.
+pub fn node_info(info: &mut NodeInfo) {
+	info.software = one_line(&info.software, 64);
+	info.os = one_line(&info.os, 32);
+	info.arch = one_line(&info.arch, 32);
+	info.hostname = one_line(&info.hostname, 255);
+	let caps = std::mem::take(&mut info.caps);
+	info.caps = caps.into_iter().filter_map(capability).take(MAX_CAPS).collect();
+	let sessions = std::mem::take(&mut info.sessions);
+	info.sessions = sessions.into_iter().filter_map(session).take(MAX_SESSIONS).collect();
+	for names in [&mut info.links, &mut info.accepts_jobs_from, &mut info.stash_from] {
+		names.retain(|n| plain(n, 255));
+		names.truncate(MAX_NAMES);
+	}
+	info.peers.retain(|p| plain(&p.name, 255));
+	info.peers.truncate(MAX_NAMES);
+	info.prekeys.truncate(4);
+}
+
+/// The sending session of a chat, when its agent and id are plain (as `Node::register` takes them); `None` drops it
+/// and the message then shows as from the node.
+pub fn chat_session(a: SessionAddr) -> Option<SessionAddr> {
+	(plain(&a.agent, 64) && plain(&a.id, 256) && plain(&a.node, 255)).then_some(a)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_chat_sender_with_hidden_or_long_fields_is_dropped() {
+		let a = |agent: &str, id: &str| SessionAddr {
+			node: "beta".into(),
+			agent: agent.into(),
+			id: id.into(),
+		};
+		assert!(chat_session(a("claude", "a1b2")).is_some());
+		for bad in [
+			a("claude\x1b[2J", "a1"),
+			a("claude", "a1\u{202e}"),
+			a("claude", &"x".repeat(257)),
+			a("", "a1"),
+		] {
+			assert!(chat_session(bad.clone()).is_none(), "{bad:?}");
+		}
+	}
+}
