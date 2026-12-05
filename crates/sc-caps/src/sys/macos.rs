@@ -26,7 +26,7 @@ pub(crate) fn on_battery(slow: Option<bool>) -> bool {
 	slow.unwrap_or(false)
 }
 
-pub(crate) use super::shared::{cpu, os_details};
+pub(crate) use super::shared::{CpuTimes, cpu, os_details};
 
 /// GPUs from `system_profiler SPDisplaysDataType -json`, the battery from `pmset -g batt`.
 pub(crate) async fn slow(path_env: &str, _have_nvidia: bool) -> Slow {

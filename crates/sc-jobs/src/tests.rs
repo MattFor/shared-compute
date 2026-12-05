@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[cfg(unix)]
+mod load;
+#[cfg(unix)]
 mod sandbox;
 #[cfg(windows)]
 mod windows;
@@ -25,7 +27,7 @@ fn cfg(name: &str, max_jobs: u32) -> Config {
 	Config {
 		name: name.into(),
 		jobs: JobsConfig {
-			max_jobs,
+			max_jobs: Some(max_jobs),
 			cpus_per_job: 1,
 			orphan_grace_s: 1,
 			..Default::default()
@@ -51,6 +53,7 @@ fn status(name: &str, max: u32, caps: Vec<sc_proto::Capability>) -> NodeStatus {
 				max,
 				busy: 0,
 				cpus_per_job: 1,
+				..Default::default()
 			},
 			accepts_jobs_from: vec!["*".into()],
 			auto_place: true,
@@ -94,7 +97,7 @@ fn net_at(home: tempfile::TempDir, alpha: Config, beta: Config, alpha_reach: cra
 	let sees = Arc::new(AtomicBool::new(true));
 	let s2 = sees.clone();
 	let caps = beta.capabilities.iter().map(declared).collect();
-	let nodes = vec![status("alpha", 0, vec![]), status("beta", beta.jobs.max_jobs, caps)];
+	let nodes = vec![status("alpha", 0, vec![]), status("beta", beta.jobs.ceiling(4), caps)];
 	let path = std::env::var("PATH").unwrap();
 	let exec = Arc::new(Executor::new(
 		Arc::new(beta),

@@ -109,7 +109,7 @@ pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<(
 			format!("{} x {:.1}", l.cpus, l.load1),
 			format!("{}/{}", mb(l.mem_avail_mb), mb(l.mem_total_mb)),
 			mb(l.disk_free_mb),
-			format!("{}/{}", i.slots.busy, i.slots.max),
+			jobs_cell(&i.slots),
 			i.sessions.len().to_string(),
 			ago(n.last_seen_ms),
 			if n.allow.is_empty() {
@@ -121,6 +121,12 @@ pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<(
 	}
 	out::table(&rows);
 	Ok(())
+}
+
+/// `busy/max`, and `auto` where the node admits by measured room (`max` is then its ceiling).
+fn jobs_cell(s: &sc_proto::Slots) -> String {
+	let auto = if s.auto { " auto" } else { "" };
+	format!("{}/{}{auto}", s.busy, s.max)
 }
 
 pub async fn caps(paths: &Paths, needs: &[String], json: bool) -> Result<()> {

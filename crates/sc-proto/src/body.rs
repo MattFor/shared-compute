@@ -142,6 +142,19 @@ pub struct Presence {
 	pub priority: i32,
 }
 
+impl Presence {
+	/// Milliseconds since the freshest sign of a person here (input or a typed prompt), when there is one.
+	pub fn freshest_ms(&self) -> Option<u64> {
+		self.idle_ms.into_iter().chain(self.prompt_age_ms).min()
+	}
+
+	/// A person was active here within `active_ms`: the one test notice routing (`active`) and placement ("in
+	/// use") share. No sign at all counts as nobody.
+	pub fn active_within(&self, active_ms: u64) -> bool {
+		self.freshest_ms().is_some_and(|age| age < active_ms)
+	}
+}
+
 /// A notice for the person, shown on the node where they are (or as configured).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,6 +265,11 @@ pub struct Slots {
 	pub busy: u32,
 	/// CPUs each job is pinned to.
 	pub cpus_per_job: u32,
+	/// Admission by measured room (`jobs.admit = "load"`): `max` is then a ceiling, and `room` says what fits now.
+	pub auto: bool,
+	/// More jobs of `cpus_per_job` CPUs it would start now (0: full now). With `auto` it is measured, and leaves out
+	/// the room it keeps for a person at the machine, so it never tells anyone whether a person is there.
+	pub room: u32,
 }
 
 /// One live agent session.
@@ -419,4 +437,48 @@ pub enum ReceiptState {
 pub struct E2eAck {
 	/// Envelope id.
 	pub id: MsgId,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::codec::{from_cbor, to_cbor};
+
+	#[derive(Debug, PartialEq, Serialize, Deserialize)]
+	struct OldSlots {
+		max: u32,
+		busy: u32,
+		cpus_per_job: u32,
+	}
+
+	#[test]
+	fn slots_cross_versions_both_ways() {
+		let old = OldSlots {
+			max: 2,
+			busy: 1,
+			cpus_per_job: 4,
+		};
+		let new: Slots = from_cbor(&to_cbor(&old).unwrap()).unwrap();
+		assert!(!new.auto && new.room == 0, "an older node's slots read as fixed slots");
+		let auto = Slots {
+			auto: true,
+			room: 9,
+			..new
+		};
+		let back: OldSlots = from_cbor(&to_cbor(&auto).unwrap()).unwrap();
+		assert_eq!(back, old, "an older node ignores the new fields");
+	}
+
+	#[test]
+	fn active_within_takes_the_freshest_sign() {
+		let p = |idle: Option<u64>, prompt: Option<u64>| Presence {
+			idle_ms: idle,
+			prompt_age_ms: prompt,
+			..Default::default()
+		};
+		assert!(!p(None, None).active_within(u64::MAX), "no sign is nobody");
+		assert!(p(Some(900_000), Some(1_000)).active_within(300_000));
+		assert!(!p(Some(300_000), None).active_within(300_000));
+		assert_eq!(p(Some(5), Some(7)).freshest_ms(), Some(5));
+	}
 }

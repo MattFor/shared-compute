@@ -236,8 +236,12 @@ impl Default for PolicyConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JobsConfig {
-	/// Most jobs at once here; 0 never runs jobs.
-	pub max_jobs: u32,
+	/// How this node decides it can start one more job: fixed slots, or measured room.
+	pub admit: Admit,
+	/// Most jobs at once here; 0 never runs jobs. Unset: 2 with `admit = "slots"`, the CPU count with `"load"`
+	/// (see [`JobsConfig::ceiling`]).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub max_jobs: Option<u32>,
 	/// CPUs each job is pinned to; 0 means half the CPUs.
 	pub cpus_per_job: u32,
 	/// Niceness of jobs.
@@ -271,6 +275,28 @@ pub struct JobsConfig {
 	pub mcp_here: bool,
 }
 
+/// `[jobs] admit`: how a node decides it can start one more job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Admit {
+	/// At most `max_jobs` at once, each in a CPU slot of its own (DESIGN.md, Limits).
+	#[default]
+	Slots,
+	/// As many as the measured CPU and memory room allows, within `max_jobs` (DESIGN.md, Resources).
+	Load,
+}
+
+impl JobsConfig {
+	/// Most jobs at once on a machine with `cpus` CPUs: `max_jobs`, or when it is unset 2 (slots) or `cpus`
+	/// (load, at least 1).
+	pub fn ceiling(&self, cpus: u32) -> u32 {
+		self.max_jobs.unwrap_or(match self.admit {
+			Admit::Slots => 2,
+			Admit::Load => cpus.max(1),
+		})
+	}
+}
+
 /// `[jobs] shell`: the shell for jobs given as text (`run -- "a && b"`, MCP `shell`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -289,7 +315,8 @@ pub enum JobShell {
 impl Default for JobsConfig {
 	fn default() -> Self {
 		Self {
-			max_jobs: 2,
+			admit: Admit::Slots,
+			max_jobs: None,
 			cpus_per_job: 0,
 			nice: 10,
 			auto_place: true,
@@ -1169,7 +1196,8 @@ stop_idle_min = 30
 		);
 		let c: Config = toml::from_str(&text).unwrap();
 		c.validate().unwrap();
-		assert_eq!(c.jobs.max_jobs, 0);
+		assert_eq!(c.jobs.max_jobs, Some(0));
+		assert_eq!(c.jobs.ceiling(16), 0);
 		assert_eq!(c.jobs.nice, 10, "defaults fill the rest of a table");
 		assert!(c.peer("desktop").unwrap().may(Permission::Jobs));
 		assert_eq!(
@@ -1180,5 +1208,31 @@ stop_idle_min = 30
 		assert!(c.policy.introduced_send.is_empty(), "introduced nodes get nothing");
 		assert!(matches!(c.peer("desktop").unwrap().dial, Some(DialSpec::Ssh(_))));
 		assert_eq!(c.capabilities[0].runner.as_ref().unwrap().stop_idle_min, Some(30));
+	}
+
+	#[test]
+	fn an_unset_max_jobs_stays_unset_and_follows_admit() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		let (c, _) = init(&p, Some("alpha")).unwrap();
+		let text = std::fs::read_to_string(p.config_file()).unwrap();
+		assert!(
+			!text.contains("max_jobs") && text.contains("admit = \"slots\""),
+			"{text}"
+		);
+		assert_eq!(Config::load(&p).unwrap().jobs.max_jobs, None, "unset survives a save");
+		assert_eq!(c.jobs.ceiling(16), 2, "slots: today's two");
+		let load = |extra: &str| -> JobsConfig {
+			toml::from_str::<Config>(&format!("name = \"a\"\n[jobs]\nadmit = \"load\"\n{extra}"))
+				.unwrap()
+				.jobs
+		};
+		assert_eq!(
+			(load("").ceiling(16), load("").ceiling(0)),
+			(16, 1),
+			"load: the CPU count"
+		);
+		assert_eq!(load("max_jobs = 6").ceiling(16), 6);
+		assert_eq!(load("max_jobs = 0").ceiling(16), 0, "0 still runs nothing");
 	}
 }

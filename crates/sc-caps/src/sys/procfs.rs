@@ -26,6 +26,27 @@ impl Sampler {
 	}
 }
 
+/// CPU time counters from `/proc/stat`, for the busy share between two reads.
+#[derive(Default)]
+pub(crate) struct CpuTimes(Option<(u64, u64)>);
+
+impl CpuTimes {
+	/// The busy share of all CPUs since the last call and how many CPUs `/proc/stat` lists; `None` the first time,
+	/// and where it cannot be read (Android hides it from apps).
+	pub(crate) fn share(&mut self) -> Option<(f64, u32)> {
+		let (busy, total, cpus) = crate::parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)?;
+		let (b0, t0) = self.0.replace((busy, total))?;
+		let dt = total.checked_sub(t0).filter(|d| *d > 0)?;
+		Some(((busy.saturating_sub(b0) as f64 / dt as f64).clamp(0.0, 1.0), cpus))
+	}
+
+	/// `(total, available)` memory in MB, when `/proc/meminfo` says.
+	pub(crate) fn mem(&mut self) -> Option<(u64, u64)> {
+		let (total, avail) = crate::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?);
+		(total > 0).then_some((total, avail))
+	}
+}
+
 /// Any battery discharging, from `/sys/class/power_supply` (cheap: read on every sample).
 pub(crate) fn on_battery(_slow: Option<bool>) -> bool {
 	crate::on_battery(Path::new("/sys/class/power_supply"))

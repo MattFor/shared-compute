@@ -106,8 +106,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 					group,
 					..Default::default()
 				};
+				let busy = node.origin.in_use();
 				ApiResponse::Placement {
-					candidates: sc_jobs::place(&node.nodes(), &node.me, &req, 0.0, &|_| false),
+					candidates: sc_jobs::place_with(&node.nodes(), &node.me, &req, 0.0, &|_| false, &|n| {
+						busy.contains(n)
+					}),
 				}
 			}
 			Err(e) => error(format!("{e:#}")),

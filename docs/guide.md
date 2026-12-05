@@ -221,6 +221,34 @@ the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_loa
 it is short of memory or busy ([config.md](config.md#jobs)). Run such jobs from an empty folder or with
 `--no-inputs`: from a folder outside git, `run` sends the whole folder.
 
+### How many jobs a machine takes
+
+By default a machine runs at most `max_jobs` jobs at once (2), each on CPUs of its own. A machine with idle cores
+takes more when it measures its room:
+
+```toml
+[jobs]
+admit = "load"
+cpus_per_job = 4
+```
+
+It then starts a job when it has CPUs and memory free for it now, by its own reading. Jobs that idle leave room for
+more, so fifteen light jobs can share sixteen CPUs. For its first 45 seconds a job counts with its whole
+`cpus_per_job`, because a build loads the CPUs only after its sync. A burst therefore starts in steps, never all on
+one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While someone uses the machine, a quarter
+stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
+to another machine.
+
+`max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
+delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of
+memory unless `--mem` says more, and the larger of 1 GiB and a tenth of the memory stays free: a job starts only with
+about 2 GiB available.
+
+`shared-compute nodes` shows such a machine as `3/16 auto` (3 jobs, at most 16). `where` says what placement sees:
+`room for 9 more jobs`, `full now`, or `in use: 8 of 32 CPUs kept free`. Whatever its `admit`, placement prefers an
+idle machine to one someone uses, and a busy machine in use sheds work first. Its own jobs stay on it while it has
+spare cores.
+
 ## Coding agents on other machines
 
 ```sh

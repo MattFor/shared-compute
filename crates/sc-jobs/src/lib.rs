@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
+mod admit;
 mod executor;
 pub mod fsx;
 pub mod manifest;
@@ -21,9 +22,10 @@ mod sandbox;
 #[cfg(test)]
 mod tests;
 
+pub use admit::Reading;
 pub use executor::{Executor, SUBMIT_MAX_AGE_MS};
-pub use origin::{KeptRules, Origin, WAKE_WAIT};
-pub use place::{best_runner, place};
+pub use origin::{InUse, KeptRules, Origin, WAKE_WAIT};
+pub use place::{best_runner, place, place_with};
 pub use run::OUTPUT_CHUNK;
 
 /// Outgoing job frames: `(destination node, frame)`.

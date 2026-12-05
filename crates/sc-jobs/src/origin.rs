@@ -1,7 +1,7 @@
 //! The origin: jobs this node asked for, wherever they run.
 
 use crate::fsx::{self, HashCache, Incoming};
-use crate::place::{place, runner_for};
+use crate::place::{place_with, runner_for};
 use crate::run::{self, Job, Kill, KillTx, Launch, Sink, Stop, set_kill, to_event};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, short_command, slug, workspace_key};
@@ -27,6 +27,9 @@ pub const WAKE_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(250);
 const MB: f64 = 1024.0 * 1024.0;
 
+/// Which nodes a person is using now, asked once for each placement (the daemon answers from their presence).
+pub type InUse = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
+
 /// Jobs this node asked for.
 pub struct Origin {
 	s: Arc<Shared>,
@@ -40,6 +43,7 @@ struct Shared {
 	jobs: Mutex<HashMap<JobId, Entry>>,
 	synced: Mutex<HashSet<(String, String)>>,
 	kept: Mutex<HashMap<JobId, (StashEntry, KeptRules)>>,
+	in_use: Mutex<Option<InUse>>,
 }
 
 struct Entry {
@@ -87,8 +91,19 @@ impl Origin {
 				jobs: Mutex::new(HashMap::new()),
 				synced: Mutex::new(HashSet::new()),
 				kept: Mutex::new(HashMap::new()),
+				in_use: Mutex::new(None),
 			}),
 		}
+	}
+
+	/// How placement learns which nodes a person is using (until this is called, none).
+	pub fn set_in_use(&self, f: InUse) {
+		*lock(&self.s.in_use) = Some(f);
+	}
+
+	/// The nodes a person is using now, as placement counts them.
+	pub fn in_use(&self) -> HashSet<String> {
+		self.s.in_use_now()
 	}
 
 	/// Run a job to the end: build the manifest, place it (`nodes` from the mesh, including this node), submit,
@@ -185,6 +200,12 @@ impl Shared {
 		}
 	}
 
+	/// The nodes a person is using now.
+	fn in_use_now(&self) -> HashSet<String> {
+		let f = lock(&self.in_use).clone();
+		f.map(|f| f()).unwrap_or_default()
+	}
+
 	/// The folders, the manifest and the ranked nodes a run starts from.
 	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus]) -> Result<Plan> {
 		let me = &self.cfg.name;
@@ -214,9 +235,15 @@ impl Shared {
 		let total: u64 = manifest.iter().map(|e| e.size).sum();
 		let ws = workspace_key(me, &root);
 		let synced = lock(&self.synced).clone();
-		let cands = place(nodes, me, req, total as f64 / MB, &|n: &str| {
-			synced.contains(&(n.to_string(), ws.clone()))
-		});
+		let busy = self.in_use_now();
+		let cands = place_with(
+			nodes,
+			me,
+			req,
+			total as f64 / MB,
+			&|n: &str| synced.contains(&(n.to_string(), ws.clone())),
+			&|n: &str| busy.contains(n),
+		);
 		Ok(Plan {
 			root,
 			cwd_abs,
@@ -402,7 +429,8 @@ impl Shared {
 				..n.clone()
 			})
 			.collect();
-		let Some(best) = place(&woken, &self.cfg.name, req, transfer_mb, cached)
+		let busy = self.in_use_now();
+		let Some(best) = place_with(&woken, &self.cfg.name, req, transfer_mb, cached, &|n| busy.contains(n))
 			.into_iter()
 			.find(|c| c.eligible)
 		else {
@@ -502,6 +530,7 @@ impl Shared {
 				}
 				JobMsg::Queued { ahead } => {
 					tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
+					self.update(ctx.job, |e| e.summary.state = "queued".into());
 					let _ = ev(JobEvent::Queued { ahead }).await;
 				}
 				JobMsg::Need { paths } => {
@@ -524,12 +553,16 @@ impl Shared {
 					sink.send(JobMsg::InputsDone).await;
 				}
 				m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
-					if let JobMsg::Exited { code, .. } = &m {
-						let code = *code;
-						self.update(ctx.job, |e| {
-							e.summary.code = code;
-							e.summary.state = "exited".into();
-						});
+					match &m {
+						JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
+						JobMsg::Exited { code, .. } => {
+							let code = *code;
+							self.update(ctx.job, |e| {
+								e.summary.code = code;
+								e.summary.state = "exited".into();
+							});
+						}
+						_ => {}
 					}
 					if let Some(e) = to_event(node, m) {
 						let _ = ev(e).await;
