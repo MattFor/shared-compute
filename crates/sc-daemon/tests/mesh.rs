@@ -1127,13 +1127,22 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 	})
 	.await;
 
-	// On b, kicking a forgets c, which only a introduced, at once.
-	Config::kick(&b.paths, "a", "a").unwrap();
-	assert!(matches!(b.ask(ApiRequest::Reload).await, ApiResponse::Ok));
-	assert_eq!(names(&nodes(&b).await), ["b"]);
-	assert!(members(&b, "a").await.is_empty());
+	until("c to see b through a", async || {
+		members(&c, "a")
+			.await
+			.contains(&("b".to_string(), Some("a".to_string()), false))
+	})
+	.await;
 
-	// Kicking b drops its entry and its key, and a closes its link at once.
+	// On c, kicking a forgets b, which only a introduced, at once.
+	Config::kick(&c.paths, "a", "a").unwrap();
+	assert!(matches!(c.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	assert_eq!(names(&nodes(&c).await), ["c"]);
+	assert!(members(&c, "a").await.is_empty());
+
+	// Kicking b drops its entry and its key, and a closes the link b still holds.
+	let linked = async |h: &Home, peer: &str| matches!(h.ask(ApiRequest::Status).await, ApiResponse::Status(s) if s.links.iter().any(|l| l.peer == peer));
+	assert!(linked(&a, "b").await);
 	Config::kick(&a.paths, "team", "b").unwrap();
 	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
 	until(

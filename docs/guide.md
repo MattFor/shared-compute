@@ -77,15 +77,18 @@ shared-compute group show team               # desktop: alice and bob, online an
   `[discovery] mdns = true` they link directly on the same network.
 
 A new group may send messages and introduce its members to each other, nothing more. `group set` changes only the keys
-it names:
+it names. Each machine decides for itself: `allow` is what others may do on it, `send` is what it sends them. For
+`alice` to run jobs on `desktop`, both sides say so:
 
 ```sh
-shared-compute group set team --allow message,introduce,jobs --max-jobs 2
+shared-compute group set team --allow message,introduce,jobs --max-jobs 2    # desktop: members may run 2 jobs here
+shared-compute group set desktop --send jobs                                 # alice: may send jobs to desktop
 ```
 
-It says in one line what members can now do here, and names each peer that keeps narrower rights of its own. For
-`alice` and `bob` to run jobs on each other, each adds `jobs` to `--allow` and `--introduced-allow` of its own group
-for `desktop`. `group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
+`group set` says in one line what members can now do here, and names each peer that keeps narrower rights of its own.
+For `alice` and `bob` to run jobs on each other as well, each adds
+`--allow message,introduce,jobs --introduced-allow message,jobs --introduced-send jobs` on its group for `desktop`.
+`group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
 it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
 
