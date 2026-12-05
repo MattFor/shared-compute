@@ -1160,6 +1160,63 @@ async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
 	ta.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_counts_the_jobs_its_members_run_here() {
+	use Permission::{Jobs, Message};
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut guest = b.peer(&[Message, Jobs], false);
+	guest.group = Some("team".into());
+	let mut ca = a.config(vec![guest]);
+	// No sandbox, so the test needs no bubblewrap.
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Jobs],
+		sandbox: false,
+		..Default::default()
+	}];
+	ca.save(&a.paths).unwrap();
+	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
+	let (ta, tb) = (a.start().await, b.start().await);
+	sees(&b, "a", |i| i.accepts_jobs_from.iter().any(|x| x == "b")).await;
+	let running = async || {
+		groups(&a)
+			.await
+			.into_iter()
+			.find(|g| g.name == "team")
+			.map(|g| g.running_jobs)
+	};
+	assert_eq!(running().await, Some(0));
+	let ws = b.path("ws");
+	std::fs::create_dir_all(&ws).unwrap();
+	let mut c = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
+	c.start(&ApiRequest::Run(RunRequest {
+		root: ws.display().to_string(),
+		cwd: ws.display().to_string(),
+		shell: Some("sleep 30".into()),
+		on: Some("a".into()),
+		no_inputs: true,
+		..Default::default()
+	}))
+	.await
+	.unwrap();
+	let job = loop {
+		match tokio::time::timeout(WAIT, c.next()).await.unwrap().unwrap() {
+			Some(ApiResponse::Job(JobEvent::Placed { job, .. })) => break job,
+			Some(ApiResponse::Job(_)) => {}
+			other => panic!("{other:?}"),
+		}
+	};
+	until("a to count b's job", async || running().await == Some(1)).await;
+	assert!(matches!(b.ask(ApiRequest::Cancel { job }).await, ApiResponse::Ok));
+	until("the job to end", async || running().await == Some(0)).await;
+	for h in [&a, &b] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb] {
+		t.await.unwrap().unwrap();
+	}
+}
+
 /// What a job printed, and its exit code (`None` when it never ran).
 fn ran(events: &[ApiResponse]) -> (String, Option<i32>) {
 	let mut out = String::new();

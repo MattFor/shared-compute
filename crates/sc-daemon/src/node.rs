@@ -899,6 +899,19 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_listener_bound_on_demand_needs_no_restart() {
+		let l = |tcp: &[&str], max_pending| sc_config::ListenConfig {
+			tcp: tcp.iter().map(ToString::to_string).collect(),
+			max_pending,
+			..Default::default()
+		};
+		let running = l(&["127.0.0.1:7810", "0.0.0.0:7811"], 32);
+		assert!(same_listen(&l(&["0.0.0.0:7811", " 127.0.0.1:7810"], 32), &running));
+		assert!(!same_listen(&l(&["127.0.0.1:7810"], 32), &running));
+		assert!(!same_listen(&l(&["127.0.0.1:7810", "0.0.0.0:7811"], 8), &running));
+	}
+
+	#[test]
 	fn peer_addresses() {
 		let p = |addrs: Vec<String>, dial: Option<DialSpec>| PeerConfig {
 			dial,
