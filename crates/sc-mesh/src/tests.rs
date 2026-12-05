@@ -2080,14 +2080,42 @@ async fn members_dialing_each_other_at_once_keep_one_link() {
 		.set_lan_members(BTreeMap::from([("b".to_string(), rec(at_b, &ib))]));
 	b.mesh
 		.set_lan_members(BTreeMap::from([("a".to_string(), rec(at_a, &ia))]));
-	until("a direct link between a and b", || {
-		hops(&a, "b") == Some(1) && hops(&b, "a") == Some(1)
+	// Both ends keep one link, the one the lower name dialed.
+	until("one link between a and b, a's at both ends", || {
+		links_to(&a, "b") == ["a"] && links_to(&b, "a") == ["a"]
 	})
 	.await;
 	tokio::time::sleep(Duration::from_millis(500)).await;
-	// Both ends keep the link the lower name dialed.
-	assert_eq!(links_to(&a, "b"), ["a"]);
-	assert_eq!(links_to(&b, "a"), ["a"]);
+	assert_eq!(
+		(links_to(&a, "b"), links_to(&b, "a")),
+		(vec!["a".to_string()], vec!["a".to_string()])
+	);
+	assert_eq!((hops(&a, "b"), hops(&b, "a")), (Some(1), Some(1)));
+}
+
+#[tokio::test]
+async fn a_member_loses_its_lan_dialer_and_link_when_its_introducer_leaves_the_config() {
+	let (a, b, _h, ia, ib) = members_of_h().await;
+	let rec = LanRecord {
+		addr: tcp_for(&b.mesh).await,
+		fp: fingerprint(&ib.public()),
+	};
+	a.mesh.set_lan_members(BTreeMap::from([("b".to_string(), rec)]));
+	until("a links to b on the LAN", || a.mesh.st().link_to("b").is_some()).await;
+	// As `group kick` or `group leave` leaves the config: h gone, its introductions with it.
+	let mut without_h = cfg(&ia, vec![]);
+	without_h.groups = vec![GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	a.mesh.reload(Arc::new(without_h));
+	let st = a.mesh.st();
+	assert!(
+		!st.introduced.contains_key("b") && !st.dials.contains_key("b"),
+		"at once"
+	);
+	drop(st);
+	until("a's link to b to close", || a.mesh.st().link_to("b").is_none()).await;
 }
 
 #[tokio::test]
