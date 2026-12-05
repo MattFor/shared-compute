@@ -348,7 +348,9 @@ NodeInfo {
 Capability { id: String, version: Option<String>, attrs: BTreeMap<String,String>, description: String,
              runner: bool, exclusive: bool, state: Ready | Startable | Down }
 Load { cpus: u32, load1: f32, mem_total_mb: u64, mem_avail_mb: u64, on_battery: bool, weight: f32 }
-Slots { max: u32, busy: u32, cpus_per_job: u32 }
+Slots { max: u32, busy: u32, cpus_per_job: u32,
+        auto: bool,                    // admission by measured room (`jobs.admit = "load"`): `max` is a ceiling
+        room: u32 }                    // more jobs of `cpus_per_job` CPUs it would start now (0: full now)
 SessionInfo { agent: String, id: String, name: Option<String>, cwd: String, pid: Option<u32>,
               started_ms: Option<u64>, last_seen_ms: u64, hooks: bool }
 Chat { target: ChatTarget, from_session: Option<SessionAddr>, text: String, reply_to: Option<[u8;16]>, ts_ms }
@@ -436,7 +438,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
-  with `taskset` where present, with `CARGO_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
+  (a CPU set of its own slot; in load mode see Admission) with `taskset` where present, with `CARGO_BUILD_JOBS`,
+  `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
   `HOME`, `LANG`, `TERM` from the daemon (a sandboxed job: see Sandbox).
 - **Artefacts**: after exit, the executor sends back new or changed non-ignored files (when `return_changed`) and
@@ -451,6 +454,30 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
   with `jobs.min_mem_mb` or `jobs.max_load` set refuses a new job while its own live reading (`MemAvailable`, the
   1-minute load average) passes the limit; the origin then tries the next candidate.
+- **Admission**: `jobs.admit` decides when a node starts one more job. `slots` (the default): at most
+  `jobs.max_jobs` jobs at once (unset: 2), each pinned to a CPU set of its own. `load`: a job starts when this node
+  has room for it now, by its own measurement, and otherwise queues (with `queue_s`) or is refused. Room is:
+  - CPUs: the CPU count, less a reserve, less the CPUs busy now, less the whole charge of each job younger than
+    45 s. The reserve is 1 CPU, or an eighth of the CPUs when that is more; while the node is in use, a quarter, and
+    at least one more than when idle. A one-CPU node keeps none while idle. "Busy now" is the CPU time used, read
+    every 2 s and smoothed over about 5 s (`/proc/stat` on Linux and Android, sysinfo on macOS and Windows); where
+    the OS gives neither, the 1-minute load average stands in. With no reading, or one older than 10 s, every job
+    counts whole as long as it runs. A young job counts whole because a build's load arrives after its sync: a burst
+    is never admitted on one idle reading. After 45 s only what is measured counts, so jobs that idle leave room for
+    more.
+  - Memory: available memory, less a floor (the largest of 1 GiB, a tenth of the total and `jobs.min_mem_mb`),
+    must cover the job's `mem_mb`, at least 1 GiB, after the same charge for each young job.
+  - Load: `jobs.max_load` refuses while the load average (where there is none, the busy CPUs) is above it.
+  - Ceiling: `jobs.max_jobs` stays the hard limit on admitted jobs (unset: the CPU count; 0: no jobs).
+
+  A job is charged `cpus_per_job` CPUs (a group's lower value applies), but never more than the node gives jobs
+  at all, so a wide job still runs on an idle node. It is pinned to that many CPUs, the least pinned outside the
+  reserve (the lowest-numbered CPUs); sets may overlap. A node is **in use** while its own presence shows a person
+  active within `presence.active_s` (the test notice routing uses): new jobs then start only inside the smaller
+  room, and running jobs go on. A waiting job looks again when a job ends, when a reading arrives and every 5 s.
+  With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
+  node's own reading; nothing another node sends changes what it admits. `Slots.room` leaves out the in-use
+  reserve, so what a node advertises never tells whether a person is there.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -482,8 +509,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000
   files), and refuses the job when a part is more than 60 s late. A manifest that fits stays in one `Submit`.
-- **Queue**: with `queue_s`, a node with no free slot answers `Queued { ahead }` and starts the job when a slot frees,
-  or rejects it after `queue_s`.
+- **Queue**: with `queue_s`, a node with no free slot (in load mode: no room) answers `Queued { ahead }` and starts
+  the job when a slot frees (room appears), or rejects it after `queue_s`.
 - **Group limits**: a job from a member of a group (see Teams) also runs within that group's `[[group]]` entry on
   the executing node, read when the `Submit` arrives: at most `max_jobs` of the group's jobs hold a slot at once
   (inside `jobs.max_jobs`; a job with `queue_s` waits for the group's slot, then a node slot, within that one
@@ -954,7 +981,8 @@ introduced_allow = ["message"]
 introduced_send = []            # jobs, store, notify: what this node may send to introduced nodes
 
 [jobs]
-max_jobs = 2                    # 0: never run jobs here
+admit = "slots"                 # or "load": as many jobs as the measured room allows (see Jobs, Admission)
+max_jobs = 2                    # 0: never run jobs here; unset: 2 (slots) or the CPU count (load)
 cpus_per_job = 8                # default: half the CPUs
 nice = 10
 auto_place = true

@@ -292,6 +292,9 @@ async fn serve(
 	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
 	tasks.spawn(node.clone().publish_loop());
 	tasks.spawn(node.clone().heartbeat_loop());
+	if node.engines.jobs.admit == sc_config::Admit::Load {
+		tasks.spawn(node.clone().meter_loop());
+	}
 	tasks.spawn(node.clone().probe_loop());
 	tasks.spawn(node.clone().housekeeping());
 	tasks.spawn(node.clone().paths_loop());

@@ -1526,3 +1526,76 @@ fn first_run_a_team_of_three_in_five_commands() {
 		"{other}"
 	);
 }
+
+/// Stops one daemon when the test ends, passed or not.
+#[cfg(unix)]
+struct Stops<'a>(&'a Node);
+
+#[cfg(unix)]
+impl Drop for Stops<'_> {
+	fn drop(&mut self) {
+		shutdown(&self.0.path("state/daemon.sock"));
+		let end = Instant::now() + Duration::from_secs(5);
+		while !procs(&self.0.home).is_empty() && Instant::now() < end {
+			std::thread::sleep(Duration::from_millis(50));
+		}
+		procs(&self.0.home).into_iter().for_each(kill);
+	}
+}
+
+/// A node with `jobs.admit = "load"` runs three light jobs side by side, where slots mode with `max_jobs = 1`
+/// refuses the second. The load it measures comes from a test file, so the machine running the test never matters.
+#[cfg(unix)]
+#[test]
+fn a_load_mode_node_runs_light_jobs_side_by_side() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node {
+		name: "a",
+		home: root.path().join("a"),
+	};
+	std::fs::create_dir(&a.home).unwrap();
+	a.ok(&["init", "--name", "a"]);
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.env.path = std::env::var("PATH").unwrap_or_default();
+	c.jobs.probe_tools.clear();
+	c.presence.source = "none".into();
+	c.mesh.gossip_s = 1;
+	(c.jobs.admit, c.jobs.max_jobs, c.jobs.cpus_per_job) = (sc_config::Admit::Load, None, 1);
+	c.save(&p).unwrap();
+	let load = a.path("load");
+	std::fs::write(&load, "cpus=8 busy=0 mem_total_mb=64000 mem_avail_mb=60000").unwrap();
+	let mut d = a.command(&["daemon", "--detach"], false);
+	d.env(sc_caps::TEST_LOAD_ENV, &load);
+	let o = finish(d, "", WAIT);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	let _stops = Stops(&a);
+	until("a to answer", || a.sc(&["status"]).code == Some(0));
+
+	// Each job waits until all three have started: run one at a time, they would time out.
+	let marks = a.path("marks");
+	std::fs::create_dir(&marks).unwrap();
+	let m = q(&marks.display().to_string());
+	let outs: Vec<Out> = std::thread::scope(|s| {
+		let jobs: Vec<_> = (0..3)
+			.map(|i| {
+				let script = format!(
+					"touch {m}/{i}; n=0; while [ $(ls {m} | wc -l) -lt 3 ]; do n=$((n+1)); [ $n -gt 200 ] && exit 9; \
+					 sleep 0.1; done; echo side by side"
+				);
+				let a = &a;
+				s.spawn(move || a.sc(&["run", "--no-inputs", "--", "sh", "-c", &script]))
+			})
+			.collect();
+		jobs.into_iter().map(|j| j.join().unwrap()).collect()
+	});
+	for o in &outs {
+		assert_eq!((o.code, o.stdout.as_str()), (Some(0), "side by side\n"), "{}", o.stderr);
+	}
+	// Unset `max_jobs` is the CPU count, here the test file's.
+	until("a to advertise its ceiling", || {
+		let v = a.json(&["nodes"]);
+		let me = &v.as_array().unwrap().iter().find(|n| n["info"]["name"] == "a").unwrap()["info"]["slots"];
+		me["auto"] == true && me["max"] == 8
+	});
+}

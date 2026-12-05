@@ -33,6 +33,8 @@ const SESSIONS_EVERY: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_secs(300);
 const DESKTOP_RETRY: Duration = Duration::from_secs(60);
 const PATHS_EVERY: Duration = Duration::from_secs(60);
+/// How often admission by measured room reads this machine (a reading older than 10 s counts as none).
+const METER_EVERY: Duration = Duration::from_secs(2);
 
 /// Everything the daemon's tasks share.
 pub(crate) struct Node {
@@ -399,6 +401,34 @@ impl Node {
 			self.mesh.set_path_hints(self.path_hints());
 			let every = self.cfg().mesh.gossip_s.max(1) * if metered { 2 } else { 1 };
 			tokio::time::sleep(Duration::from_secs(every)).await;
+		}
+	}
+
+	/// Admission by measured room (`jobs.admit = "load"`): read this machine every few seconds and give the executor
+	/// the reading, with whether a person is using it now (its own presence, by the test notices use).
+	pub async fn meter_loop(self: Arc<Self>) {
+		let mut meter = sc_caps::Meter::new();
+		loop {
+			let Ok((m, back)) = tokio::task::spawn_blocking(move || {
+				let r = meter.read();
+				(r, meter)
+			})
+			.await
+			else {
+				return;
+			};
+			meter = back;
+			let active_ms = self.cfg().presence.active_s.saturating_mul(1000);
+			let in_use = self.heartbeat.borrow().presence.active_within(active_ms);
+			self.executor.set_reading(sc_jobs::Reading {
+				cpus: m.cpus,
+				busy: m.busy,
+				load1: m.load1,
+				mem_total_mb: m.mem_total_mb,
+				mem_avail_mb: m.mem_avail_mb,
+				in_use,
+			});
+			tokio::time::sleep(METER_EVERY).await;
 		}
 	}
 
