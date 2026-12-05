@@ -50,6 +50,15 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		row(["down", &list(down)]),
 		row(["jobs", &format!("{} running here", s.running_jobs)]),
 		row(["outbox", &format!("{} waiting", s.outbox)]),
+		row([
+			"listen",
+			&if s.listen.is_empty() {
+				"- (no TCP listener: `shared-compute invite --listen` opens one)".to_string()
+			} else {
+				s.listen.join(", ")
+			},
+		]),
+		row(["invites", &format!("{} open", s.invites)]),
 	]);
 	Ok(())
 }
@@ -61,14 +70,24 @@ async fn node_list(paths: &Paths) -> Result<Vec<NodeStatus>> {
 	}
 }
 
-pub async fn nodes(paths: &Paths, json: bool) -> Result<()> {
-	let nodes = node_list(paths).await?;
+/// `nodes [--group NAME]`: every node this one knows, or only the members of group `group` here.
+pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<()> {
+	if let Some(g) = &group
+		&& Config::load(paths).is_ok_and(|c| c.group(g).is_none())
+	{
+		return Err(anyhow!("no group {g}: `shared-compute group ls` lists them"));
+	}
+	let mut nodes = node_list(paths).await?;
+	if let Some(g) = &group {
+		nodes.retain(|n| n.group.as_ref() == Some(g));
+	}
 	if json {
 		return out::json(&nodes);
 	}
 	let mut rows = vec![row([
 		"NODE",
 		"STATE",
+		"GROUP",
 		"HOPS",
 		"SYSTEM",
 		"CPU",
@@ -84,6 +103,7 @@ pub async fn nodes(paths: &Paths, json: bool) -> Result<()> {
 		rows.push(vec![
 			i.name.clone(),
 			if n.online { "online" } else { "offline" }.into(),
+			n.group.clone().unwrap_or_else(|| "-".into()),
 			n.hops.map_or_else(|| "-".into(), |h| h.to_string()),
 			format!("{}/{}", i.os, i.arch),
 			format!("{} x {:.1}", l.cpus, l.load1),
