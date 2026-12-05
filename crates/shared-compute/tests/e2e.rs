@@ -1472,4 +1472,56 @@ fn first_run_a_team_of_three_in_five_commands() {
 		.collect();
 	assert_eq!(names.len(), 2, "{nodes}");
 	assert!(names.contains(&"a") && names.contains(&"c"), "{nodes}");
+
+	// Through MCP, b lists its groups and messages every member of one, the introduced c included.
+	for n in [&a, &c] {
+		assert_eq!(n.hook(SID).code, Some(0));
+	}
+	let mut mcp = Mcp::new(&b);
+	let init = mcp.call(
+		1,
+		"initialize",
+		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}),
+	);
+	assert_eq!(init["result"]["serverInfo"]["name"], "shared-compute", "{init}");
+	mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+	let text = |v: &Value| {
+		v["result"]["content"][0]["text"]
+			.as_str()
+			.unwrap_or_default()
+			.to_string()
+	};
+	let groups = mcp.call(2, "tools/call", json!({"name": "list_groups", "arguments": {}}));
+	let t = text(&groups);
+	assert!(
+		groups["result"]["isError"] == false && t.contains("\"name\": \"a\"") && t.contains("\"c\""),
+		"{groups}"
+	);
+	let sent = mcp.call(
+		3,
+		"tools/call",
+		json!({"name": "send_message", "arguments": {"group": "a", "to": "claude", "message": "to the team via mcp"}}),
+	);
+	assert_eq!(sent["result"]["isError"], false, "{sent}");
+	for n in [&a, &c] {
+		let got = n.json(&["inbox", "--session", &format!("claude:{SID}"), "--wait", "20"]);
+		assert!(
+			got.as_array()
+				.unwrap()
+				.iter()
+				.any(|m| m["text"] == "to the team via mcp" && m["from_node"] == "b"),
+			"{} got {got}",
+			n.name
+		);
+	}
+	// A group b is not in is refused before anything is sent.
+	let other = mcp.call(
+		4,
+		"tools/call",
+		json!({"name": "send_message", "arguments": {"group": "team", "message": "x"}}),
+	);
+	assert!(
+		other["result"]["isError"] == true && text(&other).contains("list_groups"),
+		"{other}"
+	);
 }

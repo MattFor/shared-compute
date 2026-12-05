@@ -1273,6 +1273,39 @@ fn mcp_every_tool_through_tools_call() {
 		))
 		.contains("exit code 0")
 	);
+	// list_sessions, find_environment and run_job narrowed to a group the daemon reports; another one is refused.
+	ok(call(&mut m, "list_sessions", json!({"group": "team"})));
+	ok(call(&mut m, "find_environment", json!({"needs": [], "group": "team"})));
+	ok(call(
+		&mut m,
+		"run_job",
+		json!({"command": "make", "cwd": cwd, "group": "team"}),
+	));
+	for tool in ["list_sessions", "find_environment"] {
+		assert!(fails(call(&mut m, tool, json!({"group": "other"}))).contains("list_groups"));
+	}
+	assert!(
+		fails(call(
+			&mut m,
+			"run_job",
+			json!({"command": "make", "cwd": cwd, "group": "other"})
+		))
+		.contains("list_groups")
+	);
+	let filtered: Vec<String> = f
+		.seen()
+		.into_iter()
+		.filter_map(|r| match r {
+			ApiRequest::Sessions { group, .. } | ApiRequest::Caps { group, .. } => group,
+			ApiRequest::Run(q) => q.group,
+			_ => None,
+		})
+		.collect();
+	assert_eq!(
+		filtered,
+		["team", "team", "team"],
+		"the other group never reached the daemon"
+	);
 
 	// fetch_url and pull_path: checked before the folder is made.
 	let dl = p.join("dl");
@@ -1364,19 +1397,20 @@ fn mcp_every_tool_through_tools_call() {
 		.collect();
 	assert_eq!(
 		runs.len(),
-		6,
-		"two run_job, run_agent, fetch_url, pull_path, one more run_job"
+		7,
+		"two run_job, run_agent, a group's run_job, fetch_url, pull_path, one more run_job"
 	);
 	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
+	assert_eq!(runs[3].group.as_deref(), Some("team"));
 	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
 	assert_eq!(
-		(runs[3].argv[0].as_str(), runs[3].outputs.clone()),
+		(runs[4].argv[0].as_str(), runs[4].outputs.clone()),
 		("curl", vec!["a.iso".to_string()])
 	);
-	assert_eq!(runs[3].cwd, real(&dl));
-	assert_eq!(runs[4].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
+	assert_eq!(runs[4].cwd, real(&dl));
+	assert_eq!(runs[5].shell.as_deref(), Some("cp -a -- '/srv/data' ./"));
 	assert_eq!(
-		(runs[4].on.as_deref(), runs[4].cwd.clone()),
+		(runs[5].on.as_deref(), runs[5].cwd.clone()),
 		(Some("server"), real(&p.join("pl")))
 	);
 	assert!(seen.iter().any(

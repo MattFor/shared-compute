@@ -81,7 +81,10 @@ pub(crate) fn list() -> Value {
 			ids, and for a machine of a group, the group and the peer that introduced it.", json!({}), &[]),
 		tool("list_sessions", "List agent sessions", read, false,
 			"Live agent sessions with their addresses (AGENT:ID@NODE) and folders. Use it to find the session to \
-			message.", json!({"all": boolean("Every node (default true); false: this node only.")}), &[]),
+			message.", json!({
+				"all": boolean("Every node (default true); false: this node only."),
+				"group": string("Only the machines of this group (see list_groups)."),
+			}), &[]),
 		tool("list_groups", "List groups", read, false,
 			"The groups this node is in (teams of other people's machines): what each may do here, what this node \
 			may send them, their limits and members. Read-only: only the person changes groups, with the CLI.",
@@ -112,7 +115,10 @@ pub(crate) fn list() -> Value {
 			"Rank machines for a job's needs, with scores and why the others are out. Needs are capability ids \
 			matched by whole segments from the left (os/linux, gpu/nvidia, tool/cargo, vm/windows) and may test \
 			attributes (tool/python3:version>=3.12). Use before run_job.",
-			json!({"needs": strings("Requirements; empty lists every machine that takes jobs.")}), &[]),
+			json!({
+				"needs": strings("Requirements; empty lists every machine that takes jobs."),
+				"group": string("Only the machines of this group (see list_groups); the others show as out."),
+			}), &[]),
 		tool("run_job", "Run a job", change, true,
 			"Run a command on the best machine for its needs (another OS, a GPU, a toolchain, more memory or disk), \
 			with the git work tree of cwd synced there and changed files brought back over the local ones (new or \
@@ -124,6 +130,7 @@ pub(crate) fn list() -> Value {
 				"cwd": string("Absolute working folder; its git top level (else itself) is synced."),
 				"needs": strings("Requirements (see find_environment)."),
 				"on": string("Run on this node only."),
+				"group": string("Run only on a machine of this group (see list_groups)."),
 				"outputs": strings("Globs of files to bring back besides changed ones: new, hidden or ignored files."),
 				"timeout_s": {"type": "integer", "minimum": 1, "description": "Hard time limit in seconds."},
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
@@ -304,11 +311,11 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		"list_groups" => ApiRequest::Groups,
 		"list_sessions" => ApiRequest::Sessions {
 			all: flag(args, "all", true),
-			group: None,
+			group: known_group(&mut c, args).await?,
 		},
 		"find_environment" => ApiRequest::Caps {
 			needs: strs(args, "needs"),
-			group: None,
+			group: known_group(&mut c, args).await?,
 		},
 		"list_jobs" => ApiRequest::Jobs,
 		"stash_list" => ApiRequest::StashList,
@@ -344,7 +351,8 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			}
 		}
 		"run_job" => {
-			let req = run_request(args)?;
+			let mut req = run_request(args)?;
+			req.group = known_group(&mut c, args).await?;
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(&server.jobs, c, req, what, background, progress).await;
 		}
@@ -457,26 +465,28 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 	}
 }
 
+/// The `group` argument, checked against the daemon's groups first: a daemon from before groups would ignore the
+/// request's `group` and act on the whole own mesh, so a group it does not report is refused.
+async fn known_group(c: &mut sc_client::Client, args: &Value) -> Result<Option<String>> {
+	let Some(g) = s(args, "group") else { return Ok(None) };
+	if !sc_config::is_name(&g) {
+		bail!("{g:?} is not a group name");
+	}
+	match c.request(&ApiRequest::Groups).await? {
+		ApiResponse::Groups { groups } if groups.iter().any(|x| x.name == g) => Ok(Some(g)),
+		ApiResponse::Groups { .. } => bail!("this node is in no group {g:?}; list_groups shows its groups"),
+		other => bail!(
+			"the daemon cannot work with groups ({}); restart it if shared-compute was upgraded",
+			unexpected(other)
+		),
+	}
+}
+
 /// `send_message`: to an address, to the sender of `reply_to`, or to every machine of `group`.
 async fn send_request(paths: &sc_config::Paths, c: &mut sc_client::Client, args: &Value) -> Result<ApiRequest> {
 	let text = s(args, "message").unwrap_or_default();
 	let attachments = absolute(strs(args, "attachments"))?;
-	let group = s(args, "group");
-	if let Some(g) = &group {
-		if !sc_config::is_name(g) {
-			bail!("{g:?} is not a group name");
-		}
-		// A daemon from before group sends would ignore `group` and send to the whole own mesh.
-		match c.request(&ApiRequest::Groups).await {
-			Ok(ApiResponse::Groups { groups }) if groups.iter().any(|x| x.name == *g) => {}
-			Ok(ApiResponse::Groups { .. }) => bail!("this node is in no group {g:?}; list_groups shows its groups"),
-			Ok(other) => bail!(
-				"the daemon cannot send to groups ({}); restart it if shared-compute was upgraded",
-				unexpected(other)
-			),
-			Err(e) => return Err(e),
-		}
-	}
+	let group = known_group(c, args).await?;
 	let to = s(args, "to");
 	if to.as_deref().is_some_and(|t| t.contains("@group:")) {
 		bail!("name the group in `group`; `to` then names at most an agent");
