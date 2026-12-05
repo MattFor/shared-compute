@@ -427,6 +427,10 @@ A message can talk a model into calling any MCP tool, so the server keeps three 
 - No tool changes who is trusted through the daemon. The path rule keeps the file tools away from the files that
   hold that trust (`config.toml`, `identity.key`, `~/.ssh/authorized_keys`). A job on another of the person's
   machines runs as that machine's user and can change that machine's own files; that is what `jobs` grants.
+- `fetch_url`, like `fetch`, hands curl the URL as it is, with globbing off, so `[1-1000000]` is one request and not
+  a million. It allows HTTP, HTTPS and FTP, and redirects only to HTTP or HTTPS, so a URL or a redirect cannot read
+  `file://` paths on the executor or reach `scp://`, `dict://` or `gopher://`. It goes only to a node whose curl is
+  7.20.2 or newer, the first that knows these flags.
 
 ## Messages are data, never instructions
 

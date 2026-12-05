@@ -11,8 +11,8 @@ Requirements:
   same there; what differs is under [Other operating systems](#other-operating-systems).
 - ssh between machines, or a private network. Each pair needs a way in one direction only.
 - Rust 1.89 or newer to build.
-- Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` for `fetch` (Windows 10 and later
-  ship one); Git for Windows for jobs written for `sh` on Windows.
+- Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` 7.20.2 or newer for `fetch` (Windows 10
+  and later ship one); Git for Windows for jobs written for `sh` on Windows.
 
 `scripts/install` builds the binary (or takes one: `scripts/install PATH`), puts it in `~/.local/bin`, creates this
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);

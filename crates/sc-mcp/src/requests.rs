@@ -40,8 +40,12 @@ pub fn glob_escape(name: &str) -> String {
 		.collect()
 }
 
-/// The job that downloads `url` on another machine (`on`, else one with `tool/curl`) and brings the file back into
-/// `dir` (an absolute local folder) as `name` (default: from the URL).
+/// What `fetch` needs: a curl that knows `--proto` and `--proto-redir` (7.20.2 and later).
+pub const FETCH_NEEDS: &str = "tool/curl:version>=7.20.2";
+
+/// The job that downloads `url` on another machine (`on`, else one with [`FETCH_NEEDS`]) and brings the file back
+/// into `dir` (an absolute local folder) as `name` (default: from the URL). The URL is taken as it is (no `[]` or
+/// `{}` globbing), over HTTP, HTTPS or FTP only, and redirects only to HTTP or HTTPS.
 pub fn fetch_request(
 	url: &str,
 	name: Option<String>,
@@ -56,14 +60,27 @@ pub fn fetch_request(
 	if name.contains(['/', '\\']) || name.starts_with('-') || name == "." || name == ".." || name.is_empty() {
 		bail!("{name:?} is not a plain file name");
 	}
-	let argv = ["curl", "-fL", "--retry", "3", "-o", &name, url]
-		.map(String::from)
-		.to_vec();
+	let argv = [
+		"curl",
+		"-fL",
+		"--globoff",
+		"--proto",
+		"=http,https,ftp",
+		"--proto-redir",
+		"=http,https",
+		"--retry",
+		"3",
+		"-o",
+		&name,
+		url,
+	]
+	.map(String::from)
+	.to_vec();
 	Ok(RunRequest {
 		root: dir.to_string(),
 		cwd: dir.to_string(),
 		argv,
-		needs: vec!["tool/curl".into()],
+		needs: vec![FETCH_NEEDS.into()],
 		outputs: vec![glob_escape(&name)],
 		return_changed: true,
 		on,
@@ -153,6 +170,27 @@ mod tests {
 			(r.outputs, r.no_inputs, r.keep_remote),
 			(vec!["big_1_.iso".to_string()], true, true)
 		);
+	}
+
+	#[test]
+	fn fetch_turns_globbing_off_and_takes_only_web_protocols() {
+		use sc_proto::body::Capability;
+		use sc_proto::caps::{Requirement, satisfies};
+		let r = fetch_request("https://example.com/g[1]/{a,b}", None, "/d", None, false).unwrap();
+		let at = |flag: &str| r.argv.iter().position(|a| a == flag).map(|i| r.argv[i + 1].as_str());
+		assert!(r.argv.iter().any(|a| a == "--globoff"), "{:?}", r.argv);
+		assert_eq!(at("--proto"), Some("=http,https,ftp"));
+		assert_eq!(at("--proto-redir"), Some("=http,https"));
+		assert_eq!(r.argv.last().unwrap(), "https://example.com/g[1]/{a,b}");
+		// Every curl since 7.20.2 knows these flags; placement never picks an older or unversioned one.
+		let needs: Vec<Requirement> = r.needs.iter().map(|n| Requirement::parse(n).unwrap()).collect();
+		let curl = |v: Option<&str>| Capability {
+			id: "tool/curl".into(),
+			version: v.map(Into::into),
+			..Default::default()
+		};
+		assert!(satisfies(&[curl(Some("7.55.1"))], &needs) && satisfies(&[curl(Some("8.23.0"))], &needs));
+		assert!(!satisfies(&[curl(Some("7.19.7"))], &needs) && !satisfies(&[curl(None)], &needs));
 	}
 
 	#[test]

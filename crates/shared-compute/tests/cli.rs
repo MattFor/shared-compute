@@ -440,6 +440,11 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		[
 			"curl",
 			"-fL",
+			"--globoff",
+			"--proto",
+			"=http,https,ftp",
+			"--proto-redir",
+			"=http,https",
 			"--retry",
 			"3",
 			"-o",
@@ -449,7 +454,10 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	);
 	assert_eq!(
 		(fetch.needs.clone(), fetch.outputs.clone()),
-		(vec!["tool/curl".to_string()], vec!["big.iso".to_string()])
+		(
+			vec!["tool/curl:version>=7.20.2".to_string()],
+			vec!["big.iso".to_string()]
+		)
 	);
 	assert!(fetch.no_inputs && fetch.on.as_deref() == Some("beta"));
 	let pull = &runs[5];
