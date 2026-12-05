@@ -636,17 +636,45 @@ async fn listening(h: &Home) -> String {
 
 /// Open an invite on `h`: its code, and the stream that tells how it ends.
 async fn invite(h: &Home, group: &str) -> (String, Client) {
+	invite_for(h, group, 1).await
+}
+
+/// Open an invite for `uses` machines on `h`.
+async fn invite_for(h: &Home, group: &str, uses: u32) -> (String, Client) {
 	let mut c = Client::connect(&h.paths, false, Duration::ZERO).await.unwrap();
 	let req = ApiRequest::Invite {
 		group: group.into(),
 		ttl_s: 120,
-		uses: 1,
+		uses,
 	};
 	c.start(&req).await.unwrap();
 	match c.next().await.unwrap() {
 		Some(ApiResponse::Invited { code, .. }) => (code, c),
 		other => panic!("{other:?}"),
 	}
+}
+
+/// `h`'s groups.
+async fn groups(h: &Home) -> Vec<sc_proto::api::GroupStatus> {
+	match h.ask(ApiRequest::Groups).await {
+		ApiResponse::Groups { groups } => groups,
+		other => panic!("{other:?}"),
+	}
+}
+
+/// The members of group `g` on `h`: name, who introduced it, linked.
+async fn members(h: &Home, g: &str) -> Vec<(String, Option<String>, bool)> {
+	groups(h)
+		.await
+		.into_iter()
+		.find(|x| x.name == g)
+		.map(|x| {
+			x.members
+				.into_iter()
+				.map(|m| (m.name, m.introduced_by, m.linked))
+				.collect()
+		})
+		.unwrap_or_default()
 }
 
 async fn ended(c: &mut Client) -> ApiResponse {
@@ -936,6 +964,198 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 		wait.is_err(),
 		"an admitted connection stays open while it may still speak"
 	);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one() {
+	use Permission::Message;
+	let (a, b, c, d) = (Home::new("a"), Home::new("b"), Home::new("c"), Home::new("d"));
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	for h in [&b, &c, &d] {
+		h.config(vec![]).save(&h.paths).unwrap();
+	}
+	let (ta, tb, tc) = (a.start().await, b.start().await, c.start().await);
+	let at = listening(&a).await;
+	let invites = async || match a.ask(ApiRequest::Status).await {
+		ApiResponse::Status(s) => s.invites,
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(invites().await, 0);
+	let refused = a
+		.ask(ApiRequest::Invite {
+			group: "team".into(),
+			ttl_s: 60,
+			uses: 33,
+		})
+		.await;
+	assert!(
+		matches!(&refused, ApiResponse::Error { message } if message.contains("1 to 32")),
+		"{refused:?}"
+	);
+
+	let (code, mut waiting) = invite_for(&a, "team", 3).await;
+	assert_eq!(invites().await, 1);
+	// Two machines at once: the second waits for the first exchange instead of being turned away.
+	let (jb, jc) = tokio::join!(
+		sc_daemon::join(&b.paths, &code, Some(&at), None, None),
+		sc_daemon::join(&c.paths, &code, Some(&at), None, None),
+	);
+	assert_eq!(
+		(jb.unwrap().group, jc.unwrap().group),
+		("a".to_string(), "a".to_string())
+	);
+	let mut seen = Vec::new();
+	for _ in 0..2 {
+		match ended(&mut waiting).await {
+			ApiResponse::Joined { name, left } => seen.push((name, left)),
+			other => panic!("{other:?}"),
+		}
+	}
+	let lefts: Vec<u32> = seen.iter().map(|s| s.1).collect();
+	seen.sort();
+	assert_eq!(lefts, [2, 1], "{seen:?}");
+	assert_eq!(seen.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+
+	// A repeated join takes no use and changes nothing, not even rights the owner narrowed since.
+	let narrowed = PeerConfig {
+		allow: vec![Message],
+		..Config::load(&a.paths).unwrap().peer("b").unwrap().clone()
+	};
+	Config::upsert_peer(&a.paths, &narrowed).unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	let (before_a, before_b) = (Config::load(&a.paths).unwrap(), Config::load(&b.paths).unwrap());
+	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, Some("a"))
+		.await
+		.unwrap();
+	assert!(again.again);
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 1 } if name == "b"));
+	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
+	assert_eq!(Config::load(&b.paths).unwrap(), before_b);
+	assert_eq!(before_a.peer("b").unwrap().allow, [Message]);
+
+	// The last use closes the invite: no error, just the end.
+	sc_daemon::join(&d.paths, &code, Some(&at), None, None).await.unwrap();
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "d"));
+	let end = tokio::time::timeout(WAIT, waiting.next()).await.unwrap().unwrap();
+	assert!(end.is_none(), "{end:?}");
+	assert_eq!(invites().await, 0);
+	let late = Home::new("e");
+	late.config(vec![]).save(&late.paths).unwrap();
+	let err = sc_daemon::join(&late.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert!(err.to_string().contains("no open invite"), "{err:#}");
+
+	// a lists its group's members with what each may do; b sees a, and c through a's introduction.
+	for h in [&b, &c] {
+		assert!(matches!(h.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	}
+	until("a to link b and c", async || {
+		members(&a, "team").await
+			== [
+				("b".to_string(), None, true),
+				("c".to_string(), None, true),
+				("d".to_string(), None, false),
+			]
+	})
+	.await;
+	let team = groups(&a).await.into_iter().find(|g| g.name == "team").unwrap();
+	assert_eq!(
+		(team.allow.as_slice(), team.sandbox),
+		(&["message".to_string(), "introduce".to_string()][..], true)
+	);
+	let rights: Vec<(String, Vec<String>)> = team.members.iter().map(|m| (m.name.clone(), m.allow.clone())).collect();
+	assert_eq!(
+		rights[0],
+		("b".to_string(), vec!["message".to_string()]),
+		"b keeps its narrowed rights"
+	);
+	assert_eq!(team.running_jobs, 0);
+	assert!(team.members.iter().take(2).all(|m| m.online && m.hops == Some(1)));
+	until("b to see c through a", async || {
+		let m = members(&b, "a").await;
+		m.first() == Some(&("a".to_string(), None, true))
+			&& m.contains(&("c".to_string(), Some("a".to_string()), false))
+	})
+	.await;
+
+	// Kicking b drops its entry and its key, and a closes its link at once.
+	Config::kick(&a.paths, "team", "b").unwrap();
+	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	until(
+		"a to lose its link to b",
+		async || matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(s) if s.links.iter().all(|l| l.peer != "b")),
+	)
+	.await;
+	assert!(!names(&nodes(&a).await).contains(&"b".to_string()));
+	assert_eq!(
+		members(&a, "team")
+			.await
+			.iter()
+			.map(|m| m.0.as_str())
+			.collect::<Vec<_>>(),
+		["c", "d"]
+	);
+	for h in [&a, &b, &c] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb, tc] {
+		t.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	a.config(vec![]).save(&a.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let ta = a.start().await;
+	// Without a listener an invite names the way to open one, and changes nothing.
+	let r = a
+		.ask(ApiRequest::Invite {
+			group: "team".into(),
+			ttl_s: 60,
+			uses: 1,
+		})
+		.await;
+	assert!(
+		matches!(&r, ApiResponse::Error { message } if message.contains("invite --listen")),
+		"{r:?}"
+	);
+	let cfg = Config::load(&a.paths).unwrap();
+	assert!(cfg.listen.tcp.is_empty() && cfg.groups.is_empty());
+	for bad in ["nonsense", "localhost:7810", "127.0.0.1"] {
+		let r = a.ask(ApiRequest::Listen { addr: bad.into() }).await;
+		assert!(matches!(r, ApiResponse::Error { .. }), "{bad}: {r:?}");
+	}
+	assert!(Config::load(&a.paths).unwrap().listen.tcp.is_empty());
+
+	let listen = ApiRequest::Listen {
+		addr: "127.0.0.1:0".into(),
+	};
+	assert!(matches!(a.ask(listen.clone()).await, ApiResponse::Ok));
+	let at = listening(&a).await;
+	assert!(at.starts_with("127.0.0.1:") && !at.ends_with(":0"), "{at}");
+	assert_eq!(Config::load(&a.paths).unwrap().listen.tcp, std::slice::from_ref(&at));
+	assert!(matches!(a.ask(listen).await, ApiResponse::Ok), "the one there is stays");
+	let ApiResponse::Status(s) = a.ask(ApiRequest::Status).await else {
+		panic!()
+	};
+	assert_eq!(s.listen, std::slice::from_ref(&at));
+	assert_eq!(Config::load(&a.paths).unwrap().listen.tcp.len(), 1);
+
+	let (code, mut waiting) = invite(&a, "team").await;
+	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "b"));
+	// A restart binds the same address again.
+	assert!(matches!(a.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));
+	tokio::time::timeout(WAIT, ta).await.unwrap().unwrap().unwrap();
+	let ta = a.start().await;
+	assert_eq!(listening(&a).await, at);
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
 }

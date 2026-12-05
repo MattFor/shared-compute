@@ -114,7 +114,13 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Err(e) => error(format!("{e:#}")),
 			},
 		},
-		ApiRequest::Groups | ApiRequest::Listen { .. } => todo_group(),
+		ApiRequest::Groups => ApiResponse::Groups {
+			groups: crate::team::groups(node),
+		},
+		ApiRequest::Listen { addr } => match crate::team::listen(node, &addr).await {
+			Ok(_) => ApiResponse::Ok,
+			Err(e) => error(format!("{e:#}")),
+		},
 		ApiRequest::Push { node: to, paths } => return push(node, to, paths, w).await,
 		ApiRequest::Inbox { session, ack, wait_s } => return inbox(node, session, ack, wait_s, r, w).await,
 		ApiRequest::Register { session } => match node.register(session) {
@@ -222,8 +228,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
-		ApiRequest::Invite { uses, .. } if uses != 1 => todo_group(),
-		ApiRequest::Invite { group, ttl_s, .. } => return invite(node, group, ttl_s, r, w).await,
+		ApiRequest::Invite { group, ttl_s, uses } => return invite(node, group, ttl_s, uses, r, w).await,
 	};
 	send(w, &answer).await
 }
@@ -233,38 +238,53 @@ fn todo_group() -> ApiResponse {
 	error("not implemented yet")
 }
 
-/// `Invite`: the code at once, then who joined (or why nobody did), then `End`. The invite lasts as long as the
-/// client stays connected, up to its time.
+/// `Invite`: the code at once, then one `Joined` per joiner, then why it closed when uses were left, then `End`.
+/// The invite lasts as long as the client stays connected, up to its time.
 async fn invite(
 	node: &Arc<Node>,
 	group: String,
 	ttl_s: u64,
+	uses: u32,
 	r: &mut Reader,
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
-	let (slot, code, outcome) = match crate::team::open(node, &group) {
+	use crate::team::{self, Event};
+	let (slot, code, mut events) = match team::open(node, &group, uses) {
 		Ok(x) => x,
 		Err(e) => return send(w, &error(format!("{e:#}"))).await,
 	};
-	let listen = node.listen.iter().map(ToString::to_string).collect();
+	let listen = team::reachable_at(&node.listening());
 	if let Err(e) = send(w, &ApiResponse::Invited { code, listen }).await {
-		crate::team::withdraw(node, slot, "the client went away");
+		team::withdraw(node, slot, "the client went away");
 		return Err(e);
 	}
-	let answer = tokio::select! {
-		o = outcome => match o {
-			Ok(Ok(name)) => ApiResponse::Joined { name, left: 0 },
-			Ok(Err(why)) => error(why),
-			Err(_) => error("the invite closed"),
-		},
-		() = tokio::time::sleep(crate::team::ttl(ttl_s)) => error("the invite expired"),
-		() = closed(r) => {
-			crate::team::withdraw(node, slot, "the client went away");
-			return Ok(());
+	let deadline = tokio::time::Instant::now() + team::ttl(ttl_s);
+	let why = loop {
+		tokio::select! {
+			ev = events.recv() => match ev {
+				Some(Event::Joined { name, left }) => {
+					if let Err(e) = send(w, &ApiResponse::Joined { name, left }).await {
+						team::withdraw(node, slot, "the client went away");
+						return Err(e);
+					}
+					if left == 0 {
+						break None;
+					}
+				}
+				Some(Event::Closed(why)) => break Some(why),
+				None => break Some("the invite closed".to_string()),
+			},
+			() = tokio::time::sleep_until(deadline) => break Some("the invite expired".to_string()),
+			() = closed(r) => {
+				team::withdraw(node, slot, "the client went away");
+				return Ok(());
+			}
 		}
 	};
-	crate::team::withdraw(node, slot, "the invite ended");
-	send(w, &answer).await?;
+	team::withdraw(node, slot, "the invite ended");
+	if let Some(why) = why {
+		send(w, &error(why)).await?;
+	}
 	send(w, &ApiResponse::End).await
 }
 
