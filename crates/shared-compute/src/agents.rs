@@ -1,14 +1,20 @@
-//! Agent integration: the `hook` entry point, `integrate` snippets, and the hook check `doctor` prints.
+//! Agent integration: the `hook` entry point, `integrate` (print each agent's hook and MCP entries, or merge them
+//! into its config files), the registration check `doctor` prints, and `skill`. What each agent's entries look like
+//! and where they go is described once, in `files_in` and the `add_*` functions, and all three use it.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use edit::{Doc, Format, Json};
 use sc_agents::AgentAdapter;
 use sc_config::{Config, Paths};
 use sc_proto::api::{ApiRequest, ApiResponse};
 use sc_proto::{Notice, SessionAddr};
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod edit;
 
 /// The whole hook, stdin included, must finish well inside the agents' 2 s budget.
 const HOOK_BUDGET: Duration = Duration::from_millis(1500);
@@ -125,64 +131,128 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 	shown
 }
 
+/// The agent skill, embedded at build time from its one source, `skills/shared-compute/SKILL.md`.
+pub const SKILL: &str = include_str!("../../../skills/shared-compute/SKILL.md");
+
+/// The name of the server, the hook entries and the skill in every agent's config.
+const NAME: &str = "shared-compute";
+
 /// An agent's own folder: `$VAR` when set, else `home/rel`.
-fn agent_dir(home: &Path, var: &str, rel: &str) -> PathBuf {
-	std::env::var_os(var)
+fn agent_dir(home: &Path, env: &dyn Fn(&str) -> Option<OsString>, var: &str, rel: &str) -> PathBuf {
+	env(var)
 		.filter(|v| !v.is_empty())
 		.map_or_else(|| home.join(rel), PathBuf::from)
 }
 
-/// Where an agent keeps its hook and MCP config, and in what shape.
+/// How an agent registers an MCP server.
+enum Mcp {
+	/// An entry in this file, whose format the agent documents.
+	File(PathBuf, Format),
+	/// Only through the agent's own CLI: the command, and the file it writes (read by `doctor`) when known.
+	Command(&'static str, Option<PathBuf>),
+}
+
+/// Where an agent keeps its hook, MCP and skill config, and in what shape.
 struct Files {
 	/// The agent's folder (present = installed).
 	dir: PathBuf,
-	/// Hook config file (for Copilot: the folder of hook files).
+	/// The file `integrate` writes the hooks into.
 	hooks: PathBuf,
-	/// MCP config file, or the command that registers it.
-	mcp: String,
+	/// The file for the optional finish notice: `hooks`, or for Copilot a file of its own.
+	finish: PathBuf,
+	/// The format of both hook files.
+	format: Format,
+	/// How the MCP server is registered.
+	mcp: Mcp,
+	/// The agent's own skills folder, where known.
+	skills: Option<PathBuf>,
+}
+
+impl Files {
+	/// Every file the agent reads hooks from: `hooks`, or for Copilot each file of its hooks folder and the `hooks`
+	/// of its `settings.json`.
+	fn sources(&self, agent: &str) -> Vec<PathBuf> {
+		if agent != "copilot" {
+			return vec![self.hooks.clone()];
+		}
+		let folder = self.hooks.parent().map(Path::to_path_buf).unwrap_or_default();
+		let mut paths: Vec<PathBuf> = std::fs::read_dir(&folder)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.map(|e| e.path())
+			.collect();
+		paths.sort();
+		paths.push(self.dir.join("settings.json"));
+		paths
+	}
 }
 
 fn files(agent: &str, home: &Path) -> Option<Files> {
-	let f = |dir: PathBuf, hooks: &str, mcp: String| {
+	files_in(agent, home, &|k| std::env::var_os(k))
+}
+
+/// `files` with the environment given (tests pass an empty one).
+fn files_in(agent: &str, home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<Files> {
+	let f = |dir: PathBuf, hooks: &str, format: Format, mcp: Mcp, skills: Option<&str>| {
 		Some(Files {
 			hooks: dir.join(hooks),
-			dir,
+			finish: dir.join(hooks),
+			format,
 			mcp,
+			skills: skills.map(|s| dir.join(s)),
+			dir,
 		})
 	};
 	match agent {
-		"claude" => f(
-			agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude"),
-			"settings.json",
-			String::new(),
-		),
+		"claude" => {
+			let set = env("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
+			// Claude Code keeps user-scope MCP servers in its own state file.
+			let state = set
+				.as_ref()
+				.map_or_else(|| home.join(".claude.json"), |d| Path::new(d).join(".claude.json"));
+			let mcp = Mcp::Command(
+				"claude mcp add -s user shared-compute -- shared-compute mcp",
+				Some(state),
+			);
+			let dir = agent_dir(home, env, "CLAUDE_CONFIG_DIR", ".claude");
+			f(dir, "settings.json", Format::Json, mcp, Some("skills"))
+		}
 		"codex" => {
-			let d = agent_dir(home, "CODEX_HOME", ".codex");
-			let mcp = d.join("config.toml").display().to_string();
-			f(d, "hooks.json", mcp)
+			let d = agent_dir(home, env, "CODEX_HOME", ".codex");
+			let mcp = Mcp::File(d.join("config.toml"), Format::Toml);
+			f(d, "hooks.json", Format::Json, mcp, Some("skills"))
 		}
 		"copilot" => {
-			let d = agent_dir(home, "COPILOT_HOME", ".copilot");
-			let mcp = d.join("mcp-config.json").display().to_string();
-			f(d, "hooks", mcp)
+			let d = agent_dir(home, env, "COPILOT_HOME", ".copilot");
+			let mcp = Mcp::File(d.join("mcp-config.json"), Format::Json);
+			let mut files = f(d, "hooks/shared-compute.json", Format::Json, mcp, Some("skills"))?;
+			files.finish = files.dir.join("hooks/shared-compute-finish.json");
+			Some(files)
 		}
-		"cursor" => f(
-			home.join(".cursor"),
-			"hooks.json",
-			home.join(".cursor/mcp.json").display().to_string(),
-		),
+		"cursor" => {
+			let d = home.join(".cursor");
+			let mcp = Mcp::File(d.join("mcp.json"), Format::Json);
+			f(d, "hooks.json", Format::Json, mcp, None)
+		}
 		"vibe" => {
-			let d = agent_dir(home, "VIBE_HOME", ".vibe");
-			let mcp = d.join("config.toml").display().to_string();
-			f(d, "hooks.toml", mcp)
+			let d = agent_dir(home, env, "VIBE_HOME", ".vibe");
+			let mcp = Mcp::File(d.join("config.toml"), Format::Toml);
+			f(d, "hooks.toml", Format::Toml, mcp, Some("skills"))
 		}
 		"antigravity" => {
 			let d = home.join(".gemini");
-			let mcp = d.join("config/mcp_config.json").display().to_string();
-			f(d, "config/hooks.json", mcp)
+			let state = Some(d.join("config/mcp_config.json"));
+			let mcp = Mcp::Command("agy mcp add shared-compute shared-compute mcp", state);
+			f(d, "config/hooks.json", Format::Json, mcp, Some("config/skills"))
 		}
 		_ => None,
 	}
+}
+
+/// The skills folder several agents read besides their own (Codex, Copilot and Vibe).
+fn shared_skills(home: &Path) -> PathBuf {
+	home.join(".agents/skills")
 }
 
 fn command(agent: &str, event: &str) -> String {
@@ -190,81 +260,315 @@ fn command(agent: &str, event: &str) -> String {
 }
 
 /// Whether hook config `text` runs `command(agent, event)`, also through a quoted path such as
-/// `"\"$HOME/.local/bin/shared-compute\" hook claude SessionStart"`.
+/// `"\"$HOME/.local/bin/shared-compute\" hook claude SessionStart"`, and not as the start of a longer event name.
 fn registered(text: &str, agent: &str, event: &str) -> bool {
-	text.replace(['\\', '"'], "").contains(&command(agent, event))
+	let flat = text.replace(['\\', '"'], "");
+	let cmd = command(agent, event);
+	flat.match_indices(&cmd).any(|(i, _)| {
+		flat[i + cmd.len()..]
+			.chars()
+			.next()
+			.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+	})
 }
 
-/// The hook config registering `events`, in the agent's format.
-fn hook_snippet(agent: &str, events: &[&str], name: &str) -> String {
-	let entries = |f: &dyn Fn(&str) -> Value| -> Value {
-		Value::Object(events.iter().map(|e| (e.to_string(), json!([f(e)]))).collect())
-	};
-	let v = match agent {
-		"claude" | "codex" => entries(&|e| {
-			let mut hook = json!({"type": "command", "command": command(agent, e)});
+/// The one entry that registers `event` in a JSON hook file of `agent`.
+fn hook_entry(agent: &str, event: &str) -> Json {
+	let cmd = Json::from(command(agent, event));
+	match agent {
+		"claude" | "codex" => {
+			let mut hook = vec![("type".to_string(), "command".into()), ("command".to_string(), cmd)];
 			if agent == "claude" {
-				hook["timeout"] = json!(5);
+				hook.push(("timeout".into(), 5.into()));
 			}
-			let mut group = json!({"hooks": [hook]});
-			if e.contains("Tool") {
-				group["matcher"] = json!("*");
+			let hooks = Json::Arr(vec![Json::Obj(hook)]);
+			if event.contains("Tool") {
+				Json::obj([("matcher", "*".into()), ("hooks", hooks)])
+			} else {
+				Json::obj([("hooks", hooks)])
 			}
-			group
-		}),
-		"copilot" => entries(&|e| json!({"type": "command", "bash": command(agent, e)})),
-		"cursor" => entries(&|e| json!({"type": "command", "command": command(agent, e)})),
-		"antigravity" => {
-			let v = entries(&|e| json!({"type": "command", "command": command(agent, e), "timeout": 30}));
-			return pretty(&json!({ name: v }));
 		}
-		"vibe" => {
-			return events
-				.iter()
-				.map(|e| {
-					format!(
-						"[[hooks]]\nname = \"{name}-{e}\"\ntype = \"{e}\"\ncommand = \"{}\"\ntimeout = 5\n",
-						command(agent, e)
-					)
-				})
-				.collect::<Vec<_>>()
-				.join("\n");
-		}
-		_ => return String::new(),
+		"copilot" => Json::obj([("type", "command".into()), ("bash", cmd)]),
+		"antigravity" => Json::obj([("type", "command".into()), ("command", cmd), ("timeout", 30.into())]),
+		_ => Json::obj([("type", "command".into()), ("command", cmd)]),
+	}
+}
+
+/// Append `entry` to the list at `path` in `root`, making the objects and the list on the way when missing.
+fn push_json(root: &mut Vec<(String, Json)>, path: &[&str], entry: Json) -> Result<()> {
+	let Some((last, objects)) = path.split_last() else {
+		bail!("no place given");
 	};
-	match agent {
-		"copilot" | "cursor" => pretty(&json!({"version": 1, "hooks": v})),
-		_ => pretty(&json!({"hooks": v})),
+	let mut cur = root;
+	for (i, k) in objects.iter().enumerate() {
+		cur = edit::member(cur, k, || Json::Obj(vec![]))
+			.as_obj_mut()
+			.with_context(|| format!("`{}` is not an object", path[..=i].join(".")))?;
+	}
+	edit::member(cur, last, || Json::Arr(vec![]))
+		.as_arr_mut()
+		.with_context(|| format!("`{}` is not a list", path.join(".")))?
+		.push(entry);
+	Ok(())
+}
+
+/// Append `entry` to the array of tables `key`, or to an inline array of tables written `key = [...]`.
+fn push_toml(doc: &mut toml_edit::DocumentMut, key: &str, entry: toml_edit::Table) -> Result<()> {
+	match doc.get_mut(key) {
+		None => {
+			let mut list = toml_edit::ArrayOfTables::new();
+			list.push(entry);
+			doc.insert(key, toml_edit::Item::ArrayOfTables(list));
+		}
+		Some(toml_edit::Item::ArrayOfTables(list)) => list.push(entry),
+		Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => list.push(entry.into_inline_table()),
+		Some(_) => bail!("`{key}` is not a list of tables"),
+	}
+	Ok(())
+}
+
+/// The tables in the TOML list `key` (either form), for reading.
+fn toml_list<'a>(doc: &'a toml_edit::DocumentMut, key: &str) -> Vec<&'a dyn toml_edit::TableLike> {
+	match doc.get(key) {
+		Some(toml_edit::Item::ArrayOfTables(list)) => list.iter().map(|t| t as &dyn toml_edit::TableLike).collect(),
+		Some(toml_edit::Item::Value(toml_edit::Value::Array(list))) => list
+			.iter()
+			.filter_map(|v| v.as_inline_table().map(|t| t as &dyn toml_edit::TableLike))
+			.collect(),
+		_ => vec![],
 	}
 }
 
-fn pretty(v: &Value) -> String {
-	serde_json::to_string_pretty(v).unwrap_or_default()
+/// Add `agent`'s entries for `events` to `doc` (one hook file), skipping those `done` says are registered; `name`
+/// names the entries where the format has names. Returns the events added; errs when the file's shape is not the
+/// one the agent documents, having changed nothing.
+fn add_hooks(
+	agent: &str,
+	doc: &mut Doc,
+	events: &[&str],
+	name: &str,
+	done: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>> {
+	let todo: Vec<&str> = events.iter().copied().filter(|e| !done(e)).collect();
+	match doc {
+		Doc::Toml(d) => {
+			let mut copy = d.clone();
+			for e in &todo {
+				let mut t = toml_edit::Table::new();
+				t["name"] = toml_edit::value(format!("{name}-{e}"));
+				t["type"] = toml_edit::value(*e);
+				t["command"] = toml_edit::value(command(agent, e));
+				t["timeout"] = toml_edit::value(5);
+				push_toml(&mut copy, "hooks", t)?;
+			}
+			*d = copy;
+		}
+		Doc::Json(v) => {
+			let mut copy = v.clone();
+			let root = copy.as_obj_mut().context("the top level is not an object")?;
+			if matches!(agent, "copilot" | "cursor") && root.is_empty() {
+				root.push(("version".into(), 1.into()));
+			}
+			for e in &todo {
+				let path: [&str; 2] = if agent == "antigravity" {
+					[name, e]
+				} else {
+					["hooks", e]
+				};
+				push_json(root, &path, hook_entry(agent, e))?;
+			}
+			*v = copy;
+		}
+	}
+	Ok(todo.iter().map(|e| e.to_string()).collect())
 }
 
-fn mcp_snippet(agent: &str) -> String {
-	let server = json!({"command": "shared-compute", "args": ["mcp"]});
+/// What adding the MCP server found.
+#[derive(Debug, PartialEq, Eq)]
+enum Added {
+	/// The entry was added.
+	New,
+	/// Ours was there already.
+	Present,
+	/// An entry with our name is there and runs something else; it was left alone.
+	Differs,
+}
+
+/// The MCP server entry in a JSON MCP file of `agent`.
+fn mcp_entry(agent: &str) -> Json {
+	let args = || Json::Arr(vec!["mcp".into()]);
 	match agent {
-		"claude" => "claude mcp add -s user shared-compute -- shared-compute mcp".into(),
-		"codex" => "[mcp_servers.shared-compute]\ncommand = \"shared-compute\"\nargs = [\"mcp\"]".into(),
-		"vibe" => "[[mcp_servers]]\nname = \"shared-compute\"\ntransport = \"stdio\"\ncommand = \"shared-compute\"\nargs = [\"mcp\"]"
-			.into(),
-		"copilot" => pretty(&json!({"mcpServers": {"shared-compute": {
-			"type": "local", "command": "shared-compute", "args": ["mcp"], "tools": ["*"]
-		}}})),
-		_ => pretty(&json!({"mcpServers": {"shared-compute": server}})),
+		"copilot" => Json::obj([
+			("type", "local".into()),
+			("command", "shared-compute".into()),
+			("args", args()),
+			("tools", Json::Arr(vec!["*".into()])),
+		]),
+		_ => Json::obj([("command", "shared-compute".into()), ("args", args())]),
 	}
 }
 
-/// `integrate [AGENT...]`: print what registers the hooks and the MCP server, and where; edit nothing.
-pub fn integrate(names: &[String]) -> Result<()> {
+/// Whether a TOML server entry runs `shared-compute mcp`.
+fn toml_is_ours(t: &dyn toml_edit::TableLike) -> bool {
+	let args: Vec<&str> = t
+		.get("args")
+		.and_then(|a| a.as_array())
+		.map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+		.unwrap_or_default();
+	t.get("command").and_then(|c| c.as_str()) == Some("shared-compute") && args == ["mcp"]
+}
+
+/// Add the MCP server to `doc` (`agent`'s MCP file) unless an entry of that name is there.
+fn add_mcp(agent: &str, doc: &mut Doc) -> Result<Added> {
+	match doc {
+		Doc::Json(v) => {
+			let mut copy = v.clone();
+			let root = copy.as_obj_mut().context("the top level is not an object")?;
+			let servers = edit::member(root, "mcpServers", || Json::Obj(vec![]));
+			let ours = |s: &Json| {
+				s.get("command").and_then(Json::as_str) == Some("shared-compute")
+					&& s.get("args") == Some(&Json::Arr(vec!["mcp".into()]))
+			};
+			match servers.get(NAME) {
+				Some(s) if ours(s) => return Ok(Added::Present),
+				Some(_) => return Ok(Added::Differs),
+				None => {}
+			}
+			servers
+				.as_obj_mut()
+				.context("`mcpServers` is not an object")?
+				.push((NAME.into(), mcp_entry(agent)));
+			*v = copy;
+			Ok(Added::New)
+		}
+		Doc::Toml(d) if agent == "vibe" => {
+			if let Some(t) = toml_list(d, "mcp_servers")
+				.into_iter()
+				.find(|t| t.get("name").and_then(|n| n.as_str()) == Some(NAME))
+			{
+				return Ok(if toml_is_ours(t) {
+					Added::Present
+				} else {
+					Added::Differs
+				});
+			}
+			let mut t = toml_edit::Table::new();
+			t["name"] = toml_edit::value(NAME);
+			t["transport"] = toml_edit::value("stdio");
+			t["command"] = toml_edit::value("shared-compute");
+			t["args"] = toml_edit::value(toml_edit::Array::from_iter(["mcp"]));
+			push_toml(d, "mcp_servers", t)?;
+			Ok(Added::New)
+		}
+		Doc::Toml(d) => {
+			let mut server = toml_edit::Table::new();
+			server["command"] = toml_edit::value("shared-compute");
+			server["args"] = toml_edit::value(toml_edit::Array::from_iter(["mcp"]));
+			match d.get_mut("mcp_servers") {
+				None => {
+					let mut servers = toml_edit::Table::new();
+					servers.set_implicit(true);
+					servers.insert(NAME, toml_edit::Item::Table(server));
+					d.insert("mcp_servers", toml_edit::Item::Table(servers));
+					Ok(Added::New)
+				}
+				Some(item) => {
+					let servers = item.as_table_like_mut().context("`mcp_servers` is not a table")?;
+					if let Some(s) = servers.get(NAME) {
+						let ours = s.as_table_like().is_some_and(toml_is_ours);
+						return Ok(if ours { Added::Present } else { Added::Differs });
+					}
+					if servers.is_dotted() || item.is_inline_table() {
+						bail!("`mcp_servers` is written inline or with dotted keys");
+					}
+					item.as_table_mut()
+						.context("`mcp_servers` is not a table")?
+						.insert(NAME, toml_edit::Item::Table(server));
+					Ok(Added::New)
+				}
+			}
+		}
+	}
+}
+
+/// The hook config registering `events`, in the agent's format, as a new file would hold it.
+fn hook_snippet(agent: &str, format: Format, events: &[&str], name: &str) -> String {
+	let mut doc = Doc::empty(format);
+	match add_hooks(agent, &mut doc, events, name, &|_| false) {
+		Ok(_) => doc.render("").unwrap_or_default().trim_end().to_string(),
+		Err(_) => String::new(),
+	}
+}
+
+/// What registers the MCP server: the entry for its file, or the agent's command.
+fn mcp_snippet(agent: &str, mcp: &Mcp) -> String {
+	match mcp {
+		Mcp::Command(cmd, _) => (*cmd).to_string(),
+		Mcp::File(_, format) => {
+			let mut doc = Doc::empty(*format);
+			match add_mcp(agent, &mut doc) {
+				Ok(_) => doc.render("").unwrap_or_default().trim_end().to_string(),
+				Err(_) => String::new(),
+			}
+		}
+	}
+}
+
+/// The agent's own command that registers the MCP server, where it has one and the file edit is preferred.
+fn mcp_command(agent: &str) -> Option<&'static str> {
+	match agent {
+		"codex" => Some("codex mcp add shared-compute -- shared-compute mcp"),
+		"copilot" => Some("copilot mcp add shared-compute -- shared-compute mcp"),
+		"vibe" => Some("vibe mcp add shared-compute --transport stdio --command shared-compute --arg mcp"),
+		_ => None,
+	}
+}
+
+/// The enabled shared-compute plugin in Claude Code's user settings (`shared-compute@MARKETPLACE`), if any.
+fn claude_plugin(settings: &Path) -> Option<String> {
+	let v: Value = serde_json::from_str(&std::fs::read_to_string(settings).ok()?).ok()?;
+	v.get("enabledPlugins")?
+		.as_object()?
+		.iter()
+		.find(|(k, on)| k.starts_with("shared-compute@") && on.as_bool() == Some(true))
+		.map(|(k, _)| k.clone())
+}
+
+/// What `integrate` does with the entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+	/// Print them and where they go; edit nothing.
+	Print,
+	/// Print the diff `Write` would apply.
+	DryRun,
+	/// Merge them into the files.
+	Write,
+}
+
+/// `integrate [AGENT...]`: print what registers the hooks and the MCP server and where, or (`--dry-run`,
+/// `--write`) merge it into each agent's files. Exit 1 when a file needs merging by hand.
+pub fn integrate(paths: &Paths, names: &[String], mode: Mode, finish: bool) -> Result<i32> {
 	let home = sc_config::home_dir()?;
 	for n in names {
 		if sc_agents::adapter(n).is_none() {
 			bail!("unknown agent {n:?}; known: {}", sc_agents::agent_names().join(", "));
 		}
 	}
+	let installed: Vec<&'static str> = sc_agents::agent_names()
+		.into_iter()
+		.filter(|a| files(a, &home).is_some_and(|f| f.dir.is_dir()))
+		.collect();
+	if mode == Mode::Write && names.is_empty() {
+		let list = if installed.is_empty() {
+			"none found here".to_string()
+		} else {
+			format!("installed here: {}", installed.join(", "))
+		};
+		bail!("name the agents to write, such as `shared-compute integrate --write claude` ({list})");
+	}
+	let backups = paths.state_dir.join("backups");
 	let mut shown = 0;
+	let mut code = 0;
 	for a in sc_agents::adapters() {
 		let name = a.name();
 		let Some(f) = files(name, &home) else { continue };
@@ -272,39 +576,10 @@ pub fn integrate(names: &[String]) -> Result<()> {
 			continue;
 		}
 		shown += 1;
-		let hooks_at = if name == "copilot" {
-			f.hooks.join("shared-compute.json")
-		} else {
-			f.hooks.clone()
-		};
-		let how = if name == "copilot" { "a new file" } else { "merge into" };
-		println!(
-			"== {name}\n\nHooks ({how} {}):\n\n{}\n",
-			hooks_at.display(),
-			hook_snippet(name, a.hook_events(), "shared-compute")
-		);
-		if !a.stop_events().is_empty() {
-			let how = if name == "copilot" {
-				"another new file"
-			} else {
-				"merge into the same file"
-			};
-			let at = if name == "copilot" {
-				f.hooks.join("shared-compute-finish.json")
-			} else {
-				hooks_at
-			};
-			println!(
-				"Optional finish notice (with `notify.on_agent_finish`; skip it where another notifier already reports \
-				 finished turns; {how} {}):\n\n{}\n",
-				at.display(),
-				hook_snippet(name, a.stop_events(), "shared-compute-finish")
-			);
-		}
-		if name == "claude" {
-			println!("MCP server (run once):\n\n{}\n", mcp_snippet(name));
-		} else {
-			println!("MCP server (merge into {}):\n\n{}\n", f.mcp, mcp_snippet(name));
+		if mode == Mode::Print {
+			print_agent(a.as_ref(), &f);
+		} else if !merge_agent(a.as_ref(), &f, mode, finish, &backups)? {
+			code = 1;
 		}
 	}
 	if shown == 0 {
@@ -313,32 +588,240 @@ pub fn integrate(names: &[String]) -> Result<()> {
 			sc_agents::agent_names().join(", ")
 		);
 	}
-	Ok(())
+	Ok(code)
 }
 
-/// The files that may register `agent`'s hooks, with their text; missing ones are left out. Copilot runs both the
-/// files in its `hooks/` folder and the `hooks` of its `settings.json`.
-fn hook_files(agent: &str, f: &Files) -> Vec<(PathBuf, String)> {
-	let mut paths: Vec<PathBuf> = if f.hooks.is_dir() {
-		std::fs::read_dir(&f.hooks)
-			.into_iter()
-			.flatten()
-			.flatten()
-			.map(|e| e.path())
-			.collect()
-	} else {
-		vec![f.hooks.clone()]
-	};
-	if agent == "copilot" {
-		paths.push(f.dir.join("settings.json"));
+fn print_agent(a: &dyn AgentAdapter, f: &Files) {
+	let name = a.name();
+	let how = if name == "copilot" { "a new file" } else { "merge into" };
+	println!(
+		"== {name}\n\nHooks ({how} {}):\n\n{}\n",
+		f.hooks.display(),
+		hook_snippet(name, f.format, a.hook_events(), NAME)
+	);
+	if !a.stop_events().is_empty() {
+		let how = if name == "copilot" {
+			"another new file"
+		} else {
+			"merge into the same file"
+		};
+		println!(
+			"Optional finish notice (with `notify.on_agent_finish`; skip it where another notifier already reports \
+			 finished turns; {how} {}):\n\n{}\n",
+			f.finish.display(),
+			hook_snippet(name, f.format, a.stop_events(), "shared-compute-finish")
+		);
 	}
-	paths
-		.into_iter()
-		.filter_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)))
-		.collect()
+	match &f.mcp {
+		Mcp::Command(cmd, _) => println!("MCP server (run once):\n\n{cmd}\n"),
+		Mcp::File(path, _) => {
+			let or = mcp_command(name).map(|c| format!(", or run `{c}`")).unwrap_or_default();
+			println!(
+				"MCP server (merge into {}{or}):\n\n{}\n",
+				path.display(),
+				mcp_snippet(name, &f.mcp)
+			);
+		}
+	}
+	if name == "claude" {
+		println!(
+			"Or install the Claude Code plugin, which brings the hooks, the MCP server and the skill (not both):\n\n\
+			 claude plugin marketplace add {}\nclaude plugin install shared-compute@shared-compute\n",
+			env!("CARGO_PKG_REPOSITORY")
+		);
+	}
+	println!("`shared-compute integrate --write {name}` merges these into the files (`--dry-run` shows how).\n");
 }
 
-/// For `doctor`: each installed agent and how many of its hook events name `shared-compute hook`.
+/// One file `merge_agent` changes.
+struct Target<'a> {
+	/// The path as the agent names it.
+	path: &'a Path,
+	format: Format,
+	/// What to merge by hand when the file cannot be edited.
+	snippet: String,
+}
+
+/// What became of one file.
+enum Outcome {
+	/// Nothing to change: why.
+	Unchanged(String),
+	/// Changed (or, in a dry run, would be): what was added.
+	Changed(String),
+	/// Left alone; the person merges by hand.
+	Manual,
+}
+
+/// Hook events and the name their entries carry.
+type HookSet<'a> = (&'a [&'a str], &'a str);
+
+/// Merge `a`'s entries into its files (or show the diff, `DryRun`). False when a file needs merging by hand.
+fn merge_agent(a: &dyn AgentAdapter, f: &Files, mode: Mode, finish: bool, backups: &Path) -> Result<bool> {
+	let name = a.name();
+	if !f.dir.is_dir() {
+		println!("{name}: not installed here (no {}); nothing written", f.dir.display());
+		return Ok(true);
+	}
+	if name == "claude"
+		&& let Some(id) = claude_plugin(&f.hooks)
+	{
+		println!("{name}: the plugin {id} is enabled and registers the hooks and the MCP server; nothing to write");
+		return Ok(true);
+	}
+	let mut ok = true;
+	// What the agent already runs, from every place it reads hooks: the same view `doctor` reports.
+	let known: String = f
+		.sources(name)
+		.iter()
+		.filter_map(|p| std::fs::read_to_string(p).ok())
+		.collect::<Vec<_>>()
+		.join("\n");
+	let done = |e: &str| registered(&known, name, e);
+	let mut hook_files = vec![(&f.hooks, a.hook_events(), NAME)];
+	if finish && !a.stop_events().is_empty() {
+		hook_files.push((&f.finish, a.stop_events(), "shared-compute-finish"));
+	}
+	// Two hook sets in one file are merged in one write.
+	let mut by_file: Vec<(&PathBuf, Vec<HookSet>)> = Vec::new();
+	for (p, events, entry) in hook_files {
+		match by_file.iter_mut().find(|(q, _)| *q == p) {
+			Some((_, sets)) => sets.push((events, entry)),
+			None => by_file.push((p, vec![(events, entry)])),
+		}
+	}
+	for (path, sets) in by_file {
+		let snippet = sets
+			.iter()
+			.map(|(events, entry)| hook_snippet(name, f.format, events, entry))
+			.collect::<Vec<_>>()
+			.join("\n\n");
+		let t = Target {
+			path,
+			format: f.format,
+			snippet,
+		};
+		let r = merge_file(name, &t, mode, backups, |doc| {
+			let mut added = Vec::new();
+			for (events, entry) in &sets {
+				added.extend(add_hooks(name, doc, events, entry, &done)?);
+			}
+			Ok((!added.is_empty()).then(|| format!("hooks {}", added.join(", "))))
+		})?;
+		ok &= report(name, path, "hooks are registered", r);
+	}
+	match &f.mcp {
+		Mcp::Command(cmd, _) => println!("{name}: register the MCP server with `{cmd}` (its own command does it)"),
+		Mcp::File(path, format) => {
+			let t = Target {
+				path,
+				format: *format,
+				snippet: mcp_snippet(name, &f.mcp),
+			};
+			let r = merge_file(name, &t, mode, backups, |doc| match add_mcp(name, doc)? {
+				Added::New => Ok(Some("the MCP server".into())),
+				Added::Present => Ok(None),
+				Added::Differs => {
+					println!(
+						"{name}: {} has an MCP server named {NAME} that runs something else; left as it is",
+						path.display()
+					);
+					Ok(None)
+				}
+			})?;
+			ok &= report(name, path, "the MCP server is registered", r);
+		}
+	}
+	Ok(ok)
+}
+
+fn report(agent: &str, path: &Path, already: &str, r: Outcome) -> bool {
+	match r {
+		Outcome::Unchanged(why) if why.is_empty() => println!("{agent}: {already} in {}", path.display()),
+		Outcome::Unchanged(why) => println!("{agent}: {why}"),
+		Outcome::Changed(what) => println!("{agent}: {what}"),
+		Outcome::Manual => return false,
+	}
+	true
+}
+
+/// Apply `change` to the file at `t.path` (returning what it added, or `None` for nothing to add), then write it
+/// (`Write`) or print the diff (`DryRun`). A file that does not parse, or whose shape is not the documented one, is
+/// left alone, and the person is shown what to merge by hand.
+fn merge_file(
+	agent: &str,
+	t: &Target,
+	mode: Mode,
+	backups: &Path,
+	change: impl FnOnce(&mut Doc) -> Result<Option<String>>,
+) -> Result<Outcome> {
+	let real = edit::real_path(t.path);
+	let old = match std::fs::read(&real) {
+		Ok(b) => match String::from_utf8(b) {
+			Ok(s) => Some(s),
+			Err(_) => return Ok(manual(t, "it is not UTF-8 text")),
+		},
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+		Err(e) => return Err(e).with_context(|| format!("reading {}", real.display())),
+	};
+	let text = old.as_deref().unwrap_or_default();
+	let mut doc = match Doc::parse(t.format, text) {
+		Ok(d) => d,
+		Err(e) => return Ok(manual(t, &format!("it does not parse ({e:#})"))),
+	};
+	// A hand-laid-out file comes back in the standard layout: say so.
+	let relaid = old.is_some() && doc.render(text)? != text;
+	let what = match change(&mut doc) {
+		Ok(Some(w)) => w,
+		Ok(None) => return Ok(Outcome::Unchanged(String::new())),
+		Err(e) => return Ok(manual(t, &format!("{e:#}"))),
+	};
+	let new = doc.render(text)?;
+	// The result must read back as what was meant, or nothing is written.
+	let back = Doc::parse(t.format, &new).context("the merged file does not parse")?;
+	if let (Doc::Json(want), Doc::Json(got)) = (&doc, &back)
+		&& want != got
+	{
+		bail!("the merged {} does not read back as intended", t.path.display());
+	}
+	let shown = if real == t.path {
+		t.path.display().to_string()
+	} else {
+		format!("{} (through the link to {})", t.path.display(), real.display())
+	};
+	let relaid = if relaid {
+		"; the rest of the file is re-indented in the standard layout, its content unchanged"
+	} else {
+		""
+	};
+	if mode == Mode::DryRun {
+		print!("{}", edit::diff(&real.display().to_string(), text, &new));
+		return Ok(Outcome::Changed(format!("would add {what} to {shown}{relaid}")));
+	}
+	let file = real
+		.file_name()
+		.map(|n| n.to_string_lossy().into_owned())
+		.unwrap_or_default();
+	let backup = backups.join(format!("{agent}-{file}"));
+	edit::write(&real, old.as_deref(), &new, Some(&backup))?;
+	let kept = if old.is_some() {
+		format!(" (the previous file is in {})", backup.display())
+	} else {
+		String::new()
+	};
+	Ok(Outcome::Changed(format!("added {what} to {shown}{kept}{relaid}")))
+}
+
+fn manual(t: &Target, why: &str) -> Outcome {
+	println!(
+		"{} was left as it is: {why}. Merge this into it by hand:\n\n{}\n",
+		t.path.display(),
+		t.snippet
+	);
+	Outcome::Manual
+}
+
+/// For `doctor`: for each installed agent, how many of its hook events name `shared-compute hook`, and whether
+/// its MCP server is registered. Each item is a label and its state.
 pub fn hook_report() -> Vec<(String, String)> {
 	let Ok(home) = sc_config::home_dir() else { return vec![] };
 	let mut out = Vec::new();
@@ -347,33 +830,187 @@ pub fn hook_report() -> Vec<(String, String)> {
 		if !f.dir.is_dir() {
 			continue;
 		}
-		let found = hook_files(a.name(), &f);
-		let text = found.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
-		// Where the registrations are, not where they could be.
-		let at = found
-			.iter()
-			.filter(|(_, t)| a.hook_events().iter().any(|e| registered(t, a.name(), e)))
-			.map(|(p, _)| p.display().to_string())
-			.collect::<Vec<_>>()
-			.join(", ");
-		let count = |events: &[&str]| events.iter().filter(|e| registered(&text, a.name(), e)).count();
-		let (got, want) = (count(a.hook_events()), a.hook_events().len());
-		let mut state = match got {
-			0 => format!("not registered (`shared-compute integrate {}`)", a.name()),
-			n if n == want => format!("{n}/{want} events registered in {at}"),
-			n => format!("{n}/{want} events registered in {at}: re-check with `integrate`"),
-		};
-		if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
-			state.push_str(", finish notice on");
-		}
-		out.push((a.name().to_string(), state));
+		let plugin = (a.name() == "claude").then(|| claude_plugin(&f.hooks)).flatten();
+		out.push((
+			format!("hooks {}", a.name()),
+			hooks_state(a.as_ref(), &f, plugin.as_deref()),
+		));
+		out.push((format!("mcp {}", a.name()), mcp_state(a.name(), &f, plugin.as_deref())));
 	}
 	out
+}
+
+fn hooks_state(a: &dyn AgentAdapter, f: &Files, plugin: Option<&str>) -> String {
+	let found: Vec<(PathBuf, String)> = f
+		.sources(a.name())
+		.into_iter()
+		.filter_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)))
+		.collect();
+	let text = found.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+	// Where the registrations are, not where they could be.
+	let at = found
+		.iter()
+		.filter(|(_, t)| a.hook_events().iter().any(|e| registered(t, a.name(), e)))
+		.map(|(p, _)| p.display().to_string())
+		.collect::<Vec<_>>()
+		.join(", ");
+	let count = |events: &[&str]| events.iter().filter(|e| registered(&text, a.name(), e)).count();
+	let (got, want) = (count(a.hook_events()), a.hook_events().len());
+	let mut state = match (got, plugin) {
+		(0, Some(p)) => format!("registered by the plugin {p}"),
+		(_, Some(p)) => format!("registered by the plugin {p} and in {at}: each hook runs twice, remove one"),
+		(0, None) => format!("not registered (`shared-compute integrate {}`)", a.name()),
+		(n, None) if n == want => format!("{n}/{want} events registered in {at}"),
+		(n, None) => format!("{n}/{want} events registered in {at}: re-check with `integrate`"),
+	};
+	if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
+		state.push_str(", finish notice on");
+	}
+	state
+}
+
+fn mcp_state(agent: &str, f: &Files, plugin: Option<&str>) -> String {
+	if let Some(p) = plugin {
+		return format!("registered by the plugin {p}");
+	}
+	let (path, format) = match &f.mcp {
+		Mcp::File(p, format) => (p, *format),
+		Mcp::Command(cmd, Some(p)) => {
+			let there = std::fs::read_to_string(p)
+				.ok()
+				.and_then(|t| serde_json::from_str::<Value>(&t).ok())
+				.is_some_and(|v| v["mcpServers"].get(NAME).is_some());
+			return if there {
+				format!("registered in {}", p.display())
+			} else {
+				format!("not registered for this user (`{cmd}`)")
+			};
+		}
+		Mcp::Command(cmd, None) => return format!("not checked: registered with `{cmd}`"),
+	};
+	let text = std::fs::read_to_string(path).unwrap_or_default();
+	match Doc::parse(format, &text) {
+		Ok(mut doc) => match add_mcp(agent, &mut doc) {
+			Ok(Added::Present) => format!("registered in {}", path.display()),
+			Ok(Added::Differs) => format!("{} names another {NAME} server", path.display()),
+			_ => format!("not registered (`shared-compute integrate {agent}`)"),
+		},
+		Err(e) => format!("{} does not parse: {e:#}", path.display()),
+	}
+}
+
+/// `skill`: print the skill; `--install DIR` writes it as `DIR/shared-compute/SKILL.md`; `--install` alone lists
+/// the skills folders of the agents installed here.
+pub fn skill(paths: &Paths, install: Option<Option<PathBuf>>, force: bool) -> Result<i32> {
+	match install {
+		None => print!("{SKILL}"),
+		Some(None) => list_skill_folders(&sc_config::home_dir()?),
+		Some(Some(dir)) => install_skill(paths, &dir, force)?,
+	}
+	Ok(0)
+}
+
+fn skill_state(file: &Path) -> &'static str {
+	match std::fs::read_to_string(file) {
+		Ok(t) if t == SKILL => "this version",
+		Ok(_) => "another version",
+		Err(_) => "not there",
+	}
+}
+
+fn list_skill_folders(home: &Path) {
+	let mut rows = vec![crate::out::row(["AGENT", "SKILL FILE", "STATE"])];
+	let mut readers = Vec::new();
+	for a in sc_agents::agent_names() {
+		let Some(f) = files(a, home).filter(|f| f.dir.is_dir()) else {
+			continue;
+		};
+		if matches!(a, "codex" | "copilot" | "vibe") {
+			readers.push(a);
+		}
+		let Some(dir) = f.skills else {
+			rows.push(vec![a.into(), "(no known skills folder)".into(), String::new()]);
+			continue;
+		};
+		let file = dir.join(NAME).join("SKILL.md");
+		rows.push(vec![a.into(), file.display().to_string(), skill_state(&file).into()]);
+	}
+	if !readers.is_empty() {
+		let file = shared_skills(home).join(NAME).join("SKILL.md");
+		let who = format!("shared ({})", readers.join(", "));
+		rows.push(vec![who, file.display().to_string(), skill_state(&file).into()]);
+	}
+	if rows.len() == 1 {
+		println!("no agent with a known skills folder is installed here");
+	} else {
+		crate::out::table(&rows);
+	}
+	println!(
+		"\nWrite it with `shared-compute skill --install FOLDER`, FOLDER being the folder above `shared-compute/`."
+	);
+}
+
+fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
+	let target = dir.join(NAME).join("SKILL.md");
+	let real = edit::real_path(&target);
+	let old = match std::fs::read_to_string(&real) {
+		Ok(t) => Some(t),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+		Err(e) => return Err(e).with_context(|| format!("reading {}", real.display())),
+	};
+	match &old {
+		Some(t) if t == SKILL => {
+			println!("{} is already this version", target.display());
+			return Ok(());
+		}
+		Some(_) if !force => {
+			bail!(
+				"{} holds another text; run again with --force to replace it",
+				target.display()
+			)
+		}
+		_ => {}
+	}
+	let backup = paths.state_dir.join("backups/skill-SKILL.md");
+	edit::write(&real, old.as_deref(), SKILL, Some(&backup))?;
+	println!("{}", target.display());
+	if old.is_some() {
+		eprintln!("the previous file is in {}", backup.display());
+	}
+	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use serde_json::json;
+
+	/// `text` parsed with its key order kept.
+	fn ordered(text: &str) -> Json {
+		serde_json::from_str(text).unwrap()
+	}
+
+	fn agent(name: &str) -> Box<dyn AgentAdapter> {
+		sc_agents::adapter(name).unwrap()
+	}
+
+	/// A home with every agent's folder, its files described for an empty environment.
+	fn home() -> (tempfile::TempDir, impl Fn(&str) -> Files) {
+		let tmp = tempfile::tempdir().unwrap();
+		let h = tmp.path().to_path_buf();
+		for a in sc_agents::agent_names() {
+			std::fs::create_dir_all(files_in(a, &h, &|_| None).unwrap().dir).unwrap();
+		}
+		(tmp, move |a: &str| files_in(a, &h, &|_| None).unwrap())
+	}
+
+	fn write_mode(f: &Files, name: &str, finish: bool, backups: &Path) -> bool {
+		merge_agent(agent(name).as_ref(), f, Mode::Write, finish, backups).unwrap()
+	}
+
+	fn read(p: &Path) -> String {
+		std::fs::read_to_string(p).unwrap_or_default()
+	}
 
 	#[test]
 	fn registered_sees_bare_and_quoted_commands() {
@@ -391,43 +1028,49 @@ mod tests {
 		));
 		assert!(!registered(quoted, "claude", "PostToolUse"));
 		assert!(!registered(quoted, "codex", "SessionStart"));
+		let longer = r#""command": "shared-compute hook claude PostToolUseFailure""#;
+		assert!(
+			!registered(longer, "claude", "PostToolUse"),
+			"a longer event name is another event"
+		);
 	}
 
 	#[test]
 	fn copilot_hooks_count_from_its_folder_and_its_settings() {
-		let tmp = tempfile::tempdir().unwrap();
-		let dir = tmp.path().join(".copilot");
-		std::fs::create_dir(&dir).unwrap();
-		let f = Files {
-			hooks: dir.join("hooks"),
-			dir: dir.clone(),
-			mcp: String::new(),
-		};
+		let (_tmp, files) = home();
+		let f = files("copilot");
 		let events = ["sessionStart", "userPromptSubmitted", "postToolUse"];
-		let has = |agent: &str, e: &str| hook_files(agent, &f).iter().any(|(_, t)| registered(t, "copilot", e));
+		let has = |agent: &str, e: &str| {
+			files(agent)
+				.sources(agent)
+				.iter()
+				.any(|p| registered(&read(p), "copilot", e))
+		};
 		// settings.json alone, no hooks folder, with the quoted command form.
 		let settings = json!({"showReasoning": true, "hooks": {"sessionStart": [{"type": "command",
 			"bash": "\"$HOME/.local/bin/shared-compute\" hook copilot sessionStart 2>/dev/null || true"}]}});
-		std::fs::write(dir.join("settings.json"), pretty(&settings)).unwrap();
+		std::fs::write(f.dir.join("settings.json"), settings.to_string()).unwrap();
 		assert!(has("copilot", "sessionStart"));
 		assert!(!has("copilot", "postToolUse"));
 		assert!(!has("cursor", "sessionStart"), "only Copilot reads its settings.json");
 		// Plus a file in the hooks folder: both count.
-		std::fs::create_dir(&f.hooks).unwrap();
-		std::fs::write(
-			f.hooks.join("shared-compute.json"),
-			hook_snippet("copilot", &events[1..], "shared-compute"),
-		)
-		.unwrap();
+		std::fs::create_dir(f.hooks.parent().unwrap()).unwrap();
+		let other = f.hooks.with_file_name("mine.json");
+		std::fs::write(&other, hook_snippet("copilot", Format::Json, &events[1..], NAME)).unwrap();
 		assert!(events.iter().all(|e| has("copilot", e)));
-		assert_eq!(hook_files("copilot", &f).len(), 2);
+		assert_eq!(f.sources("copilot").len(), 2);
+		// So `--write` adds nothing: every event is registered somewhere Copilot reads.
+		assert!(write_mode(&f, "copilot", false, &f.dir.join("b")));
+		assert!(!f.hooks.exists(), "no second registration");
 	}
 
 	#[test]
 	fn snippets_parse_and_name_every_event() {
+		let (_tmp, files) = home();
 		for a in sc_agents::adapters() {
 			let name = a.name();
-			let s = hook_snippet(name, a.hook_events(), "shared-compute");
+			let f = files(name);
+			let s = hook_snippet(name, f.format, a.hook_events(), NAME);
 			for e in a.hook_events() {
 				assert!(s.contains(&command(name, e)), "{name}: {s}");
 			}
@@ -437,12 +1080,354 @@ mod tests {
 				let v: Value = serde_json::from_str(&s).unwrap();
 				assert!(v.is_object());
 			}
-			let m = mcp_snippet(name);
+			let m = mcp_snippet(name, &f.mcp);
 			assert!(m.contains("shared-compute") && m.contains("mcp"), "{m}");
 		}
-		let claude = hook_snippet("claude", &["SessionStart", "PostToolUse"], "x");
+		let claude = hook_snippet("claude", Format::Json, &["SessionStart", "PostToolUse"], "x");
 		let v: Value = serde_json::from_str(&claude).unwrap();
 		assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
 		assert!(v["hooks"]["SessionStart"][0].get("matcher").is_none());
+		let codex = mcp_snippet("codex", &files("codex").mcp);
+		assert_eq!(
+			codex,
+			"[mcp_servers.shared-compute]\ncommand = \"shared-compute\"\nargs = [\"mcp\"]"
+		);
+	}
+
+	#[test]
+	fn the_plugin_carries_what_integrate_prints() {
+		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+		let read_json = |rel: &str| -> Value { serde_json::from_str(&read(&root.join(rel))).unwrap() };
+		let hooks = read_json("hooks/hooks.json");
+		let a = agent("claude");
+		let printed: Value =
+			serde_json::from_str(&hook_snippet("claude", Format::Json, a.hook_events(), NAME)).unwrap();
+		assert_eq!(
+			hooks["hooks"], printed["hooks"],
+			"hooks/hooks.json and `integrate claude` differ"
+		);
+		let plugin = read_json(".claude-plugin/plugin.json");
+		assert_eq!(plugin["name"], NAME);
+		assert_eq!(
+			plugin["version"],
+			env!("CARGO_PKG_VERSION"),
+			"the plugin's version follows the crate's"
+		);
+		assert_eq!(
+			plugin["mcpServers"][NAME],
+			serde_json::to_value(mcp_entry("claude")).unwrap()
+		);
+		let market = read_json(".claude-plugin/marketplace.json");
+		assert_eq!(
+			(&market["plugins"][0]["name"], &market["plugins"][0]["source"]),
+			(&json!(NAME), &json!("./"))
+		);
+		assert_eq!(read(&root.join("skills/shared-compute/SKILL.md")), SKILL);
+		assert!(
+			SKILL.starts_with("---\nname: shared-compute\ndescription: "),
+			"the skill's front matter"
+		);
+	}
+
+	#[test]
+	fn claude_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("claude");
+		let backups = tmp.path().join("state/backups");
+		// Empty (missing) file: created with the three events.
+		assert!(write_mode(&f, "claude", false, &backups));
+		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		let printed: Value = serde_json::from_str(&hook_snippet(
+			"claude",
+			Format::Json,
+			agent("claude").hook_events(),
+			NAME,
+		))
+		.unwrap();
+		assert_eq!(v, printed);
+		assert!(!backups.exists(), "no backup of a file that did not exist");
+		// Ours already: nothing changes, twice.
+		let before = read(&f.hooks);
+		assert!(write_mode(&f, "claude", false, &backups));
+		assert_eq!(read(&f.hooks), before);
+		// Other hooks and settings: kept in order, ours appended, finish notice too.
+		let other = "{\n    \"model\": \"x\",\n    \"hooks\": {\n        \"PostToolUse\": [\n            {\n                \
+			\"matcher\": \"Edit\",\n                \"hooks\": [{\"type\": \"command\", \"command\": \"fmt\"}]\n            \
+			}\n        ],\n        \"Stop\": []\n    },\n    \"env\": {\"Z\": \"1\", \"A\": \"2\"}\n}\n";
+		std::fs::write(&f.hooks, other).unwrap();
+		assert!(write_mode(&f, "claude", true, &backups));
+		let text = read(&f.hooks);
+		let v: Value = serde_json::from_str(&text).unwrap();
+		let o = ordered(&text);
+		assert_eq!(o.keys(), ["model", "hooks", "env"]);
+		assert_eq!(o.get("env").unwrap().keys(), ["Z", "A"]);
+		assert_eq!(
+			o.get("hooks").unwrap().keys(),
+			["PostToolUse", "Stop", "SessionStart", "UserPromptSubmit"]
+		);
+		assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "Edit", "theirs first");
+		assert_eq!(
+			v["hooks"]["PostToolUse"][1]["hooks"][0]["command"],
+			command("claude", "PostToolUse")
+		);
+		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], command("claude", "Stop"));
+		assert!(text.contains("\n    \"model\""), "the file's indent is kept: {text}");
+		assert_eq!(
+			read(&backups.join("claude-settings.json")),
+			other,
+			"one backup of the previous file"
+		);
+		// A file that does not parse: left alone, false returned.
+		let broken = "{\n  // my settings\n  \"model\": \"x\"\n}\n";
+		std::fs::write(&f.hooks, broken).unwrap();
+		assert!(!write_mode(&f, "claude", false, &backups));
+		assert_eq!(read(&f.hooks), broken);
+		// A shape that is not Claude Code's: left alone too.
+		std::fs::write(&f.hooks, r#"{"hooks": []}"#).unwrap();
+		assert!(!write_mode(&f, "claude", false, &backups));
+		assert_eq!(read(&f.hooks), r#"{"hooks": []}"#);
+	}
+
+	#[test]
+	fn claude_plugin_means_nothing_to_write() {
+		let (tmp, files) = home();
+		let f = files("claude");
+		let settings = r#"{"enabledPlugins": {"shared-compute@shared-compute": true}}"#;
+		std::fs::write(&f.hooks, settings).unwrap();
+		assert!(write_mode(&f, "claude", false, &tmp.path().join("b")));
+		assert_eq!(read(&f.hooks), settings);
+		let a = agent("claude");
+		let plugin = claude_plugin(&f.hooks);
+		assert_eq!(plugin.as_deref(), Some("shared-compute@shared-compute"));
+		assert!(hooks_state(a.as_ref(), &f, plugin.as_deref()).contains("by the plugin"));
+		std::fs::write(&f.hooks, r#"{"enabledPlugins": {"shared-compute@x": false}}"#).unwrap();
+		assert_eq!(claude_plugin(&f.hooks), None);
+	}
+
+	#[test]
+	fn codex_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("codex");
+		let b = tmp.path().join("b");
+		let Mcp::File(config, _) = &f.mcp else { panic!() };
+		// Empty: hooks.json and config.toml made.
+		assert!(write_mode(&f, "codex", false, &b));
+		let hooks: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		assert_eq!(
+			hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+			command("codex", "SessionStart")
+		);
+		assert!(hooks["hooks"]["SessionStart"][0]["hooks"][0].get("timeout").is_none());
+		let t: toml::Table = read(config).parse().unwrap();
+		assert_eq!(t["mcp_servers"]["shared-compute"]["args"][0].as_str(), Some("mcp"));
+		// Ours: unchanged.
+		let (h, c) = (read(&f.hooks), read(config));
+		assert!(write_mode(&f, "codex", false, &b));
+		assert_eq!((read(&f.hooks), read(config)), (h, c));
+		// Other servers and comments: kept as written, ours appended.
+		let other = "# my codex\nmodel = \"o3\" # inline note\n\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n";
+		std::fs::write(config, other).unwrap();
+		assert!(write_mode(&f, "codex", false, &b));
+		let new = read(config);
+		assert!(new.starts_with(other), "{new}");
+		assert!(
+			new.contains("[mcp_servers.shared-compute]\ncommand = \"shared-compute\"\nargs = [\"mcp\"]"),
+			"{new}"
+		);
+		// An entry of that name running something else: left alone.
+		let theirs = "[mcp_servers.shared-compute]\ncommand = \"/opt/sc\"\nargs = [\"mcp\", \"--x\"]\n";
+		std::fs::write(config, theirs).unwrap();
+		assert!(write_mode(&f, "codex", false, &b));
+		assert_eq!(read(config), theirs);
+		// Broken TOML: left alone.
+		std::fs::write(config, "model = \n").unwrap();
+		assert!(!write_mode(&f, "codex", false, &b));
+		assert_eq!(read(config), "model = \n");
+	}
+
+	#[test]
+	fn copilot_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("copilot");
+		let b = tmp.path().join("b");
+		let Mcp::File(mcp, _) = &f.mcp else { panic!() };
+		assert!(write_mode(&f, "copilot", true, &b));
+		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		assert_eq!(
+			(v["version"].clone(), v["hooks"]["postToolUse"][0]["bash"].clone()),
+			(json!(1), json!(command("copilot", "postToolUse")))
+		);
+		let fin: Value = serde_json::from_str(&read(&f.finish)).unwrap();
+		assert_eq!(fin["hooks"]["agentStop"][0]["bash"], command("copilot", "agentStop"));
+		let m: Value = serde_json::from_str(&read(mcp)).unwrap();
+		assert_eq!(
+			m["mcpServers"][NAME],
+			serde_json::to_value(mcp_entry("copilot")).unwrap()
+		);
+		let (h, c) = (read(&f.hooks), read(mcp));
+		assert!(write_mode(&f, "copilot", true, &b));
+		assert_eq!((read(&f.hooks), read(mcp)), (h, c), "twice changes nothing");
+		std::fs::write(mcp, r#"{"mcpServers": {"gh": {"type": "local", "command": "gh-mcp"}}}"#).unwrap();
+		assert!(write_mode(&f, "copilot", false, &b));
+		assert_eq!(ordered(&read(mcp)).get("mcpServers").unwrap().keys(), ["gh", NAME]);
+		std::fs::write(mcp, "{\"mcpServers\": {,}}").unwrap();
+		assert!(!write_mode(&f, "copilot", false, &b));
+		assert_eq!(read(mcp), "{\"mcpServers\": {,}}");
+	}
+
+	#[test]
+	fn cursor_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("cursor");
+		let b = tmp.path().join("b");
+		assert!(write_mode(&f, "cursor", false, &b));
+		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		assert_eq!(v["version"], 1);
+		assert_eq!(
+			v["hooks"]["beforeSubmitPrompt"][0]["command"],
+			command("cursor", "beforeSubmitPrompt")
+		);
+		let before = read(&f.hooks);
+		assert!(write_mode(&f, "cursor", false, &b));
+		assert_eq!(read(&f.hooks), before);
+		std::fs::write(
+			&f.hooks,
+			r#"{"version": 1, "hooks": {"stop": [{"command": "say done"}]}}"#,
+		)
+		.unwrap();
+		assert!(write_mode(&f, "cursor", false, &b));
+		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		assert_eq!(v["hooks"]["stop"][0]["command"], "say done");
+		assert_eq!(
+			v["hooks"]["sessionStart"][0]["command"],
+			command("cursor", "sessionStart")
+		);
+		std::fs::write(&f.hooks, "{\"version\": 1,}").unwrap();
+		assert!(!write_mode(&f, "cursor", false, &b));
+	}
+
+	#[test]
+	fn vibe_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("vibe");
+		let b = tmp.path().join("b");
+		let Mcp::File(config, _) = &f.mcp else { panic!() };
+		// Vibe's own default writes the lists inline and empty.
+		std::fs::write(config, "# vibe\nmcp_servers = []\nactive_model = \"x\"\n").unwrap();
+		assert!(write_mode(&f, "vibe", false, &b));
+		let hooks: toml::Table = read(&f.hooks).parse().unwrap();
+		let list = hooks["hooks"].as_array().unwrap();
+		assert_eq!(list.len(), 3);
+		assert_eq!(
+			list[0]["command"].as_str(),
+			Some(command("vibe", "session_start").as_str())
+		);
+		let new = read(config);
+		assert!(new.starts_with("# vibe\nmcp_servers = [{"), "{new}");
+		let t: toml::Table = new.parse().unwrap();
+		assert_eq!(t["mcp_servers"][0]["transport"].as_str(), Some("stdio"));
+		assert_eq!(t["active_model"].as_str(), Some("x"));
+		let (h, c) = (read(&f.hooks), read(config));
+		assert!(write_mode(&f, "vibe", false, &b));
+		assert_eq!((read(&f.hooks), read(config)), (h, c));
+		std::fs::write(
+			&f.hooks,
+			"# mine\n[[hooks]]\nname = \"fmt\"\ntype = \"post_tool\"\ncommand = \"fmt\"\n",
+		)
+		.unwrap();
+		assert!(write_mode(&f, "vibe", false, &b));
+		let new = read(&f.hooks);
+		assert!(new.starts_with("# mine\n[[hooks]]\nname = \"fmt\""), "{new}");
+		assert_eq!(
+			new.parse::<toml::Table>().unwrap()["hooks"].as_array().unwrap().len(),
+			4
+		);
+		std::fs::write(&f.hooks, "hooks = \"no\"\n").unwrap();
+		assert!(!write_mode(&f, "vibe", false, &b));
+		assert_eq!(read(&f.hooks), "hooks = \"no\"\n");
+		std::fs::write(&f.hooks, "[[hooks]\n").unwrap();
+		assert!(!write_mode(&f, "vibe", false, &b), "does not parse");
+		assert_eq!(read(&f.hooks), "[[hooks]\n");
+	}
+
+	#[test]
+	fn antigravity_write_into_empty_other_ours_and_broken() {
+		let (tmp, files) = home();
+		let f = files("antigravity");
+		let b = tmp.path().join("b");
+		assert!(write_mode(&f, "antigravity", true, &b));
+		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
+		assert_eq!(v[NAME]["SessionStart"][0]["timeout"], 30);
+		assert_eq!(
+			v["shared-compute-finish"]["Stop"][0]["command"],
+			command("antigravity", "Stop")
+		);
+		let before = read(&f.hooks);
+		assert!(write_mode(&f, "antigravity", true, &b));
+		assert_eq!(read(&f.hooks), before);
+		std::fs::write(
+			&f.hooks,
+			r#"{"guard": {"PreToolUse": [{"matcher": "x", "hooks": []}]}}"#,
+		)
+		.unwrap();
+		assert!(write_mode(&f, "antigravity", false, &b));
+		assert_eq!(ordered(&read(&f.hooks)).keys(), ["guard", NAME]);
+		std::fs::write(&f.hooks, r#"{"shared-compute": []}"#).unwrap();
+		assert!(!write_mode(&f, "antigravity", false, &b));
+		assert_eq!(read(&f.hooks), r#"{"shared-compute": []}"#);
+		std::fs::write(&f.hooks, "{\"guard\": {}} trailing").unwrap();
+		assert!(!write_mode(&f, "antigravity", false, &b), "does not parse");
+		assert_eq!(read(&f.hooks), "{\"guard\": {}} trailing");
+	}
+
+	#[test]
+	fn dry_run_writes_nothing_and_doctor_agrees_with_write() {
+		let (tmp, files) = home();
+		let b = tmp.path().join("b");
+		for a in sc_agents::adapters() {
+			let f = files(a.name());
+			assert!(merge_agent(a.as_ref(), &f, Mode::DryRun, true, &b).unwrap());
+			assert!(!f.hooks.exists(), "{}: a dry run wrote", a.name());
+			assert!(
+				hooks_state(a.as_ref(), &f, None).starts_with("not registered"),
+				"{}",
+				a.name()
+			);
+			assert!(write_mode(&f, a.name(), false, &b));
+			let state = hooks_state(a.as_ref(), &f, None);
+			let n = a.hook_events().len();
+			assert!(
+				state.starts_with(&format!("{n}/{n} events registered")),
+				"{}: {state}",
+				a.name()
+			);
+			if let Mcp::File(..) = f.mcp {
+				assert!(
+					mcp_state(a.name(), &f, None).starts_with("registered in"),
+					"{}",
+					a.name()
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn skill_installs_once_and_keeps_other_text() {
+		let tmp = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(&tmp.path().join("sc"));
+		let dir = tmp.path().join("skills");
+		install_skill(&paths, &dir, false).unwrap();
+		let file = dir.join("shared-compute/SKILL.md");
+		assert_eq!(read(&file), SKILL);
+		install_skill(&paths, &dir, false).unwrap();
+		std::fs::write(&file, "my notes").unwrap();
+		assert!(
+			install_skill(&paths, &dir, false).is_err(),
+			"another text needs --force"
+		);
+		assert_eq!(read(&file), "my notes");
+		install_skill(&paths, &dir, true).unwrap();
+		assert_eq!(read(&file), SKILL);
+		assert_eq!(read(&paths.state_dir.join("backups/skill-SKILL.md")), "my notes");
 	}
 }

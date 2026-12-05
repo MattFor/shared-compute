@@ -421,8 +421,8 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "daemon", format!("{e:#}")),
 		Ok(mut c) => daemon_checks(&mut c, &mut line).await,
 	}
-	for (agent, state) in crate::agents::hook_report() {
-		println!("{:<5} {:<10} {state}", "-", format!("hooks {agent}"));
+	for (label, state) in crate::agents::hook_report() {
+		println!("{:<5} {label:<17} {state}", "-");
 	}
 	Ok(i32::from(bad))
 }

@@ -726,3 +726,106 @@ fn mcp_server() {
 		.unwrap();
 	assert_eq!((run.shell.as_deref(), run.return_changed), (Some("make"), true));
 }
+
+/// The agent folders, read from the scratch home only, whatever the test's environment says.
+const AGENT_ENV: [(&str, &str); 4] = [
+	("CLAUDE_CONFIG_DIR", ""),
+	("CODEX_HOME", ""),
+	("COPILOT_HOME", ""),
+	("VIBE_HOME", ""),
+];
+
+#[test]
+fn integrate_writes_only_what_it_is_told_and_only_once() {
+	let h = home("");
+	let p = h.path();
+	let run = |args: &[&str]| sc(p, args, "", &AGENT_ENV);
+	let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+	std::fs::create_dir_all(p.join(".claude")).unwrap();
+	std::fs::create_dir_all(p.join(".codex")).unwrap();
+	let settings = p.join(".claude/settings.json");
+	let (hooks, config) = (p.join(".codex/hooks.json"), p.join(".codex/config.toml"));
+
+	let o = run(&["integrate", "--write"]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(String::from_utf8_lossy(&o.stderr).contains("installed here: claude, codex"));
+	assert!(
+		!run(&["integrate", "--write", "--dry-run", "claude"]).status.success(),
+		"one or the other"
+	);
+
+	let o = run(&["integrate", "--dry-run", "claude", "codex"]);
+	assert!(o.status.success());
+	assert!(
+		text(&o).contains("+++ ") && text(&o).contains("codex: would add the MCP server"),
+		"{}",
+		text(&o)
+	);
+	assert!(
+		!settings.exists() && !hooks.exists() && !config.exists(),
+		"a dry run wrote"
+	);
+
+	std::fs::write(&settings, "{\"model\": \"x\"}\n").unwrap();
+	let o = run(&["integrate", "--write", "claude", "codex"]);
+	assert!(o.status.success(), "{}", text(&o));
+	assert!(text(&o).contains("claude mcp add -s user shared-compute -- shared-compute mcp"));
+	let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+	assert_eq!(v["model"], "x");
+	assert_eq!(
+		v["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+		"shared-compute hook claude SessionStart"
+	);
+	assert!(
+		std::fs::read_to_string(&config)
+			.unwrap()
+			.contains("[mcp_servers.shared-compute]")
+	);
+	let backup = p.join("state/backups/claude-settings.json");
+	assert_eq!(std::fs::read_to_string(backup).unwrap(), "{\"model\": \"x\"}\n");
+
+	let files = || [&settings, &hooks, &config].map(|f| std::fs::read_to_string(f).unwrap());
+	let before = files();
+	let o = run(&["integrate", "--write", "claude", "codex"]);
+	assert!(o.status.success() && text(&o).contains("hooks are registered"));
+	assert_eq!(files(), before, "a second run changed something");
+
+	std::fs::write(&hooks, "{\"hooks\": {").unwrap();
+	let o = run(&["integrate", "--write", "codex"]);
+	assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+	assert!(text(&o).contains("by hand") && text(&o).contains("shared-compute hook codex SessionStart"));
+	assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{\"hooks\": {");
+
+	let o = run(&["integrate", "--write", "cursor"]);
+	assert!(o.status.success() && text(&o).contains("not installed here"));
+	assert!(!p.join(".cursor").exists());
+}
+
+#[test]
+fn skill_prints_and_installs_the_one_source() {
+	let h = home("");
+	let p = h.path();
+	let source = include_str!("../../../skills/shared-compute/SKILL.md");
+	let o = sc(p, &["skill"], "", &AGENT_ENV);
+	assert_eq!(String::from_utf8_lossy(&o.stdout), source);
+	let dir = p.join("skills");
+	let o = sc(p, &["skill", "--install", dir.to_str().unwrap()], "", &AGENT_ENV);
+	assert!(o.status.success());
+	let file = dir.join("shared-compute/SKILL.md");
+	assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+	std::fs::write(&file, "mine").unwrap();
+	assert!(
+		!sc(p, &["skill", "--install", dir.to_str().unwrap()], "", &AGENT_ENV)
+			.status
+			.success()
+	);
+	assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+	std::fs::create_dir_all(p.join(".claude")).unwrap();
+	let o = sc(p, &["skill", "--install"], "", &AGENT_ENV);
+	let out = String::from_utf8_lossy(&o.stdout);
+	assert!(
+		o.status.success() && out.contains(".claude/skills/shared-compute/SKILL.md") && out.contains("not there"),
+		"{out}"
+	);
+	assert!(!p.join(".claude/skills").exists(), "listing wrote nothing");
+}
