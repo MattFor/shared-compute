@@ -4,7 +4,7 @@ use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
 use crate::run::{self, Job, Kill, KillTx, Launch, Sink, Stop, set_kill, to_event};
 use crate::sandbox::{self, Mode, Sandbox};
-use crate::{FrameTx, Reachable, lock, outputs_globs, short_command, slug, workspace_key};
+use crate::{FrameTx, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
 use sc_config::{Config, Paths};
@@ -116,7 +116,7 @@ impl Origin {
 		let summary = JobSummary {
 			job: job.to_string(),
 			origin: self.s.cfg.name.clone(),
-			command: short_command(&req.argv, req.shell.as_deref()),
+			command: req.listed(),
 			state: "placing".into(),
 			started_ms: now_ms(),
 			..Default::default()

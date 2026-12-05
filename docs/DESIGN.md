@@ -497,7 +497,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   manifest and no sync; with no `outputs` given but `return_changed` set, the regular files the job leaves at the top
   of that folder come back (nothing hidden, no folders, no links, no executable bits). With neither
   (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
-  still keeps the whole folder. `fetch URL` is `run --no-inputs --needs tool/curl -- curl -fL --retry 3 -o NAME URL`
+  still keeps the whole folder. `fetch URL` is `run --no-inputs --needs 'tool/curl:version>=7.20.2' -- curl -fL
+  --globoff --proto =http,https,ftp --proto-redir =http,https --retry 3 -o NAME URL`
   with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
   cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the

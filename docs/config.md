@@ -49,7 +49,8 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `shell`            | string          | `"auto"`  | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
-`clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`. Setting it replaces the whole list.
+`clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`. Setting it replaces the whole list;
+keep `curl` in it, or `fetch` finds no node.
 
 ## `[sandbox]`
 

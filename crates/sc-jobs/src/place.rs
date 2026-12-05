@@ -201,7 +201,9 @@ fn score(
 		1.0
 	};
 	score += free * weight;
-	c.notes.push(format!("{free:.1} free cpus x {weight}"));
+	// A weight read from f32 (0.9) would print as 0.8999999761581421.
+	let shown = (weight * 100.0).round() / 100.0;
+	c.notes.push(format!("{free:.1} free cpus x {shown}"));
 	if seen.in_use {
 		score -= IN_USE;
 		c.notes
