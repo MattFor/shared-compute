@@ -258,7 +258,7 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 	};
 	let mine = Card {
 		name: node.me.clone(),
-		key: node.key.0,
+		key: node.key.as_bytes().to_vec(),
 		tcp: node.listen.first().map(ToString::to_string),
 	};
 	ch.send(&Msg::Welcome {
@@ -333,21 +333,24 @@ fn clash(cfg: &Config, known: &[(String, Vec<u8>)], name: &str, key: &PublicKey,
 		)),
 		Some(_) => None,
 		None => match known.iter().find(|(n, _)| n == name) {
-			Some((_, k)) if k[..] == key.0[..] => Some(format!("{name} is already known here: nothing to join")),
+			Some((_, k)) if k[..] == *key.as_bytes() => Some(format!("{name} is already known here: nothing to join")),
 			Some(_) => Some(taken(name)),
 			None => None,
 		},
 	};
 	why.or_else(|| {
 		let elsewhere = cfg.peer_by_key(key).is_some_and(|p| p.name != name)
-			|| known.iter().any(|(n, k)| k[..] == key.0[..] && n != name);
+			|| known.iter().any(|(n, k)| k[..] == *key.as_bytes() && n != name);
 		elsewhere.then(|| "this node already knows that key under another name".into())
 	})
 }
 
 /// A joiner's key, unless its name or key clashes with this node's config or a node it knows.
 fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<PublicKey, String> {
-	let key = PublicKey::from_slice(&card.key).map_err(|_| "a malformed key".to_string())?;
+	let key = PublicKey::from_slice(&card.key)
+		.ok()
+		.filter(|k| !k.is_legacy())
+		.ok_or_else(|| "a malformed or protocol 2 key (update shared-compute there)".to_string())?;
 	match clash(&node.cfg(), &known(node.mesh.nodes()), &card.name, &key, group) {
 		Some(why) => Err(why),
 		None => Ok(key),
@@ -525,7 +528,7 @@ pub async fn join(
 	let seen = s.peer_addr()?;
 	let card = Card {
 		name: cfg.name.clone(),
-		key: id.public().0,
+		key: id.public().as_bytes().to_vec(),
 		// A port the system picks is unknown here: then the inviter does not dial this node, it dials the inviter.
 		tcp: cfg.listen.tcp.first().filter(|t| !t.ends_with(":0")).cloned(),
 	};
@@ -585,7 +588,10 @@ async fn joiner_out(
 		Ok(_) => bail!("unexpected answer from the inviter"),
 		Err(_) => bail!("the code is wrong, or the invite was closed or expired"),
 	};
-	let key = PublicKey::from_slice(&theirs.key).context("the inviter sent a malformed key")?;
+	let key = PublicKey::from_slice(&theirs.key)
+		.ok()
+		.filter(|k| !k.is_legacy())
+		.context("the inviter sent a malformed or protocol 2 key (update shared-compute there)")?;
 	// Never the inviter's choice: an existing group only when named here, so unrelated teams never merge.
 	let group = match mine.group {
 		Some(g) => g.to_string(),
@@ -657,7 +663,7 @@ mod tests {
 			sc_proto::Identity::generate("x").public(),
 			sc_proto::Identity::generate("y").public(),
 		);
-		let known = vec![("x".to_string(), k1.0.to_vec())];
+		let known = vec![("x".to_string(), k1.as_bytes().to_vec())];
 		assert!(clash(&cfg, &known, "x", &k2, "team").is_some_and(|w| w.contains("taken")));
 		assert!(clash(&cfg, &known, "x", &k1, "team").is_some_and(|w| w.contains("already known")));
 		assert!(clash(&cfg, &known, "y", &k1, "team").is_some_and(|w| w.contains("another name")));

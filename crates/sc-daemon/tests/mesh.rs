@@ -45,7 +45,7 @@ impl Home {
 		PeerConfig {
 			allow: allow.to_vec(),
 			dial: dial.then(|| DialSpec::Unix(self.paths.link_socket().display().to_string())),
-			..PeerConfig::new(self.name, self.key)
+			..PeerConfig::new(self.name, self.key.clone())
 		}
 	}
 

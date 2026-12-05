@@ -22,21 +22,21 @@ command = 'notify-send -- "$SC_TITLE" "$SC_BODY"'   # notice text arrives in SC_
 
 [[peer]]
 name = "laptop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "jobs", "introduce", "store", "tunnel"]
 addrs = ["192.0.2.20"]          # where its ssh sessions come from: a prompt typed there counts as presence there
 
 # The server is always on; this node dials it with a key restricted to `shared-compute link` (docs/security.md).
 [[peer]]
 name = "server"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "introduce"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@server.lan shared-compute link --from {self}" }
 
 # The phone cannot dial out unattended, so this node dials it (Termux's sshd listens on 8022).
 [[peer]]
 name = "phone"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "jobs"]
 dial = { ssh = "ssh -p 8022 -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 phone.lan shared-compute link --from {self}" }
 

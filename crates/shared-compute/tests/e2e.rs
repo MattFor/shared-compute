@@ -312,7 +312,7 @@ impl Mesh {
 		let o = n.ok(&["init", "--name", n.name]);
 		assert!(
 			o.stdout
-				.starts_with(&format!("shared-compute peer add {} ed25519:", n.name))
+				.starts_with(&format!("shared-compute peer add {} mldsa87-ed448:", n.name))
 		);
 		let p = Paths::from_home(&n.home);
 		let mut c = Config::load(&p).unwrap();
@@ -1022,6 +1022,31 @@ fn custody_survives_restarts_and_autostart() {
 	);
 	assert!(!procs(&d.home).is_empty(), "d's daemon was not auto-started");
 	until("a's outbox to empty", || a.json(&["status"])["outbox"] == 0);
+}
+
+#[test]
+fn protocol_2_keys_in_configs_move_to_v2_by_themselves() {
+	let m = Mesh::new(|_, _| {});
+	let (a, b) = (m.node("a"), m.node("b"));
+	let (pa, pb) = (Paths::from_home(&a.home), Paths::from_home(&b.home));
+	let ia = sc_config::load_or_create_identity(&pa, "a").unwrap();
+	let ib = sc_config::load_or_create_identity(&pb, "b").unwrap();
+	// As protocol 2 left them: each holds the other's ed25519 key.
+	a.kill();
+	b.kill();
+	assert!(Config::set_peer_key(&pa, "b", &ib.legacy_public()).unwrap());
+	assert!(Config::set_peer_key(&pb, "a", &ia.legacy_public()).unwrap());
+	b.start();
+	a.start();
+	let held = |p: &Paths, n: &str| Config::load(p).unwrap().peer(n).unwrap().key.clone();
+	until("a and b to pin each other's v2 key", || {
+		held(&pa, "b") == ib.public() && held(&pb, "a") == ia.public()
+	});
+	m.settle();
+	assert!(
+		a.links().contains(&"b".to_string()),
+		"the link stays up after the reload"
+	);
 }
 
 #[test]

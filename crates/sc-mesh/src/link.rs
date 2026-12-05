@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// What a dialer sends before its first handshake message (protocol 3). An older node reads it as a length over
+/// 1 GB and hangs up; a newer one tells an older dialer from it.
+pub(crate) const LINK_MAGIC: [u8; 4] = *b"SCv2";
 /// Largest Noise message.
 pub(crate) const NOISE_MSG: usize = 65535;
 const TAG: usize = 16;
@@ -132,10 +135,14 @@ mod tests {
 		let mut i = snow::Builder::new(params.clone())
 			.local_private_key(&k1.private)
 			.unwrap()
+			.psk(3, &[7; 32])
+			.unwrap()
 			.build_initiator()
 			.unwrap();
 		let mut r = snow::Builder::new(params)
 			.local_private_key(&k2.private)
+			.unwrap()
+			.psk(3, &[7; 32])
 			.unwrap()
 			.build_responder()
 			.unwrap();

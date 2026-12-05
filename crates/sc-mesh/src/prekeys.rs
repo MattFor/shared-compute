@@ -1,8 +1,10 @@
 //! This node's rotating end-to-end prekeys: private halves in `<config>/prekeys/` (one `<created_ms>.key` file of
-//! hex per key, mode 600), a new one every 24 hours, each deleted after 8 days.
+//! hex per key, mode 600: the 120-byte composite KEM private key), a new one every 24 hours, each deleted after
+//! 8 days.
 
 use anyhow::{Context, Result};
 use sc_proto::crypto::{PREKEY_MAX_AGE_MS, PREKEY_ROTATE_MS};
+use sc_proto::pq::{self, KEM_SK_LEN};
 use sc_proto::{Identity, MAX_SKEW_MS, PreKey};
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,7 +15,7 @@ const PUBLISHED: usize = 2;
 pub(crate) struct Prekeys {
 	dir: PathBuf,
 	/// Oldest first.
-	keys: Vec<(PreKey, [u8; 32])>,
+	keys: Vec<(PreKey, [u8; KEM_SK_LEN])>,
 }
 
 impl Prekeys {
@@ -29,10 +31,15 @@ impl Prekeys {
 			let Ok(text) = std::fs::read_to_string(e.path()) else {
 				continue;
 			};
-			let Some(secret) = hex::decode(text.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+			let Some(secret) = hex::decode(text.trim())
+				.ok()
+				.and_then(|b| <[u8; KEM_SK_LEN]>::try_from(b).ok())
+			else {
+				// A protocol 2 X25519 prekey: nothing sealed to it can arrive any more.
+				let _ = std::fs::remove_file(e.path());
 				continue;
 			};
-			keys.push((PreKey::new(identity, &secret, ms)?, secret));
+			keys.push((PreKey::new(identity, &secret, ms), secret));
 		}
 		keys.sort_by_key(|(p, _)| p.created_ms);
 		Ok(Self { dir, keys })
@@ -67,9 +74,8 @@ impl Prekeys {
 		if !stale {
 			return Ok(self.keys.len() != before);
 		}
-		let mut secret = [0u8; 32];
-		getrandom::getrandom(&mut secret).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
-		let pk = PreKey::new(identity, &secret, now)?;
+		let secret = pq::random::<KEM_SK_LEN>()?;
+		let pk = PreKey::new(identity, &secret, now);
 		let (path, tmp) = (self.path(now), self.dir.join(format!("{now}.tmp")));
 		let mut f = sc_config::os::private_file(std::fs::OpenOptions::new().create(true).write(true).truncate(true))
 			.open(&tmp)?;
@@ -82,7 +88,7 @@ impl Prekeys {
 	}
 
 	/// The private half of prekey `id`, while it is kept.
-	pub(crate) fn secret(&self, id: u64) -> Option<[u8; 32]> {
+	pub(crate) fn secret(&self, id: u64) -> Option<[u8; KEM_SK_LEN]> {
 		self.keys.iter().find(|(p, _)| p.id == id).map(|(_, s)| *s)
 	}
 
@@ -115,7 +121,11 @@ mod tests {
 		assert!(p.maintain(&id, t0 + PREKEY_ROTATE_MS).unwrap());
 		assert_eq!(p.published().len(), 2);
 		assert_ne!(p.published()[0].id, first.id, "the newest comes first");
+		let old = dir.join(format!("{}.key", t0 + 1));
+		std::fs::write(&old, format!("{}\n", "ab".repeat(32))).unwrap();
 		let mut p = Prekeys::open(dir.clone(), &id).unwrap();
+		assert!(!old.exists(), "a protocol 2 prekey is deleted at once");
+		assert_eq!(p.published().len(), 2);
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;

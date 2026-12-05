@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The first bytes of a join connection.
 pub const MAGIC: [u8; 4] = *b"SCJ1";
-/// Largest message either side sends.
-const MAX_MSG: usize = 4096;
+/// Largest message either side sends (a `Card` carries a 2649-byte key).
+const MAX_MSG: usize = 8192;
 const CONTEXT: &[u8] = b"shared-compute invite v1";
 
 /// The words a code is made of: two of them give 16 bits, plenty for a code that is single-use, short-lived and
@@ -79,7 +79,7 @@ pub struct Card {
 	pub name: String,
 	/// Identity key.
 	#[serde(with = "serde_bytes")]
-	pub key: [u8; 32],
+	pub key: Vec<u8>,
 	/// Its TCP listener (`host:port`; an unspecified host means "the address you reached me from"), if it has one.
 	pub tcp: Option<String>,
 }
@@ -277,7 +277,7 @@ mod tests {
 		});
 		let hello = Msg::Hello(Card {
 			name: "beta".into(),
-			key: [9; 32],
+			key: vec![9; 2649],
 			tcp: None,
 		});
 		let mut j = join(b, joiner_code).await.unwrap();

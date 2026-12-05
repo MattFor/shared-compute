@@ -54,10 +54,17 @@ x11rb = { version = "0.13", default-features = false, features = ["screensaver"]
 # Local time for message stamps; `clock` reads the tz database in pure Rust (no C).
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Encryption (DESIGN.md, Encryption). snow without `std`: its `std` feature turns on `ring`, which compiles C.
-snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
-# 0.12 shares rand_core 0.6, x25519-dalek 2 and the RustCrypto 0.10 crates with ed25519-dalek.
-hpke = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+# 0.10.3: RUSTSEC-2026-0626 is fixed in 0.10.2.
+snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 hkdf = "0.12"
+# Post-quantum hybrids (DESIGN.md, Encryption), all RustCrypto. Keys come from seeds drawn with `getrandom` 0.2, so
+# their rand_core 0.10 is never used. Ed448 and X448 exist only as pre-releases on these traits: pinned exactly.
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
+x448 = { version = "=0.14.0-pre.12", default-features = false }
+sha3 = { version = "0.12", default-features = false }
+shake = { version = "0.1", default-features = false }
 # End-to-end compression (DESIGN.md, Compression), both pure Rust.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 brotli = { version = "9", default-features = false, features = ["std"] }
@@ -78,9 +85,39 @@ missing_docs = "warn"
 all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 
+# Tests sign and verify every envelope; unoptimized ML-DSA takes about 60 ms a signature.
+[profile.dev.package.sc-proto]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.ed448-goldilocks]
+opt-level = 3
+[profile.dev.package.x448]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Every envelope is signed and verified: at "s" ML-DSA-87 signs in 6 ms, at 3 in 2.5 ms.
+[profile.release.package.ml-dsa]
+opt-level = 3
+[profile.release.package.ml-kem]
+opt-level = 3
+[profile.release.package.module-lattice]
+opt-level = 3
+[profile.release.package.ed448-goldilocks]
+opt-level = 3
+[profile.release.package.x448]
+opt-level = 3
+[profile.release.package.keccak]
+opt-level = 3

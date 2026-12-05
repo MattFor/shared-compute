@@ -2,6 +2,7 @@
 
 use crate::{GroupConfig, PeerConfig};
 use anyhow::{Context, Result};
+use sc_proto::PublicKey;
 use std::path::Path;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
@@ -111,6 +112,22 @@ pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
 	Ok(())
 }
 
+/// Change only the `key` of peer `name`, keeping the rest of its table as it is. False when there is no such peer.
+pub(crate) fn set_peer_key(f: &Path, name: &str, key: &PublicKey) -> Result<bool> {
+	let mut doc = read(f)?;
+	let Some(t) = doc
+		.get_mut("peer")
+		.and_then(Item::as_array_of_tables_mut)
+		.and_then(|a| a.iter_mut().find(|t| named(t, name)))
+	else {
+		return Ok(false);
+	};
+	t["key"] = value(key.to_string());
+	write(f, &doc)?;
+	load(f).context("the edited config.toml does not load")?;
+	Ok(true)
+}
+
 pub(crate) fn remove_peer(f: &Path, name: &str) -> Result<bool> {
 	let mut doc = read(f)?;
 	let Some(arr) = doc.get_mut("peer").and_then(Item::as_array_of_tables_mut) else {
@@ -192,6 +209,33 @@ mod tests {
 		assert_eq!(c.peers.len(), 1);
 		assert_eq!(c.peers[0], peer, "every field survives, sandbox included");
 		assert!(std::fs::read_to_string(&f).unwrap().contains("# keep me"));
+		let id = Identity::generate("beta");
+		Config::upsert_peer(
+			&p,
+			&PeerConfig {
+				key: id.legacy_public(),
+				..peer.clone()
+			},
+		)
+		.unwrap();
+		std::fs::write(
+			&f,
+			std::fs::read_to_string(&f)
+				.unwrap()
+				.replace("sandbox = true", "# in the table\nsandbox = true"),
+		)
+		.unwrap();
+		assert!(Config::set_peer_key(&p, "beta", &id.public()).unwrap());
+		assert!(!Config::set_peer_key(&p, "nobody", &id.public()).unwrap());
+		assert_eq!(
+			Config::load(&p).unwrap().peers[0].key,
+			id.public(),
+			"a protocol 2 key loads and is replaced"
+		);
+		assert!(
+			std::fs::read_to_string(&f).unwrap().contains("# in the table"),
+			"the rest of the table stays"
+		);
 		assert!(Config::remove_peer(&p, "beta").unwrap());
 		assert!(!Config::remove_peer(&p, "beta").unwrap());
 		assert!(Config::load(&p).unwrap().peers.is_empty());

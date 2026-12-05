@@ -14,13 +14,13 @@ command = 'notify-send -- "$SC_TITLE" "$SC_BODY"'
 
 [[peer]]
 name = "desktop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "jobs", "introduce", "store", "tunnel"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@desktop.lan shared-compute link --from {self}" }
 wake = "wakeonlan aa:bb:cc:dd:ee:ff"
 
 [[peer]]
 name = "server"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "introduce"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 alice@server.lan shared-compute link --from {self}" }

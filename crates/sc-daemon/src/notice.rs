@@ -384,7 +384,7 @@ mod tests {
 	fn fallbacks_only_for_config_peers_granted_notices() {
 		let key = sc_proto::Identity::generate("x").public();
 		let mut cfg = sc_config::Config::default();
-		cfg.peers.push(sc_config::PeerConfig::new("trusted", key));
+		cfg.peers.push(sc_config::PeerConfig::new("trusted", key.clone()));
 		cfg.peers.push(sc_config::PeerConfig {
 			send: vec![Grant::Jobs],
 			..sc_config::PeerConfig::new("quiet", key)

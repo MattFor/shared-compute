@@ -34,7 +34,7 @@ reach it:
 ```toml
 [[peer]]
 name = "laptop"
-key = "ed25519:..."
+key = "mldsa87-ed448:..."
 allow = ["message", "jobs"]
 dial = { ssh = "ssh -o BatchMode=yes alice@laptop.lan shared-compute link --from {self}" }
 ```

@@ -147,7 +147,7 @@ fn env_at(id: &Identity, msg: MsgId, to: Dest, kind: u16, body: &[u8], ts: u64, 
 	let s = Signed {
 		id: msg,
 		from: id.name.clone(),
-		key: id.public().0,
+		key: id.public().fingerprint(),
 		to,
 		ts_ms: ts,
 		kind,
@@ -176,7 +176,21 @@ struct Raw {
 	sent: u64,
 	rx: mpsc::UnboundedReceiver<(Signed, Envelope)>,
 	/// Private half of the prekey it announces, so the mesh can seal acks to it.
-	secret: [u8; 32],
+	secret: [u8; pq::KEM_SK_LEN],
+}
+
+/// What a test handshake does wrong.
+#[derive(Clone, Copy, PartialEq)]
+enum Twist {
+	None,
+	/// Signs the wrong handshake hash.
+	Binding,
+	/// Decapsulates a flipped ML-KEM ciphertext, so its PSK is not the responder's.
+	Kem,
+	/// Presents its protocol 2 (ed25519) key.
+	LegacyKey,
+	/// Says it speaks protocol 2.
+	Proto2,
 }
 
 impl Raw {
@@ -186,13 +200,14 @@ impl Raw {
 		r
 	}
 
-	/// Noise `XX` as the initiator; `bad_binding` signs the wrong handshake hash. `Err` carries the verdict.
+	/// Noise `XXpsk3` as the initiator; `bad_binding` signs the wrong handshake hash. `Err` carries the verdict.
 	async fn handshake(id: &Arc<Identity>, to: &T, bad_binding: bool) -> Result<Self, String> {
-		Self::handshake_as(id, to, bad_binding, id.name.clone()).await
+		let twist = if bad_binding { Twist::Binding } else { Twist::None };
+		Self::handshake_as(id, to, twist, id.name.clone()).await
 	}
 
 	/// A handshake whose transport claims `claimed` (empty: none, as a TCP listener's).
-	async fn handshake_as(id: &Arc<Identity>, to: &T, bad_binding: bool, claimed: String) -> Result<Self, String> {
+	async fn handshake_as(id: &Arc<Identity>, to: &T, twist: Twist, claimed: String) -> Result<Self, String> {
 		let (mine, theirs) = memory_pair("raw");
 		to.mesh.accept(theirs, claimed);
 		let Conn {
@@ -200,33 +215,49 @@ impl Raw {
 			writer: mut w,
 			..
 		} = mine;
-		let secret = id.noise_static();
-		let b = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
-			.prologue(NOISE_PROLOGUE)
-			.unwrap();
-		let mut hs = b.local_private_key(&secret).unwrap().build_initiator().unwrap();
+		let params: snow::params::NoiseParams = NOISE_PARAMS.parse().unwrap();
+		let keys = snow::Builder::new(params.clone()).generate_keypair().unwrap();
+		let b = snow::Builder::new(params).prologue(NOISE_PROLOGUE).unwrap();
+		let mut hs = b.local_private_key(&keys.private).unwrap().build_initiator().unwrap();
 		let (mut buf, mut out) = (vec![0u8; link::NOISE_MSG], vec![0u8; link::NOISE_MSG]);
-		let n = hs.write_message(&[], &mut out).unwrap();
+		let (dk, ek) = pq::link_kem().unwrap();
+		w.write_all(&link::LINK_MAGIC).await.unwrap();
+		let n = hs.write_message(&ek, &mut out).unwrap();
 		link::write_hs(&mut w, &out[..n]).await.unwrap();
-		let msg = link::read_hs(&mut reader).await.unwrap();
-		hs.read_message(&msg, &mut buf).unwrap();
-		let h = if bad_binding {
-			vec![0u8; 32]
+		let msg = link::read_hs(&mut reader).await.map_err(|e| e.to_string())?;
+		let n = hs.read_message(&msg, &mut buf).unwrap();
+		let theirs: LinkHello = from_cbor(&buf[..n]).unwrap();
+		let mut ct = theirs.kem.clone();
+		if twist == Twist::Kem {
+			ct[0] ^= 1;
+		}
+		hs.set_psk(3, &pq::link_decaps(&dk, &ct).unwrap()).unwrap();
+		let h = if twist == Twist::Binding {
+			vec![0u8; 64]
 		} else {
 			hs.get_handshake_hash().to_vec()
 		};
+		let key = if twist == Twist::LegacyKey {
+			id.legacy_public()
+		} else {
+			id.public()
+		};
 		let hello = Hello {
-			proto: PROTO,
+			proto: if twist == Twist::Proto2 { 2 } else { PROTO },
 			name: id.name.clone(),
-			key: id.public().0,
+			key: key.as_bytes().to_vec(),
 			nonce: [0; 32],
 			features: vec![],
 			software: "test".into(),
 		};
-		let sig = id.sign(&noise_bind_message(&x25519_public(&secret).unwrap(), &h));
-		let n = hs
-			.write_message(&to_cbor(&LinkHello { hello, sig }).unwrap(), &mut out)
-			.unwrap();
+		let sig = id.sign(&noise_bind_message(&keys.public, &h, &theirs.kem));
+		let lh = LinkHello {
+			hello,
+			sig,
+			kem: Vec::new(),
+			migration: id.migration(),
+		};
+		let n = hs.write_message(&to_cbor(&lh).unwrap(), &mut out).unwrap();
 		link::write_hs(&mut w, &out[..n]).await.unwrap();
 		let noise = Arc::new(hs.into_stateless_transport_mode().unwrap());
 		let mut received = 0;
@@ -239,14 +270,13 @@ impl Raw {
 		tokio::spawn(async move {
 			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
 				if let Frame::Envelope(e) = f
-					&& let Ok(s) = open(&e)
+					&& let Ok(s) = decode(&e)
 				{
 					let _ = tx.send((s, e));
 				}
 			}
 		});
-		let mut secret = [0u8; 32];
-		getrandom::getrandom(&mut secret).unwrap();
+		let secret = pq::random().unwrap();
 		Ok(Self {
 			id: id.clone(),
 			w,
@@ -271,9 +301,10 @@ impl Raw {
 	async fn announce(&mut self, links: &[&str]) {
 		let info = NodeInfo {
 			name: self.id.name.clone(),
-			key: self.id.public().0.to_vec(),
+			key: self.id.public().as_bytes().to_vec(),
 			links: links.iter().map(|l| l.to_string()).collect(),
-			prekeys: vec![PreKey::new(&self.id, &self.secret, now_ms()).unwrap()],
+			prekeys: vec![PreKey::new(&self.id, &self.secret, now_ms())],
+			migration: self.id.migration(),
 			..Default::default()
 		};
 		let e = self
@@ -484,7 +515,7 @@ async fn garbled_or_misaddressed_sealed_envelopes_are_dropped() {
 	let id = MsgId::random();
 
 	let good = sealed_at(&ix, &m, id, kind::CHAT, b"real", now_ms(), 8);
-	let s = open(&good).unwrap();
+	let s = decode(&good).unwrap();
 	let mut z: Sealed = from_cbor(&s.body).unwrap();
 	z.ct[3] ^= 1;
 	x.send(&env_at(
@@ -622,7 +653,7 @@ async fn link_bytes_are_encrypted() {
 		b"unicast-marker",
 		b"alpha",
 		b"bravo",
-		&ia.public().0[..8],
+		&ia.public().as_bytes()[..8],
 	] {
 		assert!(
 			!wire.windows(needle.len()).any(|w| w == needle),
@@ -640,9 +671,217 @@ async fn a_wrong_identity_binding_is_refused() {
 	assert!(verdict.as_deref().is_some_and(|v| v.contains("auth")), "{verdict:?}");
 	assert!(m.mesh.links().0.is_empty());
 	assert!(
+		Raw::handshake_as(&ix, &m, Twist::Kem, "x".into()).await.is_err(),
+		"a PSK from another ML-KEM secret fails the handshake"
+	);
+	assert!(m.mesh.links().0.is_empty());
+	assert!(
 		Raw::handshake(&ix, &m, false).await.is_ok(),
 		"the right binding is accepted"
 	);
+}
+
+/// m as a protocol 2 build left it: it holds `id`'s ed25519 key.
+fn legacy_peer(id: &Identity) -> PeerConfig {
+	PeerConfig {
+		allow: vec![Permission::Message],
+		..PeerConfig::new(&id.name, id.legacy_public())
+	}
+}
+
+/// A node whose config is in its `config.toml` too, so a pinned key can be written there.
+fn start_saved(id: &Arc<Identity>, cfg: Config) -> (T, Paths) {
+	let d = tempfile::tempdir().unwrap();
+	let paths = Paths::from_home(d.path());
+	paths.ensure().unwrap();
+	cfg.save(&paths).unwrap();
+	let home = d.path().to_path_buf();
+	(start_in(id, cfg, &home, Some(d)), paths)
+}
+
+/// The next `KeyPinned` within `ms`.
+async fn pinned(t: &mut T, ms: u64) -> Option<String> {
+	tokio::time::timeout(Duration::from_millis(ms), async {
+		loop {
+			match t.rx.recv().await {
+				Some(MeshEvent::KeyPinned(n)) => return Some(n),
+				Some(_) => {}
+				None => return None,
+			}
+		}
+	})
+	.await
+	.ok()
+	.flatten()
+}
+
+fn key_in_file(p: &Paths, name: &str) -> PublicKey {
+	Config::load(p).unwrap().peer(name).unwrap().key.clone()
+}
+
+/// `id`'s `NodeInfo` with its migration statement, signed with its v2 key.
+fn info_env(id: &Identity) -> Envelope {
+	let info = NodeInfo {
+		name: id.name.clone(),
+		key: id.public().as_bytes().to_vec(),
+		migration: id.migration(),
+		..Default::default()
+	};
+	id.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(&info).unwrap())
+		.unwrap()
+}
+
+/// An envelope as a protocol 2 node makes it: its ed25519 key in `Signed.key`, an ed25519 signature.
+fn legacy_env(id: &Identity, to: Dest, kind: u16, body: &[u8]) -> Envelope {
+	use ed25519_dalek::Signer;
+	let seed: [u8; 32] = hex::decode(id.seed_hex()).unwrap().try_into().unwrap();
+	let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+	let s = Signed {
+		id: MsgId::random(),
+		from: id.name.clone(),
+		key: sk.verifying_key().to_bytes(),
+		to,
+		ts_ms: now_ms(),
+		kind,
+		body: body.to_vec(),
+	};
+	let signed = to_cbor(&s).unwrap();
+	let sig = sk
+		.sign(&[&b"shared-compute env v1"[..], &signed].concat())
+		.to_bytes()
+		.to_vec();
+	Envelope {
+		signed,
+		sig,
+		ttl: DEFAULT_TTL,
+	}
+}
+
+#[tokio::test]
+async fn a_v2_node_refuses_protocol_2_in_every_form() {
+	let (im, ix, iy) = (ident("m"), ident("x"), ident("y"));
+	// m holds x by its v2 key and y still by its protocol 2 key.
+	let mut m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message]), legacy_peer(&iy)]));
+
+	// A protocol 2 dialer opens with its first Noise message: m hangs up without an answer.
+	let (mine, theirs) = memory_pair("old");
+	m.mesh.accept(theirs, "x".into());
+	let Conn {
+		mut reader,
+		writer: mut w,
+		..
+	} = mine;
+	link::write_hs(&mut w, &[0u8; 32]).await.unwrap();
+	assert!(link::read_hs(&mut reader).await.is_err(), "no answer to protocol 2");
+
+	for (id, twist) in [(&ix, Twist::LegacyKey), (&iy, Twist::LegacyKey), (&ix, Twist::Proto2)] {
+		let verdict = Raw::handshake_as(id, &m, twist, id.name.clone()).await.err();
+		assert!(verdict.as_deref().is_some_and(|v| v.contains("auth")), "{verdict:?}");
+	}
+	assert!(m.mesh.links().0.is_empty());
+
+	// Envelopes signed the protocol 2 way, even with the very key m holds, are dropped.
+	let mut x = Raw::connect(&ix, &m).await;
+	let body = sc_proto::crypto::seal(&m.prekey(), MsgId::random(), "x", "m", kind::CHAT, b"old", Codec::None).unwrap();
+	x.send(&legacy_env(&ix, Dest::Node("m".into()), kind::SEALED, &body))
+		.await;
+	let old_info = NodeInfo {
+		name: "y".into(),
+		key: iy.legacy_public().as_bytes().to_vec(),
+		..Default::default()
+	};
+	x.send(&legacy_env(
+		&iy,
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&old_info).unwrap(),
+	))
+	.await;
+	assert!(quiet(&mut m, 300).await, "a protocol 2 envelope is dropped");
+	assert_eq!(m.mesh.st().key_of("y"), Some(&iy.legacy_public()), "and pins nothing");
+	x.send(&sealed(&ix, &m, kind::CHAT, b"new")).await;
+	assert_eq!(delivery(&mut m).await.body, b"new");
+}
+
+#[tokio::test]
+async fn a_v2_dialer_reports_an_older_peer_and_keeps_trying() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let d = tempfile::tempdir().unwrap();
+	let sock = d.path().join("old.sock");
+	let mut listener = sc_transport::local::Listener::bind(&sock).unwrap();
+	tokio::spawn(async move {
+		while let Ok(s) = listener.accept().await {
+			// What protocol 2 does: the magic reads as a handshake length over 1 GB, so it hangs up.
+			let (mut r, _w) = sc_transport::local::split(s);
+			let _ = link::read_hs(&mut r).await;
+		}
+	});
+	let mut pb = peer(&ib, &[Permission::Message]);
+	pb.dial = Some(DialSpec::Unix(sock.display().to_string()));
+	let a = start(&ia, cfg(&ia, vec![pb]));
+	let down = |a: &T| a.mesh.links().1.into_iter().find(|l| l.peer == "b").unwrap();
+	until("a names the version", || {
+		down(&a).error.is_some_and(|e| e.contains("older than protocol 3"))
+	})
+	.await;
+	assert!(!down(&a).stopped, "retried with backoff until b updates");
+}
+
+#[tokio::test]
+async fn a_protocol_2_key_moves_to_v2_once_through_a_handshake() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let (mut m, paths) = start_saved(&im, cfg(&im, vec![legacy_peer(&ix)]));
+
+	// Another node named x has a valid statement of its own, but not one by x's old key.
+	let verdict = Raw::handshake(&ident("x"), &m, false).await.err();
+	assert!(verdict.as_deref().is_some_and(|v| v.contains("auth")), "{verdict:?}");
+	assert_eq!(key_in_file(&paths, "x"), ix.legacy_public());
+
+	let mut x = Raw::connect(&ix, &m).await;
+	assert_eq!(pinned(&mut m, 10_000).await.as_deref(), Some("x"));
+	assert_eq!(key_in_file(&paths, "x"), ix.public(), "config.toml holds the v2 key");
+	assert!(
+		std::fs::read_to_string(paths.config_file())
+			.unwrap()
+			.contains("mldsa87-ed448:"),
+		"in its text form"
+	);
+
+	// The link stays up and carries sealed traffic both ways.
+	let e = sealed(&ix, &m, kind::CHAT, b"after");
+	assert_eq!(e.sig.len(), pq::SIG_LEN);
+	let z: Sealed = from_cbor(&decode(&e).unwrap().body).unwrap();
+	assert_eq!(z.enc.len(), pq::KEM_CT_LEN);
+	x.send(&e).await;
+	assert_eq!(delivery(&mut m).await.body, b"after");
+	assert_eq!(x.ack().await, decode(&e).unwrap().id);
+
+	// Pinned once: neither the old key nor another statement moves it again.
+	for (id, twist) in [(&ident("x"), Twist::None), (&ix, Twist::LegacyKey)] {
+		let verdict = Raw::handshake_as(id, &m, twist, "x".into()).await.err();
+		assert!(verdict.as_deref().is_some_and(|v| v.contains("auth")), "{verdict:?}");
+	}
+	assert_eq!(key_in_file(&paths, "x"), ix.public());
+	assert!(pinned(&mut m, 300).await.is_none());
+}
+
+#[tokio::test]
+async fn a_protocol_2_key_moves_to_v2_through_gossip() {
+	let (im, ix, iy) = (ident("m"), ident("x"), ident("y"));
+	let (mut m, paths) = start_saved(&im, cfg(&im, vec![peer(&ix, &[Permission::Message]), legacy_peer(&iy)]));
+	let mut x = Raw::connect(&ix, &m).await;
+
+	// y never links to m: x passes its `NodeInfo` on.
+	x.send(&info_env(&ident("y"))).await;
+	assert!(pinned(&mut m, 500).await.is_none(), "a statement not by y's old key");
+	x.send(&info_env(&iy)).await;
+	assert_eq!(pinned(&mut m, 10_000).await.as_deref(), Some("y"));
+	assert_eq!(key_in_file(&paths, "y"), iy.public());
+	assert_eq!(m.mesh.st().key_of("y"), Some(&iy.public()));
+
+	x.send(&info_env(&ident("y"))).await;
+	assert!(pinned(&mut m, 500).await.is_none(), "a v2 key is never replaced");
+	assert_eq!(key_in_file(&paths, "y"), iy.public());
 }
 
 #[tokio::test]
@@ -652,7 +891,7 @@ async fn an_unnamed_dialer_cannot_tell_known_names_from_unknown_ones() {
 	let unnamed = |id: Arc<Identity>| {
 		let m = &m;
 		async move {
-			Raw::handshake_as(&id, m, false, String::new())
+			Raw::handshake_as(&id, m, Twist::None, String::new())
 				.await
 				.err()
 				.unwrap_or_default()
@@ -764,7 +1003,7 @@ fn vouch(ids: &[&Arc<Identity>]) -> NodeInfo {
 			.iter()
 			.map(|i| PeerRef {
 				name: i.name.clone(),
-				key: i.public().0.to_vec(),
+				key: i.public().as_bytes().to_vec(),
 			})
 			.collect(),
 		..Default::default()
@@ -1169,6 +1408,63 @@ async fn heartbeats_merge_load_links_and_presence() {
 	assert_eq!(a.mesh.net_info(), [("b".to_string(), net)], "the far end's uplink");
 }
 
+#[test]
+fn a_session_moving_folders_is_not_a_node_info_change() {
+	let s = |cwd: &str, seen: u64| sc_proto::SessionInfo {
+		id: "s1".into(),
+		cwd: cwd.into(),
+		last_seen_ms: seen,
+		..Default::default()
+	};
+	let info = |s| NodeInfo {
+		sessions: vec![s],
+		..Default::default()
+	};
+	assert_eq!(normalize(&info(s("/a", 1))), normalize(&info(s("/b", 2))));
+	let other = sc_proto::SessionInfo {
+		id: "s2".into(),
+		..s("/a", 1)
+	};
+	assert_ne!(
+		normalize(&info(s("/a", 1))),
+		normalize(&info(other)),
+		"a new session is a change"
+	);
+}
+
+#[tokio::test]
+async fn relays_skip_the_links_a_heartbeat_names() {
+	let (ia, im, ix, iy) = (ident("a"), ident("m"), ident("x"), ident("y"));
+	let p = [Permission::Message];
+	let mut ca = cfg(&ia, vec![peer(&im, &p), peer(&ix, &p)]);
+	ca.mesh.gossip_s = 1;
+	let a = start(&ia, ca);
+	let m = start(&im, cfg(&im, vec![peer(&ia, &p), peer(&ix, &p), peer(&iy, &p)]));
+	link(&a, &m);
+	let _xa = Raw::connect(&ix, &a).await;
+	let mut xm = Raw::connect(&ix, &m).await;
+	let mut y = Raw::connect(&iy, &m).await;
+	let names_x = |s: &Signed| {
+		s.from == "a"
+			&& s.kind == kind::HEARTBEAT
+			&& from_cbor::<Heartbeat>(&s.body).is_ok_and(|h| h.links.iter().any(|l| l == "x"))
+	};
+	let mut relayed = 0;
+	while relayed < 3 {
+		let (s, _) = tokio::time::timeout(Duration::from_secs(10), y.rx.recv())
+			.await
+			.expect("y gets a's heartbeats through m")
+			.unwrap();
+		relayed += usize::from(names_x(&s));
+	}
+	while let Ok((s, _)) = xm.rx.try_recv() {
+		assert!(
+			!names_x(&s),
+			"m relayed a heartbeat to x, which a's heartbeat names as its own link"
+		);
+	}
+}
+
 #[tokio::test]
 async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	let (ia, ib) = (ident("a"), ident("b"));
@@ -1197,7 +1493,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 		let Frame::Envelope(e) = from_cbor(&frame).unwrap() else {
 			panic!()
 		};
-		let s = open(&e).unwrap();
+		let s = decode(&e).unwrap();
 		let z: Sealed = from_cbor(&s.body).unwrap();
 		z.ct.len()
 	};
@@ -1315,8 +1611,8 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 	let fake = ident("q");
 	let alias = Arc::new(Identity::from_seed_hex("a-q", &iq.seed_hex()).unwrap());
 	let mut info = vouch(&[&iz, &fake, &ident("p"), &alias]);
-	(info.name, info.key, info.links) = ("aaa".into(), ig.public().0.to_vec(), vec!["o".into()]);
-	info.prekeys = vec![PreKey::new(&ig, &g.secret, now_ms()).unwrap()];
+	(info.name, info.key, info.links) = ("aaa".into(), ig.public().as_bytes().to_vec(), vec!["o".into()]);
+	info.prekeys = vec![PreKey::new(&ig, &g.secret, now_ms())];
 	g.send(
 		&ig.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(&info).unwrap())
 			.unwrap(),
@@ -1339,7 +1635,7 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 		);
 		assert_eq!(
 			st.key_of("p"),
-			Some(ip.public()),
+			Some(&ip.public()),
 			"a group peer cannot rename o's own machines"
 		);
 	}
@@ -1444,10 +1740,10 @@ async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 	.await;
 	{
 		let st = o.mesh.st();
-		assert_eq!((st.introduced["q"].key, st.scope_of("q")), (iq.public(), None));
+		assert_eq!((st.introduced["q"].key.clone(), st.scope_of("q")), (iq.public(), None));
 	}
 	// And q still gets in under its own name, whatever alias the group gave its key.
-	let q_in = Raw::handshake_as(&iq, &o, false, String::new()).await;
+	let q_in = Raw::handshake_as(&iq, &o, Twist::None, String::new()).await;
 	assert!(q_in.is_ok(), "{:?}", q_in.err());
 }
 

@@ -51,22 +51,26 @@ pub struct NodeInfo {
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).
 	pub prekeys: Vec<PreKey>,
+	/// [`crate::Identity::migration`] (set by the mesh): nodes still holding this one's protocol 2 key pin `key`
+	/// from it, also when they never link to this node.
+	#[serde(with = "serde_bytes")]
+	pub migration: Vec<u8>,
 }
 
-/// A rotating X25519 key that unicast bodies to a node are sealed to (DESIGN.md, Encryption), signed by the node's
-/// identity key (`crate::crypto::PreKey::new`, `verify`).
+/// A rotating ML-KEM-1024 + X448 key that unicast bodies to a node are sealed to (DESIGN.md, Encryption), signed by
+/// the node's identity key (`crate::crypto::PreKey::new`, `verify`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreKey {
-	/// First 8 bytes of SHA-256 of `key`, big-endian.
+	/// First 8 bytes of SHA3-256 of `key`, big-endian.
 	pub id: u64,
-	/// X25519 public key.
+	/// Composite ML-KEM-1024 + X448 public key.
 	#[serde(with = "serde_bytes")]
-	pub key: [u8; 32],
+	pub key: Vec<u8>,
 	/// When it was made (owner's clock); receivers refuse it 8 days later.
 	pub created_ms: u64,
 	/// Identity signature over `PREKEY_CONTEXT || identity key || id || key || created_ms`.
 	#[serde(with = "serde_bytes")]
-	pub sig: [u8; 64],
+	pub sig: Vec<u8>,
 }
 
 /// Small, frequent liveness and load update.

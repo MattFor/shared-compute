@@ -7,8 +7,9 @@ use anyhow::{Result, anyhow, bail};
 use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, GroupConfig, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
-use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message, x25519_public};
-use sc_proto::sign::open;
+use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message};
+use sc_proto::pq;
+use sc_proto::sign::{decode, open};
 use sc_proto::{
 	Dest, E2eAck, Envelope, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL,
 	MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, kind, now_ms,
@@ -20,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -51,8 +52,9 @@ const SLOW_PATH_BPS: f64 = 256e3;
 const FAR_RTT_MS: u32 = 80;
 /// The rate assumed for a far path not yet measured: the 4-40 MB/s tier.
 const FAR_PATH_BPS: f64 = 40e6;
-/// Room the envelope, seal and frame around a unicast body take (plus the two node names).
-const SEAL_MARGIN: usize = 1024;
+/// Room the envelope, seal and frame around a unicast body take (plus the two node names): the composite
+/// signature and KEM ciphertext are 6.4 KB.
+const SEAL_MARGIN: usize = 8 << 10;
 /// A node an introducer stops listing stays known this long: a restarted introducer may gossip before it knows
 /// its peers again.
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
@@ -92,6 +94,9 @@ pub enum MeshEvent {
 	NodeUp(String),
 	/// A node stopped being reachable.
 	NodeDown(String),
+	/// A config peer's protocol 2 key gave way to its v2 key in `config.toml` (its old key signed the new one):
+	/// reload the config.
+	KeyPinned(String),
 }
 
 /// Handle to the running mesh (cheap to clone).
@@ -248,8 +253,9 @@ fn normalize(i: &NodeInfo) -> NodeInfo {
 	n.ts_ms = 0;
 	n.load = Default::default();
 	n.slots = Default::default();
+	// An agent's shell moves between folders every few commands; a new cwd rides along with the next real change.
 	for s in &mut n.sessions {
-		s.last_seen_ms = 0;
+		(s.last_seen_ms, s.cwd) = (0, String::new());
 	}
 	n
 }
@@ -299,11 +305,11 @@ impl State {
 		})
 	}
 
-	fn key_of(&self, name: &str) -> Option<PublicKey> {
+	fn key_of(&self, name: &str) -> Option<&PublicKey> {
 		self.cfg
 			.peer(name)
-			.map(|p| p.key)
-			.or_else(|| self.introduced.get(name).map(|i| i.key))
+			.map(|p| &p.key)
+			.or_else(|| self.introduced.get(name).map(|i| &i.key))
 	}
 
 	/// The group `name` is in here, `None` for this node's own mesh: a config peer's `group`, or for an introduced
@@ -541,9 +547,9 @@ impl State {
 				let mut added = false;
 				for (name, node) in &self.nodes {
 					let (known, may, group) = match (self.cfg.peer(name), intro.get(name)) {
-						(Some(p), _) => (Some(p.key), p.may(Permission::Introduce), p.group.clone()),
+						(Some(p), _) => (Some(&p.key), p.may(Permission::Introduce), p.group.clone()),
 						(None, Some(i)) => (
-							Some(i.key),
+							Some(&i.key),
 							self.introduced_may_introduce(i.group.as_deref()),
 							i.group.clone(),
 						),
@@ -552,14 +558,16 @@ impl State {
 					if group.is_some() != groups {
 						continue;
 					}
-					let Some(info) = node.info.as_ref().filter(|_| may && known == Some(node.key)) else {
+					let Some(info) = node.info.as_ref().filter(|_| may && known == Some(&node.key)) else {
 						continue;
 					};
 					for p in &info.peers {
 						if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
 							continue;
 						}
-						if let (false, Ok(key)) = (intro.contains_key(&p.name), PublicKey::from_slice(&p.key)) {
+						// A protocol 2 key verifies nothing: wait for the introducer to pin the v2 one.
+						let key = PublicKey::from_slice(&p.key).ok().filter(|k| !k.is_legacy());
+						if let (false, Some(key)) = (intro.contains_key(&p.name), key) {
 							let (by, group) = (name.clone(), group.clone());
 							intro.insert(
 								p.name.clone(),
@@ -610,7 +618,7 @@ impl State {
 		let gone: Vec<String> = self
 			.nodes
 			.iter()
-			.filter(|(n, e)| self.key_of(n) != Some(e.key))
+			.filter(|(n, e)| self.key_of(n) != Some(&e.key))
 			.map(|(n, _)| n.clone())
 			.collect();
 		for n in gone {
@@ -619,7 +627,7 @@ impl State {
 		// A key this node now holds otherwise is refused for good; a node it merely forgot may come back.
 		for l in self.links.values() {
 			match self.key_of(&l.peer) {
-				Some(k) if k == l.key => {}
+				Some(k) if *k == l.key => {}
 				Some(_) => l.queue.close("auth"),
 				None => l.queue.close("unknown"),
 			}
@@ -937,7 +945,7 @@ impl Mesh {
 			dials: BTreeMap::new(),
 			self_info: NodeInfo {
 				name: me.clone(),
-				key: identity.public().0.to_vec(),
+				key: identity.public().as_bytes().to_vec(),
 				..Default::default()
 			},
 			self_norms: BTreeMap::new(),
@@ -1010,7 +1018,7 @@ impl Mesh {
 				} else {
 					Reach::All
 				};
-				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind), reach)
+				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind), reach, &[])
 					.await;
 			}
 			// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
@@ -1146,9 +1154,11 @@ impl Mesh {
 			let node = st.nodes.get(&name);
 			let mut info = node.and_then(|n| n.info.clone()).unwrap_or_else(|| NodeInfo {
 				name: name.clone(),
-				key: key.0.to_vec(),
+				key: key.as_bytes().to_vec(),
 				..Default::default()
 			});
+			// 13 KB nobody asking the local API needs.
+			info.prekeys.clear();
 			if let Some(n) = node {
 				if let Some(hb) = n.hb.as_ref().filter(|_| n.hb_ts >= n.info_ts) {
 					info.load = hb.load.clone();
@@ -1366,7 +1376,7 @@ impl Mesh {
 			.peers
 			.iter()
 			.filter(|p| p.dial.is_some() || lan.contains(&p.name))
-			.map(|p| (p.name.clone(), (p.dial.clone(), p.key)))
+			.map(|p| (p.name.clone(), (p.dial.clone(), p.key.clone())))
 			.collect();
 		st.dials.retain(|name, d| {
 			let keep = wanted.contains_key(name);
@@ -1499,8 +1509,10 @@ impl Mesh {
 		}
 	}
 
-	/// Noise `XX` (the dialer initiates). Each side's identity message carries a [`LinkHello`] binding its Noise
-	/// static key to its identity; the responder's first transport frame is its verdict (`Ping` or `Close`).
+	/// Noise `XXpsk3` (the dialer initiates), after the dialer's [`link::LINK_MAGIC`]. The dialer's first message
+	/// carries a fresh ML-KEM-1024 key, the responder's the ciphertext to it, and its shared secret becomes the PSK.
+	/// Each side's identity message carries a [`LinkHello`] binding its Noise static key and that ciphertext to its
+	/// identity; the responder's first transport frame is its verdict (`Ping` or `Close`).
 	async fn handshake(
 		&self,
 		r: &mut BoxRead,
@@ -1508,11 +1520,11 @@ impl Mesh {
 		expect: Option<&str>,
 		initiator: bool,
 	) -> Result<Secured, HsError> {
-		let secret = self.inner.identity.noise_static();
-		let public = x25519_public(&secret).map_err(failed)?;
-		let params = NOISE_PARAMS.parse().map_err(failed)?;
+		let params: snow::params::NoiseParams = NOISE_PARAMS.parse().map_err(failed)?;
+		// Fresh for every handshake: the identity signature binds it, nothing pins it.
+		let keys = snow::Builder::new(params.clone()).generate_keypair().map_err(failed)?;
 		let b = snow::Builder::new(params).prologue(NOISE_PROLOGUE).map_err(failed)?;
-		let b = b.local_private_key(&secret).map_err(failed)?;
+		let b = b.local_private_key(&keys.private).map_err(failed)?;
 		let mut hs = if initiator {
 			b.build_initiator()
 		} else {
@@ -1522,19 +1534,28 @@ impl Mesh {
 		let mut buf = vec![0u8; link::NOISE_MSG];
 		let mut out = vec![0u8; link::NOISE_MSG];
 		if initiator {
-			// -> e
-			let n = hs.write_message(&[], &mut out).map_err(failed)?;
+			// -> magic, e, our ML-KEM key
+			let (dk, ek) = pq::link_kem().map_err(failed)?;
+			w.write_all(&link::LINK_MAGIC).await.map_err(failed)?;
+			let n = hs.write_message(&ek, &mut out).map_err(failed)?;
 			link::write_hs(w, &out[..n]).await.map_err(failed)?;
-			// <- e, ee, s, es, the responder's LinkHello
+			// <- e, ee, s, es, the responder's LinkHello with the ML-KEM ciphertext
 			let h = hs.get_handshake_hash().to_vec();
-			let msg = link::read_hs(r).await.map_err(failed)?;
+			// An older node hangs up on the magic: its length prefix would be over 1 GB.
+			let msg = link::read_hs(r).await.map_err(|e| {
+				failed(format!(
+					"no answer to the handshake ({e}): if the peer runs a shared-compute older than protocol {PROTO}, update it"
+				))
+			})?;
 			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
 			// A refused responder learns nothing about us: we just hang up.
-			let (peer, key) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, expect)?;
-			// -> s, se, our LinkHello
+			let (peer, key, kem) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, None, expect)?;
+			let ss = pq::link_decaps(&dk, &kem).map_err(failed)?;
+			hs.set_psk(3, &ss).map_err(failed)?;
+			// -> s, se, psk, our LinkHello
 			let h = hs.get_handshake_hash().to_vec();
 			let n = hs
-				.write_message(&self.link_hello(&public, &h)?, &mut out)
+				.write_message(&self.link_hello(&keys.public, &h, &kem, false)?, &mut out)
 				.map_err(failed)?;
 			// A responder that refused us may already be gone; its `Close` is still there to read.
 			let _ = link::write_hs(w, &out[..n]).await;
@@ -1557,20 +1578,29 @@ impl Mesh {
 				Err(e) => Err(failed(e)),
 			}
 		} else {
-			// <- e
+			// <- magic, e, the initiator's ML-KEM key
+			let mut magic = [0u8; 4];
+			r.read_exact(&mut magic).await.map_err(failed)?;
+			if magic != link::LINK_MAGIC {
+				return Err(failed(format!(
+					"the peer speaks a protocol older than {PROTO}: update its shared-compute"
+				)));
+			}
 			let msg = link::read_hs(r).await.map_err(failed)?;
-			hs.read_message(&msg, &mut buf).map_err(failed)?;
-			// -> e, ee, s, es, our LinkHello
+			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
+			let (kem, ss) = pq::link_encaps(&buf[..n]).map_err(failed)?;
+			hs.set_psk(3, &ss).map_err(failed)?;
+			// -> e, ee, s, es, our LinkHello with the ML-KEM ciphertext
 			let h = hs.get_handshake_hash().to_vec();
 			let n = hs
-				.write_message(&self.link_hello(&public, &h)?, &mut out)
+				.write_message(&self.link_hello(&keys.public, &h, &kem, true)?, &mut out)
 				.map_err(failed)?;
 			link::write_hs(w, &out[..n]).await.map_err(failed)?;
-			// <- s, se, the initiator's LinkHello
+			// <- s, se, psk, the initiator's LinkHello
 			let h = hs.get_handshake_hash().to_vec();
 			let msg = link::read_hs(r).await.map_err(failed)?;
 			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
-			let checked = self.check_hello(&buf[..n], hs.get_remote_static(), &h, expect);
+			let checked = self.check_hello(&buf[..n], hs.get_remote_static(), &h, Some(&kem), expect);
 			let noise = hs.into_stateless_transport_mode().map_err(failed)?;
 			let mut sent = 0;
 			let verdict = match &checked {
@@ -1584,7 +1614,7 @@ impl Mesh {
 				.and_then(|b| link::seal_frame(&noise, &mut sent, &b))
 				.map_err(failed)?;
 			let wrote = w.write_all(&wire).await.and(w.flush().await);
-			let (peer, key) = checked?;
+			let (peer, key, _) = checked?;
 			wrote.map_err(failed)?;
 			Ok(Secured {
 				peer,
@@ -1596,36 +1626,54 @@ impl Mesh {
 		}
 	}
 
-	/// This side's handshake payload: `Hello` and the identity signature over the Noise static key and hash `h`.
-	fn link_hello(&self, noise_static: &[u8; 32], h: &[u8]) -> Result<Vec<u8>, HsError> {
+	/// This side's handshake payload: `Hello`, the identity signature over the Noise static key, hash `h` and the
+	/// ML-KEM ciphertext `kem` (which the responder also sends), and the migration statement.
+	fn link_hello(&self, noise_static: &[u8], h: &[u8], kem: &[u8], send_kem: bool) -> Result<Vec<u8>, HsError> {
 		let hello = Hello {
 			proto: PROTO,
 			name: self.me().into(),
-			key: self.inner.key.0,
+			key: self.inner.key.as_bytes().to_vec(),
 			nonce: [0; 32],
 			features: Vec::new(),
 			software: SOFTWARE.into(),
 		};
-		let sig = self.inner.identity.sign(&noise_bind_message(noise_static, h));
-		to_cbor(&LinkHello { hello, sig }).map_err(failed)
+		let sig = self.inner.identity.sign(&noise_bind_message(noise_static, h, kem));
+		let kem = if send_kem { kem.to_vec() } else { Vec::new() };
+		let migration = self.inner.identity.migration();
+		to_cbor(&LinkHello {
+			hello,
+			sig,
+			kem,
+			migration,
+		})
+		.map_err(failed)
 	}
 
-	/// Check the peer's handshake payload: the identity key signed this handshake's Noise static key, and that
-	/// identity is a known node under the name it gives (and the name the transport claimed).
+	/// Check the peer's handshake payload: the identity key signed this handshake's Noise static key and ML-KEM
+	/// ciphertext (`kem`, or for the dialer the one in the payload), and that identity is a known node under the name
+	/// it gives (and the name the transport claimed). A config peer still held under its protocol 2 key is pinned to
+	/// the presented key when the old key's statement names it. Returns the peer, its key and the payload's `kem`.
 	fn check_hello(
 		&self,
 		payload: &[u8],
 		remote_static: Option<&[u8]>,
 		h: &[u8],
+		kem: Option<&[u8]>,
 		expect: Option<&str>,
-	) -> Result<(String, PublicKey), HsError> {
+	) -> Result<(String, PublicKey, Vec<u8>), HsError> {
 		let lh: LinkHello = from_cbor(payload).map_err(|_| failed("undecodable handshake payload"))?;
 		let rs = remote_static.ok_or_else(|| failed("no Noise static key"))?;
 		if lh.hello.proto != PROTO {
 			return Err(failed(format!("protocol {} is not {PROTO}", lh.hello.proto)));
 		}
-		let key = PublicKey(lh.hello.key);
-		if key.verify(&noise_bind_message(rs, h), &lh.sig).is_err() {
+		let key = PublicKey::from_slice(&lh.hello.key)
+			.ok()
+			.filter(|k| !k.is_legacy())
+			.ok_or_else(|| failed("no v2 identity key"))?;
+		if key
+			.verify(&noise_bind_message(rs, h, kem.unwrap_or(&lh.kem)), &lh.sig)
+			.is_err()
+		{
 			return Err(HsError::Rejected(format!(
 				"{} did not bind its link key",
 				shown(&lh.hello.name)
@@ -1635,11 +1683,11 @@ impl Mesh {
 		if name == self.me() || expect.is_some_and(|e| e != name) {
 			return Err(HsError::Rejected(format!("{} is not the name expected", shown(&name))));
 		}
-		let st = self.st();
-		let held = st.key_of(&name);
-		if held == Some(key) {
-			return Ok((name, key));
+		let mut st = self.st();
+		if st.key_of(&name) == Some(&key) || self.pin(&mut st, &name, &key, &lh.migration) {
+			return Ok((name, key, lh.kem));
 		}
+		let held = st.key_of(&name);
 		// A known key under another name contradicts any name it claims: that verdict says nothing about the name.
 		if let Some(other) = st.name_of_key(&key).filter(|n| *n != name) {
 			return Err(HsError::Rejected(format!(
@@ -1655,6 +1703,32 @@ impl Mesh {
 			Some(_) => Err(HsError::Rejected(format!("{} presented another key", shown(&name)))),
 			None => Err(HsError::Unknown(format!("{} is not known here", shown(&name)))),
 		}
+	}
+
+	/// Replace config peer `name`'s protocol 2 key with `key` when the old key's `statement` names it: in memory at
+	/// once, then in `config.toml`, and the daemon is told to reload. Only ever from a protocol 2 key to a v2 key.
+	fn pin(&self, st: &mut State, name: &str, key: &PublicKey, statement: &[u8]) -> bool {
+		let Some(i) = st.cfg.peers.iter().position(|p| p.name == name) else {
+			return false;
+		};
+		if st.cfg.peers[i].key.verify_migration(key, statement).is_err() {
+			return false;
+		}
+		let mut cfg = (*st.cfg).clone();
+		cfg.peers[i].key = key.clone();
+		st.cfg = Arc::new(cfg);
+		// Under the state lock, so two pins never write the file at once. A reload of a file left unchanged would
+		// undo the pin, so the daemon hears of it only once the file has it.
+		match Config::set_peer_key(&self.inner.paths, name, key) {
+			Ok(true) => {
+				info!(peer = %name, "pinned its v2 key, which its protocol 2 key signed");
+				let (tx, name) = (self.inner.events.clone(), name.to_string());
+				tokio::spawn(async move { tx.send(MeshEvent::KeyPinned(name)).await });
+			}
+			Ok(false) => warn!(peer = %name, "pinned its v2 key until the daemon restarts: not in config.toml"),
+			Err(e) => warn!(peer = %name, "pinned its v2 key until the daemon restarts; config.toml: {e:#}"),
+		}
+		true
 	}
 
 	/// One link from handshake to close. Returns how it ended. `pending` is released when the handshake is over.
@@ -1855,7 +1929,7 @@ impl Mesh {
 		if env.ttl == 0 || env.ttl > MAX_TTL {
 			return;
 		}
-		let s = match open(&env) {
+		let s = match decode(&env) {
 			Ok(s) => s,
 			Err(e) => {
 				debug!("dropped an envelope: {e}");
@@ -1865,13 +1939,16 @@ impl Mesh {
 		if s.from == self.me() {
 			return;
 		}
+		let Some(key) = self.signer(&s, &env) else {
+			return debug!(from = %shown(&s.from), "dropped an envelope from an unknown node or with a bad signature");
+		};
 		let now = now_ms();
 		// Only from a node of the link's own scope: a group peer cannot pass on traffic of nodes outside its group,
 		// nor this node's own mesh hear a group through another of its machines.
 		let known = {
 			let st = self.st();
 			let link_scope = st.links.get(&link).map(|l| st.scope_of(&l.peer));
-			let ok = st.key_of(&s.from) == Some(PublicKey(s.key)) && link_scope == Some(st.scope_of(&s.from));
+			let ok = st.key_of(&s.from) == Some(&key) && link_scope == Some(st.scope_of(&s.from));
 			let to_scope = match &s.to {
 				Dest::Node(n) if n != self.me() => st.key_of(n).map(|_| st.scope_of(n) == st.scope_of(&s.from)),
 				_ => Some(true),
@@ -1904,9 +1981,20 @@ impl Mesh {
 			if to_me || s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now {
 				return;
 			}
-			let Some(events) = self.on_gossip(&s, &env) else { return };
+			let Some(events) = self.on_gossip(&s, &env, key) else {
+				return;
+			};
 			self.emit(events).await;
-			self.flood(env, Some(link), Class::Gossip, &s.from).await;
+			// The origin's own links had its heartbeat from it; at about 5 KB a copy, relays skip them.
+			let skip = match s.kind {
+				kind::HEARTBEAT => {
+					let st = self.st();
+					let links = st.nodes.get(&s.from).map(|n| &n.links[..]).unwrap_or_default();
+					[links, std::slice::from_ref(&s.from)].concat()
+				}
+				_ => Vec::new(),
+			};
+			self.flood(env, Some(link), Class::Gossip, &s.from, &skip).await;
 			return;
 		}
 		// Opened before the duplicate check, so a copy sealed to a prekey we lack cannot hide its re-sealed resend.
@@ -1931,7 +2019,7 @@ impl Mesh {
 			return;
 		}
 		if !to_me {
-			self.flood(env, Some(link), class_of(k), &s.from).await;
+			self.flood(env, Some(link), class_of(k), &s.from, &[]).await;
 		}
 		if k == kind::E2E_ACK {
 			if to_me && let Ok(a) = from_cbor::<E2eAck>(&body) {
@@ -1953,6 +2041,24 @@ impl Mesh {
 		let _ = self.inner.events.send(MeshEvent::Delivery(d)).await;
 	}
 
+	/// The key that signed `env`, when it is the one this node holds for its origin; looked up before the costly
+	/// check. A config peer still held under its protocol 2 key is pinned to the key its `NodeInfo` carries a
+	/// statement for, so nodes that never link to each other move to v2 too.
+	fn signer(&self, s: &Signed, env: &Envelope) -> Option<PublicKey> {
+		let held = self.st().key_of(&s.from)?.clone();
+		if !held.is_legacy() {
+			return open(env, &held).ok().map(|_| held);
+		}
+		if s.kind != kind::NODE_INFO {
+			return None;
+		}
+		let info: NodeInfo = from_cbor(&s.body).ok()?;
+		let key = PublicKey::from_slice(&info.key).ok().filter(|_| info.name == s.from)?;
+		open(env, &key).ok()?;
+		let mut st = self.st();
+		(st.key_of(&s.from) == Some(&key) || self.pin(&mut st, &s.from, &key, &info.migration)).then_some(key)
+	}
+
 	/// Open a sealed body addressed to this node with the prekey it names.
 	fn unseal(&self, s: &Signed) -> Result<(u16, Vec<u8>)> {
 		let sealed: Sealed = from_cbor(&s.body)?;
@@ -1967,13 +2073,12 @@ impl Mesh {
 	}
 
 	/// Take a newer `NodeInfo` or `Heartbeat`; `None` when it is not newer than what we have (a duplicate).
-	fn on_gossip(&self, s: &Signed, env: &Envelope) -> Option<Vec<MeshEvent>> {
+	fn on_gossip(&self, s: &Signed, env: &Envelope, key: PublicKey) -> Option<Vec<MeshEvent>> {
 		let now = now_ms();
 		let mut st = self.st();
 		let offline = st.offline_ms();
-		let key = PublicKey(s.key);
 		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node {
-			key,
+			key: key.clone(),
 			info: None,
 			info_env: None,
 			info_ts: 0,
@@ -1990,7 +2095,7 @@ impl Mesh {
 		match s.kind {
 			kind::NODE_INFO => {
 				let info: NodeInfo = from_cbor(&s.body).ok()?;
-				if info.name != s.from || info.key != s.key || (s.ts_ms <= node.info_ts && !back) {
+				if info.name != s.from || info.key[..] != *key.as_bytes() || (s.ts_ms <= node.info_ts && !back) {
 					return None;
 				}
 				if s.ts_ms >= node.links_ts || back {
@@ -2069,24 +2174,26 @@ impl Mesh {
 	}
 
 	/// Pass a broadcast from `origin` on to the links of its scope.
-	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class, origin: &str) {
+	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class, origin: &str, skip: &[String]) {
 		if env.ttl <= 1 {
 			return;
 		}
 		env.ttl -= 1;
 		let scope = self.st().scope_of(origin).map(str::to_string);
 		if let Ok(b) = encode(&Frame::Envelope(env)) {
-			self.flood_bytes(b, except, class, Reach::Scope(scope.as_deref())).await;
+			self.flood_bytes(b, except, class, Reach::Scope(scope.as_deref()), skip)
+				.await;
 		}
 	}
 
-	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class, reach: Reach<'_>) {
+	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class, reach: Reach<'_>, skip: &[String]) {
 		let qs: Vec<Arc<Queue>> = {
 			let st = self.st();
 			st.links
 				.iter()
 				.filter(|(i, l)| {
 					Some(**i) != except
+						&& !skip.contains(&l.peer)
 						&& match reach {
 							Reach::All => true,
 							Reach::Scope(s) => st.scope_of(&l.peer) == s,
@@ -2169,8 +2276,9 @@ impl Mesh {
 
 	async fn broadcast_info(&self, force: bool) {
 		let mut info = self.inner.local.borrow().clone();
-		(info.name, info.key, info.proto) = (self.me().into(), self.inner.key.0.to_vec(), PROTO);
+		(info.name, info.key, info.proto) = (self.me().into(), self.inner.key.as_bytes().to_vec(), PROTO);
 		info.prekeys = self.inner.prekeys.lock().unwrap_or_else(|e| e.into_inner()).published();
+		info.migration = self.inner.identity.migration();
 		if info.software.is_empty() {
 			info.software = SOFTWARE.into();
 		}
@@ -2208,7 +2316,7 @@ impl Mesh {
 		for (scope, env) in envs {
 			match encode(&Frame::Envelope(env)) {
 				Ok(b) => {
-					self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()))
+					self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()), &[])
 						.await;
 				}
 				Err(e) => warn!("cannot gossip this node's info: {e}"),
@@ -2232,7 +2340,7 @@ impl Mesh {
 		for (scope, hb) in scoped {
 			let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
 			if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
-				self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()))
+				self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()), &[])
 					.await;
 			}
 		}

@@ -253,7 +253,7 @@ enum GroupCmd {
 struct PeerAddArgs {
 	/// Its node name.
 	name: String,
-	/// Its key (`ed25519:...`).
+	/// Its key (`mldsa87-ed448:...`).
 	key: String,
 	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message, or the
 	/// group's rights with --group, which this may only narrow).
@@ -1003,7 +1003,7 @@ mod tests {
 			"peer",
 			"add",
 			"gamma",
-			"ed25519:x",
+			"mldsa87-ed448:x",
 			"--allow",
 			"message,jobs",
 			"--ssh",
@@ -1065,7 +1065,7 @@ mod tests {
 			panic!()
 		};
 		assert_eq!(group.as_deref(), Some("hack"));
-		let Cmd::Peer(PeerCmd::Add(a)) = parse(&["peer", "add", "x", "ed25519:k", "--group", "hack"]).cmd else {
+		let Cmd::Peer(PeerCmd::Add(a)) = parse(&["peer", "add", "x", "mldsa87-ed448:k", "--group", "hack"]).cmd else {
 			panic!()
 		};
 		assert_eq!(a.group.as_deref(), Some("hack"));

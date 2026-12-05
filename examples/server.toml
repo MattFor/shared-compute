@@ -27,16 +27,16 @@ fallback_command = 'curl -fsS -H "Title: $SC_TITLE" -d "$SC_BODY" https://push.e
 # The other machines dial this one, so no `dial` here.
 [[peer]]
 name = "desktop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "store"]
 
 [[peer]]
 name = "laptop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message", "store"]
 
 [[peer]]
 name = "phone"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message"]
 send = ["notify"]               # what this server sends there: notices, but no jobs and no files to keep

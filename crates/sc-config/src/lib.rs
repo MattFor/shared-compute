@@ -819,6 +819,12 @@ impl Config {
 		edit::upsert_peer(&paths.config_file(), peer)
 	}
 
+	/// Change the key of peer `name` in `config.toml`, keeping the rest of the file as it is. Returns whether the peer
+	/// was there.
+	pub fn set_peer_key(paths: &Paths, name: &str, key: &PublicKey) -> Result<bool> {
+		edit::set_peer_key(&paths.config_file(), name, key)
+	}
+
 	/// Remove a peer from `config.toml`, keeping the rest of the file as it is. Returns whether it was there.
 	pub fn remove_peer(paths: &Paths, name: &str) -> Result<bool> {
 		edit::remove_peer(&paths.config_file(), name)

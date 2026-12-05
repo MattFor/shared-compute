@@ -25,10 +25,10 @@ spawn = "ssh -p 8022 -o BatchMode=yes 127.0.0.1 shared-compute daemon"
 
 [[peer]]
 name = "desktop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message"]
 
 [[peer]]
 name = "laptop"
-key = "ed25519:PASTE-KEY-FROM-join-line"
+key = "mldsa87-ed448:PASTE-KEY-FROM-join-line"
 allow = ["message"]

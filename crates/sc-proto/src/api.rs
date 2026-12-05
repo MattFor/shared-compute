@@ -315,7 +315,7 @@ pub enum StashEvent {
 pub struct StatusInfo {
 	/// Name.
 	pub name: String,
-	/// Public key (`ed25519:...`).
+	/// Public key (`mldsa87-ed448:...`).
 	pub key: String,
 	/// Software version.
 	pub software: String,

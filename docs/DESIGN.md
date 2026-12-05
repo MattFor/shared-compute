@@ -34,8 +34,8 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 ## Words
 
-- **node**: one daemon, one machine (or one OS user on it). Has a unique `name` (lowercase kebab-case) and an
-  ed25519 **identity key**; the public key is its id.
+- **node**: one daemon, one machine (or one OS user on it). Has a unique `name` (lowercase kebab-case) and a
+  composite ML-DSA-87 + Ed448 **identity key**; the public key is its id.
 - **peer**: another node listed in this node's config, with what it may do here (`allow`) and optionally how to
   reach it (`dial`).
 - **link**: a live, authenticated, bidirectional byte stream between two nodes. Either side may have opened it.
@@ -57,7 +57,7 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
-| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, ed25519-dalek, sha2        |
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, RustCrypto (Encryption)    |
 | `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
 | `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
@@ -88,46 +88,59 @@ Rules for every crate:
 
 ## Wire format (mesh)
 
-A link opens with a Noise `XX` handshake (see Encryption), each handshake message a 4-byte big-endian length and the
-message. After it the link carries **frames**: a 4-byte big-endian length, then one CBOR-encoded `Frame` (ciborium)
-encrypted as Noise transport messages of at most 64 KiB each (65519 bytes of plaintext and a 16-byte tag), as many as
-the frame needs. Maximum frame size is 1 MiB of CBOR; blob data is chunked at 256 KiB. CBOR is self-describing, so a
-newer node may add fields and an older one ignores them (never use `deny_unknown_fields` on wire types).
-`PROTO` is 2; nodes with another protocol do not link. On a `[listen]` TCP port a connection may instead open with
-`SCJ1`, which no Noise length prefix can be: that is a join (see Teams).
+A link opens with the dialer's 4 bytes `SCv2`, then a Noise `XXpsk3` handshake (see Encryption), each handshake message
+a 4-byte big-endian length and the message. After it the link carries **frames**: a 4-byte big-endian length, then one
+CBOR-encoded `Frame` (ciborium) encrypted as Noise transport messages of at most 64 KiB each (65519 bytes of plaintext
+and a 16-byte tag), as many as the frame needs. Maximum frame size is 1 MiB of CBOR; blob data is chunked at 256 KiB.
+CBOR is self-describing, so a newer node may add fields and an older one ignores them (never use `deny_unknown_fields`
+on wire types). `PROTO` is 3; nodes with another protocol do not link. A protocol 2 node reads `SCv2` as a length over 1
+GB and hangs up. A protocol 3 responder that gets other bytes hangs up and logs that the peer is older. Either way the
+dialer reports a version error and retries with backoff, so the link comes up once both ends run protocol 3. Protocol 3
+never falls back to 2. On a `[listen]` TCP port a connection may instead open with `SCJ1`: that is a join (see Teams).
 
 ```text
 Frame = Envelope | Ack | Ping | Pong | Close        (Hello and Auth were protocol 1 and are never sent)
-LinkHello { hello: Hello, sig: [u8;64] }            the payload of each side's identity message
-Hello { proto: u16, name, key: [u8;32], nonce (unused), features: Vec<String>, software: String }
+LinkHello { hello: Hello, sig: bytes, kem: bytes, migration: bytes }   each side's identity message payload
+Hello { proto: u16, name, key: bytes, nonce (unused), features: Vec<String>, software: String }
 ```
 
 - `Envelope`: below. `Ack { id }`: hop-level receipt (the next hop has it). `Close { reason }`.
-- `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v1" || noise static key ||
-  handshake hash`, binding this handshake's Noise key to the node.
+- `Hello.key`: the 2649-byte composite identity key.
+- `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v2" || noise static key ||
+  handshake hash || ML-KEM ciphertext`, binding this handshake's Noise key and KEM exchange to the node.
+- `LinkHello.kem`: the 1568-byte ML-KEM-1024 ciphertext, in the responder's payload only.
+- `LinkHello.migration`: the node's protocol 2 statement (see Encryption, Migration from protocol 2).
 
-Handshake (the dialer initiates): `-> e`; `<- e, ee, s, es` with the responder's `LinkHello`; `-> s, se` with the
-initiator's. Each side accepts the other only when its `proto` matches, its key is known (config peer, or introduced,
-see Trust), the signature verifies, and its name matches the key and the name the transport claims (`link --from
-NAME`). The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses (a bad
-binding, or a name and key that contradict what it knows), `Close { reason: "unknown" }` refuses a key it does not
-know yet; an initiator that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth`
-stops dialing that peer until its config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key
-can trip fail2ban or `MaxAuthTries` on the far side); one refused as `unknown` retries with backoff, since its
-introduction may still be on its way. A live link to a node that stops being known closes the same two ways.
+Handshake (the dialer initiates):
+
+1. `-> SCv2, e` with a fresh ML-KEM-1024 encapsulation key as payload.
+2. `<- e, ee, s, es` with the responder's `LinkHello`, which carries the ciphertext.
+3. `-> s, se, psk` with the initiator's `LinkHello`.
+
+The ML-KEM shared secret is the Noise PSK, so the initiator's message and every frame after it depend on it. Each side
+accepts the other only when its `proto` matches, its key is known (config peer, or introduced, see Trust), the
+signature verifies, and its name matches the key and the name the transport claims (`link --from NAME`).
+
+The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses (a bad binding, or a name
+and key that contradict what it knows), `Close { reason: "unknown" }` refuses a key it does not know yet; an initiator
+that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth` stops dialing that peer until
+its config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key can trip fail2ban or
+`MaxAuthTries` on the far side); one refused as `unknown` retries with backoff, since its introduction may still be on
+its way. A live link to a node that stops being known closes the same two ways.
 
 ### Envelope
 
 ```text
-Envelope { signed: bytes, sig: [u8;64], ttl: u8 }
+Envelope { signed: bytes, sig: bytes, ttl: u8 }
 Signed   { id: [u8;16], from: String, key: [u8;32], to: Dest, ts_ms: u64, kind: u16, body: bytes }
 Dest = Node(String) | Broadcast
 ```
 
-- `signed` is the CBOR encoding of `Signed`, made once by the origin. `sig` is the origin's signature over
-  `b"shared-compute env v1" || signed`. Nobody ever re-encodes `signed`: relays decode it to route (ignoring fields
-  they do not know) and forward the original bytes, so a newer origin's extra fields never break an older relay's
-  check. Only `ttl` changes on the way.
+- `signed` is the CBOR encoding of `Signed`, made once by the origin. `sig` is the origin's 4741-byte composite
+  signature over `b"shared-compute env v2" || signed`. `Signed.key` is the SHA3-256 of the origin's key. A receiver
+  verifies with the key it holds for `from`. It drops an envelope from an unknown node before it verifies. Nobody ever
+  re-encodes `signed`: relays decode it to route (ignoring fields they do not know) and forward the original bytes, so a
+  newer origin's extra fields never break an older relay's check. Only `ttl` changes on the way.
 - `kind` + `body` keep the payload opaque to relays: a relay forwards kinds it does not understand. Every unicast
   body travels sealed as kind `SEALED` (0x8000, see Encryption) with its real kind inside, and a relay forwards
   nothing else to another node; broadcasts travel as their own kind, and only `NodeInfo`, `Heartbeat`, `Chat` and
@@ -169,7 +182,9 @@ the clock was set is not rejected forever.
   name. A node is **online** when a `NodeInfo` or `Heartbeat` from it is younger than `mesh.offline_s` (60 s).
 - A relay may still drop what it should forward: every other custody resend takes the best path around the usual
   path's relays when there is one, and a destination sends its `E2eAck` back over the link the envelope came in on.
-- Broadcast envelopes are flooded to every link except the one they came in on, deduplicated by id.
+- Broadcast envelopes are flooded to every link except the one they came in on, deduplicated by id. A relay also
+  skips a `Heartbeat`'s origin and the links that heartbeat lists: they had it from the origin. With a 4.7 KB
+  signature on each copy, four nodes that all link to each other send each heartbeat 3 times, not 9.
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
   up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing.
@@ -177,31 +192,73 @@ the clock was set is not rejected forever.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
 - Gossip cost: a full `NodeInfo` (capabilities, sessions) travels only when it changes; the 15 s `Heartbeat` carries
-  only load, slots and links. A session's `last_seen_ms` alone is not a change. A new link first gets the
+  only load, slots and links. A session's `last_seen_ms` or `cwd` alone is not a change: a new `cwd` travels with the next change or the 10-minute refresh. A new link first gets the
   `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a `NodeInfo` from a node it
   does not know yet). The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists
   its peers.
 
 ## Encryption
 
-Three layers, all pure Rust (RustCrypto, `snow`, `hpke`):
+Every primitive is a post-quantum algorithm paired with a classical curve; an attacker must break both. All pure
+Rust: RustCrypto (`ml-kem`, `ml-dsa`, `ed448-goldilocks`, `x448`, `sha3`, `chacha20poly1305`) and `snow`.
 
-1. **Links**: every link runs a Noise `XX` handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) before any frame. Each
-   node's Noise static key is derived from its identity seed (HKDF-SHA256, info `shared-compute noise static v1`);
-   the handshake payloads carry a `LinkHello`: `Hello` plus an ed25519 signature binding the Noise static key and the
-   handshake hash to the identity key (see Wire format). All frames after that are Noise transport messages (forward
-   secrecy per link, even over plain TCP); the 4-byte length prefix stays outside.
+| Use               | Algorithm                                                                 | Sizes (bytes)             |
+|-------------------|---------------------------------------------------------------------------|---------------------------|
+| Identity, signing | `id-MLDSA87-Ed448-SHAKE256` (draft-ietf-lamps-pq-composite-sigs-19)       | key 2649, signature 4741  |
+| Prekeys, sealing  | `id-MLKEM1024-X448-SHA3-256` (draft-ietf-lamps-pq-composite-kem-24)       | key 1624, ciphertext 1624 |
+| Links             | `Noise_XXpsk3_25519_ChaChaPoly_SHA512`, PSK from ML-KEM-1024              | key 1568, ciphertext 1568 |
+| Hashes, KDF       | SHA3-256 (fingerprints, prekey ids), SHAKE256 (seal key), SHA-512 (Noise) |                           |
+| AEAD              | ChaCha20-Poly1305                                                         |                           |
+
+- **Signatures**: both halves sign `M' = "CompositeAlgorithmSignatures2025" || "COMPSIG-MLDSA87-Ed448-SHAKE256" ||
+  len(ctx) || ctx || SHAKE256(message, 64)`: ML-DSA-87 (deterministic, context = the label) and pure Ed448. A
+  signature is valid only when both halves verify. Text form: `mldsa87-ed448:BASE64`.
+- **Identity key**: `identity.key` keeps the 32-byte seed of protocol 2. The ML-DSA seed is
+  `SHAKE256("shared-compute identity v2 ML-DSA-87" || seed)[..32]`, the Ed448 key
+  `SHAKE256("shared-compute identity v2 Ed448" || seed)[..57]`. The seed itself is still the ed25519 key of
+  protocol 2, used only to sign the migration statement.
+- **Composite KEM**: `ss = SHA3-256(mlkemSS || x448SS || x448CT || x448PK || "MLKEM1024-X448")`. A private key is
+  120 bytes: the 64-byte ML-KEM seed and the X448 key. An all-zero X448 output is refused.
+
+Three layers:
+
+1. **Links**: every link runs the Noise handshake above before any frame. Each side makes a fresh Noise static key
+   per handshake. The identity signature in `LinkHello` binds that key, the handshake hash and the ML-KEM ciphertext
+   to the identity key (see Wire format). The dialer sends a fresh ML-KEM-1024 key in its first message, the
+   responder encapsulates to it, and the shared secret goes in as `psk3`. All frames after that are Noise transport
+   messages, with forward secrecy per link, even over plain TCP. Recorded traffic stays secret unless both X25519 and
+   ML-KEM fall. The 4-byte length prefix stays outside.
 2. **End to end**: every unicast body (chat, receipts, notices, job, stash and tunnel frames, acks) is sealed by the
-   origin with HPKE (RFC 9180, base mode, DHKEM X25519-HKDF-SHA256, HKDF-SHA256, ChaCha20-Poly1305) to the
-   destination's newest prekey; `Signed.kind` becomes `SEALED` (0x8000) and the real kind travels inside, so relays
-   learn only who talks to whom and how much. The HPKE `info` binds the envelope id, origin, destination and prekey
-   id; the outer ed25519 signature covers the ciphertext, so a relay can neither read nor forge. Broadcast bodies
-   (gossip) stay signed and readable by every member, protected on the wire by the link layer.
-3. **Prekeys**: each node makes a new X25519 prekey every 24 hours, publishes its public half in `NodeInfo.prekeys`
-   signed by its identity key, keeps the private halves in `<config>/prekeys/` (mode 600) and deletes them after
-   8 days. Compromise of a node's files exposes at most the last 8 days of traffic sent to it; identity keys never
-   decrypt anything. An envelope sealed to an unknown or expired prekey is dropped and the origin re-seals it to the
-   newest one when it re-sends from custody.
+   origin to the destination's newest prekey: composite encapsulation, key `SHAKE256("shared-compute seal v2" ||
+   ss)[..32]`, ChaCha20-Poly1305 with a zero nonce (each `ss` seals one body). `Signed.kind` becomes `SEALED`
+   (0x8000) and the real kind travels inside, so relays learn only who talks to whom and how much. The associated
+   data binds the envelope id, origin, destination and prekey id. The outer composite signature covers the
+   ciphertext, so a relay can neither read nor forge. `Sealed { prekey, enc, ct }` carries the 1624-byte KEM
+   ciphertext in `enc`. Broadcast bodies (gossip) stay signed and readable by every member, protected on the wire by
+   the link layer.
+3. **Prekeys**: each node makes a new composite KEM prekey every 24 hours. It publishes the public half in
+   `NodeInfo.prekeys`, signed by its identity key. It keeps the private halves in `<config>/prekeys/` (mode 600,
+   hex) and deletes them after 8 days. A protocol 2 X25519 prekey file is deleted at start. Compromise of a node's files
+   exposes at most the last 8 days of traffic sent to it; identity keys never decrypt anything. An envelope sealed to
+   an unknown or expired prekey is dropped and the origin re-seals it to the newest one when it re-sends from custody.
+
+### Migration from protocol 2
+
+Protocol 2 used ed25519 keys (`ed25519:BASE64`), X25519 prekeys with HPKE, and `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
+A node moves to protocol 3 with no config edit and no new pairing:
+
+- The updated node keeps its seed and so its ed25519 key. That key signs one statement:
+  `"shared-compute migrate to v2" || ed25519 key || composite key`. The node sends it in `LinkHello.migration` and in
+  `NodeInfo.migration`.
+- A config peer still held under an `ed25519:` key is pinned to the composite key its statement names. The statement
+  comes in a handshake, or in the peer's `NodeInfo` relayed by another node. That `NodeInfo` must carry the same key
+  and verify with it. The node rewrites only that peer's `key` in `config.toml` and reloads.
+- An `ed25519:` key verifies nothing but that statement: no handshake, envelope or prekey. Pinning goes from
+  `ed25519:` to `mldsa87-ed448:` once; a composite key is never replaced this way.
+- Until both ends run protocol 3 they do not link: the dialer reports a version error and retries with backoff.
+  Messages wait in the origin's outbox and go once the link is up.
+- An introduction with an `ed25519:` key is ignored. Once the introducer has pinned the new key, its next `NodeInfo`
+  introduces the node again.
 
 ### Compression
 
@@ -239,7 +296,7 @@ Per node, in its config:
 ```toml
 [[peer]]
 name = "laptop"
-key = "ed25519:BASE64"
+key = "mldsa87-ed448:BASE64"
 allow = ["message", "jobs", "introduce"]   # what this peer may do HERE
 send = ["jobs", "store", "notify"]         # what this node may send THERE (default: all three)
 dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {self}" }   # optional
@@ -283,6 +340,8 @@ NodeInfo {
   accepts_jobs_from: Vec<String>,      // names, or "*" for any node allowed `jobs`
   auto_place: bool,
   sessions: Vec<SessionInfo>,
+  prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
+  migration: bytes,                    // see Encryption, Migration from protocol 2
 }
 Capability { id: String, version: Option<String>, attrs: BTreeMap<String,String>, description: String,
              runner: bool, exclusive: bool, state: Ready | Startable | Down }
@@ -545,7 +604,7 @@ share_sessions = false             # default: they do not see this node's agent 
 
 [[peer]]
 name = "guest"
-key = "ed25519:..."
+key = "mldsa87-ed448:..."
 group = "hack"                     # rights: the group's; its own allow and send may only narrow them
 dial = { tcp = "192.168.1.40:7810" }
 ```
@@ -576,7 +635,7 @@ With no `[[group]]` every node is in one scope, and nothing above changes what a
 
 ### Listener
 
-`[listen] tcp = ["0.0.0.0:7810"]` takes raw mesh links over TCP, with the same Noise `XX` handshake and trust checks
+`[listen] tcp = ["0.0.0.0:7810"]` takes raw mesh links over TCP, with the same Noise `XXpsk3` handshake and trust checks
 as `link.sock` (and no transport claim). Before the handshake: at most `handshakes_per_minute` (30) new connections
 from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, 4 per
 source (an IPv6 source is its /64), each slot freed when its handshake ends; a connection that sends no 4 bytes
@@ -632,7 +691,7 @@ inviter -> joiner   Done | Refused { reason }
 ### Discovery
 
 With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-compute._tcp` with its name as the
-instance and `fp` (the first 8 bytes of the SHA-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
+instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
 connection fails; a peer without `dial` is dialed at its LAN address only. A record is only a hint: a LAN address
@@ -843,14 +902,14 @@ share_sessions = false
 
 [[peer]]
 name = "desktop"
-key = "ed25519:..."
+key = "mldsa87-ed448:..."
 allow = ["message", "jobs", "introduce"]
 send = ["jobs", "store", "notify"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 user@desktop.lan shared-compute link --from {self}" }
 
 [[peer]]
 name = "guest"
-key = "ed25519:..."
+key = "mldsa87-ed448:..."
 group = "hack"                  # rights from the group; sees only the group and this node
 dial = { tcp = "192.168.1.40:7810" }
 
@@ -905,7 +964,7 @@ shared-compute init [--name NAME]                  identity + config; prints thi
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... |
                    rm NAME | ls | retry NAME
-shared-compute join-line                           prints `shared-compute peer add NAME ed25519:KEY`, ready to
+shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
 shared-compute invite [--group NAME] [--ttl 10m]   prints a one-time code into group NAME (default team), waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)

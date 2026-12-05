@@ -38,7 +38,7 @@ pub struct Hello {
 	pub name: String,
 	/// Node identity key.
 	#[serde(with = "serde_bytes")]
-	pub key: [u8; 32],
+	pub key: Vec<u8>,
 	/// Fresh random bytes the other side must sign.
 	#[serde(with = "serde_bytes")]
 	pub nonce: [u8; 32],
@@ -61,7 +61,7 @@ pub struct Auth {
 /// Domain separation for link authentication signatures.
 pub const AUTH_CONTEXT: &[u8] = b"shared-compute auth v1";
 /// Domain separation for envelope signatures.
-pub const ENV_CONTEXT: &[u8] = b"shared-compute env v1";
+pub const ENV_CONTEXT: &[u8] = b"shared-compute env v2";
 
 /// A signed, routed unit of traffic. Relays never re-encode `signed`; only `ttl` changes on the way.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,9 +69,9 @@ pub struct Envelope {
 	/// CBOR encoding of [`Signed`], made once by the origin.
 	#[serde(with = "serde_bytes")]
 	pub signed: Vec<u8>,
-	/// Origin's signature over `ENV_CONTEXT || signed`.
+	/// Origin's composite signature over `ENV_CONTEXT || signed`.
 	#[serde(with = "serde_bytes")]
-	pub sig: [u8; 64],
+	pub sig: Vec<u8>,
 	/// Hops left.
 	pub ttl: u8,
 }
@@ -83,7 +83,7 @@ pub struct Signed {
 	pub id: MsgId,
 	/// Origin node name.
 	pub from: String,
-	/// Origin identity key.
+	/// SHA3-256 of the origin's identity key (receivers verify with the key they hold for `from`).
 	#[serde(with = "serde_bytes")]
 	pub key: [u8; 32],
 	/// Destination.
@@ -137,9 +137,15 @@ pub mod kind {
 pub struct LinkHello {
 	/// Who this side is (`nonce` is unused: Noise supplies the freshness).
 	pub hello: Hello,
-	/// Identity signature over `crate::crypto::noise_bind_message(noise static key, handshake hash)`.
+	/// Identity signature over `crate::crypto::noise_bind_message(noise static key, handshake hash, kem)`.
 	#[serde(with = "serde_bytes")]
-	pub sig: [u8; 64],
+	pub sig: Vec<u8>,
+	/// The ML-KEM-1024 ciphertext to the initiator's link key (sent by the responder; both sides sign it).
+	#[serde(with = "serde_bytes")]
+	pub kem: Vec<u8>,
+	/// [`crate::Identity::migration`]: lets a node still holding this one's protocol 2 key pin the new key.
+	#[serde(default, with = "serde_bytes")]
+	pub migration: Vec<u8>,
 }
 
 /// Default hop limit.

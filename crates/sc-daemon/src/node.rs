@@ -435,6 +435,11 @@ impl Node {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
 			MeshEvent::NodeUp(_) => {}
+			MeshEvent::KeyPinned(n) => {
+				if let Err(e) = self.reload() {
+					warn!(peer = %n, "config reload after pinning its v2 key failed: {e:#}");
+				}
+			}
 		}
 	}
 
@@ -791,7 +796,7 @@ pub(crate) fn info_of(
 			.iter()
 			.map(|p| PeerRef {
 				name: p.name.clone(),
-				key: p.key.0.to_vec(),
+				key: p.key.as_bytes().to_vec(),
 			})
 			.collect(),
 		accepts_jobs_from: allowed(Permission::Jobs, engines.jobs.max_jobs > 0),

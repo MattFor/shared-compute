@@ -6,7 +6,6 @@ use crate::node::Node;
 use anyhow::{Context, Result};
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use sc_proto::PublicKey;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -16,9 +15,9 @@ use tracing::{debug, warn};
 /// The DNS-SD service type.
 pub const SERVICE: &str = "_shared-compute._tcp.local.";
 
-/// What a node's record says about its key: the first 8 bytes of its SHA-256, in hex.
+/// What a node's record says about its key: the first 8 bytes of its SHA3-256, in hex.
 pub fn fingerprint(key: &PublicKey) -> String {
-	hex::encode(&Sha256::digest(key.0)[..8])
+	hex::encode(&key.fingerprint()[..8])
 }
 
 impl Node {
@@ -81,9 +80,11 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 					continue;
 				};
 				let cfg = node.cfg();
-				let matches = cfg
-					.peer(name)
-					.is_some_and(|p| s.txt_properties.get_property_val_str("fp") == Some(fingerprint(&p.key).as_str()));
+				// A protocol 2 key never matches the v2 key's record; the handshake pins or refuses it.
+				let matches = cfg.peer(name).is_some_and(|p| {
+					p.key.is_legacy()
+						|| s.txt_properties.get_property_val_str("fp") == Some(fingerprint(&p.key).as_str())
+				});
 				let Some(ip) = pick(&s.addresses).filter(|_| matches) else {
 					continue;
 				};

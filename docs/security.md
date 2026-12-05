@@ -70,16 +70,22 @@ Not defended against:
 
 ## Identity keys
 
-`shared-compute init` creates an ed25519 key in `identity.key` (mode 600, the 32-byte seed in hex). The public key,
-`ed25519:BASE64`, is the node's identity; its name is a label checked against that key. `join-line` prints both for
-other nodes' configs. Anyone holding `identity.key` is that node: keep it out of backups others can read and out of
-synced folders.
+`shared-compute init` creates a 32-byte seed in `identity.key` (mode 600, hex). The node's key is a composite
+ML-DSA-87 + Ed448 key derived from it, `mldsa87-ed448:BASE64`; its name is a label checked against that key.
+`join-line` prints both for other nodes' configs. A signature counts only when both halves verify, so a forger must
+break ML-DSA-87 and Ed448. Anyone holding `identity.key` is that node: keep it out of backups others can read and
+out of synced folders.
+
+The seed is also the node's protocol 2 ed25519 key. That key signs one statement, which names the composite key, and
+nothing else is checked against it (see [Migration from protocol 2](#migration-from-protocol-2)).
 
 ## Handshake
 
-Every link opens with a Noise `XX` handshake (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). Each node's Noise key is derived
-from its identity seed, and each side's handshake message carries its name, identity key and a signature binding
-that Noise key and this handshake to the identity. A side accepts the link only when the other's key is known (a
+Every link opens with a hybrid handshake: Noise `XXpsk3` (`Noise_XXpsk3_25519_ChaChaPoly_SHA512`) whose PSK is an
+ML-KEM-1024 shared secret. The dialer sends a fresh ML-KEM key in its first message and the responder returns the
+ciphertext. Each side uses a fresh Noise key per handshake. Each side's handshake message carries its name, identity
+key and a composite signature. The signature binds its Noise key, this handshake and the ML-KEM ciphertext to the
+identity. A side accepts the link only when the other's key is known (a
 configured peer, or introduced), the signature verifies, and the name a transport claims (`link --from NAME`)
 matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A dialer
 whose key contradicts what the far side knows stops dialing that peer until its config changes or
@@ -100,17 +106,41 @@ has no other path, but not hold it for the whole custody time when another path 
 
 ## Encryption
 
+Every key exchange and signature pairs a post-quantum algorithm with a classical curve. Traffic recorded today stays
+secret unless both fall.
+
 - **Links**: after the handshake every frame is encrypted with the link's Noise keys (ChaCha20-Poly1305), split into
-  messages of at most 64 KiB. Each link has fresh keys, so recording a link and stealing keys later reveals nothing
-  about it.
-- **End to end**: the origin seals each unicast body with HPKE (RFC 9180; X25519, HKDF-SHA256, ChaCha20-Poly1305)
-  to the destination's newest prekey, binding the envelope id, both node names and the prekey; its signature covers
-  the ciphertext. A relay can neither read nor change it.
-- **Prekeys**: each node makes a new X25519 prekey every day, publishes it signed by its identity key, and deletes
-  the private half after 8 days (`<config>/prekeys/`, mode 700). A node's stolen files expose at most the last 8 days
-  of traffic sent to it; identity keys never decrypt anything.
+  messages of at most 64 KiB. The keys depend on X25519 and on ML-KEM-1024. Each link has fresh keys, so recording a
+  link and stealing keys later reveals nothing about it.
+- **End to end**: the origin seals each unicast body to the destination's newest prekey with the composite KEM
+  `id-MLKEM1024-X448-SHA3-256` (draft-ietf-lamps-pq-composite-kem-24), a SHAKE256 key and ChaCha20-Poly1305. The
+  associated data binds the envelope id, both node names and the prekey. The origin's composite signature covers the
+  ciphertext. A relay can neither read nor change it.
+- **Prekeys**: each node makes a new composite KEM prekey every day and publishes it signed by its identity key. It
+  deletes the private half after 8 days (`<config>/prekeys/`, mode 700). A node's stolen files expose at most the
+  last 8 days of traffic sent to it; identity keys never decrypt anything.
 - **Compression** happens inside the seal, per body with no shared dictionary, so one body's size says nothing about
   another's content; decompression is capped so a hostile sender cannot exhaust memory.
+- **Handshake contents**: the responder's handshake message is encrypted under X25519 only. It carries public data:
+  name, key, signature and the ML-KEM ciphertext.
+- **Invites** stay classical: SPAKE2 on Ed25519. Someone who records a join and later has a quantum computer can
+  read the two public cards it exchanged (names, keys, addresses), not any later traffic.
+
+### Migration from protocol 2
+
+Protocol 2 used ed25519, X25519 and HPKE. Protocol 3 never falls back to them. A protocol 3 node refuses a protocol 2
+handshake, envelope or prekey. Until both ends of a link run protocol 3 they do not
+link. The dialer logs a version error and retries with backoff.
+
+A node that updates keeps its seed. Its old ed25519 key signs one statement: "my key is now this composite key".
+A peer that still holds the `ed25519:` key in `config.toml` checks the statement and replaces the key, once. The
+statement comes in the handshake, or in the node's `NodeInfo` relayed by another node, which must also verify with
+the new key. A composite key is never replaced this way. Somebody who has the old seed also has the new key, so the
+statement gives no power that the seed did not.
+
+Until a peer is pinned, only its ed25519 key protects the pin. An attacker who can forge ed25519 signatures before
+both ends update could pin a key of its own. An `ed25519:` entry stays open to this until it is pinned, so update
+every node soon.
 
 ## Permissions
 
@@ -245,8 +275,8 @@ received files as for any revoked node.
 
 The listener:
 
-- In a Noise `XX` handshake the responder sends its name and key before the dialer has proven anything, so anyone who
-  can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
+- In a Noise `XXpsk3` handshake the responder sends its name and key before the dialer has proven anything, so anyone
+  who can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is
   answered to an unknown key.
 - Before any handshake: `listen.handshakes_per_minute` new connections per source address (more are closed at
   once), `listen.max_pending` unauthenticated connections in all and 4 per source, 3 s to send the first bytes and

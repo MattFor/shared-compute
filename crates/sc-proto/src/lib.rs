@@ -9,6 +9,7 @@ pub mod compress;
 pub mod crypto;
 pub mod ids;
 pub mod job;
+pub mod pq;
 pub mod sign;
 pub mod stash;
 pub mod tunnel;
@@ -23,8 +24,9 @@ pub use stash::*;
 pub use tunnel::*;
 pub use wire::*;
 
-/// Protocol version carried in `Hello`. Bump only for changes an older node cannot ignore.
-pub const PROTO: u16 = 2;
+/// Protocol version carried in `Hello`. Bump only for changes an older node cannot ignore. 3: the hybrid
+/// post-quantum v2 cryptography (DESIGN.md, Encryption).
+pub const PROTO: u16 = 3;
 
 /// Version string of this build, carried in `Hello` and `NodeInfo`.
 pub const SOFTWARE: &str = concat!("shared-compute ", env!("CARGO_PKG_VERSION"));
