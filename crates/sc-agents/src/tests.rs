@@ -529,6 +529,19 @@ fn every_agent_runs_headless() {
 	assert!(headless_argv("nope", "p").unwrap_err().contains("unknown agent"));
 }
 
+#[test]
+fn a_prompt_starting_with_a_dash_is_never_read_as_an_option() {
+	for a in ["claude", "codex"] {
+		let argv = headless_argv(a, "-rf now").unwrap();
+		assert_eq!(argv[argv.len() - 2..], ["--", "-rf now"], "{a}");
+	}
+	for a in ["copilot", "cursor", "antigravity", "vibe"] {
+		let e = headless_argv(a, "--model x").unwrap_err();
+		assert!(e.contains("starts with '-'"), "{a}: {e}");
+		assert_eq!(headless_argv(a, " --model x").unwrap().last().unwrap(), " --model x");
+	}
+}
+
 #[cfg(unix)]
 #[test]
 fn headless_agent_starts_at_home_with_the_prompt_untouched() {
@@ -556,7 +569,7 @@ fn headless_agent_starts_at_home_with_the_prompt_untouched() {
 	assert_eq!(
 		String::from_utf8_lossy(&o.stdout),
 		format!(
-			"{}\n[-p]\n[--dangerously-skip-permissions]\n[{prompt}]\n",
+			"{}\n[-p]\n[--dangerously-skip-permissions]\n[--]\n[{prompt}]\n",
 			home.path().display()
 		)
 	);

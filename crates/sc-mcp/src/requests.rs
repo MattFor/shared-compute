@@ -82,6 +82,7 @@ pub fn fetch_request(
 		argv,
 		needs: vec![FETCH_NEEDS.into()],
 		outputs: vec![glob_escape(&name)],
+		label: Some(format!("fetch {name}")),
 		return_changed: true,
 		on,
 		no_inputs: true,
@@ -181,6 +182,8 @@ mod tests {
 		assert_eq!(at("--proto"), Some("=http,https,ftp"));
 		assert_eq!(at("--proto-redir"), Some("=http,https"));
 		assert_eq!(r.argv.last().unwrap(), "https://example.com/g[1]/{a,b}");
+		// `jobs` lists the name: a URL may hold a token.
+		assert_eq!(r.label.as_deref(), Some("fetch _a_b_"));
 		// Every curl since 7.20.2 knows these flags; placement never picks an older or unversioned one.
 		let needs: Vec<Requirement> = r.needs.iter().map(|n| Requirement::parse(n).unwrap()).collect();
 		let curl = |v: Option<&str>| Capability {

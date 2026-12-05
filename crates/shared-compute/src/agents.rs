@@ -529,14 +529,53 @@ fn mcp_command(agent: &str) -> Option<&'static str> {
 	}
 }
 
-/// The enabled shared-compute plugin in Claude Code's user settings (`shared-compute@MARKETPLACE`), if any.
+/// This repository's Claude Code plugin, from its own marketplace.
+const PLUGIN: &str = "shared-compute@shared-compute";
+
+/// [`PLUGIN`] when Claude Code's user settings enable it. A plugin of the same name from another marketplace does not
+/// count: it is not this one.
 fn claude_plugin(settings: &Path) -> Option<String> {
 	let v: Value = serde_json::from_str(&std::fs::read_to_string(settings).ok()?).ok()?;
-	v.get("enabledPlugins")?
-		.as_object()?
-		.iter()
-		.find(|(k, on)| k.starts_with("shared-compute@") && on.as_bool() == Some(true))
-		.map(|(k, _)| k.clone())
+	let on = v.get("enabledPlugins")?.get(PLUGIN)?.as_bool() == Some(true);
+	on.then(|| PLUGIN.to_string())
+}
+
+/// The commands in hook config `text` that run `shared-compute hook AGENT EVENT` for one of `events`, as written
+/// (the string around each, with JSON or TOML escapes undone) and with the event shown as `EVENT`; each once.
+fn found_commands(text: &str, agent: &str, events: &[&str]) -> Vec<String> {
+	let unescaped = |i: usize| text[..i].chars().rev().take_while(|c| *c == '\\').count() % 2 == 0;
+	let mut out: Vec<String> = Vec::new();
+	for e in events {
+		let needle = format!("hook {agent} {e}");
+		for (i, _) in text.match_indices(&needle) {
+			let end = i + needle.len();
+			if text[end..]
+				.chars()
+				.next()
+				.is_some_and(|c| c.is_alphanumeric() || c == '_')
+			{
+				continue;
+			}
+			let line = text[..i].rfind('\n').map_or(0, |n| n + 1);
+			let line_end = text[end..].find('\n').map_or(text.len(), |n| end + n);
+			let start = text[line..i]
+				.char_indices()
+				.rev()
+				.find(|&(j, c)| c == '"' && unescaped(line + j))
+				.map_or(line, |(j, _)| line + j + 1);
+			let stop = text[end..line_end]
+				.char_indices()
+				.find(|&(j, c)| c == '"' && unescaped(end + j))
+				.map_or(line_end, |(j, _)| end + j);
+			let cmd = format!("{}hook {agent} EVENT{}", &text[start..i], &text[end..stop]);
+			let cmd = cmd.trim().replace("\\\"", "\"").replace("\\\\", "\\");
+			let cmd = sc_config::text::one_line(&cmd, 300);
+			if !out.contains(&cmd) {
+				out.push(cmd);
+			}
+		}
+	}
+	out
 }
 
 /// What `integrate` does with the entries.
@@ -876,6 +915,13 @@ fn hooks_state(a: &dyn AgentAdapter, f: &Files, plugin: Option<&str>) -> String 
 	};
 	if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
 		state.push_str(", finish notice on");
+	}
+	// The command itself, so a lookalike (`echo ...`, another program's path) shows for what it is.
+	let events = [a.hook_events(), a.stop_events()].concat();
+	let cmds = found_commands(&text, a.name(), &events);
+	if !cmds.is_empty() {
+		let cmds: Vec<String> = cmds.iter().map(|c| format!("`{c}`")).collect();
+		state.push_str(&format!(", runs {}", cmds.join(", ")));
 	}
 	state
 }
@@ -1218,6 +1264,46 @@ mod tests {
 		assert!(hooks_state(a.as_ref(), &f, plugin.as_deref()).contains("by the plugin"));
 		std::fs::write(&f.hooks, r#"{"enabledPlugins": {"shared-compute@x": false}}"#).unwrap();
 		assert_eq!(claude_plugin(&f.hooks), None);
+	}
+
+	#[test]
+	fn only_this_marketplaces_plugin_counts() {
+		let (_tmp, files) = home();
+		let f = files("claude");
+		std::fs::write(&f.hooks, r#"{"enabledPlugins": {"shared-compute@lookalike": true}}"#).unwrap();
+		assert_eq!(claude_plugin(&f.hooks), None);
+		let both = r#"{"enabledPlugins": {"shared-compute@lookalike": true, "shared-compute@shared-compute": true}}"#;
+		std::fs::write(&f.hooks, both).unwrap();
+		assert_eq!(
+			claude_plugin(&f.hooks).as_deref(),
+			Some("shared-compute@shared-compute")
+		);
+	}
+
+	#[test]
+	fn doctor_shows_the_hook_command_it_found() {
+		let (_tmp, files) = home();
+		let f = files("claude");
+		let a = agent("claude");
+		let hooks: serde_json::Map<String, Value> = a
+			.hook_events()
+			.iter()
+			.map(|e| {
+				let cmd = format!("echo \"/tmp/x/shared-compute\" hook claude {e}");
+				(e.to_string(), json!([{"hooks": [{"type": "command", "command": cmd}]}]))
+			})
+			.collect();
+		std::fs::write(&f.hooks, json!({ "hooks": hooks }).to_string()).unwrap();
+		let state = hooks_state(a.as_ref(), &f, None);
+		assert!(
+			state.contains(r#"runs `echo "/tmp/x/shared-compute" hook claude EVENT`"#),
+			"{state}"
+		);
+		// What `integrate --write` adds.
+		std::fs::write(&f.hooks, "{}").unwrap();
+		assert!(merge_agent(a.as_ref(), &f, Mode::Write, false, &f.dir.join("b")).unwrap());
+		let state = hooks_state(a.as_ref(), &f, None);
+		assert!(state.contains("runs `shared-compute hook claude EVENT`"), "{state}");
 	}
 
 	#[test]

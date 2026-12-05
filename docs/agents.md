@@ -38,7 +38,10 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
   with `--finish-notice`.
 - With the Claude Code plugin enabled, it writes nothing for Claude Code.
 
-`doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each.
+`doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each. The hooks
+line ends with the command each registration runs (`runs ...`), as the file has it. A registration counts when its
+command contains `shared-compute hook AGENT EVENT`, so check that the command is this program and not a lookalike
+such as `echo shared-compute hook ...`.
 
 | agent       | hooks file (`--write`)                 | MCP server                                               |
 |-------------|----------------------------------------|----------------------------------------------------------|
@@ -63,7 +66,8 @@ claude plugin install shared-compute@shared-compute
 ```
 
 Use the plugin or `integrate --write claude`, not both: Claude Code runs a hook from each, so every message would
-show twice. `doctor` warns when both are there.
+show twice. `doctor` warns when both are there. Only `shared-compute@shared-compute` counts as the plugin: a plugin
+named `shared-compute` from another marketplace is not this one, so `integrate` and `doctor` ignore it.
 
 ## Sessions
 

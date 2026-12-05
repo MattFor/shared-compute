@@ -83,26 +83,40 @@ pub fn agent_names() -> Vec<&'static str> {
 pub const AGENT_TIMEOUT_S: u64 = 1800;
 
 /// A job's command line that runs agent `name` headless on `prompt` in the home folder and prints its answer. Every
-/// tool is allowed: nobody is there to approve one. The prompt stays one argument that no shell reads. Unix only.
+/// tool is allowed: nobody is there to approve one. The prompt stays one argument that no shell reads, and no CLI
+/// reads it as an option: it follows `--` where the CLI takes the prompt as an operand, and elsewhere a prompt that
+/// starts with `-` is refused. Unix only.
 pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
-	let cli: &[&str] = match name {
-		"claude" => &["claude", "-p", "--dangerously-skip-permissions"],
-		"codex" => &[
-			"codex",
-			"exec",
-			"--skip-git-repo-check",
-			"--dangerously-bypass-approvals-and-sandbox",
-		],
-		"copilot" => &["copilot", "-s", "--allow-all", "-p"],
-		"cursor" => &["cursor-agent", "-p", "--output-format", "text", "--force", "--trust"],
-		"antigravity" | "agy" => &["agy", "--dangerously-skip-permissions", "-p"],
-		"vibe" => &["vibe", "--auto-approve", "--trust", "-p"],
+	// The bool: the prompt is an operand the CLI's parser takes after `--` (commander for claude, clap for codex).
+	let (cli, operand): (&[&str], bool) = match name {
+		"claude" => (&["claude", "-p", "--dangerously-skip-permissions"], true),
+		"codex" => (
+			&[
+				"codex",
+				"exec",
+				"--skip-git-repo-check",
+				"--dangerously-bypass-approvals-and-sandbox",
+			],
+			true,
+		),
+		"copilot" => (&["copilot", "-s", "--allow-all", "-p"], false),
+		"cursor" => (
+			&["cursor-agent", "-p", "--output-format", "text", "--force", "--trust"],
+			false,
+		),
+		"antigravity" | "agy" => (&["agy", "--dangerously-skip-permissions", "-p"], false),
+		"vibe" => (&["vibe", "--auto-approve", "--trust", "-p"], false),
 		_ => {
 			return Err(format!(
 				"unknown agent {name:?}: claude, codex, copilot, cursor, antigravity (agy) or vibe"
 			));
 		}
 	};
+	if !operand && prompt.starts_with('-') {
+		return Err(format!(
+			"the prompt starts with '-', which {name} would read as an option: begin it with a word"
+		));
+	}
 	// A job starts in an empty scratch folder; the agent works from home. A CLI installed with npm under nvm is on
 	// PATH only after nvm is loaded, which a job's shell never does by itself.
 	let script = r#"cd || exit
@@ -113,6 +127,9 @@ command -v "$1" >/dev/null || { echo "$1 is not installed on $(uname -n)" >&2; e
 exec "$@""#;
 	let mut argv: Vec<String> = ["sh", "-c", script, "sh"].map(String::from).to_vec();
 	argv.extend(cli.iter().map(|s| s.to_string()));
+	if operand {
+		argv.push("--".into());
+	}
 	argv.push(prompt.into());
 	Ok(argv)
 }

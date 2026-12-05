@@ -409,6 +409,10 @@ neighbours (removing the introducer, or its `introduce`) ends its introductions 
 A node whose `identity.key` leaked is revoked the same way, then given a new identity: delete `identity.key`, run
 `shared-compute init`, and add the new join line where it belongs.
 
+The CLI and the daemon both edit `config.toml` (the daemon on joins and key pins). Each edit holds an exclusive lock
+on `config.toml.lock` from its read to its write, and writes through a new temporary file of its own. So a
+`peer rm` or `group kick` made while the daemon writes is never lost or undone.
+
 ## MCP tools
 
 A message can talk a model into calling any MCP tool, so the server keeps three rules (`docs/agents.md`, MCP server):
@@ -430,7 +434,8 @@ A message can talk a model into calling any MCP tool, so the server keeps three 
 - `fetch_url`, like `fetch`, hands curl the URL as it is, with globbing off, so `[1-1000000]` is one request and not
   a million. It allows HTTP, HTTPS and FTP, and redirects only to HTTP or HTTPS, so a URL or a redirect cannot read
   `file://` paths on the executor or reach `scp://`, `dict://` or `gopher://`. It goes only to a node whose curl is
-  7.20.2 or newer, the first that knows these flags.
+  7.20.2 or newer, the first that knows these flags. A finished fetch job is recorded in `jobs` as `fetch NAME`,
+  not with its URL, which may hold a token.
 - `pull_path`, like `pull`, gives the far node its path in the job's environment (`SC_PULL_PATH`), never in the
   command line, so no shell or PowerShell parses it. PowerShell would end a quoted string at a Unicode quote
   (U+2018 to U+201B) as well as at `'`.

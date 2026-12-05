@@ -665,12 +665,11 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 		Ok(Err(e)) if format!("{e:#}").contains("cancelled") => "cancelled",
 		_ => "failed",
 	};
-	let full = req.shell.clone().unwrap_or_else(|| req.argv.join(" "));
 	let summary = JobSummary {
 		job: job.to_string(),
 		origin: node.me.clone(),
 		executor: placed,
-		command: full.chars().take(80).collect(),
+		command: req.listed(),
 		state: state.into(),
 		code,
 		started_ms: started,
