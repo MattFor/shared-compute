@@ -191,7 +191,10 @@ async fn a_person_at_the_node_shrinks_the_room_kills_nothing_and_group_limits_st
 	);
 	n.exec.set_reading(Reading { in_use: true, ..busy });
 	let e = n.exec.check("alpha", &s, &[]).unwrap_err();
-	assert!(e.contains("2 kept free while someone uses this machine"), "{e}");
+	assert_eq!(
+		e, "no room now: 0.5 of 8 CPUs free for jobs, a job takes 1",
+		"never says a person is here"
+	);
 	assert_eq!(n.exec.slots().room, 1, "what it advertises leaves the person out");
 	assert_eq!(in_state(n.exec.running(), "running"), 1, "the running job goes on");
 	fs::write(&stop, "").unwrap();

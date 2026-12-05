@@ -140,20 +140,14 @@ impl Room<'_> {
 			return Err(why);
 		}
 		let free = self.free_cpus(in_use);
+		// The reason goes back to the origin: it never says whether a person is here.
 		if free + 1e-9 < f64::from(ask.cpus) {
-			let mut why = format!(
+			return Err(format!(
 				"no room now: {:.1} of {} CPUs free for jobs, a job takes {}",
 				free.max(0.0),
 				self.cpus,
 				ask.cpus
-			);
-			if in_use {
-				why += &format!(
-					" ({} kept free while someone uses this machine)",
-					reserve(self.cpus, true)
-				);
-			}
-			return Err(why);
+			));
 		}
 		if let Some(m) = self.free_mem()
 			&& m < i128::from(ask.mem_mb)
@@ -419,7 +413,10 @@ mod tests {
 		let rm = room(&jobs, Some(&tight), &[], Instant::now());
 		assert!(rm.fits(ask, false).is_ok());
 		let e = rm.fits(ask, true).unwrap_err();
-		assert!(e.contains("8 kept free while someone uses this machine"), "{e}");
+		assert!(
+			e.contains("3.0 of 32 CPUs free for jobs, a job takes 4") && !e.contains("use"),
+			"{e}"
+		);
 	}
 
 	#[test]

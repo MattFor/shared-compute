@@ -417,8 +417,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   reserve of Admission out of its free CPUs (`free_cpus <= cpus - load1 - reserve`) and loses 2 points; the note
   says `in use: 8 of 32 CPUs kept free -2`. So an idle node wins a tie, an in-use node that is already busy sheds
   work first, and an in-use node with spare cores still keeps its own job (no transfer beats any). A node that
-  shares no presence (a group's nodes, a node without a presence source) counts as not in use. A load-mode node
-  (`Slots.auto`) with `room = 0` counts as full (`full now`, or `full now: would queue` with `queue_s`); otherwise
+  shares no presence (a group's nodes, a node without a presence source) counts as not in use. A `PresenceTouch`
+  heard from a node this one sends notices to counts as for notices, and can only lower the node it names. A
+  load-mode node (`Slots.auto`) with `room = 0` counts as full (`full now`, or `full now: would queue` with
+  `queue_s`); otherwise
   the note says `room for 9 more jobs` (its room, less the extra in-use reserve where it is in use, at most
   `max - busy`). Presence and `Slots.room` only ever exclude a node or lower its score; an older node's `Slots`
   reads as `auto = false` and scores as before. `--on` still decides.
@@ -486,8 +488,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   active within `presence.active_s` (the test notice routing uses): new jobs then start only inside the smaller
   room, and running jobs go on. A waiting job looks again when a job ends, when a reading arrives and every 5 s.
   With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
-  node's own reading; nothing another node sends changes what it admits. `Slots.room` leaves out the in-use
-  reserve, so what a node advertises never tells whether a person is there.
+  node's own reading, except that a `PresenceTouch` from a node it sends notices to counts towards "in use", as for
+  notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
+  names it.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no

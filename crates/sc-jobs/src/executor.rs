@@ -167,31 +167,6 @@ impl Executor {
 		self.s.room_free.notify_waiters();
 	}
 
-	/// Whether this node would start one more job of its usual size now: `Ok(n)` with room for `n` more, or why not.
-	/// Load mode measures it, keeping room for a person at the machine (DESIGN.md, Resources); slots mode counts
-	/// free slots. `jobs.min_mem_mb` and `jobs.max_load` apply in both.
-	pub fn has_room(&self) -> Result<u32, String> {
-		let s = &self.s;
-		if s.cfg.jobs.max_jobs == Some(0) {
-			return Err("this node runs no jobs".into());
-		}
-		s.limits()?;
-		if !s.load {
-			return match s.slots.available_permits() as u32 {
-				0 => Err("no free slot".into()),
-				n => Ok(n),
-			};
-		}
-		let width = s.cfg.cpus_per_job(run::ncpus());
-		s.with_room(|rm, in_use| {
-			let ask = rm.ask(width, None);
-			match rm.more(ask, in_use) {
-				0 => Err(rm.fits(ask, in_use).err().unwrap_or_else(|| "no room now".into())),
-				n => Ok(n),
-			}
-		})
-	}
-
 	/// This node's capabilities, so a `Submit` is checked against its needs too (until the first call, only the
 	/// daemon's own [`Executor::check`] checks needs).
 	pub fn set_caps(&self, caps: Vec<Capability>) {
