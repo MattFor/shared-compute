@@ -1,21 +1,23 @@
-//! Working with a team (DESIGN.md, Teams): the TCP listener, invites on the inviter's side, and `join`.
+//! Working with a team (DESIGN.md, Teams): the TCP listeners, invites on the inviter's side, `join`, and what
+//! `Groups` reports.
 //!
-//! The listener takes raw mesh links (handed to the mesh after the per-address rate limit and the cap on
-//! unauthenticated connections) and joins, told apart by [`invite::MAGIC`]. An invite is single-use: the first
-//! joiner whose code matches becomes a peer in the invite's group with that group's rights, three wrong codes
-//! close it, and so does its time running out.
+//! A listener takes raw mesh links (handed to the mesh after the per-address rate limit and the cap on
+//! unauthenticated connections) and joins, told apart by [`invite::MAGIC`]. An invite admits up to `uses` joiners,
+//! one exchange at a time: each whose code matches becomes a peer in the invite's group with that group's rights.
+//! Three failed attempts in all close it, and so does its time running out.
 
 use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::{Config, DialSpec, GroupConfig, Paths, PeerConfig, is_name};
 use sc_mesh::invite::{self, Card, Msg, WrongCode};
 use sc_proto::PublicKey;
-use std::collections::HashMap;
+use sc_proto::api::{GroupMember, GroupStatus};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 /// The rate limit's window.
@@ -34,18 +36,39 @@ const MAX_FAILURES: u32 = 3;
 const TTL_RANGE: (u64, u64) = (10, 24 * 3600);
 /// How long `join` looks for the inviter on the local network.
 const FIND_WAIT: Duration = Duration::from_secs(10);
+/// Most machines one invite admits.
+pub(crate) const MAX_USES: u32 = 32;
+/// How often a joiner waiting for its turn looks again.
+const TURN_POLL: Duration = Duration::from_millis(50);
 
-/// How an invite ended: the joiner's name, or why nobody joined.
-pub(crate) type Outcome = oneshot::Receiver<Result<String, String>>;
+/// What happens to an open invite.
+#[derive(Debug)]
+pub(crate) enum Event {
+	/// A machine joined (or joined again, which takes no use); `left` uses remain.
+	Joined {
+		/// Its node name.
+		name: String,
+		/// Uses left.
+		left: u32,
+	},
+	/// It closed with uses left, and why.
+	Closed(String),
+}
 
-/// An invite waiting for its joiner.
+/// An open invite's events, ending after its last use or with [`Event::Closed`].
+pub(crate) type Events = mpsc::Receiver<Event>;
+
+/// An invite waiting for its joiners.
 pub(crate) struct OpenInvite {
 	code: String,
 	group: String,
+	/// Machines that may still join.
+	left: u32,
 	failures: u32,
 	/// A join exchange is running: one at a time, so parallel guesses cannot outrun the failure count.
 	busy: bool,
-	done: Option<oneshot::Sender<Result<String, String>>>,
+	/// Room for one event per use and the closing one, so sending never waits.
+	events: mpsc::Sender<Event>,
 	/// Its mDNS record, withdrawn when it closes.
 	mdns: Option<String>,
 }
@@ -215,22 +238,35 @@ impl Drop for Busy<'_> {
 	}
 }
 
-/// One join on the inviter's side.
-async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
-	let mut busy = None;
-	let first = tokio::time::timeout(JOIN_HELLO, async {
-		let mut ch = invite::accept(s, |slot| {
+/// Wait until invite `slot` runs no other exchange, then take its turn and return its code. Waiting costs no
+/// attempt; the caller's time limit bounds it. Fails once the invite is closed.
+async fn turn(node: &Node, slot: u16) -> Result<String> {
+	loop {
+		{
 			let mut all = lock(&node.invites);
-			let i = all.get_mut(&slot).filter(|i| !i.busy)?;
-			i.busy = true;
-			busy = Some(Busy {
-				node,
-				slot,
-				proven: false,
-			});
-			Some(i.code.clone())
-		})
-		.await?;
+			let i = all.get_mut(&slot).with_context(|| format!("no open invite {slot}"))?;
+			if !i.busy {
+				i.busy = true;
+				return Ok(i.code.clone());
+			}
+		}
+		tokio::time::sleep(TURN_POLL).await;
+	}
+}
+
+/// One join on the inviter's side. Several joiners of one invite take turns.
+async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()> {
+	let (slot, theirs) = tokio::time::timeout(JOIN_HELLO, invite::opening(&mut s))
+		.await
+		.map_err(|_| anyhow!("no join message within {} s", JOIN_HELLO.as_secs()))??;
+	let code = turn(node, slot).await?;
+	let mut busy = Busy {
+		node,
+		slot,
+		proven: false,
+	};
+	let first = tokio::time::timeout(JOIN_HELLO, async {
+		let mut ch = invite::answer(s, slot, &theirs, &code).await?;
 		let msg = ch.recv().await;
 		anyhow::Ok((ch, msg))
 	})
@@ -242,14 +278,12 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 		Ok(Ok((_, Err(e)))) | Ok(Err(e)) => return Err(e),
 		Err(_) => bail!("no word within {} s", JOIN_HELLO.as_secs()),
 	};
-	let busy = busy.as_mut().context("no slot")?;
 	busy.proven = true;
-	let slot = busy.slot;
 	let group = lock(&node.invites)
 		.get(&slot)
 		.map(|i| i.group.clone())
 		.context("the invite closed")?;
-	let key = match check_joiner(node, &card, &group) {
+	let (key, again) = match check_joiner(node, &card, &group) {
 		Ok(k) => k,
 		Err(reason) => {
 			ch.send(&Msg::Refused { reason: reason.clone() }).await?;
@@ -259,7 +293,7 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 	let mine = Card {
 		name: node.me.clone(),
 		key: node.key.as_bytes().to_vec(),
-		tcp: node.listen.first().map(ToString::to_string),
+		tcp: node.listening().first().map(ToString::to_string),
 	};
 	ch.send(&Msg::Welcome {
 		card: mine,
@@ -270,6 +304,20 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 		Msg::Confirm => {}
 		Msg::Refused { reason } => bail!("the joiner refused: {}", reason.chars().take(200).collect::<String>()),
 		_ => bail!("unexpected message"),
+	}
+	if again {
+		// Its entry stays as the owner left it, rights included: the join proves the code, not the key.
+		joined(node, slot, &card.name, false);
+		ch.send(&Msg::Done).await?;
+		info!(peer = %card.name, group = %group, "joined again through an invite: nothing changed");
+		return Ok(());
+	}
+	if !lock(&node.invites).contains_key(&slot) {
+		ch.send(&Msg::Refused {
+			reason: "the invite closed".into(),
+		})
+		.await?;
+		bail!("the invite closed during the exchange")
 	}
 	let peer = member(
 		&node.paths,
@@ -285,10 +333,30 @@ async fn joiner_in(node: &Node, s: TcpStream, from: SocketAddr) -> Result<()> {
 		.await?;
 		return Err(e);
 	}
-	ch.send(&Msg::Done).await?;
 	info!(peer = %card.name, group = %group, "joined through an invite");
-	close(node, slot, Ok(card.name));
+	// Counted once saved, whether or not `Done` reaches the joiner.
+	joined(node, slot, &card.name, true);
+	ch.send(&Msg::Done).await?;
 	Ok(())
+}
+
+/// Count a joiner: a new machine takes a use, a repeated join none. The last use closes the invite.
+fn joined(node: &Node, slot: u16, name: &str, new: bool) {
+	let left = {
+		let mut all = lock(&node.invites);
+		let Some(i) = all.get_mut(&slot) else { return };
+		if new {
+			i.left = i.left.saturating_sub(1);
+		}
+		let _ = i.events.try_send(Event::Joined {
+			name: name.into(),
+			left: i.left,
+		});
+		i.left
+	};
+	if left == 0 {
+		close(node, slot, None);
+	}
 }
 
 /// A failed attempt: the third closes the invite.
@@ -301,7 +369,7 @@ fn fail(node: &Node, slot: u16) {
 		close(
 			node,
 			slot,
-			Err(format!(
+			Some(format!(
 				"{MAX_FAILURES} failed attempts (wrong codes or exchanges cut short): the invite is closed"
 			)),
 		);
@@ -345,15 +413,17 @@ fn clash(cfg: &Config, known: &[(String, Vec<u8>)], name: &str, key: &PublicKey,
 	})
 }
 
-/// A joiner's key, unless its name or key clashes with this node's config or a node it knows.
-fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<PublicKey, String> {
+/// A joiner's key and whether it is already a peer of `group` (a repeated join), unless its name or key clashes
+/// with this node's config or a node it knows.
+fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<(PublicKey, bool), String> {
 	let key = PublicKey::from_slice(&card.key)
 		.ok()
 		.filter(|k| !k.is_legacy())
 		.ok_or_else(|| "a malformed or protocol 2 key (update shared-compute there)".to_string())?;
-	match clash(&node.cfg(), &known(node.mesh.nodes()), &card.name, &key, group) {
+	let cfg = node.cfg();
+	match clash(&cfg, &known(node.mesh.nodes()), &card.name, &key, group) {
 		Some(why) => Err(why),
-		None => Ok(key),
+		None => Ok((key, cfg.peer(&card.name).is_some())),
 	}
 }
 
@@ -390,23 +460,30 @@ fn same_net(a: IpAddr, b: IpAddr) -> bool {
 	}
 }
 
-/// Close an invite and tell whoever waits on it.
-fn close(node: &Node, slot: u16, outcome: Result<String, String>) {
-	let Some(mut i) = lock(&node.invites).remove(&slot) else {
+/// Close an invite; with uses left, tell whoever waits on it why.
+fn close(node: &Node, slot: u16, why: Option<String>) {
+	let Some(i) = lock(&node.invites).remove(&slot) else {
 		return;
 	};
-	if let Some(done) = i.done.take() {
-		let _ = done.send(outcome);
+	if let Some(why) = why {
+		let _ = i.events.try_send(Event::Closed(why));
 	}
 	if let (Some(name), Some(d)) = (i.mdns, node.mdns()) {
 		let _ = d.unregister(&name);
 	}
 }
 
-/// Open an invite into `group` (made with the defaults when missing). Returns its slot, code and outcome.
-pub(crate) fn open(node: &Node, group: &str) -> Result<(u16, String, Outcome)> {
-	let Some(port) = node.listen.first().map(SocketAddr::port) else {
-		bail!("an invite needs a TCP listener: set `[listen] tcp` in config.toml and restart the daemon")
+/// Open an invite into `group` (made with the defaults when missing) for `uses` machines. Returns its slot, code
+/// and events.
+pub(crate) fn open(node: &Node, group: &str, uses: u32) -> Result<(u16, String, Events)> {
+	if !(1..=MAX_USES).contains(&uses) {
+		bail!("an invite admits 1 to {MAX_USES} machines, not {uses}")
+	}
+	let Some(port) = node.listening().first().map(SocketAddr::port) else {
+		bail!(
+			"this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one (on \
+			 0.0.0.0:7810 unless it names another address)"
+		)
 	};
 	if !is_name(group) {
 		bail!("group name {group:?} must be lowercase kebab-case")
@@ -436,24 +513,148 @@ pub(crate) fn open(node: &Node, group: &str) -> Result<(u16, String, Outcome)> {
 	let mdns = node
 		.mdns()
 		.and_then(|d| crate::mdns::advertise_invite(d, &node.me, slot, port));
-	let (tx, rx) = oneshot::channel();
+	let (tx, rx) = mpsc::channel(uses as usize + 8);
 	all.insert(
 		slot,
 		OpenInvite {
 			code: code.clone(),
 			group: group.into(),
+			left: uses,
 			failures: 0,
 			busy: false,
-			done: Some(tx),
+			events: tx,
 			mdns,
 		},
 	);
 	Ok((slot, code, rx))
 }
 
-/// Withdraw an invite (its client went away, or it expired).
+/// Withdraw an invite (its client went away, or it expired); nothing when it is closed already.
 pub(crate) fn withdraw(node: &Node, slot: u16, why: &str) {
-	close(node, slot, Err(why.into()));
+	close(node, slot, Some(why.into()));
+}
+
+/// Bind a TCP listener on `addr` now and keep it in `[listen] tcp` (`ApiRequest::Listen`): bound first, kept second,
+/// so the config never names an address that did not bind. Returns the bound address, or the one already bound
+/// there.
+pub(crate) async fn listen(node: &Arc<Node>, addr: &str) -> Result<SocketAddr> {
+	let want: SocketAddr = addr
+		.trim()
+		.parse()
+		.map_err(|_| anyhow!("{addr:?} is not an address like 0.0.0.0:7810 or 192.168.1.20:7810"))?;
+	let same = |a: &SocketAddr| *a == want || (want.port() == 0 && a.ip() == want.ip());
+	if let Some(a) = node.listening().into_iter().find(same) {
+		return Ok(a);
+	}
+	let l = TcpListener::bind(want)
+		.await
+		.with_context(|| format!("listening on {want}"))?;
+	let bound = l.local_addr()?;
+	// On an error the listener drops here: nothing stays open that the config does not name.
+	Config::add_listen(&node.paths, &bound.to_string())?;
+	lock(&node.listen_cfg).tcp.push(bound.to_string());
+	let first = {
+		let mut v = node.listen.write().unwrap_or_else(|e| e.into_inner());
+		v.push(bound);
+		v.len() == 1
+	};
+	info!(addr = %bound, "listening for links and joins");
+	until_shutdown(node, serve(node.clone(), l, node.gate.clone()));
+	if first && node.engines.discovery.mdns {
+		until_shutdown(node, crate::mdns::discovery(node.clone(), bound.port()));
+	}
+	Ok(bound)
+}
+
+/// Run `task` until it ends or the daemon stops.
+fn until_shutdown(node: &Node, task: impl std::future::Future<Output = ()> + Send + 'static) {
+	let mut stop = node.shutdown.subscribe();
+	tokio::spawn(async move {
+		tokio::select! {
+			() = task => {}
+			_ = stop.wait_for(|s| *s) => {}
+		}
+	});
+}
+
+/// Where a joiner can reach the listeners at `bound`: an unspecified host becomes each of this machine's addresses of
+/// its family (private IPv4 first; never loopback or link-local), with the bound port, and nothing when it has none.
+pub(crate) fn reachable_at(bound: &[SocketAddr]) -> Vec<String> {
+	let own: Vec<IpAddr> = if_addrs::get_if_addrs()
+		.map(|v| v.into_iter().map(|i| i.ip()).collect())
+		.unwrap_or_default();
+	expand(bound, &own)
+}
+
+fn expand(bound: &[SocketAddr], own: &[IpAddr]) -> Vec<String> {
+	let usable = |ip: &IpAddr| match ip {
+		IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()),
+		IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast()),
+	};
+	let mut out: Vec<String> = Vec::new();
+	for a in bound {
+		let mut ips: Vec<IpAddr> = if a.ip().is_unspecified() {
+			own.iter()
+				.filter(|ip| ip.is_ipv4() == a.is_ipv4() && usable(ip))
+				.copied()
+				.collect()
+		} else {
+			vec![a.ip()]
+		};
+		ips.sort_by_key(|ip| (!matches!(ip, IpAddr::V4(v4) if v4.is_private()), *ip));
+		for ip in ips {
+			let s = SocketAddr::new(ip, a.port()).to_string();
+			if !out.contains(&s) {
+				out.push(s);
+			}
+		}
+	}
+	out
+}
+
+/// Every group with its rights, limits, running jobs and members, as the mesh enforces them now.
+pub(crate) fn groups(node: &Node) -> Vec<GroupStatus> {
+	let cfg = node.cfg();
+	let nodes = node.mesh.nodes();
+	let linked: HashSet<String> = node.mesh.links().0.into_iter().map(|l| l.peer).collect();
+	let running = node.executor.running();
+	cfg.groups
+		.iter()
+		.map(|g| {
+			let mut members: Vec<GroupMember> = nodes
+				.iter()
+				.filter(|n| n.group.as_deref() == Some(g.name.as_str()) && n.info.name != node.me)
+				.map(|n| GroupMember {
+					name: n.info.name.clone(),
+					introduced_by: n.introduced_by.clone(),
+					online: n.online,
+					linked: linked.contains(&n.info.name),
+					hops: n.hops,
+					allow: n.allow.clone(),
+					send: n.send.clone(),
+				})
+				.collect();
+			members.sort_by(|a, b| (a.introduced_by.is_some(), &a.name).cmp(&(b.introduced_by.is_some(), &b.name)));
+			let ours: HashSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
+			let (ia, is) = g.introduced_rights(&cfg.policy);
+			GroupStatus {
+				name: g.name.clone(),
+				allow: g.allow.iter().map(ToString::to_string).collect(),
+				send: g.send.iter().map(ToString::to_string).collect(),
+				sandbox: g.sandbox,
+				share_sessions: g.share_sessions,
+				introduced_allow: ia.iter().map(ToString::to_string).collect(),
+				introduced_send: is.iter().map(ToString::to_string).collect(),
+				max_jobs: g.max_jobs,
+				cpus_per_job: g.cpus_per_job,
+				max_runtime_s: g.max_runtime_s,
+				files_max_mb: g.files_max_mb,
+				stash_max_gb: g.stash_max_gb,
+				running_jobs: running.iter().filter(|j| ours.contains(j.origin.as_str())).count() as u32,
+				members,
+			}
+		})
+		.collect()
 }
 
 /// The invite's time, clamped.
@@ -472,13 +673,16 @@ pub struct Joined {
 	pub group: String,
 	/// The inviter's name for its own group.
 	pub suggested: String,
+	/// The inviter was a peer in that group already: neither side changed anything.
+	pub again: bool,
 }
 
 /// Join an invite. A machine with no config yet is set up first (named `name`, else after its host name). The
 /// inviter is found at `at` (`host:port`) or on the local network, the code is checked by SPAKE2, and each side adds
 /// the other as a peer in a group of its own choosing, with that group's rights. Here that is `group` (an existing
 /// group only when named here), else a new group named after the inviter; a new group gets the defaults. The
-/// inviter's name for its group is only shown. The daemon is not touched: the caller reloads it.
+/// inviter's name for its group is only shown. A repeated join (each already a peer of the other's group) changes
+/// nothing on either side. The daemon is not touched: the caller reloads it.
 pub async fn join(
 	paths: &Paths,
 	code: &str,
@@ -592,11 +796,19 @@ async fn joiner_out(
 		.ok()
 		.filter(|k| !k.is_legacy())
 		.context("the inviter sent a malformed or protocol 2 key (update shared-compute there)")?;
-	// Never the inviter's choice: an existing group only when named here, so unrelated teams never merge.
+	// Never the inviter's choice: an existing group only when named here, or when the inviter is in it already with
+	// this key (a repeated join, which changes nothing), so unrelated teams never merge.
 	let group = match mine.group {
 		Some(g) => g.to_string(),
-		None if is_name(&theirs.name) => fresh_group(cfg, &theirs.name),
-		None => String::new(),
+		None => match cfg
+			.peer(&theirs.name)
+			.filter(|p| p.key == key)
+			.and_then(|p| p.group.clone())
+		{
+			Some(g) => g,
+			None if is_name(&theirs.name) => fresh_group(cfg, &theirs.name),
+			None => String::new(),
+		},
 	};
 	if let Some(reason) = clash(cfg, mine.known, &theirs.name, &key, &group) {
 		let reason = format!("the inviter: {reason}");
@@ -609,18 +821,23 @@ async fn joiner_out(
 		Msg::Refused { reason } => bail!("the inviter refused: {}", reason.chars().take(300).collect::<String>()),
 		_ => bail!("unexpected answer from the inviter"),
 	}
-	let new = GroupConfig {
-		name: group.clone(),
-		..Default::default()
-	};
-	Config::ensure_group(paths, &new)?;
-	let peer = member(paths, &group, &theirs.name, key, Some(seen.to_string()))?;
-	Config::upsert_peer(paths, &peer)?;
+	// A repeated join keeps the entry as it is, as the inviter does.
+	let again = cfg.peer(&theirs.name).is_some();
+	if !again {
+		let new = GroupConfig {
+			name: group.clone(),
+			..Default::default()
+		};
+		Config::ensure_group(paths, &new)?;
+		let peer = member(paths, &group, &theirs.name, key, Some(seen.to_string()))?;
+		Config::upsert_peer(paths, &peer)?;
+	}
 	Ok(Joined {
 		node: cfg.name.clone(),
 		peer: theirs.name,
 		group,
 		suggested: if is_name(&suggested) { suggested } else { String::new() },
+		again,
 	})
 }
 
@@ -674,6 +891,36 @@ mod tests {
 			fresh_group(&cfg, "team"),
 			"team-2",
 			"never an existing group unless named"
+		);
+	}
+
+	#[test]
+	fn join_lines_name_real_addresses() {
+		let ip = |s: &str| s.parse::<IpAddr>().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+		let sa = |s: &str| s.parse::<SocketAddr>().unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
+		let own = [
+			ip("127.0.0.1"),
+			ip("100.64.0.9"),
+			ip("192.168.1.20"),
+			ip("169.254.3.4"),
+			ip("fe80::1"),
+			ip("2001:db8::5"),
+			ip("::1"),
+		];
+		assert_eq!(
+			expand(&[sa("0.0.0.0:7810")], &own),
+			["192.168.1.20:7810", "100.64.0.9:7810"],
+			"private first, never loopback or link-local, never 0.0.0.0"
+		);
+		assert_eq!(expand(&[sa("[::]:7810")], &own), ["[2001:db8::5]:7810"]);
+		assert_eq!(
+			expand(&[sa("127.0.0.1:4000"), sa("192.168.1.20:7810")], &own),
+			["127.0.0.1:4000", "192.168.1.20:7810"],
+			"a bound host is itself"
+		);
+		assert!(
+			expand(&[sa("0.0.0.0:7810")], &[ip("127.0.0.1")]).is_empty(),
+			"never 0.0.0.0, even with nothing better"
 		);
 	}
 

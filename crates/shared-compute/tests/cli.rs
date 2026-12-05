@@ -1333,3 +1333,414 @@ fn mcp_every_tool_through_tools_call() {
 }
 
 type RunReq = sc_proto::api::RunRequest;
+
+/// A group `hack` with two peers: `b` narrowed to `message`, `c` with the group's rights.
+fn team_config() -> String {
+	let key = |n: &str| sc_proto::Identity::generate(n).public().to_string();
+	format!(
+		"[[group]]\nname = \"hack\"\n\n[[peer]]\nname = \"b\"\nkey = \"{}\"\ngroup = \"hack\"\nallow = [\"message\"]\n\n\
+		 [[peer]]\nname = \"c\"\nkey = \"{}\"\ngroup = \"hack\"\n",
+		key("b"),
+		key("c")
+	)
+}
+
+/// Group `hack` as a daemon reports it: `b` and `c`, and `d`, which `c` introduced.
+fn hack() -> sc_proto::api::GroupStatus {
+	use sc_proto::api::GroupMember;
+	let m = |name: &str, by: Option<&str>, online, hops| GroupMember {
+		name: name.into(),
+		introduced_by: by.map(String::from),
+		online,
+		linked: by.is_none() && online,
+		hops,
+		allow: vec!["message".into()],
+		send: vec![],
+	};
+	sc_proto::api::GroupStatus {
+		name: "hack".into(),
+		allow: vec!["message".into(), "introduce".into()],
+		sandbox: true,
+		introduced_allow: vec!["message".into()],
+		max_jobs: 2,
+		running_jobs: 1,
+		members: vec![
+			m("b", None, true, Some(1)),
+			m("c", None, false, None),
+			m("d", Some("c"), true, Some(2)),
+		],
+		..Default::default()
+	}
+}
+
+#[test]
+fn invite_opens_a_listener_and_reports_each_joiner() {
+	let listening = Arc::new(Mutex::new(Vec::<String>::new()));
+	let l = listening.clone();
+	let f = fake("", move |req| match req {
+		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			listen: l.lock().unwrap().clone(),
+			..Default::default()
+		})],
+		ApiRequest::Listen { addr } => {
+			l.lock().unwrap().push(addr.clone());
+			vec![ApiResponse::Ok]
+		}
+		ApiRequest::Invite { .. } => vec![
+			ApiResponse::Invited {
+				code: "7-crystal-orbit".into(),
+				listen: vec!["192.168.1.20:7810".into(), "100.64.0.9:7810".into()],
+			},
+			ApiResponse::Joined {
+				name: "b".into(),
+				left: 1,
+			},
+			ApiResponse::Joined {
+				name: "b".into(),
+				left: 1,
+			},
+			ApiResponse::Joined {
+				name: "c".into(),
+				left: 0,
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	let o = sc(f.path(), &["invite", "--listen", "--uses", "2"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
+	for want in [
+		"opened a TCP listener on 0.0.0.0:7810",
+		"remove it there and restart the daemon",
+		"for up to 2 machines, open 10m",
+		"  shared-compute join 7-crystal-orbit   (finds this node on the local network)\n",
+		"  shared-compute join 7-crystal-orbit --at 192.168.1.20:7810\n",
+		"  shared-compute join 7-crystal-orbit --at 100.64.0.9:7810\n",
+		"b joined group team (1 of 2 uses left)",
+		"b joined again: it was a peer in group team already, so no use was taken",
+		"c joined group team (0 of 2 uses left)",
+		"all 2 uses taken: the invite is closed",
+	] {
+		assert!(err.contains(want), "{want:?} in:\n{err}");
+	}
+	assert!(
+		!err.contains("0.0.0.0:7810\n") && !err.contains("--at 0.0.0.0"),
+		"{err}"
+	);
+	let seen = f.seen();
+	assert!(
+		matches!(&seen[1], ApiRequest::Listen { addr } if addr == "0.0.0.0:7810"),
+		"{seen:?}"
+	);
+	assert!(matches!(seen.last(), Some(ApiRequest::Invite { group, uses: 2, .. }) if group == "team"));
+
+	// Listening already: a bare --listen opens nothing more.
+	let o = sc(f.path(), &["invite", "--listen"], "", &[]);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	let listens = f
+		.seen()
+		.iter()
+		.filter(|r| matches!(r, ApiRequest::Listen { .. }))
+		.count();
+	assert_eq!(listens, 1);
+	assert!(!text(&o.stderr).contains("opened a TCP listener"));
+}
+
+#[test]
+fn invite_without_a_joiner_fails_and_never_binds_unasked() {
+	let f = fake("", |req| match req {
+		ApiRequest::Invite { uses: 1, .. } => vec![
+			ApiResponse::Invited {
+				code: "3-amber-delta".into(),
+				listen: vec![],
+			},
+			ApiResponse::Error {
+				message: "the invite expired".into(),
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Error {
+			message: "this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one"
+				.into(),
+		}],
+	});
+	let o = sc(f.path(), &["invite"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	let err = text(&o.stderr);
+	assert!(err.contains("shared-compute: the invite expired"), "{err}");
+	assert!(
+		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
+		"{err}"
+	);
+	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert_eq!(text(&o.stdout), "");
+	assert!(
+		text(&o.stderr).contains("`shared-compute invite --listen` opens one"),
+		"{}",
+		text(&o.stderr)
+	);
+	assert!(
+		f.seen().iter().all(|r| matches!(r, ApiRequest::Invite { .. })),
+		"{:?}",
+		f.seen()
+	);
+	let o = sc(f.path(), &["invite", "--group", "Bad Name", "--listen"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(f.seen().iter().all(|r| !matches!(r, ApiRequest::Listen { .. })));
+}
+
+#[test]
+fn group_show_and_ls_list_members_and_limits() {
+	let f = fake("", |_| vec![ApiResponse::Groups { groups: vec![hack()] }]);
+	let o = sc(f.path(), &["group", "show", "hack"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	for want in [
+		"limits",
+		"max_jobs=2",
+		"1 of its members running here",
+		"3 (2 peers, 1 introduced)",
+	] {
+		assert!(out.contains(want), "{want:?} in:\n{out}");
+	}
+	let row = |name: &str| {
+		out.lines()
+			.find(|l| l.starts_with(&format!("{name} ")))
+			.map(|l| l.split_whitespace().collect::<Vec<_>>())
+			.unwrap_or_default()
+	};
+	assert_eq!(row("b"), ["b", "-", "online", "yes", "1", "message", "-"]);
+	assert_eq!(row("d"), ["d", "c", "online", "-", "2", "message", "-"]);
+	let o = sc(f.path(), &["--json", "group", "show", "hack"], "", &[]);
+	let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+	assert_eq!(
+		(v["name"].as_str(), v["members"].as_array().map(Vec::len)),
+		(Some("hack"), Some(3))
+	);
+	assert_eq!(v["members"][2]["introduced_by"], "c");
+	let o = sc(f.path(), &["group", "show", "nope"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("no group nope"));
+	let o = sc(f.path(), &["group", "ls"], "", &[]);
+	let line: Vec<String> = text(&o.stdout)
+		.lines()
+		.find(|l| l.starts_with("hack "))
+		.unwrap()
+		.split_whitespace()
+		.map(String::from)
+		.collect();
+	assert_eq!(
+		line,
+		[
+			"hack",
+			"message,introduce",
+			"-",
+			"true",
+			"hidden",
+			"3",
+			"1",
+			"max_jobs=2",
+			"b,c"
+		]
+	);
+	assert!(f.seen().iter().all(|r| matches!(r, ApiRequest::Groups)));
+
+	// Without a daemon: the config's peers, and a note saying so.
+	let h = home(&team_config());
+	let o = sc(h.path(), &["group", "ls"], "", &[]);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	assert!(text(&o.stderr).contains("the daemon is not running"));
+	let out = text(&o.stdout);
+	let line: Vec<&str> = out
+		.lines()
+		.find(|l| l.starts_with("hack "))
+		.unwrap()
+		.split_whitespace()
+		.collect();
+	assert_eq!(
+		line,
+		["hack", "message,introduce", "-", "true", "hidden", "2", "0", "-", "b,c"]
+	);
+}
+
+#[test]
+fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Reload => vec![ApiResponse::Ok],
+		ApiRequest::Groups => vec![ApiResponse::Groups {
+			groups: vec![sc_proto::api::GroupStatus {
+				members: hack().members.into_iter().filter(|m| m.name != "c").collect(),
+				..hack()
+			}],
+		}],
+		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			invites: 1,
+			links: vec![sc_proto::api::LinkStatus {
+				peer: "c".into(),
+				..Default::default()
+			}],
+			..Default::default()
+		})],
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	let file = f.path().join("config/config.toml");
+	let o = sc(f.path(), &["group", "create", "hack"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(
+		text(&o.stderr).contains("group hack exists already"),
+		"{}",
+		text(&o.stderr)
+	);
+	let o = sc(
+		f.path(),
+		&["group", "create", "lab", "--allow", "message,jobs", "--max-jobs", "2"],
+		"",
+		&[],
+	);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("group lab created: its peers may message,jobs here"),
+		"{err}"
+	);
+	assert!(err.contains("group lab: its peers can now run jobs here"), "{err}");
+	assert!(err.contains("the daemon re-read the config"), "{err}");
+	let lab = std::fs::read_to_string(&file).unwrap();
+	assert!(lab.contains("name = \"lab\"") && lab.contains("max_jobs = 2"), "{lab}");
+
+	let o = sc(f.path(), &["group", "set", "hack"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("nothing to change"));
+	let o = sc(
+		f.path(),
+		&[
+			"group",
+			"set",
+			"hack",
+			"--allow",
+			"message,introduce,jobs",
+			"--sandbox",
+			"false",
+		],
+		"",
+		&[],
+	);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("group hack changed: its peers may message,introduce,jobs here"),
+		"{err}"
+	);
+	assert!(
+		err.contains("group hack: its peers can now run jobs here; jobs from its members now run without a sandbox"),
+		"{err}"
+	);
+	assert!(
+		err.contains("peer b keeps narrower rights: it may message here (the group: message,introduce,jobs)"),
+		"{err}"
+	);
+	assert!(!err.contains("peer c keeps"), "{err}");
+	let cfg = std::fs::read_to_string(&file).unwrap();
+	assert!(
+		cfg.contains("allow = [\"message\", \"introduce\", \"jobs\"]") && cfg.contains("sandbox = false"),
+		"{cfg}"
+	);
+
+	// Kicking c: its entry goes; the daemon still lists d, which c introduced, only until c's introductions go.
+	let o = sc(f.path(), &["group", "kick", "lab", "c"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("group kick hack c"), "{}", text(&o.stderr));
+	let o = sc(f.path(), &["group", "kick", "hack", "c"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(err.contains("c removed from group hack"), "{err}");
+	assert!(err.contains("its link is closing"), "{err}");
+	assert!(err.contains("with its code c could join again"), "{err}");
+	assert!(!std::fs::read_to_string(&file).unwrap().contains("name = \"c\""));
+	let o = sc(f.path(), &["group", "kick", "hack", "d"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("group show"), "{}", text(&o.stderr));
+}
+
+#[test]
+fn kick_says_when_another_member_still_introduces_the_peer() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Reload => vec![ApiResponse::Ok],
+		ApiRequest::Groups => {
+			let mut g = hack();
+			g.members[0].introduced_by = Some("c".into());
+			vec![ApiResponse::Groups { groups: vec![g] }]
+		}
+		_ => vec![ApiResponse::Status(Default::default())],
+	});
+	let o = sc(f.path(), &["group", "kick", "hack", "b"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(o.status.success(), "{err}");
+	assert!(
+		err.contains("b is still a member through an introduction by c: kick c too"),
+		"{err}"
+	);
+	assert!(!err.contains("could join again") && !err.contains("its link"), "{err}");
+}
+
+#[test]
+fn nodes_and_status_show_groups_listeners_and_invites() {
+	let f = fake(&team_config(), |req| match req {
+		ApiRequest::Nodes => {
+			let n = |name: &str, group: Option<&str>| sc_proto::api::NodeStatus {
+				info: sc_proto::NodeInfo {
+					name: name.into(),
+					..Default::default()
+				},
+				group: group.map(String::from),
+				online: true,
+				..Default::default()
+			};
+			vec![ApiResponse::Nodes {
+				nodes: vec![n("alpha", None), n("b", Some("hack")), n("x", None)],
+			}]
+		}
+		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			listen: vec!["127.0.0.1:7810".into()],
+			invites: 2,
+			..Default::default()
+		})],
+	});
+	let o = sc(f.path(), &["nodes"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(out.lines().next().unwrap().starts_with("NODE"), "{out}");
+	assert!(out.lines().next().unwrap().contains(" GROUP "), "{out}");
+	let row = |out: &str, n: &str| out.lines().find(|l| l.starts_with(&format!("{n} "))).map(String::from);
+	assert!(
+		row(&out, "b").unwrap().split_whitespace().nth(2) == Some("hack"),
+		"{out}"
+	);
+	assert!(row(&out, "x").is_some());
+	let o = sc(f.path(), &["nodes", "--group", "hack"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(
+		row(&out, "b").is_some() && row(&out, "x").is_none() && row(&out, "alpha").is_none(),
+		"{out}"
+	);
+	let o = sc(f.path(), &["nodes", "--group", "nope"], "", &[]);
+	assert_eq!(o.status.code(), Some(1));
+	assert!(text(&o.stderr).contains("no group nope"));
+	let o = sc(f.path(), &["status"], "", &[]);
+	let out = text(&o.stdout);
+	assert!(
+		out.lines()
+			.any(|l| l.starts_with("listen") && l.ends_with("127.0.0.1:7810")),
+		"{out}"
+	);
+	assert!(
+		out.lines().any(|l| l.starts_with("invites") && l.ends_with("2 open")),
+		"{out}"
+	);
+}

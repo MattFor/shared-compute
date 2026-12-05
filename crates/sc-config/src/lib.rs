@@ -497,6 +497,75 @@ impl Default for GroupConfig {
 	}
 }
 
+impl GroupConfig {
+	/// What the nodes its peers introduce may do here and what this node may send them: `introduced_allow` and
+	/// `introduced_send`, else `policy`'s, narrowed to `allow` and `send`.
+	pub fn introduced_rights(&self, policy: &PolicyConfig) -> (Vec<Permission>, Vec<Grant>) {
+		let allow = self.introduced_allow.as_ref().unwrap_or(&policy.introduced_allow);
+		let send = self.introduced_send.as_ref().unwrap_or(&policy.introduced_send);
+		(
+			allow.iter().filter(|p| self.allow.contains(p)).copied().collect(),
+			send.iter().filter(|g| self.send.contains(g)).copied().collect(),
+		)
+	}
+}
+
+/// A change to a `[[group]]` (`group set`): only the keys that are `Some` change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupEdit {
+	/// New `allow`.
+	pub allow: Option<Vec<Permission>>,
+	/// New `send`.
+	pub send: Option<Vec<Grant>>,
+	/// New `sandbox`.
+	pub sandbox: Option<bool>,
+	/// New `share_sessions`.
+	pub share_sessions: Option<bool>,
+	/// New `introduced_allow`; `Some(None)` unsets it (back to `policy.introduced_allow`).
+	pub introduced_allow: Option<Option<Vec<Permission>>>,
+	/// New `introduced_send`; `Some(None)` unsets it (back to `policy.introduced_send`).
+	pub introduced_send: Option<Option<Vec<Grant>>>,
+	/// New `max_jobs` (0: unset).
+	pub max_jobs: Option<u32>,
+	/// New `cpus_per_job` (0: unset).
+	pub cpus_per_job: Option<u32>,
+	/// New `max_runtime_s` (0: unset).
+	pub max_runtime_s: Option<u64>,
+	/// New `files_max_mb` (0: unset).
+	pub files_max_mb: Option<u64>,
+	/// New `stash_max_gb` (0: unset).
+	pub stash_max_gb: Option<u64>,
+}
+
+impl GroupEdit {
+	/// Whether it changes nothing.
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+
+	/// `g` with these changes.
+	pub fn apply(&self, g: &GroupConfig) -> GroupConfig {
+		let mut g = g.clone();
+		fn set<T: Clone>(to: &mut T, v: &Option<T>) {
+			if let Some(v) = v {
+				*to = v.clone();
+			}
+		}
+		set(&mut g.allow, &self.allow);
+		set(&mut g.send, &self.send);
+		set(&mut g.sandbox, &self.sandbox);
+		set(&mut g.share_sessions, &self.share_sessions);
+		set(&mut g.introduced_allow, &self.introduced_allow);
+		set(&mut g.introduced_send, &self.introduced_send);
+		set(&mut g.max_jobs, &self.max_jobs);
+		set(&mut g.cpus_per_job, &self.cpus_per_job);
+		set(&mut g.max_runtime_s, &self.max_runtime_s);
+		set(&mut g.files_max_mb, &self.files_max_mb);
+		set(&mut g.stash_max_gb, &self.stash_max_gb);
+		g
+	}
+}
+
 /// `[presence]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -874,6 +943,27 @@ impl Config {
 	/// such group.
 	pub fn remove_group(paths: &Paths, name: &str) -> Result<Option<Vec<String>>> {
 		edit::remove_group(&paths.config_file(), name)
+	}
+
+	/// Add a new `[[group]]` (`group create`), keeping the rest of the file; refuses a name the config has.
+	pub fn create_group(paths: &Paths, group: &GroupConfig) -> Result<()> {
+		edit::create_group(&paths.config_file(), group)
+	}
+
+	/// Change the keys `edit` gives in `[[group]] name` (`group set`), keeping the rest of the file. Returns the
+	/// group before and after.
+	pub fn set_group(paths: &Paths, name: &str, edit: &GroupEdit) -> Result<(GroupConfig, GroupConfig)> {
+		edit::set_group(&paths.config_file(), name, edit)
+	}
+
+	/// Remove peer `peer` of group `group` with its key (`group kick`); refuses a peer of another group or of none.
+	pub fn kick(paths: &Paths, group: &str, peer: &str) -> Result<()> {
+		edit::kick(&paths.config_file(), group, peer)
+	}
+
+	/// Add `addr` to `[listen] tcp` unless it is there, keeping the rest of the file. Returns whether it was added.
+	pub fn add_listen(paths: &Paths, addr: &str) -> Result<bool> {
+		edit::add_listen(&paths.config_file(), addr)
 	}
 }
 

@@ -76,6 +76,8 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 # LAN discovery (DESIGN.md, Discovery): pure Rust, its own thread, no async runtime.
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+# This machine's addresses for the `join --at` lines an invite prints; already in the tree through mdns-sd.
+if-addrs = "0.15"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

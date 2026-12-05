@@ -12,6 +12,7 @@ mod agents;
 mod cmds;
 mod jobs;
 mod out;
+mod team;
 
 /// Mesh of machines for coding agents: messages between sessions, jobs where the environment fits, files, notices.
 #[derive(Debug, Parser)]
@@ -37,15 +38,21 @@ enum Cmd {
 	/// Edit and inspect the peer table.
 	#[command(subcommand)]
 	Peer(PeerCmd),
-	/// Print a one-time code that lets another machine join a group here, and wait for it.
+	/// Print a code that lets other machines join a group here, and wait for them.
 	Invite {
-		/// Group the joiner goes into here (made with safe defaults when the config has none); the joiner picks
+		/// Group the joiners go into here (made with safe defaults when the config has none); each joiner picks
 		/// its own group for this node.
 		#[arg(long, default_value = "team")]
 		group: String,
 		/// How long the code works: 90s, 10m, 2h (plain numbers are seconds).
 		#[arg(long, default_value = "10m", value_parser = parse_duration)]
 		ttl: u64,
+		/// How many machines may join with it (1 to 32).
+		#[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=32))]
+		uses: u32,
+		/// Open a TCP listener first when there is none (ADDR, default 0.0.0.0:7810), and keep it in `[listen]`.
+		#[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
+		listen: Option<String>,
 	},
 	/// Join a group with a code from `invite` (sets this machine up first when it has no config).
 	Join {
@@ -65,10 +72,14 @@ enum Cmd {
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
 	Group(GroupCmd),
-	/// This node: links, peers that are down and why, jobs, outbox.
+	/// This node: links, peers that are down and why, jobs, outbox, listeners, open invites.
 	Status,
 	/// Every known node.
-	Nodes,
+	Nodes {
+		/// Only the members of this group here.
+		#[arg(long, value_name = "NAME")]
+		group: Option<String>,
+	},
 	/// What each node offers (only capabilities matching NEEDS, when given).
 	Caps {
 		/// Requirements such as gpu/nvidia or tool/python3:version>=3.12.
@@ -258,8 +269,34 @@ enum PeerCmd {
 
 #[derive(Debug, Subcommand)]
 enum GroupCmd {
-	/// Groups with their rights and peers.
+	/// Groups with their rights, limits and member count.
 	Ls,
+	/// One group: rights, limits, running jobs, and each member (who introduced it, online, linked, hops).
+	Show {
+		/// Group name.
+		name: String,
+	},
+	/// Make a group with the safe defaults (message and introduce, sandboxed jobs), changed by the options.
+	Create {
+		/// Group name (lowercase kebab-case).
+		name: String,
+		#[command(flatten)]
+		opts: team::GroupOpts,
+	},
+	/// Change the keys given, and nothing else.
+	Set {
+		/// Group name.
+		name: String,
+		#[command(flatten)]
+		opts: team::GroupOpts,
+	},
+	/// Remove one peer of the group (its key goes with its entry, and the nodes it introduced are forgotten).
+	Kick {
+		/// Group name.
+		name: String,
+		/// The peer.
+		peer: String,
+	},
 	/// Remove a group and every peer in it (their keys go with their entries).
 	Leave {
 		/// Group name.
@@ -513,6 +550,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			let (cfg, id) = sc_config::init(&paths, name.as_deref())?;
 			eprintln!("node {} (config: {})", cfg.name, paths.config_file().display());
 			println!("shared-compute peer add {} {}", cfg.name, id.public());
+			eprintln!("next: `shared-compute invite --listen` lets other machines join a team here");
 		}
 		Cmd::JoinLine => {
 			let cfg = Config::load(&paths).context("no config: run `shared-compute init` first")?;
@@ -520,7 +558,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			println!("shared-compute peer add {} {}", cfg.name, id.public());
 		}
 		Cmd::Peer(p) => return peer(&paths, p).await,
-		Cmd::Invite { group, ttl } => return invite(&paths, group, ttl).await,
+		Cmd::Invite {
+			group,
+			ttl,
+			uses,
+			listen,
+		} => return team::invite(&paths, group, ttl, uses, listen).await,
 		Cmd::Join { code, at, name, group } => {
 			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
 			let cfg = Config::load(&paths)?;
@@ -540,15 +583,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 				list(g.send.iter().map(ToString::to_string).collect()),
 				if g.sandbox { "; its jobs run sandboxed" } else { "" }
 			);
+			if j.again {
+				eprintln!("{} was a peer in that group already: nothing changed", j.peer);
+			}
 			// A new machine's daemon starts here; a running one re-reads the config.
 			match connect(&paths, true).await {
 				Ok(mut c) => expect_ok(c.request(&ApiRequest::Reload).await?)?,
 				Err(e) => eprintln!("{e:#}\nstart it with `shared-compute daemon --detach`"),
 			}
 		}
-		Cmd::Group(g) => return group(&paths, g).await,
+		Cmd::Group(g) => return team::group(&paths, g, json).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
-		Cmd::Nodes => cmds::nodes(&paths, json).await?,
+		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
 		Cmd::Where { needs } => return cmds::placement(&paths, ApiRequest::Caps { needs, group: None }, json).await,
 		Cmd::Sessions { all } => cmds::sessions(&paths, all, json).await?,
@@ -721,77 +767,6 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			let mut c = connect(paths, false).await?;
 			expect_ok(c.request(&ApiRequest::Retry { peer: name.clone() }).await?)?;
 			eprintln!("dialing {name} again");
-		}
-	}
-	Ok(0)
-}
-
-async fn invite(paths: &Paths, group: String, ttl_s: u64) -> Result<i32> {
-	let mut c = connect(paths, true).await?;
-	c.start(&ApiRequest::Invite {
-		group: group.clone(),
-		ttl_s,
-		uses: 1,
-	})
-	.await?;
-	match c.next().await? {
-		Some(ApiResponse::Invited { code, listen }) => {
-			println!("{code}");
-			eprintln!(
-				"on the machine joining group {group}: shared-compute join {code}\n(when it is not on this local \
-				 network, add --at HOST:PORT; this node listens on {})\nwaiting...",
-				listen.join(", ")
-			);
-		}
-		Some(other) => return Err(unexpected(other)),
-		None => bail!("the daemon closed the connection"),
-	}
-	match c.next().await? {
-		Some(ApiResponse::Joined { name, .. }) => {
-			eprintln!("{name} joined group {group}");
-			Ok(0)
-		}
-		Some(ApiResponse::Error { message }) => {
-			eprintln!("shared-compute: {message}");
-			Ok(1)
-		}
-		Some(other) => Err(unexpected(other)),
-		None => bail!("the daemon closed the connection"),
-	}
-}
-
-async fn group(paths: &Paths, cmd: GroupCmd) -> Result<i32> {
-	match cmd {
-		GroupCmd::Ls => {
-			let cfg = Config::load(paths)?;
-			let mut rows = vec![out::row(["GROUP", "ALLOW", "SEND", "SANDBOX", "SESSIONS", "PEERS"])];
-			let list = |v: Vec<String>| if v.is_empty() { "-".into() } else { v.join(",") };
-			for g in &cfg.groups {
-				let peers = cfg.peers.iter().filter(|p| p.group.as_ref() == Some(&g.name));
-				rows.push(vec![
-					g.name.clone(),
-					list(g.allow.iter().map(ToString::to_string).collect()),
-					list(g.send.iter().map(ToString::to_string).collect()),
-					g.sandbox.to_string(),
-					if g.share_sessions { "shared" } else { "hidden" }.into(),
-					list(peers.map(|p| p.name.clone()).collect()),
-				]);
-			}
-			out::table(&rows);
-		}
-		GroupCmd::Leave { name } => {
-			let Some(gone) = Config::remove_group(paths, &name)? else {
-				bail!("no group {name}");
-			};
-			eprintln!(
-				"group {name} removed{}",
-				if gone.is_empty() {
-					String::new()
-				} else {
-					format!(" with its peers {}", gone.join(", "))
-				}
-			);
-			reload(paths).await;
 		}
 	}
 	Ok(0)
@@ -1082,10 +1057,44 @@ mod tests {
 		assert_eq!((parse_duration("90s"), parse_duration("10m")), (Ok(90), Ok(600)));
 		assert_eq!((parse_duration("2h"), parse_duration("300")), (Ok(7200), Ok(300)));
 		assert!(parse_duration("0m").is_err() && parse_duration("soon").is_err() && parse_duration("").is_err());
-		let Cmd::Invite { group, ttl } = parse(&["invite"]).cmd else {
-			panic!()
+		let invite = |args: &[&str]| match parse(args).cmd {
+			Cmd::Invite {
+				group,
+				ttl,
+				uses,
+				listen,
+			} => (group, ttl, uses, listen),
+			_ => panic!(),
 		};
-		assert_eq!((group.as_str(), ttl), ("team", 600));
+		assert_eq!(invite(&["invite"]), ("team".into(), 600, 1, None));
+		assert_eq!(
+			invite(&["invite", "--listen", "--uses", "2"]),
+			("team".into(), 600, 2, Some(String::new()))
+		);
+		assert_eq!(
+			invite(&["invite", "--listen", "127.0.0.1:0", "--uses", "32"])
+				.3
+				.as_deref(),
+			Some("127.0.0.1:0")
+		);
+		for bad in ["0", "33", "x"] {
+			assert!(
+				Cli::try_parse_from(["shared-compute", "invite", "--uses", bad]).is_err(),
+				"{bad}"
+			);
+		}
+		assert!(matches!(
+			parse(&["nodes", "--group", "hack"]).cmd,
+			Cmd::Nodes { group: Some(g) } if g == "hack"
+		));
+		assert!(matches!(
+			parse(&["group", "kick", "hack", "b"]).cmd,
+			Cmd::Group(GroupCmd::Kick { name, peer }) if name == "hack" && peer == "b"
+		));
+		assert!(matches!(
+			parse(&["group", "set", "hack", "--max-jobs", "1"]).cmd,
+			Cmd::Group(GroupCmd::Set { name, .. }) if name == "hack"
+		));
 		let Cmd::Join { code, at, name, group } = parse(&["join", "7-crystal-orbit", "--at", "10.0.0.2:7810"]).cmd
 		else {
 			panic!()

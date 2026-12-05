@@ -20,8 +20,8 @@ pub const MAGIC: [u8; 4] = *b"SCJ1";
 const MAX_MSG: usize = 8192;
 const CONTEXT: &[u8] = b"shared-compute invite v1";
 
-/// The words a code is made of: two of them give 16 bits, plenty for a code that is single-use, short-lived and
-/// allows three wrong guesses.
+/// The words a code is made of: two of them give 16 bits, plenty for a code that is short-lived and allows three wrong
+/// guesses in all.
 pub const WORDS: [&str; 256] = [
 	"acorn", "amber", "anchor", "apple", "arrow", "aspen", "atlas", "autumn", "badge", "bamboo", "banjo", "barley",
 	"basil", "beacon", "berry", "birch", "bison", "blossom", "bloom", "bramble", "breeze", "brick", "bridge", "brook",
@@ -227,16 +227,32 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 	mut s: S,
 	code_for: impl FnOnce(u16) -> Option<String>,
 ) -> Result<Channel<S>> {
+	let (slot, theirs) = opening(&mut s).await?;
+	let code = code_for(slot).with_context(|| format!("no open invite {slot}"))?;
+	answer(s, slot, &theirs, &code).await
+}
+
+/// The inviter's side, first part: the magic and the joiner's first message. Returns the slot and the joiner's
+/// SPAKE2 message, for [`answer`] once that slot's code is known.
+pub async fn opening<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u16, Vec<u8>)> {
 	let mut magic = [0u8; 4];
 	s.read_exact(&mut magic).await?;
 	if magic != MAGIC {
 		bail!("not a join")
 	}
-	let first = read_msg(&mut s).await?;
+	let first = read_msg(s).await?;
 	let (slot, theirs) = first.split_first_chunk::<2>().context("no slot")?;
-	let slot = u16::from_be_bytes(*slot);
-	let code = code_for(slot).with_context(|| format!("no open invite {slot}"))?;
-	let (state, mine) = spake(&code);
+	Ok((u16::from_be_bytes(*slot), theirs.to_vec()))
+}
+
+/// The inviter's side, second part: answer the joiner's SPAKE2 message `theirs` for `slot` under `code`.
+pub async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+	mut s: S,
+	slot: u16,
+	theirs: &[u8],
+	code: &str,
+) -> Result<Channel<S>> {
+	let (state, mine) = spake(code);
 	write_msg(&mut s, &mine).await?;
 	let key = state.finish(theirs).map_err(|_| anyhow!("malformed join message"))?;
 	Channel::new(s, &key, slot, theirs, &mine, true)

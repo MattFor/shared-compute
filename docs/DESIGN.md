@@ -665,7 +665,14 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
   origin sent.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
-  they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way.
+  they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way,
+  and refuses a peer of another group or of none. A node it introduced stays known only while another member with
+  `introduce` lists it; `group kick` says so.
+- `group create NAME [OPTIONS]` adds a `[[group]]` with the defaults above, changed by the options, and refuses an
+  existing name. `group set NAME [OPTIONS]` changes only the keys given: `none` empties a list, `default` unsets an
+  `introduced_*` key, 0 unsets a limit. Both edit `config.toml` with `toml_edit` (comments stay) and reload the
+  daemon. `group set` says in one line what members can now do when it adds `jobs`, `store` or `tunnel`, turns the
+  sandbox off or shares sessions, and names each peer whose own `allow` or `send` stays narrower than the group's.
 
 With no `[[group]]` every node is in one scope, and nothing above changes what a node sends.
 
@@ -696,19 +703,31 @@ as `link.sock` (and no transport claim). Before the handshake: at most `handshak
 from one source address, more closed at once; at most `max_pending` (32) connections still unauthenticated, 4 per
 source (an IPv6 source is its /64), each slot freed when its handshake ends; a connection that sends no 4 bytes
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
-`SCJ1` is a join. `status` shows the bound addresses. Listeners are bound at start, and `ApiRequest::Listen { addr }`
-(`invite --listen [ADDR]`, default `0.0.0.0:7810`) binds one more at once and adds it to `[listen] tcp`; removing one
-needs a config edit and a restart.
+`SCJ1` is a join. `status` shows the bound addresses and the open invites.
+
+Listeners are bound at start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
+loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
+`[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
+The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds `0.0.0.0:7810` only
+when nothing is bound; `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a restart. A
+reload compares `[listen]` with what is bound and asks for a restart only when they differ.
 
 ### Invite and join
 
 `invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) and closes after its last joiner (`uses`, 1 by default, at most 32), its time (10 s to 24 h),
-three failed attempts in all (not per joiner), or when the `invite` command ends. A group the config lacks is made
-with the defaults above. Without a TCP listener the request fails and names `invite --listen`, which opens one first
-(see Listener): opening a port is the person's choice, never a default.
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
+group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
+`invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
+
+`Invited.listen` names the listeners as a joiner can reach them: an unspecified host becomes each address of this
+machine in that family (private IPv4 first, never loopback or link-local); with none, the list is empty. The CLI
+prints the code alone on stdout, then on stderr a bare `join CODE` line (found by mDNS on one network) and a
+`join CODE --at HOST:PORT` line per address. Each machine that joins is one `Joined { name, left }`. A use is taken
+once the inviter has saved the joiner, before `Done`, and the last use closes the invite. When it closes with uses
+left, an `Error` says why. `invite` exits 0 when at least one machine joined.
 
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
 yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
@@ -729,18 +748,25 @@ inviter -> joiner   Done | Refused { reason }
 
 - The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
   side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
-  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time, so parallel
-  guesses cannot outrun the count, and silence cannot hold it; each guess is one connection (rate-limited) at 1 in
-  65,536.
+  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
+  answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
+  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. So parallel guesses
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. A joiner that proved the
+  code and then stops talking holds the invite until its 30 s end, without a failure.
 - Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
   with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
   there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer
-  outside the invite's group or through an introduction, is refused too, and so is a key known under another name
-  (only a repeated join of a peer of that same group goes through). The joiner refuses an inviter that clashes with
-  its own peers or the nodes its running daemon knows the same way. Nothing is saved before `Confirm`.
+  outside the invite's group or through an introduction, is refused too, and so is a key known under another name.
+  The joiner refuses an inviter that clashes with its own peers or the nodes its running daemon knows the same way.
+  Nothing is saved before `Confirm`.
+- A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
+  goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
+  narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group
+  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code.
 - Each side chooses its own group: the inviter the invite's, the joiner `--group NAME`, else a new group named after
-  the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, so two
-  teams that both call themselves `team` never merge on a joiner; `Welcome.group` is shown, nothing more.
+  the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, or on a
+  repeated join (above), so two teams that both call themselves `team` never merge on a joiner; `Welcome.group` is
+  shown, nothing more.
 - Then each side adds the other as a `[[peer]]` in its group, with the group's rights from its **own** config (no
   rights cross the wire; a new group gets the defaults) and `dial = { tcp }`: the joiner the address it reached, the
   inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came from, and
