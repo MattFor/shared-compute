@@ -17,7 +17,7 @@ use sc_stash::Stash;
 use sc_store::{InboxRecord, Store};
 use sc_tunnel::Tunnels;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
@@ -430,6 +430,17 @@ impl Node {
 			});
 			tokio::time::sleep(METER_EVERY).await;
 		}
+	}
+
+	/// Nodes a person is using now, by the presence each shares (the test notices use); a node that shares none
+	/// (a group's nodes, a node without a presence source) is not in use.
+	pub fn in_use_nodes(&self) -> HashSet<String> {
+		let active_ms = self.cfg().presence.active_s.saturating_mul(1000);
+		notice::report(self)
+			.into_iter()
+			.filter(|(_, p, _)| p.active_within(active_ms))
+			.map(|(n, _, _)| n)
+			.collect()
 	}
 
 	/// Re-run every probe with the current config and desktop, then swap the prober in.

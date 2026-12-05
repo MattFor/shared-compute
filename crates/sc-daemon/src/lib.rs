@@ -284,6 +284,11 @@ async fn serve(
 	});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));
+	// Weak: the origin lives inside the node.
+	let weak = Arc::downgrade(&node);
+	node.origin.set_in_use(Arc::new(move || {
+		weak.upgrade().map(|n| n.in_use_nodes()).unwrap_or_default()
+	}));
 	node.beat().await;
 
 	let mut tasks = JoinSet::new();

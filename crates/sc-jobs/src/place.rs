@@ -1,5 +1,6 @@
 //! Placement: which node runs a job, and through which runner.
 
+use crate::admit::reserve;
 use sc_config::{CapabilityConfig, Config};
 use sc_proto::api::{Candidate, NodeStatus, RunRequest};
 use sc_proto::{CapState, Capability, PathInfo, Requirement};
@@ -8,16 +9,33 @@ use sc_proto::{CapState, Capability, PathInfo, Requirement};
 const MAX_CPUS: u32 = 256;
 /// The range a node's advertised per-CPU `weight` is clamped to.
 const WEIGHT: (f64, f64) = (0.1, 4.0);
+/// Points a node a person is using loses, so an idle machine wins a tie.
+const IN_USE: f64 = 2.0;
 
 /// Rank nodes for a job (DESIGN.md, Placement). Includes excluded nodes with `eligible = false` and the reason in
 /// `notes`, so `where` can explain itself. `self_name` is this node; it competes without transfer cost.
-/// `cached(node)` says whether that node already holds this workspace.
+/// `cached(node)` says whether that node already holds this workspace. Nobody counts as in use: see
+/// [`place_with`].
 pub fn place(
 	nodes: &[NodeStatus],
 	self_name: &str,
 	req: &RunRequest,
 	transfer_mb: f64,
 	cached: &dyn Fn(&str) -> bool,
+) -> Vec<Candidate> {
+	place_with(nodes, self_name, req, transfer_mb, cached, &|_| false)
+}
+
+/// [`place`], knowing which nodes a person is using now: `in_use(node)` from that node's presence, by
+/// `Presence::active_within` (unknown presence is not in use). Such a node keeps its in-use reserve out of its free
+/// CPUs and loses a few points, so it can only rank lower than it would otherwise.
+pub fn place_with(
+	nodes: &[NodeStatus],
+	self_name: &str,
+	req: &RunRequest,
+	transfer_mb: f64,
+	cached: &dyn Fn(&str) -> bool,
+	in_use: &dyn Fn(&str) -> bool,
 ) -> Vec<Candidate> {
 	let needs: Result<Vec<Requirement>, String> = req
 		.needs
@@ -26,7 +44,13 @@ pub fn place(
 		.collect();
 	let mut out: Vec<Candidate> = nodes
 		.iter()
-		.map(|n| score(n, self_name, req, needs.as_deref(), transfer_mb, cached))
+		.map(|n| {
+			let seen = Seen {
+				cached,
+				in_use: in_use(&n.info.name),
+			};
+			score(n, self_name, req, needs.as_deref(), transfer_mb, &seen)
+		})
 		.collect();
 	out.sort_by(|a, b| {
 		b.eligible
@@ -37,17 +61,25 @@ pub fn place(
 	out
 }
 
+/// What this node knows of a candidate beyond its own word: whether it holds the workspace, and whether a person is
+/// using it.
+struct Seen<'a> {
+	cached: &'a dyn Fn(&str) -> bool,
+	in_use: bool,
+}
+
 fn score(
 	n: &NodeStatus,
 	me: &str,
 	req: &RunRequest,
 	needs: Result<&[Requirement], &String>,
 	transfer_mb: f64,
-	cached: &dyn Fn(&str) -> bool,
+	seen: &Seen<'_>,
 ) -> Candidate {
 	let i = &n.info;
 	let l = &i.load;
 	let is_self = i.name == me;
+	let cached = seen.cached;
 	let mut c = Candidate {
 		node: i.name.clone(),
 		eligible: true,
@@ -114,14 +146,32 @@ fn score(
 	if !is_self && !i.accepts_jobs_from.iter().any(|a| a == "*" || a == me) {
 		exclude(&mut c, format!("does not accept jobs from {me}"));
 	}
-	if i.slots.max == 0 {
+	let cpus = l.cpus.min(MAX_CPUS);
+	let per_job = match i.slots.cpus_per_job {
+		0 => cpus,
+		n => n.min(cpus),
+	};
+	let s = &i.slots;
+	// A load-mode node's room leaves out what it keeps for a person; take that off where this node sees one.
+	let room = if seen.in_use {
+		let more_kept = reserve(cpus, true) - reserve(cpus, false);
+		s.room.saturating_sub(more_kept.div_ceil(per_job.max(1)))
+	} else {
+		s.room
+	};
+	if s.max == 0 {
 		exclude(&mut c, "runs no jobs".into());
-	} else if i.slots.busy >= i.slots.max {
+	} else if s.busy >= s.max || (s.auto && room == 0) {
+		let why = if s.auto { "full now" } else { "no free slot" };
 		if req.queue_s.is_some() {
-			c.notes.push("no free slot: would queue".into());
+			c.notes.push(format!("{why}: would queue"));
 		} else {
-			exclude(&mut c, "no free slot".into());
+			exclude(&mut c, why.into());
 		}
+	} else if s.auto {
+		let more = room.min(s.max - s.busy);
+		c.notes
+			.push(format!("room for {more} more job{}", if more == 1 { "" } else { "s" }));
 	}
 	if let Some(m) = req.mem_mb
 		&& l.mem_avail_mb < m
@@ -134,18 +184,17 @@ fn score(
 		exclude(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
 	}
 
-	let cpus = l.cpus.min(MAX_CPUS);
-	let per_job = match i.slots.cpus_per_job {
-		0 => cpus,
-		n => n.min(cpus),
-	};
 	// A load that is not a number counts as fully busy; a negative one as idle.
 	let load1 = if l.load1.is_finite() {
 		f64::from(l.load1).max(0.0)
 	} else {
 		f64::from(cpus)
 	};
-	let free = f64::from(per_job).min(f64::from(cpus) - load1).max(0.0);
+	let mut free = f64::from(per_job).min(f64::from(cpus) - load1).max(0.0);
+	let kept = reserve(cpus, true);
+	if seen.in_use {
+		free = free.min(f64::from(cpus) - load1 - f64::from(kept)).max(0.0);
+	}
 	let weight = if l.weight > 0.0 {
 		f64::from(l.weight).clamp(WEIGHT.0, WEIGHT.1)
 	} else {
@@ -153,6 +202,11 @@ fn score(
 	};
 	score += free * weight;
 	c.notes.push(format!("{free:.1} free cpus x {weight}"));
+	if seen.in_use {
+		score -= IN_USE;
+		c.notes
+			.push(format!("in use: {kept} of {cpus} CPUs kept free -{IN_USE}"));
+	}
 	if cached(&i.name) {
 		score += 4.0;
 		c.notes.push("workspace cached +4".into());
@@ -492,6 +546,111 @@ mod tests {
 		liar.info.load.weight = f32::NAN;
 		liar.info.slots.cpus_per_job = 8;
 		assert_eq!(place(&[liar], "me", &req(&[]), 0.0, &|_| false)[0].score, 8.0);
+	}
+
+	#[test]
+	fn a_person_at_a_node_only_lowers_it() {
+		// The desktop someone types on, and an idle laptop a 100 MB upload away (unknown path: 10 MB/s, -5).
+		let mut desk = node("desk", 32, vec![]);
+		(desk.info.slots.cpus_per_job, desk.info.load.load1) = (16, 26.0);
+		let mut lap = node("lap", 16, vec![]);
+		lap.info.slots.cpus_per_job = 8;
+		let at_desk = |n: &str| n == "desk";
+		let c = place_with(
+			&[desk.clone(), lap.clone()],
+			"desk",
+			&req(&[]),
+			100.0,
+			&|_| false,
+			&at_desk,
+		);
+		assert_eq!(c[0].node, "lap", "busy and in use: it sheds work first: {c:?}");
+		assert!(
+			get(&c, "desk")
+				.notes
+				.iter()
+				.any(|n| n == "in use: 8 of 32 CPUs kept free -2"),
+			"{c:?}"
+		);
+		desk.info.load.load1 = 4.0;
+		let c = place_with(&[desk, lap], "desk", &req(&[]), 100.0, &|_| false, &at_desk);
+		assert_eq!(
+			c[0].node, "desk",
+			"in use with spare cores: its own job stays, no sync beats any"
+		);
+
+		let twins = [node("a", 8, vec![]), node("b", 8, vec![])];
+		let c = place_with(&twins, "me", &req(&[]), 0.0, &|_| false, &|n| n == "a");
+		assert_eq!(c[0].node, "b", "an idle node wins the tie");
+		let seen = |c: Vec<Candidate>| c.into_iter().map(|c| (c.node, c.score, c.notes)).collect::<Vec<_>>();
+		assert_eq!(
+			seen(place_with(&twins, "me", &req(&[]), 0.0, &|_| false, &|_| false)),
+			seen(place(&twins, "me", &req(&[]), 0.0, &|_| false)),
+			"unknown presence is neutral"
+		);
+		let on = RunRequest {
+			on: Some("a".into()),
+			..req(&[])
+		};
+		let c = place_with(&twins, "me", &on, 0.0, &|_| false, &|n| n == "a");
+		assert_eq!(
+			c.iter()
+				.filter(|c| c.eligible)
+				.map(|c| c.node.as_str())
+				.collect::<Vec<_>>(),
+			["a"]
+		);
+	}
+
+	#[test]
+	fn a_load_mode_node_tells_its_room_and_its_claims_never_raise_its_score() {
+		let mut auto = node("auto", 16, vec![]);
+		auto.info.slots = Slots {
+			max: 16,
+			busy: 3,
+			cpus_per_job: 1,
+			auto: true,
+			room: 9,
+		};
+		let notes = |n: &NodeStatus, r: &RunRequest, in_use: bool| {
+			let c = place_with(std::slice::from_ref(n), "me", r, 0.0, &|_| false, &|_| in_use);
+			(c[0].eligible, c[0].notes.clone())
+		};
+		let has = |(_, notes): &(bool, Vec<String>), want: &str| notes.iter().any(|n| n == want);
+		assert!(has(&notes(&auto, &req(&[]), false), "room for 9 more jobs"));
+		assert!(
+			has(&notes(&auto, &req(&[]), true), "room for 7 more jobs"),
+			"in use: 2 more CPUs kept"
+		);
+		auto.info.slots.room = u32::MAX;
+		assert!(
+			has(&notes(&auto, &req(&[]), false), "room for 13 more jobs"),
+			"never past its ceiling"
+		);
+		auto.info.slots.room = 0;
+		let full = notes(&auto, &req(&[]), false);
+		assert!(!full.0 && has(&full, "full now"), "{full:?}");
+		let queued = RunRequest {
+			queue_s: Some(60),
+			..req(&[])
+		};
+		let wait = notes(&auto, &queued, false);
+		assert!(wait.0 && has(&wait, "full now: would queue"), "{wait:?}");
+
+		// Today's formula is the most any claim or presence gives: an old node's advert (no `auto`, no `room`).
+		for cpus in [0, 1, 4, 32, u32::MAX] {
+			for load1 in [0.0, 3.0, 40.0, f32::NAN, -5.0] {
+				let mut old = node("n", cpus, vec![]);
+				old.info.load.load1 = load1;
+				let today = place(std::slice::from_ref(&old), "me", &queued, 0.0, &|_| false)[0].score;
+				for (is_auto, room, in_use) in [(true, u32::MAX, false), (true, 0, true), (false, u32::MAX, true)] {
+					let mut n = old.clone();
+					(n.info.slots.auto, n.info.slots.room) = (is_auto, room);
+					let c = place_with(&[n], "me", &queued, 0.0, &|_| false, &|_| in_use);
+					assert!(c[0].score <= today, "{cpus} {load1} {is_auto} {room} {in_use}: {c:?}");
+				}
+			}
+		}
 	}
 
 	#[test]

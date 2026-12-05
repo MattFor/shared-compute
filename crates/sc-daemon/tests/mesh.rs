@@ -1631,3 +1631,67 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 		t.await.unwrap().unwrap();
 	}
 }
+
+/// What moves with load (`Load`, `Slots` and the measured room in it) rides on heartbeats: a node whose room changes
+/// every second never floods a new `NodeInfo`, even though the daemon rebuilds one with the new values.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changing_room_never_makes_a_new_node_info() {
+	use sc_proto::{Load, Slots};
+	let (a, d) = (Home::new("a"), Home::new("d"));
+	a.config(vec![d.peer(&[Permission::Message], false)])
+		.save(&a.paths)
+		.unwrap();
+	let ta = a.start().await;
+	let info = |room: u32| NodeInfo {
+		os: "linux".into(),
+		load: Load {
+			cpus: 16,
+			load1: room as f32,
+			..Default::default()
+		},
+		slots: Slots {
+			max: 16,
+			auto: true,
+			room,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	let beat = |room: u32| Heartbeat {
+		load: info(room).load,
+		slots: info(room).slots,
+		..Default::default()
+	};
+	let (info_tx, info_rx) = watch::channel(info(0));
+	let (hb_tx, hb_rx) = watch::channel(beat(0));
+	let id = Arc::new(sc_config::load_or_create_identity(&d.paths, "d").unwrap());
+	let store = Arc::new(sc_store::Store::open(&d.paths).unwrap());
+	let dc = d.config(vec![a.peer(&[Permission::Message], false)]);
+	let (dm, _drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store, info_rx, hb_rx);
+	let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
+		.await
+		.unwrap();
+	dm.attach_dialed(conn, "a".into());
+	// d's NodeInfo as a holds it: (seq, room).
+	let seen = async || match a.ask(ApiRequest::Nodes).await {
+		ApiResponse::Nodes { nodes } => nodes
+			.iter()
+			.find(|n| n.info.name == "d" && n.info.os == "linux" && n.info.links == ["a"])
+			.map(|n| (n.info.seq, n.info.slots.room)),
+		_ => None,
+	};
+	until("a to see d linked", async || seen().await.is_some()).await;
+	let (first, _) = seen().await.unwrap();
+	for room in 1..=3 {
+		info_tx.send_replace(info(room));
+		hb_tx.send_replace(beat(room));
+		until(&format!("a to hear room {room}"), async || {
+			seen().await.is_some_and(|(_, r)| r == room)
+		})
+		.await;
+	}
+	assert_eq!(seen().await.unwrap().0, first, "a new NodeInfo for a load change");
+	dm.shutdown().await;
+	assert!(matches!(a.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));
+	tokio::time::timeout(WAIT, ta).await.unwrap().unwrap().unwrap();
+}

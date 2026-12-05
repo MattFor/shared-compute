@@ -2057,8 +2057,15 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 				online: true,
 				..Default::default()
 			};
+			let mut x = n("x", None);
+			x.info.slots = sc_proto::Slots {
+				max: 16,
+				busy: 3,
+				auto: true,
+				..Default::default()
+			};
 			vec![ApiResponse::Nodes {
-				nodes: vec![n("alpha", None), n("b", Some("hack")), n("x", None)],
+				nodes: vec![n("alpha", None), n("b", Some("hack")), x],
 			}]
 		}
 		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
@@ -2076,7 +2083,11 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 		row(&out, "b").unwrap().split_whitespace().nth(2) == Some("hack"),
 		"{out}"
 	);
-	assert!(row(&out, "x").is_some());
+	assert!(
+		row(&out, "x").unwrap().contains(" 3/16 auto "),
+		"a load-mode node's ceiling: {out}"
+	);
+	assert!(row(&out, "b").unwrap().contains(" 0/0 "), "{out}");
 	let o = sc(f.path(), &["nodes", "--group", "hack"], "", &[]);
 	let out = text(&o.stdout);
 	assert!(

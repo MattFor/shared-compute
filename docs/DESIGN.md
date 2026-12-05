@@ -412,6 +412,16 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   unknown 10. A big upload over Wi-Fi or a relay thus loses to a smaller machine on cable, while a cached workspace
   hardly pays. `notes` show the path and its cost (`lan/ethernet 100 MB/s: -2.8`). The origin itself competes like
   any other node (no transfer). The best score wins; on `Rejected` the next one is tried.
+- **In use and room**: a node is in use while the presence it shares shows a person active within this node's
+  `presence.active_s` (the test notice routing uses, `Presence::active_within`). An in-use node keeps the in-use
+  reserve of Admission out of its free CPUs (`free_cpus <= cpus - load1 - reserve`) and loses 2 points; the note
+  says `in use: 8 of 32 CPUs kept free -2`. So an idle node wins a tie, an in-use node that is already busy sheds
+  work first, and an in-use node with spare cores still keeps its own job (no transfer beats any). A node that
+  shares no presence (a group's nodes, a node without a presence source) counts as not in use. A load-mode node
+  (`Slots.auto`) with `room = 0` counts as full (`full now`, or `full now: would queue` with `queue_s`); otherwise
+  the note says `room for 9 more jobs` (its room, less the extra in-use reserve where it is in use, at most
+  `max - busy`). Presence and `Slots.room` only ever exclude a node or lower its score; an older node's `Slots`
+  reads as `auto = false` and scores as before. `--on` still decides.
 - **Workspace sync**: the executor keeps `ws/<origin>/<workspace>/` between jobs, with a record of what was synced
   beside it (`ws/<origin>/<workspace>.manifest.json`, written by rename, where no job can reach it). It asks only
   for files it lacks or that changed, deletes files that left the manifest, and never touches anything the manifest
@@ -628,6 +638,7 @@ window's class, whether that is a remote-desktop client (`presence.remote_client
 person types a prompt; when the session's ssh connection comes from another node (its client address is in that
 peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits there. A
 node takes a `PresenceTouch` only from nodes it sends notices to (`send` has `notify`), since it steers where they go.
+The same test of "a person is active here" also keeps jobs off a machine in use (Jobs: Admission, In use and room).
 
 `Notify { notice, route }` picks where the notice is shown:
 Only nodes this node may send notices to (`send` has `notify`) count: another node's `can_notify`, `can_fallback`,
