@@ -137,7 +137,7 @@ long jobs, treat messages as information, send no secrets. Every tool has a `tit
 | `fetch_url`        | a download on another machine, the file brought back into `to`                     | destructive, open world |
 | `pull_path`        | a file or folder from another machine into `to`                                    | destructive, open world |
 | `stash_put`        | files moved to the machine with the most free disk                                 | destructive, open world |
-| `stash_get`        | a stashed item brought back                                                        | destructive, open world |
+| `stash_get`        | a copy of a stashed item brought back; the holder keeps it                         | destructive, open world |
 | `cancel_job`       | stop a running job                                                                 | destructive, idempotent |
 
 "Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
@@ -155,8 +155,9 @@ the daemon for its groups, so an unknown group, or a daemon from before groups, 
 going to the wrong machines.
 
 No tool can invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item
-or forward a port. A model reads text from other agents, and a message could talk it into calling such a tool. These
-decide who is trusted and what is reachable, so only the person does them, with the CLI.
+(`stash_get` has no `delete_remote`) or forward a port. A model reads text from other agents, and a message could
+talk it into calling such a tool. These decide who is trusted and what is reachable, so only the person does them,
+with the CLI.
 
 `integrate` prints the entry for each agent, and `--write` adds it where the format is documented. By hand, in
 Claude Code:

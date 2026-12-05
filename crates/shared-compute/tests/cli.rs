@@ -823,8 +823,9 @@ fn skill_prints_and_installs_the_one_source() {
 	std::fs::create_dir_all(p.join(".claude")).unwrap();
 	let o = sc(p, &["skill", "--install"], "", &AGENT_ENV);
 	let out = String::from_utf8_lossy(&o.stdout);
+	let listed = p.join(".claude").join("skills").join("shared-compute").join("SKILL.md");
 	assert!(
-		o.status.success() && out.contains(".claude/skills/shared-compute/SKILL.md") && out.contains("not there"),
+		o.status.success() && out.contains(&listed.display().to_string()) && out.contains("not there"),
 		"{out}"
 	);
 	assert!(!p.join(".claude/skills").exists(), "listing wrote nothing");
@@ -917,7 +918,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 21] = [
+const MCP_TOOLS: [&str; 20] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -938,7 +939,6 @@ const MCP_TOOLS: [&str; 21] = [
 	"stash_list",
 	"notify",
 	"whoami",
-	"job_result",
 ];
 
 #[test]
@@ -955,7 +955,6 @@ fn mcp_tools_say_what_they_do() {
 	names.sort_unstable();
 	let mut want = MCP_TOOLS.to_vec();
 	want.sort_unstable();
-	want.dedup();
 	assert_eq!(names, want);
 	let read_only = [
 		"mesh_status",
@@ -1252,6 +1251,7 @@ fn mcp_every_tool_through_tools_call() {
 	));
 	assert!(ok(call(&mut m, "stash_put", json!({"paths": [abs]}))).contains("stored as item c0ffee"));
 	assert!(ok(call(&mut m, "stash_get", json!({"id": "c0"}))).contains("back at /tmp/back"));
+	assert!(fails(call(&mut m, "stash_get", json!({"id": "c0", "delete_remote": true}))).contains("--delete-remote"));
 	let t = ok(call(
 		&mut m,
 		"run_job",
@@ -1270,7 +1270,6 @@ fn mcp_every_tool_through_tools_call() {
 	drop(call);
 	let mut want = MCP_TOOLS.to_vec();
 	want.sort_unstable();
-	want.dedup();
 	assert_eq!(called.into_iter().collect::<Vec<_>>(), want, "every tool called");
 
 	let seen = f.seen();
@@ -1308,7 +1307,7 @@ fn mcp_every_tool_through_tools_call() {
 		"two run_job, run_agent, fetch_url, pull_path, one more run_job"
 	);
 	assert!(runs[2].no_inputs && runs[2].on.as_deref() == Some("server") && !runs[2].argv.is_empty());
-	let real = |d: &Path| std::fs::canonicalize(d).unwrap().to_string_lossy().into_owned();
+	let real = |d: &Path| sc_config::os::canonical(d).unwrap().to_string_lossy().into_owned();
 	assert_eq!(
 		(runs[3].argv[0].as_str(), runs[3].outputs.clone()),
 		("curl", vec!["a.iso".to_string()])
@@ -1323,6 +1322,14 @@ fn mcp_every_tool_through_tools_call() {
 		|r| matches!(r, ApiRequest::Push { node, paths } if node == "server" && paths == std::slice::from_ref(&abs))
 	));
 	assert!(seen.iter().any(|r| matches!(r, ApiRequest::Groups)));
+	let gets: Vec<bool> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::StashGet { delete_remote, .. } => Some(*delete_remote),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(gets, [false], "no MCP call deletes a stashed item");
 }
 
 type RunReq = sc_proto::api::RunRequest;
