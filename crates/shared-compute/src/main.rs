@@ -132,6 +132,9 @@ enum Cmd {
 		/// Hard time limit.
 		#[arg(long, value_name = "SECS", default_value_t = sc_agents::AGENT_TIMEOUT_S)]
 		timeout: u64,
+		/// Print the answer of an agent on a group's node as it is, escape sequences included.
+		#[arg(long)]
+		raw: bool,
 		/// What to ask; several words are joined with spaces.
 		#[arg(required = true, trailing_var_arg = true, value_name = "PROMPT")]
 		prompt: Vec<String>,
@@ -408,6 +411,9 @@ struct RunArgs {
 	/// Only show where it would run.
 	#[arg(long)]
 	dry_run: bool,
+	/// Print the output of a job on a group's node as it is, escape sequences included.
+	#[arg(long)]
+	raw: bool,
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
@@ -616,8 +622,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			on,
 			agent,
 			timeout,
+			raw,
 			prompt,
-		} => return jobs::agent(&paths, on, &agent, timeout, &prompt.join(" ")).await,
+		} => return jobs::agent(&paths, on, &agent, timeout, &prompt.join(" "), raw).await,
 		Cmd::Fetch {
 			url,
 			on,
@@ -975,12 +982,13 @@ mod tests {
 			on,
 			agent,
 			timeout,
+			raw,
 			prompt,
 		} = parse(&["agent", "--on", "pi", "fix", "the", "--help", "text"]).cmd
 		else {
 			panic!("not agent")
 		};
-		assert_eq!((on.as_deref(), agent.as_str()), (Some("pi"), "claude"));
+		assert_eq!((on.as_deref(), agent.as_str(), raw), (Some("pi"), "claude", false));
 		assert_eq!(timeout, sc_agents::AGENT_TIMEOUT_S);
 		assert_eq!(prompt, ["fix", "the", "--help", "text"], "the prompt may hold flags");
 	}

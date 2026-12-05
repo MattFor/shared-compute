@@ -8,6 +8,7 @@ use sc_config::Paths;
 use sc_mcp::{JobOutcome, connect, human_bytes, stream};
 use sc_proto::Stream;
 use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest, StashEvent};
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -38,11 +39,18 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	if a.dry_run {
 		return crate::cmds::placement(paths, ApiRequest::Run(req), json).await;
 	}
-	run_job(paths, req).await
+	stream_job(paths, req, a.raw).await
 }
 
 /// `agent`: a no-inputs job whose answer is its output.
-pub async fn agent(paths: &Paths, on: Option<String>, agent: &str, timeout: u64, prompt: &str) -> Result<i32> {
+pub async fn agent(
+	paths: &Paths,
+	on: Option<String>,
+	agent: &str,
+	timeout: u64,
+	prompt: &str,
+	raw: bool,
+) -> Result<i32> {
 	let argv = sc_agents::headless_argv(agent, prompt).map_err(|e| anyhow!(e))?;
 	// Nothing is synced and nothing comes back; the job's folder is a fresh private one, never the home folder.
 	let folder = sc_mcp::PrivateFolder::new(paths)?;
@@ -55,7 +63,7 @@ pub async fn agent(paths: &Paths, on: Option<String>, agent: &str, timeout: u64,
 		no_inputs: true,
 		..Default::default()
 	};
-	run_job(paths, req).await
+	stream_job(paths, req, raw).await
 }
 
 /// One word holding a space is shell text; anything else runs directly.
@@ -69,10 +77,16 @@ fn split_command(mut cmd: Vec<String>) -> (Vec<String>, Option<String>) {
 
 /// Stream a job: output bytes to the matching local stream, progress to stderr; the job's exit status back.
 async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
+	stream_job(paths, req, false).await
+}
+
+/// `run_job`, with `raw` keeping escape sequences in the output of a job on a node of a group.
+async fn stream_job(paths: &Paths, req: RunRequest, raw: bool) -> Result<i32> {
 	let mut c = connect(paths, true).await?;
+	let mut shown = Shown::new(group_nodes(&mut c).await, raw);
 	let mut o = JobOutcome::default();
 	let res = stream(&mut c, &ApiRequest::Run(req), |r| {
-		show_job(&r);
+		shown.show(&r);
 		o.apply(&r);
 		true
 	})
@@ -89,51 +103,134 @@ async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
 	Ok(o.code())
 }
 
-fn show_job(r: &ApiResponse) {
-	let ev = match r {
-		ApiResponse::Job(ev) => ev,
-		ApiResponse::Kept { entry } => {
-			return out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id));
-		}
-		_ => return,
-	};
-	match ev {
-		JobEvent::Output { stream, data_b64 } => {
-			let data = base64::engine::general_purpose::STANDARD
-				.decode(data_b64)
-				.unwrap_or_default();
-			let _ = match stream {
-				Stream::Stdout => std::io::stdout()
-					.write_all(&data)
-					.and_then(|()| std::io::stdout().flush()),
-				Stream::Stderr => std::io::stderr().write_all(&data),
-			};
-		}
-		JobEvent::Placed {
-			node, score, runner, ..
-		} => {
-			let via = runner.as_ref().map(|r| format!(" via {r}")).unwrap_or_default();
-			out::note(&format!("running on {node}{via} (score {score:.1})"));
-		}
-		JobEvent::Syncing { files, bytes } => out::note(&format!("sending {files} files, {}", human_bytes(*bytes))),
-		JobEvent::Started { node, stage } => {
-			if let Some(s) = stage {
-				out::note(&format!("{s} on {node}"));
-			}
-		}
-		JobEvent::Queued { ahead } => out::note(&format!("queued, {ahead} ahead")),
-		JobEvent::Exited { code, signal, ms } => {
-			let how = code.map_or_else(
-				|| format!("killed by signal {}", signal.unwrap_or(0)),
-				|c| format!("exit {c}"),
-			);
-			out::note(&format!("{how} after {:.1} s", *ms as f64 / 1000.0));
-		}
-		JobEvent::Artefact { path, size } => out::note(&format!("back: {path} ({})", human_bytes(*size))),
-		JobEvent::Skipped { path, reason } => out::note(&format!("not brought back: {path} ({reason})")),
-		JobEvent::Kept { entry } => out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id)),
-		JobEvent::Failed { .. } => {}
+/// The nodes this node puts in a group, as the daemon reports them; `None` when it did not say.
+async fn group_nodes(c: &mut sc_client::Client) -> Option<HashSet<String>> {
+	match c.request(&ApiRequest::Nodes).await {
+		Ok(ApiResponse::Nodes { nodes }) => Some(
+			nodes
+				.into_iter()
+				.filter(|n| n.group.is_some())
+				.map(|n| n.info.name)
+				.collect(),
+		),
+		_ => None,
 	}
+}
+
+/// What a running job shows. The output of a job on a node of a group (or on any node, when the daemon did not say
+/// which are) loses escape sequences and other hidden characters, unless `raw`; a job on the person's own nodes
+/// prints as it is, as over ssh. Paths and stage names from the executor are always cleaned.
+struct Shown {
+	groups: Option<HashSet<String>>,
+	raw: bool,
+	filter: bool,
+	/// The start of a character a chunk of each stream cut in two (stdout, stderr).
+	carry: [Vec<u8>; 2],
+}
+
+impl Shown {
+	fn new(groups: Option<HashSet<String>>, raw: bool) -> Self {
+		Self {
+			filter: !raw,
+			groups,
+			raw,
+			carry: [Vec::new(), Vec::new()],
+		}
+	}
+
+	fn show(&mut self, r: &ApiResponse) {
+		let ev = match r {
+			ApiResponse::Job(ev) => ev,
+			ApiResponse::Kept { entry } => {
+				return out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id));
+			}
+			_ => return,
+		};
+		match ev {
+			JobEvent::Output { stream, data_b64 } => {
+				let data = base64::engine::general_purpose::STANDARD
+					.decode(data_b64)
+					.unwrap_or_default();
+				let i = usize::from(*stream == Stream::Stderr);
+				let data = if self.filter {
+					plain_output(&mut self.carry[i], &data)
+				} else {
+					data
+				};
+				let _ = match stream {
+					Stream::Stdout => std::io::stdout()
+						.write_all(&data)
+						.and_then(|()| std::io::stdout().flush()),
+					Stream::Stderr => std::io::stderr().write_all(&data),
+				};
+			}
+			JobEvent::Placed {
+				node, score, runner, ..
+			} => {
+				self.filter = !self.raw && self.groups.as_ref().is_none_or(|g| g.contains(node));
+				let via = runner.as_ref().map(|r| format!(" via {r}")).unwrap_or_default();
+				out::note(&format!("running on {node}{via} (score {score:.1})"));
+			}
+			JobEvent::Syncing { files, bytes } => {
+				out::note(&format!("sending {files} files, {}", human_bytes(*bytes)));
+			}
+			JobEvent::Started { node, stage } => {
+				if let Some(s) = stage {
+					out::note(&format!("{} on {node}", sc_config::text::one_line(s, 100)));
+				}
+			}
+			JobEvent::Queued { ahead } => out::note(&format!("queued, {ahead} ahead")),
+			JobEvent::Exited { code, signal, ms } => {
+				let how = code.map_or_else(
+					|| format!("killed by signal {}", signal.unwrap_or(0)),
+					|c| format!("exit {c}"),
+				);
+				out::note(&format!("{how} after {:.1} s", *ms as f64 / 1000.0));
+			}
+			JobEvent::Artefact { path, size } => {
+				out::note(&format!("back: {} ({})", path.escape_debug(), human_bytes(*size)));
+			}
+			JobEvent::Skipped { path, reason } => {
+				out::note(&format!(
+					"not brought back: {} ({})",
+					path.escape_debug(),
+					out::cell(reason)
+				));
+			}
+			JobEvent::Kept { entry } => {
+				out::note(&format!("results kept on {} as stash item {}", entry.holder, entry.id));
+			}
+			JobEvent::Failed { .. } => {}
+		}
+	}
+}
+
+/// `data` without escape sequences or other hidden characters (newline, tab and carriage return stay). A character
+/// cut at the end of `data` waits in `carry` for the next chunk.
+fn plain_output(carry: &mut Vec<u8>, data: &[u8]) -> Vec<u8> {
+	carry.extend_from_slice(data);
+	let cut = carry.len() - incomplete_tail(carry);
+	let rest = carry.split_off(cut);
+	let text: String = String::from_utf8_lossy(carry)
+		.chars()
+		.filter(|&c| matches!(c, '\n' | '\t' | '\r') || !sc_config::text::is_hidden(c))
+		.collect();
+	*carry = rest;
+	text.into_bytes()
+}
+
+/// How many bytes at the end of `b` start a UTF-8 character that is not complete yet (0 to 3).
+fn incomplete_tail(b: &[u8]) -> usize {
+	let Some(lead) = (1..=b.len().min(3)).find(|&n| b[b.len() - n] & 0xc0 != 0x80) else {
+		return 0;
+	};
+	let width = match b[b.len() - lead] {
+		0xc0..=0xdf => 2,
+		0xe0..=0xef => 3,
+		0xf0..=0xf7 => 4,
+		_ => 1,
+	};
+	if lead < width { lead } else { 0 }
 }
 
 pub async fn fetch(
@@ -318,6 +415,40 @@ pub async fn forward(paths: &Paths, node: String, target: String, listen: Option
 mod tests {
 	use super::*;
 	use sc_mcp::{fetch_name, glob_escape, sh_quote};
+
+	#[test]
+	fn output_from_a_group_node_loses_its_escapes() {
+		let mut carry = Vec::new();
+		let ą = "ą".as_bytes();
+		let mut got = plain_output(&mut carry, b"\x1b]52;c;eA==\x07ok\r\n\xc2\x9b2J\t");
+		got.extend(plain_output(&mut carry, &[b'x', ą[0]]));
+		assert_eq!(carry, [ą[0]], "half a character waits");
+		got.extend(plain_output(&mut carry, &[ą[1], b'\n']));
+		assert_eq!(String::from_utf8(got).unwrap(), "]52;c;eA==ok\r\n2J\txą\n");
+		assert_eq!(incomplete_tail("€".as_bytes()), 0);
+		assert_eq!(incomplete_tail(&"€".as_bytes()[..2]), 2);
+		assert_eq!(incomplete_tail(b"abc"), 0);
+		let placed = |node: &str| {
+			ApiResponse::Job(JobEvent::Placed {
+				job: sc_proto::JobId([1; 16]),
+				node: node.into(),
+				score: 1.0,
+				runner: None,
+			})
+		};
+		let groups = Some(HashSet::from(["guest".to_string()]));
+		let mut s = Shown::new(groups.clone(), false);
+		s.show(&placed("laptop"));
+		assert!(!s.filter, "the person's own node prints as it is");
+		s.show(&placed("guest"));
+		assert!(s.filter, "a group's node is filtered");
+		let mut s = Shown::new(groups, true);
+		s.show(&placed("guest"));
+		assert!(!s.filter, "--raw turns it off");
+		let mut s = Shown::new(None, false);
+		s.show(&placed("laptop"));
+		assert!(s.filter, "when the daemon did not say, every node is filtered");
+	}
 
 	#[test]
 	fn commands_split() {
