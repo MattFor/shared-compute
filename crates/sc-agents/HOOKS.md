@@ -90,7 +90,10 @@ looked for in the last two non-empty lines of the pane.
   `startedAt` (ms).
 - Hook config: `~/.claude/settings.json`, `"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command":
   "..."}]}]}`. Tool events take a `matcher`.
-- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event.
+- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event. A hook that fires
+  inside a subagent also gets `agent_id` and `agent_type`, with the parent's `session_id` (the 2.1.346 binary's
+  schema text). Measured by the wake agent on 2.1.346: two subagents each got the pressure hint from their first
+  `PostToolUse`, in their own transcript, after the main thread had it from `SessionStart`.
 - Output: `hookSpecificOutput.additionalContext` reaches the model on `SessionStart`, `UserPromptSubmit` and
   `PostToolUse`.
 - How verified: checked end to end on a live install.
@@ -108,7 +111,8 @@ looked for in the last two non-empty lines of the pane.
 - Events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact`,
   `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, `SessionEnd`.
 - Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, `model`, `permission_mode`, plus `source`
-  (`SessionStart`) or `prompt` and `turn_id` (`UserPromptSubmit`).
+  (`SessionStart`) or `prompt` and `turn_id` (`UserPromptSubmit`). The 0.177.1 schemas also have `agent_id` and
+  `agent_type` (read in `post-tool-use.command.input`; not seen live).
 - Output: `hookSpecificOutput` with `hookEventName` and `additionalContext` on `SessionStart`,
   `UserPromptSubmit` and `PostToolUse` (also `PreToolUse` and `SubagentStart`). The schemas have
   `additionalProperties: false`, so print nothing else inside `hookSpecificOutput`.
@@ -132,7 +136,8 @@ looked for in the last two non-empty lines of the pane.
   `postToolUseFailure`, `agentStop`, `subagentStart`, `permissionRequest`, `notification`, ... Claude Code's
   PascalCase names also work, but those hooks get Claude Code's snake_case field names.
 - Input (camelCase events): `sessionId`, `timestamp`, `cwd`, plus fields for each event (`prompt`, `toolName`,
-  `toolArgs`).
+  `toolArgs`). The 1.0.125 SDK's `BaseHookInput` adds `agentId` for a subagent, and child tool hooks carry the
+  child's own `sessionId` (read in `types.d.ts`; whether command hooks get the same fields is not seen live).
 - Output: a top-level `additionalContext`, injected on `sessionStart`, `userPromptSubmitted`, `postToolUse` and
   `preToolUse`.
 - How verified: `copilot help hooks`, the SDK's `types.d.ts` (`SessionStartHookOutput`,
