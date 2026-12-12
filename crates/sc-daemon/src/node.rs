@@ -784,7 +784,7 @@ impl Node {
 	}
 
 	/// Whether `node` is in a group that does not see this node's sessions (no `share_sessions`).
-	fn hides_sessions(&self, node: &str) -> bool {
+	pub(crate) fn hides_sessions(&self, node: &str) -> bool {
 		self.mesh
 			.group_of(node)
 			.is_some_and(|g| self.cfg().group(&g).is_none_or(|g| !g.share_sessions))

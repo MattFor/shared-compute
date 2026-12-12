@@ -724,6 +724,8 @@ takes its introducer's scope. Scopes partition everything a node passes on:
 - Its own `NodeInfo` and `Heartbeat` are signed once per scope and each sent only to links of that scope: `links`,
   `peers`, `accepts_jobs_from` and `stash_from` name only nodes of that scope, and a group gets no `sessions`
   (unless `share_sessions`) and no `presence`.
+- A chat to a member of a group without `share_sessions` has no `from_session`. A chat broadcast goes to such a
+  group as a second envelope with the same id and the chat without `from_session`.
 - Gossip and broadcasts are relayed only to links of the origin's scope, and an envelope is taken from a link only
   when its origin is in the link's scope: a group peer cannot pass on traffic of nodes outside its group, and the
   owner's mesh never hears a group through another of its machines that is in it too. Unicasts are relayed only

@@ -1314,6 +1314,37 @@ impl Mesh {
 		Ok(id)
 	}
 
+	/// Broadcast `body` to this node's own mesh and to groups that share sessions, and `bare` (the same message
+	/// without this node's session details) to groups that do not, under one id.
+	pub async fn broadcast_split(&self, kind: u16, body: Vec<u8>, bare: Vec<u8>) -> Result<MsgId> {
+		if !broadcast_kind(kind) {
+			bail!("kind {kind} is never broadcast")
+		}
+		let id = MsgId::random();
+		let seal = |b| {
+			let env = self.inner.identity.reseal(id, Dest::Broadcast, kind, b)?;
+			encode(&Frame::Envelope(env))
+		};
+		let (body, bare) = (seal(body)?, seal(bare)?);
+		let qs: Vec<(Arc<Queue>, bool)> = {
+			let st = self.st();
+			st.links
+				.values()
+				.map(|l| {
+					let scope = st.scope_of(&l.peer);
+					let hides = scope.is_some_and(|g| st.cfg.group(g).is_none_or(|g| !g.share_sessions));
+					(l.queue.clone(), hides)
+				})
+				.collect()
+		};
+		for (q, hides) in qs {
+			let _ = q
+				.push(if hides { bare.clone() } else { body.clone() }, class_of(kind))
+				.await;
+		}
+		Ok(id)
+	}
+
 	/// The sealed, signed envelope for `to` (as queued) and the queue of its first `hop` (the shortest path's when
 	/// that one is gone). Compression follows `mesh.compression` and [`plan_rate`]. With custody record `rec`, only
 	/// while `to` still [holds](State::holds) it.

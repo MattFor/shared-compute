@@ -284,7 +284,8 @@ What a group peer can never learn or do through this node:
   group, and this node's presence touches (which say where its person sits) stay in the owner's mesh.
 - Find this node's sessions through its chats: without `share_sessions`, each chat it sends here gets one
   `Delivered` receipt for the node as a whole, sent on arrival whether or not the chat's target matched a session
-  and whether or not `[limits]` let it be kept, and no per-session or `Read` receipts.
+  and whether or not `[limits]` let it be kept, and no per-session or `Read` receipts. A chat this node sends to a
+  member carries no `from_session`, and a broadcast reaches the group as a copy without it, under the same id.
 - Inject traffic from outside its group: an envelope is taken from a link only when its origin is in that link's
   scope, so a group peer cannot pass on (or replay) what it got elsewhere, and the owner's machines never hear the
   group through a machine that is in it too.

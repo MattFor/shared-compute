@@ -1618,10 +1618,11 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 	})
 	.await;
 
+	// F12: team does not share sessions, so its members never see which session sent a chat.
 	let to_group = |group: &str, target: ChatTarget| ApiRequest::Send {
 		target,
 		text: "hello team".into(),
-		from_session: None,
+		from_session: Some(addr("a", "s-a")),
 		reply_to: None,
 		attachments: vec![],
 		group: Some(group.into()),
@@ -1645,6 +1646,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 			(messages[0].from_node.as_str(), messages[0].text.as_str()),
 			("a", "hello team")
 		);
+		assert_eq!(messages[0].from_session, None, "{}", h.name);
 		ids.push(messages[0].id);
 	}
 	assert!(ids.contains(&id), "the answer is one of the ids");
@@ -1738,6 +1740,33 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		matches!(&events[..], [ApiResponse::Error { message }] if message.contains("d is not in group team")),
 		"{events:?}"
 	);
+
+	// A broadcast: a's own peer d sees the sending session, the members do not.
+	let r = a
+		.ask(ApiRequest::Send {
+			target: ChatTarget::default(),
+			text: "hello all".into(),
+			from_session: Some(addr("a", "s-a")),
+			reply_to: None,
+			attachments: vec![],
+			group: None,
+		})
+		.await;
+	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
+	for (h, want) in [(&d, Some(addr("a", "s-a"))), (&b, None), (&c, None)] {
+		let got = h
+			.ask(ApiRequest::Inbox {
+				session: Some(addr(h.name, "s-1")),
+				ack: true,
+				wait_s: Some(20),
+			})
+			.await;
+		let ApiResponse::Messages { messages } = got else {
+			panic!("{got:?}")
+		};
+		let m = messages.iter().find(|m| m.text == "hello all").unwrap();
+		assert_eq!(m.from_session, want, "{}", h.name);
+	}
 
 	for h in [&a, &b, &c, &d, &x] {
 		h.ask(ApiRequest::Shutdown).await;
