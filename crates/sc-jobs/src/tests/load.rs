@@ -209,3 +209,122 @@ async fn max_jobs_zero_runs_nothing_in_load_mode() {
 	assert_eq!(e, "this node runs no jobs");
 	assert_eq!(n.exec.slots().max, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_node_still_runs_a_job_only_its_runner_runs_one_at_a_time() {
+	let mut beta = load_cfg("beta", None);
+	beta.capabilities.push(sc_config::CapabilityConfig {
+		id: "env/fake".into(),
+		runner: Some(sc_config::RunnerConfig {
+			run: "cd {workdir}/{cwd} && sh -c {cmd_sh}".into(),
+			..Default::default()
+		}),
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	n.exec.set_reading(Reading {
+		busy: Some(3.9),
+		..idle(4)
+	});
+	let (r, _) = n.run(n.req("echo refused")).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("no room now"));
+	let stop = n.home.path().join("stop");
+	let first = n.start(RunRequest {
+		needs: vec!["env/fake".into()],
+		..blocking(&n, &stop)
+	});
+	eventually("the runner's job to run on a full node", || {
+		in_state(n.exec.running(), "running") == 1
+	})
+	.await;
+	// The runner's one slot is taken: the next waits for it, whatever the room.
+	let second = n.start(RunRequest {
+		needs: vec!["env/fake".into()],
+		..blocking(&n, &stop)
+	});
+	eventually("the second to be admitted", || n.exec.running().len() == 2).await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(in_state(n.exec.running(), "running"), 1, "{:?}", n.exec.running());
+	fs::write(&stop, "").unwrap();
+	for (h, _rx) in [first, second] {
+		h.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_switches_admission() {
+	let mut beta = cfg("beta", 0);
+	beta.jobs.max_jobs = None;
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	n.exec.set_reading(idle(4));
+	assert!(!n.exec.slots().auto);
+	let stop = n.home.path().join("stop");
+	// Slots mode: two jobs at once (unset max_jobs), the third refused.
+	let held: Vec<_> = (0..2).map(|_| n.start(blocking(&n, &stop))).collect();
+	eventually("two jobs to run", || in_state(n.exec.running(), "running") == 2).await;
+	let (r, _) = n.run(n.req("echo refused")).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("no free slot"));
+	n.exec.set_admit(Admit::Load);
+	assert!(n.exec.slots().auto);
+	let (r, evs) = n.run(n.req("echo by room")).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "by room\n");
+	n.exec.set_admit(Admit::Slots);
+	assert!(!n.exec.slots().auto);
+	fs::write(&stop, "").unwrap();
+	for (h, _rx) in held {
+		h.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_jobs_take_room_in_arrival_order() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let _clock = fake_clock(&n);
+	// 2976 MB free for jobs (1024 kept): one 1024 MB job leaves too little for 2500.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (stop1, stop2, stop3) = (
+		n.home.path().join("stop1"),
+		n.home.path().join("stop2"),
+		n.home.path().join("stop3"),
+	);
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("the first narrow job to run", || {
+		in_state(n.exec.running(), "running") == 1
+	})
+	.await;
+	let wide = n.start(RunRequest {
+		queue_s: Some(30),
+		mem_mb: Some(2_500),
+		..blocking(&n, &stop2)
+	});
+	eventually("the wide job to wait", || in_state(n.exec.running(), "queued") == 1).await;
+	// It would fit now, but the wide job came first.
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..blocking(&n, &stop3)
+	});
+	eventually("the second narrow job to wait too", || {
+		in_state(n.exec.running(), "queued") == 2
+	})
+	.await;
+	let (r, _) = n.run(n.req("echo refused")).await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("wait before it"), "{e}");
+	fs::write(&stop1, "").unwrap();
+	narrow1.0.await.unwrap().unwrap();
+	eventually("the wide job to run first", || {
+		in_state(n.exec.running(), "running") == 1 && in_state(n.exec.running(), "queued") == 1
+	})
+	.await;
+	fs::write(&stop2, "").unwrap();
+	wide.0.await.unwrap().unwrap();
+	fs::write(&stop3, "").unwrap();
+	narrow2.0.await.unwrap().unwrap();
+}

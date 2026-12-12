@@ -558,10 +558,23 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   reserve (the lowest-numbered CPUs); sets may overlap. A node is **in use** while its own presence shows a person
   active within `presence.active_s` (the test notice routing uses): new jobs then start only inside the smaller
   room, and running jobs go on. A waiting job looks again when a job ends, when a reading arrives and every 5 s.
+  Room goes to waiting jobs in arrival order: a job takes it only when no job waits before it, and one that arrives
+  while others wait is refused or queues behind them. A wide job at the head holds back narrower ones until it fits
+  or its `queue_s` ends, so it is never passed for ever. (Slots mode keeps arrival order through its semaphore.)
   With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
   node's own reading, except that a `PresenceTouch` from a node it sends notices to counts towards "in use", as for
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
   names it.
+
+  A job that runs on a **device of its own** here is admitted by that device, not by the CPU room: the runner it
+  goes through (`best_runner`, a VM or a container), else a `gpu/...` capability it needs. It takes the device's one
+  slot (a named lock, as for an `exclusive` capability), so one such job runs on each device at a time, and is
+  charged no CPUs. The ceiling, `jobs.max_load` and the memory floor (with its own `mem_mb`) still bind it, and it
+  waits in no queue. Placement shows such a node as eligible with `DEVICE takes it by its own slot` even while it
+  is `full now`.
+
+  A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
+  waiting keeps the mode it began in, and the new mode's ceiling does not count it.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no

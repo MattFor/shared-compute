@@ -839,7 +839,7 @@ impl Node {
 	}
 
 	/// Re-read the config: the mesh (peers, policy), probes, presence and what `NodeInfo` advertises follow it.
-	/// Jobs, stash and tunnels keep the config they started with until the daemon restarts.
+	/// Jobs (but `jobs.admit`), stash and tunnels keep the config they started with until the daemon restarts.
 	pub fn reload(&self) -> Result<()> {
 		let cfg = Config::load(&self.paths)?;
 		if cfg.name != self.me {
@@ -850,8 +850,14 @@ impl Node {
 			)
 		}
 		let e = &self.engines;
+		// `jobs.admit` switches here; the rest of `[jobs]` is the executor's startup config.
+		self.executor.set_admit(cfg.jobs.admit);
+		let jobs = sc_config::JobsConfig {
+			admit: e.jobs.admit,
+			..cfg.jobs.clone()
+		};
 		let stale: Vec<&str> = [
-			("[jobs]", cfg.jobs != e.jobs),
+			("[jobs]", jobs != e.jobs),
 			("[stash]", cfg.stash != e.stash),
 			("[tunnel]", cfg.tunnel != e.tunnel),
 			("[files]", cfg.files != e.files),

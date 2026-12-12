@@ -240,6 +240,11 @@ scope, never the asker's own, and with silence otherwise; past the budget, a req
 asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and keeps at most one
 held-aside `NodeInfo` for each node.
 
+In load mode a job that names a runner or a GPU of this node skips the CPU room: a peer allowed `jobs` can use that
+to start a CPU-heavy job on a full node. It gets one such job per device at a time, within `jobs.max_jobs`,
+`jobs.max_load` and the memory floor, pinned to `cpus_per_job` CPUs, and a group's own `max_jobs` still applies. A
+node that must not take such jobs while busy sets `jobs.max_load`.
+
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
 every string. It keeps at most 64 sessions, each with an agent name of at most 64 bytes and an id of at most 256

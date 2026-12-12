@@ -130,15 +130,34 @@ impl Room<'_> {
 		(max > 0.0 && (l.is_nan() || l > max)).then(|| format!("load {l:.2} here is above jobs.max_load = {max}"))
 	}
 
-	/// Whether one more job charged `ask` fits now (keeping the larger reserve when `in_use`), or why not.
-	pub fn fits(&self, ask: Ask, in_use: bool) -> Result<(), String> {
+	/// Whether one more job on a device of its own (a runner, a GPU) fits now: the measured CPUs are not what it
+	/// uses, but the job ceiling, `jobs.max_load` and the memory floor (with `mem_mb` it asks) still bind it.
+	pub fn fits_device(&self, mem_mb: u64) -> Result<(), String> {
+		self.fits_limits()?;
+		self.fits_mem(mem_mb)
+	}
+
+	fn fits_limits(&self) -> Result<(), String> {
 		let (n, ceiling) = (self.charges.len() as u32, self.jobs.ceiling(self.cpus));
 		if n >= ceiling {
 			return Err(format!("{n} jobs running, the most jobs.max_jobs allows"));
 		}
-		if let Some(why) = self.over_load() {
-			return Err(why);
+		self.over_load().map_or(Ok(()), Err)
+	}
+
+	fn fits_mem(&self, mem_mb: u64) -> Result<(), String> {
+		match self.free_mem() {
+			Some(m) if m < i128::from(mem_mb) => Err(format!(
+				"no room now: {} MB memory free for jobs, a job takes {mem_mb}",
+				m.max(0)
+			)),
+			_ => Ok(()),
 		}
+	}
+
+	/// Whether one more job charged `ask` fits now (keeping the larger reserve when `in_use`), or why not.
+	pub fn fits(&self, ask: Ask, in_use: bool) -> Result<(), String> {
+		self.fits_limits()?;
 		let free = self.free_cpus(in_use);
 		// The reason goes back to the origin: it never says whether a person is here.
 		if free + 1e-9 < f64::from(ask.cpus) {
@@ -149,16 +168,7 @@ impl Room<'_> {
 				ask.cpus
 			));
 		}
-		if let Some(m) = self.free_mem()
-			&& m < i128::from(ask.mem_mb)
-		{
-			return Err(format!(
-				"no room now: {} MB memory free for jobs, a job takes {}",
-				m.max(0),
-				ask.mem_mb
-			));
-		}
-		Ok(())
+		self.fits_mem(ask.mem_mb)
 	}
 
 	/// Whether this machine is busy by its fresh reading: the CPUs or `jobs.max_load` leave no room for one more job
@@ -491,5 +501,37 @@ mod tests {
 		assert!(rm.fits(ask, false).is_ok() && rm.fits(ask, true).is_err());
 		let none = load(Some(0));
 		assert!(room(&none, Some(&r), &[], Instant::now()).fits(ask, false).is_err());
+	}
+
+	#[test]
+	fn a_device_job_skips_the_cpus_but_not_the_ceiling_load_or_memory() {
+		let (jobs, now) = (load(Some(2)), Instant::now());
+		let busy = Reading {
+			busy: Some(4.0),
+			..idle(4)
+		};
+		let rm = room(&jobs, Some(&busy), &[], now);
+		assert!(rm.fits(rm.ask(1, None), false).is_err(), "no CPUs free");
+		assert!(rm.fits_device(0).is_ok());
+		let short = Reading {
+			mem_avail_mb: Some(6_000),
+			..busy
+		};
+		let rm = room(&jobs, Some(&short), &[], now);
+		let e = rm.fits_device(0).unwrap_err();
+		assert!(e.contains("memory"), "under the floor, 10% of 64 000 MB: {e}");
+		let two = [Charge {
+			ask: Ask { cpus: 0, mem_mb: 0 },
+			started: Some(now),
+		}; 2];
+		assert!(
+			room(&jobs, Some(&busy), &two, now).fits_device(0).is_err(),
+			"max_jobs = 2"
+		);
+		let jobs = JobsConfig {
+			max_load: 2.0,
+			..load(None)
+		};
+		assert!(room(&jobs, Some(&busy), &[], now).fits_device(0).is_err(), "max_load");
 	}
 }
