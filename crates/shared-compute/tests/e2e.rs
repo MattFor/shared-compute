@@ -1433,6 +1433,24 @@ fn a_note_reaches_the_other_machine_and_shows_once_at_session_start() {
 		&link,
 	]);
 	b.ok(&["peer", "add", "a", &keys[0], "--allow", "message,notes"]);
+	assert!(a.ok(&["peer", "ls"]).stdout.contains("message,notes"));
+	// A group never gets notes, whatever the peer entry says.
+	a.ok(&["group", "create", "team"]);
+	let o = a.sc(&[
+		"peer",
+		"add",
+		"guest",
+		&keys[1],
+		"--group",
+		"team",
+		"--allow",
+		"message,notes",
+	]);
+	assert!(
+		o.code != Some(0) && o.stderr.contains("only for own peers outside groups"),
+		"{}",
+		o.stderr
+	);
 	let _stop = Stopping(vec![&a, &b]);
 	b.start();
 	a.start();
