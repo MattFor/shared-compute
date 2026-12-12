@@ -548,6 +548,26 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 }
 
 #[test]
+fn job_message_log_names_omit_payloads() {
+	assert_eq!(
+		crate::job_msg_name(&JobMsg::Blob {
+			path: "secret".into(),
+			offset: 0,
+			data: b"payload".to_vec(),
+			last: true,
+		}),
+		"Blob"
+	);
+	assert_eq!(
+		crate::job_msg_name(&JobMsg::Output {
+			stream: Stream::Stdout,
+			data: b"output".to_vec(),
+		}),
+		"Output"
+	);
+}
+
+#[test]
 fn unknown_need_paths_do_not_grow_sent_and_repeated_requests_stop() {
 	let entries = [file("known", b"data")];
 	let by_path = HashMap::from([("known", &entries[0])]);

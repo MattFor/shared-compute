@@ -1137,7 +1137,7 @@ async fn run_job(
 	};
 	if !spec.no_inputs {
 		s.take_frames(job, true, &mut frx);
-		sync_in(&spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
+		sync_in(job, &spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
 		s.take_frames(job, false, &mut frx);
 	} else {
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
@@ -1253,7 +1253,7 @@ async fn gather(
 				full.manifest.extend(files);
 				full.manifest_parts -= 1;
 			}
-			Ok(Some(other)) => tracing::debug!("ignoring {other:?} before the manifest is complete"),
+			Ok(Some(other)) => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 			Ok(None) => return Err(fail("the job's frames stopped")),
 			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
 		}
@@ -1263,6 +1263,7 @@ async fn gather(
 
 /// Bring the workspace in line with the spec's manifest: delete what left it, keep what matches, ask for the rest.
 async fn sync_in(
+	job: JobId,
 	spec: &JobSpec,
 	root: &Path,
 	hashes: &mut HashCache,
@@ -1381,7 +1382,7 @@ async fn sync_in(
 				}
 			}
 			JobMsg::InputsDone => done += 1,
-			other => tracing::debug!("ignoring {other:?} while syncing"),
+			other => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 		}
 	}
 	if inc.pending() > 0 {

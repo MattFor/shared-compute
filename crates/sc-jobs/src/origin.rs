@@ -702,7 +702,7 @@ impl Shared {
 						last,
 					} => {
 						if !inc.expects(&path) {
-							tracing::debug!("ignoring data for {path:?} from {node}: not announced or refused");
+							tracing::debug!("ignoring Blob for job {:?}: not announced or refused", ctx.job);
 							continue;
 						}
 						let arrived = match inc.blob(&target, &path, offset, &data, last) {
@@ -756,7 +756,7 @@ impl Shared {
 						return Ok(Outcome::Done);
 					}
 					JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
-					other => tracing::debug!("ignoring {other:?} from {node}"),
+					other => tracing::debug!("ignoring {} for job {:?}", crate::job_msg_name(&other), ctx.job),
 				}
 			}
 		}

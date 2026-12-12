@@ -5,7 +5,7 @@
 //! `(destination node, frame)`; incoming frames are handed to [`Executor::deliver`] or [`Origin::deliver`].
 //! A frame addressed to this node's own name is looped back by the daemon.
 
-use sc_proto::JobFrame;
+use sc_proto::{JobFrame, JobMsg};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +32,27 @@ pub use run::OUTPUT_CHUNK;
 
 /// Why a group job is refused when this node never sandboxes jobs.
 pub const GROUP_SANDBOX_REFUSAL: &str = "this job comes from a group member, so this group's jobs must run in a sandbox; the refusing node has [jobs] sandbox = \"never\". Set [jobs] sandbox = \"group\" or this group's sandbox = false there.";
+
+pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
+	match msg {
+		JobMsg::Submit(_) => "Submit",
+		JobMsg::ManifestPart { .. } => "ManifestPart",
+		JobMsg::Accepted { .. } => "Accepted",
+		JobMsg::Rejected { .. } => "Rejected",
+		JobMsg::Need { .. } => "Need",
+		JobMsg::Blob { .. } => "Blob",
+		JobMsg::InputsDone => "InputsDone",
+		JobMsg::Started { .. } => "Started",
+		JobMsg::Output { .. } => "Output",
+		JobMsg::Exited { .. } => "Exited",
+		JobMsg::Artefacts { .. } => "Artefacts",
+		JobMsg::Kept { .. } => "Kept",
+		JobMsg::Queued { .. } => "Queued",
+		JobMsg::Done => "Done",
+		JobMsg::Cancel => "Cancel",
+		JobMsg::Error { .. } => "Error",
+	}
+}
 
 /// Outgoing job frames: `(destination node, frame)`.
 pub type FrameTx = mpsc::Sender<(String, JobFrame)>;
