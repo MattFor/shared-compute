@@ -433,7 +433,13 @@ async fn a_takeover_counts_against_the_cap() {
 	list.push(&icarol);
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	alice.send(&vouching(&alice, &list)).await;
-	heard_list(&o, "alice", 32).await;
+	until("o to hear alice list carol", || {
+		o.mesh.st().nodes["alice"]
+			.info
+			.as_ref()
+			.is_some_and(|i| i.peers.iter().any(|p| p.name == "carol"))
+	})
+	.await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	zoe.send(&vouching(&zoe, &[])).await;
 	heard_list(&o, "zoe", 0).await;
