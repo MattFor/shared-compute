@@ -324,7 +324,8 @@ shared-compute forward desktop 127.0.0.1:5173 --listen 127.0.0.1:8080
 
 `forward` connects to the target once before it listens. When the far machine refuses (no `tunnel` in your entry,
 the target not in `tunnel.allow`, nothing listening), it stops with the reason. A connection refused later prints
-the reason on stderr while the forward goes on.
+the reason on stderr while the forward goes on. The far machine holds at most 64 open connections from one machine
+and refuses more; a connection stays open until either end closes it, with no idle timeout.
 
 ## Notices
 
