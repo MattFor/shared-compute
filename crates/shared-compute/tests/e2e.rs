@@ -305,7 +305,18 @@ fn lossy(b: Vec<u8>) -> String {
 
 /// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
 fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
-	let mut child = cmd.spawn().unwrap();
+	// A program copied just before (the stand-in `claude`) can still be open for writing in a child that another
+	// test forked at that moment: "text file busy", gone within milliseconds.
+	let mut tries = 0;
+	let mut child = loop {
+		match cmd.spawn() {
+			Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+				tries += 1;
+				std::thread::sleep(Duration::from_millis(20));
+			}
+			r => break r.unwrap(),
+		}
+	};
 	let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
 	let pid = child.id();
 	let (tx, rx) = std::sync::mpsc::channel();
@@ -2314,6 +2325,9 @@ fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
 		c.notify.command = format!("printf '%s\\n' \"$SC_BODY\" >> {file}");
 	});
 	let _stops = Stops(&a);
+	// The session's start waiter, registered before its first stop.
+	let start = a.waiter("held", "SessionStart", "");
+	until("the start waiter to register", || a.has_session("held"));
 	// Its stand-in Claude Code stays alive after the waiter, as the real one does.
 	let out = root.path().join("waiter.out");
 	let redirect = format!("> {} 2>&1; sleep 60", q(&out.display().to_string()));
@@ -2330,6 +2344,12 @@ fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
 	let st = a.json(&["status"]);
 	let off = st["wake_off"].as_str().unwrap_or_default();
 	assert!(off.contains("claude:held") && off.contains("foreground"), "{st}");
+	// The start waiter runs in the foreground too: a wake through it would reach the terminal, not the model.
+	let o = start.recv_timeout(WAIT).expect("the start waiter to end");
+	assert_eq!((o.code, o.stderr.as_str()), (Some(0), ""));
+	let o = a.waiter("fresh", "SessionStart", "").recv_timeout(WAIT);
+	let o = o.expect("a new start waiter to end at once");
+	assert_eq!((o.code, o.stderr.as_str()), (Some(0), ""));
 	// The session is idle with no waiter: a message gets a notice within seconds.
 	a.ok(&["send", "claude:held@a", "hello"]);
 	until("the notice", || {

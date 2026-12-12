@@ -1390,13 +1390,16 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    `entrypoint: "cli"`.
    A Claude Code that runs the `Stop` hook in the foreground would wait on the waiter for up to a week. Its session
    record tells (measured on 2.1.341 and 2.1.346): while a foreground hook runs, `status` stays `busy` with the
-   `statusUpdatedAt` of the turn's prompt; a background hook turns it `idle` at once. So a stop waiter reads the
-   record for up to 3 s and stays only when `kind` is `interactive` and `status` is `idle`, or `statusUpdatedAt` is
-   not older than the waiter's start (a new turn began). Otherwise it sends `WaiterForeground`, prints nothing and
-   exits 0. The daemon counts the session as stopped from that event, so it gets `notice` instead. It logs a warning
-   (not again while the same session keeps reporting it), and `status` and `doctor` show a `wake` line until a stop
-   waiter of that agent runs in the background. A `SessionStart` hook never blocks the prompt, so a start waiter
-   skips this check.
+   `statusUpdatedAt` of the turn's prompt; a background hook turns it at once to `idle`, or to `shell` when the
+   turn left a background command running. So a stop waiter reads the record for up to 3 s and stays only when
+   `kind` is `interactive` and `status` is not `busy`, or `statusUpdatedAt` is not older than the waiter's start (a
+   new turn began). A record without these fields counts as foreground. Otherwise it sends `WaiterForeground`,
+   prints nothing and exits 0. The daemon counts the session as stopped from that event, so it gets `notice`
+   instead. It logs a warning (not again while the same session keeps reporting it), and `status` and `doctor` show
+   a `wake` line until a stop waiter of that agent runs in the background. A `SessionStart` hook never blocks the
+   prompt, so a start waiter skips this check; but a wake through a foreground start hook would reach the terminal,
+   not the model. So the daemon ends that session's start waiter with the report, and gives the agent's later start
+   waiters `End` until a stop waiter of it runs in the background.
    The daemon, too, gives `native` only to a waiter whose session names a live process of that agent, whose own
    session record names that session.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then

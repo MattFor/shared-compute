@@ -341,6 +341,10 @@ pub(crate) fn foreground(node: &Node, s: &SessionInfo, at_ms: u64) {
 	};
 	let mut w = lock(&node.wake);
 	let changed = w.report(key.clone(), r);
+	// Its start waiter runs in the foreground too: a wake through it would reach the terminal, not the model.
+	if let Some(s) = w.sessions.get_mut(&key) {
+		s.waiter = None;
+	}
 	if w.foreground.as_ref().is_none_or(|(k, _)| *k != key) {
 		warn!(
 			session = %key.1,
@@ -438,12 +442,14 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 		if !capped && activity == Activity::Stopped && w.foreground.as_ref().is_some_and(|((a, _), _)| *a == key.0) {
 			w.foreground = None;
 		}
+		// A start waiter of an agent that runs its waiters in the foreground would show a wake to no model.
+		let shown = activity == Activity::Stopped || w.foreground.as_ref().is_none_or(|((a, _), _)| *a != key.0);
 		w.next_waiter += 1;
 		let n = w.next_waiter;
-		if let Some(s) = w.sessions.get_mut(&key).filter(|_| !capped) {
+		if let Some(s) = w.sessions.get_mut(&key).filter(|_| !capped && shown) {
 			s.waiter = Some(n);
 		}
-		(!capped).then_some(n)
+		(!capped && shown).then_some(n)
 	};
 	node.inbox_seq.send_modify(|n| *n += 1);
 	let Some(me) = me else {

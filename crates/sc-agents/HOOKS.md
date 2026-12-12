@@ -57,9 +57,10 @@ marker gone: all three markers vanish once the composer holds text (measured).
   a week. Whether Claude Code keeps a background hook that long is not measured.
 - **Foreground or background** (measured on 2.1.341 and 2.1.346). While a foreground `Stop` hook runs, the session
   record keeps `"status": "busy"` with the `statusUpdatedAt` of the turn's prompt, and turns `idle` only when the
-  hook ends. With a background (`asyncRewake`) `Stop` hook the record shows `idle` in the second the hook starts. A
-  `SessionStart` hook never blocks the prompt. So a stop waiter that finds `busy` with an older `statusUpdatedAt`,
-  or a record without these fields, ends within 3 s, and `doctor` says native wake is off for that session.
+  hook ends. With a background (`asyncRewake`) `Stop` hook the record shows `idle` in the second the hook starts,
+  or `shell` when the turn left a background command running. A `SessionStart` hook never blocks the prompt. So a
+  stop waiter that finds `busy` with an older `statusUpdatedAt`, or a record without these fields, ends within
+  3 s, and `doctor` says native wake is off for that session.
 - **Wakes in a row.** A rewake fires `UserPromptSubmit`, and its `prompt` starts with `<task-notification>`; a
   person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
   and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again

@@ -226,14 +226,15 @@ pub fn claude_interactive(pid: u32, home: &Path, id: &str) -> bool {
 
 /// Whether Claude Code process `pid` runs a `Stop` hook that started at `since_ms` (wall clock) in the background,
 /// by its session record (measured on 2.1.341 and 2.1.346): while a foreground hook runs, `status` stays `busy`
-/// from the turn's prompt, before the hook began; a background one turns it `idle` at once. A status set since is a
-/// new turn. A record without these fields says nothing, so no.
+/// from the turn's prompt, before the hook began; a background one turns it at once to `idle`, or to `shell` when
+/// the turn left a background command running. So only an old `busy` says foreground; a status set since is a new
+/// turn. A record without these fields says nothing, so no.
 pub fn claude_hook_in_background(pid: u32, home: &Path, since_ms: u64) -> bool {
 	read_json(&claude_record(pid, home)).is_some_and(|v| {
 		let str_of = |k: &str| v.get(k).and_then(Value::as_str);
 		let since = v.get("statusUpdatedAt").and_then(Value::as_u64);
 		str_of("kind") == Some("interactive")
-			&& (str_of("status") == Some("idle") || since.is_some_and(|t| t >= since_ms))
+			&& str_of("status").is_some_and(|s| s != "busy" || since.is_some_and(|t| t >= since_ms))
 	})
 }
 

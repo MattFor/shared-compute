@@ -553,6 +553,11 @@ fn a_stop_waiter_stays_only_where_its_hook_runs_in_the_background() {
 		claude_hook_in_background(me, home.path(), start),
 		"background: idle at once"
 	);
+	record(shape("interactive", "shell", start - 5));
+	assert!(
+		claude_hook_in_background(me, home.path(), start),
+		"background: the turn ended with a shell still running"
+	);
 	record(shape("interactive", "busy", start - 9_000));
 	assert!(
 		!claude_hook_in_background(me, home.path(), start),
