@@ -12,7 +12,7 @@
   `tool/python3:version>=3.12`) and has room for it. Only changed files travel, output streams back, and changed
   files come back.
 - `agent` asks a headless coding agent on another machine and prints its answer.
-- `stash` lends disk on another machine, `fetch` downloads there, and `push` and `pull` copy files. Stashed and pushed
+- `stash` lends disk on another machine, `fetch` runs a download as a job, and `push` and `pull` copy files. Stashed and pushed
   files are checked by their hashes.
 - `forward` makes a TCP port of another machine reachable here.
 - `note` keeps short facts for a project or for the whole mesh. New sessions see them when they start.
@@ -20,5 +20,5 @@
   jobs run in a sandbox, within the group's rights and limits.
 - Notices go to the machine the person is using, or to a fallback command when nobody is there.
 - Hooks, an MCP server and a skill for Claude Code, Codex, Copilot, Cursor, Antigravity and Vibe, and a Claude Code
-  plugin. `integrate` writes the entries into each agent's files.
+  plugin. `integrate` merges the hooks and MCP entries into each agent's files, or prints the agent's own command.
 - Runs on Linux, macOS and Windows, and on an Android phone through a proot Linux userland.

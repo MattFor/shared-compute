@@ -5,7 +5,7 @@
 
 Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best environment.
 
-![A terminal session: agent sessions on desktop, laptop and server, a cargo test placed on laptop, and a message that server's session reads](docs/images/cli-session.png)
+![A terminal session against three scratch nodes on one machine: agent sessions on desktop, laptop and server, a cargo test placed on laptop, and a message that server's session reads](docs/images/cli-session.png)
 
 ## Features
 
@@ -32,7 +32,7 @@ Each machine adds the other as a peer; only one of the two needs `--ssh` ([joini
 
 ```sh
 shared-compute peer add laptop KEY --allow message,jobs,store,tunnel --ssh 'ssh laptop shared-compute link --from {self}'
-shared-compute integrate --write claude                # hooks and MCP server for Claude Code
+shared-compute integrate --write claude                # merges Claude Code's hooks, prints its MCP command
 shared-compute sessions --all                          # agent sessions on every machine
 shared-compute send claude@laptop "tests pass" --attach shot.png
 shared-compute run --needs vm/windows -- cargo test    # wherever a Windows VM is
@@ -41,7 +41,7 @@ shared-compute stash put ~/videos/raw --remove-local   # to the machine with the
 shared-compute forward desktop 127.0.0.1:11434         # desktop's port 11434, reachable here
 ```
 
-The [guide](docs/guide.md) covers teams, jobs, files and removal; [config.md](docs/config.md) lists every key, [agents.md](docs/agents.md) the agent setup, [security.md](docs/security.md) the security model, and the [skill](skills/shared-compute/SKILL.md) tells agents when to use the mesh.
+The [guide](docs/guide.md) covers teams, jobs, files and removal. Reference: [config.md](docs/config.md) (every key), [agents.md](docs/agents.md) (agent setup), [security.md](docs/security.md) and the agent [skill](skills/shared-compute/SKILL.md).
 
 ## Contributing
 
