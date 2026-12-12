@@ -370,3 +370,13 @@ fn notes_go_only_to_own_peers_that_take_them_from_this_node() {
 	cfg.notes.enabled = false;
 	assert!(targets("a", &cfg, &nodes).is_empty() && notes_from(&cfg).is_empty() && !may_send(&cfg, "own"));
 }
+
+#[test]
+fn a_project_path_with_a_variation_selector_can_save_a_note() {
+	let home = Path::new("/home/alice");
+	let project = project_key(Path::new("/home/alice/app\u{fe0f}"), Some(home));
+	assert_eq!(project, "~/app\\u{FE0F}");
+	let (_d, n) = notes("a");
+	let (saved, _) = n.add(&NotesConfig::default(), project, "a fact", None).unwrap();
+	assert_eq!(saved.project, "~/app\\u{FE0F}");
+}

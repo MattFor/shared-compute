@@ -83,6 +83,16 @@ fn a_message_cannot_fake_the_wrapper() {
 }
 
 #[test]
+fn message_wrapper_removes_default_ignorables_from_body_and_header() {
+	let mut m = item("a\u{200b}\u{e0041}b");
+	m.from_session.as_mut().unwrap().agent = "cl\u{200b}\u{e0041}aude".into();
+	let shown = format_message(&m);
+	assert!(shown.contains("from claude:"), "{shown}");
+	assert!(shown.contains("> ab"), "{shown}");
+	assert!(!shown.contains(['\u{200b}', '\u{e0041}']), "{shown:?}");
+}
+
+#[test]
 fn claude_hook_round_trip() {
 	let a = get("claude");
 	let input = json!({"session_id": "sess-1", "cwd": "/work/project", "hook_event_name": "SessionStart"});
