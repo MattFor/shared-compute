@@ -14,8 +14,8 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 
 | key           | type    | default  | meaning                                                                                                                                                                                                                  |
 |---------------|---------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `gossip_s`    | integer | `15`     | Heartbeat interval, in seconds.                                                                                                                                                                                          |
-| `offline_s`   | integer | `60`     | A node is offline after this many seconds without news.                                                                                                                                                                  |
+| `gossip_s`    | integer | `15`     | Heartbeat interval, in seconds; twice that on a metered uplink, but at least twice in each `offline_s`.                                                                                                                  |
+| `offline_s`   | integer | `60`     | A node is offline after this many seconds without news; one reached only through relays gets 10 minutes more (DESIGN.md, Routing).                                                                                       |
 | `outbox_days` | integer | `7`      | Undelivered messages are dropped after this many days.                                                                                                                                                                   |
 | `compression` | string  | `"auto"` | End-to-end compression of what this node sends: `auto` (per body, from the path: `lz4` on fast links, brotli on slow, far, metered or relayed ones, nothing for small or incompressible bodies), `off`, `lz4`, `brotli`. |
 

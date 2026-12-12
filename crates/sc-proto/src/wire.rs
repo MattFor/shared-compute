@@ -1,5 +1,6 @@
 //! What a link carries: frames, and the signed envelopes inside them.
 
+use crate::Heartbeat;
 use crate::ids::MsgId;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,28 @@ pub enum Frame {
 		/// Why.
 		reason: String,
 	},
+	/// The sender's own heartbeat, unsigned: the link authenticates it, so it speaks only for the link's peer and is
+	/// never relayed. Sent only to a peer whose `Hello.features` has [`FEATURE_BEAT`]: an older node cannot read it
+	/// and drops the link.
+	Beat(Beat),
+	/// "Send me the newest `NodeInfo` you hold of this node", answered with that signed envelope (ttl 1) when its
+	/// node is in the asker's scope. Sent only to a peer whose `Hello.features` has [`FEATURE_BEAT`].
+	Want(String),
 }
+
+/// A link beat: the sender's heartbeat as the link's scope sees it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Beat {
+	/// The sender's clock when it built the beat, so beats and its signed gossip order on one clock.
+	pub ts_ms: u64,
+	/// What a signed `Heartbeat` from the sender would carry; `seq` is its `NodeInfo.seq` for this scope.
+	pub hb: Heartbeat,
+}
+
+/// The feature, in `Hello.features` and `NodeInfo.features`, of a node that takes [`Frame::Beat`] and
+/// [`Frame::Want`] and an older `NodeInfo` that its own heartbeat vouches for (DESIGN.md, Routing).
+pub const FEATURE_BEAT: &str = "beat";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]

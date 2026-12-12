@@ -154,15 +154,21 @@ async fn idle_hour(shape: Shape) -> BTreeMap<(String, String), BTreeMap<String, 
 }
 
 /// Idle bytes per link and direction in an hour, for each shape (`cargo test -p sc-mesh idle_traffic --
-/// --nocapture` prints them).
+/// --nocapture` prints them), within a budget. Before link beats the most was 1.76 MB (Full), 3.0 MB (HubsLeaves) and
+/// 8.3 MB (Star, hub to leaf); now 94 KB, 157 KB and 412 KB.
 #[tokio::test(start_paused = true)]
 async fn idle_traffic_per_link_and_hour() {
-	for shape in [Shape::Full, Shape::HubsLeaves, Shape::Star] {
+	for (shape, budget) in [
+		(Shape::Full, 120_000),
+		(Shape::HubsLeaves, 200_000),
+		(Shape::Star, 450_000),
+	] {
 		let hour = idle_hour(shape).await;
 		println!("{shape:?}: bytes per link and hour (per day: x24)");
 		for ((from, to), kinds) in &hour {
 			let total: u64 = kinds.values().sum();
 			println!("  {from:>6} -> {to:<6} {total:>9}  {kinds:?}");
+			assert!(total <= budget, "{shape:?} {from} -> {to}: {total} bytes over {budget}");
 		}
 	}
 }

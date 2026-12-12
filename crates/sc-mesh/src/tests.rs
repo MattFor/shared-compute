@@ -175,6 +175,8 @@ struct Raw {
 	noise: Arc<StatelessTransportState>,
 	sent: u64,
 	rx: mpsc::UnboundedReceiver<(Signed, Envelope)>,
+	/// Every frame it receives that is not an envelope.
+	frames: mpsc::UnboundedReceiver<Frame>,
 	/// Private half of the prekey it announces, so the mesh can seal acks to it.
 	secret: [u8; pq::KEM_SK_LEN],
 }
@@ -208,6 +210,25 @@ impl Raw {
 
 	/// A handshake whose transport claims `claimed` (empty: none, as a TCP listener's).
 	async fn handshake_as(id: &Arc<Identity>, to: &T, twist: Twist, claimed: String) -> Result<Self, String> {
+		Self::handshake_with(id, to, twist, claimed, &[]).await
+	}
+
+	/// [`Raw::connect`] for a peer whose `Hello` advertises `features`.
+	async fn connect_with(id: &Arc<Identity>, to: &T, features: &[&str]) -> Self {
+		let mut r = Self::handshake_with(id, to, Twist::None, id.name.clone(), features)
+			.await
+			.unwrap();
+		r.announce(&[&to.name()]).await;
+		r
+	}
+
+	async fn handshake_with(
+		id: &Arc<Identity>,
+		to: &T,
+		twist: Twist,
+		claimed: String,
+		features: &[&str],
+	) -> Result<Self, String> {
 		let (mine, theirs) = memory_pair("raw");
 		to.mesh.accept(theirs, claimed);
 		let Conn {
@@ -247,7 +268,7 @@ impl Raw {
 			name: id.name.clone(),
 			key: key.as_bytes().to_vec(),
 			nonce: [0; 32],
-			features: vec![],
+			features: features.iter().map(|f| f.to_string()).collect(),
 			software: "test".into(),
 		};
 		let sig = id.sign(&noise_bind_message(&keys.public, &h, &theirs.kem));
@@ -266,13 +287,19 @@ impl Raw {
 			other => return Err(format!("{other:?}")),
 		}
 		let (tx, rx) = mpsc::unbounded_channel();
+		let (ftx, frames) = mpsc::unbounded_channel();
 		let n2 = noise.clone();
 		tokio::spawn(async move {
 			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
-				if let Frame::Envelope(e) = f
-					&& let Ok(s) = decode(&e)
-				{
-					let _ = tx.send((s, e));
+				match f {
+					Frame::Envelope(e) => {
+						if let Ok(s) = decode(&e) {
+							let _ = tx.send((s, e));
+						}
+					}
+					f => {
+						let _ = ftx.send(f);
+					}
 				}
 			}
 		});
@@ -283,6 +310,7 @@ impl Raw {
 			noise,
 			sent: 0,
 			rx,
+			frames,
 			secret,
 		})
 	}
@@ -1561,11 +1589,19 @@ async fn heartbeats_merge_load_links_and_presence() {
 		..Default::default()
 	});
 	link(&a, &b);
+	// The NodeInfo the new link makes b send carries no load here (the daemon's does): the next beat brings it.
+	let cpus = |a: &T| {
+		a.mesh
+			.nodes()
+			.iter()
+			.any(|n| n.info.name == "b" && n.info.load.cpus == 8)
+	};
 	until("a has b's heartbeat", || {
 		a.mesh
 			.presence()
 			.iter()
 			.any(|(n, p, on)| n == "b" && *p == presence && *on)
+			&& cpus(&a)
 	})
 	.await;
 	let nb = a.mesh.nodes().into_iter().find(|n| n.info.name == "b").unwrap();
@@ -2286,5 +2322,6 @@ async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
 	);
 }
 
+mod beat;
 mod idle;
 mod teams;

@@ -12,8 +12,9 @@ use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, 
 use sc_proto::pq;
 use sc_proto::sign::{decode, open};
 use sc_proto::{
-	Dest, E2eAck, Envelope, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL,
-	MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, kind, now_ms,
+	Beat, Dest, E2eAck, Envelope, FEATURE_BEAT, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME,
+	MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed,
+	kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -37,9 +38,23 @@ const SILENCE_MS: u64 = 45_000;
 const HANDSHAKE: Duration = Duration::from_secs(20);
 /// The same for a connection from a listener open to the network: nobody known holds it yet.
 const PENDING_HANDSHAKE: Duration = Duration::from_secs(10);
+/// A scope with a node that takes no beats gets this node's `NodeInfo` again this often (an older node ignores one
+/// older than [`GOSSIP_MAX_AGE_MS`]).
 const INFO_EVERY: Duration = Duration::from_secs(600);
-/// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
+/// A scope whose nodes all take beats gets it again this often, so stored copies stay within [`MAX_AGE_MS`].
+const INFO_REFRESH_MS: u64 = 24 * 3600 * 1000;
+/// Gossip older than this is ignored, and never counts as a sign of life. A `NodeInfo` up to [`MAX_AGE_MS`] old is
+/// taken from a node that takes beats once its own heartbeat names its `seq`.
 const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
+/// In a scope whose nodes all take beats, the signed heartbeat for nodes that are not direct neighbours goes this
+/// often (and at once when one appears); such a node is online while routed and heard within twice this.
+const FAR_BEAT: Duration = Duration::from_secs(300);
+/// A node whose newer `NodeInfo` this node lacks is asked for at most this often.
+const WANT_EVERY_MS: u64 = 30_000;
+/// A beat sooner than this after the last one taken from the same link is dropped.
+const BEAT_GAP: Duration = Duration::from_millis(500);
+/// Most `NodeInfo` bytes one link's peer gets per minute in answer to its requests.
+const WANT_BYTES: usize = 256 << 10;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A link that lasted this long resets the dial backoff.
@@ -193,7 +208,41 @@ struct State {
 	/// This node's `NodeInfo` as each scope sees it (see [`State::scopes`]), normalized and signed.
 	self_norms: BTreeMap<Option<String>, NodeInfo>,
 	self_envs: BTreeMap<Option<String>, Envelope>,
-	self_seq: u64,
+	/// This node's `NodeInfo.seq` for each scope: it grows only when that scope's view changes.
+	self_seqs: BTreeMap<Option<String>, u64>,
+	/// How each scope gets this node's signed gossip.
+	pace: BTreeMap<Option<String>, Pace>,
+	/// When this node last asked for each node's `NodeInfo` (local clock), and the `seq` it asked for.
+	wanted: BTreeMap<String, (u64, u64)>,
+	/// Whether this node takes and sends beats; false only in tests, to act as a node one version older.
+	beat: bool,
+}
+
+/// What of a heartbeat goes to far nodes at once when it changes: whether a person is active here (by
+/// `presence.active_s`), the rest of the presence but its ages and focused window, and the uplink. Notices and
+/// placement go by these.
+type Mood = (bool, Presence, NetInfo);
+
+fn mood(hb: &Heartbeat, active_ms: u64) -> Mood {
+	let p = Presence {
+		idle_ms: None,
+		prompt_age_ms: None,
+		focus: None,
+		..hb.presence.clone()
+	};
+	(hb.presence.active_within(active_ms), p, hb.net.clone())
+}
+
+/// What this node last sent one scope of its signed gossip.
+#[derive(Default)]
+struct Pace {
+	/// The scope held a node known to take no beats at the last heartbeat.
+	old: bool,
+	/// When the signed heartbeat last went to a scope whose nodes all take beats, its far nodes then, and what of it
+	/// must reach them at once when it changes.
+	far: Option<(tokio::time::Instant, BTreeSet<String>, Mood)>,
+	/// When this node's `NodeInfo` last went to the scope (wall clock).
+	info_ms: u64,
 }
 
 struct Link {
@@ -204,6 +253,8 @@ struct Link {
 	since_ms: u64,
 	queue: Arc<Queue>,
 	stats: Arc<link::Stats>,
+	/// The peer advertised [`FEATURE_BEAT`] in its handshake.
+	beat: bool,
 }
 
 struct Node {
@@ -212,8 +263,14 @@ struct Node {
 	/// The envelope `info` came in, replayed to new neighbours.
 	info_env: Option<Envelope>,
 	info_ts: u64,
+	/// A `NodeInfo` older than [`GOSSIP_MAX_AGE_MS`], held until the node's own heartbeat names its `seq`.
+	pending: Option<(NodeInfo, Envelope, u64)>,
 	hb: Option<Heartbeat>,
 	hb_ts: u64,
+	/// The newest signed heartbeat taken: what decides whether one is relayed (a beat never is).
+	signed_hb_ts: u64,
+	/// Its envelope, replayed to new neighbours of a scope that takes beats.
+	hb_env: Option<Envelope>,
 	/// From whichever of `info` and `hb` was signed later.
 	links: Vec<String>,
 	links_ts: u64,
@@ -221,6 +278,66 @@ struct Node {
 	last_seen_ms: u64,
 	/// Prekeys from `info` whose signatures verified.
 	prekeys: Vec<PreKey>,
+}
+
+impl Node {
+	fn new(key: PublicKey) -> Self {
+		Self {
+			key,
+			info: None,
+			info_env: None,
+			info_ts: 0,
+			pending: None,
+			hb: None,
+			hb_ts: 0,
+			signed_hb_ts: 0,
+			hb_env: None,
+			links: Vec::new(),
+			links_ts: 0,
+			last_seen_ms: 0,
+			prekeys: Vec::new(),
+		}
+	}
+
+	/// Keep `info` (signed at `ts` by `key`'s holder); returns whether its introductions changed.
+	fn take_info(&mut self, info: NodeInfo, env: Envelope, ts: u64, back: bool, key: &PublicKey, now: u64) -> bool {
+		if ts >= self.links_ts || back {
+			(self.links, self.links_ts) = (info.links.clone(), ts);
+		}
+		let peers_changed = self.info.as_ref().map(|i| &i.peers) != Some(&info.peers);
+		// Bounded before verifying: a peer could pack thousands into one frame.
+		self.prekeys = info
+			.prekeys
+			.iter()
+			.take(4)
+			.filter(|p| p.valid(key, now))
+			.cloned()
+			.collect();
+		(self.info, self.info_env, self.info_ts) = (Some(info), Some(env), ts);
+		self.pending = self.pending.take().filter(|p| p.2 > ts);
+		peers_changed
+	}
+
+	/// Keep heartbeat `hb` (the node's own, at `ts`, signed or a beat), and the held `NodeInfo` its `seq` vouches
+	/// for; returns whether introductions changed.
+	fn take_hb(&mut self, hb: Heartbeat, ts: u64, back: bool, key: &PublicKey, now: u64) -> bool {
+		if ts >= self.links_ts || back {
+			(self.links, self.links_ts) = (hb.links.clone(), ts);
+		}
+		if ts > self.hb_ts || back {
+			(self.hb, self.hb_ts) = (Some(hb), ts);
+		}
+		let seq = self.hb.as_ref().map(|h| h.seq);
+		match self.pending.take() {
+			Some((info, env, at)) if Some(info.seq) == seq && at > self.info_ts => {
+				self.take_info(info, env, at, false, key, now)
+			}
+			p => {
+				self.pending = p;
+				false
+			}
+		}
+	}
 }
 
 struct Route {
@@ -545,8 +662,59 @@ impl State {
 		self.cfg.mesh.offline_s.saturating_mul(1000)
 	}
 
-	fn online(&self, n: &Node, now: u64) -> bool {
-		now.saturating_sub(n.last_seen_ms) < self.offline_ms()
+	/// Whether `name` was heard from lately: within `mesh.offline_s`, or for a node this one has a route to but no
+	/// link to, within twice [`FAR_BEAT`] more (it heartbeats that slowly when its scope takes beats). A dead node
+	/// loses its routes as soon as its neighbours drop their links to it.
+	fn online(&self, name: &str, n: &Node, now: u64) -> bool {
+		self.heard(n, now, self.link_to(name).is_none() && self.routes.contains_key(name))
+	}
+
+	/// [`State::online`] for a node that is routed but not linked (`far`), or not.
+	fn heard(&self, n: &Node, now: u64, far: bool) -> bool {
+		let age = now.saturating_sub(n.last_seen_ms);
+		let far_ms = 2 * FAR_BEAT.as_millis() as u64;
+		age < self.offline_ms() || (far && age < self.offline_ms() + far_ms)
+	}
+
+	/// Nodes of `scope` this node has a route to but no link: they hear it only through relays.
+	fn far_nodes(&self, scope: Option<&str>) -> BTreeSet<String> {
+		self.routes
+			.keys()
+			.filter(|n| self.scope_of(n) == scope && self.link_to(n).is_none())
+			.cloned()
+			.collect()
+	}
+
+	/// Whether `n` advertised [`FEATURE_BEAT`] in its `NodeInfo`; `None` before that `NodeInfo` came.
+	fn takes_beats(&self, n: &str) -> Option<bool> {
+		let info = self.nodes.get(n)?.info.as_ref()?;
+		Some(info.features.iter().any(|f| f == FEATURE_BEAT))
+	}
+
+	/// Whether `scope` needs this node's signed gossip at today's pace (`.0`): this node or one of the scope's links
+	/// takes no beats, or a node of `far` does not or has not said yet. `.1`: such a node is known to take none.
+	fn mixed(&self, scope: Option<&str>, far: &BTreeSet<String>) -> (bool, bool) {
+		let old = !self.beat
+			|| self.links.values().any(|l| !l.beat && self.scope_of(&l.peer) == scope)
+			|| far.iter().any(|n| self.takes_beats(n) == Some(false));
+		(old || far.iter().any(|n| self.takes_beats(n).is_none()), old)
+	}
+
+	/// Scopes due for this node's `NodeInfo` again: every [`INFO_EVERY`] one that holds a node taking no beats (an
+	/// older node takes a stored copy only while it is fresh), the others every [`INFO_REFRESH_MS`].
+	fn refresh_due(&self, now: u64) -> BTreeSet<Option<String>> {
+		self.pace
+			.iter()
+			.filter(|(_, p)| p.old || now.saturating_sub(p.info_ms) >= INFO_REFRESH_MS)
+			.map(|(s, _)| s.clone())
+			.collect()
+	}
+
+	/// This node's beat for the links of `scope`: its heartbeat as that scope sees it.
+	fn beat_of(&self, hb: &Heartbeat, scope: Option<&str>, now: u64) -> Frame {
+		let mut hb = self.scoped_heartbeat(hb, scope);
+		hb.seq = self.self_seqs.get(&scope.map(String::from)).copied().unwrap_or(0);
+		Frame::Beat(Beat { ts_ms: now, hb })
 	}
 
 	/// The link of the first hop toward `to`.
@@ -606,7 +774,9 @@ impl State {
 		while !level.is_empty() {
 			let mut found: BTreeMap<String, Route> = BTreeMap::new();
 			for x in &level {
-				let (Some(node), Some(r)) = (self.nodes.get(x).filter(|n| self.online(n, now)), routes.get(x)) else {
+				// Every node past the first hop is routed and not linked.
+				let alive = |n: &&Node| self.heard(n, now, self.link_to(x).is_none());
+				let (Some(node), Some(r)) = (self.nodes.get(x).filter(alive), routes.get(x)) else {
 					continue;
 				};
 				let relays = r.relays + u32::from(self.cfg.peer(x).is_none());
@@ -853,6 +1023,8 @@ impl State {
 		for n in gone {
 			self.nodes.remove(&n);
 		}
+		let nodes = &self.nodes;
+		self.wanted.retain(|n, _| nodes.contains_key(n));
 		// A config peer under another key in the config is refused for good. A name an introduction moved to another
 		// key, or one forgotten, may come back to its holder, which retries with backoff.
 		for l in self.links.values() {
@@ -1173,6 +1345,8 @@ struct Secured {
 	noise: StatelessTransportState,
 	sent: u64,
 	received: u64,
+	/// The peer advertised [`FEATURE_BEAT`].
+	beat: bool,
 }
 
 impl Mesh {
@@ -1223,7 +1397,10 @@ impl Mesh {
 			},
 			self_norms: BTreeMap::new(),
 			self_envs: BTreeMap::new(),
-			self_seq: 0,
+			self_seqs: BTreeMap::new(),
+			pace: BTreeMap::new(),
+			wanted: BTreeMap::new(),
+			beat: true,
 		};
 		// Drops what the config no longer allows (an introducer removed while this node was down).
 		state.recompute_trust(&me);
@@ -1498,7 +1675,7 @@ impl Mesh {
 			}
 			out.push(NodeStatus {
 				info,
-				online: node.is_some_and(|n| st.online(n, now)),
+				online: node.is_some_and(|n| st.online(&name, n, now)),
 				hops: st
 					.routes
 					.get(&name)
@@ -1554,7 +1731,8 @@ impl Mesh {
 				.and_then(|n| n.hb.as_ref())
 				.map(|h| h.presence.clone())
 				.unwrap_or_default();
-			out.push((name, p, node.is_some_and(|n| st.online(n, now))));
+			let online = node.is_some_and(|n| st.online(&name, n, now));
+			out.push((name, p, online));
 		}
 		out
 	}
@@ -1946,7 +2124,7 @@ impl Mesh {
 			let msg = link::read_hs(r).await.map_err(older)?;
 			let n = hs.read_message(&msg, &mut buf).map_err(failed)?;
 			// A refused responder learns nothing about us: we just hang up.
-			let (peer, key, kem) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, None, expect)?;
+			let (peer, key, kem, beat) = self.check_hello(&buf[..n], hs.get_remote_static(), &h, None, expect)?;
 			let ss = pq::link_decaps(&dk, &kem).map_err(failed)?;
 			hs.set_psk(3, &ss).map_err(failed)?;
 			// -> s, se, psk, our LinkHello
@@ -1973,6 +2151,7 @@ impl Mesh {
 					noise,
 					sent: 0,
 					received,
+					beat,
 				}),
 				Ok(None) => Err(failed("closed during the handshake")),
 				Err(e) => Err(failed(e)),
@@ -2014,7 +2193,7 @@ impl Mesh {
 				.and_then(|b| link::seal_frame(&noise, &mut sent, &b))
 				.map_err(failed)?;
 			let wrote = w.write_all(&wire).await.and(w.flush().await);
-			let (peer, key, _) = checked?;
+			let (peer, key, _, beat) = checked?;
 			wrote.map_err(failed)?;
 			Ok(Secured {
 				peer,
@@ -2022,6 +2201,7 @@ impl Mesh {
 				noise,
 				sent,
 				received: 0,
+				beat,
 			})
 		}
 	}
@@ -2034,7 +2214,7 @@ impl Mesh {
 			name: self.me().into(),
 			key: self.inner.key.as_bytes().to_vec(),
 			nonce: [0; 32],
-			features: Vec::new(),
+			features: self.features(),
 			software: SOFTWARE.into(),
 		};
 		let sig = self.inner.identity.sign(&noise_bind_message(noise_static, h, kem));
@@ -2052,7 +2232,8 @@ impl Mesh {
 	/// Check the peer's handshake payload: the identity key signed this handshake's Noise static key and ML-KEM
 	/// ciphertext (`kem`, or for the dialer the one in the payload), and that identity is a known node under the name
 	/// it gives (and the name the transport claimed). A config peer still held under its protocol 2 key is pinned to
-	/// the presented key when the old key's statement names it. Returns the peer, its key and the payload's `kem`.
+	/// the presented key when the old key's statement names it. Returns the peer, its key, the payload's `kem` and
+	/// whether it takes beats.
 	fn check_hello(
 		&self,
 		payload: &[u8],
@@ -2060,7 +2241,7 @@ impl Mesh {
 		h: &[u8],
 		kem: Option<&[u8]>,
 		expect: Option<&str>,
-	) -> Result<(String, PublicKey, Vec<u8>), HsError> {
+	) -> Result<(String, PublicKey, Vec<u8>, bool), HsError> {
 		let lh: LinkHello = from_cbor(payload).map_err(|_| failed("undecodable handshake payload"))?;
 		let rs = remote_static.ok_or_else(|| failed("no Noise static key"))?;
 		if lh.hello.proto != PROTO {
@@ -2083,9 +2264,10 @@ impl Mesh {
 		if name == self.me() || expect.is_some_and(|e| e != name) {
 			return Err(HsError::Rejected(format!("{} is not the name expected", shown(&name))));
 		}
+		let beat = lh.hello.features.iter().any(|f| f == FEATURE_BEAT);
 		let mut st = self.st();
 		if st.key_of(&name) == Some(&key) || self.pin(&mut st, &name, &key, &lh.migration) {
-			return Ok((name, key, lh.kem));
+			return Ok((name, key, lh.kem, beat));
 		}
 		let held = st.key_of(&name);
 		// A known key under another name contradicts any name it claims: that verdict says nothing about the name.
@@ -2156,6 +2338,7 @@ impl Mesh {
 			noise,
 			sent,
 			mut received,
+			beat,
 		} = match hs {
 			Ok(Ok(p)) => p,
 			Ok(Err(HsError::Rejected(m))) => {
@@ -2188,6 +2371,7 @@ impl Mesh {
 		let stats = Arc::new(link::Stats::default());
 		let noise = Arc::new(noise);
 		let dialer = if dialed { self.me().to_string() } else { peer.clone() };
+		let hb = self.inner.heartbeat.borrow().clone();
 		let admitted = {
 			let mut st = self.st();
 			let winner = self.me().min(peer.as_str()).to_string();
@@ -2214,6 +2398,7 @@ impl Mesh {
 						since_ms,
 						queue: queue.clone(),
 						stats: stats.clone(),
+						beat,
 					},
 				);
 				// Our own NodeInfo first, then the others in introduction order, so the introductions in each
@@ -2228,12 +2413,37 @@ impl Mesh {
 					if let Some(e) = st
 						.nodes
 						.get(&n)
-						.filter(|node| n != peer && st.online(node, since_ms) && st.scope_of(&n) == scope.as_deref())
+						.filter(|node| {
+							n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
+						})
 						.and_then(|node| node.info_env.clone())
 					{
 						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
 						let _ = queue.push_frame(&f, Class::Gossip, Tally::NodeInfo);
 					}
+				}
+				// What vouches for those NodeInfos when they are older than 30 minutes: each node's own heartbeat.
+				if beat && st.beat {
+					let fresh = |e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms + GOSSIP_MAX_AGE_MS >= since_ms);
+					for n in st.intro_order(self.me()) {
+						if let Some(e) = st
+							.nodes
+							.get(&n)
+							.filter(|node| {
+								n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
+							})
+							.and_then(|node| node.hb_env.as_ref().filter(fresh).cloned())
+						{
+							let f = Frame::Envelope(Envelope { ttl: 1, ..e });
+							let _ = queue.push_frame(&f, Class::Gossip, Tally::Heartbeat);
+						}
+					}
+				}
+				// At once, so the peer takes this node for online and its NodeInfo for current.
+				if beat && st.beat {
+					let mut hb = hb;
+					hb.links = st.link_names();
+					let _ = queue.push_frame(&st.beat_of(&hb, scope.as_deref(), since_ms), Class::Gossip, Tally::Beat);
 				}
 				Some(st.recompute(self.me()))
 			} else {
@@ -2261,6 +2471,10 @@ impl Mesh {
 		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone()));
 		let mut closed = queue.closed.subscribe();
 		let mut shutdown = self.inner.shutdown.subscribe();
+		// NodeInfo bytes this link's peer got on request in the current minute.
+		let mut answered = (tokio::time::Instant::now(), 0);
+		// When the peer's last beat was taken: one in each half second at most, so beats cost no more than gossip.
+		let mut beat_at: Option<tokio::time::Instant> = None;
 		let end = loop {
 			let f = tokio::select! {
 				f = link::read_sized(&mut reader, &noise, &mut received) => f,
@@ -2273,6 +2487,15 @@ impl Mesh {
 					busy.store(true, Ordering::Relaxed);
 					self.on_envelope(id, e, &stats, size).await;
 					busy.store(false, Ordering::Relaxed);
+					continue;
+				}
+				Ok(Some((Frame::Beat(b), size))) => {
+					stats.note_received(Tally::Beat, size);
+					if beat_at.is_none_or(|t| t.elapsed() >= BEAT_GAP) {
+						beat_at = Some(tokio::time::Instant::now());
+						let events = self.on_beat(id, b);
+						self.emit(events).await;
+					}
 					continue;
 				}
 				Ok(Some((f, size))) => {
@@ -2293,7 +2516,8 @@ impl Mesh {
 						stats.note_rtt(rtt);
 					}
 				}
-				Ok(Some(Frame::Ack { .. })) => {}
+				Ok(Some(Frame::Ack { .. } | Frame::Beat(_))) => {}
+				Ok(Some(Frame::Want(n))) => self.answer(id, &n, &mut answered),
 				Ok(Some(Frame::Close { reason })) if reason == "auth" => {
 					break End::Rejected("refused by the peer".into());
 				}
@@ -2407,21 +2631,20 @@ impl Mesh {
 		}
 		let to_me = s.to != Dest::Broadcast;
 		if class_of(s.kind) == Class::Gossip {
-			if to_me || s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now {
+			// A NodeInfo may be older: see `on_gossip`.
+			let stale = s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now;
+			if to_me || (stale && s.kind == kind::HEARTBEAT) {
 				return;
 			}
-			let Some(events) = self.on_gossip(&s, &env, key) else {
+			let Some(events) = self.on_gossip(link, &s, &env, key) else {
 				return;
 			};
 			self.emit(events).await;
-			// The origin's own links had its heartbeat from it; at about 5 KB a copy, relays skip them.
-			let skip = match s.kind {
-				kind::HEARTBEAT => {
-					let st = self.st();
-					let links = st.nodes.get(&s.from).map(|n| &n.links[..]).unwrap_or_default();
-					[links, std::slice::from_ref(&s.from)].concat()
-				}
-				_ => Vec::new(),
+			// The origin's own links had it from the origin; at 5 to 33 KB a copy, relays skip them.
+			let skip = {
+				let st = self.st();
+				let links = st.nodes.get(&s.from).map(|n| &n.links[..]).unwrap_or_default();
+				[links, std::slice::from_ref(&s.from)].concat()
 			};
 			self.flood(env, Some(link), s.kind, &s.from, &skip).await;
 			return;
@@ -2505,65 +2728,148 @@ impl Mesh {
 		sc_proto::crypto::open_sealed(&secret, s.id, &s.from, self.me(), &sealed)
 	}
 
-	/// Take a newer `NodeInfo` or `Heartbeat`; `None` when it is not newer than what we have (a duplicate).
-	fn on_gossip(&self, s: &Signed, env: &Envelope, key: PublicKey) -> Option<Vec<MeshEvent>> {
+	/// Take a newer `NodeInfo` or signed `Heartbeat`; `None` when it is not newer than what we have (a duplicate, not
+	/// relayed), or is a `NodeInfo` older than [`GOSSIP_MAX_AGE_MS`] that the node's own heartbeat does not vouch
+	/// for (yet). A heartbeat naming a `NodeInfo` newer than the one held asks the link it came on for it.
+	fn on_gossip(&self, link: u64, s: &Signed, env: &Envelope, key: PublicKey) -> Option<Vec<MeshEvent>> {
 		let now = now_ms();
 		let mut st = self.st();
-		let offline = st.offline_ms();
-		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node {
-			key: key.clone(),
-			info: None,
-			info_env: None,
-			info_ts: 0,
-			hb: None,
-			hb_ts: 0,
-			links: Vec::new(),
-			links_ts: 0,
-			last_seen_ms: 0,
-			prekeys: Vec::new(),
-		});
 		// A node that was gone may come back with a clock behind its last words.
-		let back = now.saturating_sub(node.last_seen_ms) >= offline;
-		let mut peers_changed = false;
-		match s.kind {
+		let back = st.nodes.get(&s.from).is_none_or(|n| !st.online(&s.from, n, now));
+		// Only fresh gossip is a sign of life, and only fresh gossip rolls a returning node back.
+		let fresh = s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now;
+		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node::new(key.clone()));
+		let peers_changed = match s.kind {
 			kind::NODE_INFO => {
 				let mut info: NodeInfo = from_cbor(&s.body).ok()?;
-				if info.name != s.from || info.key[..] != *key.as_bytes() || (s.ts_ms <= node.info_ts && !back) {
+				let newer = s.ts_ms > node.info_ts || (back && fresh);
+				if info.name != s.from || info.key[..] != *key.as_bytes() || !newer {
 					return None;
 				}
 				tidy::node_info(&mut info);
-				if s.ts_ms >= node.links_ts || back {
-					(node.links, node.links_ts) = (info.links.clone(), s.ts_ms);
+				// A stored copy replayed or sent on request: current only while the node's own heartbeat says so.
+				if !fresh && node.hb.as_ref().is_none_or(|h| h.seq != info.seq) {
+					node.pending = Some((info, env.clone(), s.ts_ms));
+					return None;
 				}
-				peers_changed = node.info.as_ref().map(|i| &i.peers) != Some(&info.peers);
-				// Bounded before verifying: a peer could pack thousands into one frame.
-				node.prekeys = info
-					.prekeys
-					.iter()
-					.take(4)
-					.filter(|p| p.valid(&key, now))
-					.cloned()
-					.collect();
-				(node.info, node.info_env, node.info_ts) = (Some(info), Some(env.clone()), s.ts_ms);
+				node.take_info(info, env.clone(), s.ts_ms, back, &key, now)
 			}
 			kind::HEARTBEAT => {
 				let hb: Heartbeat = from_cbor(&s.body).ok()?;
-				if s.ts_ms <= node.hb_ts && !back {
+				if s.ts_ms <= node.signed_hb_ts && !back {
 					return None;
 				}
-				if s.ts_ms >= node.links_ts || back {
-					(node.links, node.links_ts) = (hb.links.clone(), s.ts_ms);
-				}
-				(node.hb, node.hb_ts) = (Some(hb), s.ts_ms);
+				(node.signed_hb_ts, node.hb_env) = (s.ts_ms, Some(env.clone()));
+				node.take_hb(hb, s.ts_ms, back, &key, now)
 			}
 			_ => return None,
+		};
+		if fresh {
+			node.last_seen_ms = now;
 		}
-		node.last_seen_ms = now;
+		Some(self.took(&mut st, link, &s.from, peers_changed, now))
+	}
+
+	/// After taking gossip from `from` on `link`: apply new introductions, ask for a newer NodeInfo, recompute.
+	fn took(&self, st: &mut State, link: u64, from: &str, peers_changed: bool, now: u64) -> Vec<MeshEvent> {
 		if peers_changed {
 			st.recompute_trust(self.me());
-			self.sync_dialers(&mut st);
+			self.sync_dialers(st);
 		}
-		Some(st.recompute(self.me()))
+		self.want(st, link, from, now);
+		st.recompute(self.me())
+	}
+
+	/// A beat from link `link`'s peer, taken as that peer's own signed heartbeat would be: the link authenticated it,
+	/// so it says nothing about any other node and is never relayed.
+	fn on_beat(&self, link: u64, b: Beat) -> Vec<MeshEvent> {
+		let now = now_ms();
+		let mut st = self.st();
+		let Some((peer, key)) = st.links.get(&link).map(|l| (l.peer.clone(), l.key.clone())) else {
+			return Vec::new();
+		};
+		// The gate an envelope from the peer passes.
+		let known = st.key_of(&peer) == Some(&key) && st.allow_of(&peer).contains(&Permission::Message);
+		let fresh = b.ts_ms <= now.saturating_add(MAX_SKEW_MS) && b.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now;
+		if !st.beat || !known || !fresh {
+			return Vec::new();
+		}
+		let back = st.nodes.get(&peer).is_none_or(|n| !st.online(&peer, n, now));
+		let node = st.nodes.entry(peer.clone()).or_insert_with(|| Node::new(key.clone()));
+		if b.ts_ms <= node.hb_ts && !back {
+			return Vec::new();
+		}
+		let peers_changed = node.take_hb(b.hb, b.ts_ms, back, &key, now);
+		node.last_seen_ms = now;
+		self.took(&mut st, link, &peer, peers_changed, now)
+	}
+
+	/// Ask link `link`'s peer for `node`'s newest `NodeInfo` when the node's own heartbeat names a newer one than
+	/// this node holds: only a peer that takes beats, at most every [`WANT_EVERY_MS`] for one node.
+	fn want(&self, st: &mut State, link: u64, node: &str, now: u64) {
+		let Some(q) = st
+			.links
+			.get(&link)
+			.filter(|l| l.beat && st.beat)
+			.map(|l| l.queue.clone())
+		else {
+			return;
+		};
+		let Some(seq) = st.nodes.get(node).and_then(|n| {
+			let held = n.info.as_ref().map(|i| i.seq);
+			n.hb.as_ref().map(|h| h.seq).filter(|s| held.is_none_or(|h| h < *s))
+		}) else {
+			return;
+		};
+		// The same seq again only after the refresh time: a peer whose view of `node` is another scope's never has it.
+		let asked = |&(t, s): &(u64, u64)| {
+			let age = now.saturating_sub(t);
+			age < WANT_EVERY_MS || (s == seq && age < INFO_EVERY.as_millis() as u64)
+		};
+		if st.wanted.get(node).is_some_and(asked) {
+			return;
+		}
+		if q.push_frame(&Frame::Want(node.into()), Class::Gossip, Tally::Other)
+			.is_ok()
+		{
+			st.wanted.insert(node.into(), (now, seq));
+		}
+	}
+
+	/// Answer link `link`'s peer asking for `node`'s `NodeInfo` with the signed envelope held (ttl 1), when `node` is
+	/// in that peer's scope; silence otherwise. `spent`: when the current minute began and the bytes answered in it,
+	/// at most [`WANT_BYTES`].
+	fn answer(&self, link: u64, node: &str, spent: &mut (tokio::time::Instant, usize)) {
+		if spent.0.elapsed() >= Duration::from_secs(60) {
+			*spent = (tokio::time::Instant::now(), 0);
+		}
+		if spent.1 >= WANT_BYTES {
+			return;
+		}
+		let st = self.st();
+		let Some(l) = st.links.get(&link) else { return };
+		if st.key_of(&l.peer) != Some(&l.key) || !st.allow_of(&l.peer).contains(&Permission::Message) {
+			return;
+		}
+		let scope = st.scope_of(&l.peer);
+		let env = if node == self.me() {
+			st.self_envs.get(&scope.map(String::from)).cloned()
+		} else {
+			st.nodes
+				.get(node)
+				.filter(|_| node != l.peer && st.scope_of(node) == scope)
+				.and_then(|n| n.info_env.clone())
+		};
+		let Some(b) = env.and_then(|e| encode(&Frame::Envelope(Envelope { ttl: 1, ..e })).ok()) else {
+			return;
+		};
+		if spent.1 + b.len() > WANT_BYTES {
+			// Nothing more this minute: later requests cost no encoding.
+			spent.1 = WANT_BYTES;
+			return debug!(peer = %l.peer, "requests for NodeInfo over the limit: dropped");
+		}
+		spent.1 += b.len();
+		let _ = l.queue.try_push(b, Class::Gossip, Tally::NodeInfo);
 	}
 
 	fn on_e2e_ack(&self, from: &str, id: MsgId) {
@@ -2691,34 +2997,56 @@ impl Mesh {
 	async fn gossip_loop(self, mut local: watch::Receiver<NodeInfo>) {
 		let mut shutdown = self.inner.shutdown.subscribe();
 		let mut local_alive = true;
-		let gossip = |m: &Self| Duration::from_secs(m.st().cfg.mesh.gossip_s.max(1));
+		// Twice as long on a metered uplink, while neighbours still hear two in each `offline_s`.
+		let gossip = |m: &Self| {
+			let metered = m.inner.heartbeat.borrow().net.metered;
+			let (g, offline) = {
+				let st = m.st();
+				(st.cfg.mesh.gossip_s.max(1), st.cfg.mesh.offline_s)
+			};
+			Duration::from_secs(if metered { (2 * g).min(offline / 2).max(g) } else { g })
+		};
 		// The runtime's clock, which tests may pause and move on.
 		let mut next_hb = tokio::time::Instant::now() + gossip(&self);
 		let mut next_info = tokio::time::Instant::now() + INFO_EVERY;
-		self.broadcast_info(false).await;
+		self.broadcast_info(&BTreeSet::new()).await;
 		loop {
 			let force = tokio::select! {
 				_ = stopped(&mut shutdown) => return,
 				r = local.changed(), if local_alive => {
 					local_alive = r.is_ok();
-					false
+					BTreeSet::new()
 				}
-				_ = self.inner.links_changed.notified() => false,
+				_ = self.inner.links_changed.notified() => BTreeSet::new(),
 				_ = tokio::time::sleep_until(next_info) => {
 					next_info = tokio::time::Instant::now() + INFO_EVERY;
-					true
+					self.st().refresh_due(now_ms())
 				}
 				_ = tokio::time::sleep_until(next_hb) => {
 					next_hb = tokio::time::Instant::now() + gossip(&self);
-					self.broadcast_heartbeat().await;
-					continue;
+					let turned = self.broadcast_heartbeat().await;
+					if turned.is_empty() {
+						continue;
+					}
+					turned
 				}
 			};
-			self.broadcast_info(force).await;
+			self.broadcast_info(&force).await;
 		}
 	}
 
-	async fn broadcast_info(&self, force: bool) {
+	/// `[FEATURE_BEAT]`, or nothing while this node acts as an older one (tests).
+	fn features(&self) -> Vec<String> {
+		if self.st().beat {
+			vec![FEATURE_BEAT.into()]
+		} else {
+			Vec::new()
+		}
+	}
+
+	/// Sign this node's `NodeInfo` for each scope whose view changed (a new `seq`) or that is in `force` (the same
+	/// `seq`, a new time), and send it to that scope's links.
+	async fn broadcast_info(&self, force: &BTreeSet<Option<String>>) {
 		let mut info = self.inner.local.borrow().clone();
 		(info.name, info.key, info.proto) = (self.me().into(), self.inner.key.as_bytes().to_vec(), PROTO);
 		info.prekeys = self.inner.prekeys.lock().unwrap_or_else(|e| e.into_inner()).published();
@@ -2726,35 +3054,39 @@ impl Mesh {
 		if info.software.is_empty() {
 			info.software = SOFTWARE.into();
 		}
+		info.features = self.features();
 		// One signed copy per scope, each sent only to that scope's links.
 		let envs = {
 			let mut st = self.st();
+			let now = now_ms();
 			info.links = st.link_names();
-			let norms: BTreeMap<Option<String>, NodeInfo> = st
-				.scopes()
-				.into_iter()
-				.map(|s| {
-					let v = normalize(&st.scoped_info(&info, s.as_deref()));
-					(s, v)
-				})
-				.collect();
-			let changed = st.self_norms != norms;
-			if !changed && !force {
-				return;
-			}
-			if changed {
-				// Time-based, so a restarted node is never behind its own last seq.
-				st.self_seq = (st.self_seq + 1).max(now_ms());
-			}
-			(info.seq, info.ts_ms) = (st.self_seq, now_ms());
-			let mut envs = BTreeMap::new();
-			for s in norms.keys() {
-				let v = st.scoped_info(&info, s.as_deref());
+			let scopes = st.scopes();
+			st.self_norms.retain(|s, _| scopes.contains(s));
+			st.self_envs.retain(|s, _| scopes.contains(s));
+			st.pace.retain(|s, _| scopes.contains(s));
+			let mut envs = Vec::new();
+			for s in scopes {
+				let mut v = st.scoped_info(&info, s.as_deref());
+				let norm = normalize(&v);
+				let changed = st.self_norms.get(&s) != Some(&norm);
+				if !changed && !force.contains(&s) {
+					continue;
+				}
+				let seq = st.self_seqs.entry(s.clone()).or_default();
+				if changed {
+					// Time-based, so a restarted node is never behind its own last seq.
+					*seq = (*seq + 1).max(now);
+				}
+				(v.seq, v.ts_ms) = (*seq, now);
 				let env = to_cbor(&v).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::NODE_INFO, b));
 				let Ok(env) = env else { return };
-				envs.insert(s.clone(), env);
+				st.self_norms.insert(s.clone(), norm);
+				st.self_envs.insert(s.clone(), env.clone());
+				st.pace.entry(s.clone()).or_default().info_ms = now;
+				envs.push((s, env));
 			}
-			(st.self_info, st.self_norms, st.self_envs) = (info, norms, envs.clone());
+			(info.seq, info.ts_ms) = (st.self_seqs.get(&None).copied().unwrap_or(0), now);
+			st.self_info = info;
 			envs
 		};
 		for (scope, env) in envs {
@@ -2768,26 +3100,62 @@ impl Mesh {
 		}
 	}
 
-	async fn broadcast_heartbeat(&self) {
+	/// Each gossip interval: the signed heartbeat to every scope that needs it (DESIGN.md, Routing), and a beat on
+	/// every other link that takes beats. Returns the scopes that just came to hold a node known to take none: they
+	/// need this node's `NodeInfo` fresh at once.
+	async fn broadcast_heartbeat(&self) -> BTreeSet<Option<String>> {
 		let mut hb = self.inner.heartbeat.borrow().clone();
-		let scoped: Vec<(Option<String>, Heartbeat)> = {
-			let st = self.st();
-			(hb.seq, hb.links) = (st.self_seq, st.link_names());
-			st.scopes()
-				.into_iter()
-				.map(|s| {
-					let v = st.scoped_heartbeat(&hb, s.as_deref());
-					(s, v)
-				})
-				.collect()
+		let now = now_ms();
+		let (signed, beats, turned) = {
+			let mut st = self.st();
+			hb.links = st.link_names();
+			let tick = tokio::time::Instant::now();
+			let (mut signed, mut turned) = (Vec::new(), BTreeSet::new());
+			for s in st.scopes() {
+				let far = st.far_nodes(s.as_deref());
+				let (mixed, old) = st.mixed(s.as_deref(), &far);
+				let mut v = st.scoped_heartbeat(&hb, s.as_deref());
+				v.seq = st.self_seqs.get(&s).copied().unwrap_or(0);
+				let m = mood(&v, st.cfg.presence.active_s.saturating_mul(1000));
+				let pace = st.pace.entry(s.clone()).or_default();
+				if old && !pace.old {
+					turned.insert(s.clone());
+				}
+				pace.old = old;
+				// Relays pass it on to the nodes that hear this one only through them, so a new one gets it at once.
+				let due = !far.is_empty()
+					&& pace.far.as_ref().is_none_or(|(t, f, was)| {
+						tick.duration_since(*t) >= FAR_BEAT || !far.is_subset(f) || *was != m
+					});
+				if mixed || due {
+					if !mixed {
+						pace.far = Some((tick, far, m));
+					}
+					signed.push((s, v));
+				}
+			}
+			let sent: BTreeSet<Option<String>> = signed.iter().map(|(s, _)| s.clone()).collect();
+			let beats: Vec<(Arc<Queue>, Frame)> = st
+				.links
+				.values()
+				.filter(|l| l.beat && st.beat)
+				.map(|l| (l.queue.clone(), st.scope_of(&l.peer).map(String::from)))
+				.filter(|(_, s)| !sent.contains(s))
+				.map(|(q, s)| (q, st.beat_of(&hb, s.as_deref(), now)))
+				.collect();
+			(signed, beats, turned)
 		};
-		for (scope, hb) in scoped {
+		for (q, f) in beats {
+			let _ = q.push_frame(&f, Class::Gossip, Tally::Beat);
+		}
+		for (scope, hb) in signed {
 			let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
 			if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
 				self.flood_bytes(b, None, kind::HEARTBEAT, Reach::Scope(scope.as_deref()), &[])
 					.await;
 			}
 		}
+		turned
 	}
 
 	/// Outbox re-sends, offline expiry, store compaction.

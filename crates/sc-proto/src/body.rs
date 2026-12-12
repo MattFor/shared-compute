@@ -49,6 +49,9 @@ pub struct NodeInfo {
 	pub stash_used_mb: u64,
 	/// Config peers outside groups this node takes notes from (DESIGN.md, Notes); empty from an older node.
 	pub notes_from: Vec<String>,
+	/// What this build of the node supports (set by the mesh): `beat` (`crate::FEATURE_BEAT`); empty from an older
+	/// node.
+	pub features: Vec<String>,
 	/// Live agent sessions here.
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).
