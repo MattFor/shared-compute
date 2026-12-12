@@ -331,6 +331,14 @@ async fn elsewhere(paths: &Paths, c: &mut sc_client::Client, req: &mut RunReques
 	}
 }
 
+/// Scores to one decimal, as the CLI shows them (`3.6`, not `3.5999999046325684`).
+fn rounded(mut cands: Vec<sc_proto::api::Candidate>) -> Vec<sc_proto::api::Candidate> {
+	for c in &mut cands {
+		c.score = (c.score * 10.0).round() / 10.0;
+	}
+	cands
+}
+
 /// At most `n` characters of `text`, for a list line.
 fn short(text: &str, n: usize) -> String {
 	match text.char_indices().nth(n) {
@@ -527,7 +535,12 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		}
 		_ => bail!("unknown tool {name:?}"),
 	};
-	match c.request(&req).await? {
+	answer(c.request(&req).await?)
+}
+
+/// The text for the agent from the daemon's answer to a one-answer request.
+fn answer(r: ApiResponse) -> Result<String> {
+	match r {
 		ApiResponse::Status(st) => pretty(&st),
 		ApiResponse::Nodes { nodes } => from_others(&nodes.iter().map(node_summary).collect::<Vec<_>>()),
 		ApiResponse::Groups { groups } if groups.is_empty() => Ok("This node is in no group.".into()),
@@ -543,7 +556,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				})
 				.collect::<Vec<_>>(),
 		),
-		ApiResponse::Placement { candidates } => pretty(&candidates),
+		ApiResponse::Placement { candidates } => pretty(&rounded(candidates)),
 		ApiResponse::JobList { jobs } => from_others(&jobs),
 		ApiResponse::Stash { entries } => pretty(&entries),
 		ApiResponse::Sent { id } => Ok(format!("sent, message id {id}")),
@@ -756,6 +769,17 @@ fn take_transfer(lines: &mut Vec<String>, failed: &mut Option<String>, r: ApiRes
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn find_environment_shows_scores_to_one_decimal() {
+		let c = sc_proto::api::Candidate {
+			node: "server".into(),
+			score: f64::from(3.6f32),
+			..Default::default()
+		};
+		let text = answer(ApiResponse::Placement { candidates: vec![c] }).unwrap();
+		assert!(text.contains("\"score\": 3.6,"), "{text}");
+	}
 
 	#[test]
 	fn stash_get_names_the_files_it_left_out() {
