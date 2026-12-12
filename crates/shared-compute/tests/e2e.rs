@@ -113,17 +113,14 @@ impl Node {
 	/// names `id`. `redirect` goes after the waiter's command. Its result arrives when it ends.
 	#[cfg(target_os = "linux")]
 	fn waiter(&self, id: &str, event: &str, redirect: &str) -> Receiver<Out> {
-		self.waiter_from(id, event, redirect, "cli")
+		self.waiter_from(id, event, redirect, "cli", false)
 	}
 
 	/// [`Node::waiter`] under a Claude Code started as `entrypoint` (`cli`: the terminal UI; `sdk-cli`: `claude -p`).
+	/// `autostart`: whether the waiter's environment would let it start a daemon.
 	#[cfg(target_os = "linux")]
-	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str) -> Receiver<Out> {
-		let claude = self.path("claude");
-		if !claude.exists() {
-			std::fs::copy("/bin/sh", &claude).unwrap();
-			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
-		}
+	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str, autostart: bool) -> Receiver<Out> {
+		let claude = self.claude();
 		let record = format!(
 			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
 			id = q(id),
@@ -142,10 +139,56 @@ impl Node {
 			event = q(event),
 		);
 		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": event}).to_string();
-		let cmd = self.program(&claude, &["-c", &script], false);
+		let cmd = self.program(&claude, &["-c", &script], autostart);
 		let (tx, rx) = std::sync::mpsc::channel();
 		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
 		rx
+	}
+
+	/// The stand-in for Claude Code: a copy of `sh` named `claude`, and its session record folder.
+	#[cfg(target_os = "linux")]
+	fn claude(&self) -> PathBuf {
+		let claude = self.path("claude");
+		if !claude.exists() {
+			std::fs::copy("/bin/sh", &claude).unwrap();
+			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
+		}
+		claude
+	}
+
+	/// `shared-compute ARGS` run inside session `id`'s stand-in Claude Code, so `send` names that session as sender.
+	#[cfg(target_os = "linux")]
+	fn as_session(&self, id: &str, args: &[&str]) -> Out {
+		let claude = self.claude();
+		let words: Vec<String> = args.iter().map(|a| q(a)).collect();
+		let script = format!(
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"cli\"}}' {} > .claude/sessions/$$.json; {} {}; c=$?; exit $c",
+			q(id),
+			q(BIN),
+			words.join(" ")
+		);
+		finish(self.program(&claude, &["-c", &script], false), "", WAIT)
+	}
+
+	/// One node, `tweak` applied to its config, started.
+	#[cfg(target_os = "linux")]
+	fn lone(root: &Path, tweak: impl Fn(&mut Config)) -> Self {
+		let n = Node {
+			name: "a",
+			home: root.join("a"),
+		};
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", "a"]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		tweak(&mut c);
+		c.save(&p).unwrap();
+		n.start();
+		n
 	}
 
 	/// Whether the daemon lists session `id` here.
@@ -303,14 +346,7 @@ impl Mesh {
 	/// Four nodes set up through the CLI, `tweak` applied to each config before its daemon starts; returns once
 	/// every node sees all four online.
 	fn new(tweak: impl Fn(&Node, &mut Config)) -> Self {
-		// Unix socket paths are limited to about 108 bytes.
-		let tmp = std::env::temp_dir();
-		let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
-			PathBuf::from("/tmp")
-		} else {
-			tmp
-		};
-		let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+		let root = scratch();
 		let nodes = NAMES
 			.iter()
 			.map(|n| Node {
@@ -431,6 +467,17 @@ impl Drop for Mesh {
 			}
 		}
 	}
+}
+
+/// A fresh folder for a test's nodes, short enough for their Unix sockets (about 108 bytes) on every OS.
+fn scratch() -> tempfile::TempDir {
+	let tmp = std::env::temp_dir();
+	let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
+		PathBuf::from("/tmp")
+	} else {
+		tmp
+	};
+	tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap()
 }
 
 /// Ask the daemon at `sock` to stop, waiting up to 2 s for its answer.
@@ -1389,13 +1436,7 @@ impl Drop for Stopping<'_> {
 /// The first run of a team: three fresh machines, five commands, no config edited by hand except a faster gossip.
 #[test]
 fn first_run_a_team_of_three_in_five_commands() {
-	let tmp = std::env::temp_dir();
-	let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
-		PathBuf::from("/tmp")
-	} else {
-		tmp
-	};
-	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+	let root = scratch();
 	let node = |name| Node {
 		name,
 		home: root.path().join(name),
@@ -1586,10 +1627,8 @@ fn first_run_a_team_of_three_in_five_commands() {
 }
 
 /// Stops one daemon when the test ends, passed or not.
-#[cfg(unix)]
 struct Stops<'a>(&'a Node);
 
-#[cfg(unix)]
 impl Drop for Stops<'_> {
 	fn drop(&mut self) {
 		shutdown(&self.0.path("state/daemon.sock"));
@@ -1677,7 +1716,10 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 
 	// Under a headless Claude Code (`claude -p`), which would wait for it, the waiter ends at once.
 	let t = Instant::now();
-	let o = a.waiter_from(SID, "Stop", "", "sdk-cli").recv_timeout(WAIT).unwrap();
+	let o = a
+		.waiter_from(SID, "Stop", "", "sdk-cli", false)
+		.recv_timeout(WAIT)
+		.unwrap();
 	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 	assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 	assert!(!a.has_session(SID));
@@ -1856,10 +1898,10 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 /// The pressure hint (DESIGN.md, Agents, Pressure hint): a busy node whose peer is idle tells a hook, once per
 /// session and subagent, `status` and MCP `mesh_status` say it too, and `[hints] pressure = false` silences it. The
 /// load comes from test files (only a debug build reads them); the admission mode is the default.
-#[cfg(all(unix, debug_assertions))]
+#[cfg(debug_assertions)]
 #[test]
 fn a_busy_node_tells_its_sessions_where_to_run() {
-	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let root = scratch();
 	let (a, b) = (
 		Node {
 			name: "a",
@@ -2082,4 +2124,112 @@ fn alone(root: &Path) -> Node {
 	c.presence.source = "none".into();
 	c.save(&p).unwrap();
 	a
+}
+
+/// A session wakes another session on its own node, never itself, and the limit holds two of them that keep
+/// answering each other.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_session_wakes_another_but_never_itself() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |c| c.wake.min_gap_s = 5);
+	let _stops = Stops(&a);
+	let (one, two) = ("local-one", "local-two");
+	let send = |from: &str, to: &str, text: &str| {
+		let o = a.as_session(from, &["send", to, text]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+	};
+	let w1 = a.waiter(one, "Stop", "");
+	let w2 = a.waiter(two, "Stop", "");
+	until("both waiters to register", || a.has_session(one) && a.has_session(two));
+
+	// A message to every Claude Code session here reaches its sender too: it wakes the other one, never the sender.
+	send(one, "claude@a", "ping from one");
+	let o = w2.recv_timeout(WAIT).expect("one's message to wake two");
+	let two_woke = Instant::now();
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("ping from one") && o.stderr.contains("not from your user"),
+		"{}",
+		o.stderr
+	);
+	// At once, as Claude Code does: a session whose process ended and has no waiter is forgotten, wakes and all.
+	let w2 = a.waiter(two, "Stop", "");
+	assert!(
+		w1.recv_timeout(Duration::from_secs(3)).is_err(),
+		"one's own message woke it"
+	);
+
+	// Two answers and wakes one; one's next answer waits out two's gap and says so.
+	send(two, &format!("claude:{one}@a"), "pong from two");
+	let o = w1.recv_timeout(WAIT).expect("two's answer to wake one");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("pong from two") && !o.stderr.contains("ping from one"),
+		"{}",
+		o.stderr
+	);
+	let _w1 = a.waiter(one, "Stop", "");
+	send(one, &format!("claude:{two}@a"), "ping again");
+	let o = w2.recv_timeout(WAIT).expect("the held wake");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		two_woke.elapsed() >= Duration::from_secs(4),
+		"{:?} {}",
+		two_woke.elapsed(),
+		o.stderr
+	);
+	assert!(
+		o.stderr
+			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s")
+			&& o.stderr.contains("ping again"),
+		"{}",
+		o.stderr
+	);
+}
+
+/// A waiter outlives a daemon restart: it waits without starting the daemon, registers again once it is back, and
+/// a message sent after the restart wakes the session.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiter_outlives_a_daemon_restart() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |_| {});
+	let _stops = Stops(&a);
+	// Its environment would let it start a daemon: only its own choice keeps it from doing so.
+	let w = a.waiter_from("restarted", "Stop", "", "cli", true);
+	let cleared = a.waiter("cleared", "Stop", "");
+	until("the waiters to register", || {
+		a.has_session("restarted") && a.has_session("cleared")
+	});
+	a.ok(&["daemon", "--stop"]);
+	// `/clear` while the daemon is down: the record of the process now names another session, so its old waiter ends.
+	let record = std::fs::read_dir(a.path(".claude/sessions"))
+		.unwrap()
+		.map(|e| e.unwrap().path())
+		.find(|p| std::fs::read_to_string(p).unwrap().contains("\"cleared\""))
+		.unwrap();
+	std::fs::write(&record, r#"{"sessionId":"after-clear","entrypoint":"cli"}"#).unwrap();
+	let o = cleared
+		.recv_timeout(Duration::from_secs(10))
+		.expect("a waiter whose session is gone to stop retrying");
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	// A waiter that never reached a daemon ends at once: stops with no daemon leave no waiters behind.
+	let o = a
+		.waiter("never-reached", "Stop", "")
+		.recv_timeout(Duration::from_secs(3))
+		.expect("a waiter with no daemon to end at once");
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(
+		w.recv_timeout(Duration::from_secs(4)).is_err(),
+		"the waiter ended with its daemon"
+	);
+	assert_ne!(a.sc(&["status"]).code, Some(0), "the waiter started a daemon");
+	a.start();
+	a.ok(&["send", "claude:restarted@a", "after the restart"]);
+	let o = w
+		.recv_timeout(WAIT)
+		.expect("the message to wake the session after the restart");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(o.stderr.contains("after the restart"), "{}", o.stderr);
 }

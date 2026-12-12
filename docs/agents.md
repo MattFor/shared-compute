@@ -40,7 +40,7 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
   with `--finish-notice`. Codex, Copilot and Antigravity get their stop hook in any case, since [`keys`](#wake)
   needs it; the same hook sends the finish notice, once.
 - Claude Code also gets its two wake waiters: `shared-compute waiter claude Stop` and `... SessionStart`, with
-  `asyncRewake: true` and `timeout` 3900.
+  `asyncRewake: true` and `timeout` 608400 (a week and an hour).
 - With the Claude Code plugin enabled, it writes nothing for Claude Code.
 
 `doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each. The hooks
@@ -256,17 +256,19 @@ starts a turn in it. The receiving node decides; nothing new goes over the wire.
 
 - **native.** Claude Code runs `shared-compute waiter claude Stop` (and `SessionStart`) in the background. The
   waiter waits for the daemon. When a message that may wake the session arrives, it prints the wrapped message and
-  exits 2, and Claude Code starts a turn with it. It ends by itself after an hour, before Claude Code's `timeout`;
-  then the session gets a notice instead. It ends at once unless an interactive Claude Code runs it, so neither an
-  agent that copies Claude's hooks nor `claude -p` waits on it.
+  exits 2, and Claude Code starts a turn with it. It ends by itself after a week, before Claude Code's `timeout`;
+  then the session gets a notice instead. When the daemon restarts, the waiter reconnects and waits on. It ends at
+  once unless an interactive Claude Code runs it, so neither an agent that copies Claude's hooks nor `claude -p`
+  waits on it.
 - **keys.** For an agent named in `[wake] keys` and running in tmux, the daemon types one fixed line into the
   session's pane and presses Enter; the prompt hook then shows the message. It types only when the session's last
   hook event was a stop, the pane still runs the agent, no tmux mode is on, and the agent's empty-prompt marker is
   on screen at that moment. Otherwise it sends a notice. Not on Windows.
 - **notice.** A notice by the `active` route, naming the session and the sending node, never the text.
 
-Only a message from one of this node's own `[[peer]]` entries without `group` wakes a session. A group member's
-message wakes only with `[wake] from_groups`, and a node known only by introduction never wakes one. Each session is
+Only a message from another session on this node, or from one of this node's own `[[peer]]` entries without `group`,
+wakes a session. A session's own message never wakes it. A group member's message wakes only with
+`[wake] from_groups`, and a node known only by introduction never wakes one. Each session is
 woken at most once per `min_gap_s` and `per_hour` times an hour; a wake held back waits, and its text starts with a
 line that says so. `[wake]` in [config.md](config.md#wake) holds the switches; how each agent was checked is in
 [HOOKS.md](../crates/sc-agents/HOOKS.md#wake).

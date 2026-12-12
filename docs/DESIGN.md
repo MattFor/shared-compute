@@ -1327,14 +1327,17 @@ stays on this node: `SessionInfo`, which is gossiped, does not change. A `workin
 as idle for `notice` only, since an interrupted turn may fire no stop event. A wake counts as the start of a turn:
 the session is `working` until its next hook event. At most 256 sessions are kept; a session whose agent process is
 gone is dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of
-it, and a session is deaf until its next hook event.
+it; a native waiter reconnects and registers its session again (Daemon restart, below), and a session without one
+is deaf until its next hook event.
 
-**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is one of this node's
-config peers without `group`. A group member's message (a config peer with `group`, or a node in a group by
-introduction) wakes only with `[wake] from_groups = true`. A node known only by introduction never wakes a session,
-and neither does this node itself (a message from another session here). A message that may not wake stays in the
-inbox for the next hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every
-matching session, so it may wake each of them.
+**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
+one of its config peers without `group`. A message from this node came through the local API, which answers only
+this user, so another session here is at least as trusted as an own peer. A session never wakes itself: a message
+whose `from_session` is the session (its own broad target reaches it too) never wakes it. A group member's message
+(a config peer with `group`, or a node in a group by introduction) wakes only with `[wake] from_groups = true`. A
+node known only by introduction never wakes a session. A message that may not wake stays in the inbox for the next
+hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every matching session,
+so it may wake each of them. The limits below are what stop two sessions that answer each other, local ones too.
 
 **Methods**, tried in this order for an idle session that holds a message that may wake it:
 
@@ -1353,9 +1356,10 @@ matching session, so it may wake each of them.
 
    Another agent may run Claude Code's hooks without knowing `asyncRewake`, and would then wait for the waiter at
    every stop. A headless Claude Code (`claude -p`, the SDK) waits for every background hook before its first turn
-   and before it exits, so a waiter would hold it for an hour (measured). So the waiter ends at once, silently,
-   unless it runs under an interactive Claude Code: the nearest `claude` process above it has no `-p` or `--print`
-   argument, and its session record (`sessions/<pid>.json`) names the hook's session id with `entrypoint: "cli"`.
+   and before it exits (measured), so a waiter would hold it for the waiter's whole life. So the waiter ends at
+   once, silently, unless it runs under an interactive Claude Code: the nearest `claude` process above it has no
+   `-p` or `--print` argument, and its session record (`sessions/<pid>.json`) names the hook's session id with
+   `entrypoint: "cli"`.
    The daemon, too, gives `native` only to a waiter whose session names a live process of that agent.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
    Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
@@ -1399,9 +1403,17 @@ It has no wrapper and no quote mark, and a message cannot produce it: every line
 only text a waiter prints besides the wrapped messages.
 
 **Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
-registers the waiter with `timeout` 3900, and the waiter asks for at most 3600 s, so it ends by itself first (a
-62-minute wait is measured: see HOOKS.md). A session whose waiter ended and that fires no new stop event gets
-`notice`: the model is never woken only to start a new waiter.
+registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after a week, so it
+ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md); longer waits are
+being measured by the orchestrator. A session whose waiter ended and that fires no new stop event gets `notice`:
+the model is never woken only to start a new waiter.
+
+**Daemon restart.** A waiter whose connection to the daemon breaks (a restart, a deploy) never starts the daemon.
+It tries again after 1 s, then doubles the pause up to 5 s, until its week is over or its session is gone (the
+agent process ended, or its session record names another session). Once through, it sends `Waiter` again with the
+time it has left. An `End` answer always ends the waiter: a replaced waiter never comes back. A waiter that finds
+no daemon at its start ends at once, as before, so stop events with no daemon leave no waiters behind; a stop event
+during a restart then leaves its session without one until its next hook event.
 
 **Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
 it once per stop event, and `integrate` registers that hook once per agent. A woken turn ends with a stop event like

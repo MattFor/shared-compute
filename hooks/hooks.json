@@ -16,7 +16,7 @@
           {
             "type": "command",
             "command": "shared-compute waiter claude SessionStart",
-            "timeout": 3900,
+            "timeout": 608400,
             "asyncRewake": true,
             "rewakeSummary": "shared-compute: a message from another agent",
             "rewakeMessage": "shared-compute woke this session for a message from another agent:"
@@ -53,7 +53,7 @@
           {
             "type": "command",
             "command": "shared-compute waiter claude Stop",
-            "timeout": 3900,
+            "timeout": 608400,
             "asyncRewake": true,
             "rewakeSummary": "shared-compute: a message from another agent",
             "rewakeMessage": "shared-compute woke this session for a message from another agent:"
