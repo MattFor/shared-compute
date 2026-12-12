@@ -1301,17 +1301,24 @@ async fn wakes_an_offline_node() {
 	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
 }
 
-/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion. A thread of
-/// its own: with no reader the open never returns.
+/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion.
 #[cfg(unix)]
 struct Unblock(PathBuf);
 
 #[cfg(unix)]
 impl Drop for Unblock {
 	fn drop(&mut self) {
-		let p = self.0.clone();
-		std::thread::spawn(move || fs::OpenOptions::new().write(true).open(p));
+		unblock(self.0.clone());
 	}
+}
+
+/// Open FIFO `p` for writing and close it. With no reader the open never returns, so it waits 5 s in a thread of
+/// its own; the FIFO must outlive that wait.
+#[cfg(unix)]
+fn unblock(p: PathBuf) {
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(p).is_ok()));
+	let _ = rx.recv_timeout(Duration::from_secs(5));
 }
 
 /// A cancel ends a job still placing, and the job shows as cancelled at once (the deploy of 2026-12-05 kept one
