@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
-	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Slots, StashEntry, now_ms,
+	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, LIST_PART_BYTES, MAX_LIST_PARTS, MAX_SKEW_MS,
+	MsgId, Requirement, Slots, StashEntry, now_ms,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -618,6 +618,12 @@ fn manifest_bytes(files: &[FileEntry]) -> u64 {
 			.saturating_add(e.path.len() as u64)
 			.saturating_add(e.hash.len() as u64)
 			.saturating_add(e.link.as_ref().map_or(0, |link| link.len() as u64))
+	})
+}
+
+fn manifest_part_bytes(files: &[FileEntry]) -> usize {
+	files.iter().fold(0usize, |total, file| {
+		total.saturating_add(sc_proto::codec::to_cbor(file).map_or(LIST_PART_BYTES, |bytes| bytes.len()))
 	})
 }
 
@@ -1245,10 +1251,16 @@ async fn gather(
 			spec.manifest_parts
 		)));
 	}
+	if manifest_part_bytes(&spec.manifest) > LIST_PART_BYTES {
+		return Err(End::Rejected("manifest part exceeds 512 KiB".into()));
+	}
 	let mut full = (*spec).clone();
 	while full.manifest_parts > 0 {
 		match or_kill(kill, tokio::time::timeout(PARTS_WAIT, frx.recv())).await? {
 			Ok(Some(JobMsg::ManifestPart { files })) => {
+				if manifest_part_bytes(&files) > LIST_PART_BYTES {
+					return Err(End::Rejected("manifest part exceeds 512 KiB".into()));
+				}
 				s.add_manifest_bytes(job, &files)?;
 				full.manifest.extend(files);
 				full.manifest_parts -= 1;

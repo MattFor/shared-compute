@@ -8,7 +8,9 @@ use crate::{Executor, KeptRules, Origin, workspace_key};
 use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
-use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, StashEntry, Stream, now_ms};
+use sc_proto::{
+	FileEntry, JobFrame, JobId, JobMsg, JobSpec, LIST_PART_BYTES, Load, NodeInfo, Slots, StashEntry, Stream, now_ms,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1321,6 +1323,41 @@ async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
 	r.unwrap();
 	assert_eq!(output(&evs, Stream::Stdout).trim(), "30000");
 	assert_eq!(synced_files(&evs), 30_000);
+}
+
+#[tokio::test]
+async fn an_oversized_manifest_part_is_refused() {
+	let home = tempfile::tempdir().unwrap();
+	let (exec, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	exec.deliver(
+		"alpha",
+		JobFrame {
+			job,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				..spec(vec![])
+			}),
+		},
+	);
+	exec.deliver(
+		"alpha",
+		JobFrame {
+			job,
+			seq: 2,
+			msg: JobMsg::ManifestPart {
+				files: vec![FileEntry {
+					path: "x".repeat(LIST_PART_BYTES + 1),
+					..Default::default()
+				}],
+			},
+		},
+	);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("512 KiB")
+	));
 }
 
 #[cfg(unix)]
