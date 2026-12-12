@@ -260,8 +260,9 @@ starts a turn in it. The receiving node decides; nothing new goes over the wire.
   and exits 2, and Claude Code starts a turn with it. It ends by itself after a week, before Claude Code's
   `timeout`; then the session gets a notice instead. When the daemon restarts, the waiter reconnects and waits on.
   It ends at once unless an interactive Claude Code runs it, so neither an agent that copies Claude's hooks nor
-  `claude -p` waits on it. A Claude Code that runs the stop hook in the foreground, where it would hold the session,
-  shows it in its session record: the waiter then ends within 3 s, and `doctor` says native wake is off.
+  `claude -p` waits on it. A Claude Code before 2.1.341 would run the stop hook in the foreground, where it would
+  hold the session: the waiter reads the version in its session record, ends at once, and `doctor` says native wake
+  is off.
 - **keys.** For an agent named in `[wake] keys` and running in tmux, the daemon types one fixed line into the
   session's pane and presses Enter; the prompt hook then shows the message. It types only when, at that moment, the
   session's last hook event was a stop, the agent holds the pane's terminal in the foreground, no tmux mode is on,

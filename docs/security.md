@@ -581,8 +581,10 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   calls of the foreground check have no time limit.
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
-  it), get an immediate, silent exit. A Claude Code that runs the stop hook in the foreground (its session record
-  stays `busy`) gets a silent exit within 3 s, and `doctor` says native wake is off for it. The waiter is
+  it), get an immediate, silent exit. A Claude Code too old to run the stop hook in the background (its session
+  record names a version before 2.1.341, or none) gets a silent exit, and `doctor` says native wake is off for it.
+  A later version that stopped running it in the background would wait on the waiter: nothing tells that apart
+  from the hook's side. The waiter is
   registered as `hook claude EVENT+wait`, which a binary older than the waiter runs as a silent exit 0, so a hook
   config newer than the binary never wakes a session. The daemon keeps one waiter per session and at most 256
   sessions, refusing a new waiter while all 256 have one, and a waiter waits at most a week. A waiter whose daemon

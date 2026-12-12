@@ -230,8 +230,8 @@ impl Wake {
 		self.foreground.as_ref().map(|((agent, id), at)| {
 			let ago = sc_proto::now_ms().saturating_sub(*at) / 60_000;
 			format!(
-				"native wake off for {agent}:{id} ({ago} min ago): the agent ran its waiter in the foreground (no \
-				 asyncRewake), so it gets notices instead; update the agent"
+				"native wake off for {agent}:{id} ({ago} min ago): the agent is too old to run its waiter in the \
+				 background (it would wait on it in the foreground), so it gets notices instead; update the agent"
 			)
 		})
 	}
@@ -348,8 +348,8 @@ pub(crate) fn foreground(node: &Node, s: &SessionInfo, at_ms: u64) {
 	if w.foreground.as_ref().is_none_or(|(k, _)| *k != key) {
 		warn!(
 			session = %key.1,
-			"native wake is off for this {} session: it runs its waiter in the foreground (no asyncRewake), so it gets \
-			 notices instead; update the agent",
+			"native wake is off for this {} session: the agent is too old to run its waiter in the background (it \
+			 would wait on it in the foreground), so it gets notices instead; update the agent",
 			key.0
 		);
 	}

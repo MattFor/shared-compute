@@ -120,12 +120,12 @@ impl Node {
 	/// `autostart`: whether the waiter's environment would let it start a daemon.
 	#[cfg(target_os = "linux")]
 	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str, autostart: bool) -> Receiver<Out> {
-		// As Claude Code writes it while a background hook runs (measured).
-		self.waiter_with(id, event, redirect, entrypoint, autostart, "idle")
+		// A version that runs the hook in the background (measured).
+		self.waiter_with(id, event, redirect, entrypoint, autostart, "2.1.346")
 	}
 
-	/// [`Node::waiter_from`] with the `status` its session record shows: `idle` while it runs the hook in the
-	/// background, `busy` (with no newer `statusUpdatedAt`) in the foreground.
+	/// [`Node::waiter_from`] under a Claude Code of `version`, as its session record says: one before 2.1.341 would
+	/// run the hook in the foreground. The record's `busy` status is what a session with background work shows.
 	#[cfg(target_os = "linux")]
 	fn waiter_with(
 		&self,
@@ -134,15 +134,15 @@ impl Node {
 		redirect: &str,
 		entrypoint: &str,
 		autostart: bool,
-		status: &str,
+		version: &str,
 	) -> Receiver<Out> {
 		let claude = self.claude();
 		let record = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"%s\",\
-			 \"statusUpdatedAt\":1}}' {id} {entrypoint} {status} > .claude/sessions/$$.json",
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\",\
+			 \"statusUpdatedAt\":1,\"version\":\"%s\"}}' {id} {entrypoint} {version} > .claude/sessions/$$.json",
 			id = q(id),
 			entrypoint = q(entrypoint),
-			status = q(status),
+			version = q(version),
 		);
 		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
 		let record = if event == "SessionStart" {
@@ -195,8 +195,8 @@ impl Node {
 		std::fs::create_dir_all(&dir).unwrap();
 		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": "Stop"}).to_string();
 		let script = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"cli\",\"kind\":\"interactive\",\"status\":\"idle\",\
-			 \"statusUpdatedAt\":1}}' {id} > .claude/sessions/$$.json; i=1; while [ $i -le {n} ]; do \
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"cli\",\"kind\":\"interactive\",\"status\":\"busy\",\
+			 \"statusUpdatedAt\":1,\"version\":\"2.1.346\"}}' {id} > .claude/sessions/$$.json; i=1; while [ $i -le {n} ]; do \
 			 while [ ! -e {d}/go$i ]; do sleep 0.1; done; printf %s {input} | {BIN} hook claude Stop+wait 2> {d}/err$i; \
 			 echo $? > {d}/code$i.new; mv {d}/code$i.new {d}/code$i; i=$((i+1)); done; sleep 120",
 			id = q(id),
@@ -2310,8 +2310,8 @@ fn a_waiter_outlives_a_daemon_restart() {
 	);
 }
 
-/// A Claude Code that runs the stop waiter in the foreground would wait on it for a week: the waiter sees it in the
-/// session record, ends within seconds, prints nothing, and the daemon says why native wake is off.
+/// A Claude Code too old to run the stop waiter in the background would wait on it for a week: the waiter sees the
+/// version in the session record, ends at once, prints nothing, and the daemon says why native wake is off.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
@@ -2331,7 +2331,7 @@ fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
 	// Its stand-in Claude Code stays alive after the waiter, as the real one does.
 	let out = root.path().join("waiter.out");
 	let redirect = format!("> {} 2>&1; sleep 60", q(&out.display().to_string()));
-	let _held = a.waiter_with("held", "Stop", &redirect, "cli", false, "busy");
+	let _held = a.waiter_with("held", "Stop", &redirect, "cli", false, "2.1.300");
 	until("the waiter in the foreground to end", || {
 		a.json(&["status"])["wake_off"].as_str().is_some()
 	});
@@ -2355,7 +2355,7 @@ fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
 	until("the notice", || {
 		std::fs::read_to_string(&notices).is_ok_and(|n| n.contains("is waiting for claude:held@a"))
 	});
-	// The same record with the hook in the background keeps its waiter, and shows the agent runs it there now.
+	// A version that runs the hook in the background keeps its waiter, and shows the agent runs it there now.
 	let w = a.waiter("kept", "Stop", "");
 	until("the waiter to register", || a.has_session("kept"));
 	assert!(w.recv_timeout(Duration::from_secs(5)).is_err(), "the waiter ended");

@@ -536,44 +536,38 @@ fn only_a_terminal_claude_code_session_waits_for_a_wake() {
 	assert!(!claude_interactive(me, home.path(), "s"), "the SDK");
 }
 
-/// A `Stop` waiter stays only when Claude Code runs it in the background, as its session record says (measured on
-/// 2.1.341 and 2.1.346): a foreground hook leaves `busy` from the turn's prompt, before the hook began.
+/// A `Stop` waiter stays only under a Claude Code new enough to run it in the background, by the version in its
+/// session record. The record's status cannot tell: it stays `busy` over a stop while background work runs
+/// (measured on a session with background agents).
 #[test]
 fn a_stop_waiter_stays_only_where_its_hook_runs_in_the_background() {
 	let home = tempfile::tempdir().unwrap();
 	let sessions = home.path().join(".claude/sessions");
 	std::fs::create_dir_all(&sessions).unwrap();
 	let me = std::process::id();
-	let start = 1_797_000_000_000;
 	let record = |v: Value| std::fs::write(sessions.join(format!("{me}.json")), v.to_string()).unwrap();
-	let shape = |kind: &str, status: &str, at: u64| json!({"pid": me, "sessionId": "s", "entrypoint": "cli", "kind": kind, "status": status, "statusUpdatedAt": at});
-	assert!(!claude_hook_in_background(me, home.path(), start), "no record");
-	record(shape("interactive", "idle", start - 5));
+	let shape = |kind: &str, version: &str| json!({"pid": me, "sessionId": "s", "entrypoint": "cli", "kind": kind, "status": "busy", "statusUpdatedAt": 1, "version": version});
+	assert!(!claude_hook_in_background(me, home.path()), "no record");
+	for (version, background) in [
+		("2.1.346", true),
+		("2.1.341", true),
+		("2.2.0", true),
+		("3.0.1-beta.2", true),
+		("2.1.340", false),
+		("2.0.999", false),
+		("1.9.999", false),
+		("2.1", false),
+		("new", false),
+	] {
+		record(shape("interactive", version));
+		assert_eq!(claude_hook_in_background(me, home.path()), background, "{version}");
+	}
+	record(shape("sdk", "2.1.346"));
+	assert!(!claude_hook_in_background(me, home.path()), "another kind");
+	record(json!({"pid": me, "sessionId": "s", "entrypoint": "cli", "kind": "interactive", "status": "idle"}));
 	assert!(
-		claude_hook_in_background(me, home.path(), start),
-		"background: idle at once"
-	);
-	record(shape("interactive", "shell", start - 5));
-	assert!(
-		claude_hook_in_background(me, home.path(), start),
-		"background: the turn ended with a shell still running"
-	);
-	record(shape("interactive", "busy", start - 9_000));
-	assert!(
-		!claude_hook_in_background(me, home.path(), start),
-		"foreground: busy since the prompt"
-	);
-	record(shape("interactive", "busy", start + 1_500));
-	assert!(
-		claude_hook_in_background(me, home.path(), start),
-		"a new turn began since"
-	);
-	record(shape("sdk", "idle", start));
-	assert!(!claude_hook_in_background(me, home.path(), start), "another kind");
-	record(json!({"pid": me, "sessionId": "s", "entrypoint": "cli"}));
-	assert!(
-		!claude_hook_in_background(me, home.path(), start),
-		"a record without status says nothing"
+		!claude_hook_in_background(me, home.path()),
+		"a record without a version says nothing"
 	);
 }
 

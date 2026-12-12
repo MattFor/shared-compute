@@ -1388,12 +1388,11 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    once, silently, unless it runs under an interactive Claude Code: the nearest `claude` process above it has no
    `-p` or `--print` argument, and its session record (`sessions/<pid>.json`) names the hook's session id with
    `entrypoint: "cli"`.
-   A Claude Code that runs the `Stop` hook in the foreground would wait on the waiter for up to a week. Its session
-   record tells (measured on 2.1.341 and 2.1.346): while a foreground hook runs, `status` stays `busy` with the
-   `statusUpdatedAt` of the turn's prompt; a background hook turns it at once to `idle`, or to `shell` when the
-   turn left a background command running. So a stop waiter reads the record for up to 3 s and stays only when
-   `kind` is `interactive` and `status` is not `busy`, or `statusUpdatedAt` is not older than the waiter's start (a
-   new turn began). A record without these fields counts as foreground. Otherwise it sends `WaiterForeground`,
+   A Claude Code that runs the `Stop` hook in the foreground would wait on the waiter for up to a week. 2.1.341
+   and later run it in the background (measured on 2.1.341 and 2.1.346). So a stop waiter stays only when its
+   session record says `kind: "interactive"` and a `version` of 2.1.341 or later; a record without a version
+   counts as older. The record's `status` cannot tell: it stays `busy` during a foreground hook, and also over a
+   stop while the session's background agents run (both measured). Otherwise the waiter sends `WaiterForeground`,
    prints nothing and exits 0. The daemon counts the session as stopped from that event, so it gets `notice`
    instead. It logs a warning (not again while the same session keeps reporting it), and `status` and `doctor` show
    a `wake` line until a stop waiter of that agent runs in the background. A `SessionStart` hook never blocks the

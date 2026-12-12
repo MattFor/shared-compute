@@ -55,12 +55,14 @@ marker gone: all three markers vanish once the composer holds text (measured).
   later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
   `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
   a week. Whether Claude Code keeps a background hook that long is not measured.
-- **Foreground or background** (measured on 2.1.341 and 2.1.346). While a foreground `Stop` hook runs, the session
-  record keeps `"status": "busy"` with the `statusUpdatedAt` of the turn's prompt, and turns `idle` only when the
-  hook ends. With a background (`asyncRewake`) `Stop` hook the record shows `idle` in the second the hook starts,
-  or `shell` when the turn left a background command running. A `SessionStart` hook never blocks the prompt. So a
-  stop waiter that finds `busy` with an older `statusUpdatedAt`, or a record without these fields, ends within
-  3 s, and `doctor` says native wake is off for that session.
+- **Foreground or background.** 2.1.341 and 2.1.346 run an `asyncRewake` hook in the background and wake on its
+  exit 2 (both measured). A Claude Code without it would run the `Stop` hook in the foreground and wait on the
+  waiter. So a stop waiter stays only when the session record says `kind: "interactive"` and a `version` of
+  2.1.341 or later; else it ends at once, and `doctor` says native wake is off for that session. The record's
+  `status` cannot tell the two apart: while a foreground `Stop` hook runs it stays `busy` (measured), but it also
+  stays `busy` over a stop while the session's background agents run (measured on a real session). A background
+  hook otherwise shows `idle`, or `shell` when the turn left a background command running. A `SessionStart` hook
+  never blocks the prompt.
 - **Wakes in a row.** A rewake fires `UserPromptSubmit`, and its `prompt` starts with `<task-notification>`; a
   person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
   and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again
