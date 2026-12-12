@@ -183,8 +183,9 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   Linux). Returned files that would land outside the origin's root are refused; symlinks are recreated, never
   followed, and targets that are absolute or leave the root are refused.
 - The CLI's `run` refuses the home folder, or a folder that holds it, as a job's root unless the job sends nothing
-  and brings nothing back (`--no-inputs --no-return`): such a job would send keys and agent configs, and write
-  returned files into the home folder. MCP's `run_job` refuses it through its path rule.
+  and brings nothing back (`--no-inputs --no-return`, with no `--out` and no `--keep-remote`): such a job would send
+  keys and agent configs, and write returned files into the home folder. MCP's `run_job` refuses it through its
+  path rule.
 - `jobs.max_jobs = 0` turns jobs off on a node whatever its peers are allowed.
 - Files sent with a message or by `push` need only `message`: each send is capped at `files.max_mb`, lands in
   `<cache>/received/NODE/ID/` (folders 700, files 600, nothing executable), is hash-checked before an agent sees it,

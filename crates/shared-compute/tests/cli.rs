@@ -342,6 +342,8 @@ fn run_refuses_the_home_folder_as_its_root() {
 		&["run", "true"][..],
 		&["run", "--no-inputs", "true"],
 		&["run", "--dry-run", "true"],
+		&["run", "--no-inputs", "--no-return", "--out", "x", "true"],
+		&["run", "--no-inputs", "--no-return", "--keep-remote", "true"],
 	] {
 		let o = sc(f.path(), args, "", &[]);
 		let err = text(&o.stderr);

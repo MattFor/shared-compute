@@ -210,7 +210,7 @@ back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
 
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
-anywhere with `--no-inputs --no-return`. `cancel` ends a job at any stage, placing included, with the processes it
+anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
 restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` names them first.
 

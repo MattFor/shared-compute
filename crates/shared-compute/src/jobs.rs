@@ -16,7 +16,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let here = std::env::current_dir()?;
 	let cwd = sc_config::os::canonical(&here)?;
 	let root = sc_mcp::find_root(&cwd);
-	if !(a.no_inputs && a.no_return) {
+	if !(a.no_inputs && a.no_return && a.outputs.is_empty() && !a.keep_remote) {
 		refuse_home(&root)?;
 	}
 	let (argv, shell) = split_command(a.cmd);
@@ -54,7 +54,8 @@ fn refuse_home(root: &std::path::Path) -> Result<()> {
 	}
 	bail!(
 		"{} is the home folder or holds it: a job there would send all of it and bring files back into it. Run from a \
-		 project folder, or add --no-inputs --no-return to send nothing and bring nothing back",
+		 project folder, or add --no-inputs --no-return (without --out or --keep-remote) to send nothing and bring \
+		 nothing back",
 		root.display()
 	)
 }
