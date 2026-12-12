@@ -405,3 +405,33 @@ async fn introductions_follow_their_introducer_into_a_group() {
 	tokio::time::sleep(Duration::from_millis(300)).await;
 	assert_eq!(scope(), Some(Some("team".into())), "p now vouches for q in its group");
 }
+
+/// F9. A key kicked from a group (its `deny`) does not come back when another member vouches for it, under its old
+/// name or a new one.
+#[tokio::test]
+async fn a_kicked_key_stays_out_of_its_group() {
+	let (io, im, ikicked) = (ident("o"), ident("m"), ident("kicked"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&im, &intro)], &["team"]);
+	co.peers[0].group = Some("team".into());
+	co.groups[0].deny = vec![key_fp(&ikicked.public())];
+	let o = start(&io, co);
+	let mut m = Raw::connect(&im, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	let other = ident("other");
+	m.send(&vouching(&m, &[&ikicked, &other])).await;
+	until("o to take m's other name", || {
+		o.mesh.st().introduced.contains_key("other")
+	})
+	.await;
+	assert!(!o.mesh.st().introduced.contains_key("kicked"));
+	let renamed = Arc::new(Identity::from_seed_hex("renamed", &ikicked.seed_hex()).unwrap());
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m.send(&vouching(&m, &[&renamed, &other])).await;
+	heard_list(&o, "m", 2).await;
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert!(
+		!o.mesh.st().introduced.contains_key("renamed"),
+		"the key, whatever its name"
+	);
+}

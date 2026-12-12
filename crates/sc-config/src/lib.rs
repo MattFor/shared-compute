@@ -517,6 +517,22 @@ pub struct GroupConfig {
 	/// `limits.files_mb_per_node`. It only ever lowers that, so a whole group gets no more than one node.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub files_total_mb: u64,
+	/// Keys kicked from the group ([`key_fp`]): no member introduces them into it again, and no invite lets them
+	/// join it. `group kick` adds to it; remove a line to let that key back.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub deny: Vec<String>,
+}
+
+/// A key's SHA3-256 in hex: how `[[group]] deny` and kept introductions name it.
+pub fn key_fp(key: &PublicKey) -> String {
+	hex::encode(key.fingerprint())
+}
+
+impl GroupConfig {
+	/// Whether `key` was kicked from this group.
+	pub fn denies(&self, key: &PublicKey) -> bool {
+		!self.deny.is_empty() && self.deny.contains(&key_fp(key))
+	}
 }
 
 fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
@@ -539,6 +555,7 @@ impl Default for GroupConfig {
 			files_max_mb: 0,
 			stash_max_gb: 0,
 			files_total_mb: 0,
+			deny: Vec::new(),
 		}
 	}
 }

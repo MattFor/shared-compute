@@ -408,7 +408,9 @@ pub async fn group(paths: &Paths, cmd: GroupCmd, json: bool) -> Result<i32> {
 		GroupCmd::Kick { name, peer } => {
 			Config::kick(paths, &name, &peer)?;
 			eprintln!(
-				"{peer} removed from group {name}: its key is gone from this node, and so are the nodes it introduced"
+				"{peer} removed from group {name}: its key is gone from this node, and so are the nodes it introduced; \
+				 its key is in the group's `deny`, so no member brings it back and no invite lets it in (remove it \
+				 there to allow it again)"
 			);
 			reload(paths).await;
 			after_kick(paths, &name, &peer).await;
@@ -445,18 +447,14 @@ async fn after_kick(paths: &Paths, group: &str, peer: &str) {
 			.find(|m| m.name == peer)
 	{
 		eprintln!(
-			"{peer} is still a member through an introduction by {}: kick {} too, or it stays reachable",
+			"the daemon still lists {peer} through an introduction by {}: it goes once the daemon reloads",
 			m.introduced_by.as_deref().unwrap_or("another member"),
-			m.introduced_by.as_deref().unwrap_or("that member"),
 		);
 	}
-	if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await {
-		if s.links.iter().any(|l| l.peer == peer) {
-			eprintln!("its link is closing");
-		}
-		if s.invites > 0 {
-			eprintln!("an invite is still open here: with its code {peer} could join again until it closes");
-		}
+	if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await
+		&& s.links.iter().any(|l| l.peer == peer)
+	{
+		eprintln!("its link is closing");
 	}
 }
 

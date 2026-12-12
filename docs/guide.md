@@ -90,7 +90,8 @@ For `alice` and `bob` to run jobs on each other as well, each adds
 `--allow message,introduce,jobs --introduced-allow message,jobs --introduced-send jobs` on its group for `desktop`.
 `group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
-it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
+it introduced, and keeps that key out of the group (`deny`); `group leave team` removes the group with all its peers.
+Every `[[group]]` key: [config.md](config.md).
 
 ### Sharing compute in a team
 

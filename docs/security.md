@@ -330,8 +330,10 @@ What it still sees: this node's name, key, capabilities, load, hostname and kind
 name), and this node's own chat broadcasts: by design, `send all` from this node reaches every group it is in as
 well as its own mesh, so address the owner's machines by name when a group must not read along. Leave a group
 (`shared-compute group leave NAME`) to drop its peers, keys and introductions at once; remove its workspaces and
-received files as for any revoked node. `group kick NAME PEER` drops one peer the same way; a node it introduced stays
-only while another member still lists it, and `group kick` names that member.
+received files as for any revoked node. `group kick NAME PEER` drops one peer the same way and puts its key in the
+group's `deny`, so no other member brings it back and no invite lets it join that group again, under any name; a
+node it introduced stays only while another member still lists it. The person behind it can still make a new key and
+be introduced under it by a member who agrees.
 
 The listener:
 

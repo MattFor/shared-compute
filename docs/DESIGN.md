@@ -742,8 +742,10 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   origin sent.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
   they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way,
-  and refuses a peer of another group or of none. A node it introduced stays known only while another member with
-  `introduce` lists it; `group kick` says so.
+  and refuses a peer of another group or of none. It also writes the peer's key (its SHA3-256 in hex) to the
+  group's `deny`: no member's introduction brings that key into the group again, under any name, and no invite
+  lets it join the group. Removing the line lets it back. A node it introduced stays known only while another
+  member with `introduce` lists it.
 - `group create NAME [OPTIONS]` adds a `[[group]]` with the defaults above, changed by the options, and refuses an
   existing name. `group set NAME [OPTIONS]` changes only the keys given: `none` empties a list, `default` unsets an
   `introduced_*` key, 0 unsets a limit. Both edit `config.toml` with `toml_edit` (comments stay) and reload the

@@ -433,6 +433,9 @@ fn clash(cfg: &Config, known: &[(String, Vec<u8>)], name: &str, key: &PublicKey,
 	if !is_name(name) || name.len() > 64 || !is_name(group) {
 		return Some("names must be lowercase kebab-case".into());
 	}
+	if cfg.group(group).is_some_and(|g| g.denies(key)) {
+		return Some(format!("that key was kicked from group {group} (its `deny`)"));
+	}
 	let why = match cfg.peer(name) {
 		_ if name == cfg.name => Some(taken(name)),
 		Some(p) if p.key != *key => Some(taken(name)),
@@ -954,6 +957,10 @@ mod tests {
 		assert!(clash(&cfg, &known, "y", &k1, "team").is_some_and(|w| w.contains("another name")));
 		assert!(clash(&cfg, &known, "me", &k2, "team").is_some());
 		assert_eq!(clash(&cfg, &known, "y", &k2, "team"), None);
+		// F9: a key kicked from the group joins it by no invite, under any name.
+		let mut kicked = cfg.clone();
+		kicked.groups[0].deny = vec![sc_config::key_fp(&k2)];
+		assert!(clash(&kicked, &known, "y", &k2, "team").is_some_and(|w| w.contains("kicked")));
 		assert_eq!(fresh_group(&cfg, "x"), "x");
 		assert_eq!(
 			fresh_group(&cfg, "team"),

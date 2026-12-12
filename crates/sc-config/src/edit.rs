@@ -325,7 +325,26 @@ fn kick_unlocked(f: &Path, group: &str, peer: &str) -> Result<()> {
 		}
 		Some(Some(_)) => {}
 	}
+	let fp = cfg.peer(peer).map(|p| crate::key_fp(&p.key));
 	remove_peer_unlocked(f, peer)?;
+	// Kept out of the group: no member brings that key back, and no invite lets it in.
+	if let Some(fp) = fp {
+		let mut doc = read(f)?;
+		let t = doc
+			.get_mut("group")
+			.and_then(Item::as_array_of_tables_mut)
+			.and_then(|a| a.iter_mut().find(|t| named(t, group)))
+			.with_context(|| format!("[[group]] {group} is not a table in config.toml"))?;
+		let deny = t
+			.entry("deny")
+			.or_insert(value(toml_edit::Array::new()))
+			.as_array_mut()
+			.with_context(|| format!("`deny` of [[group]] {group} is not a list"))?;
+		if !deny.iter().any(|v| v.as_str() == Some(fp.as_str())) {
+			deny.push(fp);
+		}
+		write(f, &doc)?;
+	}
 	load(f).context("the edited config.toml does not load")?;
 	Ok(())
 }
@@ -652,7 +671,8 @@ mod tests {
 			group: g.map(String::from),
 			..PeerConfig::new(n, Identity::generate(n).public())
 		};
-		Config::upsert_peer(&p, &peer("guest", Some("hack"))).unwrap();
+		let guest = peer("guest", Some("hack"));
+		Config::upsert_peer(&p, &guest).unwrap();
 		Config::upsert_peer(&p, &peer("stranger", Some("other"))).unwrap();
 		Config::upsert_peer(&p, &peer("home", None)).unwrap();
 		for (who, why) in [
@@ -668,6 +688,9 @@ mod tests {
 		Config::kick(&p, "hack", "guest").unwrap();
 		let c = Config::load(&p).unwrap();
 		assert!(c.peer("guest").is_none() && c.group("hack").is_some() && c.peers.len() == 2);
+		// F9: its key stays out of that group only.
+		assert!(c.group("hack").unwrap().denies(&guest.key));
+		assert!(!c.group("other").unwrap().denies(&guest.key));
 	}
 
 	#[test]

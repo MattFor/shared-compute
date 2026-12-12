@@ -168,9 +168,7 @@ pub fn fingerprint(key: &PublicKey) -> String {
 }
 
 /// A key's whole SHA3-256 in hex: what binds a custody record (and a group's `deny`) to one key.
-pub fn key_fp(key: &PublicKey) -> String {
-	hex::encode(key.fingerprint())
-}
+pub use sc_config::key_fp;
 
 struct State {
 	cfg: Arc<Config>,
@@ -663,6 +661,11 @@ impl State {
 		ev
 	}
 
+	/// Whether `key` was kicked from group `g` (never outside groups).
+	fn denied(&self, g: Option<&str>, key: &PublicKey) -> bool {
+		g.and_then(|g| self.cfg.group(g)).is_some_and(|g| g.denies(key))
+	}
+
 	/// Whether an introduced node in group `g` (`None`: outside groups) may introduce others.
 	fn introduced_may_introduce(&self, g: Option<&str>) -> bool {
 		introduced_allow(&self.cfg, g).contains(&Permission::Introduce)
@@ -687,7 +690,12 @@ impl State {
 		let mut per_by: BTreeMap<String, usize> = BTreeMap::new();
 		for groups in [false, true] {
 			for (n, old) in &self.introduced {
-				if old.group.is_some() != groups || intro.contains_key(n) || self.cfg.peer(n).is_some() || n == me {
+				if old.group.is_some() != groups
+					|| intro.contains_key(n)
+					|| self.cfg.peer(n).is_some()
+					|| n == me
+					|| self.denied(old.group.as_deref(), &old.key)
+				{
 					continue;
 				}
 				let heard = self.nodes.get(&old.by).is_some_and(|x| x.info.is_some());
@@ -735,6 +743,10 @@ impl State {
 						let Some(key) = PublicKey::from_slice(&p.key).ok().filter(|k| !k.is_legacy()) else {
 							continue;
 						};
+						// A key kicked from the group stays out, whoever vouches for it.
+						if self.denied(group.as_deref(), &key) {
+							continue;
+						}
 						let claim = Intro {
 							key,
 							by: name.clone(),

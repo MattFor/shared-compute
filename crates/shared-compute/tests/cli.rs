@@ -2044,8 +2044,12 @@ fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
 	assert!(o.status.success(), "{err}");
 	assert!(err.contains("c removed from group hack"), "{err}");
 	assert!(err.contains("its link is closing"), "{err}");
-	assert!(err.contains("with its code c could join again"), "{err}");
-	assert!(!std::fs::read_to_string(&file).unwrap().contains("name = \"c\""));
+	assert!(
+		err.contains("no member brings it back and no invite lets it in"),
+		"{err}"
+	);
+	let kept = std::fs::read_to_string(&file).unwrap();
+	assert!(!kept.contains("name = \"c\"") && kept.contains("deny = ["), "{kept}");
 	let o = sc(f.path(), &["group", "kick", "hack", "d"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert!(text(&o.stderr).contains("group show"), "{}", text(&o.stderr));
@@ -2066,10 +2070,10 @@ fn kick_says_when_another_member_still_introduces_the_peer() {
 	let err = text(&o.stderr);
 	assert!(o.status.success(), "{err}");
 	assert!(
-		err.contains("b is still a member through an introduction by c: kick c too"),
+		err.contains("the daemon still lists b through an introduction by c"),
 		"{err}"
 	);
-	assert!(!err.contains("could join again") && !err.contains("its link"), "{err}");
+	assert!(!err.contains("its link"), "{err}");
 }
 
 #[test]
