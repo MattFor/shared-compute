@@ -209,10 +209,10 @@ impl Wake {
 	}
 
 	/// A hook or a waiter reported; true when the activity changed. A waiter's report older than the last report (a
-	/// waiter that reconnects after a restart, mid-turn) keeps the activity.
+	/// waiter that reconnects after a restart, mid-turn) keeps the activity; one with no time (an older waiter) applies.
 	fn report(&mut self, key: Key, r: Report) -> bool {
 		let s = self.entry(key, r.activity);
-		let newer = !r.waiter || r.at_ms >= s.at_ms;
+		let newer = !r.waiter || r.at_ms == 0 || r.at_ms >= s.at_ms;
 		let changed = newer && s.activity != r.activity;
 		if newer {
 			(s.activity, s.at, s.at_ms) = (r.activity, Instant::now(), s.at_ms.max(r.at_ms));
@@ -324,13 +324,23 @@ pub(crate) fn report(node: &Node, s: &SessionInfo, activity: Option<Activity>, p
 	}
 }
 
-/// A waiter found its hook in the foreground and ended: say so once per session in the log, and in `status`.
-pub(crate) fn foreground(node: &Node, s: &SessionInfo) {
-	if sc_agents::adapter(&s.agent).is_none() {
+/// A waiter found its hook in the foreground and ended at the session's stop event (`at_ms`): the session is idle
+/// with no waiter, so it gets notices. Said in the log (not again while the same session repeats it) and in `status`.
+pub(crate) fn foreground(node: &Node, s: &SessionInfo, at_ms: u64) {
+	if !runs_agent(&s.agent, s.pid) || node.register(s.clone()).is_err() {
 		return;
 	}
-	let key = (s.agent.clone(), sc_config::text::one_line(&s.id, 64));
+	let key = (s.agent.clone(), s.id.clone());
+	let r = Report {
+		activity: Activity::Stopped,
+		at_ms,
+		pid: s.pid,
+		pane: None,
+		person: false,
+		waiter: true,
+	};
 	let mut w = lock(&node.wake);
+	let changed = w.report(key.clone(), r);
 	if w.foreground.as_ref().is_none_or(|(k, _)| *k != key) {
 		warn!(
 			session = %key.1,
@@ -340,6 +350,10 @@ pub(crate) fn foreground(node: &Node, s: &SessionInfo) {
 		);
 	}
 	w.foreground = Some((key, sc_proto::now_ms()));
+	drop(w);
+	if changed {
+		node.inbox_seq.send_modify(|n| *n += 1);
+	}
 }
 
 /// Whether `pid` is a live process of `agent` (proof that a hook runs under that agent).
@@ -404,19 +418,11 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 		return ApiResponse::End;
 	}
 	let key = (session.agent.clone(), session.id.clone());
-	{
-		let w = lock(&node.wake);
-		if !w.room_for_waiter(&key) || w.sessions.get(&key).is_some_and(|s| s.capped(&cfg.wake)) {
-			return ApiResponse::End;
-		}
-	}
-	if node.register(session.clone()).is_err() {
+	if !lock(&node.wake).room_for_waiter(&key) || node.register(session.clone()).is_err() {
 		return ApiResponse::End;
 	}
 	let me = {
 		let mut w = lock(&node.wake);
-		w.next_waiter += 1;
-		let n = w.next_waiter;
 		let r = Report {
 			activity,
 			at_ms,
@@ -425,11 +431,24 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 			person: false,
 			waiter: true,
 		};
+		// Reported even when this waiter ends below: a session woken too often in a row is idle, for its notice.
 		w.report(key.clone(), r);
-		w.entry(key.clone(), activity).waiter = Some(n);
-		n
+		let capped = w.sessions.get(&key).is_none_or(|s| s.capped(&cfg.wake));
+		// A stop waiter in the background: its agent no longer runs waiters in the foreground.
+		if !capped && activity == Activity::Stopped && w.foreground.as_ref().is_some_and(|((a, _), _)| *a == key.0) {
+			w.foreground = None;
+		}
+		w.next_waiter += 1;
+		let n = w.next_waiter;
+		if let Some(s) = w.sessions.get_mut(&key).filter(|_| !capped) {
+			s.waiter = Some(n);
+		}
+		(!capped).then_some(n)
 	};
 	node.inbox_seq.send_modify(|n| *n += 1);
+	let Some(me) = me else {
+		return ApiResponse::End;
+	};
 	let answer = waiting(node, &key, me, wait_s.min(MAX_WAIT_S), r).await;
 	let mut w = lock(&node.wake);
 	if let Some(s) = w.sessions.get_mut(&key)
@@ -846,6 +865,14 @@ mod tests {
 		};
 		assert!(w.report(key.clone(), fresh));
 		assert_eq!(w.sessions[&key].activity, Activity::Stopped);
+		// A waiter that sends no time (one older than this daemon) is applied, as before.
+		w.report(key.clone(), hook(Activity::Working, None));
+		let untimed = Report {
+			at_ms: 0,
+			waiter: true,
+			..hook(Activity::Stopped, None)
+		};
+		assert!(w.report(key.clone(), untimed));
 	}
 
 	/// After a restart every session counts as woken when the daemon started, so `min_gap_s` holds across it.

@@ -174,6 +174,41 @@ impl Node {
 		claude
 	}
 
+	/// Claude Code's `UserPromptSubmit` hook for session `id` with a prompt a person typed.
+	#[cfg(target_os = "linux")]
+	fn prompt(&self, id: &str, text: &str) -> Out {
+		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": "UserPromptSubmit", "prompt": text});
+		finish(
+			self.command(&["hook", "claude", "UserPromptSubmit"], false),
+			&input.to_string(),
+			WAIT,
+		)
+	}
+
+	/// One stand-in Claude Code for session `id` that runs its stop waiter `n` times, as after each turn: the `i`-th
+	/// once the file `go{i}` exists in the folder returned, which then holds its exit code (`code{i}`) and stderr
+	/// (`err{i}`). It stays alive after the last, so its session does too.
+	#[cfg(target_os = "linux")]
+	fn waiters(&self, id: &str, n: u32) -> PathBuf {
+		let claude = self.claude();
+		let dir = self.path(&format!("waiters-{id}"));
+		std::fs::create_dir_all(&dir).unwrap();
+		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": "Stop"}).to_string();
+		let script = format!(
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"cli\",\"kind\":\"interactive\",\"status\":\"idle\",\
+			 \"statusUpdatedAt\":1}}' {id} > .claude/sessions/$$.json; i=1; while [ $i -le {n} ]; do \
+			 while [ ! -e {d}/go$i ]; do sleep 0.1; done; printf %s {input} | {BIN} hook claude Stop+wait 2> {d}/err$i; \
+			 echo $? > {d}/code$i.new; mv {d}/code$i.new {d}/code$i; i=$((i+1)); done; sleep 120",
+			id = q(id),
+			d = q(&dir.display().to_string()),
+			input = q(&input),
+			BIN = q(BIN),
+		);
+		let cmd = self.program(&claude, &["-c", &script], false);
+		std::thread::spawn(move || finish(cmd, "", 4 * WAIT));
+		dir
+	}
+
 	/// `shared-compute ARGS` run inside session `id`'s stand-in Claude Code, so `send` names that session as sender.
 	#[cfg(target_os = "linux")]
 	fn as_session(&self, id: &str, args: &[&str]) -> Out {
@@ -2270,18 +2305,104 @@ fn a_waiter_outlives_a_daemon_restart() {
 #[test]
 fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
-	let a = Node::lone(root.path(), |c| c.wake.min_gap_s = 1);
+	let notices = root.path().join("notices.txt");
+	let file = q(&notices.display().to_string());
+	let a = Node::lone(root.path(), |c| {
+		c.wake.min_gap_s = 1;
+		c.presence.source = "command".into();
+		c.presence.idle_command = "echo 1000".into();
+		c.notify.command = format!("printf '%s\\n' \"$SC_BODY\" >> {file}");
+	});
 	let _stops = Stops(&a);
-	let o = a
-		.waiter_with("held", "Stop", "", "cli", false, "busy")
-		.recv_timeout(Duration::from_secs(10))
-		.expect("a waiter in the foreground to end");
-	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+	// Its stand-in Claude Code stays alive after the waiter, as the real one does.
+	let out = root.path().join("waiter.out");
+	let redirect = format!("> {} 2>&1; sleep 60", q(&out.display().to_string()));
+	let _held = a.waiter_with("held", "Stop", &redirect, "cli", false, "busy");
+	until("the waiter in the foreground to end", || {
+		a.json(&["status"])["wake_off"].as_str().is_some()
+	});
+	until("the waiter to exit", || {
+		!procs(&a.home)
+			.into_iter()
+			.any(|p| sc_agents::process(p).is_some_and(|i| i.cmdline.contains("Stop+wait")))
+	});
+	assert_eq!(std::fs::read_to_string(&out).unwrap(), "", "it printed something");
 	let st = a.json(&["status"]);
 	let off = st["wake_off"].as_str().unwrap_or_default();
 	assert!(off.contains("claude:held") && off.contains("foreground"), "{st}");
-	// The same record with the hook in the background keeps its waiter.
+	// The session is idle with no waiter: a message gets a notice within seconds.
+	a.ok(&["send", "claude:held@a", "hello"]);
+	until("the notice", || {
+		std::fs::read_to_string(&notices).is_ok_and(|n| n.contains("is waiting for claude:held@a"))
+	});
+	// The same record with the hook in the background keeps its waiter, and shows the agent runs it there now.
 	let w = a.waiter("kept", "Stop", "");
 	until("the waiter to register", || a.has_session("kept"));
 	assert!(w.recv_timeout(Duration::from_secs(5)).is_err(), "the waiter ended");
+	assert!(a.json(&["status"])["wake_off"].is_null());
+}
+
+/// Two wakes in a row with no prompt from a person, with `unattended = 2`: the second says it is the last, the next
+/// waiter ends at once, and a message then gets a notice that says why. A person's prompt lets wakes come again.
+#[cfg(target_os = "linux")]
+#[test]
+fn wakes_in_a_row_end_until_a_person_prompts() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let notices = root.path().join("notices.txt");
+	let file = q(&notices.display().to_string());
+	let a = Node::lone(root.path(), |c| {
+		c.wake.min_gap_s = 1;
+		c.wake.unattended = 2;
+		c.presence.source = "command".into();
+		c.presence.idle_command = "echo 1000".into();
+		c.notify.command = format!("printf '%s\\n' \"$SC_BODY\" >> {file}");
+	});
+	let _stops = Stops(&a);
+	let id = "unattended";
+	let dir = a.waiters(id, 4);
+	let run = |i: u32| std::fs::write(dir.join(format!("go{i}")), "").unwrap();
+	let ended = |i: u32| {
+		until(&format!("waiter {i} to end"), || dir.join(format!("code{i}")).exists());
+		let code = std::fs::read_to_string(dir.join(format!("code{i}"))).unwrap();
+		(
+			code.trim().to_string(),
+			std::fs::read_to_string(dir.join(format!("err{i}"))).unwrap(),
+		)
+	};
+	let send = |text: &str| a.ok(&["send", &format!("claude:{id}@a"), text]);
+	let last = "[shared-compute] this is the last wake until a person prompts this session";
+
+	run(1);
+	until("the first waiter to register", || a.has_session(id));
+	send("one");
+	let (code, err) = ended(1);
+	assert!(
+		code == "2" && err.contains("one") && !err.contains(last),
+		"{code} {err}"
+	);
+	run(2);
+	send("two");
+	let (code, err) = ended(2);
+	assert!(
+		code == "2" && err.starts_with(last) && err.contains("two"),
+		"{code} {err}"
+	);
+	// Capped: the next stop waiter ends at once, and a message gets a notice that says why, within seconds.
+	run(3);
+	assert_eq!(ended(3), ("0".into(), String::new()));
+	send("three");
+	until("the notice that says why", || {
+		std::fs::read_to_string(&notices)
+			.is_ok_and(|n| n.contains("woken 2 times in a row with no prompt from a person"))
+	});
+	// A person's prompt shows the message and starts the count again.
+	let o = a.prompt(id, "go on");
+	assert!(o.stdout.contains("three"), "{}", o.stdout);
+	run(4);
+	send("four");
+	let (code, err) = ended(4);
+	assert!(
+		code == "2" && err.contains("four") && !err.contains(last),
+		"{code} {err}"
+	);
 }

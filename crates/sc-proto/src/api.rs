@@ -113,6 +113,10 @@ pub enum ApiRequest {
 	WaiterForeground {
 		/// The session.
 		session: SessionInfo,
+		/// Wall clock (ms) of the stop event that started the waiter: the session is idle since, unless a hook said
+		/// otherwise later.
+		#[serde(default)]
+		at_ms: u64,
 	},
 	/// Mark these messages read by `session` (a waiter, once it printed them).
 	Ack {

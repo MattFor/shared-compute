@@ -990,7 +990,9 @@ ApiRequest =
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken;
                                              // `at_ms`: when its hook event fired
-  WaiterForeground { session: SessionInfo }  // a waiter its agent runs in the foreground ends: Ok
+  WaiterForeground { session: SessionInfo, at_ms }
+                                             // a waiter its agent runs in the foreground ends; the session is
+                                             // stopped since `at_ms`: Ok
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
@@ -1391,10 +1393,10 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    `statusUpdatedAt` of the turn's prompt; a background hook turns it `idle` at once. So a stop waiter reads the
    record for up to 3 s and stays only when `kind` is `interactive` and `status` is `idle`, or `statusUpdatedAt` is
    not older than the waiter's start (a new turn began). Otherwise it sends `WaiterForeground`, prints nothing and
-   exits 0. The daemon logs a warning (not again while the same session keeps reporting it), and `doctor` shows a
-   `wake` line, until the agent is updated.
-   That session gets `notice` instead. A `SessionStart` hook never blocks the prompt, so a start waiter skips this
-   check.
+   exits 0. The daemon counts the session as stopped from that event, so it gets `notice` instead. It logs a warning
+   (not again while the same session keeps reporting it), and `status` and `doctor` show a `wake` line until a stop
+   waiter of that agent runs in the background. A `SessionStart` hook never blocks the prompt, so a start waiter
+   skips this check.
    The daemon, too, gives `native` only to a waiter whose session names a live process of that agent, whose own
    session record names that session.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
@@ -1411,7 +1413,8 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    - the pane is in no tmux mode, and one of the last two non-empty lines of the visible pane holds the marker.
 
    Then the line is typed literally and 300 ms pass. The pane is read again: the marker must be gone (the composer
-   holds text) and the line's start must be on one of its last five non-empty lines, not anywhere on screen. Then
+   holds text) and the line's start must be on one of its last five non-empty lines, plus the lines the line wraps
+   to at the pane's width, not anywhere on screen. Then
    Enter is sent once, never retried. A hook event between the plan and the typing cancels the keys. When a check
    fails, nothing more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is
    idle is also the finish-notice hook, so `integrate` registers it once for such an agent. The line is `KEYS_LINE`,
@@ -1454,8 +1457,9 @@ reaches the count opens with one fixed line of this node:
 [shared-compute] this is the last wake until a person prompts this session: it was woken 50 times in a row without one ([wake] unattended in the config). End any exchange with other agents now.
 ```
 
-After it the session gets `notice` only, and the notice says why. An agent with no prompt event (Antigravity) never
-resets the count: after `unattended` wakes it gets notices until the daemon restarts.
+After it the session gets `notice` only, and the notice says why: its next stop waiter reports the stop and ends at
+once. An agent with no prompt event (Antigravity) never resets the count: after `unattended` wakes it gets notices
+until the daemon restarts.
 
 These lines have no wrapper and no quote mark, and a message cannot produce them: every line of a message is quoted.
 They are the only text a waiter prints besides the wrapped messages.

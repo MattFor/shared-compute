@@ -173,8 +173,9 @@ introduction and in none of this node's groups. [agents.md](agents.md#wake) has 
 | `from_groups` | boolean | `false` | Let members of this node's groups wake sessions too.                                                                                               |
 
 A wake the limits hold back waits until they allow it, and its woken text then says so. The last wake before the
-`unattended` cap says that it is the last one, and the notices after it say why. The defaults are a proposal:
-change them to suit how long agents here may talk to each other unattended. The counts live in the daemon's memory:
+`unattended` cap says that it is the last one, and the notices after it say why. The default of `unattended` (50) is
+a proposal: change it to suit how long agents here may talk to each other unattended. The counts live in the
+daemon's memory:
 after a restart every session counts as woken at that moment (`min_gap_s`), and the hourly and `unattended` counts
 start again. No hook and no MCP tool can change this section.
 

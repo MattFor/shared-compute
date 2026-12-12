@@ -218,7 +218,7 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 			let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
 				.await
 				.ok()?;
-			let _ = c.request(&ApiRequest::WaiterForeground { session }).await;
+			let _ = c.request(&ApiRequest::WaiterForeground { session, at_ms }).await;
 			return None;
 		}
 		let end = Instant::now() + Duration::from_secs(WAITER_WAIT_S);

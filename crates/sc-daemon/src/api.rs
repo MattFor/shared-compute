@@ -166,8 +166,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			wait_s,
 			at_ms,
 		} => crate::wake::waiter(node, session, activity, pane, wait_s, at_ms, r).await,
-		ApiRequest::WaiterForeground { session } => {
-			crate::wake::foreground(node, &session);
+		ApiRequest::WaiterForeground { session, at_ms } => {
+			crate::wake::foreground(node, &session, at_ms);
 			ApiResponse::Ok
 		}
 		ApiRequest::Ack { session, ids } => {
