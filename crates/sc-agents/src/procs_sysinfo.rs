@@ -65,6 +65,7 @@ impl Procs for Table {
 			cwd: p.cwd().map(PathBuf::from).unwrap_or_default(),
 			started_ms: Some(p.start_time() * 1000).filter(|t| *t > 0),
 			user: p.user_id().map(|u| format!("{u:?}")),
+			terminal: None,
 		})
 	}
 

@@ -576,9 +576,16 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   only when the marker is gone and the typed line shows at the bottom of the pane. A dialog (an update offer, a
   trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
   notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
-  Two limits are known. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets
-  Enter when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof`
-  calls of the foreground check have no time limit.
+  A Codex session whose hooks run under Codex's app server takes the one Codex terminal UI of this user that holds
+  a terminal in the foreground in the session's folder, and the pane that UI's own environment names. The server's
+  environment, which names whichever pane first started it, is never used. None or several such UIs: no keys. A
+  session gets no keys once another session of its agent reported the same process later.
+  Known limits. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets Enter
+  when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof` calls of
+  the foreground check have no time limit. The folder rule cannot tell the session of another app-server client
+  (an editor) from the one terminal UI in its folder, so the line may go to that UI's session. A terminal UI that
+  started a new session (`/new`) keeps the older session's keys until the new one's first hook event. Either way
+  the line is this node's fixed text and the message stays in its own session's inbox.
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
   it), get an immediate, silent exit. A Claude Code too old to run the stop hook in the background (its session

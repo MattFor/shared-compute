@@ -224,6 +224,17 @@ impl Fake {
 		symlink(cwd, d.join("cwd")).unwrap();
 	}
 
+	/// Put process `pid` on terminal `tty`, in the foreground or not (`stat` fields pgrp, tty_nr and tpgid).
+	fn on_terminal(&self, pid: u32, tty: u64, foreground: bool) {
+		let f = self.proc.join(pid.to_string()).join("stat");
+		let stat = std::fs::read_to_string(&f).unwrap();
+		let (head, rest) = stat.rsplit_once(") ").unwrap();
+		let mut v: Vec<String> = rest.split_whitespace().map(String::from).collect();
+		let tpgid = if foreground { pid } else { pid + 1 };
+		(v[2], v[4], v[5]) = (pid.to_string(), tty.to_string(), tpgid.to_string());
+		std::fs::write(f, format!("{head}) {}\n", v.join(" "))).unwrap();
+	}
+
 	fn file(&self, rel: &str, body: &str) -> PathBuf {
 		let p = self.home.join(rel);
 		std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -459,6 +470,20 @@ fn whoami_nearest_agent_decides() {
 		(me.agent.as_str(), me.id.as_str(), me.cwd.as_str()),
 		("claude", "c-1", "/work/from-file")
 	);
+
+	// A command of Codex's app server: the thread from its variable, but no pid, since the server outlives it.
+	f.process(
+		220,
+		1,
+		"codex",
+		&["codex", "app-server", "--listen", "unix://"],
+		"/work/a",
+		&[],
+	);
+	f.process(221, 220, "bash", &["bash"], "/work/a", &[("CODEX_THREAD_ID", "x-8")]);
+	f.process(222, 221, "shared-compute", &["shared-compute"], "/work/a", &[]);
+	let me = whoami_in(&adapters(), &f.home, &ProcFs(&f.proc), 222).unwrap();
+	assert_eq!((me.agent.as_str(), me.id.as_str(), me.pid), ("codex", "x-8", None));
 
 	// No agent above.
 	f.process(300, 1, "bash", &["bash"], "/", &[]);
@@ -726,4 +751,48 @@ fn the_subagent_comes_from_the_hook_input() {
 		"the main thread with --agent"
 	);
 	assert_eq!(subagent(&json!({"agent_id": "x".repeat(500)})).unwrap().len(), 128);
+}
+
+/// A Codex session whose hooks run under the app server belongs to the one terminal held in the foreground by a
+/// Codex process in its folder (HOOKS.md, Wake): never the server, nor one in another folder, in the background or
+/// of another user. Two such terminals, or none: no terminal UI.
+#[cfg(unix)]
+#[test]
+fn a_session_under_the_app_server_has_the_one_codex_terminal_in_its_folder() {
+	let f = Fake::new();
+	let codex = get("codex");
+	let ui = |f: &Fake| terminal_ui(codex.as_ref(), &ProcFs(&f.proc), Path::new("/work/b"));
+	// The server works in the session's folder and, here, even holds a terminal: it never counts.
+	f.process(
+		210,
+		1,
+		"codex",
+		&["codex", "app-server", "--listen", "unix://"],
+		"/work/b",
+		&[],
+	);
+	f.on_terminal(210, 5, true);
+	assert!(codex.hosts_clients(&ProcFs(&f.proc).read(210).unwrap()));
+	assert!(ui(&f).is_err(), "no terminal UI yet");
+	// Skipped: another folder, the background, another user, another agent.
+	f.process(300, 1, "codex", &["codex"], "/work/c", &[]);
+	f.on_terminal(300, 6, true);
+	f.process(310, 1, "codex", &["codex"], "/work/b", &[]);
+	f.on_terminal(310, 7, false);
+	f.process(320, 1, "codex", &["codex"], "/work/b", &[]);
+	f.on_terminal(320, 8, true);
+	std::fs::write(f.proc.join("320/status"), uid_line(1001)).unwrap();
+	f.process(330, 1, "claude", &["claude"], "/work/b", &[]);
+	f.on_terminal(330, 9, true);
+	f.process(340, 1, "codex", &["codex", "fix the app-server bug"], "/work/b", &[]);
+	assert!(ui(&f).is_err(), "{:?}", ui(&f));
+	// A launcher and the binary it starts share one terminal: one terminal UI.
+	f.process(200, 1, "node", &["node", "/opt/bin/codex"], "/work/b", &[]);
+	f.process(201, 200, "codex", &["/opt/vendor/codex"], "/work/b", &[]);
+	f.on_terminal(200, 10, true);
+	f.on_terminal(201, 10, true);
+	assert_eq!(ui(&f), Ok(200));
+	// A second terminal UI in the folder: none can be told from the other.
+	f.on_terminal(340, 11, true);
+	assert_eq!(ui(&f), Err("2 terminals run codex in the session's folder".into()));
 }

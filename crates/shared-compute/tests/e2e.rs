@@ -1964,6 +1964,123 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 	tmux(&["kill-server"]);
 }
 
+/// A Codex session whose hooks run under Codex's app server (HOOKS.md, Wake): `uis` stand-in terminal UIs (copies of
+/// `sh` named `codex`) show the empty prompt in tmux panes in the session's folder, each writing what it reads to its
+/// own file. Then a stand-in `codex app-server` in that folder, in a process group of its own (so it holds no
+/// terminal) and with a stale `TMUX`, runs the stop hook. `None` (skipped) without tmux.
+#[cfg(target_os = "linux")]
+fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, Bg)> {
+	use std::os::unix::process::CommandExt;
+	if Command::new("tmux").arg("-V").output().is_err() {
+		eprintln!("skipped: tmux is not installed");
+		return None;
+	}
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.wake.keys = vec!["codex".into()];
+			// No wake in the first minute after the daemon started.
+			c.wake.min_gap_s = 1;
+		}
+	});
+	let a = m.node("a");
+	let codex = a.path("codex");
+	std::fs::copy("/bin/sh", &codex).unwrap();
+	let work = a.path("work");
+	std::fs::create_dir(&work).unwrap();
+	let socket = a.path("tmux.sock").display().to_string();
+	let mut got = Vec::new();
+	for i in 0..uis {
+		got.push(a.path(&format!("got{i}")));
+		let script = format!(
+			"printf '› \\n\\n  ? for shortcuts\\r'; read l; printf %s \"$l\" > {}; sleep 60",
+			q(&got[i].display().to_string())
+		);
+		let (name, dir) = (format!("ui{i}"), work.display().to_string());
+		let args = [
+			"-S",
+			&socket,
+			"-f",
+			"/dev/null",
+			"new-session",
+			"-d",
+			"-s",
+			&name,
+			"-x",
+			"100",
+			"-y",
+			"20",
+		];
+		let mut all = args.to_vec();
+		all.extend(["-c", &dir, codex.to_str().unwrap(), "-c", &script]);
+		let o = finish(a.program(Path::new("tmux"), &all, false), "", WAIT);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		until("the stand-in to show its prompt", || {
+			let shown = finish(
+				a.program(
+					Path::new("tmux"),
+					&["-S", &socket, "capture-pane", "-p", "-t", &name],
+					false,
+				),
+				"",
+				WAIT,
+			);
+			shown.stdout.contains("? for shortcuts")
+		});
+	}
+	// The real server takes its script from its arguments; this `sh` reads it from the file named `app-server`.
+	let input = json!({"session_id": SID, "cwd": work, "hook_event_name": "Stop"}).to_string();
+	let script = format!(
+		"printf %s {} | {} hook codex Stop >/dev/null 2>&1; sleep 600\n",
+		q(&input),
+		q(BIN)
+	);
+	std::fs::write(work.join("app-server"), script).unwrap();
+	let mut server = a.program(&codex, &["app-server"], false);
+	server
+		.current_dir(&work)
+		.env("TMUX", "/nonexistent/stale-tmux,1,0")
+		.env("TMUX_PANE", "%0")
+		.stdin(Stdio::null())
+		.process_group(0);
+	let server = Bg(server.spawn().unwrap());
+	until("the stop hook to register the session", || a.has_session(SID));
+	Some((m, got, server))
+}
+
+/// The line reaches the one terminal UI in the session's folder, though the hook runs under the app server.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_types_the_line_into_the_terminal_ui_of_an_app_server_session() {
+	let Some((m, got, _server)) = app_server_session(1) else {
+		return;
+	};
+	m.node("b").ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
+	until("the line to be typed and submitted", || {
+		std::fs::read_to_string(&got[0]).is_ok_and(|s| !s.is_empty())
+	});
+	assert_eq!(std::fs::read_to_string(&got[0]).unwrap(), sc_agents::keys::KEYS_LINE);
+}
+
+/// Two terminal UIs in the session's folder: neither is known to be the session's, so nothing is typed.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_terminal_uis_in_the_folder_of_an_app_server_session_get_no_keys() {
+	let Some((m, got, _server)) = app_server_session(2) else {
+		return;
+	};
+	let a = m.node("a");
+	let id = m.node("b").ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
+	let id = id.stdout.trim();
+	until("the message to arrive", || {
+		by_id(&a.inbox(&format!("codex:{SID}")), id).is_some()
+	});
+	// More than two rounds of the wake task.
+	std::thread::sleep(Duration::from_secs(5));
+	for g in &got {
+		assert!(std::fs::read_to_string(g).is_err(), "typed into {}", g.display());
+	}
+}
+
 /// The pressure hint (DESIGN.md, Agents, Pressure hint): a busy node whose peer is idle tells a hook, once per
 /// session and subagent, `status` and MCP `mesh_status` say it too, and `[hints] pressure = false` silences it. The
 /// load comes from test files (only a debug build reads them); the admission mode is the default.
