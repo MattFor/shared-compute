@@ -736,7 +736,7 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   them; what a node held already goes no further, so passing on ends.
 - **Catch-up**: when such a peer becomes reachable (`NodeUp`), and after a config reload, a node sends it a
   `Digest` of every id it holds. The peer answers with what the digest lacks: its live notes the sender does not
-  hold, and its removals the sender does not hold as removals, in bodies of at most 256 KiB. It answers any digest
+  hold, and its removals the sender does not hold as removals, in CBOR-encoded bodies of at most 256 KiB. It answers any digest
   from a peer it takes notes from, at most 10 per peer an hour: a node sends a digest only to a peer it takes notes
   from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent that peer a digest
   within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a node also sends
