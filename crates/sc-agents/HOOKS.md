@@ -54,15 +54,16 @@ marker gone: all three markers vanish once the composer holds text (measured).
   `"timeout": 4000` and a 3720 s sleep started at 16:01:13.94 UTC and woke the session at 17:03:13.96, 62 minutes
   later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
   `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
-  a week. Whether Claude Code keeps a background hook that long is not measured.
+  a week. A background hook was measured to live 2 hours and then wake the session; a week is not measured.
 - **Foreground or background.** 2.1.341 and 2.1.346 run an `asyncRewake` hook in the background and wake on its
   exit 2 (both measured). A Claude Code without it would run the `Stop` hook in the foreground and wait on the
   waiter. So a stop waiter stays only when the session record says `kind: "interactive"` and a `version` of
   2.1.341 or later; else it ends at once, and `doctor` says native wake is off for that session. The record's
-  `status` cannot tell the two apart: while a foreground `Stop` hook runs it stays `busy` (measured), but it also
-  stays `busy` over a stop while the session's background agents run (measured on a real session). A background
-  hook otherwise shows `idle`, or `shell` when the turn left a background command running. A `SessionStart` hook
-  never blocks the prompt.
+  `status` cannot tell the two apart: while a foreground `Stop` hook runs it stays `busy` (measured), but a real
+  session that waited for several background agents also kept `busy` for hours, over turn ends whose stop hooks
+  ran in the background. A session with one short background agent showed `idle`. A background hook otherwise
+  shows `idle`, or `shell` when the turn left a background command running. A `SessionStart` hook never blocks
+  the prompt.
 - **Wakes in a row.** A rewake fires `UserPromptSubmit`, and its `prompt` starts with `<task-notification>`; a
   person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
   and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again
@@ -94,6 +95,12 @@ marker gone: all three markers vanish once the composer holds text (measured).
   only from its stop event (`Stop`, `agentStop`, `Stop`). `integrate` registers it with the other hooks, and
   `doctor` says when it is missing. Codex passes `TMUX` and `TMUX_PANE` to its hooks only as an inference (the
   Codex process has them); when a hook lacks them, the pane comes from the agent process's own environment.
+- **Codex's app server: keys do not reach it.** Where Codex runs its app-server daemon (seen with the 0.177.3
+  app-server package under the 0.177.1 terminal UI), a session's hooks run under `codex app-server`, which has no
+  terminal. The session is then registered with that process, the daemon finds no pane for it, and it types
+  nothing: a real session named in `[wake] keys` got no line in 60 s. The table's Codex row is the typing alone.
+  Keys through the daemon are not measured on a real Copilot or Antigravity either. Codex also asks the person to
+  review a new `Stop` hook before it runs it.
 - **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
   saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
 

@@ -162,15 +162,15 @@ another session on this node or from a `[[peer]]` without `group` wakes a sessio
 member of this node's groups. A session's own message never wakes it, nor does one from a node known only by
 introduction and in none of this node's groups. [agents.md](agents.md#wake) has the details.
 
-| key           | type    | default | meaning                                                                                                                                            |
-|---------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------|
-| `native`      | boolean | `true`  | Wake Claude Code sessions with their own background hook (`shared-compute hook claude EVENT+wait`, registered by `integrate`).                     |
-| `keys`        | list    | `[]`    | Agents (`codex`, `copilot`, `antigravity`) whose idle session is woken by typing one fixed line into its tmux pane. Off until the agent is named.  |
-| `notice`      | boolean | `true`  | Send a notice (topic `agent-message`, route `active`) for an idle session that no other method woke. It names the session and the sender, no text. |
-| `min_gap_s`   | integer | `60`    | Shortest time between two wakes of one session, in seconds (at most 3600 counts).                                                                  |
-| `per_hour`    | integer | `20`    | Most wakes of one session in any hour; `0` turns every wake off.                                                                                   |
-| `unattended`  | integer | `50`    | Most wakes of one session in a row with no prompt typed by a person; after that, notices only until one. `0`: no cap.                              |
-| `from_groups` | boolean | `false` | Let members of this node's groups wake sessions too.                                                                                               |
+| key           | type    | default | meaning                                                                                                                                                                                                                        |
+|---------------|---------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `native`      | boolean | `true`  | Wake Claude Code sessions with their own background hook (`shared-compute hook claude EVENT+wait`, registered by `integrate`).                                                                                                 |
+| `keys`        | list    | `[]`    | Agents (`codex`, `copilot`, `antigravity`) whose idle session is woken by typing one fixed line into its tmux pane. Off until the agent is named. Codex under its app server is not reached yet ([agents.md](agents.md#wake)). |
+| `notice`      | boolean | `true`  | Send a notice (topic `agent-message`, route `active`) for an idle session that no other method woke. It names the session and the sender, no text.                                                                             |
+| `min_gap_s`   | integer | `60`    | Shortest time between two wakes of one session, in seconds (at most 3600 counts).                                                                                                                                              |
+| `per_hour`    | integer | `20`    | Most wakes of one session in any hour; `0` turns every wake off.                                                                                                                                                               |
+| `unattended`  | integer | `50`    | Most wakes of one session in a row with no prompt typed by a person; after that, notices only until one. `0`: no cap.                                                                                                          |
+| `from_groups` | boolean | `false` | Let members of this node's groups wake sessions too.                                                                                                                                                                           |
 
 A wake the limits hold back waits until they allow it, and its woken text then says so. The last wake before the
 `unattended` cap says that it is the last one, and the notices after it say why. The default of `unattended` (50) is

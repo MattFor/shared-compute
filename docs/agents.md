@@ -267,7 +267,10 @@ starts a turn in it. The receiving node decides; nothing new goes over the wire.
   session's pane and presses Enter; the prompt hook then shows the message. It types only when, at that moment, the
   session's last hook event was a stop, the agent holds the pane's terminal in the foreground, no tmux mode is on,
   and the agent's empty-prompt marker is on screen. It presses Enter only when the marker is gone and the line shows
-  at the bottom of the pane. Otherwise it sends a notice. Not on Windows.
+  at the bottom of the pane. Otherwise it sends a notice. Not on Windows. Known limit: a Codex session whose hooks
+  run under Codex's app server (seen with 0.177) has no pane the daemon can find, so it is not woken by keys. Keys
+  through the daemon are not yet proven on a real Copilot or Antigravity
+  ([HOOKS.md](../crates/sc-agents/HOOKS.md)).
 - **notice.** A notice by the `active` route, naming the session and the sending node, never the text.
 
 Only a message from another session on this node, or from one of this node's own `[[peer]]` entries without `group`,
