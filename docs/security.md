@@ -245,15 +245,18 @@ or that group's `sandbox = false` on the refusing node.
 What a sandboxed job cannot do:
 
 - Read anything outside its workspace except the read-only system folders in `[sandbox] ro_binds` (by default
-  `/usr`, `/bin`, `/lib*` and the `/etc` files toolchains read). The home folder, other workspaces, stashes, keys
-  and the config do not exist inside; `/tmp` is its own.
+  `/usr`, `/bin`, `/lib*` and the `/etc` files toolchains read); with podman, the image's files instead. The home
+  folder, other users' homes, other workspaces, stashes, keys, the config, the user's runtime folder (D-Bus, the
+  podman socket) and the Docker and libvirt sockets do not exist inside; `/tmp` is its own.
 - Change anything outside its workspace and its private `/tmp`.
 - See or signal this machine's processes (its own pid namespace), or reach its network, loopback and
   abstract-namespace sockets (an X server, D-Bus) included, unless `[sandbox] network = true`.
 - Gain privileges: no capabilities, `no_new_privs` (setuid programs do not elevate).
 - Reach a program on this machine with its environment: `LD_PRELOAD`, `PATH` and the rest are set only inside, and
   the programs that start the sandbox run in `/`.
-- Outlive a cancel, a timeout or a lost origin: the pid namespace (podman: `podman rm --force`) takes every process.
+- Outlive a cancel, a timeout or a lost origin: the pid namespace takes every process. With podman,
+  `podman rm --force` also removes the container, its conmon and its mount. podman's pause process
+  (`catatonit -P`) stays: it holds the user namespace for all of this user's containers.
 - Leave something the daemon follows afterwards: symlinks in the workspace are copied as links or removed, never
   followed, and the record of what was synced into the workspace lies beside it, out of the job's reach (a file
   or link left where older versions kept it is removed, never followed).
@@ -266,13 +269,22 @@ What it does not cover:
   visible. Bind only what jobs need.
 - Exhaustion. With bubblewrap, memory is capped per process (`prlimit --as`), not in total, so many processes can
   still use more; `/tmp` is a tmpfs held in memory and not under that cap; the pid cap counts only the job's tasks
-  on Linux 5.14 and later. The workspace can fill the disk (`jobs.workspace_max_gb` is enforced after the job).
-  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, CPU time only, on any CPU). podman counts as
-  a sandbox only on cgroup v2 with the `memory`, `pids` and `cpu` controllers delegated, where it enforces these
-  limits; the probe reads that from `podman info` and was checked against a fake podman, not a real one.
-- `[sandbox] network = true` with bubblewrap: the job shares this machine's network, so it reaches services
-  listening on loopback and abstract unix sockets such as an X display. Give it network only through podman, or
-  only to peers you would give a login.
+  on Linux 5.14 and later. With podman, the cap is the container's total, plus as much again in swap (podman's
+  default); `/tmp` is on disk, in the container's own layer. The workspace can fill the disk
+  (`jobs.workspace_max_gb` is enforced after the job). CPU is bounded by `nice`, `ionice` and `taskset`; a podman
+  container keeps its client's `nice` value and CPUs and adds `--cpus`, a CPU time quota.
+- The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job runs on to its own end,
+  without its time limit, because nothing removes its container.
+- podman without a systemd user session: rootless podman then falls back to `cgroupfs` and ignores the memory, pid
+  and CPU limits without an error, even with `--cgroup-manager=systemd`. The probe counts podman as a sandbox only
+  when `podman info` reports cgroup v2, the `memory`, `pids` and `cpu` controllers delegated and the `systemd`
+  cgroup manager. The probe is a snapshot: a session that ends after it brings the fallback back until the next
+  probe.
+- `[sandbox] network = true`. With bubblewrap the job shares this machine's network, so it reaches services
+  listening on loopback and abstract unix sockets such as an X display. With podman it gets podman's default
+  network (pasta with podman 5) in a namespace of its own: the internet, the LAN, and this machine's services that
+  listen on an address other than loopback (through `host.containers.internal`), but not those bound only to
+  loopback. Give network only to peers you would let reach that much.
 - Its own results: files it writes go back to the origin, which applies the artefact rules above, and stay in the
   workspace for that origin's next job. Never run a workspace's files on this machine yourself.
 - A `sandbox_ok` runner is trusted to be a sandbox: its stages run on this machine with the job's workspace and
@@ -280,6 +292,29 @@ What it does not cover:
 - A peer without `sandbox = true` outside any sandboxing group, and what it introduces: its jobs run unsandboxed,
   like a login. With `jobs.sandbox = "never"` every other job is refused.
 - podman: the image is whatever `[sandbox] image` names, pulled by podman here; choose one you trust.
+
+The two backends side by side:
+
+| What                  | bubblewrap                                                            | podman (rootless)                                                                                           |
+|-----------------------|-----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| Files                 | `ro_binds` read-only, the workspace read-write                        | the image's files, the workspace read-write                                                                 |
+| `/tmp`                | its own tmpfs, in memory, outside the memory cap                      | its own, on disk in the container's layer                                                                   |
+| User                  | the daemon's user in a user namespace                                 | root inside, the daemon's user outside                                                                      |
+| Privileges            | no capabilities, `no_new_privs`                                       | `--cap-drop all`, `no-new-privileges`                                                                       |
+| Processes             | own pid namespace                                                     | own pid namespace                                                                                           |
+| Network off           | own network namespace, loopback only                                  | `--network none`, loopback only                                                                             |
+| Network on            | this machine's network, its loopback included                         | pasta: the internet, the LAN, this machine's non-loopback services                                          |
+| Memory                | each process's address space (`prlimit --as`)                         | the container's total, plus as much in swap; over it the job is killed (exit 137)                           |
+| Processes and threads | `prlimit --nproc`                                                     | `--pids-limit`                                                                                              |
+| CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` and `taskset` carry over, plus `--cpus`                                                              |
+| End                   | the pid namespace with `--die-with-parent`, also when the daemon dies | `podman rm --force` after every end: no container, conmon or mount stays; a job outlives a daemon that dies |
+| Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session                                     |
+
+Both backends run in the sc-jobs sandbox tests (`docs/DESIGN.md`, Testing). bubblewrap runs there on every Linux
+machine that has it. podman ran there rootless: podman 5.4.2 with crun 1.21, conmon 2.1.12 and pasta (passt
+2025-05-03), on Debian 13 with Linux 6.12, cgroup v2 and the systemd cgroup manager. Not tested: rootful podman,
+the slirp4netns network, cgroup v1, SELinux hosts (`label=disable`), older podman, images whose default user is not
+root, and `ionice` inside a container. macOS and Windows run no sandboxed jobs.
 
 ## Introductions
 

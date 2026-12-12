@@ -639,22 +639,31 @@ fn a_test_load_file_replaces_what_is_measured_and_is_read_every_time() {
 	);
 }
 
-/// `sandbox/podman` only where podman can hold a job to its limits (A8 of the agent-surface review).
+/// `sandbox/podman` only where podman can hold a job to its limits (A8 of the agent-surface review). Rootless podman
+/// 5.4 without a systemd user session reports v2 and the controllers, but runs on `cgroupfs` and ignores the limits.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn podman_is_a_sandbox_only_with_cgroup_v2_and_the_controllers_delegated() {
+async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_systemd() {
 	let all = r#"["cpuset","cpu","io","memory","hugetlb","pids"]"#;
 	let cases = [
 		(
-			format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupControllers":{all}}}}}"#),
+			format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupManager":"systemd","cgroupControllers":{all}}}}}"#),
 			true,
 		),
 		(
-			format!(r#"{{"host":{{"cgroupVersion":"v1","cgroupControllers":{all}}}}}"#),
+			format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupManager":"cgroupfs","cgroupControllers":{all}}}}}"#),
 			false,
 		),
 		(
-			r#"{"host":{"cgroupVersion":"v2","cgroupControllers":["cpu","pids"]}}"#.into(),
+			format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupControllers":{all}}}}}"#),
+			false,
+		),
+		(
+			format!(r#"{{"host":{{"cgroupVersion":"v1","cgroupManager":"systemd","cgroupControllers":{all}}}}}"#),
+			false,
+		),
+		(
+			r#"{"host":{"cgroupVersion":"v2","cgroupManager":"systemd","cgroupControllers":["cpu","pids"]}}"#.into(),
 			false,
 		),
 		(r#"{"host":{"cgroupVersion":"v2"}}"#.into(), false),

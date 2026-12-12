@@ -79,6 +79,49 @@ fn sandboxed_req(n: &Net, shell: &str) -> RunRequest {
 	}
 }
 
+/// `podman ARGS` here, its stdout trimmed (empty when it fails).
+fn podman(args: &[&str]) -> String {
+	let out = std::process::Command::new("podman")
+		.args(args)
+		.stderr(std::process::Stdio::null())
+		.output()
+		.unwrap();
+	String::from_utf8_lossy(&out.stdout).trim().into()
+}
+
+/// What a podman job left behind: its container, a process that names it (conmon), its root filesystem's mount.
+fn podman_leftovers(job: JobId, merged: &str) -> Vec<String> {
+	let name = format!("sc-{job}");
+	let mut left = Vec::new();
+	if !podman(&[
+		"ps",
+		"-a",
+		"--external",
+		"--filter",
+		&format!("name=^{name}$"),
+		"--format",
+		"{{.Names}}",
+	])
+	.is_empty()
+	{
+		left.push("container".into());
+	}
+	let named = fs::read_dir("/proc")
+		.unwrap()
+		.flatten()
+		.filter(|e| {
+			fs::read(e.path().join("cmdline")).is_ok_and(|c| c.windows(name.len()).any(|w| w == name.as_bytes()))
+		})
+		.count();
+	if named > 0 {
+		left.push(format!("{named} processes"));
+	}
+	if !merged.is_empty() && podman(&["unshare", "cat", "/proc/self/mountinfo"]).contains(merged) {
+		left.push("mount".into());
+	}
+	left
+}
+
 /// Host pids of live processes whose command line is exactly `words`.
 fn pids_running(words: &[&str]) -> Vec<u32> {
 	let want = words.join("\0") + "\0";
@@ -115,6 +158,7 @@ async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
 		 cat {m} 2>/dev/null && echo LEAK; ls {s} >/dev/null 2>&1 && echo LISTED; \
 		 touch {o}/new 2>/dev/null && echo WROTE; rm -f {o}/keep 2>/dev/null; \
 		 test -e /proc/{pid} && echo SEES-HOST; echo procs=$(ls /proc | grep -c '^[0-9]'); \
+		 grep -E '^(CapEff|NoNewPrivs):' /proc/self/status; \
 		 ln -s {m} leak; ln -s {o} dlink; printf '[\"dlink/keep\"]' > .shared-compute-manifest; echo SANDBOX-OK",
 		m = secret.join("marker").display(),
 		s = secret.display(),
@@ -139,6 +183,10 @@ async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
 	for bad in ["LEAK", "LISTED", "WROTE", "SEES-HOST"] {
 		assert!(!out.contains(bad), "{bad}: {out}");
 	}
+	assert!(
+		out.contains("CapEff:\t0000000000000000\nNoNewPrivs:\t1\n"),
+		"no capabilities, no_new_privs: {out}"
+	);
 	let procs: u32 = out
 		.split("procs=")
 		.nth(1)
@@ -160,6 +208,136 @@ async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
 	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
 	assert_eq!(output(&evs, Stream::Stdout), "again\n");
 	assert_eq!(read(&outside, "keep"), "mine\n", "the forged record reached outside");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_sees_no_home_socket_or_node_state() {
+	sees_no_home_socket_or_node_state(BWRAP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_sees_no_home_socket_or_node_state() {
+	sees_no_home_socket_or_node_state(PODMAN).await;
+}
+
+/// Everything beside the way to the workspace (the node's own folders, other workspaces, the home folder, other
+/// users' homes), the user's runtime folder (D-Bus, podman's socket) and the Docker, podman and libvirt sockets: each
+/// one that exists here must not exist inside.
+async fn sees_no_home_socket_or_node_state(backend: SandboxBackend) {
+	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
+		return;
+	};
+	write(&n.beta.config_dir, "identity.key", "key\n");
+	write(&n.beta.state_dir, "inbox.jsonl", "mail\n");
+	write(&n.beta.workspaces().join("gamma"), "key/file", "theirs\n");
+	let ws = n.ws();
+	let mut dirs: Vec<PathBuf> = ws
+		.ancestors()
+		.skip(1)
+		.take_while(|a| a.starts_with(n.home.path().parent().unwrap()))
+		.map(Path::to_path_buf)
+		.collect();
+	dirs.extend(sc_config::home_dir().ok());
+	dirs.push("/home".into());
+	let mut hidden: Vec<PathBuf> = dirs
+		.iter()
+		.flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()))
+		.filter(|p| !ws.starts_with(p))
+		.collect();
+	let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+	hidden.extend(
+		runtime
+			.iter()
+			.flat_map(|r| ["", "bus", "podman/podman.sock", "libvirt/libvirt-sock", "docker.sock"].map(|s| r.join(s))),
+	);
+	hidden.extend(
+		[
+			"/run/docker.sock",
+			"/var/run/docker.sock",
+			"/run/podman/podman.sock",
+			"/run/libvirt/libvirt-sock",
+			"/var/run/libvirt/libvirt-sock",
+		]
+		.map(PathBuf::from),
+	);
+	hidden.retain(|p| p.symlink_metadata().is_ok() && !p.to_string_lossy().contains('\n'));
+	let sockets: Vec<_> = hidden.iter().filter(|p| p.to_string_lossy().contains("sock")).collect();
+	eprintln!(
+		"{backend:?}: {} paths here, sockets among them: {sockets:?}",
+		hidden.len()
+	);
+	let list: String = hidden.iter().map(|p| format!("{}\n", p.display())).collect();
+	write(&n.root, "hidden.txt", &list);
+	let script = "while IFS= read -r p; do if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo \"SEEN $p\"; fi; done \
+		 < hidden.txt; echo CHECKED";
+	let (r, evs) = n.run(sandboxed_req(&n, script)).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(
+		output(&evs, Stream::Stdout),
+		"CHECKED\n",
+		"{}",
+		output(&evs, Stream::Stderr)
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_reports_its_exit_code() {
+	reports_its_exit_code(BWRAP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_reports_its_exit_code() {
+	reports_its_exit_code(PODMAN).await;
+}
+
+async fn reports_its_exit_code(backend: SandboxBackend) {
+	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
+		return;
+	};
+	let (r, evs) = n.run(sandboxed_req(&n, "echo out; echo err >&2; exit 7")).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(exit_code(&evs), Some(7), "{evs:?}");
+	assert_eq!(output(&evs, Stream::Stdout), "out\n");
+	assert!(output(&evs, Stream::Stderr).contains("err\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_over_its_memory_cap_fails() {
+	over_its_memory_cap_fails(BWRAP).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_over_its_memory_cap_is_killed() {
+	over_its_memory_cap_fails(PODMAN).await;
+}
+
+/// A 32 MB cap against a shell string doubled to 256 MB: bubblewrap's `prlimit --as` fails the allocation, podman's
+/// cgroup kills the job (137: SIGKILL from the OOM killer).
+async fn over_its_memory_cap_fails(backend: SandboxBackend) {
+	let path = std::env::var("PATH").unwrap();
+	let bound = |p: &str| {
+		crate::run::which(&path, p).is_some_and(|p| SandboxConfig::default().ro_binds.iter().any(|b| p.starts_with(b)))
+	};
+	if backend == BWRAP && !(bound("prlimit") && bound("env")) {
+		eprintln!("skipped: no prlimit and env on a bound path, so bubblewrap jobs run uncapped");
+		return;
+	}
+	let mut beta = cfg("beta", 2);
+	beta.sandbox.mem_mb = 32;
+	let Some(n) = sandboxed(backend, beta).await else {
+		return;
+	};
+	let script = "x=a; i=0; while [ $i -lt 28 ]; do x=$x$x; i=$((i+1)); done; echo ALLOCATED ${#x}";
+	let (r, evs) = n.run(sandboxed_req(&n, script)).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	let out = output(&evs, Stream::Stdout);
+	assert!(!out.contains("ALLOCATED"), "{out}");
+	let code = exit_code(&evs);
+	if backend == PODMAN {
+		assert_eq!(code, Some(137), "{evs:?}");
+	} else if code == Some(0) || code.is_none() {
+		panic!("bubblewrap: {code:?}, {evs:?}");
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -187,6 +365,8 @@ async fn a_sandboxed_job_has_no_network_unless_allowed() {
 }
 
 /// podman's loopback is the container's own, so the test counts network interfaces instead of dialling one here.
+/// With the network on, a listener on this machine's loopback stays out of reach: through the address podman gives
+/// this machine (`host.containers.internal`) and slirp4netns' gateway alike.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_podman_job_has_no_network_unless_allowed() {
 	for network in [false, true] {
@@ -195,11 +375,29 @@ async fn a_podman_job_has_no_network_unless_allowed() {
 		let Some(n) = sandboxed(PODMAN, beta).await else {
 			return;
 		};
-		let (r, evs) = n.run(sandboxed_req(&n, "echo ifaces=$(grep -c : /proc/net/dev)")).await;
+		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		l.set_nonblocking(true).unwrap();
+		let port = l.local_addr().unwrap().port();
+		let script = format!(
+			"echo ifaces=$(grep -c : /proc/net/dev); for h in host.containers.internal 10.0.2.2; do \
+			 nc -w 2 $h {port} </dev/null >/dev/null 2>&1 && echo REACHED $h; done; true"
+		);
+		let (r, evs) = n.run(sandboxed_req(&n, &script)).await;
 		r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
 		let out = output(&evs, Stream::Stdout);
-		let ifaces: u32 = out.trim().trim_start_matches("ifaces=").parse().unwrap();
+		let ifaces: u32 = out
+			.lines()
+			.next()
+			.unwrap()
+			.trim_start_matches("ifaces=")
+			.parse()
+			.unwrap();
 		assert_eq!(ifaces > 1, network, "network = {network}: {out}");
+		assert!(!out.contains("REACHED"), "network = {network}: {out}");
+		assert!(
+			l.accept().is_err(),
+			"network = {network}: this machine's loopback answered"
+		);
 	}
 }
 
@@ -213,32 +411,64 @@ async fn a_podman_job_dies_with_its_whole_tree() {
 	dies_with_its_whole_tree(PODMAN).await;
 }
 
+/// A cancel, a timeout and a lost origin each end the whole tree; with podman also the container, its conmon and its
+/// mount.
 async fn dies_with_its_whole_tree(backend: SandboxBackend) {
 	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
 		return;
 	};
-	// Sleeps no other test run on this machine starts.
-	let (a, b) = (format!("{}1", std::process::id()), format!("{}2", std::process::id()));
-	let mut req = sandboxed_req(&n, &format!("sleep {a} & wait"));
-	let (h, mut rx) = n.start(req.clone());
-	let job = loop {
-		if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
-			break job;
+	for (i, end) in ["cancelled", "timed out", "orphaned"].into_iter().enumerate() {
+		// A sleep no other test (the other backend's in this process included) starts.
+		let s = format!("{}{}{i}", std::process::id(), u8::from(backend == PODMAN));
+		let mut req = sandboxed_req(&n, &format!("sleep {s} & wait"));
+		if end == "timed out" {
+			req.timeout_s = Some(3);
 		}
-	};
-	eventually("the sandboxed sleep", || !pids_running(&["sleep", &a]).is_empty()).await;
-	assert!(n.origin.cancel(job));
-	let err = h.await.unwrap().unwrap_err();
-	assert!(err.to_string().contains("cancelled"), "{err}");
-	eventually("the cancelled tree to die", || pids_running(&["sleep", &a]).is_empty()).await;
-
-	req.shell = Some(format!("sleep {b} & wait"));
-	req.timeout_s = Some(1);
-	let (r, _) = n.run(req).await;
-	let err = r.unwrap_err().to_string();
-	assert!(err.contains("timed out"), "{err}");
-	eventually("the timed-out tree to die", || pids_running(&["sleep", &b]).is_empty()).await;
-	eventually("the executor to forget the jobs", || n.exec.running().is_empty()).await;
+		let (h, mut rx) = n.start(req);
+		let job = loop {
+			if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
+				break job;
+			}
+		};
+		eventually("the sandboxed sleep", || !pids_running(&["sleep", &s]).is_empty()).await;
+		let merged = if backend == PODMAN {
+			let m = podman(&[
+				"inspect",
+				"--format",
+				"{{.GraphDriver.Data.MergedDir}}",
+				&format!("sc-{job}"),
+			]);
+			assert!(
+				podman_leftovers(job, &m).contains(&"mount".to_string()),
+				"{m} is not mounted"
+			);
+			m
+		} else {
+			String::new()
+		};
+		match end {
+			"cancelled" => assert!(n.origin.cancel(job)),
+			"orphaned" => n.beta_sees_alpha.store(false, std::sync::atomic::Ordering::SeqCst),
+			_ => {}
+		}
+		if end == "orphaned" {
+			h.abort();
+		} else {
+			let err = h.await.unwrap().unwrap_err().to_string();
+			assert!(err.contains(end), "{err}");
+		}
+		eventually(&format!("the {end} tree to die"), || {
+			pids_running(&["sleep", &s]).is_empty()
+		})
+		.await;
+		eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
+		if backend == PODMAN {
+			eventually(&format!("the {end} container to go"), || {
+				podman_leftovers(job, &merged).is_empty()
+			})
+			.await;
+		}
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,6 +505,12 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 	assert_eq!(exit_code(&evs), Some(0), "{out}{}", output(&evs, Stream::Stderr));
 	assert_eq!(lines[..2], [(256u64 << 20).to_string().as_str(), "64"], "{out}");
 	assert!(lines[2].starts_with("100000 "), "one CPU (cpus_per_job): {out}");
+	if crate::run::which(&std::env::var("PATH").unwrap(), "taskset").is_some() {
+		assert!(
+			!lines[3].contains(['-', ',']),
+			"the CPU taskset gives its client: {out}"
+		);
+	}
 	let me = fs::metadata(n.home.path()).unwrap().uid();
 	for f in ["made.txt", "sub", "sub/deep.txt"] {
 		assert_eq!(fs::metadata(n.ws().join(f)).unwrap().uid(), me, "{f} in the workspace");
