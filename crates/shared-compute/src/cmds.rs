@@ -543,6 +543,17 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 		let ids: Vec<&str> = me.info.caps.iter().map(|c| c.id.as_str()).collect();
 		line(true, "probes", format!("{} capabilities: {}", ids.len(), ids.join(" ")));
 	}
+	if let Ok(ApiResponse::Mirrors { mirrors }) = c.request(&ApiRequest::Mirrors).await {
+		for m in mirrors {
+			let way = if m.one_way { "one way to" } else { "with" };
+			let last = if m.last_ms == 0 { "no pass yet".into() } else { m.last };
+			line(
+				m.ok || m.last_ms == 0,
+				"mirror",
+				format!("{} {way} {}: {last}", m.root, m.node),
+			);
+		}
+	}
 	if let Ok(ApiResponse::PresenceReport { nodes, active }) = c.request(&ApiRequest::Presence).await {
 		let mine = nodes.iter().find(|(n, ..)| *n == st.name).map(|(_, p, _)| p);
 		let idle = mine.and_then(|p| p.idle_ms).map_or_else(|| "unknown".into(), out::age);

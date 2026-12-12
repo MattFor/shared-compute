@@ -15,6 +15,7 @@ pub mod sign;
 pub mod stash;
 pub mod tunnel;
 pub mod wire;
+pub mod workspace;
 
 #[cfg(test)]
 mod hostile;
@@ -28,6 +29,7 @@ pub use sign::{Identity, PublicKey};
 pub use stash::*;
 pub use tunnel::*;
 pub use wire::*;
+pub use workspace::*;
 
 /// Protocol version carried in `Hello`. Bump only for changes an older node cannot ignore. 3: the hybrid
 /// post-quantum v2 cryptography (DESIGN.md, Encryption).

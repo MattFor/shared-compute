@@ -2932,3 +2932,6 @@ fn wakes_in_a_row_end_until_a_person_prompts() {
 		"{code} {err}"
 	);
 }
+
+#[path = "e2e/workspace.rs"]
+mod workspace;

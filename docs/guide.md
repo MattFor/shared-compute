@@ -208,6 +208,43 @@ Group members and introduced machines never get notes and never send any. The pr
 note, so never put a secret in one. MCP clients use `save_note` and `find_notes`. Caps and the off switch:
 [config.md](config.md#notes).
 
+## One project on several machines
+
+When a project's folder exists on two own machines, a session that starts in it hears when the other machine holds
+other work:
+
+```text
+[shared-compute] laptop holds other work for this project: 3 files changed there, 1 here, 2 on both (laptop at commit 1a2b3c4, here 5d6e7f8). "shared-compute workspace status laptop" lists them; "shared-compute workspace sync laptop" brings both in step.
+```
+
+Nothing moves until you say so. Both machines must list each other with `workspace` in `allow`, outside groups:
+
+```sh
+shared-compute peer add laptop mldsa87-ed448:... --allow message,notes,workspace   # on desktop, the same on laptop
+```
+
+This lets the other machine change the files of every project folder you both hold, build scripts included, so
+grant it only where you would grant `jobs` ([security.md](security.md#workspaces)). Then, in the project folder:
+
+```sh
+shared-compute workspace status laptop        # what differs, file by file
+shared-compute workspace sync laptop --dry-run
+shared-compute workspace sync laptop          # bring both in step once
+shared-compute workspace mirror laptop        # keep them in step while both are online
+shared-compute workspace mirror laptop --one-way   # laptop's folder follows this one exactly
+shared-compute workspace ls                   # mirrors and their last passes
+shared-compute workspace unmirror laptop
+```
+
+The other machine finds its folder by the same path from its home folder (`--at ~/other/path` for a mirror; status
+and sync then use that path too), and takes it only when it holds the same project: the same `origin` for a
+repository. A pass copies what changed on one
+side, and moves what was deleted on one side into the other's bin. A file changed on both sides is kept twice: this
+machine's version keeps the name, the other's becomes `NAME.conflict-laptop-DATE-TIME.EXT` on both; `workspace
+conflicts` lists them until you delete them. `.git` never moves: commit on each machine, and pull as usual. Ignored
+files (`.gitignore`, `.shared-compute-ignore`) stay where they are. Caps, the bin and the hint switch:
+[config.md](config.md#workspace).
+
 ## Sending files
 
 ```sh

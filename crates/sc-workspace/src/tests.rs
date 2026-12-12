@@ -1,0 +1,466 @@
+//! Two nodes in one process, each with its own home folder, their frames carried by two threads as the daemon's
+//! worker carries them.
+
+use super::*;
+use sc_config::Config;
+use sc_proto::MirrorInfo;
+use std::fs;
+
+struct Two {
+	_dir: tempfile::TempDir,
+	a: Arc<Workspaces>,
+	homes: [PathBuf; 2],
+	cfg: Config,
+}
+
+impl Two {
+	/// Nodes `a` and `b`; `b` takes passes from `a` only when `may`.
+	fn new(may: bool) -> Self {
+		let dir = tempfile::tempdir().unwrap();
+		let top = fs::canonicalize(dir.path()).unwrap();
+		let homes = [top.join("a"), top.join("b")];
+		let (ta, ra) = mpsc::channel(64);
+		let (tb, rb) = mpsc::channel(64);
+		let node = |name: &str, i: usize, tx| {
+			fs::create_dir_all(&homes[i]).unwrap();
+			let mut w = Workspaces::new(name, Paths::from_home(&top.join(format!("sc-{name}"))), tx);
+			w.home = Some(homes[i].clone());
+			Arc::new(w)
+		};
+		let (a, b) = (node("a", 0, ta), node("b", 1, tb));
+		let cfg = Config::default();
+		// What a sends reaches b, and the other way round.
+		for (to, from, mut rx, ok) in [(b.clone(), "a", ra, may), (a.clone(), "b", rb, true)] {
+			let cfg = cfg.clone();
+			std::thread::spawn(move || {
+				while let Some((_, f)) = rx.blocking_recv() {
+					to.deliver(&cfg, from, f, ok);
+				}
+			});
+		}
+		Self {
+			_dir: dir,
+			a,
+			homes,
+			cfg,
+		}
+	}
+
+	fn write(&self, i: usize, rel: &str, text: &str) {
+		let p = self.homes[i].join(rel);
+		fs::create_dir_all(p.parent().unwrap()).unwrap();
+		fs::write(p, text).unwrap();
+	}
+
+	fn read(&self, i: usize, rel: &str) -> Option<String> {
+		fs::read_to_string(self.homes[i].join(rel)).ok()
+	}
+
+	async fn pass(&self, mode: Mode, one_way: bool) -> WsReportT {
+		self.pass_at("proj", "~/proj", mode, one_way).await
+	}
+
+	/// A pass between a's `here` and b's `far`.
+	async fn pass_at(&self, here: &str, far: &str, mode: Mode, one_way: bool) -> WsReportT {
+		let own = vec![self.homes[0].join("own")];
+		let folder = root::local(&self.homes[0].join(here), &self.homes[0], &own).unwrap();
+		let req = Request {
+			peer: "b".into(),
+			far: far.into(),
+			folder,
+			one_way,
+			mode,
+		};
+		self.a.pass(&self.cfg, &req).await
+	}
+}
+
+type WsReportT = sc_proto::WsReport;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_brings_both_folders_in_step_and_keeps_every_version() {
+	let t = Two::new(true);
+	t.write(0, "proj/same", "s");
+	t.write(1, "proj/same", "s");
+	t.write(0, "proj/both", "a's");
+	t.write(1, "proj/both", "b's");
+	t.write(0, "proj/src/only-a.rs", "a");
+	t.write(1, "proj/only-b/x", &"b".repeat(600 << 10));
+	t.write(0, "proj/.gitignore", "target/\n");
+	t.write(0, "proj/target/big", "build output");
+	t.write(1, "proj/gone-here", "g");
+	t.write(0, "proj/gone-here", "g");
+
+	let s = t.pass(Mode::Status, false).await;
+	assert_eq!(s.error, None);
+	assert!(!s.done && s.differs());
+	assert_eq!(s.conflicts, ["both"]);
+	assert!(s.pull.contains(&"only-b/x".to_string()) && s.push.contains(&"src/only-a.rs".to_string()));
+	assert_eq!(t.read(1, "proj/src/only-a.rs"), None, "a status moves nothing");
+
+	let r = t.pass(Mode::Pass, false).await;
+	assert_eq!((r.error.as_deref(), r.failed.len()), (None, 0), "{r:?}");
+	assert!(r.done);
+	assert_eq!(t.read(1, "proj/src/only-a.rs").as_deref(), Some("a"));
+	assert_eq!(
+		t.read(0, "proj/only-b/x").map(|s| s.len()),
+		Some(600 << 10),
+		"more than one blob"
+	);
+	assert_eq!(t.read(1, "proj/target/big"), None, "ignored files stay");
+	// A conflict: a's version keeps the name on both sides, b's is kept beside it on both.
+	assert_eq!(r.copies.len(), 1, "{r:?}");
+	let copy = &r.copies[0];
+	assert!(copy.starts_with("both.conflict-b-"), "{copy}");
+	for i in [0, 1] {
+		assert_eq!(t.read(i, "proj/both").as_deref(), Some("a's"));
+		assert_eq!(t.read(i, &format!("proj/{copy}")).as_deref(), Some("b's"));
+	}
+
+	// Deleted on one side, unchanged on the other: into the other side's bin.
+	fs::remove_file(t.homes[0].join("proj/gone-here")).unwrap();
+	let r = t.pass(Mode::Pass, false).await;
+	assert_eq!(r.remove_there, ["gone-here"]);
+	assert_eq!(t.read(1, "proj/gone-here"), None);
+	let binned = find(
+		&t.homes[1].parent().unwrap().join("sc-b/cache/workspace-bin"),
+		"gone-here",
+	);
+	assert!(binned.is_some(), "the far bin keeps it");
+
+	// Both in step: the next pass finds nothing, and the conflict copy stays listed until it is deleted.
+	let r = t.pass(Mode::Status, false).await;
+	assert!(!r.differs(), "{r:?}");
+	assert_eq!(r.copies, vec![copy.clone()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_way_the_far_folder_follows_and_its_own_changes_go_to_its_bin() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "a");
+	t.write(1, "proj/f", "b edited the replica");
+	t.write(1, "proj/extra", "only on the replica");
+	let r = t.pass(Mode::Pass, true).await;
+	assert_eq!((r.error.as_deref(), r.failed.len()), (None, 0), "{r:?}");
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("a"));
+	assert_eq!(t.read(1, "proj/extra"), None);
+	assert_eq!(t.read(0, "proj/extra"), None, "the source is never written");
+	let bin = t.homes[1].parent().unwrap().join("sc-b/cache/workspace-bin");
+	assert!(find(&bin, "f").is_some() && find(&bin, "extra").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_right_or_with_another_project_there_refuses() {
+	let t = Two::new(false);
+	t.write(0, "proj/f", "a");
+	t.write(1, "proj/f", "b");
+	let r = t.pass(Mode::Status, false).await;
+	let e = r.error.unwrap_or_default();
+	assert!(e.contains("does not share workspaces with a"), "{e}");
+
+	let t = Two::new(true);
+	t.write(
+		0,
+		"proj/.git/config",
+		"[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n",
+	);
+	t.write(0, "proj/f", "a");
+	t.write(
+		1,
+		"proj/.git/config",
+		"[remote \"origin\"]\n\turl = https://example.org/alice/other.git\n",
+	);
+	t.write(1, "proj/f", "b");
+	let r = t.pass(Mode::Pass, false).await;
+	let e = r.error.unwrap_or_default();
+	assert!(e.contains("holds another project (example.org/alice/other)"), "{e}");
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("b"));
+	assert!(!r.done);
+}
+
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+	for e in fs::read_dir(dir).ok()?.flatten() {
+		let p = e.path();
+		if p.is_dir() {
+			if let Some(f) = find(&p, name) {
+				return Some(f);
+			}
+		} else if p.file_name().is_some_and(|f| f == name) {
+			return Some(p);
+		}
+	}
+	None
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_waits_while_a_job_or_another_pass_holds_the_folder() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "a");
+	let root = fs::canonicalize(t.homes[0].join("proj")).unwrap();
+	let held = t.a.hold(&root).unwrap();
+	let e = t.pass(Mode::Pass, false).await.error.unwrap();
+	assert!(e.contains("another pass holds"), "{e}");
+	drop(held);
+	let r = root.clone();
+	t.a.set_jobs(Arc::new(move |x: &Path| x == r.join("sub") || r.starts_with(x)));
+	let e = t.pass(Mode::Pass, false).await.error.unwrap();
+	assert!(e.contains("a job of this node runs from"), "{e}");
+	assert_eq!(t.read(1, "proj/f"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_of_many_files_both_ways_ends() {
+	let t = Two::new(true);
+	for i in 0..500 {
+		t.write(0, &format!("proj/a/{i}"), "a");
+		t.write(1, &format!("proj/b/{i}"), "b");
+	}
+	let r = tokio::time::timeout(Duration::from_secs(60), t.pass(Mode::Pass, false))
+		.await
+		.expect("the pass ends");
+	assert_eq!(
+		(r.error.as_deref(), r.failed.len(), r.push.len(), r.pull.len()),
+		(None, 0, 500, 500)
+	);
+	assert_eq!(
+		(t.read(1, "proj/a/499").as_deref(), t.read(0, "proj/b/499").as_deref()),
+		(Some("a"), Some("b"))
+	);
+}
+
+/// Node b alone, its home `proj` a repository with an ignored `.env`; frames a test crafts as node a go to it, and
+/// what it sends comes back on the receiver.
+#[test]
+fn a_far_node_reads_removes_and_replaces_only_files_of_its_manifest() {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let (tx, mut rx) = mpsc::channel(256);
+	let mut b = Workspaces::new("b", Paths::from_home(&home.join("sc-b")), tx);
+	b.home = Some(home.clone());
+	let proj = home.join("proj");
+	for (rel, text) in [
+		("src/a", "a"),
+		(".gitignore", ".env\n"),
+		(".env", "TOKEN=1"),
+		(
+			".git/config",
+			"[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n",
+		),
+		(".git/HEAD", "ref: refs/heads/main\n"),
+	] {
+		fs::create_dir_all(proj.join(rel).parent().unwrap()).unwrap();
+		fs::write(proj.join(rel), text).unwrap();
+	}
+	let key = root::local(&proj, &home, &[]).unwrap().key;
+	let cfg = Config::default();
+	let pass = MsgId::random();
+	let send = |from: &str, msg: WsMsg| b.deliver(&cfg, from, WorkspaceFrame { pass, msg }, true);
+	let mut answers = || {
+		let mut out = Vec::new();
+		while let Ok((to, f)) = rx.try_recv() {
+			assert_eq!((to.as_str(), f.pass), ("a", pass));
+			out.push(f.msg);
+		}
+		out
+	};
+	send(
+		"a",
+		WsMsg::Open {
+			key,
+			path: "~/proj".into(),
+			one_way: false,
+		},
+	);
+	let listed: Vec<String> = match &answers()[..] {
+		[WsMsg::Files { files, .. }] => files.iter().map(|f| f.path.clone()).collect(),
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(listed, [".gitignore", "src/a"]);
+	// What a file holds, as a peer that read it would claim (check_rel keeps `disk::now` out of `.git`).
+	let have = |rel: &str| {
+		let hash = <sha2::Sha256 as sha2::Digest>::digest(fs::read(proj.join(rel)).unwrap()).to_vec();
+		Some(sc_proto::Have { hash, link: None })
+	};
+	let entry = |path: &str| FileEntryT {
+		path: path.into(),
+		hash: vec![1; 32],
+		size: 1,
+		..Default::default()
+	};
+	let refused = |msgs: Vec<WsMsg>| -> Vec<String> {
+		msgs.into_iter()
+			.filter_map(|m| match m {
+				WsMsg::Done { path, error: Some(_) } => Some(path),
+				_ => None,
+			})
+			.collect()
+	};
+
+	let paths = [".git/config", ".env", "../x", "src/a"].map(String::from).to_vec();
+	let got = answers_after(&send, &mut answers, WsMsg::Get { paths });
+	assert!(
+		got.iter()
+			.any(|m| matches!(m, WsMsg::Blob { path, .. } if path == "src/a"))
+	);
+	assert_eq!(refused(got), [".git/config", ".env", "../x"]);
+
+	let puts = [
+		WsMsg::Put {
+			entry: entry(".git/hooks/pre-commit"),
+			expect: None,
+			keep_as: None,
+			bin: false,
+		},
+		WsMsg::Put {
+			entry: entry("src/new"),
+			expect: None,
+			keep_as: Some(".git/x".into()),
+			bin: false,
+		},
+		WsMsg::Put {
+			entry: entry(".env"),
+			expect: have(".env"),
+			keep_as: None,
+			bin: false,
+		},
+		WsMsg::Remove {
+			path: ".git/HEAD".into(),
+			expect: have(".git/HEAD").unwrap(),
+		},
+		WsMsg::Remove {
+			path: ".env".into(),
+			expect: have(".env").unwrap(),
+		},
+		WsMsg::Blob {
+			path: "src/a".into(),
+			offset: 0,
+			data: b"x".to_vec(),
+			last: true,
+		},
+	];
+	for m in puts {
+		let got = answers_after(&send, &mut answers, m);
+		assert_eq!(refused(got).len(), 1);
+	}
+	// A listed file kept aside onto an ignored one, and an ignored one written as new: both land nowhere.
+	for (path, keep_as, expect) in [("src/a", Some(".env"), have("src/a")), (".env", None, None)] {
+		let entry = FileEntryT {
+			path: path.into(),
+			hash: <sha2::Sha256 as sha2::Digest>::digest(b"new").to_vec(),
+			size: 3,
+			..Default::default()
+		};
+		let keep_as = keep_as.map(String::from);
+		let put = WsMsg::Put {
+			entry,
+			expect,
+			keep_as,
+			bin: false,
+		};
+		assert!(answers_after(&send, &mut answers, put).is_empty());
+		let blob = WsMsg::Blob {
+			path: path.into(),
+			offset: 0,
+			data: b"new".to_vec(),
+			last: true,
+		};
+		assert_eq!(refused(answers_after(&send, &mut answers, blob)), [path]);
+	}
+	// Frames from another node for this pass go nowhere.
+	send(
+		"c",
+		WsMsg::Get {
+			paths: vec!["src/a".into()],
+		},
+	);
+	assert!(answers().is_empty());
+	for (rel, text) in [
+		(".env", "TOKEN=1"),
+		(".git/HEAD", "ref: refs/heads/main\n"),
+		("src/a", "a"),
+	] {
+		assert_eq!(fs::read_to_string(proj.join(rel)).unwrap(), text, "{rel}");
+	}
+	assert!(!proj.join(".git/hooks").exists() && !proj.join("src/new").exists());
+}
+
+type FileEntryT = sc_proto::FileEntry;
+
+fn answers_after(send: &dyn Fn(&str, WsMsg), answers: &mut dyn FnMut() -> Vec<WsMsg>, m: WsMsg) -> Vec<WsMsg> {
+	send("a", m);
+	answers()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clones_of_one_project_keep_their_own_base() {
+	let t = Two::new(true);
+	let origin = "[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n";
+	for (i, dir) in [(0, "proj"), (0, "clone"), (1, "proj")] {
+		t.write(i, &format!("{dir}/.git/config"), origin);
+	}
+	t.write(0, "proj/f", "f");
+	t.write(1, "proj/f", "f");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	// The clone never held f: what b holds is new to it, not a file it removed.
+	let r = t.pass_at("clone", "~/proj", Mode::Status, false).await;
+	assert_eq!((r.error, r.pull, r.remove_there), (None, vec!["f".to_string()], vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_of_more_than_the_answer_cap_lands_whole() {
+	let t = Two::new(true);
+	let big = "x".repeat(256 << 10);
+	t.write(0, "proj/here", "h");
+	for i in 0..64 {
+		t.write(1, &format!("proj/{i}"), &big);
+	}
+	let r = t.pass(Mode::Pass, false).await;
+	assert_eq!(
+		(r.error.as_deref(), r.failed.len(), r.pull.len()),
+		(None, 0, 64),
+		"{:?}",
+		r.failed.first()
+	);
+	assert_eq!(t.read(0, "proj/63").map(|s| s.len()), Some(256 << 10));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_sync_take_the_far_path_and_direction_of_a_mirror() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "f");
+	let folder = root::local(&t.homes[0].join("proj"), &t.homes[0], &[]).unwrap();
+	assert_eq!(
+		(
+			t.a.request(&folder, "b", Mode::Status).far.as_str(),
+			folder.rel.as_str()
+		),
+		("~/proj", "~/proj")
+	);
+	let m = MirrorInfo {
+		node: "b".into(),
+		root: folder.root.display().to_string(),
+		far: "~/elsewhere".into(),
+		one_way: true,
+		..Default::default()
+	};
+	store::save_mirrors(&t.a.paths, &[m]).unwrap();
+	let r = t.a.request(&folder, "b", Mode::Status);
+	assert_eq!((r.far.as_str(), r.one_way), ("~/elsewhere", true));
+	assert_eq!(
+		t.a.request(&folder, "c", Mode::Status).far,
+		"~/proj",
+		"only for the mirror's peer"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_count_before_the_right() {
+	let t = Two::new(false);
+	t.write(0, "proj/f", "f");
+	for _ in 0..OPENS_PER_MINUTE {
+		let e = t.pass(Mode::Status, false).await.error.unwrap();
+		assert!(e.contains("does not share workspaces with a"), "{e}");
+	}
+	let e = t.pass(Mode::Status, false).await.error.unwrap();
+	assert!(e.contains("too many passes this minute"), "{e}");
+}

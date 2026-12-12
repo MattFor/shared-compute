@@ -176,6 +176,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 						_ if notes => ApiResponse::Registered {
 							notes: crate::notes::for_session(node, &session),
 							hint,
+							workspace: crate::workspace::hint(node, &session).await,
 						},
 						Some(line) => ApiResponse::Hint { line },
 						None => ApiResponse::Ok,
@@ -243,6 +244,31 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		} => crate::notes::add(node, &text, cwd.as_deref(), from_session),
 		ApiRequest::NoteList { cwd, all, terms } => crate::notes::list(node, cwd.as_deref(), all, &terms),
 		ApiRequest::NoteRm { id } => crate::notes::remove(node, &id),
+		ApiRequest::WorkspaceStatus { cwd, node: peer } => {
+			crate::workspace::ask(node, &cwd, peer.as_deref(), sc_workspace::Mode::Status).await
+		}
+		ApiRequest::WorkspaceSync {
+			cwd,
+			node: peer,
+			dry_run,
+		} => {
+			let mode = if dry_run {
+				sc_workspace::Mode::DryRun
+			} else {
+				sc_workspace::Mode::Pass
+			};
+			crate::workspace::ask(node, &cwd, Some(&peer), mode).await
+		}
+		ApiRequest::WorkspaceMirror {
+			cwd,
+			node: peer,
+			one_way,
+			at,
+		} => crate::workspace::mirror(node, &cwd, &peer, one_way, at).await,
+		ApiRequest::WorkspaceUnmirror { cwd, node: peer } => crate::workspace::unmirror(node, &cwd, &peer),
+		ApiRequest::Mirrors => ApiResponse::Mirrors {
+			mirrors: node.workspaces.mirrors(),
+		},
 		ApiRequest::AttachLink { .. } => error("AttachLink must be the connection's first request"),
 		ApiRequest::Reload => match node.reload() {
 			Ok(()) => ApiResponse::Ok,

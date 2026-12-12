@@ -264,6 +264,48 @@ pub enum ApiRequest {
 		/// Note id or a unique prefix.
 		id: String,
 	},
+	/// How the project of `cwd` differs from each peer this node may open passes with, or from `node`; answers
+	/// `Workspace`.
+	WorkspaceStatus {
+		/// A folder of the project.
+		cwd: String,
+		/// Only this peer.
+		#[serde(default)]
+		node: Option<String>,
+	},
+	/// One pass with `node` (DESIGN.md, Workspaces; sent only by the CLI); answers `Workspace`.
+	WorkspaceSync {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+		/// Only say what the pass would do.
+		#[serde(default)]
+		dry_run: bool,
+	},
+	/// Make or change the mirror of `cwd`'s project with `node` and run its first pass (sent only by the CLI);
+	/// answers `Workspace`.
+	WorkspaceMirror {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+		/// The far folder follows this one.
+		#[serde(default)]
+		one_way: bool,
+		/// The far folder as `~/path`, when not the same path as here.
+		#[serde(default)]
+		at: Option<String>,
+	},
+	/// Remove the mirror of `cwd`'s project with `node` (sent only by the CLI).
+	WorkspaceUnmirror {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+	},
+	/// This node's mirrors; answers `Mirrors`.
+	Mirrors,
 	/// Stop the daemon.
 	Shutdown,
 }
@@ -398,6 +440,9 @@ pub enum ApiResponse {
 		/// Notes for the session, newest first.
 		#[serde(default)]
 		notes: Vec<crate::Note>,
+		/// Workspace hint lines, each shown once (DESIGN.md, Workspaces, Hint).
+		#[serde(default)]
+		workspace: Vec<String>,
 	},
 	/// `NoteAdd`.
 	NoteSaved {
@@ -413,6 +458,16 @@ pub enum ApiResponse {
 		project: String,
 		/// Notes, newest first.
 		notes: Vec<crate::Note>,
+	},
+	/// `WorkspaceStatus`, `WorkspaceSync`, `WorkspaceMirror`: one report for each peer.
+	Workspace {
+		/// The reports.
+		reports: Vec<crate::WsReport>,
+	},
+	/// `Mirrors`.
+	Mirrors {
+		/// This node's mirrors.
+		mirrors: Vec<crate::MirrorInfo>,
 	},
 	/// End of a stream.
 	End,

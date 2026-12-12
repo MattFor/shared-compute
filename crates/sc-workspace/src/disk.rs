@@ -1,0 +1,294 @@
+//! A folder as a pass sees it: its manifest, what one path holds now, writes that check it just before they land,
+//! and the bin that takes every file a pass removes or replaces.
+
+use crate::engine::{Files, cap};
+use anyhow::{Context, Result, bail};
+use sc_config::{WorkspaceConfig, os};
+use sc_jobs::fsx;
+use sc_proto::Have;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Temporary files of passes start with this; no manifest lists them.
+pub const TMP: &str = ".sc-ws-tmp-";
+
+/// The manifest of `root` within `cfg`'s caps, and the paths the caps left out. The caps apply before hashing, so a
+/// folder over them costs a walk, not a read of every file. Temporary files of passes are left out too and
+/// removed: the caller holds `root`, so no pass writes them now.
+pub fn scan(root: &Path, hash_cache: &Path, cfg: &WorkspaceConfig, whose: &str) -> Result<(Files, Vec<String>)> {
+	let mb = |v: u64| v.saturating_mul(1 << 20);
+	let (max_file, max_total) = (mb(cfg.max_file_mb), mb(cfg.max_total_mb));
+	let (stale, big, seen) = (
+		RefCell::new(Vec::new()),
+		RefCell::new(Vec::new()),
+		Cell::new((0u64, 0u64)),
+	);
+	let files = sc_jobs::manifest::build_with(root, hash_cache, &|rel: &str| {
+		if rel.rsplit('/').next().is_some_and(|f| f.starts_with(TMP)) {
+			stale.borrow_mut().push(rel.to_string());
+			return false;
+		}
+		let (n, total) = seen.get();
+		if n > cfg.max_files || total > max_total {
+			return false;
+		}
+		let size = fs::symlink_metadata(root.join(rel)).map_or(0, |m| m.len());
+		if size > max_file {
+			big.borrow_mut().push(rel.to_string());
+			return false;
+		}
+		seen.set((n + 1, total.saturating_add(size)));
+		true
+	})?;
+	for rel in stale.into_inner() {
+		if let Some(abs) = fsx::existing(root, &rel) {
+			let _ = fs::remove_file(abs);
+		}
+	}
+	let (n, total) = seen.get();
+	if n > cfg.max_files || total > max_total {
+		bail!(
+			"{whose} folder holds more than [workspace] max_files ({}) files or max_total_mb ({}) MB: ignore some in \
+			 .shared-compute-ignore",
+			cfg.max_files,
+			cfg.max_total_mb
+		)
+	}
+	let (files, mut skipped) = cap(files, cfg, whose)?;
+	skipped.extend(big.into_inner());
+	Ok((files, skipped))
+}
+
+/// What `rel` holds under `root` now: nothing (or a missing folder on the way), a file's hash or a link's target.
+pub fn now(root: &Path, rel: &str) -> Result<Option<Have>> {
+	let Some(abs) = fsx::existing(root, rel) else {
+		fsx::check_rel(rel)?;
+		return Ok(None);
+	};
+	match fs::symlink_metadata(&abs) {
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+		Err(e) => Err(e).with_context(|| format!("reading {rel}")),
+		Ok(m) if os::is_link(&m) => Ok(Some(Have {
+			hash: vec![0; 32],
+			link: fs::read_link(&abs)?.to_str().map(String::from),
+		})),
+		Ok(m) if m.is_file() => Ok(Some(Have {
+			hash: fsx::hash_file(&abs)?.to_vec(),
+			link: None,
+		})),
+		Ok(_) => bail!("a folder is at {rel}"),
+	}
+}
+
+/// Put a new version at `rel` where it holds `expect` now. What is there goes to `keep_as` (a conflict), or into
+/// `bin` when given; `place` then renames the new version into the final path it is handed.
+pub fn land(
+	root: &Path,
+	rel: &str,
+	expect: Option<&Have>,
+	keep_as: Option<&str>,
+	bin: Option<&mut Bin>,
+	place: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+	if now(root, rel)?.as_ref() != expect {
+		bail!("it changed during the pass")
+	}
+	let abs = fsx::prepare(root, rel)?;
+	if expect.is_some() {
+		if let Some(k) = keep_as {
+			if now(root, k)?.is_some() {
+				bail!("its conflict copy {k} exists")
+			}
+			fs::rename(&abs, fsx::prepare(root, k)?).with_context(|| format!("keeping {rel} as {k}"))?;
+		} else if let Some(b) = bin {
+			b.keep(root, rel)?;
+		}
+	}
+	place(&abs)
+}
+
+/// Make link `abs` point to `target`, through a temporary link and a rename.
+pub fn place_link(abs: &Path, target: &str) -> Result<()> {
+	let dir = abs.parent().context("a link without a folder")?;
+	let tmp = dir.join(format!("{TMP}{}", sc_proto::MsgId::random()));
+	os::symlink(target, &tmp)?;
+	fs::rename(&tmp, abs).inspect_err(|_| {
+		let _ = fs::remove_file(&tmp);
+	})?;
+	Ok(())
+}
+
+/// Move `rel` into `bin` where it holds `expect` now.
+pub fn remove(root: &Path, rel: &str, expect: &Have, bin: &mut Bin) -> Result<()> {
+	if now(root, rel)?.as_ref() != Some(expect) {
+		bail!("it changed during the pass")
+	}
+	bin.keep(root, rel)
+}
+
+/// Where one pass puts what it removes or replaces: `<bins>/<peer>-<key hash>/<stamp>/<path>`.
+pub struct Bin {
+	dir: PathBuf,
+	used: u64,
+	max: u64,
+}
+
+impl Bin {
+	/// The bin of a pass with `peer` on project `key`, started at `stamp`; all bins together hold at most `max_mb`.
+	pub fn new(bins: &Path, peer: &str, key: &str, stamp: &str, max_mb: u64) -> Self {
+		let key = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(key))[..16];
+		Self {
+			dir: bins.join(format!("{peer}-{key}")).join(stamp),
+			used: size(bins),
+			max: max_mb.saturating_mul(1 << 20),
+		}
+	}
+
+	/// Move `rel` from `root` in here: renamed, or copied and then removed across file systems. Refused when the
+	/// bin is full: nothing is ever unlinked at once.
+	pub fn keep(&mut self, root: &Path, rel: &str) -> Result<()> {
+		let abs = fsx::existing(root, rel).context("a folder on the way is gone or a symlink")?;
+		let m = fs::symlink_metadata(&abs)?;
+		if self.used.saturating_add(m.len()) > self.max {
+			bail!("the bin is full ([workspace] bin_mb): empty it or raise the cap")
+		}
+		let to = self.dir.join(rel);
+		fsx::private_dir(to.parent().context("no folder")?)?;
+		if fs::rename(&abs, &to).is_err() {
+			if os::is_link(&m) {
+				let t = fs::read_link(&abs)?;
+				os::symlink(&t.to_string_lossy(), &to)?;
+			} else {
+				fs::copy(&abs, &to)?;
+			}
+			fs::remove_file(&abs)?;
+		}
+		self.used += m.len();
+		Ok(())
+	}
+}
+
+/// Bytes of the files under `dir`.
+fn size(dir: &Path) -> u64 {
+	let Ok(rd) = fs::read_dir(dir) else { return 0 };
+	rd.flatten()
+		.map(|e| match e.file_type() {
+			Ok(t) if t.is_dir() => size(&e.path()),
+			_ => e.metadata().map_or(0, |m| m.len()),
+		})
+		.sum()
+}
+
+/// Empty the bins' passes older than `days`, then the oldest while all of them hold more than `max_mb`.
+pub fn expire(bins: &Path, days: u64, max_mb: u64) {
+	let mut passes: Vec<(SystemTime, PathBuf)> = fs::read_dir(bins)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.flat_map(|b| fs::read_dir(b.path()).into_iter().flatten().flatten())
+		.map(|p| {
+			let t = p
+				.metadata()
+				.and_then(|m| m.modified())
+				.unwrap_or(SystemTime::UNIX_EPOCH);
+			(t, p.path())
+		})
+		.collect();
+	passes.sort();
+	let old = SystemTime::now() - Duration::from_secs(days.saturating_mul(86_400));
+	let mut total = size(bins);
+	for (t, p) in passes {
+		if t >= old && total <= max_mb.saturating_mul(1 << 20) {
+			break;
+		}
+		total = total.saturating_sub(size(&p));
+		let _ = fs::remove_dir_all(&p);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_write_lands_only_where_the_target_holds_what_it_expects() {
+		let d = tempfile::tempdir().unwrap();
+		let (root, bins) = (d.path().join("root"), d.path().join("bins"));
+		fs::create_dir_all(&root).unwrap();
+		fs::write(root.join("f"), "old").unwrap();
+		let old = now(&root, "f").unwrap();
+		let mut bin = Bin::new(&bins, "far", "key", "s1", 1);
+		let write = |text: &'static str| move |abs: &Path| Ok(fs::write(abs, text)?);
+		// The plan saw nothing there, but a file came: nothing lands.
+		let e = land(&root, "f", None, None, Some(&mut bin), write("new")).unwrap_err();
+		assert!(e.to_string().contains("changed during the pass"), "{e}");
+		assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "old");
+		// What was there goes into the bin.
+		land(&root, "f", old.as_ref(), None, Some(&mut bin), write("new")).unwrap();
+		assert_eq!(fs::read_to_string(root.join("f")).unwrap(), "new");
+		let kept = bins.join(format!(
+			"far-{}",
+			&hex::encode(<sha2::Sha256 as sha2::Digest>::digest("key"))[..16]
+		));
+		assert_eq!(fs::read_to_string(kept.join("s1/f")).unwrap(), "old");
+		// A conflict keeps what is there under the copy's name.
+		let new = now(&root, "f").unwrap();
+		land(&root, "f", new.as_ref(), Some("d/f.c"), None, write("third")).unwrap();
+		assert_eq!(fs::read_to_string(root.join("d/f.c")).unwrap(), "new");
+		// A removal goes into the bin, never away; a full bin refuses it.
+		let third = now(&root, "f").unwrap().unwrap();
+		assert!(remove(&root, "f", &old.unwrap(), &mut bin).is_err(), "it changed");
+		let mut full = Bin::new(&bins, "far", "key", "s2", 0);
+		let e = remove(&root, "f", &third, &mut full).unwrap_err();
+		assert!(e.to_string().contains("bin is full"), "{e}");
+		remove(&root, "f", &third, &mut bin).unwrap();
+		assert!(!root.join("f").exists());
+		assert_eq!(fs::read_to_string(kept.join("s1/f")).unwrap(), "third");
+		expire(&bins, 14, 1);
+		assert!(kept.join("s1/f").exists(), "young and within the cap");
+		expire(&bins, 14, 0);
+		assert!(!kept.join("s1").exists(), "over the cap");
+	}
+
+	#[test]
+	fn a_scan_leaves_out_and_clears_temporary_files() {
+		let d = tempfile::tempdir().unwrap();
+		let root = d.path().join("root");
+		fs::create_dir_all(root.join("src")).unwrap();
+		fs::write(root.join("src/a"), "a").unwrap();
+		fs::write(root.join(format!("src/{TMP}x1")), "partial").unwrap();
+		let (files, skipped) = scan(&root, &d.path().join("h"), &WorkspaceConfig::default(), "this").unwrap();
+		assert_eq!(files.keys().collect::<Vec<_>>(), ["src/a"]);
+		assert!(skipped.is_empty());
+		assert!(!root.join(format!("src/{TMP}x1")).exists());
+	}
+
+	#[test]
+	fn a_folder_over_the_caps_is_refused_before_it_is_read() {
+		let d = tempfile::tempdir().unwrap();
+		let (root, cache) = (d.path().join("root"), d.path().join("hashes.jsonl"));
+		fs::create_dir_all(&root).unwrap();
+		for i in 0..50 {
+			fs::write(root.join(format!("f{i}")), "x").unwrap();
+		}
+		fs::write(root.join("big"), vec![0u8; (1 << 20) + 1]).unwrap();
+		let cfg = WorkspaceConfig {
+			max_files: 5,
+			max_file_mb: 1,
+			..Default::default()
+		};
+		let e = scan(&root, &cache, &cfg, "this").unwrap_err().to_string();
+		assert!(e.contains("max_files (5)"), "{e}");
+		let hashed = fs::read_to_string(&cache).unwrap_or_default().lines().count();
+		assert!(hashed <= 6, "{hashed} files hashed");
+		let cfg = WorkspaceConfig {
+			max_file_mb: 1,
+			..Default::default()
+		};
+		let (files, skipped) = scan(&root, &cache, &cfg, "this").unwrap();
+		assert_eq!((files.len(), skipped), (50, vec!["big".to_string()]));
+	}
+}

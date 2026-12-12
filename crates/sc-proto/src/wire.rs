@@ -130,6 +130,8 @@ pub mod kind {
 	pub const PRESENCE_TOUCH: u16 = 10;
 	/// [`crate::NotesBody`], only to nodes whose `NodeInfo.notes_from` names the sender.
 	pub const NOTES: u16 = 11;
+	/// [`crate::WorkspaceFrame`], only to nodes whose `NodeInfo.workspace_from` names the sender.
+	pub const WORKSPACE: u16 = 12;
 	/// [`crate::crypto::Sealed`]: a unicast body sealed to the destination's prekey; the real kind is inside.
 	pub const SEALED: u16 = 0x8000;
 }

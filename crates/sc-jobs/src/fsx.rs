@@ -237,6 +237,7 @@ struct Partial {
 pub struct Incoming {
 	want: HashMap<String, FileEntry>,
 	open: HashMap<String, Partial>,
+	prefix: Option<&'static str>,
 }
 
 /// A file that arrived whole and verified, not yet in place.
@@ -261,6 +262,14 @@ impl Arrived {
 }
 
 impl Incoming {
+	/// Temporary files named `prefix...` (the default is `.tmp`), so a walk can tell them.
+	pub fn with_prefix(prefix: &'static str) -> Self {
+		Self {
+			prefix: Some(prefix),
+			..Default::default()
+		}
+	}
+
 	/// Expect `e` (a regular file whose path was already checked).
 	pub fn expect(&mut self, e: FileEntry) {
 		self.want.insert(e.path.clone(), e);
@@ -283,7 +292,9 @@ impl Incoming {
 		};
 		if !self.open.contains_key(path) {
 			let abs = prepare(root, path)?;
-			let tmp = tempfile::NamedTempFile::new_in(abs.parent().context("no parent")?)?;
+			let tmp = tempfile::Builder::new()
+				.prefix(self.prefix.unwrap_or(".tmp"))
+				.tempfile_in(abs.parent().context("no parent")?)?;
 			self.open.insert(
 				path.to_string(),
 				Partial {

@@ -518,6 +518,7 @@ impl State {
 				.group(g)
 				.map(|g| g.sandbox && self.cfg.jobs.sandbox == sc_config::SandboxMode::Never)
 		});
+		v.workspace_from.retain(mine);
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}

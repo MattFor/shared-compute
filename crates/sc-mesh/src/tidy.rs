@@ -61,6 +61,7 @@ pub fn node_info(info: &mut NodeInfo) {
 		&mut info.accepts_jobs_from,
 		&mut info.stash_from,
 		&mut info.notes_from,
+		&mut info.workspace_from,
 	] {
 		names.retain(|n| plain(n, 255));
 		names.truncate(MAX_NAMES);
@@ -87,8 +88,10 @@ mod tests {
 			..Default::default()
 		};
 		i.notes_from.extend((0..2 * MAX_NAMES).map(|n| format!("n{n}")));
+		i.workspace_from = i.notes_from.clone();
 		node_info(&mut i);
 		assert_eq!((i.notes_from[0].as_str(), i.notes_from.len()), ("b", MAX_NAMES));
+		assert_eq!(i.workspace_from, i.notes_from);
 	}
 
 	#[test]

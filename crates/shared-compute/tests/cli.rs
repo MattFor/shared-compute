@@ -1146,7 +1146,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 22] = [
+const MCP_TOOLS: [&str; 23] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -1167,6 +1167,7 @@ const MCP_TOOLS: [&str; 22] = [
 	"stash_list",
 	"save_note",
 	"find_notes",
+	"workspace_status",
 	"notify",
 	"whoami",
 ];
@@ -1414,6 +1415,7 @@ fn mcp_tools_say_what_they_do() {
 		"list_jobs",
 		"stash_list",
 		"find_notes",
+		"workspace_status",
 		"whoami",
 	];
 	for t in tools {
@@ -1535,6 +1537,13 @@ fn mcp_every_tool_through_tools_call() {
 			} else {
 				vec![]
 			},
+		}],
+		ApiRequest::WorkspaceStatus { .. } => vec![ApiResponse::Workspace {
+			reports: vec![sc_proto::WsReport {
+				node: "beta".into(),
+				pull: vec!["src/a.rs".into()],
+				..Default::default()
+			}],
 		}],
 		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(3) }],
 		ApiRequest::Inbox { .. } => vec![ApiResponse::Messages { messages: vec![] }],
@@ -1660,6 +1669,8 @@ fn mcp_every_tool_through_tools_call() {
 		"terms search every project: {t}"
 	);
 	assert_eq!(ok(call(&mut m, "find_notes", json!({}))), "No notes.");
+	let t = ok(call(&mut m, "workspace_status", json!({"node": "beta"})));
+	assert!(t.contains("\"src/a.rs\""), "{t}");
 	assert_eq!(ok(call(&mut m, "notify", json!({"title": "done"}))), "shown on desktop");
 	assert_eq!(
 		ok(call(&mut m, "cancel_job", json!({"job": job_id(1).to_string()}))),
@@ -1841,6 +1852,23 @@ fn mcp_every_tool_through_tools_call() {
 		..Default::default()
 	};
 	assert_eq!(sends.len(), 2, "refused sends reach nothing: {sends:?}");
+	// Only a person runs a pass or makes a mirror: no tool asks for one.
+	let ws: Vec<_> = seen
+		.iter()
+		.filter(|r| {
+			matches!(
+				r,
+				ApiRequest::WorkspaceStatus { .. }
+					| ApiRequest::WorkspaceSync { .. }
+					| ApiRequest::WorkspaceMirror { .. }
+					| ApiRequest::WorkspaceUnmirror { .. }
+			)
+		})
+		.collect();
+	assert!(
+		matches!(ws[..], [ApiRequest::WorkspaceStatus { node: Some(n), .. }] if n == "beta"),
+		"{ws:?}"
+	);
 	assert_eq!(sends[1], (team, Some("team".into())));
 	let waits: Vec<_> = seen
 		.iter()

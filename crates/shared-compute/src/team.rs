@@ -70,8 +70,8 @@ fn items(s: &str) -> Result<Vec<String>> {
 
 fn permissions(s: &str) -> Result<Vec<Permission>> {
 	let v: Vec<Permission> = items(s)?.iter().map(|p| parse_permission(p)).collect::<Result<_>>()?;
-	if v.contains(&Permission::Notes) {
-		bail!("`notes` is only for own peers outside groups: a group and the nodes its members introduce never get it")
+	if let Some(p) = sc_config::OWN_ONLY.iter().find(|p| v.contains(p)) {
+		bail!("`{p}` is only for own peers outside groups: a group and the nodes its members introduce never get it")
 	}
 	Ok(v)
 }
@@ -692,7 +692,12 @@ mod tests {
 
 	#[test]
 	fn a_group_never_gets_notes() {
-		for bad in [&["--allow", "message,notes"][..], &["--introduced-allow", "notes"]] {
+		for bad in [
+			&["--allow", "message,notes"][..],
+			&["--introduced-allow", "notes"],
+			&["--allow", "workspace"],
+			&["--introduced-allow", "message,workspace"],
+		] {
 			let e = edit(bad).map(|_| ()).unwrap_err().to_string();
 			assert!(e.contains("only for own peers outside groups"), "{bad:?}: {e}");
 		}

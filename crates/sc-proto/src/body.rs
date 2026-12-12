@@ -51,6 +51,8 @@ pub struct NodeInfo {
 	pub stash_used_mb: u64,
 	/// Config peers outside groups this node takes notes from (DESIGN.md, Notes); empty from an older node.
 	pub notes_from: Vec<String>,
+	/// Config peers outside groups this node serves workspaces to (DESIGN.md, Workspaces); empty from an older node.
+	pub workspace_from: Vec<String>,
 	/// Live agent sessions here.
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).
