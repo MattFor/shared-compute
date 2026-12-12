@@ -1146,7 +1146,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 20] = [
+const MCP_TOOLS: [&str; 22] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -1165,6 +1165,8 @@ const MCP_TOOLS: [&str; 20] = [
 	"stash_put",
 	"stash_get",
 	"stash_list",
+	"save_note",
+	"find_notes",
 	"notify",
 	"whoami",
 ];
@@ -1411,6 +1413,7 @@ fn mcp_tools_say_what_they_do() {
 		"job_result",
 		"list_jobs",
 		"stash_list",
+		"find_notes",
 		"whoami",
 	];
 	for t in tools {
@@ -1450,6 +1453,11 @@ fn mcp_tools_say_what_they_do() {
 	assert_eq!(ann("push_files")["destructiveHint"], false);
 	assert_eq!(ann("cancel_job")["idempotentHint"], true);
 	assert_eq!(ann("fetch_url")["openWorldHint"], true);
+	assert_eq!(
+		(&ann("save_note")["destructiveHint"], &ann("save_note")["openWorldHint"]),
+		(&json!(false), &json!(true)),
+		"a note goes to every own machine that takes notes"
+	);
 	let schema = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["inputSchema"]["properties"].clone();
 	for n in ["run_job", "run_agent", "fetch_url", "pull_path"] {
 		assert_eq!(schema(n)["background"]["type"], "boolean", "{n}");
