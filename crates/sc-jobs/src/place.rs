@@ -245,7 +245,10 @@ fn score(
 		let (path, rate) = path_rate(n.path.as_ref());
 		let cost = (up + back) / rate / 2.0;
 		score -= cost;
-		c.notes.push(format!("{path} {rate:.0} MB/s: -{cost:.1}"));
+		// A cost that would print as -0.0 says nothing.
+		if cost >= 0.05 {
+			c.notes.push(format!("{path} {rate:.0} MB/s: -{cost:.1}"));
+		}
 		if n.path.as_ref().is_some_and(|p| p.metered) && up + back > 50.0 {
 			score -= 20.0;
 			c.notes.push(format!("metered, {:.0} MB to move -20", up + back));
@@ -271,7 +274,9 @@ fn score(
 /// kind of path and the interface it leaves by.
 fn path_rate(p: Option<&PathInfo>) -> (String, f64) {
 	let Some(p) = p else { return ("unknown".into(), 10.0) };
-	let name = if p.via.is_empty() {
+	let name = if p.kind.is_empty() {
+		"unknown".into()
+	} else if p.via.is_empty() {
 		p.kind.clone()
 	} else {
 		format!("{}/{}", p.kind, p.via)

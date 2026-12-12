@@ -23,7 +23,7 @@ Shell scripts pass `shellcheck` and `shfmt -d -i 4 -ci -bn`.
 
 ## Layout
 
-A Cargo workspace: one crate per concern under `crates/`, each depending only on crates below it. The crate map,
+A Cargo workspace: one crate per concern under `crates/`, each depending only on crates below it (`sc-daemon` also uses `sc-client`). The crate map,
 the wire format and every interface between crates are in [docs/DESIGN.md](docs/DESIGN.md); change it first when
 an interface changes. The extension points (a new agent, probe, environment, transport or kind of traffic) are
 listed there under Extending.

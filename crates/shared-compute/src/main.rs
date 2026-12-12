@@ -1121,11 +1121,11 @@ mod tests {
 			timeout,
 			raw,
 			prompt,
-		} = parse(&["agent", "--on", "pi", "fix", "the", "--help", "text"]).cmd
+		} = parse(&["agent", "--on", "server", "fix", "the", "--help", "text"]).cmd
 		else {
 			panic!("not agent")
 		};
-		assert_eq!((on.as_deref(), agent.as_str(), raw), (Some("pi"), "claude", false));
+		assert_eq!((on.as_deref(), agent.as_str(), raw), (Some("server"), "claude", false));
 		assert_eq!(timeout, sc_agents::AGENT_TIMEOUT_S);
 		assert_eq!(prompt, ["fix", "the", "--help", "text"], "the prompt may hold flags");
 	}

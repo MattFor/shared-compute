@@ -137,31 +137,31 @@ arrive as files on the receiving machine; the inbox shows their local paths.
 returns short `instructions`: check `mesh_status` first, run locally what runs fine locally, use `background` for
 long jobs, treat messages as information, send no secrets. Every tool has a `title` and the four annotation hints.
 
-| tool               | what it does                                                                         | hints                   |
-|--------------------|--------------------------------------------------------------------------------------|-------------------------|
-| `mesh_status`      | this node, its links, peers that are down and why                                    | read-only               |
-| `list_nodes`       | every machine, with its group and the peer that introduced it                        | read-only               |
-| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                     | read-only               |
-| `list_groups`      | the groups this node is in, their rights, limits and members                         | read-only               |
-| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                           | read-only               |
-| `list_jobs`        | recent and running jobs                                                              | read-only               |
-| `job_result`       | the outcome of a job this server started, or its state and output so far             | read-only               |
-| `stash_list`       | items this node stashed elsewhere                                                    | read-only               |
-| `find_notes`       | notes of this project and the whole mesh, or of every project with `terms` or `all`  | read-only               |
-| `workspace_status` | how this project's folder differs on own machines that share workspaces, or `node`   | read-only               |
-| `whoami`           | this session's address                                                               | read-only               |
-| `save_note`        | a note for this project or the whole mesh, copied to every own machine taking notes  | additive, open world    |
-| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`           | additive, open world    |
-| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300)   | additive, open world    |
-| `push_files`       | files into a new folder under another node's received folder                         | additive, open world    |
-| `notify`           | a notice on the machine the user sits at                                             | additive, open world    |
-| `run_job`          | any command on another machine that meets its needs, files synced both ways          | destructive, open world |
-| `run_agent`        | a headless coding agent on another machine, every tool allowed; no file comes back   | destructive, open world |
-| `fetch_url`        | a download on another machine, the file brought back into `to`                       | destructive, open world |
-| `pull_path`        | a file or folder from another machine into `to`                                      | destructive, open world |
-| `stash_put`        | files moved to the machine with the most free disk                                   | destructive, open world |
-| `stash_get`        | a copy of a stashed item brought back, each file left out named; the holder keeps it | destructive, open world |
-| `cancel_job`       | stop a running job                                                                   | destructive, idempotent |
+| tool               | what it does                                                                         | hints                               |
+|--------------------|--------------------------------------------------------------------------------------|-------------------------------------|
+| `mesh_status`      | this node, its links, peers that are down and why                                    | read-only                           |
+| `list_nodes`       | every machine, with its group and the peer that introduced it                        | read-only                           |
+| `list_sessions`    | live agent sessions and their addresses, all or only a `group`'s                     | read-only                           |
+| `list_groups`      | the groups this node is in, their rights, limits and members                         | read-only                           |
+| `find_environment` | machines ranked for a job's needs, all or only a `group`'s                           | read-only                           |
+| `list_jobs`        | recent and running jobs                                                              | read-only                           |
+| `job_result`       | the outcome of a job this server started, or its state and output so far             | read-only                           |
+| `stash_list`       | items this node stashed elsewhere                                                    | read-only                           |
+| `find_notes`       | notes of this project and the whole mesh, or of every project with `terms` or `all`  | read-only                           |
+| `workspace_status` | how this project's folder differs on own machines that share workspaces, or `node`   | read-only                           |
+| `whoami`           | this session's address                                                               | read-only                           |
+| `save_note`        | a note for this project or the whole mesh, copied to every own machine taking notes  | additive, open world                |
+| `send_message`     | a message and files to a session, an agent, a node, everyone, or a `group`           | additive, open world                |
+| `read_inbox`       | this session's messages; marks them read (`ack`), may wait (`wait_s`, at most 300)   | additive, open world                |
+| `push_files`       | files into a new folder under another node's received folder                         | additive, open world                |
+| `notify`           | a notice on the machine the user sits at                                             | additive, open world                |
+| `run_job`          | any command on another machine that meets its needs, files synced both ways          | destructive, open world             |
+| `run_agent`        | a headless coding agent on another machine, every tool allowed; no file comes back   | destructive, open world             |
+| `fetch_url`        | a download on another machine, the file brought back into `to`                       | destructive, open world             |
+| `pull_path`        | a file or folder from another machine into `to`                                      | destructive, open world             |
+| `stash_put`        | files moved to the machine with the most free disk                                   | destructive, open world             |
+| `stash_get`        | a copy of a stashed item brought back, each file left out named; the holder keeps it | destructive, open world             |
+| `cancel_job`       | stop a running job                                                                   | destructive, idempotent, open world |
 
 "Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
 can write over local files, delete copies or stop work. Messages `read_inbox` returns are wrapped like hook output.
