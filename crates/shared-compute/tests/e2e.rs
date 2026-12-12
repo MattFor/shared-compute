@@ -1865,13 +1865,14 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 		}
 	});
 	let (a, b) = (m.node("a"), m.node("b"));
-	// A copy of `sh` named `codex`: it shows Codex's empty prompt, runs its stop hook, and waits for a line.
+	// A copy of `sh` named `codex`: it shows Codex's empty prompt, runs its stop hook, and waits for a line. Its
+	// cursor waits at the start of the marker's line, so the typed line replaces the marker, as in Codex.
 	let codex = a.path("codex");
 	std::fs::copy("/bin/sh", &codex).unwrap();
 	let got = a.path("got");
 	let input = json!({"session_id": SID, "cwd": a.home, "hook_event_name": "Stop"}).to_string();
 	let script = format!(
-		"printf '› \\n\\n  ? for shortcuts\\n'; printf %s {input} | {bin} hook codex Stop >/dev/null 2>&1; read l; \
+		"printf '› \\n\\n  ? for shortcuts\\r'; printf %s {input} | {bin} hook codex Stop >/dev/null 2>&1; read l; \
 		 printf %s \"$l\" > {got}; sleep 60",
 		input = q(&input),
 		bin = q(BIN),
