@@ -606,7 +606,10 @@ fn answer(r: ApiResponse) -> Result<String> {
 			},
 			match dropped.len() {
 				0 => String::new(),
-				n => format!("; the notes table was full, so the {n} oldest notes went"),
+				_ => format!(
+					"; the notes table was full, so these oldest notes went: {}",
+					dropped.iter().map(|d| d.id.short()).collect::<Vec<_>>().join(", ")
+				),
 			}
 		)),
 		ApiResponse::Notes { notes, .. } if notes.is_empty() => Ok("No notes.".into()),
