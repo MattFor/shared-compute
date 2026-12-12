@@ -658,7 +658,9 @@ and a stash offer only while everything held for the group plus what its offers 
 `stash_max_gb`. A held item counts for the group it was stored for (`meta.json` records it, kept job results
 included), whoever stored it, so names the group introduces later cannot dodge the limit. Drops kept from one node
 stop at `limits.files_mb_per_node` (2048), and drops kept from all of a group's members together at its
-`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving.
+`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving. Each entry
+counts at least one 4 KiB block there, and so does each drop's folder, so many small or empty files cannot dodge
+either total. At most 4096 drops are kept from one node, and 4096 from one group.
 `<received>/.drops` records each drop's origin, size and the group it arrived for; a drop whose folder is gone
 (expired or deleted) no longer counts. The executor checks kept job results the same way before it writes them: a
 group member's only within `stash.max_gb` (0 keeps none for groups) and the group's `stash_max_gb`, another node's

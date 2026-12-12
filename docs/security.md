@@ -210,9 +210,9 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 A peer allowed only `message` can still send traffic. What it may cost is bounded per node: chat by
 `limits.chat_per_hour`, `chat_mb_per_hour`, `chat_text_kb` and `unread_per_node`; notices by `notices_per_minute`
 and `notify_commands`, a fallback notice only from a config peer granted `notify`, and any notice from a group peer
-only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`, `files_mb_per_node`,
-`files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
-inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
+only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`, `files_mb_per_node`
+(each entry counting at least a 4 KiB block), 4096 kept drops, `files.max_files`, `stash.min_free_gb` (counting room
+promised to offers still arriving) and a reserve of free inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
 directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but `Cancel`.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
@@ -327,8 +327,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from
   one node stop at `limits.files_mb_per_node` (2048 MB), and from the whole group at `files_total_mb` (by default the
-  same), counted by the group each drop arrived for, so introducing fresh names adds no room. `stash.min_free_gb`,
-  the free-inode reserve and `files.keep_days` still apply.
+  same), counted by the group each drop arrived for, so introducing fresh names adds no room. Each entry counts at
+  least a 4 KiB block, so small or empty files add up too, and the group keeps at most 4096 drops here.
+  `stash.min_free_gb`, the free-inode reserve and `files.keep_days` still apply.
 - Stash: `stash_max_gb` caps what is held for the group, counting offers still arriving and every item by the
   group it was stored for, so introducing fresh names adds no room. Kept job results (`run --keep-remote`) count
   toward it, and the executor checks them before it writes them: within `stash_max_gb`, within `stash.max_gb` (0

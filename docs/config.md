@@ -151,6 +151,10 @@ arrived and was refused, it was not lost).
 | `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                                          |
 | `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start.                   |
 
+Each entry of a drop counts at least one 4 KiB block toward `files_mb_per_node` and a group's `files_total_mb`, and so
+does the drop's folder. A node also keeps at most 4096 drops from one node, and 4096 from all members of one group
+together, until older ones expire (fixed limits).
+
 `notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
 `notify`.
 
