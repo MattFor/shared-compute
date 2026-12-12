@@ -1139,7 +1139,10 @@ async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn keep_remote_stashes_on_the_executor() {
-	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	// Kept results are held for others: within stash.max_gb (needed for a group's node) and min_free_gb.
+	let mut beta = cfg("beta", 2);
+	(beta.stash.max_gb, beta.stash.min_free_gb) = (1, 0);
+	let n = net(cfg("alpha", 0), beta);
 	let dl = n.root.join("dl");
 	fs::create_dir_all(&dl).unwrap();
 	let mut req = n.req("echo data > out.bin");
@@ -1189,6 +1192,42 @@ async fn keep_remote_stashes_on_the_executor() {
 		0,
 		"scratch removed"
 	);
+}
+
+/// Kept results pass the stash limits before they are written: the group's `stash_max_gb`, `stash.max_gb` (which a
+/// group's node needs), and `min_free_gb`.
+#[test]
+fn kept_results_stay_within_the_stash_limits() {
+	use crate::executor::kept_room;
+	const GB: u64 = 1 << 30;
+	let d = tempfile::tempdir().unwrap();
+	let item = d.path().join("m").join("x");
+	fs::create_dir_all(&item).unwrap();
+	let meta = serde_json::json!({ "entry": { "size": GB }, "files": [], "group": "team" });
+	fs::write(item.join("meta.json"), meta.to_string()).unwrap();
+	let mut c = cfg("beta", 2);
+	(c.stash.max_gb, c.stash.min_free_gb) = (0, 0);
+	let team = |stash_max_gb| GroupConfig {
+		name: "team".into(),
+		stash_max_gb,
+		..Default::default()
+	};
+	let refused =
+		|c: &Config, g: Option<&GroupConfig>, bytes| kept_room(c, d.path(), g, bytes).unwrap_err().to_string();
+	assert!(
+		kept_room(&c, d.path(), None, GB).is_ok(),
+		"stash.max_gb 0: the owner's own nodes as before"
+	);
+	assert!(refused(&c, Some(&team(0)), 1).contains("stash.max_gb is 0"));
+	c.stash.max_gb = 2;
+	assert!(kept_room(&c, d.path(), Some(&team(0)), GB / 2).is_ok());
+	assert!(
+		refused(&c, Some(&team(1)), 1).contains("stash_max_gb"),
+		"the group holds 1 GB already"
+	);
+	assert!(refused(&c, None, GB + 1).contains("at most 2 GB"));
+	c.stash.min_free_gb = u64::MAX / GB;
+	assert!(refused(&c, None, 1).contains("free disk"));
 }
 
 #[test]

@@ -57,7 +57,7 @@ A hackathon in five commands: `desktop` invites the laptops `alice` and `bob` on
 
 ```sh
 shared-compute init                          # desktop: identity and config
-shared-compute invite --listen --uses 2      # desktop: opens 0.0.0.0:7810, prints a code such as 7-crystal-orbit
+shared-compute invite --listen --uses 2      # desktop: opens port 7810 on its LAN address, prints a code such as 7-crystal-orbit
 shared-compute join 7-crystal-orbit          # alice: sets the machine up and joins
 shared-compute join 7-crystal-orbit          # bob: the same code, its second use
 shared-compute group show team               # desktop: alice and bob, online and linked
@@ -66,9 +66,10 @@ shared-compute group show team               # desktop: alice and bob, online an
 - `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
   works from another network too). It reports each machine that joins and the uses left. It closes after its last
   use, its time (`--ttl`, 10 minutes), three failed attempts, or Ctrl-C.
-- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`. Without it, `invite` on a machine
-  with no listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the
-  daemon.
+- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`: port 7810 on each private
+  address of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`). `--listen ADDR` binds ADDR instead,
+  for any other address, such as a VPN's `100.x` address. Without `--listen`, `invite` on a machine with no
+  listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the daemon.
 - Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
   (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
   names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with `--name`.
@@ -90,7 +91,8 @@ For `alice` and `bob` to run jobs on each other as well, each adds
 `--allow message,introduce,jobs --introduced-allow message,jobs --introduced-send jobs` on its group for `desktop`.
 `group create NAME` makes a group before any invite. `group ls` lists groups with their member counts
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
-it introduced; `group leave team` removes the group with all its peers. Every `[[group]]` key: [config.md](config.md).
+it introduced, and keeps that key out of the group (`deny`); `group leave team` removes the group with all its peers.
+Every `[[group]]` key: [config.md](config.md).
 
 ### Sharing compute in a team
 

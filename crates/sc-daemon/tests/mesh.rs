@@ -749,11 +749,14 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let err = sc_daemon::join(&c.paths, &code, Some(&at), None, None)
 		.await
 		.unwrap_err();
-	assert!(format!("{err:#}").contains("outside group team"), "{err:#}");
+	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
 	assert_eq!(Config::load(&c.paths).unwrap(), before_c);
 	assert_eq!(before_a.peers.len(), 1);
+	// A wrong code and two refusals were three failed attempts: that invite is closed.
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Error { .. }));
 
+	let (code, mut waiting) = invite(&a, "team").await;
 	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	assert_eq!(
 		(joined.peer.as_str(), joined.group.as_str(), joined.suggested.as_str()),
@@ -916,6 +919,193 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	for t in [ta, tb, tc] {
 		t.await.unwrap().unwrap();
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_has_one_unread_total() {
+	use Permission::Message;
+	let (a, m1, m2) = (Home::new("a"), Home::new("m1"), Home::new("m2"));
+	let member = |h: &Home| PeerConfig {
+		group: Some("team".into()),
+		..h.peer(&[Message], false)
+	};
+	let mut ca = a.config(vec![member(&m1), member(&m2)]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	ca.limits.unread_per_group = 3;
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	// Bare meshes: each member sends a two chats.
+	let mut stores = Vec::new();
+	let mut meshes = Vec::new();
+	for m in [&m1, &m2] {
+		let id = Arc::new(sc_config::load_or_create_identity(&m.paths, m.name).unwrap());
+		let store = Arc::new(sc_store::Store::open(&m.paths).unwrap());
+		let (_info, info_rx) = watch::channel(NodeInfo::default());
+		let (_hb, hb_rx) = watch::channel(Heartbeat::default());
+		let cfg = Arc::new(m.config(vec![a.peer(&[Message], false)]));
+		let (mesh, _rx) = Mesh::start(cfg, m.paths.clone(), id, store.clone(), info_rx, hb_rx);
+		let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
+			.await
+			.unwrap();
+		mesh.attach_dialed(conn, "a".into());
+		until("a member to reach a", async || mesh.reachable("a")).await;
+		for text in ["one", "two"] {
+			let chat = Chat {
+				target: ChatTarget {
+					node: Some("a".into()),
+					..Default::default()
+				},
+				from_session: None,
+				text: format!("{} {text}", m.name),
+				reply_to: None,
+				ts_ms: now_ms(),
+				attachments: vec![],
+			};
+			mesh.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
+				.await
+				.unwrap();
+		}
+		until("a to acknowledge both", async || store.outbox_len() == 0).await;
+		stores.push(store);
+		meshes.push((mesh, _info, _hb));
+	}
+	let ApiResponse::Messages { messages } = a
+		.ask(ApiRequest::Inbox {
+			session: None,
+			ack: false,
+			wait_s: None,
+		})
+		.await
+	else {
+		panic!("no inbox")
+	};
+	let texts: Vec<String> = messages.into_iter().map(|m| m.text).collect();
+	assert_eq!(
+		texts,
+		["m1 one", "m1 two", "m2 one"],
+		"the fourth went over the group's total"
+	);
+	for (m, ..) in &meshes {
+		m.shutdown().await;
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// F11. A code holder who knows a member's name and key, but not its secret, cannot pass for it in a repeated join:
+/// refused, and that counts as a failed attempt. The member itself joins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_join_proves_the_key() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut ca = a.config(vec![PeerConfig {
+		group: Some("team".into()),
+		..b.peer(&[Permission::Message], false)
+	}]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	let s = tokio::net::TcpStream::connect(&at).await.unwrap();
+	let mut ch = sc_mesh::invite::join(s, &code).await.unwrap();
+	let posing = sc_mesh::invite::Card {
+		name: "b".into(),
+		key: b.key.as_bytes().to_vec(),
+		tcp: None,
+		sig: vec![7; 4741],
+	};
+	ch.send(&sc_mesh::invite::Msg::Hello(posing)).await.unwrap();
+	assert!(matches!(ch.recv().await, Ok(sc_mesh::invite::Msg::Refused { .. })));
+	for _ in 0..2 {
+		let s = tokio::net::TcpStream::connect(&at).await.unwrap();
+		let mut ch = sc_mesh::invite::join(s, &wrong(&code)).await.unwrap();
+		ch.send(&sc_mesh::invite::Msg::Done).await.unwrap();
+		assert!(ch.recv().await.is_err());
+	}
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	let (code, _waiting) = invite(&a, "team").await;
+	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	let kept = Config::load(&a.paths).unwrap();
+	assert!(kept.peers.len() == 1 && kept.peer("b").is_some_and(|p| p.key == b.key));
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// F10. Two machines under one name join through two invites at once: one is saved, the other refused, and the
+/// first entry stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_invites_never_save_one_name() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (one, two) = (Home::new("same"), Home::new("same"));
+	for h in [&one, &two] {
+		h.config(vec![]).save(&h.paths).unwrap();
+	}
+	let ((c1, _w1), (c2, _w2)) = (invite(&a, "red").await, invite(&a, "blue").await);
+	let (r1, r2) = tokio::join!(
+		sc_daemon::join(&one.paths, &c1, Some(&at), None, None),
+		sc_daemon::join(&two.paths, &c2, Some(&at), None, None)
+	);
+	assert!(r1.is_ok() != r2.is_ok(), "exactly one: {r1:?} {r2:?}");
+	let saved = Config::load(&a.paths).unwrap();
+	let winner = if r1.is_ok() { &one } else { &two };
+	let p = saved.peer("same").unwrap();
+	assert_eq!(p.key, winner.key, "the first entry stays");
+	assert_eq!(saved.peers.len(), 1);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_joins_look_alike_and_count_as_failures() {
+	let (a, c) = (Home::new("a"), Home::new("c"));
+	let mut ca = a.config(vec![c.peer(&[Permission::Message], false)]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	// A new machine under a name a holds, and c's own key under a new name.
+	let taken = Home::new("c");
+	taken.config(vec![]).save(&taken.paths).unwrap();
+	let twin = Home::new("zed");
+	std::fs::copy(c.paths.identity_file(), twin.paths.identity_file()).unwrap();
+	twin.config(vec![]).save(&twin.paths).unwrap();
+	let e1 = sc_daemon::join(&taken.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	let e2 = sc_daemon::join(&twin.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert_eq!(format!("{e1:#}"), format!("{e2:#}"), "one answer for both");
+	assert!(format!("{e1:#}").contains("cannot join here"), "{e1:#}");
+	// Two refusals and one wrong code are the three failed attempts that close it.
+	assert!(
+		sc_daemon::join(&taken.paths, &wrong(&code), Some(&at), None, None)
+			.await
+			.is_err()
+	);
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1428,10 +1618,11 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 	})
 	.await;
 
+	// F12: team does not share sessions, so its members never see which session sent a chat.
 	let to_group = |group: &str, target: ChatTarget| ApiRequest::Send {
 		target,
 		text: "hello team".into(),
-		from_session: None,
+		from_session: Some(addr("a", "s-a")),
 		reply_to: None,
 		attachments: vec![],
 		group: Some(group.into()),
@@ -1455,6 +1646,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 			(messages[0].from_node.as_str(), messages[0].text.as_str()),
 			("a", "hello team")
 		);
+		assert_eq!(messages[0].from_session, None, "{}", h.name);
 		ids.push(messages[0].id);
 	}
 	assert!(ids.contains(&id), "the answer is one of the ids");
@@ -1548,6 +1740,33 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		matches!(&events[..], [ApiResponse::Error { message }] if message.contains("d is not in group team")),
 		"{events:?}"
 	);
+
+	// A broadcast: a's own peer d sees the sending session, the members do not.
+	let r = a
+		.ask(ApiRequest::Send {
+			target: ChatTarget::default(),
+			text: "hello all".into(),
+			from_session: Some(addr("a", "s-a")),
+			reply_to: None,
+			attachments: vec![],
+			group: None,
+		})
+		.await;
+	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
+	for (h, want) in [(&d, Some(addr("a", "s-a"))), (&b, None), (&c, None)] {
+		let got = h
+			.ask(ApiRequest::Inbox {
+				session: Some(addr(h.name, "s-1")),
+				ack: true,
+				wait_s: Some(20),
+			})
+			.await;
+		let ApiResponse::Messages { messages } = got else {
+			panic!("{got:?}")
+		};
+		let m = messages.iter().find(|m| m.text == "hello all").unwrap();
+		assert_eq!(m.from_session, want, "{}", h.name);
+	}
 
 	for h in [&a, &b, &c, &d, &x] {
 		h.ask(ApiRequest::Shutdown).await;

@@ -359,9 +359,14 @@ async fn send_chat(
 		}
 	};
 	if dests.is_empty() {
+		// Groups that do not share sessions get the chat without the sending session.
+		let bare = Chat {
+			from_session: None,
+			..chat.clone()
+		};
 		let id = node
 			.mesh
-			.send(Dest::Broadcast, kind::CHAT, to_cbor(&chat)?, false)
+			.broadcast_split(kind::CHAT, to_cbor(&chat)?, to_cbor(&bare)?)
 			.await?;
 		out_event(node, id, &chat);
 		node.deliver_chat(&me, id, chat, None);
@@ -377,6 +382,9 @@ async fn send_chat(
 			id
 		} else {
 			let mut c = chat.clone();
+			if node.hides_sessions(&d) {
+				c.from_session = None;
+			}
 			if !attachments.is_empty() {
 				// Nobody reads these events: a plain `Send` answers once.
 				let (tx, _) = mpsc::channel(1);

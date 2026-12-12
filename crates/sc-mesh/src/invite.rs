@@ -16,9 +16,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The first bytes of a join connection.
 pub const MAGIC: [u8; 4] = *b"SCJ1";
-/// Largest message either side sends (a `Card` carries a 2649-byte key).
+/// Largest message either side sends (a `Card` carries a 2649-byte key and a 4741-byte signature).
 const MAX_MSG: usize = 8192;
 const CONTEXT: &[u8] = b"shared-compute invite v1";
+/// What a card's signature starts with, so it can never pass for another signed message.
+const CARD_CONTEXT: &[u8] = b"shared-compute invite card v1";
 
 /// The words a code is made of: two of them give 16 bits, plenty for a code that is short-lived and allows three wrong
 /// guesses in all.
@@ -82,6 +84,44 @@ pub struct Card {
 	pub key: Vec<u8>,
 	/// Its TCP listener (`host:port`; an unspecified host means "the address you reached me from"), if it has one.
 	pub tcp: Option<String>,
+	/// `key`'s signature over this exchange's transcript, the sender's side, `name` and `key` ([`Card::signed`]):
+	/// proof that the sender holds the key. Cards from older versions have none, and are refused.
+	#[serde(default, with = "serde_bytes")]
+	pub sig: Vec<u8>,
+}
+
+/// What a card's signature covers: the exchange, which side sends the card, its name and key.
+fn card_message(transcript: &[u8; 32], inviter: bool, name: &str, key: &[u8]) -> Vec<u8> {
+	let side: &[u8] = if inviter { b"inviter" } else { b"joiner" };
+	let mut m = Vec::new();
+	for part in [CARD_CONTEXT, transcript, side, name.as_bytes(), key] {
+		m.extend((part.len() as u32).to_be_bytes());
+		m.extend(part);
+	}
+	m
+}
+
+impl Card {
+	/// `id`'s card for the exchange on `ch`, signed for it and for this side only.
+	pub fn signed<S>(id: &sc_proto::Identity, tcp: Option<String>, ch: &Channel<S>) -> Self {
+		let key = id.public().as_bytes().to_vec();
+		let sig = id.sign(&card_message(&ch.transcript, ch.inviter, &id.name, &key));
+		Self {
+			name: id.name.clone(),
+			key,
+			tcp,
+			sig,
+		}
+	}
+
+	/// The card's key, if it is a v2 key that signed this card for the exchange on `ch` as the other side.
+	pub fn proven_key<S>(&self, ch: &Channel<S>) -> Option<sc_proto::PublicKey> {
+		let key = sc_proto::PublicKey::from_slice(&self.key)
+			.ok()
+			.filter(|k| !k.is_legacy())?;
+		let m = card_message(&ch.transcript, !ch.inviter, &self.name, &self.key);
+		key.verify(&m, &self.sig).ok().map(|_| key)
+	}
 }
 
 /// One message of the exchange after the PAKE.
@@ -149,6 +189,10 @@ pub struct Channel<S> {
 	rx: ChaCha20Poly1305,
 	sent: u64,
 	got: u64,
+	/// The SPAKE2 transcript's hash, which cards sign.
+	transcript: [u8; 32],
+	/// This side is the inviter.
+	inviter: bool,
 }
 
 fn nonce(n: u64) -> Nonce {
@@ -164,7 +208,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 			h.update((part.len() as u32).to_be_bytes());
 			h.update(part);
 		}
-		let hk = hkdf::Hkdf::<Sha256>::new(Some(&h.finalize()), key);
+		let transcript: [u8; 32] = h.finalize().into();
+		let hk = hkdf::Hkdf::<Sha256>::new(Some(&transcript), key);
 		let mut keys = [[0u8; 32]; 2];
 		for (k, info) in keys.iter_mut().zip([&b"joiner to inviter"[..], b"inviter to joiner"]) {
 			hk.expand(info, k).map_err(|_| anyhow!("key derivation failed"))?;
@@ -177,6 +222,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 			rx,
 			sent: 0,
 			got: 0,
+			transcript,
+			inviter,
 		})
 	}
 
@@ -295,6 +342,7 @@ mod tests {
 			name: "beta".into(),
 			key: vec![9; 2649],
 			tcp: None,
+			sig: Vec::new(),
 		});
 		let mut j = join(b, joiner_code).await.unwrap();
 		j.send(&hello).await.unwrap();
@@ -314,5 +362,55 @@ mod tests {
 		let none = tokio::spawn(async move { accept(a, |_| None).await.err() });
 		assert!(join(b, "8-crystal-orbit").await.is_err(), "no invite in that slot");
 		assert!(none.await.unwrap().is_some());
+	}
+
+	/// F11. A card proves its key for one exchange and one side only, and the largest `Welcome` fits a message.
+	#[tokio::test]
+	async fn cards_prove_their_key_for_one_exchange() {
+		let (a, b) = tokio::io::duplex(1 << 16);
+		let inviter = tokio::spawn(async move { accept(a, |_| Some("7-crystal-orbit".to_string())).await.unwrap() });
+		let j = join(b, "7-crystal-orbit").await.unwrap();
+		let i = inviter.await.unwrap();
+		let (alice, mallory) = (
+			sc_proto::Identity::generate("alice"),
+			sc_proto::Identity::generate("mallory"),
+		);
+		let card = Card::signed(
+			&alice,
+			Some("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".into()),
+			&j,
+		);
+		assert_eq!(card.proven_key(&i), Some(alice.public()));
+		assert_eq!(card.proven_key(&j), None, "not as the other side");
+		let mut forged = card.clone();
+		forged.key = mallory.public().as_bytes().to_vec();
+		assert_eq!(forged.proven_key(&i), None, "another key");
+		let renamed = Card {
+			name: "bob".into(),
+			..card.clone()
+		};
+		assert_eq!(renamed.proven_key(&i), None, "another name");
+		assert_eq!(
+			Card {
+				sig: Vec::new(),
+				..card.clone()
+			}
+			.proven_key(&i),
+			None,
+			"no signature"
+		);
+		// Another exchange with the same code: the card does not carry over.
+		let (a, b) = tokio::io::duplex(1 << 16);
+		let inviter = tokio::spawn(async move { accept(a, |_| Some("7-crystal-orbit".to_string())).await.unwrap() });
+		let _j2 = join(b, "7-crystal-orbit").await.unwrap();
+		assert_eq!(card.proven_key(&inviter.await.unwrap()), None, "replayed");
+		let welcome = Msg::Welcome {
+			card: Card {
+				name: "x".repeat(64),
+				..card
+			},
+			group: "g".repeat(64),
+		};
+		assert!(sc_proto::codec::to_cbor(&welcome).unwrap().len() + 16 <= MAX_MSG);
 	}
 }

@@ -6,7 +6,7 @@ use crate::place::{declared, runner_for};
 use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
@@ -1323,6 +1323,54 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Re
 
 /// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
 /// group so it counts against that group's `stash_max_gb`.
+/// Whether kept results of `bytes` fit what this node holds for others in `dir`, as a stash offer would: a group's
+/// node within `stash.max_gb` (0 holds nothing for groups) and its group's `stash_max_gb`, another node within
+/// `stash.max_gb` when set; every origin leaves `stash.min_free_gb` free.
+pub(crate) fn kept_room(cfg: &Config, dir: &Path, group: Option<&GroupConfig>, bytes: u64) -> Result<()> {
+	const GB: u64 = 1 << 30;
+	let st = &cfg.stash;
+	// Sizes from each item's `meta.json`, the way the stash counts them.
+	let held = |keep: &dyn Fn(Option<&str>) -> bool| -> u64 {
+		let mut sum = bytes;
+		for origin in fs::read_dir(dir).into_iter().flatten().flatten() {
+			for item in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
+				if let Ok(b) = fs::read(item.path().join("meta.json"))
+					&& let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
+					&& keep(v["group"].as_str())
+				{
+					sum = sum.saturating_add(v["entry"]["size"].as_u64().unwrap_or(0));
+				}
+			}
+		}
+		sum
+	};
+	if let Some(g) = group {
+		if st.max_gb == 0 {
+			bail!(
+				"{} keeps no results for group {}: its stash.max_gb is 0",
+				cfg.name,
+				g.name
+			);
+		}
+		if g.stash_max_gb > 0 && held(&|x| x == Some(g.name.as_str())) > g.stash_max_gb.saturating_mul(GB) {
+			bail!(
+				"no room: {} holds at most {} GB for group {} (its stash_max_gb)",
+				cfg.name,
+				g.stash_max_gb,
+				g.name
+			);
+		}
+	}
+	if (group.is_some() || st.max_gb > 0) && held(&|_| true) > st.max_gb.saturating_mul(GB) {
+		bail!("no room: {} holds at most {} GB for others", cfg.name, st.max_gb);
+	}
+	let free = os::free_disk(dir).unwrap_or(0);
+	if free.saturating_sub(bytes) < st.min_free_gb.saturating_mul(GB) {
+		bail!("not enough free disk: {} keeps {} GB free", cfg.name, st.min_free_gb);
+	}
+	Ok(())
+}
+
 fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
 	let origin = asker.origin;
 	let dir = if s.cfg.stash.dir.is_empty() {
@@ -1330,6 +1378,8 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 	} else {
 		sc_config::expand_home(&s.cfg.stash.dir)
 	};
+	fsx::private_dir(&dir)?;
+	kept_room(&s.cfg, &dir, asker.group, files.iter().map(|e| e.size).sum())?;
 	let id = MsgId::random().to_string();
 	let item = dir.join(origin).join(&id);
 	let fdir = item.join("files");

@@ -187,7 +187,9 @@ the clock was set is not rejected forever.
   signature on each copy, four nodes that all link to each other send each heartbeat 3 times, not 9.
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
-  up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing.
+  up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
+  its destination had when it was queued, and the key that held the name then, if any. It is sealed only while the
+  name has both, so a member that later takes the name, or a name nobody held yet, never gets it.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
@@ -317,10 +319,16 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   open tunnels to the `host:port` targets in `tunnel.allow` here.
 - `message`: its envelopes are accepted, relayed and delivered here. `jobs`: it may run jobs here. `introduce`: nodes
   it vouches for (its `NodeInfo.peers` list of name+key) become known here with `policy.introduced_allow`
-  (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), so a new machine joins the whole
+  (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), narrowed to the introducer's own
+  `allow` and `send` up the chain of introducers, and sandboxed when an introducer on that chain is (an introducer
+  lends no more than it has), so a new machine joins the whole
   mesh by being added on one introducer. A node an
   introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
-  removing the introducer, or its `introduce`, from the config ends its introductions at once.
+  removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
+  into another scope (a group, or out of one). A claim holds its
+  name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
+  whatever the order of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  their grace starts only once their introducer is heard again without them.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
@@ -608,8 +616,14 @@ counts the room promised to offers still arriving (drops included) and keeps a t
 offer from a member of a group (see Teams) also meets that group's `[[group]]` entry: a drop at most `files_max_mb`,
 and a stash offer only while everything held for the group plus what its offers still arriving promise stays within
 `stash_max_gb`. A held item counts for the group it was stored for (`meta.json` records it, kept job results
-included), whoever stored it, so names the group introduces later cannot dodge the limit; an offer whose group the
-config no longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
+included), whoever stored it, so names the group introduces later cannot dodge the limit. Drops kept from one node
+stop at `limits.files_mb_per_node` (2048), and drops kept from all of a group's members together at its
+`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving.
+`<received>/.drops` records each drop's origin, size and the group it arrived for; a drop whose folder is gone
+(expired or deleted) no longer counts. The executor checks kept job results the same way before it writes them: a
+group member's only within `stash.max_gb` (0 keeps none for groups) and the group's `stash_max_gb`, another node's
+within `stash.max_gb` when it is set, and every one above `stash.min_free_gb`. An offer whose group the config no
+longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.
 
@@ -695,6 +709,7 @@ cpus_per_job = 4                   # default 0: `jobs.cpus_per_job`; only ever l
 max_runtime_s = 3600               # default 0: `jobs.max_runtime_s`; only ever lowers it
 files_max_mb = 64                  # default 0: `files.max_mb`; only ever lowers it
 stash_max_gb = 10                  # default 0: only `stash.max_gb` limits what the group stashes here
+files_total_mb = 512               # default 0: `limits.files_mb_per_node`; drops of all members together
 
 [[peer]]
 name = "guest"
@@ -709,6 +724,8 @@ takes its introducer's scope. Scopes partition everything a node passes on:
 - Its own `NodeInfo` and `Heartbeat` are signed once per scope and each sent only to links of that scope: `links`,
   `peers`, `accepts_jobs_from` and `stash_from` name only nodes of that scope, and a group gets no `sessions`
   (unless `share_sessions`) and no `presence`.
+- A chat to a member of a group without `share_sessions` has no `from_session`. A chat broadcast goes to such a
+  group as a second envelope with the same id and the chat without `from_session`.
 - Gossip and broadcasts are relayed only to links of the origin's scope, and an envelope is taken from a link only
   when its origin is in the link's scope: a group peer cannot pass on traffic of nodes outside its group, and the
   owner's mesh never hears a group through another of its machines that is in it too. Unicasts are relayed only
@@ -718,15 +735,19 @@ takes its introducer's scope. Scopes partition everything a node passes on:
 - Introductions never cross scopes. What a group peer introduces lands in its group, with the group's
   `introduced_allow` and `introduced_send` (unset: the `[policy]` ones) narrowed to the group's `allow` and `send`;
   introducers outside groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and
-  never a config peer's.
+  never a config peer's. A name another group's member vouches for stays with that claim until its grace ends
+  (see Trust and policy). A link whose name an introduction moved to another key is closed as `unknown`, so the old
+  holder retries with backoff; only a config peer's changed key closes it as `auth`.
   A node lists group peers only to their own group, so the owner's machines never learn a guest either.
 - Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
   origin sent.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
   they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way,
-  and refuses a peer of another group or of none. A node it introduced stays known only while another member with
-  `introduce` lists it; `group kick` says so.
+  and refuses a peer of another group or of none. It also writes the peer's key (its SHA3-256 in hex) to the
+  group's `deny`: no member's introduction brings that key into the group again, under any name, and no invite
+  lets it join the group. Removing the line lets it back. A node it introduced stays known only while another
+  member with `introduce` lists it.
 - `group create NAME [OPTIONS]` adds a `[[group]]` with the defaults above, changed by the options, and refuses an
   existing name. `group set NAME [OPTIONS]` changes only the keys given: `none` empties a list, `default` unsets an
   `introduced_*` key, 0 unsets a limit. Both edit `config.toml` with `toml_edit` (comments stay) and reload the
@@ -739,17 +760,23 @@ A group's **members** are its config peers and the nodes they introduced. What a
 
 - **Rights**: a config peer has the group's `allow` and `send` (its own lists may only narrow them). An introduced
   member has `introduced_allow` and `introduced_send`: the group's when set, else the `[policy]` ones, in both cases
-  narrowed to the group's `allow` and `send`. So a team shares compute among all its machines only when the owner
-  writes `jobs` in both the group's `allow` and its `introduced_allow`. Introducing others follows the same list
+  narrowed to the group's `allow` and `send`, and to its introducer's (see Trust and policy). So a team shares
+  compute among all its machines only when the owner writes `jobs` in the group's `allow`, its `introduced_allow`,
+  and every introducer's entry. Introducing others follows the same list
   (`introduce` in it). The `*` in `accepts_jobs_from` and `stash_from` that tells introduced nodes they may run jobs
   or stash here goes only to the scopes whose introduced nodes have `jobs` or `store`.
 - **Limits**, checked by the executing or holding node against the origin's group as it sees it
   (`Delivery.group`: the peer entry's group, or the introducer's), whatever the origin sent: `max_jobs` jobs of the
   group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
-  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything held
+  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
+  from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
-  limits) and Stash.
+  limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
+  record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
+  nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
+  together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
+  one warning per introducer.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's
@@ -779,12 +806,16 @@ source (an IPv6 source is its /64), each slot freed when its handshake ends; a c
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
 `SCJ1` is a join. `status` shows the bound addresses and the open invites.
 
-Listeners are bound at start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
+Listeners are bound at start; an address the machine does not have now is skipped with a warning, other bind errors
+stop the start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
 loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
 `[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
-The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds `0.0.0.0:7810` only
-when nothing is bound; `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a restart. A
-reload compares `[listen]` with what is bound and asks for a restart only when they differ.
+The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds only when nothing
+is bound: port 7810 on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces that are up
+(`sc_daemon::private_listen`), never an unspecified, public, loopback, link-local or CGNAT address; with none it
+stops and asks for `--listen ADDR`. `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a
+restart, and `invite` says so when it opened one. A reload compares `[listen]` with what is bound and asks for a
+restart only when they differ.
 
 ### Invite and join
 
@@ -806,7 +837,7 @@ left, an `Error` says why. `invite` exits 0 when at least one machine joined.
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
 yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
 address, private IPv4 first, never loopback) and speaks over one TCP connection, every message after the magic
-prefixed with its length (4 bytes, big-endian, at most 4 KiB):
+prefixed with its length (4 bytes, big-endian, at most 8 KiB):
 
 ```text
 joiner -> inviter   "SCJ1", slot (u16, big-endian) || SPAKE2 message
@@ -814,38 +845,51 @@ inviter -> joiner   SPAKE2 message                     symmetric SPAKE2 on Ed255
 keys: HKDF-SHA256, salt SHA-256("shared-compute invite v1", slot, both messages; each length-prefixed),
       ikm the SPAKE2 key, info "joiner to inviter" / "inviter to joiner"
 then CBOR, each sealed with ChaCha20-Poly1305 under its direction's key (nonce: a counter)
-joiner -> inviter   Hello(Card { name, key, tcp })
+joiner -> inviter   Hello(Card { name, key, tcp, sig })
 inviter -> joiner   Welcome { card, group } | Refused { reason }
 joiner -> inviter   Confirm | Refused { reason }
 inviter -> joiner   Done | Refused { reason }
 ```
 
+`Card.sig` is the card key's signature over `"shared-compute invite card v1"`, the SHA-256 that salts the keys, the
+sender's side (`joiner` or `inviter`) and the card's name and key, each length-prefixed. Each side refuses a card
+without a valid one, so a card proves its key for this exchange and this side only: nobody who merely read a node's
+key can pass for it, and a card does not carry over to another exchange. A card from an older version has no `sig`
+and is refused with a hint to update both machines.
+
 - The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
   side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
   the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
   answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
-  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. So parallel guesses
-  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. A joiner that proved the
-  code and then stops talking holds the invite until its 30 s end, without a failure.
-- Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
-  with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
-  there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer
-  outside the invite's group or through an introduction, is refused too, and so is a key known under another name.
-  The joiner refuses an inviter that clashes with its own peers or the nodes its running daemon knows the same way.
-  Nothing is saved before `Confirm`.
+  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. At most 4 wait: the
+  inviter hangs up on a fifth at once, which frees its slot. So parallel guesses
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. An exchange that ends
+  before the joiner's `Confirm` counts as a failure too, a refusal or a joiner that proved the code and then stops
+  talking included; the joiner has 10 s after `Welcome` to confirm.
+- One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
+  node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
+  aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group
+  or through an introduction, is refused too, and so is a key known under another name. The joiner refuses an
+  inviter that clashes with its own peers or the nodes its running daemon knows the same way. Each side sends one
+  text for all of these ("this name or key cannot join here", with a hint to choose `--name`) and keeps the reason
+  in its own log, so nobody learns which names or keys exist. A refused exchange counts as a failed attempt.
+  Nothing is saved before `Confirm`. After it the inviter checks the name and key again and saves the peer under one
+  lock for all its invites, so two invites never save one name or key: the later join is refused and counts as a
+  failed attempt.
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
   narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group
-  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code.
+  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code,
+  and its card must prove the key like any other.
 - Each side chooses its own group: the inviter the invite's, the joiner `--group NAME`, else a new group named after
   the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, or on a
   repeated join (above), so two teams that both call themselves `team` never merge on a joiner; `Welcome.group` is
   shown, nothing more.
 - Then each side adds the other as a `[[peer]]` in its group, with the group's rights from its **own** config (no
   rights cross the wire; a new group gets the defaults) and `dial = { tcp }`: the joiner the address it reached, the
-  inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came from, and
-  only on that address's network (the same /24, or /64 for IPv6), so a joiner cannot point the inviter at another
-  machine (none otherwise, or when the joiner has no listener on a fixed port: it dials the inviter). The inviter's
+  inviter the address the joiner came from with the announced listener's port, only when the announced host is
+  unspecified or that address, so a joiner cannot point the inviter at another machine (none otherwise, or when the
+  joiner has no listener on a fixed port: it dials the inviter). The inviter's
   daemon reloads at once; `join` reloads the joiner's, starting it when it is not running.
 
 ### Discovery
@@ -855,12 +899,15 @@ instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
 connection fails; a peer without `dial` is dialed at its LAN address only. Records of other nodes (at most 1024) are
-kept and matched whenever introductions change, so a record seen before its introduction still counts: one whose
+kept, each only at an address on a local network (private, shared `100.64.0.0/10`, IPv4 link-local, unique local
+`fc00::/7`, or the network of an interface here), and matched whenever introductions change, so a record seen
+before its introduction still counts: one whose
 instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
 (at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
 the introducer leaves the config) loses its dialer and its link at once. A record is only a
 hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
-address its record gives next (so a spoofer cannot make this node dial more often), and the dialer never stops. An
+address its record gives next and even when the record is withdrawn and sent again (so a spoofer cannot make this
+node dial more often), and the dialer never stops. An
 address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
 mDNS that cannot start is logged, never fatal.
 
@@ -932,7 +979,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 
 - config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
-  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`.
+  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `introduced.txt` (introductions
+  outside groups: name, introducer and key per line).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
   `jobs.workspace_max_gb` are removed, least recently synced first, never one a job holds.
@@ -1054,6 +1102,8 @@ chat_per_hour = 600
 chat_mb_per_hour = 16
 chat_text_kb = 64
 unread_per_node = 200
+unread_per_group = 1000         # all members of one group together
+files_mb_per_node = 2048        # drops kept from one node
 notices_per_minute = 10
 notify_commands = 2             # at once, for all nodes
 
@@ -1071,7 +1121,8 @@ allow = ["message", "introduce"]
 send = []
 sandbox = true
 share_sessions = false
-# introduced_allow, introduced_send, max_jobs, cpus_per_job, max_runtime_s, files_max_mb, stash_max_gb: see Teams
+# introduced_allow, introduced_send, max_jobs, cpus_per_job, max_runtime_s, files_max_mb, stash_max_gb,
+# files_total_mb: see Teams
 
 [[peer]]
 name = "desktop"

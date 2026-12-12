@@ -37,6 +37,9 @@ pub struct InboxRecord {
 	pub read_by: Vec<SessionAddr>,
 	/// When it arrived here.
 	pub arrived_ms: u64,
+	/// The sender's group here when it arrived (`None`: this node's own mesh), for the group's unread total.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
 }
 
 /// An envelope this node originated and keeps until the destination acknowledges it.
@@ -57,6 +60,13 @@ pub struct OutboxRecord {
 	pub last_sent_ms: u64,
 	/// Send attempts.
 	pub attempts: u32,
+	/// The destination's scope when it was queued (its group, `None` for this node's own mesh or a name not known
+	/// then): it is sealed only while the name is in that scope. Lines from older versions have none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scope: Option<String>,
+	/// The SHA3-256 of the destination's key in hex, when a key held the name then: sealed only to that key.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub key_fp: Option<String>,
 }
 
 /// A job as recorded on either side.
@@ -315,6 +325,15 @@ impl Store {
 			.count()
 	}
 
+	/// Messages from the members of `group` that no session has read yet, whichever member sent them.
+	pub fn inbox_unread_in(&self, group: &str) -> usize {
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.group.as_deref() == Some(group) && r.read_by.is_empty())
+			.count()
+	}
+
 	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
 	pub fn inbox_for(&self, session: &sc_proto::SessionInfo, include_read: bool) -> Vec<InboxItem> {
 		let addr = addr_of(session);
@@ -545,6 +564,8 @@ mod tests {
 			created_ms,
 			last_sent_ms: 0,
 			attempts: 0,
+			scope: None,
+			key_fp: None,
 		}
 	}
 
@@ -686,6 +707,7 @@ mod tests {
 			target,
 			read_by: vec![],
 			arrived_ms: t,
+			group: None,
 		})
 		.unwrap();
 		s.inbox_add(InboxRecord {
@@ -693,8 +715,10 @@ mod tests {
 			target: ChatTarget::default(),
 			read_by: vec![],
 			arrived_ms: t,
+			group: Some("team".into()),
 		})
 		.unwrap();
+		assert_eq!(s.inbox_unread_in("team"), 1);
 		assert_eq!(s.inbox_for(&me, false).len(), 2);
 		assert_eq!(s.inbox_for(&other, false).len(), 1);
 		s.inbox_mark_read(&[to_me.id, all.id], &addr_of(&me)).unwrap();

@@ -46,7 +46,7 @@ mod team;
 
 pub use mdns::find_invite;
 use node::Node;
-pub use team::{Joined, join};
+pub use team::{Joined, join, private_listen};
 
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
