@@ -1147,6 +1147,9 @@ mod edit;
 mod sandbox;
 pub mod text;
 
+#[cfg(test)]
+mod hostile;
+
 pub use sandbox::{SandboxBackend, SandboxConfig, SandboxMode};
 
 /// Lowercase kebab-case: `[a-z0-9]+(-[a-z0-9]+)*`.

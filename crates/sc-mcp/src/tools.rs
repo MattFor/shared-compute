@@ -819,6 +819,30 @@ fn take_transfer(lines: &mut Vec<String>, failed: &mut Option<String>, r: ApiRes
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn text(&mut self, n: usize) -> String {
+			(0..n)
+				.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
+				.collect()
+		}
+	}
+
+	fn no_panic<T>(f: impl FnOnce() -> T) -> T {
+		catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| panic!("MCP argument parser panicked"))
+	}
 
 	#[test]
 	fn find_environment_shows_scores_to_one_decimal() {
@@ -852,5 +876,36 @@ mod tests {
 			]
 		);
 		assert!(failed.is_none());
+	}
+
+	#[test]
+	fn path_and_job_tool_arguments_handle_hostile_unicode() {
+		let d = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(d.path());
+		let fence = Fence::new(&paths);
+		let cwd = d.path().join("work");
+		std::fs::create_dir(&cwd).unwrap();
+		let mut rng = Rng(0x510e_527f_ade6_82d1);
+		for _ in 0..128 {
+			let value_len = (rng.next() % 128) as usize;
+			let value = rng.text(value_len);
+			let _ = no_panic(|| node(&json!({"node":value}), "node"));
+			let _ = no_panic(|| sources(&fence, vec![value.clone()], "cli"));
+			let path = d.path().join(&value);
+			let _ = no_panic(|| fence.check(&path, "cli"));
+			let args = json!({
+				"cwd": cwd.to_string_lossy(),
+				"command": value,
+				"argv": [rng.text(16)],
+				"needs": [rng.text(16)],
+				"outputs": [rng.text(16)]
+			});
+			if let Ok(req) = no_panic(|| run_request(&fence, &args)) {
+				assert!(Path::new(&req.root).is_absolute());
+				assert!(Path::new(&req.cwd).is_absolute());
+			}
+		}
+		let too_long = "x".repeat(8192);
+		let _ = no_panic(|| node(&json!({"node":too_long}), "node"));
 	}
 }

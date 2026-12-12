@@ -96,6 +96,30 @@ fn real(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn text(&mut self, n: usize) -> String {
+			(0..n)
+				.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
+				.collect()
+		}
+	}
+
+	fn no_panic<T>(f: impl FnOnce() -> T) -> T {
+		catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| panic!("path fence panicked"))
+	}
 
 	/// A fence over a fake home folder with its own `.ssh`, a hidden link to a folder outside it, and a node whose
 	/// state folder is outside it too.
@@ -149,5 +173,31 @@ mod tests {
 			f.check(&d.path().join("elsewhere/x"), "cli").is_err(),
 			"the target of a hidden link"
 		);
+	}
+
+	#[test]
+	fn hostile_paths_do_not_panic_or_escape_the_fence() {
+		let (d, home, fence) = fenced();
+		let mut rng = Rng(0x1f83_d9ab_fb41_bd6b);
+		let fixed = [
+			home.join(".ssh"),
+			home.join("work/app/.github"),
+			home.join("work/../.ssh"),
+			d.path().join("sc/state"),
+		];
+		for p in fixed {
+			let result = no_panic(|| fence.check(&p, "cli"));
+			if p.starts_with(&home) && p.to_string_lossy().contains("..") {
+				assert!(result.is_err());
+			}
+		}
+		for _ in 0..128 {
+			let len = (rng.next() % 4200) as usize;
+			let part = rng.text(len);
+			let path = home.join(part);
+			let _ = no_panic(|| fence.check(&path, "cli"));
+		}
+		let long = d.path().join("x".repeat(8192));
+		let _ = no_panic(|| fence.check(&long, "cli"));
 	}
 }

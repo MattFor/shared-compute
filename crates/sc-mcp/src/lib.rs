@@ -387,6 +387,52 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 mod tests {
 	use super::*;
 	use sc_proto::api::Attachment;
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn text(&mut self, n: usize) -> String {
+			(0..n)
+				.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
+				.collect()
+		}
+
+		fn mutate(&mut self, seed: &str) -> Vec<String> {
+			let mut out = vec![self.text(64), String::new()];
+			for _ in 0..16 {
+				let mut s = seed.to_string();
+				match self.next() % 3 {
+					0 if !s.is_empty() => {
+						let at = self.next() as usize % s.chars().count();
+						let start = s.char_indices().nth(at).unwrap().0;
+						let end = s.char_indices().nth(at + 1).map_or(s.len(), |(i, _)| i);
+						s.replace_range(start..end, "x");
+					}
+					1 => {
+						let at = self.next() as usize % (s.chars().count() + 1);
+						s.truncate(s.char_indices().nth(at).map_or(s.len(), |(i, _)| i));
+					}
+					_ => s.push_str(&self.text(32)),
+				}
+				out.push(s);
+			}
+			out
+		}
+	}
+
+	fn no_panic<T>(f: impl FnOnce() -> T) -> T {
+		catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| panic!("JSON-RPC handler panicked"))
+	}
 
 	#[test]
 	fn root_is_the_git_top_level_or_the_folder() {
@@ -530,5 +576,32 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(bad["result"]["isError"], true);
+	}
+
+	#[tokio::test]
+	async fn rpc_requests_and_tool_arguments_handle_random_and_mutated_json() {
+		let d = tempfile::tempdir().unwrap();
+		let s = Server {
+			paths: Paths::from_home(d.path()),
+			jobs: jobs::Jobs::default(),
+		};
+		let mut rng = Rng(0x6a09_e667_f3bc_c908);
+		let samples = [
+			r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+			r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"not-a-tool","arguments":{"path":"../"}}}"#,
+			r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+		];
+		for seed in samples {
+			for line in rng.mutate(seed) {
+				let _ = no_panic(|| serde_json::from_str::<Value>(&line));
+				let _ = handle(&s, None, &line).await;
+			}
+		}
+		for _ in 0..96 {
+			let len = (rng.next() % 512) as usize;
+			let line = rng.text(len);
+			let _ = no_panic(|| serde_json::from_str::<Value>(&line));
+			let _ = handle(&s, None, &line).await;
+		}
 	}
 }

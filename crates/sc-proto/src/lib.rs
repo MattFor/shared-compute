@@ -16,6 +16,9 @@ pub mod stash;
 pub mod tunnel;
 pub mod wire;
 
+#[cfg(test)]
+mod hostile;
+
 pub use body::*;
 pub use caps::Requirement;
 pub use ids::{JobId, MsgId, now_ms};

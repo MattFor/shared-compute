@@ -651,6 +651,105 @@ mod tests {
 		}
 	}
 
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn mutations(&mut self, seed: &[u8]) -> Vec<Vec<u8>> {
+			let mut out = vec![vec![0xff; (self.next() as usize) % 512]];
+			for _ in 0..8 {
+				let mut b = seed.to_vec();
+				if b.is_empty() {
+					out.push(b);
+					continue;
+				}
+				match self.next() % 3 {
+					0 => {
+						let at = self.next() as usize % b.len();
+						let bit = self.next() % 8;
+						b[at] ^= 1 << bit;
+					}
+					1 => b.truncate(self.next() as usize % b.len()),
+					_ => b.extend_from_within(..),
+				}
+				out.push(b);
+			}
+			out
+		}
+	}
+
+	#[test]
+	fn every_table_ignores_random_cut_mutated_and_oversized_records() {
+		let now = now_ms();
+		let id = MsgId([0x51; 16]);
+		let note = NoteRecord {
+			note: sc_proto::Note {
+				id,
+				project: "project".into(),
+				text: "fact".into(),
+				node: "node".into(),
+				session: None,
+				ts_ms: now,
+			},
+			gone_ms: None,
+			seq: 1,
+		};
+		let mut job = JobRecord::default();
+		job.summary.job = "job".into();
+		let records = [
+			(
+				"seen",
+				serde_json::to_vec(&SeenLine {
+					id,
+					ms: now,
+					from: "node".into(),
+				})
+				.unwrap(),
+			),
+			(
+				"inbox",
+				serde_json::to_vec(&InboxRecord {
+					item: item("message"),
+					target: ChatTarget::default(),
+					read_by: vec![],
+					arrived_ms: now,
+					group: None,
+				})
+				.unwrap(),
+			),
+			("outbox", serde_json::to_vec(&OutLine::Put(rec(now))).unwrap()),
+			("jobs", serde_json::to_vec(&job).unwrap()),
+			("notes", serde_json::to_vec(&NoteLine::Put(note)).unwrap()),
+		];
+
+		for (name, valid) in records {
+			let mut rng = Rng(0x243f_6a88_85a3_08d3);
+			for sample in rng.mutations(&valid) {
+				let d = tempfile::tempdir().unwrap();
+				let paths = Paths::from_home(d.path());
+				let store = Store::open(&paths).unwrap();
+				drop(store);
+				let path = match name {
+					"seen" => paths.seen(),
+					"inbox" => paths.inbox(),
+					"outbox" => paths.outbox(),
+					"jobs" => paths.jobs(),
+					_ => paths.notes(),
+				};
+				std::fs::write(&path, [sample.as_slice(), b"\n"].concat()).unwrap();
+				let _ = Store::open(&paths).unwrap();
+			}
+		}
+	}
+
 	#[test]
 	fn seen_is_durable_and_expires() {
 		let (_d, p, s) = store();

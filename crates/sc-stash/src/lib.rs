@@ -2012,6 +2012,30 @@ mod tests {
 		mpsc::channel(256)
 	}
 
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn text(&mut self, n: usize) -> String {
+			(0..n)
+				.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
+				.collect()
+		}
+	}
+
+	fn no_panic<T>(f: impl FnOnce() -> T) -> T {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+			.unwrap_or_else(|_| panic!("stash input handler panicked"))
+	}
+
 	fn drain(rx: &mut mpsc::Receiver<StashEvent>) -> Vec<StashEvent> {
 		std::iter::from_fn(|| rx.try_recv().ok()).collect()
 	}
@@ -3027,5 +3051,109 @@ mod tests {
 		send(s.get("x", None, false, tx));
 		send(s.remove("x"));
 		send(s.drop_files("b", vec![], MsgId::random(), events().0));
+	}
+
+	#[tokio::test]
+	async fn stash_frames_and_file_lists_handle_hostile_paths() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, _rx) = mpsc::channel(32);
+		let stash = Stash::new(cfg("a", 0, 0), Paths::from_home(home.path()), tx);
+		let mut rng = Rng(0xcbbb_9d5d_c105_9ed8);
+		for _ in 0..96 {
+			let path_len = (rng.next() % 4200) as usize;
+			let target_len = (rng.next() % 4200) as usize;
+			let hash_len = (rng.next() % 64) as usize;
+			let path = rng.text(path_len);
+			let target = rng.text(target_len);
+			let file = FileEntry {
+				path: path.clone(),
+				hash: rng.text(hash_len).into_bytes(),
+				size: rng.next(),
+				mode: rng.next() as u32,
+				link: (rng.next() & 1 == 0).then_some(target.clone()),
+			};
+			let _ = no_panic(|| check_rel(&path));
+			let _ = no_panic(|| check_link(&path, &target));
+			let _ = no_panic(|| check_list(std::slice::from_ref(&file)));
+			let frame = StashFrame {
+				item: MsgId([rng.next() as u8; 16]),
+				seq: rng.next() as u32,
+				msg: StashMsg::Blob {
+					path: path.clone(),
+					offset: rng.next(),
+					data: rng.text(64).into_bytes(),
+					last: rng.next() & 1 == 0,
+				},
+			};
+			let bytes = sc_proto::codec::to_cbor(&frame).unwrap();
+			let random_len = (rng.next() % 256) as usize;
+			for input in [
+				rng.text(random_len).into_bytes(),
+				bytes[..bytes.len() / 2].to_vec(),
+				{
+					let mut changed = bytes.clone();
+					let at = rng.next() as usize % changed.len();
+					changed[at] ^= 0x80;
+					changed
+				},
+				[bytes.as_slice(), bytes.as_slice()].concat(),
+			] {
+				if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<StashFrame>(&input)) {
+					no_panic(|| stash.deliver("peer", frame));
+				}
+			}
+			let too_many_parts = StashFrame {
+				item: MsgId([rng.next() as u8; 16]),
+				seq: 0,
+				msg: StashMsg::Offer {
+					name: target,
+					files: vec![file.clone()],
+					total: u64::MAX,
+					drop: false,
+					parts: MAX_LIST_PARTS + 1,
+				},
+			};
+			let bytes = sc_proto::codec::to_cbor(&too_many_parts).unwrap();
+			if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<StashFrame>(&bytes)) {
+				no_panic(|| stash.deliver("peer", frame));
+			}
+			for msg in [
+				StashMsg::Offer {
+					name: "name".into(),
+					files: vec![file.clone()],
+					total: 0,
+					drop: false,
+					parts: 0,
+				},
+				StashMsg::Accepted,
+				StashMsg::Rejected {
+					reason: "reason".into(),
+				},
+				StashMsg::Stored { ok: true, files: 1 },
+				StashMsg::Fetch,
+				StashMsg::Files {
+					files: vec![file.clone()],
+					parts: 0,
+				},
+				StashMsg::FilesPart {
+					files: vec![file.clone()],
+				},
+				StashMsg::Delete,
+				StashMsg::Deleted,
+				StashMsg::Error {
+					reason: "reason".into(),
+				},
+			] {
+				let frame = StashFrame {
+					item: MsgId([rng.next() as u8; 16]),
+					seq: rng.next() as u32,
+					msg,
+				};
+				let bytes = sc_proto::codec::to_cbor(&frame).unwrap();
+				if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<StashFrame>(&bytes)) {
+					no_panic(|| stash.deliver("peer", frame));
+				}
+			}
+		}
 	}
 }

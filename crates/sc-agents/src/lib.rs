@@ -1122,4 +1122,6 @@ fn antigravity_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 }
 
 #[cfg(test)]
+mod hostile;
+#[cfg(test)]
 mod tests;
