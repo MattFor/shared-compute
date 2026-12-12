@@ -850,6 +850,10 @@ impl Node {
 				"[limits] notify_commands",
 				cfg.limits.notify_commands != e.limits.notify_commands,
 			),
+			(
+				"[limits] files_mb_per_node",
+				cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
+			),
 			("[env]", cfg.env != e.env),
 			("[listen]", !same_listen(&cfg.listen, &lock(&self.listen_cfg))),
 			("[discovery]", cfg.discovery != e.discovery),

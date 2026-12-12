@@ -861,7 +861,9 @@ inviter -> joiner   Done | Refused { reason }
   inviter that clashes with its own peers or the nodes its running daemon knows the same way. Each side sends one
   text for all of these ("this name or key cannot join here", with a hint to choose `--name`) and keeps the reason
   in its own log, so nobody learns which names or keys exist. A refused exchange counts as a failed attempt.
-  Nothing is saved before `Confirm`.
+  Nothing is saved before `Confirm`. After it the inviter checks the name and key again and saves the peer under one
+  lock for all its invites, so two invites never save one name or key: the later join is refused and counts as a
+  failed attempt.
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
   narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group

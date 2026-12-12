@@ -995,6 +995,35 @@ async fn a_group_has_one_unread_total() {
 	ta.await.unwrap().unwrap();
 }
 
+/// F10. Two machines under one name join through two invites at once: one is saved, the other refused, and the
+/// first entry stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_invites_never_save_one_name() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (one, two) = (Home::new("same"), Home::new("same"));
+	for h in [&one, &two] {
+		h.config(vec![]).save(&h.paths).unwrap();
+	}
+	let ((c1, _w1), (c2, _w2)) = (invite(&a, "red").await, invite(&a, "blue").await);
+	let (r1, r2) = tokio::join!(
+		sc_daemon::join(&one.paths, &c1, Some(&at), None, None),
+		sc_daemon::join(&two.paths, &c2, Some(&at), None, None)
+	);
+	assert!(r1.is_ok() != r2.is_ok(), "exactly one: {r1:?} {r2:?}");
+	let saved = Config::load(&a.paths).unwrap();
+	let winner = if r1.is_ok() { &one } else { &two };
+	let p = saved.peer("same").unwrap();
+	assert_eq!(p.key, winner.key, "the first entry stays");
+	assert_eq!(saved.peers.len(), 1);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_joins_look_alike_and_count_as_failures() {
 	let (a, c) = (Home::new("a"), Home::new("c"));

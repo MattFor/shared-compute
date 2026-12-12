@@ -367,7 +367,8 @@ The listener:
   under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter
   the same way against what it knows. Every such refusal gets one answer, whatever the reason, and counts as a
-  failed attempt, so a code holder can test at most three names or keys and learns only that each cannot join.
+  failed attempt, so a code holder can test at most three names or keys and learns only that each cannot join. Two
+  invites open at once never save one name or key: each join checks again when it saves.
 - The inviter dials the joiner's announced listener only at the address the join came from (the announced host must
   be that address or unspecified; only its port is taken), so a joiner cannot make it connect to another machine.
   It can still name any port on its own address.

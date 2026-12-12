@@ -44,6 +44,8 @@ const TURN_POLL: Duration = Duration::from_millis(50);
 const MAX_WAITING: u32 = 4;
 /// How long a joiner that proved the code has to confirm.
 const JOIN_CONFIRM: Duration = Duration::from_secs(10);
+/// Held while a join checks its name and key again and saves its peer: two invites never save one name or key.
+static SAVING: Mutex<()> = Mutex::new(());
 /// The one answer to every name or key that cannot join, so a code holder cannot test which names and keys exist.
 const REFUSED: &str = "this name or key cannot join here: choose another name (`join --name NAME` on a new node)";
 
@@ -318,13 +320,10 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		.get(&slot)
 		.map(|i| i.group.clone())
 		.context("the invite closed")?;
-	let (key, again) = match check_joiner(node, &card, &group) {
-		Ok(k) => k,
-		Err(reason) => {
-			ch.send(&Msg::Refused { reason: REFUSED.into() }).await?;
-			bail!("{reason}")
-		}
-	};
+	if let Err(reason) = check_joiner(node, &card, &group) {
+		ch.send(&Msg::Refused { reason: REFUSED.into() }).await?;
+		bail!("{reason}")
+	}
 	let mine = Card {
 		name: node.me.clone(),
 		key: node.key.as_bytes().to_vec(),
@@ -343,34 +342,43 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		Msg::Refused { reason } => bail!("the joiner refused: {}", reason.chars().take(200).collect::<String>()),
 		_ => bail!("unexpected message"),
 	}
+	// Checked again under the lock, as another invite may have saved this name or key since: what the joiner hears,
+	// and why.
+	let saved: Result<bool, (&str, String)> = {
+		let _saving = lock(&SAVING);
+		match check_joiner(node, &card, &group) {
+			Err(reason) => Err((REFUSED, reason)),
+			Ok((_, true)) => Ok(false),
+			Ok(_) if !lock(&node.invites).contains_key(&slot) => {
+				Err(("the invite closed", "the invite closed during the exchange".into()))
+			}
+			Ok((key, false)) => member(
+				&node.paths,
+				&group,
+				&card.name,
+				key,
+				card.tcp.as_deref().and_then(|t| dial_addr(t, from.ip())),
+			)
+			.and_then(|peer| Config::upsert_peer(&node.paths, &peer))
+			.and_then(|()| node.reload())
+			.map(|()| true)
+			.map_err(|e| ("the inviter could not save the peer", format!("saving the peer: {e:#}"))),
+		}
+	};
+	let new = match saved {
+		Ok(new) => new,
+		Err((told, why)) => {
+			ch.send(&Msg::Refused { reason: told.into() }).await?;
+			bail!("{why}")
+		}
+	};
 	busy.proven = true;
-	if again {
-		// Its entry stays as the owner left it, rights included: the join proves the code, not the key.
+	if !new {
+		// Its entry stays as the owner left it, rights included.
 		joined(node, slot, &card.name, false);
 		ch.send(&Msg::Done).await?;
 		info!(peer = %card.name, group = %group, "joined again through an invite: nothing changed");
 		return Ok(());
-	}
-	if !lock(&node.invites).contains_key(&slot) {
-		ch.send(&Msg::Refused {
-			reason: "the invite closed".into(),
-		})
-		.await?;
-		bail!("the invite closed during the exchange")
-	}
-	let peer = member(
-		&node.paths,
-		&group,
-		&card.name,
-		key,
-		card.tcp.as_deref().and_then(|t| dial_addr(t, from.ip())),
-	)?;
-	if let Err(e) = Config::upsert_peer(&node.paths, &peer).and_then(|()| node.reload()) {
-		ch.send(&Msg::Refused {
-			reason: "the inviter could not save the peer".into(),
-		})
-		.await?;
-		return Err(e);
 	}
 	info!(peer = %card.name, group = %group, "joined through an invite");
 	// Counted once saved, whether or not `Done` reaches the joiner.
