@@ -159,6 +159,11 @@ pub fn fingerprint(key: &PublicKey) -> String {
 	hex::encode(&key.fingerprint()[..8])
 }
 
+/// A key's whole SHA3-256 in hex: what binds a custody record (and a group's `deny`) to one key.
+pub fn key_fp(key: &PublicKey) -> String {
+	hex::encode(key.fingerprint())
+}
+
 struct State {
 	cfg: Arc<Config>,
 	links: BTreeMap<u64, Link>,
@@ -366,6 +371,22 @@ impl State {
 			.peer(name)
 			.map(|p| &p.key)
 			.or_else(|| self.introduced.get(name).map(|i| &i.key))
+	}
+
+	/// What binds a custody record for `name` now: its scope, and its key unless none (or a protocol 2 key, which a
+	/// pin replaces) holds it.
+	fn binding(&self, name: &str) -> (Option<String>, Option<String>) {
+		let key = self.key_of(name).filter(|k| !k.is_legacy());
+		(self.scope_of(name).map(String::from), key.map(key_fp))
+	}
+
+	/// Whether `name` is still the node custody record `r` was queued for: the same scope, and the same key when
+	/// one was bound. A group member that takes a name later never gets what was meant for another holder.
+	fn holds(&self, name: &str, r: &OutboxRecord) -> bool {
+		self.scope_of(name) == r.scope.as_deref()
+			&& r.key_fp
+				.as_ref()
+				.is_none_or(|fp| self.key_of(name).is_some_and(|k| key_fp(k) == *fp))
 	}
 
 	/// The group `name` is in here, `None` for this node's own mesh: a config peer's `group`, or for an introduced
@@ -1076,6 +1097,7 @@ impl Mesh {
 			}
 			Dest::Node(n) if custody => {
 				let now = now_ms();
+				let (scope, key_fp) = self.st().binding(n);
 				let rec = OutboxRecord {
 					id,
 					to: to.clone(),
@@ -1084,16 +1106,20 @@ impl Mesh {
 					created_ms: now,
 					last_sent_ms: 0,
 					attempts: 0,
+					scope,
+					key_fp,
 				};
 				self.inner.store.outbox_put(rec.clone())?;
-				if let Ok((b, q)) = self.sealed(n, id, rec.kind, rec.body, Hop::Best).await
+				if let Ok((b, q)) = self
+					.sealed(n, id, rec.kind, rec.body.clone(), Hop::Best, Some(&rec))
+					.await
 					&& q.push(b, Class::Control).await.is_ok()
 				{
 					self.inner.store.outbox_sent(id, now)?;
 				}
 			}
 			Dest::Node(n) => {
-				let (b, q) = self.sealed(n, id, kind, body, Hop::Best).await?;
+				let (b, q) = self.sealed(n, id, kind, body, Hop::Best, None).await?;
 				q.push(b, class_of(kind)).await?;
 			}
 		}
@@ -1101,10 +1127,22 @@ impl Mesh {
 	}
 
 	/// The sealed, signed envelope for `to` (as queued) and the queue of its first `hop` (the shortest path's when
-	/// that one is gone). Compression follows `mesh.compression` and [`plan_rate`].
-	async fn sealed(&self, to: &str, id: MsgId, kind: u16, body: Vec<u8>, hop: Hop) -> Result<(Vec<u8>, Arc<Queue>)> {
+	/// that one is gone). Compression follows `mesh.compression` and [`plan_rate`]. With custody record `rec`, only
+	/// while `to` still [holds](State::holds) it.
+	async fn sealed(
+		&self,
+		to: &str,
+		id: MsgId,
+		kind: u16,
+		body: Vec<u8>,
+		hop: Hop,
+		rec: Option<&OutboxRecord>,
+	) -> Result<(Vec<u8>, Arc<Queue>)> {
 		let (q, rate, rtt, prekey, mode) = {
 			let st = self.st();
+			if rec.is_some_and(|r| !st.holds(to, r)) {
+				bail!("{to} is no longer the node this message was queued for")
+			}
 			let chosen = match hop {
 				Hop::Best => None,
 				Hop::Around => st.alt_hop(self.me(), to),
@@ -2275,7 +2313,7 @@ impl Mesh {
 			return;
 		};
 		if let Ok((b, q)) = self
-			.sealed(&s.from, MsgId::random(), kind::E2E_ACK, body, Hop::Back(link))
+			.sealed(&s.from, MsgId::random(), kind::E2E_ACK, body, Hop::Back(link), None)
 			.await
 		{
 			let _ = q.push(b, Class::Control).await;
@@ -2361,8 +2399,14 @@ impl Mesh {
 			// Waits for a route and a prekey; re-sealed to the newest prekey every time. Every other resend goes
 			// around the usual relays, so one that drops traffic cannot hold a message for the whole custody time.
 			let hop = if r.attempts % 2 == 1 { Hop::Around } else { Hop::Best };
-			let Ok((b, q)) = self.sealed(to, r.id, r.kind, r.body.clone(), hop).await else {
-				continue;
+			let (b, q) = match self.sealed(to, r.id, r.kind, r.body.clone(), hop, Some(&r)).await {
+				Ok(x) => x,
+				// Said once per time the other holder comes up, not on every resend.
+				Err(e) if only.is_some() && !self.st().holds(to, &r) => {
+					warn!(to = %to, "kept a message in custody: {e}");
+					continue;
+				}
+				Err(_) => continue,
 			};
 			if q.push(b, Class::Control).await.is_ok() {
 				let _ = store.outbox_sent(r.id, now_ms());

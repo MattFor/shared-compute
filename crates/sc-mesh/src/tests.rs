@@ -1709,7 +1709,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	};
 	let fast = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best, None)
 			.await
 			.unwrap()
 			.0,
@@ -1721,7 +1721,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.set_path_hints([("b".to_string(), remote)].into());
 	let far = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best, None)
 			.await
 			.unwrap()
 			.0,
@@ -1734,7 +1734,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.set_path_hints([("b".to_string(), hint)].into());
 	let slow = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best, None)
 			.await
 			.unwrap()
 			.0,
@@ -1745,7 +1745,7 @@ async fn metered_paths_get_the_slowest_tier_and_off_disables() {
 	a.mesh.reload(Arc::new(off));
 	let none = codec_of(
 		a.mesh
-			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best)
+			.sealed("b", MsgId::random(), kind::JOB, body.clone(), Hop::Best, None)
 			.await
 			.unwrap()
 			.0,
@@ -2257,3 +2257,5 @@ async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
 		"the owner's own introduced nodes go through h"
 	);
 }
+
+mod teams;

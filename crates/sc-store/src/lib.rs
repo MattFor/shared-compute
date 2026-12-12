@@ -57,6 +57,13 @@ pub struct OutboxRecord {
 	pub last_sent_ms: u64,
 	/// Send attempts.
 	pub attempts: u32,
+	/// The destination's scope when it was queued (its group, `None` for this node's own mesh or a name not known
+	/// then): it is sealed only while the name is in that scope. Lines from older versions have none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scope: Option<String>,
+	/// The SHA3-256 of the destination's key in hex, when a key held the name then: sealed only to that key.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub key_fp: Option<String>,
 }
 
 /// A job as recorded on either side.
@@ -545,6 +552,8 @@ mod tests {
 			created_ms,
 			last_sent_ms: 0,
 			attempts: 0,
+			scope: None,
+			key_fp: None,
 		}
 	}
 
