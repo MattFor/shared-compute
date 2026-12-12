@@ -1775,3 +1775,48 @@ fn a_group_members_message_does_not_wake() {
 		o.stderr
 	);
 }
+
+/// Keys wake (DESIGN.md, Agents, Wake) with a stand-in for Codex in a private tmux server: after its stop hook, a
+/// peer's message makes a type the fixed line into the pane and submit it. Skipped without tmux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
+	if Command::new("tmux").arg("-V").output().is_err() {
+		eprintln!("skipped: tmux is not installed");
+		return;
+	}
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.wake.keys = vec!["codex".into()];
+		}
+	});
+	let (a, b) = (m.node("a"), m.node("b"));
+	// A copy of `sh` named `codex`: it shows Codex's empty prompt, runs its stop hook, and waits for a line.
+	let codex = a.path("codex");
+	std::fs::copy("/bin/sh", &codex).unwrap();
+	let got = a.path("got");
+	let input = json!({"session_id": SID, "cwd": a.home, "hook_event_name": "Stop"}).to_string();
+	let script = format!(
+		"printf '› \\n\\n  ? for shortcuts\\n'; printf %s {input} | {bin} hook codex Stop >/dev/null 2>&1; read l; \
+		 printf %s \"$l\" > {got}; sleep 60",
+		input = q(&input),
+		bin = q(BIN),
+		got = q(&got.display().to_string()),
+	);
+	let socket = a.path("tmux.sock").display().to_string();
+	let tmux = |args: &[&str]| {
+		let mut all = vec!["-S", socket.as_str(), "-f", "/dev/null"];
+		all.extend(args);
+		finish(a.program(Path::new("tmux"), &all, false), "", WAIT)
+	};
+	let codex = codex.display().to_string();
+	let o = tmux(&["new-session", "-d", "-x", "100", "-y", "20", &codex, "-c", &script]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	until("the stop hook to register the session", || a.has_session(SID));
+	b.ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
+	until("the line to be typed and submitted", || {
+		std::fs::read_to_string(&got).is_ok_and(|s| !s.is_empty())
+	});
+	assert_eq!(std::fs::read_to_string(&got).unwrap(), sc_agents::keys::KEYS_LINE);
+	tmux(&["kill-server"]);
+}

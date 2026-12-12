@@ -1701,3 +1701,43 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 	assert!(matches!(a.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));
 	tokio::time::timeout(WAIT, ta).await.unwrap().unwrap().unwrap();
 }
+
+/// Of a hook and a wake waiter reading the same message, only the one that marks it read shows it (DESIGN.md, Agents,
+/// Wake): `Ack` answers what it marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_read_by_a_hook_is_not_acked_again_by_a_waiter() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let _t = a.start().await;
+	a.ask(ApiRequest::Send {
+		target: ChatTarget::parse("tester:s-1@a", &["tester"]),
+		text: "once".into(),
+		from_session: None,
+		reply_to: None,
+		attachments: vec![],
+		group: None,
+	})
+	.await;
+	let peek = |ack| ApiRequest::Inbox {
+		session: Some(addr("a", "s-1")),
+		ack,
+		wait_s: Some(10),
+	};
+	let ApiResponse::Messages { messages } = a.ask(peek(false)).await else {
+		panic!()
+	};
+	let ids: Vec<_> = messages.iter().map(|m| m.id).collect();
+	assert_eq!(ids.len(), 1);
+	// The hook shows it first.
+	let ApiResponse::Messages { messages } = a.ask(peek(true)).await else {
+		panic!()
+	};
+	assert_eq!(messages.len(), 1);
+	// The waiter, which peeked before, marks nothing, so it does not wake the session with it.
+	let ack = ApiRequest::Ack {
+		session: addr("a", "s-1"),
+		ids,
+	};
+	assert!(matches!(a.ask(ack).await, ApiResponse::Messages { messages } if messages.is_empty()));
+	let _ = a.ask(ApiRequest::Shutdown).await;
+}
