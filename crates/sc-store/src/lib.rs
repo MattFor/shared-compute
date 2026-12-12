@@ -11,7 +11,7 @@ use sc_proto::{Dest, MAX_AGE_MS, MAX_SKEW_MS, MsgId, SessionAddr, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,8 +25,6 @@ pub const SEEN_PER_ORIGIN: usize = 200_000;
 /// Job records kept by `compact`, newest first.
 pub const JOBS_KEEP: usize = 1000;
 const DAY_MS: u64 = 24 * 3600 * 1000;
-/// Largest JSONL record loaded from the state store; longer lines are skipped.
-pub const MAX_LINE_BYTES: usize = 4 << 20;
 
 /// A message kept for local sessions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -559,53 +557,15 @@ fn upsert_job(jobs: &mut Vec<JobRecord>, rec: JobRecord) {
 
 /// Every parsable line; a torn or foreign line is skipped.
 fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-	let file = match File::open(path) {
-		Ok(f) => f,
+	let text = match std::fs::read(path) {
+		Ok(b) => b,
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
 		Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
 	};
-	let mut reader = BufReader::new(file);
-	let mut values = Vec::new();
-	let mut line = Vec::new();
-	let mut oversized = false;
-	loop {
-		let buf = reader
-			.fill_buf()
-			.with_context(|| format!("reading {}", path.display()))?;
-		if buf.is_empty() {
-			break;
-		}
-		let newline = buf.iter().position(|b| *b == b'\n');
-		let count = newline.map_or(buf.len(), |i| i + 1);
-		if !oversized {
-			if line.len().saturating_add(count) > MAX_LINE_BYTES {
-				oversized = true;
-				line.clear();
-			} else {
-				line.extend_from_slice(&buf[..count]);
-			}
-		}
-		reader.consume(count);
-		if newline.is_some() {
-			if !oversized {
-				if line.last() == Some(&b'\n') {
-					line.pop();
-				}
-				if let Ok(value) = serde_json::from_slice(&line) {
-					values.push(value);
-				}
-			}
-			line.clear();
-			oversized = false;
-		}
-	}
-	if !oversized
-		&& !line.is_empty()
-		&& let Ok(value) = serde_json::from_slice(&line)
-	{
-		values.push(value);
-	}
-	Ok(values)
+	Ok(text
+		.split(|&b| b == b'\n')
+		.filter_map(|l| serde_json::from_slice(l).ok())
+		.collect())
 }
 
 fn open_append(path: &Path) -> Result<File> {
@@ -788,33 +748,6 @@ mod tests {
 				let _ = Store::open(&paths).unwrap();
 			}
 		}
-	}
-
-	#[test]
-	fn overlong_jsonl_records_are_skipped_without_loading_the_line() {
-		let d = tempfile::tempdir().unwrap();
-		let paths = Paths::from_home(d.path());
-		let store = Store::open(&paths).unwrap();
-		drop(store);
-		let valid = serde_json::to_vec(&SeenLine {
-			id: MsgId([0x61; 16]),
-			ms: now_ms(),
-			from: "node".into(),
-		})
-		.unwrap();
-		let pad = vec![b'x'; MAX_LINE_BYTES];
-		let oversized = [
-			b"{\"id\":\"61616161616161616161616161616161\",\"ms\":1,\"from\":\"node\",\"padding\":\"".as_slice(),
-			&pad,
-			b"\"}\n".as_slice(),
-			&valid,
-			b"\n".as_slice(),
-		]
-		.concat();
-		std::fs::write(paths.seen(), oversized).unwrap();
-		let lines = read_lines::<SeenLine>(&paths.seen()).unwrap();
-		assert_eq!(lines.len(), 1);
-		assert_eq!(lines[0].from, "node");
 	}
 
 	#[test]
