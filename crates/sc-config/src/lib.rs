@@ -133,6 +133,18 @@ impl Paths {
 	pub fn notes(&self) -> PathBuf {
 		self.state_dir.join("notes.jsonl")
 	}
+	/// Workspace mirrors.
+	pub fn mirrors(&self) -> PathBuf {
+		self.state_dir.join("mirrors.json")
+	}
+	/// The base of each project and peer (DESIGN.md, Workspaces).
+	pub fn workspace_bases(&self) -> PathBuf {
+		self.state_dir.join("workspace")
+	}
+	/// Files workspace passes removed or replaced.
+	pub fn workspace_bin(&self) -> PathBuf {
+		self.cache_dir.join("workspace-bin")
+	}
 	/// Origin-side hash cache.
 	pub fn hash_cache(&self) -> PathBuf {
 		self.cache_dir.join("hashes.jsonl")
@@ -186,6 +198,8 @@ pub struct Config {
 	pub hints: HintsConfig,
 	/// Short facts agents save, kept on every own machine.
 	pub notes: NotesConfig,
+	/// A project's folder on several own machines.
+	pub workspace: WorkspaceConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
 	/// Finding peers on the local network.
@@ -563,6 +577,43 @@ impl Default for NotesConfig {
 	}
 }
 
+/// `[workspace]` (DESIGN.md, Workspaces).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+	/// Tell a starting session when another own machine holds other work for its project.
+	pub hint: bool,
+	/// Seconds between a mirror's passes while both nodes are online.
+	pub interval_s: u64,
+	/// Larger files are skipped and listed.
+	pub max_file_mb: u64,
+	/// A folder with more files is refused.
+	pub max_files: u64,
+	/// A bigger folder is refused.
+	pub max_total_mb: u64,
+	/// Days removed and replaced files stay in the bin.
+	pub bin_days: u64,
+	/// Most the bin holds; a removal that would not fit is skipped.
+	pub bin_mb: u64,
+	/// Conflicts one pass resolves; the rest wait for the next pass.
+	pub conflicts_max: u32,
+}
+
+impl Default for WorkspaceConfig {
+	fn default() -> Self {
+		Self {
+			hint: true,
+			interval_s: 60,
+			max_file_mb: 256,
+			max_files: 20_000,
+			max_total_mb: 4096,
+			bin_days: 14,
+			bin_mb: 4096,
+			conflicts_max: 100,
+		}
+	}
+}
+
 /// `[discovery]`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -809,7 +860,12 @@ pub enum Permission {
 	Tunnel,
 	/// Send notes here and get this node's (config peers outside groups only).
 	Notes,
+	/// Read and write this node's folders of shared projects (config peers outside groups, not sandboxed).
+	Workspace,
 }
+
+/// Rights only a config peer outside groups may hold: never a group's, never an introduced node's.
+pub const OWN_ONLY: [Permission; 2] = [Permission::Notes, Permission::Workspace];
 
 impl std::fmt::Display for Permission {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -820,6 +876,7 @@ impl std::fmt::Display for Permission {
 			Self::Store => "store",
 			Self::Tunnel => "tunnel",
 			Self::Notes => "notes",
+			Self::Workspace => "workspace",
 		})
 	}
 }
@@ -1015,17 +1072,18 @@ impl Config {
 			if !is_name(&g.name) || !groups.insert(&g.name) {
 				bail!("group name {:?} must be lowercase kebab-case and listed once", g.name)
 			}
-			if g.allow.contains(&Permission::Notes)
-				|| g.introduced_allow.iter().flatten().any(|p| *p == Permission::Notes)
+			if let Some(p) = OWN_ONLY
+				.iter()
+				.find(|p| g.allow.contains(p) || g.introduced_allow.iter().flatten().any(|x| x == *p))
 			{
 				bail!(
-					"group {}: `notes` is only for own peers outside groups; remove it from the group",
+					"group {}: `{p}` is only for own peers outside groups; remove it from the group",
 					g.name
 				)
 			}
 		}
-		if self.policy.introduced_allow.contains(&Permission::Notes) {
-			bail!("[policy] introduced_allow: `notes` is only for own peers outside groups; remove it")
+		if let Some(p) = OWN_ONLY.iter().find(|p| self.policy.introduced_allow.contains(p)) {
+			bail!("[policy] introduced_allow: `{p}` is only for own peers outside groups; remove it")
 		}
 		let mut seen = std::collections::BTreeSet::new();
 		for p in &self.peers {
@@ -1404,6 +1462,9 @@ stop_idle_min = 30
 			("allow = [\"message\", \"notes\"]", ""),
 			("introduced_allow = [\"notes\"]", ""),
 			("", "[policy]\nintroduced_allow = [\"message\", \"notes\"]"),
+			("allow = [\"message\", \"workspace\"]", ""),
+			("introduced_allow = [\"workspace\"]", ""),
+			("", "[policy]\nintroduced_allow = [\"workspace\"]"),
 		] {
 			let e = parse(group, policy).unwrap_err().to_string();
 			assert!(e.contains("only for own peers outside groups"), "{group} {policy}: {e}");

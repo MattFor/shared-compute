@@ -25,6 +25,7 @@ sc-client = { path = "crates/sc-client" }
 sc-mcp = { path = "crates/sc-mcp" }
 sc-stash = { path = "crates/sc-stash" }
 sc-notes = { path = "crates/sc-notes" }
+sc-workspace = { path = "crates/sc-workspace" }
 sc-tunnel = { path = "crates/sc-tunnel" }
 
 # Pure Rust only: release builds are static musl binaries linked by rust-lld, with no C cross-compiler.

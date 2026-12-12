@@ -1,0 +1,18 @@
+[package]
+name = "sc-workspace"
+description = "shared-compute workspaces: one project's folder on several own machines, told or mirrored"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-proto.workspace = true
+sc-config.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
