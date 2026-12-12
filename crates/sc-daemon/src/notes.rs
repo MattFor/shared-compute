@@ -36,7 +36,7 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 			if t.skipped.is_empty() {
 				debug!(from = %from, kept = t.kept, removed = t.removed, dropped = t.dropped, "notes taken");
 			} else {
-				info!(from = %from, kept = t.kept, removed = t.removed, "notes not kept: {:?}", t.skipped);
+				info!(from = %from, kept = t.kept, removed = t.removed, skipped = t.skipped.len(), "notes not kept");
 			}
 			// Passed on at once, so a note crosses a chain of peers; each node passes on only what was new to it.
 			if t.fresh != NotesBody::default() {

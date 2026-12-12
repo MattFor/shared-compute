@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
-	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Slots, StashEntry, now_ms,
+	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, LIST_PART_BYTES, MAX_LIST_PARTS, MAX_SKEW_MS,
+	MsgId, Requirement, Slots, StashEntry, now_ms,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -94,6 +94,8 @@ struct Entry {
 	frames: FrameQ,
 	/// Frames other than `Cancel` are taken only while the job reads them: the manifest and the inputs.
 	open: bool,
+	manifest_bytes: u64,
+	started: bool,
 	kill: KillTx,
 	summary: JobSummary,
 }
@@ -232,6 +234,13 @@ impl Executor {
 				if st.jobs.contains_key(&job) {
 					return;
 				}
+				let held_manifest_bytes = manifest_bytes(&spec.manifest);
+				if let Some(reason) = pending_refusal(&st, origin, &self.s.cfg.jobs, held_manifest_bytes) {
+					let tx = self.s.tx.clone();
+					drop(st);
+					reject_submission(tx, origin.to_string(), job, reason);
+					return;
+				}
 				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
 				let summary = JobSummary {
@@ -249,6 +258,8 @@ impl Executor {
 						origin: origin.into(),
 						frames: ftx,
 						open: true,
+						manifest_bytes: held_manifest_bytes,
+						started: false,
 						kill: kill.clone(),
 						summary,
 					},
@@ -575,6 +586,88 @@ impl Shared {
 			frx.clear();
 		}
 	}
+
+	fn add_manifest_bytes(&self, job: JobId, files: &[FileEntry]) -> Result<(), End> {
+		let added = manifest_bytes(files);
+		let mut st = lock(&self.st);
+		let held = st
+			.jobs
+			.values()
+			.filter(|e| !e.started)
+			.fold(0u64, |n, e| n.saturating_add(e.manifest_bytes));
+		let max = self.cfg.jobs.pending_manifest_mb.saturating_mul(1 << 20);
+		if held.saturating_add(added) > max {
+			return Err(End::Rejected(format!(
+				"job refused: jobs.pending_manifest_mb = {} would be exceeded",
+				self.cfg.jobs.pending_manifest_mb
+			)));
+		}
+		let Some(entry) = st.jobs.get_mut(&job) else {
+			return Err(fail("job ended while gathering its manifest"));
+		};
+		entry.manifest_bytes = entry.manifest_bytes.saturating_add(added);
+		Ok(())
+	}
+
+	fn mark_started(&self, job: JobId) {
+		if let Some(entry) = lock(&self.st).jobs.get_mut(&job) {
+			entry.started = true;
+			entry.manifest_bytes = 0;
+		}
+	}
+}
+
+fn manifest_bytes(files: &[FileEntry]) -> u64 {
+	files.iter().fold(0u64, |total, e| {
+		total
+			.saturating_add(128)
+			.saturating_add(e.path.len() as u64)
+			.saturating_add(e.hash.len() as u64)
+			.saturating_add(e.link.as_ref().map_or(0, |link| link.len() as u64))
+	})
+}
+
+fn manifest_part_bytes(files: &[FileEntry]) -> usize {
+	files.iter().fold(0usize, |total, file| {
+		total.saturating_add(sc_proto::codec::to_cbor(file).map_or(LIST_PART_BYTES, |bytes| bytes.len()))
+	})
+}
+
+fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_bytes: u64) -> Option<String> {
+	let count = st.jobs.values().filter(|e| !e.started).count() as u64;
+	let from_origin = st.jobs.values().filter(|e| !e.started && e.origin == origin).count() as u64;
+	if from_origin >= u64::from(jobs.pending_per_origin) {
+		return Some(format!(
+			"job refused: jobs.pending_per_origin = {} is full",
+			jobs.pending_per_origin
+		));
+	}
+	if count >= u64::from(jobs.pending_jobs) {
+		return Some(format!(
+			"job refused: jobs.pending_jobs = {} is full",
+			jobs.pending_jobs
+		));
+	}
+	let held = st
+		.jobs
+		.values()
+		.filter(|e| !e.started)
+		.fold(0u64, |n, e| n.saturating_add(e.manifest_bytes));
+	let max = jobs.pending_manifest_mb.saturating_mul(1 << 20);
+	if held.saturating_add(new_manifest_bytes) > max {
+		return Some(format!(
+			"job refused: jobs.pending_manifest_mb = {} would be exceeded",
+			jobs.pending_manifest_mb
+		));
+	}
+	None
+}
+
+fn reject_submission(tx: FrameTx, origin: String, job: JobId, reason: String) {
+	tokio::spawn(async move {
+		let mut sink = Sink::remote(tx, &origin, job);
+		sink.send(JobMsg::Rejected { reason }).await;
+	});
 }
 
 /// The admission inputs in `st` at `now`: the reading's CPUs (else this machine's), and the reading itself unless
@@ -1002,7 +1095,7 @@ async fn run_job(
 ) -> Result<(), End> {
 	let (origin, group) = (asker.origin, asker.group);
 	let mut kill = kill_tx.subscribe();
-	let spec = gather(spec, &mut frx, &mut kill).await?;
+	let spec = gather(s, job, spec, &mut frx, &mut kill).await?;
 	s.take_frames(job, false, &mut frx);
 	let caps = lock(&s.caps).clone();
 	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
@@ -1056,7 +1149,7 @@ async fn run_job(
 	};
 	if !spec.no_inputs {
 		s.take_frames(job, true, &mut frx);
-		sync_in(&spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
+		sync_in(job, &spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
 		s.take_frames(job, false, &mut frx);
 	} else {
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
@@ -1075,6 +1168,7 @@ async fn run_job(
 		let l = named_lock(&mut lock(&s.st).exclusive, id.to_string());
 		held.push(or_kill(&mut kill, l.lock_owned()).await?);
 	}
+	s.mark_started(job);
 	s.set_state(job, "running");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
 	let no_env = BTreeMap::new();
@@ -1147,7 +1241,13 @@ impl Drop for AbortOnDrop {
 }
 
 /// The whole spec: a manifest too big for its `Submit` follows in `ManifestPart`s, checked only once complete.
-async fn gather(spec: Arc<JobSpec>, frx: &mut FrameRx, kill: &mut KillRx) -> Result<Arc<JobSpec>, End> {
+async fn gather(
+	s: &Shared,
+	job: JobId,
+	spec: Arc<JobSpec>,
+	frx: &mut FrameRx,
+	kill: &mut KillRx,
+) -> Result<Arc<JobSpec>, End> {
 	if spec.manifest_parts == 0 {
 		return Ok(spec);
 	}
@@ -1157,14 +1257,21 @@ async fn gather(spec: Arc<JobSpec>, frx: &mut FrameRx, kill: &mut KillRx) -> Res
 			spec.manifest_parts
 		)));
 	}
+	if manifest_part_bytes(&spec.manifest) > LIST_PART_BYTES {
+		return Err(End::Rejected("manifest part exceeds 512 KiB".into()));
+	}
 	let mut full = (*spec).clone();
 	while full.manifest_parts > 0 {
 		match or_kill(kill, tokio::time::timeout(PARTS_WAIT, frx.recv())).await? {
 			Ok(Some(JobMsg::ManifestPart { files })) => {
+				if manifest_part_bytes(&files) > LIST_PART_BYTES {
+					return Err(End::Rejected("manifest part exceeds 512 KiB".into()));
+				}
+				s.add_manifest_bytes(job, &files)?;
 				full.manifest.extend(files);
 				full.manifest_parts -= 1;
 			}
-			Ok(Some(other)) => tracing::debug!("ignoring {other:?} before the manifest is complete"),
+			Ok(Some(other)) => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 			Ok(None) => return Err(fail("the job's frames stopped")),
 			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
 		}
@@ -1174,6 +1281,7 @@ async fn gather(spec: Arc<JobSpec>, frx: &mut FrameRx, kill: &mut KillRx) -> Res
 
 /// Bring the workspace in line with the spec's manifest: delete what left it, keep what matches, ask for the rest.
 async fn sync_in(
+	job: JobId,
 	spec: &JobSpec,
 	root: &Path,
 	hashes: &mut HashCache,
@@ -1292,7 +1400,7 @@ async fn sync_in(
 				}
 			}
 			JobMsg::InputsDone => done += 1,
-			other => tracing::debug!("ignoring {other:?} while syncing"),
+			other => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 		}
 	}
 	if inc.pending() > 0 {

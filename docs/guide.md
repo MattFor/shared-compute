@@ -287,6 +287,8 @@ between jobs, so only changed files travel and incremental builds stay increment
 changed files come back afterwards (`--no-return` turns that off). New files, hidden paths and ignored files come
 back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
+Output or files that arrive faster than this node can take them stop the job at the 64 MiB cap. The failure reason
+names the cap.
 
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it

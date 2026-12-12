@@ -8,7 +8,10 @@ use crate::{Executor, KeptRules, Origin, workspace_key};
 use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
-use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, StashEntry, Stream, now_ms};
+use sc_proto::{
+	FileEntry, JobFrame, JobId, JobMsg, JobSpec, LIST_PART_BYTES, Load, NodeInfo, Slots, StashEntry, Stream, now_ms,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -433,6 +436,169 @@ fn link(path: &str, target: &str) -> FileEntry {
 		link: Some(target.into()),
 		..Default::default()
 	}
+}
+
+#[tokio::test]
+async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_bytes() {
+	let home = tempfile::tempdir().unwrap();
+	let mut config = cfg("beta", 2);
+	config.jobs.pending_per_origin = 1;
+	config.jobs.pending_jobs = 2;
+	config.jobs.pending_manifest_mb = 0;
+	let (tx, mut rx) = mpsc::channel(64);
+	let exec = Executor::new(
+		Arc::new(config),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		tx,
+	);
+	let submit = |origin: &str, job: JobId| {
+		exec.deliver(
+			origin,
+			JobFrame {
+				job,
+				seq: 1,
+				msg: JobMsg::Submit(JobSpec {
+					manifest_parts: 1,
+					..spec(vec![])
+				}),
+			},
+		);
+	};
+	let first = JobId::random();
+	let second = JobId::random();
+	let third = JobId::random();
+	let fourth = JobId::random();
+	submit("alpha", first);
+	submit("alpha", second);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_per_origin")
+	));
+	submit("gamma", third);
+	submit("delta", fourth);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_jobs")
+	));
+	assert_eq!(exec.running().len(), 2, "existing jobs keep their reservations");
+	exec.cancel(first);
+	exec.cancel(third);
+
+	let cap_home = tempfile::tempdir().unwrap();
+	let mut cap_config = cfg("beta", 2);
+	cap_config.jobs.pending_manifest_mb = 0;
+	let (cap_tx, mut cap_rx) = mpsc::channel(64);
+	let cap_exec = Executor::new(
+		Arc::new(cap_config),
+		Paths::from_home(cap_home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		cap_tx,
+	);
+	let too_large = JobId::random();
+	cap_exec.deliver(
+		"epsilon",
+		JobFrame {
+			job: too_large,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				manifest: vec![FileEntry {
+					path: "x".into(),
+					..Default::default()
+				}],
+				..spec(vec![])
+			}),
+		},
+	);
+	assert!(matches!(
+	answer(&mut cap_rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+	));
+
+	let part = JobId::random();
+	cap_exec.deliver(
+		"zeta",
+		JobFrame {
+			job: part,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				..spec(vec![])
+			}),
+		},
+	);
+	cap_exec.deliver(
+		"zeta",
+		JobFrame {
+			job: part,
+			seq: 2,
+			msg: JobMsg::ManifestPart {
+				files: vec![FileEntry {
+					path: "x".into(),
+					..Default::default()
+				}],
+			},
+		},
+	);
+	assert!(matches!(
+		answer(&mut cap_rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+	));
+}
+
+#[test]
+fn job_message_log_names_omit_payloads() {
+	assert_eq!(
+		crate::job_msg_name(&JobMsg::Blob {
+			path: "secret".into(),
+			offset: 0,
+			data: b"payload".to_vec(),
+			last: true,
+		}),
+		"Blob"
+	);
+	assert_eq!(
+		crate::job_msg_name(&JobMsg::Output {
+			stream: Stream::Stdout,
+			data: b"output".to_vec(),
+		}),
+		"Output"
+	);
+}
+
+#[test]
+fn unknown_need_paths_do_not_grow_sent_and_repeated_requests_stop() {
+	let entries = [file("known", b"data")];
+	let by_path = HashMap::from([("known", &entries[0])]);
+	let unknown = vec!["not-in-manifest".to_string()];
+	let mut sent = HashSet::new();
+	let mut bad_needs = 0;
+
+	for _ in 0..2 {
+		assert!(
+			crate::origin::requested_files(&unknown, &by_path, &mut sent, &mut bad_needs)
+				.unwrap()
+				.is_none()
+		);
+		assert!(sent.is_empty());
+	}
+	let err = crate::origin::requested_files(&unknown, &by_path, &mut sent, &mut bad_needs).unwrap_err();
+	assert!(err.contains("requested paths outside the manifest 3 times"), "{err}");
+	assert!(sent.is_empty());
+
+	let known = vec!["known".to_string()];
+	assert_eq!(
+		crate::origin::requested_files(&known, &by_path, &mut sent, &mut bad_needs)
+			.unwrap()
+			.unwrap()
+			.len(),
+		1
+	);
+	assert!(crate::origin::requested_files(&known, &by_path, &mut sent, &mut bad_needs).is_err());
+	assert_eq!(sent, HashSet::from(["known".to_string()]));
 }
 
 /// An executor alone, with its outgoing frames collected.
@@ -1157,6 +1323,41 @@ async fn a_manifest_too_big_for_one_frame_goes_in_parts() {
 	r.unwrap();
 	assert_eq!(output(&evs, Stream::Stdout).trim(), "30000");
 	assert_eq!(synced_files(&evs), 30_000);
+}
+
+#[tokio::test]
+async fn an_oversized_manifest_part_is_refused() {
+	let home = tempfile::tempdir().unwrap();
+	let (exec, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	exec.deliver(
+		"alpha",
+		JobFrame {
+			job,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				..spec(vec![])
+			}),
+		},
+	);
+	exec.deliver(
+		"alpha",
+		JobFrame {
+			job,
+			seq: 2,
+			msg: JobMsg::ManifestPart {
+				files: vec![FileEntry {
+					path: "x".repeat(LIST_PART_BYTES + 1),
+					..Default::default()
+				}],
+			},
+		},
+	);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("512 KiB")
+	));
 }
 
 #[cfg(unix)]

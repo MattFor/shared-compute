@@ -172,12 +172,13 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
   manifest copy lacked. The executor cannot choose who else may change a file: a replaced file keeps its read and
-  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs
-  job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none whose
-  extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those from
-  the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
-  `run_agent`) it brings back nothing. An agent job's folder on the
-  origin is a fresh private folder under the cache, removed when the job ends, never the home folder.
+  write bits. A new file uses the job's read bits and executable bits only where reading is allowed, but not group
+  or other write or setuid bits. An output can be executable. A name with a control character is refused. A
+  no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none
+  whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those
+  from the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
+  `run_agent`) it brings back nothing. An agent job's folder on the origin is a fresh private folder under the
+  cache, removed when the job ends, never the home folder.
 - Results kept on the executor (`--keep-remote`) pass the same rules when `stash get` brings them back, judged
   against the folder as it is then: with the manifest gone, a file `outputs` does not match may only land where a
   file is already. `stash get --to` another folder takes new files, but no hidden path and no new executable bit.
@@ -362,8 +363,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
 
 - Jobs: only with `jobs` in the group's `allow` (its peers) or in its `introduced_allow` (the nodes they
   introduce), and sandboxed unless the group says `sandbox = false`. `max_jobs`, `cpus_per_job` and `max_runtime_s`
-  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. Without
-  `max_jobs` they can take every slot of `jobs.max_jobs`.
+  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. Jobs
+  gathering manifests or waiting to start also share `jobs.pending_per_origin`, `jobs.pending_jobs` and
+  `jobs.pending_manifest_mb`. Without `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from
   one node stop at `limits.files_mb_per_node` (2048 MB), and from the whole group at `files_total_mb` (by default the
   same), counted by the group each drop arrived for, so introducing fresh names adds no room. Each entry counts at

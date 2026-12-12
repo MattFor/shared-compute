@@ -555,8 +555,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `Kept`, and the origin records no `Kept` over `jobs.max_download_mb` or `files.max_files`.
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
+  (the sender's rule: the executor takes what fits a frame, and a `Submit` in one frame carries up to 960 KiB)
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000
-  files), and refuses the job when a part is more than 60 s late. A manifest that fits stays in one `Submit`.
+  files), and refuses the job when a part is more than 60 s late. Before a job starts, pending submissions are
+  limited by `jobs.pending_per_origin` (32), `jobs.pending_jobs` (64) and `jobs.pending_manifest_mb` (256). The last
+  limit estimates 128 bytes per entry plus its path, hash and link text. It applies while the executor gathers a
+  manifest and while a job waits to start; a running job is never dropped to make room. A refusal names the limit.
+  A manifest that fits stays in one `Submit`.
 - **Queue**: with `queue_s`, a node with no free slot (in load mode: no room) answers `Queued { ahead }` and starts
   the job when a slot frees (room appears), or rejects it after `queue_s`.
 - **Group limits**: a job from a member of a group (see Teams) also runs within that group's `[[group]]` entry on
@@ -586,17 +591,19 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   overwrites its environment and whose parent already ended; and anywhere, one that forks again faster than the
   rounds. The mark is inherited: a server the job starts that outlives it (a tmux server, `gpg-agent`, an ssh
   ControlMaster, a build daemon) carries it, and so does what the user later runs under that server, so a cancel of
-  the job kills them too. A command that ends by
+  the job kills them too. A process that copies a mark into its own environment joins that sweep; it cannot make an
+  unrelated, already-running process join it. A command that ends by
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
   used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
   a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
-  sends `Cancel`. The executor takes frames only while it reads them, from `Submit` until the manifest is complete
-  and from its first `Need` until the last `InputsDone`; at other times it drops every frame but `Cancel`. The
-  origin reads frames while it passes events on, so a reader that stops reading a job's events (a paused pipe) has
-  that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than the link can reach the
-  bound too, after 64 MiB of backlog.
+  sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can
+  take them stop the job at that cap. The executor takes frames only while it reads them, from `Submit` until the
+  manifest is complete and from its first `Need` until the last `InputsDone`; at other times it drops every frame
+  but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
+  (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
+  the link can reach the bound too, after 64 MiB of backlog.
 
 ### Sandbox
 
