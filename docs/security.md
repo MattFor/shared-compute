@@ -366,8 +366,9 @@ The listener:
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter
   the same way against what it knows. Every such refusal gets one answer, whatever the reason, and counts as a
   failed attempt, so a code holder can test at most three names or keys and learns only that each cannot join.
-- The inviter dials the joiner's announced listener only when it lies on the network the join came from, so a
-  joiner cannot make it connect to another machine.
+- The inviter dials the joiner's announced listener only at the address the join came from (the announced host must
+  be that address or unspecified; only its port is taken), so a joiner cannot make it connect to another machine.
+  It can still name any port on its own address.
 - mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
   checked against its key fingerprint; a spoofed record costs one failed dial and that node's LAN address is skipped
   for 5 minutes, whatever address its records give and however often they are withdrawn and sent again. A group

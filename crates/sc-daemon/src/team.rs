@@ -482,22 +482,13 @@ fn member(paths: &Paths, group: &str, name: &str, key: PublicKey, tcp: Option<St
 	})
 }
 
-/// Where to dial a listener the joiner announced as `tcp`, its join having come from `ip`: an unspecified host
-/// becomes `ip`; any other host only on `ip`'s own network, so a joiner cannot point this node at a machine
-/// elsewhere. `None`: this node does not dial; the joiner dials it.
+/// Where to dial a listener the joiner announced as `tcp`, its join having come from `ip`: always `ip`, with the
+/// announced port, and only when the announced host is unspecified or `ip` itself, so a joiner cannot point this node
+/// at another machine. `None`: this node does not dial; the joiner dials it.
 fn dial_addr(tcp: &str, ip: IpAddr) -> Option<String> {
 	let a = tcp.parse::<SocketAddr>().ok()?;
-	let host = if a.ip().is_unspecified() { ip } else { a.ip() };
-	same_net(host, ip).then(|| SocketAddr::new(host, a.port()).to_string())
-}
-
-/// Whether `a` and `b` share a /24 (IPv4) or a /64 (IPv6).
-fn same_net(a: IpAddr, b: IpAddr) -> bool {
-	match (a.to_canonical(), b.to_canonical()) {
-		(IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
-		(IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..4] == b.segments()[..4],
-		_ => false,
-	}
+	(a.ip().is_unspecified() || a.ip().to_canonical() == ip.to_canonical())
+		.then(|| SocketAddr::new(ip.to_canonical(), a.port()).to_string())
 }
 
 /// Close an invite; with uses left, tell whoever waits on it why.
@@ -926,7 +917,8 @@ mod tests {
 		let ip: IpAddr = "192.0.2.7".parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
 		assert_eq!(dial_addr("0.0.0.0:7810", ip).as_deref(), Some("192.0.2.7:7810"));
 		assert_eq!(dial_addr("[::]:7810", ip).as_deref(), Some("192.0.2.7:7810"));
-		assert_eq!(dial_addr("192.0.2.9:7000", ip).as_deref(), Some("192.0.2.9:7000"));
+		assert_eq!(dial_addr("192.0.2.7:7000", ip).as_deref(), Some("192.0.2.7:7000"));
+		assert_eq!(dial_addr("192.0.2.9:7000", ip), None, "never a neighbour");
 		assert_eq!(
 			dial_addr("10.0.0.2:7000", ip),
 			None,
@@ -936,10 +928,10 @@ mod tests {
 		assert_eq!(dial_addr("nonsense", ip), None);
 		let v6: IpAddr = "2001:db8:1:2::7".parse().unwrap_or(ip);
 		assert_eq!(
-			dial_addr("[2001:db8:1:2::9]:7810", v6).as_deref(),
-			Some("[2001:db8:1:2::9]:7810")
+			dial_addr("[2001:db8:1:2::7]:7810", v6).as_deref(),
+			Some("[2001:db8:1:2::7]:7810")
 		);
-		assert_eq!(dial_addr("[2001:db8:1:3::9]:7810", v6), None);
+		assert_eq!(dial_addr("[2001:db8:1:2::9]:7810", v6), None);
 	}
 
 	#[test]

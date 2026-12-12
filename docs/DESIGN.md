@@ -870,9 +870,9 @@ inviter -> joiner   Done | Refused { reason }
   shown, nothing more.
 - Then each side adds the other as a `[[peer]]` in its group, with the group's rights from its **own** config (no
   rights cross the wire; a new group gets the defaults) and `dial = { tcp }`: the joiner the address it reached, the
-  inviter the joiner's announced listener, an unspecified host replaced by the address the joiner came from, and
-  only on that address's network (the same /24, or /64 for IPv6), so a joiner cannot point the inviter at another
-  machine (none otherwise, or when the joiner has no listener on a fixed port: it dials the inviter). The inviter's
+  inviter the address the joiner came from with the announced listener's port, only when the announced host is
+  unspecified or that address, so a joiner cannot point the inviter at another machine (none otherwise, or when the
+  joiner has no listener on a fixed port: it dials the inviter). The inviter's
   daemon reloads at once; `join` reloads the joiner's, starting it when it is not running.
 
 ### Discovery
