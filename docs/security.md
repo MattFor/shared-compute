@@ -165,7 +165,8 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - Files a job brings back can change files the origin already had, never add code that runs there: unless a file
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
-  manifest copy lacked. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and
+  manifest copy lacked. The executor cannot choose who else may change a file: a replaced file keeps its read and
+  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and
   on a Windows origin none whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the
   like), since `cmd` runs those from the current folder before `PATH`. Without `return_changed` too
   (`run --no-inputs --no-return`, `agent`, MCP `run_agent`) it brings back nothing. An agent job's folder on the

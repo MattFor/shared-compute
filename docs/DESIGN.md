@@ -460,7 +460,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here. A returned symlink, like a file, never replaces something that changed locally during the job.
+  runs here. A returned symlink, like a file, never replaces something that changed locally during the job. A file
+  that replaces one keeps that file's read and write bits; a new file gets no group or other write bit; an exec bit
+  lands only where reading is allowed. A name with a control character never comes back, on any OS.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
@@ -511,7 +513,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   inside that folder, by the Artefacts rules judged against the tree as it is then: a file `outputs` does not
   match lands only where a file or link is already (never at a hidden path), or at the top of a `no_inputs` job's
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
-  local file has it. The same rules hold for `--to` the job's folder, a folder inside it or one above it. `--to`
+  local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a folder inside it or one above it. `--to`
   another folder takes new files too, but still no hidden path and no new executable bit unless `outputs`
   matched. As with every `get`, a different file in the way stays, and the fetched copy goes beside it as
   `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and

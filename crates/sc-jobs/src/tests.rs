@@ -4,7 +4,7 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::place::declared;
-use crate::{Executor, Origin, workspace_key};
+use crate::{Executor, KeptRules, Origin, workspace_key};
 use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
@@ -1450,4 +1450,131 @@ async fn a_file_goes_up_at_most_once_per_attempt() {
 			"uploads for {rounds} Need frames"
 		);
 	}
+}
+
+#[cfg(unix)]
+fn set_mode(root: &Path, rel: &str, mode: u32) {
+	fs::set_permissions(
+		root.join(rel),
+		<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+	)
+	.unwrap();
+}
+
+#[cfg(unix)]
+fn mode_of(root: &Path, rel: &str) -> u32 {
+	std::os::unix::fs::PermissionsExt::mode(&fs::metadata(root.join(rel)).unwrap().permissions()) & 0o777
+}
+
+/// An executor cannot choose who else may change a returned file (A10 of the agent-surface review): a replaced file
+/// keeps its read and write bits, a new one gets no group or other write.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn returned_files_keep_the_local_modes_and_new_ones_get_no_group_write() {
+	let tmp = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(tmp.path(), |_| {
+		let files = [(".bashrc", 0o777), ("private.txt", 0o777), ("new.bin", 0o777)];
+		let mut msgs = vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Artefacts {
+				files: files
+					.iter()
+					.map(|(p, m)| FileEntry {
+						mode: *m,
+						..file(p, b"from beta")
+					})
+					.collect(),
+			},
+		];
+		for (p, _) in files {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"from beta".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	write(&root, ".bashrc", "# mine\n");
+	write(&root, "private.txt", "mine");
+	set_mode(&root, ".bashrc", 0o644);
+	set_mode(&root, "private.txt", 0o600);
+	let req = RunRequest {
+		outputs: vec![".bashrc".into(), "new.bin".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert!(skipped(&evs).is_empty(), "{evs:?}");
+	assert_eq!(read(&root, "private.txt"), "from beta");
+	assert_eq!(mode_of(&root, ".bashrc"), 0o755, "asked: exec as sent, write as it was");
+	assert_eq!(mode_of(&root, "private.txt"), 0o600, "unasked: as it was");
+	assert_eq!(mode_of(&root, "new.bin"), 0o755, "new: no group or other write");
+}
+
+/// Kept results follow the same mode rule, and no returned name holds a control character on any OS (A6, A10).
+#[cfg(unix)]
+#[test]
+fn kept_files_keep_the_local_modes_and_names_without_control_characters() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path();
+	write(root, "private.txt", "mine");
+	write(root, "shared.txt", "mine");
+	set_mode(root, "private.txt", 0o600);
+	set_mode(root, "shared.txt", 0o644);
+	let rules = KeptRules {
+		outputs: vec!["private.txt".into(), "*.bin".into(), "a*".into()],
+		return_changed: true,
+		no_inputs: false,
+	};
+	let globs = rules.globs().unwrap();
+	let wide = |p: &str| FileEntry {
+		mode: 0o777,
+		..file(p, b"x")
+	};
+	let mode = |p: &str| rules.check(&globs, root, &wide(p), true).map(|e| e.mode);
+	assert_eq!(mode("private.txt"), Ok(0o700), "asked: exec only where reading is");
+	assert_eq!(mode("shared.txt"), Ok(0o644), "unasked: as it was");
+	assert_eq!(mode("new.bin"), Ok(0o755));
+	let err = mode("a\x1b]0;x\x07.txt").unwrap_err();
+	assert!(err.contains("control characters"), "{err}");
+}
+
+/// A name with control characters never lands, even when `outputs` asked for everything (A6).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_name_with_control_characters_is_refused() {
+	let tmp = tempfile::tempdir().unwrap();
+	let bad = "a\x1b]0;x\x07\nb.txt";
+	let (origin, root) = scripted(tmp.path(), move |_| {
+		let mut msgs = vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Artefacts {
+				files: vec![file(bad, b"x"), file("fine.txt", b"x")],
+			},
+		];
+		for p in [bad, "fine.txt"] {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"x".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	let req = RunRequest {
+		outputs: vec!["*".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert_eq!(skipped(&evs), [bad], "{evs:?}");
+	assert!(!root.join(bad).exists());
+	assert_eq!(read(&root, "fine.txt"), "x");
 }

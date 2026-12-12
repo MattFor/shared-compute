@@ -606,9 +606,8 @@ impl Shared {
 								}
 								None => {
 									// Exec bits only where the manifest had them, unless `outputs` asked for it.
-									if !asked {
-										e.mode &= !0o111 | was.map_or(0, |w| w.mode & 0o111);
-									}
+									let here = local_at(&target, &e.path).ok().flatten();
+									e.mode = mode_here(e.mode, here.as_ref(), asked, was.map_or(0, |w| w.mode & 0o111));
 									inc.expect(e)
 								}
 							},
@@ -703,11 +702,30 @@ fn artefact_ok(
 	globs: &globset::GlobSet,
 	was: Option<&FileEntry>,
 ) -> Result<bool, String> {
+	safe_path(e)?;
+	returned(&e.path, e.link.is_some(), globs.is_match(&e.path), was.is_some(), rules)
+}
+
+/// A path (and link target) that stays inside the folder, with no control characters in its name on any OS.
+fn safe_path(e: &FileEntry) -> Result<(), String> {
 	fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
+	if e.path.chars().any(char::is_control) {
+		return Err("a name with control characters".into());
+	}
 	if let Some(t) = &e.link {
 		fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
 	}
-	returned(&e.path, e.link.is_some(), globs.is_match(&e.path), was.is_some(), rules)
+	Ok(())
+}
+
+/// The mode a returned file gets here: the read and write bits of the local file it replaces (an executor or
+/// holder never widens who may change it), else the sent ones without group or other write. Exec bits as sent,
+/// only where reading is allowed, and only those in `exec` unless `outputs` asked for the file.
+fn mode_here(sent: u32, here: Option<&fs::Metadata>, asked: bool, exec: u32) -> u32 {
+	let rw = here
+		.filter(|m| m.is_file())
+		.map_or(sent & 0o644, |m| os::mode_of(m) & 0o666);
+	rw | sent & 0o111 & (rw >> 2) & if asked { 0o111 } else { exec }
 }
 
 /// The artefact rules (DESIGN.md, Artefacts) for a checked path: `asked` when an `outputs` glob matches it, `known`
@@ -779,10 +797,7 @@ impl KeptRules {
 		if e.path.ends_with('/') {
 			return Err("a folder never comes back on its own".into());
 		}
-		fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
-		if let Some(t) = &e.link {
-			fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
-		}
+		safe_path(e)?;
 		let here = local_at(root, &e.path)?;
 		let matched = globs.is_match(&e.path);
 		let asked = if own {
@@ -793,12 +808,13 @@ impl KeptRules {
 		} else {
 			matched
 		};
+		let exec = here
+			.as_ref()
+			.filter(|m| m.is_file() && !(own && self.no_inputs))
+			.map_or(0, |m| os::mode_of(m) & 0o111);
 		let mut e = e.clone();
-		if !asked {
-			let keep = here
-				.filter(|m| m.is_file() && !(own && self.no_inputs))
-				.map_or(0, |m| os::mode_of(&m) & 0o111);
-			e.mode &= !0o111 | keep;
+		if e.link.is_none() {
+			e.mode = mode_here(e.mode, here.as_ref(), asked, exec);
 		}
 		Ok(e)
 	}
