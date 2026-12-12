@@ -506,6 +506,22 @@ async fn restamped_resend_accepted_and_replay_rejected_after_restart() {
 	assert_eq!(delivery(&mut m).await.body, b"new");
 }
 
+/// An envelope in this node's own name that comes in over a link is dropped, even signed with this node's own key:
+/// a message from this node counts as local and may wake its sessions, so only this node makes one.
+#[tokio::test]
+async fn an_envelope_in_this_nodes_own_name_is_dropped() {
+	let (im, ix) = (ident("m"), ident("x"));
+	let mut m = start(&im, cfg(&im, vec![peer(&ix, &[Permission::Message])]));
+	let mut x = Raw::connect(&ix, &m).await;
+	x.send(&sealed(&im, &m, kind::CHAT, b"from m itself")).await;
+	assert!(
+		quiet(&mut m, 500).await,
+		"an envelope in m's own name came in over a link"
+	);
+	x.send(&sealed(&ix, &m, kind::CHAT, b"from x")).await;
+	assert_eq!(delivery(&mut m).await.body, b"from x");
+}
+
 #[tokio::test]
 async fn garbled_or_misaddressed_sealed_envelopes_are_dropped() {
 	let (im, ix, io) = (ident("m"), ident("x"), ident("o"));
