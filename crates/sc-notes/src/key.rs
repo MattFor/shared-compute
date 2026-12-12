@@ -99,13 +99,22 @@ fn escape_key_part(s: &str) -> String {
 /// `dir` as `~/a/b` when it is in `home` (`~` for `home` itself), else as its absolute path; `/` between parts.
 fn path_key(dir: &Path, home: Option<&Path>) -> String {
 	match home.and_then(|h| dir.strip_prefix(h).ok()) {
-		Some(rel) => std::iter::once("~".to_string())
-			.chain(rel.components().filter_map(|c| match c {
-				Component::Normal(s) => Some(escape_key_part(&s.to_string_lossy())),
-				_ => None,
-			}))
-			.collect::<Vec<_>>()
-			.join("/"),
+		Some(rel) => {
+			let mut parts = Vec::new();
+			for c in rel.components() {
+				match c {
+					Component::Normal(s) => parts.push(escape_key_part(&s.to_string_lossy())),
+					Component::ParentDir => {
+						parts.pop();
+					}
+					_ => {}
+				}
+			}
+			std::iter::once("~".to_string())
+				.chain(parts)
+				.collect::<Vec<_>>()
+				.join("/")
+		}
 		None => escape_key_part(&dir.to_string_lossy().replace('\\', "/")),
 	}
 }
@@ -113,6 +122,14 @@ fn path_key(dir: &Path, home: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn home_paths_resolve_parent_parts_without_leaving_home() {
+		let home = Path::new("/home/alice");
+		assert_eq!(path_key(Path::new("/home/alice/a/../b"), Some(home)), "~/b");
+		assert_eq!(path_key(Path::new("/home/alice/../../b"), Some(home)), "~/b");
+		assert_eq!(path_key(Path::new("/srv/a/../b"), Some(home)), "/srv/a/../b");
+	}
 
 	#[test]
 	fn path_keys_escape_hidden_characters_without_losing_the_path() {

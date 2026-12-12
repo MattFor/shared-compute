@@ -711,8 +711,9 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   lowercased. `https://alice:token@GitHub.com/alice/app.git`, `git@github.com:alice/app` and
   `ssh://git@github.com:22/alice/app/` all give `github.com/alice/app`. A work tree without `origin`, or whose
   `origin` is a local path or a `file:` URL, gives its top folder's path. Outside git the key is the folder's own
-  path. A path inside the home folder is written from it, `~/work/app` (`/` between parts on every OS); one outside
-  keeps its absolute path. The daemon computes the key from a folder on this machine (the CLI's, the MCP server's,
+  path. A path inside the home folder is written from it, `~/work/app` (`/` between parts on every OS). `..` removes
+  the previous part without going above `~`. One outside keeps its absolute path. The daemon computes the key from a
+  folder on this machine (the CLI's, the MCP server's,
   a hook's session folder); a key from the wire is only ever compared, never made into a path. A folder that is
   not an absolute path has no project: `NoteAdd` refuses it, `NoteList` and a hook see no project notes.
 - **Hidden characters in keys**: Control characters, line separators, bidi controls and default-ignorable code
