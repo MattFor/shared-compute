@@ -388,9 +388,10 @@ impl Store {
 					|| r.target.session.is_some()
 					|| session.agent.is_empty()
 					|| session.id.is_empty()
+					// A session with no known start gets it: never lose a message on a guess.
 					|| session
 						.started_ms
-						.is_some_and(|started| started <= r.arrived_ms.saturating_add(BROAD_MESSAGE_GRACE_MS))
+						.is_none_or(|started| started <= r.arrived_ms.saturating_add(BROAD_MESSAGE_GRACE_MS))
 			})
 			.filter_map(|r| {
 				let read = r.read_by.contains(&addr);
