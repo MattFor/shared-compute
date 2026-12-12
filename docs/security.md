@@ -560,7 +560,10 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   this node that names the limit and asks the agent to end the exchange. `per_hour = 0` turns wakes off. After
   `unattended` wakes in a row (default 50) with no prompt typed by a person, the last one says so in a fixed line,
   and the session gets notices only until a person prompts it; the notice says why. The prompt hook sends the daemon
-  one bit (a person's prompt or not), never the prompt.
+  one bit (a person's prompt or not), never the prompt. The cap trusts this user's processes, as everything local
+  does: any of them can report a person's prompt for a session, so an agent that obeys a message telling it to do
+  so lifts the cap. A daemon restart starts the count again, and so does a session dropped from a full session map
+  (256).
 - **What it says.** A native wake shows the messages wrapped as everywhere else (see below), and a message cannot
   forge the limit line, since every line of a message is quoted. `keys` types one fixed line of this node, never a
   byte from a message, a sender's name or any other remote field. A notice names the session and the sending node
@@ -573,6 +576,9 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   only when the marker is gone and the typed line shows at the bottom of the pane. A dialog (an update offer, a
   trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
   notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
+  Two limits are known. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets
+  Enter when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof`
+  calls of the foreground check have no time limit.
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
   it), get an immediate, silent exit. A Claude Code that runs the stop hook in the foreground (its session record

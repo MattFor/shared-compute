@@ -224,6 +224,7 @@ mod sys {
 	}
 
 	/// [`holds`] from `ps` and `lsof` (macOS and the BSDs have no `/proc`).
+	// ponytail: no time limit on these two calls; give them the one `tmux` has if a stale mount ever stalls lsof.
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	pub(super) fn holds(pid: u32, tty: &str) -> bool {
 		let run = |prog: &str, args: &[&str]| {
