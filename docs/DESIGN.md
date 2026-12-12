@@ -468,7 +468,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here. A returned symlink, like a file, never replaces something that changed locally during the job.
+  runs here. A returned symlink, like a file, never replaces something that changed locally during the job. A file
+  that replaces one keeps that file's read and write bits; a new file gets no group or other write bit; an exec bit
+  lands only where reading is allowed. A name with a control character never comes back, on any OS. One job brings
+  back at most `jobs.max_download_mb` and `files.max_files` entries; files past either are skipped.
 - **Resources**: `mem_mb` and `disk_mb` filter placement on the newest heartbeat (`mem_avail_mb`, `disk_free_mb`)
   and are checked again by the executor. Any node with under 10% of its memory available, or under 5 GB of disk,
   loses 10 points, the origin included, so a machine running short sends work elsewhere by itself. An executor
@@ -519,14 +522,14 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   inside that folder, by the Artefacts rules judged against the tree as it is then: a file `outputs` does not
   match lands only where a file or link is already (never at a hidden path), or at the top of a `no_inputs` job's
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
-  local file has it. The same rules hold for `--to` the job's folder, a folder inside it or one above it. `--to`
-  another folder takes new files too, but still no hidden path and no new executable bit unless `outputs`
-  matched. As with every `get`, a different file in the way stays, and the fetched copy goes beside it as
-  `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
+  local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a
+  folder inside it or one above it. `--to` another folder takes new files too, but still no hidden path and no new
+  executable bit unless `outputs` matched. As with every `get`, a different file in the way stays, and the fetched
+  copy goes beside it as `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
   `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
   from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
   asks for `--to`. With no file list to match, a holder may send at most the entries and bytes it reported in
-  `Kept`.
+  `Kept`, and the origin records no `Kept` over `jobs.max_download_mb` or `files.max_files`.
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000
@@ -547,8 +550,26 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   through a path whose parent is a symlink.
 - **Lifetime**: the origin sends `Heartbeat`s anyway; an executor that has had no route to a job's origin for
   `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
-  origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once.
+  origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once,
+  and ends a job still placing (its manifest can take a while to build); `jobs` lists the job `cancelled` from that
+  moment, and the origin records it even when it was never placed.
   Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
+- **Killing**: each command of a job (runner stages too) starts with `SHARED_COMPUTE_RUN=<random>` in its
+  environment and, on Linux, through `setsid`, so it leads a session of its own. A cancel, a timeout, an orphan
+  kill or too many frames kills the command's process group, then every process that still carries its mark or
+  belongs to its session, again until none is left. What escapes: on Linux, a process that both clears its
+  environment and starts a new session; on macOS (no `setsid`), one that clears its environment and leaves the
+  group; on Windows, one that clears its environment and whose parent already ended. A command that ends by
+  itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
+  used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
+  a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
+- **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
+  other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
+  sends `Cancel`. The executor takes frames only while it reads them, from `Submit` until the manifest is complete
+  and from its first `Need` until the last `InputsDone`; at other times it drops every frame but `Cancel`. The
+  origin reads frames while it passes events on, so a reader that stops reading a job's events (a paused pipe) has
+  that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than the link can reach the
+  bound too, after 64 MiB of backlog.
 
 ### Sandbox
 
@@ -562,7 +583,10 @@ machines the operator does not control (group peers); the owner's own machines k
   (`RunRequest.sandbox`), so the flag only ever tightens.
 - **Backends**, `[sandbox] backend`: `bwrap`, `podman`, `none` (refuse sandboxed jobs) or `auto` (bwrap, then podman).
   A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
-  `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when `podman info` answers.
+  `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
+  `podman info --format json` reports `host.cgroupVersion` `v2` and `memory`, `pids` and `cpu` among
+  `host.cgroupControllers` (the controllers delegated to this user). On cgroup v1 rootless podman ignores the limits
+  below, and without a controller it drops that limit or fails each job, so podman does not count there.
   Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
 - **bubblewrap**: `--unshare-all` (new user, pid, ipc, uts, network and cgroup namespaces; `--share-net` only with
   `[sandbox] network = true`), `--die-with-parent`, `--new-session`; `[sandbox] ro_binds` bound read-only (`/usr`,
@@ -646,6 +670,12 @@ with the same "may not open tunnels" and never looks at the target. With `tunnel
 `tunnel.allow` gets "not in tunnel.allow" without a connection attempt; only for a target on the list does the
 peer learn whether something listens. A side that sees a frame out of order, over its window or larger than
 `CHUNK` drops the connection and sends `Error`, so the other side closes too instead of waiting.
+
+One peer may have at most 64 connections open through this node at once; its next `Open` gets "too many tunnel
+connections". A connection has no idle timeout, by design: a forwarded database or ssh session may rest for hours.
+The cost of that choice: tunnel frames have no custody, so when the far side's `Close` or `Error` is lost the
+connection stays open until the local client closes it, or the link to that peer goes down (`peer_down` ends all
+its connections). The 64-connection cap bounds what such leftovers hold.
 
 ### Presence and notices
 
@@ -1005,6 +1035,13 @@ A platform where children die with their parent overrides `daemon.spawn` (for ex
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides.
 
+`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
+daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
+loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
+`jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client can start a new daemon within milliseconds
+of the old one's socket closing (an agent hook, an MCP server or a peer's `link` above all), so the socket alone
+cannot tell the two apart; `--stop` says when a new one answers already.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -1017,26 +1054,26 @@ they exist, plus its own `PATH`. `doctor` prints it.
 Linux is the reference. macOS and Windows nodes speak the same protocol and do everything a Linux node does, with
 these differences (all inside the per-OS modules):
 
-|                                                                                 | Linux                                      | macOS                           | Windows                                                                                                                                                      |
-|---------------------------------------------------------------------------------|--------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| local API, `link.sock`                                                          | unix sockets                               | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
-| folders                                                                         | XDG                                        | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
-| file modes                                                                      | kept and sent                              | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
-| links                                                                           | recreated, never followed                  | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
-| path parts refused from the wire                                                | `.`, `..`, `.git`, empty                   | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |
-| configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c`                                    | `sh -c`                         | `cmd /D /S /C`, the text passed as written                                                                                                                   |
-| job shell text                                                                  | `sh -c`                                    | `sh -c`                         | `jobs.shell`: `cmd` (default), `powershell` or `sh` (Git for Windows)                                                                                        |
-| job limits                                                                      | `nice`, `ionice`, `taskset`, process group | `nice`, process group           | none; `taskkill /T /F` kills the tree (children whose parent already exited escape it)                                                                       |
-| job environment                                                                 | `PATH`, `HOME`, `LANG`, `TERM`             | same                            | also the variables Windows programs need (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...)                                                               |
-| sandbox                                                                         | bubblewrap, podman                         | none (sandboxed jobs refused)   | none (sandboxed jobs refused)                                                                                                                                |
-| load, memory                                                                    | `/proc`                                    | sysinfo, load average           | sysinfo, busy CPU share times CPUs as `load1`                                                                                                                |
-| GPUs                                                                            | `nvidia-smi`, `/sys/class/drm`, `rocm-smi` | `system_profiler`, `nvidia-smi` | `Win32_VideoController` (CIM), `nvidia-smi`                                                                                                                  |
-| battery                                                                         | `/sys/class/power_supply`                  | `pmset` (each probe refresh)    | `Win32_Battery` (each probe refresh)                                                                                                                         |
-| presence                                                                        | X11                                        | `ioreg` (`HIDIdleTime`)         | `idle_command` only                                                                                                                                          |
-| sessions, `whoami`                                                              | `/proc`                                    | sysinfo (libproc)               | sysinfo (process API); `.exe` dropped from names                                                                                                             |
-| wake by `keys`                                                                  | tmux                                       | tmux                            | none                                                                                                                                                         |
-| uplink kind, metered                                                            | `/sys`, `/proc/net/route`, NetworkManager  | unknown                         | unknown                                                                                                                                                      |
-| hash cache stamp                                                                | size, mtime, ctime, inode                  | same                            | size, write and creation time                                                                                                                                |
+|                                                                                 | Linux                                                              | macOS                           | Windows                                                                                                                                                      |
+|---------------------------------------------------------------------------------|--------------------------------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| local API, `link.sock`                                                          | unix sockets                                                       | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
+| folders                                                                         | XDG                                                                | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
+| file modes                                                                      | kept and sent                                                      | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
+| links                                                                           | recreated, never followed                                          | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
+| path parts refused from the wire                                                | `.`, `..`, `.git`, empty                                           | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |
+| configured commands (probes, runners, `notify.command`, `wake`, `daemon.spawn`) | `sh -c`                                                            | `sh -c`                         | `cmd /D /S /C`, the text passed as written                                                                                                                   |
+| job shell text                                                                  | `sh -c`                                                            | `sh -c`                         | `jobs.shell`: `cmd` (default), `powershell` or `sh` (Git for Windows)                                                                                        |
+| job limits                                                                      | `nice`, `ionice`, `taskset`, process group, `setsid` session, mark | `nice`, process group, mark     | none; `taskkill /T /F` kills the tree, then the processes with the job's mark                                                                                |
+| job environment                                                                 | `PATH`, `HOME`, `LANG`, `TERM`                                     | same                            | also the variables Windows programs need (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...)                                                               |
+| sandbox                                                                         | bubblewrap, podman                                                 | none (sandboxed jobs refused)   | none (sandboxed jobs refused)                                                                                                                                |
+| load, memory                                                                    | `/proc`                                                            | sysinfo, load average           | sysinfo, busy CPU share times CPUs as `load1`                                                                                                                |
+| GPUs                                                                            | `nvidia-smi`, `/sys/class/drm`, `rocm-smi`                         | `system_profiler`, `nvidia-smi` | `Win32_VideoController` (CIM), `nvidia-smi`                                                                                                                  |
+| battery                                                                         | `/sys/class/power_supply`                                          | `pmset` (each probe refresh)    | `Win32_Battery` (each probe refresh)                                                                                                                         |
+| presence                                                                        | X11                                                                | `ioreg` (`HIDIdleTime`)         | `idle_command` only                                                                                                                                          |
+| sessions, `whoami`                                                              | `/proc`                                                            | sysinfo (libproc)               | sysinfo (process API); `.exe` dropped from names                                                                                                             |
+| wake by `keys`                                                                  | tmux                                                               | tmux                            | none                                                                                                                                                         |
+| uplink kind, metered                                                            | `/sys`, `/proc/net/route`, NetworkManager                          | unknown                         | unknown                                                                                                                                                      |
+| hash cache stamp                                                                | size, mtime, ctime, inode                                          | same                            | size, write and creation time                                                                                                                                |
 
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
@@ -1064,6 +1101,7 @@ nice = 10
 auto_place = true
 workdir = ""                    # default: <cache>/ws
 max_upload_mb = 2048
+max_download_mb = 2048          # and at most files.max_files entries per job back
 orphan_grace_s = 60
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
@@ -1205,8 +1243,11 @@ the MCP server and the hooks `integrate claude` prints; a test keeps the two hoo
 
 The MCP server returns `instructions` in `initialize` and annotates every tool. It follows each job it starts to
 the end in a task of its own: `background: true` answers once the job is placed, and `job_result` returns the
-outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can, through the daemon, invite,
-join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
+outcome later. It remembers 32 jobs, forgetting the oldest finished one first; while all 32 still run it refuses a
+new one. For each it keeps 256 KB to 512 KB of the newest output (it trims back to 256 KB once twice that came)
+and names at most 100 files of each kind (back, not brought back), counting the rest. No MCP tool and no hook
+can, through the daemon, invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a
+stashed item or forward a port.
 
 A message can talk a model into any tool call, so two more rules hold for MCP tools. First, `run_job` and
 `run_agent` run any command on the machine they land on, as its user, so a job an MCP tool starts never lands on

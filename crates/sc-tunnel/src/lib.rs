@@ -40,6 +40,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest reason from the far side that is passed on.
 const REASON_CHARS: usize = 200;
+/// Connections one peer may have open through this node at once.
+pub const MAX_SERVED: usize = 64;
 
 /// Both ends of every tunnel on this node.
 pub struct Tunnels {
@@ -64,6 +66,8 @@ struct Conn {
 	next_seq: u32,
 	/// Frames to the far side.
 	link: Arc<Link>,
+	/// Opened by the far side: this node connected for it.
+	served: bool,
 }
 
 /// A failure the far node or the mesh caused, not this side's socket: worth a line in [`Notes`].
@@ -111,7 +115,7 @@ impl Tunnels {
 			bail!("no route to {node}: 'shared-compute status' shows this node's links")
 		}
 		let key = (node.to_string(), MsgId::random());
-		let (mut rx, _credit, link) = self.inner.register(key.clone(), 0);
+		let (mut rx, _credit, link) = self.inner.register(key.clone(), false);
 		let r = async {
 			link.send(TunnelMsg::Open { target: target.into() }).await?;
 			opened(node, &mut rx).await
@@ -272,19 +276,29 @@ impl Tunnels {
 		if seq != 0 || lock(&inner.conns).contains_key(&key) {
 			return;
 		}
-		if !inner.cfg.tunnel.allow.contains(&target) {
-			tracing::info!("refused a tunnel from {} to {target}: not in tunnel.allow", key.0);
+		let served = lock(&inner.conns)
+			.iter()
+			.filter(|((n, _), c)| *n == key.0 && c.served)
+			.count();
+		let refused = if !inner.cfg.tunnel.allow.contains(&target) {
+			format!("{target} is not in tunnel.allow")
+		} else if served >= MAX_SERVED {
+			format!(
+				"too many tunnel connections: {MAX_SERVED} are open from {} already",
+				key.0
+			)
+		} else {
+			String::new()
+		};
+		if !refused.is_empty() {
+			tracing::info!("refused a tunnel from {} to {target}: {refused}", key.0);
 			let link = Link::new(inner.tx.clone(), key.0, key.1);
 			tokio::spawn(async move {
-				let _ = link
-					.send(TunnelMsg::Error {
-						reason: format!("{target} is not in tunnel.allow"),
-					})
-					.await;
+				let _ = link.send(TunnelMsg::Error { reason: refused }).await;
 			});
 			return;
 		}
-		let (rx, credit, link) = inner.register(key.clone(), 1);
+		let (rx, credit, link) = inner.register(key.clone(), true);
 		tokio::spawn(async move {
 			let r = async {
 				let sock = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
@@ -314,7 +328,7 @@ impl Inner {
 	/// Client end: one accepted local connection.
 	async fn client(self: Arc<Self>, node: String, target: String, sock: TcpStream, conn: MsgId, notes: Notes) {
 		let key = (node.clone(), conn);
-		let (mut rx, credit, link) = self.register(key.clone(), 0);
+		let (mut rx, credit, link) = self.register(key.clone(), false);
 		let r = async {
 			if !(self.reachable)(&node) {
 				return Err(far(format!("no route to {node}")));
@@ -332,7 +346,8 @@ impl Inner {
 		self.finish(&key, &link, r).await;
 	}
 
-	fn register(&self, key: (String, MsgId), next_seq: u32) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>, Arc<Link>) {
+	/// Track a connection; `served` when the far side opened it (its `Open` was `seq` 0).
+	fn register(&self, key: (String, MsgId), served: bool) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>, Arc<Link>) {
 		let (to_sock, rx) = mpsc::channel(WINDOW + 4);
 		let credit = Arc::new(Semaphore::new(WINDOW));
 		let link = Arc::new(Link::new(self.tx.clone(), key.0.clone(), key.1));
@@ -341,8 +356,9 @@ impl Inner {
 			Conn {
 				to_sock,
 				credit: credit.clone(),
-				next_seq,
+				next_seq: u32::from(served),
 				link: link.clone(),
+				served,
 			},
 		);
 		(rx, credit, link)
@@ -654,6 +670,53 @@ mod tests {
 		assert!(
 			note.ends_with(&format!("b refused: ]0;evil{}", "x".repeat(REASON_CHARS - 7))),
 			"{note}"
+		);
+	}
+
+	/// A peer allowed `tunnel` holds at most [`MAX_SERVED`] sockets here (A15 of the agent-surface review).
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_peer_gets_at_most_64_connections() {
+		let (target, _seen) = echo().await;
+		let (tb, mut rb) = mpsc::channel(256);
+		let mut me = Config {
+			name: "b".into(),
+			..Default::default()
+		};
+		me.tunnel.allow = vec![target.clone()];
+		let b = Tunnels::new(Arc::new(me), tb, Arc::new(|_| true));
+		let open = |from: &str| {
+			b.deliver(
+				from,
+				TunnelFrame {
+					conn: MsgId::random(),
+					seq: 0,
+					msg: TunnelMsg::Open { target: target.clone() },
+				},
+			)
+		};
+		for _ in 0..=MAX_SERVED {
+			open("a");
+		}
+		open("c");
+		let (mut opened, mut refused) = (Vec::new(), Vec::new());
+		while opened.len() + refused.len() < MAX_SERVED + 2 {
+			let (to, f) = wait_for(rb.recv()).await.unwrap();
+			match f.msg {
+				TunnelMsg::Opened => opened.push(to),
+				TunnelMsg::Error { reason } => refused.push((to, reason)),
+				m => panic!("{m:?}"),
+			}
+		}
+		assert_eq!(opened.iter().filter(|n| *n == "a").count(), MAX_SERVED);
+		assert_eq!(
+			opened.iter().filter(|n| *n == "c").count(),
+			1,
+			"another peer has its own count"
+		);
+		assert_eq!(refused.len(), 1, "{refused:?}");
+		assert!(
+			refused[0].0 == "a" && refused[0].1.contains("too many tunnel connections"),
+			"{refused:?}"
 		);
 	}
 

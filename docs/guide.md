@@ -216,6 +216,11 @@ changed files come back afterwards (`--no-return` turns that off). New files, hi
 back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
 
+`run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
+anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
+left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
+restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` names them first.
+
 Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
 see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows
 it; a machine with neither refuses them instead of running them unsandboxed. A peer entry with `sandbox = true`
@@ -335,7 +340,8 @@ shared-compute forward desktop 127.0.0.1:5173 --listen 127.0.0.1:8080
 
 `forward` connects to the target once before it listens. When the far machine refuses (no `tunnel` in your entry,
 the target not in `tunnel.allow`, nothing listening), it stops with the reason. A connection refused later prints
-the reason on stderr while the forward goes on.
+the reason on stderr while the forward goes on. The far machine holds at most 64 open connections from one machine
+and refuses more; a connection stays open until either end closes it, with no idle timeout.
 
 ## Notices
 

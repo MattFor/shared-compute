@@ -89,6 +89,11 @@ fn fake(extra_config: &str, handler: impl Fn(&ApiRequest) -> Vec<ApiResponse> + 
 }
 
 fn sc(home: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
+	sc_in(home, home, args, stdin, env)
+}
+
+/// [`sc`] run in folder `dir`.
+fn sc_in(home: &Path, dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
 	let mut cmd = Command::new(env!("CARGO_BIN_EXE_shared-compute"));
 	cmd.args(args)
 		.env("SHARED_COMPUTE_HOME", home)
@@ -98,7 +103,7 @@ fn sc(home: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
 		.env("GIT_CEILING_DIRECTORIES", home.parent().unwrap())
 		.env_remove("SSH_CONNECTION")
 		.env_remove("SSH_CLIENT")
-		.current_dir(home)
+		.current_dir(dir)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped());
@@ -325,6 +330,41 @@ fn inbox_shows_wrapped_messages() {
 	assert_eq!(v[0]["text"], "build is green");
 }
 
+/// The home folder is no job root (the deploy of 2026-12-05 sent one): only a job that sends nothing and brings
+/// nothing back runs from there, as MCP's fence has it.
+#[test]
+fn run_refuses_the_home_folder_as_its_root() {
+	let f = fake("", |req| match req {
+		ApiRequest::Nodes => vec![ApiResponse::Nodes { nodes: vec![] }],
+		_ => vec![ApiResponse::End],
+	});
+	for args in [
+		&["run", "true"][..],
+		&["run", "--no-inputs", "true"],
+		&["run", "--dry-run", "true"],
+		&["run", "--no-inputs", "--no-return", "--out", "x", "true"],
+		&["run", "--no-inputs", "--no-return", "--keep-remote", "true"],
+	] {
+		let o = sc(f.path(), args, "", &[]);
+		let err = text(&o.stderr);
+		assert!(
+			o.status.code() == Some(1) && err.contains("is the home folder") && err.contains("--no-inputs --no-return"),
+			"{args:?}: {err}"
+		);
+	}
+	assert!(
+		!f.seen().iter().any(|r| matches!(r, ApiRequest::Run(_))),
+		"nothing reached the daemon"
+	);
+	sc(f.path(), &["run", "--no-inputs", "--no-return", "true"], "", &[]);
+	let runs: Vec<_> = f
+		.seen()
+		.into_iter()
+		.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
+		.collect();
+	assert!(matches!(&runs[..], [r] if r.no_inputs && !r.return_changed), "{runs:?}");
+}
+
 #[test]
 fn run_streams_output_and_exits_with_the_job_code() {
 	let f = fake("", |req| {
@@ -367,8 +407,11 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		v.push(ApiResponse::End);
 		v
 	});
-	let o = sc(
+	let proj = f.path().join("proj");
+	std::fs::create_dir(&proj).unwrap();
+	let o = sc_in(
 		f.path(),
+		&proj,
 		&["run", "--needs", "tool/cargo", "--mem", "2G", "--", "echo", "hi"],
 		"",
 		&[],
@@ -381,19 +424,22 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		"{err}"
 	);
 
-	assert_eq!(sc(f.path(), &["run", "fail"], "", &[]).status.code(), Some(125));
-	assert_eq!(sc(f.path(), &["run", "kill"], "", &[]).status.code(), Some(137));
-	sc(f.path(), &["run", "make test"], "", &[]);
+	assert_eq!(
+		sc_in(f.path(), &proj, &["run", "fail"], "", &[]).status.code(),
+		Some(125)
+	);
+	assert_eq!(
+		sc_in(f.path(), &proj, &["run", "kill"], "", &[]).status.code(),
+		Some(137)
+	);
+	sc_in(f.path(), &proj, &["run", "make test"], "", &[]);
 
 	let runs: Vec<_> = f
 		.seen()
 		.into_iter()
 		.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
 		.collect();
-	let root = sc_config::os::canonical(f.path())
-		.unwrap()
-		.to_string_lossy()
-		.into_owned();
+	let root = sc_config::os::canonical(&proj).unwrap().to_string_lossy().into_owned();
 	assert_eq!(
 		(runs[0].root.as_str(), runs[0].cwd.as_str()),
 		(root.as_str(), root.as_str())

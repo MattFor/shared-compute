@@ -172,7 +172,13 @@ pub fn exit_signal(st: &std::process::ExitStatus) -> Option<i32> {
 	st.signal()
 }
 
-/// Kill process `pid`'s whole process group (started with `own_group`).
+/// Whether `p` is in the session `leader` leads, for [`super::kill_marked`].
+pub(crate) fn in_session(p: &sysinfo::Process, leader: sysinfo::Pid) -> bool {
+	p.session_id() == Some(leader)
+}
+
+/// Kill process `pid`'s whole process group (started with `own_group` or as a session leader). What left the group
+/// is found by [`super::kill_marked`].
 pub fn kill_tree(pid: u32) {
 	if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
 		let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);

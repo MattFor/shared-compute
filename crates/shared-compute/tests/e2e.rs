@@ -1643,7 +1643,7 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 					 sleep 0.1; done; echo side by side"
 				);
 				let a = &a;
-				s.spawn(move || a.sc(&["run", "--no-inputs", "--", "sh", "-c", &script]))
+				s.spawn(move || a.sc(&["run", "--no-inputs", "--no-return", "--", "sh", "-c", &script]))
 			})
 			.collect();
 		jobs.into_iter().map(|j| j.join().unwrap()).collect()
@@ -1991,4 +1991,95 @@ fn a_busy_node_tells_its_sessions_where_to_run() {
 	a.ok(&peer_b);
 	until("the hint to go", || a.json(&["status"]).get("hint").is_none());
 	assert_eq!(hook("UserPromptSubmit", json!({"session_id": "h3", "cwd": a.home})), "");
+}
+
+/// A job cancelled while it is still placing is listed as cancelled at once and recorded so when it ends (the
+/// deploy of 2026-12-05 kept one `placing`).
+#[cfg(unix)]
+#[test]
+fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	// The manifest build reads the hash cache first: a FIFO with no writer holds the job in `placing`.
+	let fifo = Paths::from_home(&a.home).hash_cache();
+	std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+	assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let state = |id: &str| {
+		let v = a.json(&["jobs"]);
+		v.as_array()
+			.unwrap()
+			.iter()
+			.find(|j| j["job"] == id)
+			.map(|j| j["state"].clone())
+	};
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "true"]));
+		let mut id = String::new();
+		until("the job to be listed as placing", || {
+			let v = a.json(&["jobs"]);
+			let j = v.as_array().unwrap().iter().find(|j| j["state"] == "placing");
+			j.map(|j| id = j["job"].as_str().unwrap().into()).is_some()
+		});
+		a.ok(&["cancel", &id]);
+		assert_eq!(state(&id), Some(json!("cancelled")));
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+		assert_eq!(state(&id), Some(json!("cancelled")), "recorded");
+	});
+	// Let the blocked build end, so the daemon can stop. With no reader the open never returns: a thread, waited
+	// for while the FIFO still exists.
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(std::fs::OpenOptions::new().write(true).open(fifo).is_ok()));
+	let _ = rx.recv_timeout(Duration::from_secs(5));
+}
+
+/// Stopping a daemon cancels its jobs: `daemon --stop` names them first (the deploy of 2026-12-05 cancelled jobs
+/// without a word).
+#[cfg(unix)]
+#[test]
+fn stop_names_the_jobs_it_cancels() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "sleep", "100"]));
+		until("the job to run", || {
+			let v = a.json(&["jobs"]);
+			v.as_array().unwrap().iter().any(|j| j["state"] == "running")
+		});
+		let o = a.sc(&["daemon", "--stop"]);
+		assert_eq!((o.code, o.stdout.as_str()), (Some(0), "stopped\n"), "{}", o.stderr);
+		assert!(
+			o.stderr.contains("stopping cancels job") && o.stderr.contains("from a (a): sleep 100"),
+			"{}",
+			o.stderr
+		);
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	});
+}
+
+/// Node `a` alone under `root`, set up but not started.
+#[cfg(unix)]
+fn alone(root: &Path) -> Node {
+	let a = Node {
+		name: "a",
+		home: root.join("a"),
+	};
+	std::fs::create_dir(&a.home).unwrap();
+	a.ok(&["init", "--name", "a"]);
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.env.path = std::env::var("PATH").unwrap_or_default();
+	c.jobs.probe_tools.clear();
+	c.presence.source = "none".into();
+	c.save(&p).unwrap();
+	a
 }

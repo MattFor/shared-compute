@@ -129,6 +129,35 @@ pub fn rel_string(rel: &Path) -> Option<String> {
 	Some(parts?.join("/"))
 }
 
+/// Kill what a command `pid` started and [`kill_tree`] cannot reach: every process whose environment holds `mark`
+/// (one `KEY=VALUE` entry) or whose session `pid` leads (Unix; a command started through `setsid`). A process that
+/// both cleared its environment and started a session of its own is not found. Sweeps again until none is left,
+/// since one may fork while the others die (at most 20 rounds); never this process. Call it before `pid` is reaped,
+/// so its id cannot have been reused. Returns how many it killed.
+pub fn kill_marked(pid: u32, mark: &str) -> usize {
+	use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+	let (me, leader) = (sysinfo::Pid::from_u32(std::process::id()), sysinfo::Pid::from_u32(pid));
+	let what = ProcessRefreshKind::nothing()
+		.with_environ(UpdateKind::Always)
+		.without_tasks();
+	let mut sys = System::new();
+	let mut killed = 0;
+	for _ in 0..20 {
+		sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+		let hits: Vec<_> = sys
+			.processes()
+			.values()
+			.filter(|p| p.pid() != me && p.status() != ProcessStatus::Zombie)
+			.filter(|p| p.environ().iter().any(|e| e == mark) || imp::in_session(p, leader))
+			.collect();
+		if hits.is_empty() {
+			break;
+		}
+		killed += hits.into_iter().filter(|p| p.kill()).count();
+	}
+	killed
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

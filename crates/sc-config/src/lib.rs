@@ -260,6 +260,9 @@ pub struct JobsConfig {
 	pub workdir: String,
 	/// Most data sent per job, in MB; a bigger upload is refused.
 	pub max_upload_mb: u64,
+	/// Most data a job brings back here, in MB, with at most `files.max_files` entries; files past either are
+	/// skipped, and kept results over either are not recorded.
+	pub max_download_mb: u64,
 	/// Kill a job whose origin has been unreachable this long.
 	pub orphan_grace_s: u64,
 	/// Hard ceiling on any job.
@@ -330,6 +333,7 @@ impl Default for JobsConfig {
 			auto_place: true,
 			workdir: String::new(),
 			max_upload_mb: 2048,
+			max_download_mb: 2048,
 			orphan_grace_s: 60,
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,

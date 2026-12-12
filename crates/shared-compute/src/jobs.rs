@@ -16,6 +16,9 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let here = std::env::current_dir()?;
 	let cwd = sc_config::os::canonical(&here)?;
 	let root = sc_mcp::find_root(&cwd);
+	if !(a.no_inputs && a.no_return && a.outputs.is_empty() && !a.keep_remote) {
+		refuse_home(&root)?;
+	}
 	let (argv, shell) = split_command(a.cmd);
 	let req = RunRequest {
 		root: root.to_string_lossy().into_owned(),
@@ -40,6 +43,21 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		return crate::cmds::placement(paths, ApiRequest::Run(req), json).await;
 	}
 	stream_job(paths, req, a.raw).await
+}
+
+/// Refuse a job root that is the home folder or holds it: the job would send all of it (keys and agent configs
+/// among it) and bring files back into it. MCP refuses the same (`sc_mcp` fence).
+fn refuse_home(root: &std::path::Path) -> Result<()> {
+	let Ok(home) = sc_config::home_dir() else { return Ok(()) };
+	if !sc_config::os::canonical(&home).unwrap_or(home).starts_with(root) {
+		return Ok(());
+	}
+	bail!(
+		"{} is the home folder or holds it: a job there would send all of it and bring files back into it. Run from a \
+		 project folder, or add --no-inputs --no-return (without --out or --keep-remote) to send nothing and bring \
+		 nothing back",
+		root.display()
+	)
 }
 
 /// `agent`: a no-inputs job whose answer is its output.

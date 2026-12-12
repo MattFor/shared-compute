@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -24,6 +25,85 @@ pub(crate) enum Kill {
 	Cancel,
 	Orphan,
 	Timeout,
+	/// The far side sent more than this node holds for one job ([`FRAME_BYTES`]).
+	Overflow,
+}
+
+/// Bytes of frames from the far side one job may have waiting, on either side. Job frames have no flow control, so
+/// a side past it stops the job ([`Kill::Overflow`]) rather than hold more.
+pub(crate) const FRAME_BYTES: usize = 64 << 20;
+
+/// What a frame holds here, about: its payload plus a fixed cost, so that many small frames count too.
+fn weight(m: &JobMsg) -> usize {
+	let entries = |f: &[sc_proto::FileEntry]| -> usize {
+		f.iter()
+			.map(|e| 128 + e.path.len() + e.hash.len() + e.link.as_ref().map_or(0, String::len))
+			.sum()
+	};
+	256 + match m {
+		JobMsg::Blob { path, data, .. } => path.len() + data.len(),
+		JobMsg::Output { data, .. } => data.len(),
+		JobMsg::ManifestPart { files } | JobMsg::Artefacts { files } => entries(files),
+		JobMsg::Need { paths } => paths.iter().map(|p| 32 + p.len()).sum(),
+		// Rare frames: their encoding, which one frame bounds.
+		m => sc_proto::codec::to_cbor(m).map_or(sc_proto::MAX_FRAME, |b| b.len()),
+	}
+}
+
+/// The sending half of a job's frame queue: [`FrameQ::push`] refuses a frame past [`FRAME_BYTES`].
+pub(crate) struct FrameQ {
+	tx: mpsc::UnboundedSender<(usize, JobMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+/// The receiving half of a job's frame queue.
+pub(crate) struct FrameRx {
+	rx: mpsc::UnboundedReceiver<(usize, JobMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+/// A queue for one job's frames from the far side, bounded by what they hold.
+pub(crate) fn frame_queue() -> (FrameQ, FrameRx) {
+	let (tx, rx) = mpsc::unbounded_channel();
+	let held = Arc::new(AtomicUsize::new(0));
+	(FrameQ { tx, held: held.clone() }, FrameRx { rx, held })
+}
+
+impl FrameQ {
+	/// Queue `m`; `false`, with nothing queued, when it would pass [`FRAME_BYTES`].
+	pub(crate) fn push(&self, m: JobMsg) -> bool {
+		let w = weight(&m);
+		if self.held.fetch_add(w, Ordering::Relaxed) + w > FRAME_BYTES {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+			return false;
+		}
+		if self.tx.send((w, m)).is_err() {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+		}
+		true
+	}
+
+	/// Bytes waiting.
+	#[cfg(all(test, unix))]
+	pub(crate) fn held(&self) -> usize {
+		self.held.load(Ordering::Relaxed)
+	}
+}
+
+impl FrameRx {
+	/// The next frame, `None` once every sender is gone.
+	pub(crate) async fn recv(&mut self) -> Option<JobMsg> {
+		let (w, m) = self.rx.recv().await?;
+		self.held.fetch_sub(w, Ordering::Relaxed);
+		Some(m)
+	}
+
+	/// Drop every frame waiting now.
+	pub(crate) fn clear(&mut self) {
+		while let Ok((w, _)) = self.rx.try_recv() {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+		}
+	}
 }
 
 pub(crate) type KillTx = Arc<watch::Sender<Option<Kill>>>;
@@ -229,7 +309,7 @@ impl Launch<'_> {
 				w.push(text.into());
 				self.command(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir)
 			}
-			None => self.plain(os::shell(Path::new("sh"), text), dir),
+			None => self.plain(os::shell(Path::new("sh"), text), dir, false),
 		}
 	}
 
@@ -238,7 +318,7 @@ impl Launch<'_> {
 		if cfg!(unix) {
 			self.command(&["sh", "-c", text], dir)
 		} else {
-			self.plain(os::shell(Path::new("sh"), text), dir)
+			self.plain(os::shell(Path::new("sh"), text), dir, false)
 		}
 	}
 
@@ -265,20 +345,27 @@ impl Launch<'_> {
 	}
 
 	/// `c` in `dir` with a clean environment (`base_env` and the job's), its output piped, in its own process
-	/// group.
-	fn plain(&self, mut c: std::process::Command, dir: &Path) -> Command {
+	/// group unless `setsid` starts it (which would fork when started as a group leader).
+	fn plain(&self, mut c: std::process::Command, dir: &Path, setsid: bool) -> Command {
 		c.current_dir(dir).env_clear().envs(self.base_env()).envs(self.env);
 		c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-		os::own_group(&mut c);
+		if !setsid {
+			os::own_group(&mut c);
+		}
 		Command::from(c)
 	}
 
-	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present; Unix only), in its own process group,
-	/// with a clean environment. In a sandbox, the job's variables are set only inside it, and the programs on
-	/// this machine start in `/`, out of the workspace's reach.
+	/// `words` wrapped in `setsid`, `nice`, `ionice` and `taskset` (each when present; Unix only), in a session of
+	/// its own (or else its own process group), with a clean environment. The session lets a kill find what left
+	/// the group (`os::kill_marked`). In a sandbox, the job's variables are set only inside it, and the programs on
+	/// this machine start in `/`, out of the workspace's reach; the sandbox ends everything in it with itself.
 	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
 		let mut all: Vec<String> = Vec::new();
 		let wrap = |p: &str| which(self.path_env, p).filter(|_| cfg!(unix));
+		let setsid = wrap("setsid").filter(|_| self.sandbox.is_none());
+		if let Some(p) = &setsid {
+			all.push(p.to_string_lossy().into_owned());
+		}
 		if let Some(p) = wrap("nice") {
 			all.extend([p.to_string_lossy().into_owned(), "-n".into(), self.nice.to_string()]);
 		}
@@ -293,7 +380,7 @@ impl Launch<'_> {
 				all.extend(words.iter().map(|w| w.to_string()));
 				let mut c = std::process::Command::new(&all[0]);
 				c.args(&all[1..]);
-				self.plain(c, dir)
+				self.plain(c, dir, setsid.is_some())
 			}
 			Some(sb) => {
 				all.extend(sb.wrap(self, words, dir, &self.base_env()));
@@ -329,13 +416,20 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
+/// The variable that marks every process one command started, with a value of its own.
+const RUN_MARK: &str = "SHARED_COMPUTE_RUN";
+
 /// Run one command to its end, streaming its output. The whole process group is killed when the command ends
-/// (so a leftover background child cannot hold the pipes open) or when a kill arrives.
+/// (so a leftover background child cannot hold the pipes open). A kill also ends what left the group: every
+/// process still carrying this command's mark or in its session (`os::kill_marked`). A normal end leaves those, so
+/// a runner's `start` stage may leave a VM running.
 pub(crate) async fn run_cmd(
 	mut cmd: Command,
 	sink: &mut Sink,
 	kill: &mut KillRx,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
+	let mark = sc_proto::MsgId::random().to_string();
+	cmd.env(RUN_MARK, &mark);
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
 	let pid = child.id();
 	let (otx, mut orx) = mpsc::channel(8);
@@ -351,6 +445,13 @@ pub(crate) async fn run_cmd(
 			k = killed(kill) => {
 				stopped = Some(k);
 				kill_group(pid);
+				if let Some(p) = pid {
+					let mark = format!("{RUN_MARK}={mark}");
+					let n = tokio::task::spawn_blocking(move || os::kill_marked(p, &mark)).await.unwrap_or(0);
+					if n > 0 {
+						tracing::info!("killed {n} processes that had left the job's process group");
+					}
+				}
 				break child.wait().await;
 			}
 		}

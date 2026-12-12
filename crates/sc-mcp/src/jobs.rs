@@ -124,13 +124,21 @@ impl Tracked {
 pub(crate) struct Jobs(Mutex<VecDeque<Arc<Tracked>>>);
 
 impl Jobs {
-	fn add(&self, t: Arc<Tracked>) {
+	/// Remember `t`, forgetting the oldest finished job when the list is full. A running job is never forgotten (its
+	/// task and output still use memory), so a job past [`MAX_TRACKED`] running ones is refused.
+	fn add(&self, t: Arc<Tracked>) -> Result<()> {
 		let mut q = lock(&self.0);
 		if q.len() >= MAX_TRACKED {
-			let i = q.iter().position(|t| t.done().is_some()).unwrap_or(0);
+			let Some(i) = q.iter().position(|t| t.done().is_some()) else {
+				bail!(
+					"{MAX_TRACKED} jobs started through this MCP server are still running: wait for one with \
+					 job_result, or stop one with cancel_job"
+				)
+			};
 			q.remove(i);
 		}
 		q.push_back(t);
+		Ok(())
 	}
 
 	/// The job whose id is or starts with `prefix`.
@@ -225,10 +233,16 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 	if !out.artefacts.is_empty() {
 		let files: Vec<_> = out.artefacts.iter().map(|(p, _)| shown_path(p)).collect();
 		text.push_str(&format!("\nfiles back: {}", files.join(", ")));
+		if out.more_artefacts > 0 {
+			text.push_str(&format!(", and {} more", out.more_artefacts));
+		}
 	}
 	for (p, why) in &out.skipped {
 		let why = sc_config::text::one_line(why, 200);
 		text.push_str(&format!("\nnot brought back: {} ({why})", shown_path(p)));
+	}
+	if out.more_skipped > 0 {
+		text.push_str(&format!("\nnot brought back: {} more files", out.more_skipped));
 	}
 	if let Some(k) = &out.kept {
 		text.push_str(&format!("\nresults kept on {} as stash item {}", k.holder, k.id));
@@ -260,7 +274,7 @@ pub(crate) async fn run(
 		state: Mutex::default(),
 		seq: watch::channel(0).0,
 	});
-	jobs.add(t.clone());
+	jobs.add(t.clone())?;
 	let mut seen = t.seq.subscribe();
 	let task = t.clone();
 	tokio::spawn(async move {
@@ -423,19 +437,49 @@ mod tests {
 		);
 	}
 
+	/// An executor that names 100,000 files does not make a report of megabytes (A3 of the agent-surface review).
+	#[test]
+	fn a_report_lists_at_most_100_files_of_each_kind() {
+		let mut s = State::default();
+		for i in 0..100_000 {
+			let path = format!("junk/{i:06}");
+			let size = 1;
+			take(
+				&mut s,
+				&ApiResponse::Job(JobEvent::Artefact {
+					path: path.clone(),
+					size,
+				}),
+			);
+			let reason = "not asked for".to_string();
+			take(&mut s, &ApiResponse::Job(JobEvent::Skipped { path, reason }));
+		}
+		assert_eq!((s.outcome.artefacts.len(), s.outcome.more_artefacts), (100, 99_900));
+		assert_eq!((s.outcome.skipped.len(), s.outcome.more_skipped), (100, 99_900));
+		let (text, _) = report(&s.outcome, &s.tail);
+		assert!(text.len() < 20_000, "{} bytes for the model", text.len());
+		assert!(
+			text.contains(", and 99900 more") && text.contains("not brought back: 99900 more files"),
+			"{text}"
+		);
+	}
+
 	#[test]
 	fn the_list_is_bounded_and_forgets_finished_jobs_first() {
 		let jobs = Jobs::default();
-		jobs.add(tracked(Some("aa01"), false));
-		jobs.add(tracked(Some("aa02"), true));
+		jobs.add(tracked(Some("aa01"), false)).unwrap();
+		jobs.add(tracked(Some("aa02"), true)).unwrap();
 		for i in 0..MAX_TRACKED - 2 {
-			jobs.add(tracked(Some(&format!("b{i:03}")), false));
+			jobs.add(tracked(Some(&format!("b{i:03}")), false)).unwrap();
 		}
 		assert_eq!(lock(&jobs.0).len(), MAX_TRACKED);
-		jobs.add(tracked(Some("cc01"), false));
+		jobs.add(tracked(Some("cc01"), false)).unwrap();
 		assert_eq!(lock(&jobs.0).len(), MAX_TRACKED);
 		assert!(jobs.find("aa02").is_err(), "the finished one went first");
 		assert!(jobs.find("aa01").is_ok() && jobs.find("cc").is_ok());
+		let full = jobs.add(tracked(Some("dd01"), false)).unwrap_err().to_string();
+		assert!(full.contains("still running"), "{full}");
+		assert!(jobs.find("aa01").is_ok(), "no running job is forgotten");
 		assert!(jobs.find("aa").is_ok(), "aa01 is the only aa left");
 		let err = |p: &str| jobs.find(p).err().map(|e| e.to_string()).unwrap_or_default();
 		assert!(err("b0").contains("several"));

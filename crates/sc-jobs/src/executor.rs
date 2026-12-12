@@ -3,7 +3,7 @@
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::place::{declared, runner_for};
-use crate::run::{self, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
+use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result, bail};
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
@@ -86,7 +86,9 @@ struct Held {
 
 struct Entry {
 	origin: String,
-	frames: mpsc::UnboundedSender<JobMsg>,
+	frames: FrameQ,
+	/// Frames other than `Cancel` are taken only while the job reads them: the manifest and the inputs.
+	open: bool,
 	kill: KillTx,
 	summary: JobSummary,
 }
@@ -224,7 +226,7 @@ impl Executor {
 				if st.jobs.contains_key(&job) {
 					return;
 				}
-				let (ftx, frx) = mpsc::unbounded_channel();
+				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
 				let summary = JobSummary {
 					job: job.to_string(),
@@ -240,6 +242,7 @@ impl Executor {
 					Entry {
 						origin: origin.into(),
 						frames: ftx,
+						open: true,
 						kill: kill.clone(),
 						summary,
 					},
@@ -259,8 +262,8 @@ impl Executor {
 				Some(e) if e.origin == origin => {
 					if matches!(msg, JobMsg::Cancel) {
 						set_kill(&e.kill, Kill::Cancel);
-					} else {
-						let _ = e.frames.send(msg);
+					} else if e.open && !e.frames.push(msg) {
+						set_kill(&e.kill, Kill::Overflow);
 					}
 				}
 				_ => tracing::debug!("dropping a frame for unknown job {job:?} from {origin}"),
@@ -304,6 +307,12 @@ impl Executor {
 				..e.summary.clone()
 			})
 			.collect()
+	}
+
+	/// Bytes of frames waiting for `job`, for tests of the bound.
+	#[cfg(all(test, unix))]
+	pub(crate) fn queued(&self, job: JobId) -> Option<usize> {
+		lock(&self.s.st).jobs.get(&job).map(|e| e.frames.held())
 	}
 
 	/// Kill a job running here.
@@ -546,6 +555,16 @@ impl Shared {
 			e.summary.state = state.into();
 		}
 	}
+
+	/// Take `job`'s frames from now on (`open`), or drop them as they come and free the ones still waiting.
+	fn take_frames(&self, job: JobId, open: bool, frx: &mut FrameRx) {
+		if let Some(e) = lock(&self.st).jobs.get_mut(&job) {
+			e.open = open;
+		}
+		if !open {
+			frx.clear();
+		}
+	}
 }
 
 /// The admission inputs in `st` at `now`: the reading's CPUs (else this machine's), and the reading itself unless
@@ -664,7 +683,7 @@ async fn job_task(
 	origin: String,
 	spec: Arc<JobSpec>,
 	group: Option<GroupConfig>,
-	frx: mpsc::UnboundedReceiver<JobMsg>,
+	frx: FrameRx,
 	kill: KillTx,
 ) {
 	let mut sink = Sink::remote(s.tx.clone(), &origin, job);
@@ -695,6 +714,15 @@ async fn job_task(
 			let limit = time_limit(&s.cfg, &spec, group.as_ref());
 			sink.send(JobMsg::Error {
 				reason: format!("timed out after {limit} s"),
+			})
+			.await
+		}
+		Err(End::Stop(Stop::Kill(Kill::Overflow))) => {
+			sink.send(JobMsg::Error {
+				reason: format!(
+					"job stopped: {origin} sent more than this node holds for one job ({} MiB waiting)",
+					run::FRAME_BYTES >> 20
+				),
 			})
 			.await
 		}
@@ -958,13 +986,14 @@ async fn run_job(
 	job: JobId,
 	asker: Asker<'_>,
 	spec: Arc<JobSpec>,
-	mut frx: mpsc::UnboundedReceiver<JobMsg>,
+	mut frx: FrameRx,
 	kill_tx: &KillTx,
 	sink: &mut Sink,
 ) -> Result<(), End> {
 	let (origin, group) = (asker.origin, asker.group);
 	let mut kill = kill_tx.subscribe();
 	let spec = gather(spec, &mut frx, &mut kill).await?;
+	s.take_frames(job, false, &mut frx);
 	let caps = lock(&s.caps).clone();
 	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
 	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
@@ -1016,7 +1045,9 @@ async fn run_job(
 		HashCache::load(&base.join(format!("{}.hashes.jsonl", spec.workspace)))
 	};
 	if !spec.no_inputs {
+		s.take_frames(job, true, &mut frx);
 		sync_in(&spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
+		s.take_frames(job, false, &mut frx);
 	} else {
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
 	}
@@ -1106,11 +1137,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// The whole spec: a manifest too big for its `Submit` follows in `ManifestPart`s, checked only once complete.
-async fn gather(
-	spec: Arc<JobSpec>,
-	frx: &mut mpsc::UnboundedReceiver<JobMsg>,
-	kill: &mut KillRx,
-) -> Result<Arc<JobSpec>, End> {
+async fn gather(spec: Arc<JobSpec>, frx: &mut FrameRx, kill: &mut KillRx) -> Result<Arc<JobSpec>, End> {
 	if spec.manifest_parts == 0 {
 		return Ok(spec);
 	}
@@ -1140,7 +1167,7 @@ async fn sync_in(
 	spec: &JobSpec,
 	root: &Path,
 	hashes: &mut HashCache,
-	frx: &mut mpsc::UnboundedReceiver<JobMsg>,
+	frx: &mut FrameRx,
 	kill: &mut KillRx,
 	sink: &mut Sink,
 ) -> Result<(), End> {

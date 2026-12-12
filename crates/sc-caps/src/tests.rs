@@ -638,3 +638,45 @@ fn a_test_load_file_replaces_what_is_measured_and_is_read_every_time() {
 		"busy stands in for load1"
 	);
 }
+
+/// `sandbox/podman` only where podman can hold a job to its limits (A8 of the agent-surface review).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn podman_is_a_sandbox_only_with_cgroup_v2_and_the_controllers_delegated() {
+	let all = r#"["cpuset","cpu","io","memory","hugetlb","pids"]"#;
+	let cases = [
+		(
+			format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupControllers":{all}}}}}"#),
+			true,
+		),
+		(
+			format!(r#"{{"host":{{"cgroupVersion":"v1","cgroupControllers":{all}}}}}"#),
+			false,
+		),
+		(
+			r#"{"host":{"cgroupVersion":"v2","cgroupControllers":["cpu","pids"]}}"#.into(),
+			false,
+		),
+		(r#"{"host":{"cgroupVersion":"v2"}}"#.into(), false),
+		("host: cgroupVersion v2".into(), false),
+	];
+	for (info, want) in cases {
+		let bin = tempfile::tempdir().unwrap();
+		std::fs::write(bin.path().join("info.json"), format!("{info}\n")).unwrap();
+		let json = bin.path().join("info.json");
+		fake_tool(
+			bin.path(),
+			"podman",
+			&format!(
+				"[ \"$1 $2 $3\" = 'info --format json' ] && while read -r l; do echo \"$l\"; done < '{}'",
+				json.display()
+			),
+		);
+		let cfg = sc_config::SandboxConfig {
+			backend: sc_config::SandboxBackend::Podman,
+			..Default::default()
+		};
+		let caps = sandbox_caps(cfg, bin.path().to_string_lossy().into()).await;
+		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "{info}");
+	}
+}

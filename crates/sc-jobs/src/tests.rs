@@ -4,7 +4,7 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use crate::place::declared;
-use crate::{Executor, Origin, workspace_key};
+use crate::{Executor, KeptRules, Origin, workspace_key};
 use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
@@ -152,7 +152,10 @@ impl Net {
 	fn start(&self, req: RunRequest) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<JobEvent>) {
 		let (tx, rx) = mpsc::channel(1024);
 		let (o, nodes) = (self.origin.clone(), self.nodes.clone());
-		(tokio::spawn(async move { o.run(req, nodes, tx).await }), rx)
+		(
+			tokio::spawn(async move { o.run(JobId::random(), req, nodes, tx).await }),
+			rx,
+		)
 	}
 
 	async fn run(&self, req: RunRequest) -> (anyhow::Result<()>, Vec<JobEvent>) {
@@ -606,7 +609,12 @@ async fn origin_refuses_hostile_artefacts() {
 	};
 	let (etx, mut erx) = mpsc::channel(64);
 	origin
-		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
 		.await
 		.unwrap();
 	let mut evs = Vec::new();
@@ -650,11 +658,20 @@ async fn origin_refuses_hostile_artefacts() {
 /// An origin whose only executor, `beta`, answers each `Submit` with `answer(root)`; the job's root is
 /// `<home>/project`.
 fn scripted(home: &Path, answer: impl Fn(&Path) -> Vec<JobMsg> + Send + 'static) -> (Arc<Origin>, PathBuf) {
+	scripted_with(home, cfg("alpha", 0), answer)
+}
+
+/// [`scripted`] with the origin's config `c`.
+fn scripted_with(
+	home: &Path,
+	c: Config,
+	answer: impl Fn(&Path) -> Vec<JobMsg> + Send + 'static,
+) -> (Arc<Origin>, PathBuf) {
 	let root = home.join("project");
 	fs::create_dir_all(&root).unwrap();
 	let (tx, mut rx) = mpsc::channel(64);
 	let origin = Arc::new(Origin::new(
-		Arc::new(cfg("alpha", 0)),
+		Arc::new(c),
 		Paths::from_home(&home.join("a")),
 		tx,
 		Arc::new(|_| true),
@@ -686,7 +703,12 @@ async fn run_scripted(origin: &Origin, root: &Path, mut req: RunRequest) -> (any
 	req.shell = Some("true".into());
 	let (etx, mut erx) = mpsc::channel(256);
 	let r = origin
-		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
 		.await;
 	let evs: Vec<JobEvent> = std::iter::from_fn(|| erx.try_recv().ok()).collect();
 	let job = evs
@@ -1318,6 +1340,57 @@ async fn wakes_an_offline_node() {
 	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
 }
 
+/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion.
+#[cfg(unix)]
+struct Unblock(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unblock {
+	fn drop(&mut self) {
+		unblock(self.0.clone());
+	}
+}
+
+/// Open FIFO `p` for writing and close it. With no reader the open never returns, so it waits 5 s in a thread of
+/// its own; the FIFO must outlive that wait.
+#[cfg(unix)]
+fn unblock(p: PathBuf) {
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(p).is_ok()));
+	let _ = rx.recv_timeout(Duration::from_secs(5));
+}
+
+/// A cancel ends a job still placing, and the job shows as cancelled at once (the deploy of 2026-12-05 kept one
+/// `placing`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_cancelled_while_placing_ends_and_shows_cancelled() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	// The manifest build reads the hash cache first: a FIFO with no writer holds it there.
+	let fifo = Paths::from_home(&n.home.path().join("alpha")).hash_cache();
+	fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+	assert!(
+		std::process::Command::new("mkfifo")
+			.arg(&fifo)
+			.status()
+			.unwrap()
+			.success()
+	);
+	let _unblock = Unblock(fifo);
+	let (h, _rx) = n.start(n.req("true"));
+	eventually("the job to be listed", || n.origin.running().len() == 1).await;
+	let s = n.origin.running().remove(0);
+	assert_eq!(s.state, "placing");
+	assert!(n.origin.cancel(s.job.parse().unwrap()));
+	assert_eq!(n.origin.running()[0].state, "cancelled");
+	let r = tokio::time::timeout(Duration::from_secs(5), h)
+		.await
+		.expect("the cancel ended the job")
+		.unwrap();
+	assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+	assert!(n.origin.running().is_empty());
+}
+
 #[test]
 fn no_new_job_while_short_of_memory_or_busy() {
 	use crate::executor::room;
@@ -1417,4 +1490,488 @@ async fn an_executor_sends_nothing_back_unasked() {
 	assert!(skipped(&evs).is_empty(), "{evs:?}");
 	assert!(!evs.iter().any(|e| matches!(e, JobEvent::Artefact { .. })), "{evs:?}");
 	assert!(!dl.join("out.bin").exists());
+}
+
+/// An executor that asks for a file again, in the same `Need` or a later one, gets it at most once and the job stops
+/// (A5 of the agent-surface review): a repeated `Need` cannot make this node upload without end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_up_at_most_once_per_attempt() {
+	for needs in [vec![vec!["big.bin"; 200]], vec![vec!["big.bin"], vec!["big.bin"]]] {
+		let home = tempfile::tempdir().unwrap();
+		let root = home.path().join("project");
+		write(&root, "big.bin", &"x".repeat(100_000));
+		let (tx, mut rx) = mpsc::channel(64);
+		let origin = Arc::new(Origin::new(
+			Arc::new(cfg("alpha", 0)),
+			Paths::from_home(&home.path().join("a")),
+			tx,
+			Arc::new(|_| true),
+		));
+		let o2 = origin.clone();
+		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let s2 = sent.clone();
+		let rounds = needs.len();
+		tokio::spawn(async move {
+			let mut seq = 0u32;
+			let mut say = |job: JobId, msg: JobMsg| {
+				o2.deliver("beta", JobFrame { job, seq, msg });
+				seq += 1;
+			};
+			let mut needs = needs.into_iter();
+			while let Some((_, f)) = rx.recv().await {
+				match f.msg {
+					JobMsg::Submit(_) => {
+						say(f.job, JobMsg::Accepted { cached_files: 0 });
+						let paths = needs.next().unwrap().into_iter().map(String::from).collect();
+						say(f.job, JobMsg::Need { paths });
+					}
+					JobMsg::Blob { last: true, .. } => {
+						s2.fetch_add(1, Ordering::Relaxed);
+					}
+					JobMsg::InputsDone => match needs.next() {
+						Some(p) => say(
+							f.job,
+							JobMsg::Need {
+								paths: p.into_iter().map(String::from).collect(),
+							},
+						),
+						None => say(f.job, JobMsg::Done),
+					},
+					_ => {}
+				}
+			}
+		});
+		let req = RunRequest {
+			root: root.to_string_lossy().into(),
+			shell: Some("true".into()),
+			..Default::default()
+		};
+		let (etx, _erx) = mpsc::channel(1024);
+		let r = tokio::time::timeout(
+			Duration::from_secs(10),
+			origin.run(
+				JobId::random(),
+				req,
+				vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+				etx,
+			),
+		)
+		.await
+		.expect("the job ended");
+		let e = format!("{:#}", r.unwrap_err());
+		assert!(e.contains("asked for big.bin twice"), "{e}");
+		assert_eq!(
+			sent.load(Ordering::Relaxed),
+			rounds - 1,
+			"uploads for {rounds} Need frames"
+		);
+	}
+}
+
+#[cfg(unix)]
+fn set_mode(root: &Path, rel: &str, mode: u32) {
+	fs::set_permissions(
+		root.join(rel),
+		<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode),
+	)
+	.unwrap();
+}
+
+#[cfg(unix)]
+fn mode_of(root: &Path, rel: &str) -> u32 {
+	std::os::unix::fs::PermissionsExt::mode(&fs::metadata(root.join(rel)).unwrap().permissions()) & 0o777
+}
+
+/// An executor cannot choose who else may change a returned file (A10 of the agent-surface review): a replaced file
+/// keeps its read and write bits, a new one gets no group or other write.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn returned_files_keep_the_local_modes_and_new_ones_get_no_group_write() {
+	let tmp = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(tmp.path(), |_| {
+		let files = [(".bashrc", 0o777), ("private.txt", 0o777), ("new.bin", 0o777)];
+		let mut msgs = vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Artefacts {
+				files: files
+					.iter()
+					.map(|(p, m)| FileEntry {
+						mode: *m,
+						..file(p, b"from beta")
+					})
+					.collect(),
+			},
+		];
+		for (p, _) in files {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"from beta".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	write(&root, ".bashrc", "# mine\n");
+	write(&root, "private.txt", "mine");
+	set_mode(&root, ".bashrc", 0o644);
+	set_mode(&root, "private.txt", 0o600);
+	let req = RunRequest {
+		outputs: vec![".bashrc".into(), "new.bin".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert!(skipped(&evs).is_empty(), "{evs:?}");
+	assert_eq!(read(&root, "private.txt"), "from beta");
+	assert_eq!(mode_of(&root, ".bashrc"), 0o755, "asked: exec as sent, write as it was");
+	assert_eq!(mode_of(&root, "private.txt"), 0o600, "unasked: as it was");
+	assert_eq!(mode_of(&root, "new.bin"), 0o755, "new: no group or other write");
+}
+
+/// Kept results follow the same mode rule, and no returned name holds a control character on any OS (A6, A10).
+#[cfg(unix)]
+#[test]
+fn kept_files_keep_the_local_modes_and_names_without_control_characters() {
+	let tmp = tempfile::tempdir().unwrap();
+	let root = tmp.path();
+	write(root, "private.txt", "mine");
+	write(root, "shared.txt", "mine");
+	set_mode(root, "private.txt", 0o600);
+	set_mode(root, "shared.txt", 0o644);
+	let rules = KeptRules {
+		outputs: vec!["private.txt".into(), "*.bin".into(), "a*".into()],
+		return_changed: true,
+		no_inputs: false,
+	};
+	let globs = rules.globs().unwrap();
+	let wide = |p: &str| FileEntry {
+		mode: 0o777,
+		..file(p, b"x")
+	};
+	let mode = |p: &str| rules.check(&globs, root, &wide(p), true).map(|e| e.mode);
+	assert_eq!(mode("private.txt"), Ok(0o700), "asked: exec only where reading is");
+	assert_eq!(mode("shared.txt"), Ok(0o644), "unasked: as it was");
+	assert_eq!(mode("new.bin"), Ok(0o755));
+	let err = mode("a\x1b]0;x\x07.txt").unwrap_err();
+	assert!(err.contains("control characters"), "{err}");
+}
+
+/// A name with control characters never lands, even when `outputs` asked for everything (A6).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_name_with_control_characters_is_refused() {
+	let tmp = tempfile::tempdir().unwrap();
+	let bad = "a\x1b]0;x\x07\nb.txt";
+	let (origin, root) = scripted(tmp.path(), move |_| {
+		let mut msgs = vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Artefacts {
+				files: vec![file(bad, b"x"), file("fine.txt", b"x")],
+			},
+		];
+		for p in [bad, "fine.txt"] {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"x".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	let req = RunRequest {
+		outputs: vec!["*".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert_eq!(skipped(&evs), [bad], "{evs:?}");
+	assert!(!root.join(bad).exists());
+	assert_eq!(read(&root, "fine.txt"), "x");
+}
+
+/// What an executor or holder sends back is bounded by `jobs.max_download_mb` and `files.max_files` (A4 of the
+/// agent-surface review): files past either are skipped, and kept results over either are not recorded.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn results_past_the_download_caps_are_skipped_and_not_recorded() {
+	let tmp = tempfile::tempdir().unwrap();
+	let mut c = cfg("alpha", 0);
+	c.jobs.max_download_mb = 1;
+	c.files.max_files = 3;
+	let (origin, root) = scripted_with(&tmp.path().join("direct"), c.clone(), |_| {
+		let big = FileEntry {
+			size: (1 << 20) + 1,
+			..file("big.bin", b"")
+		};
+		let mut files = vec![big];
+		let mut msgs = vec![JobMsg::Accepted { cached_files: 0 }];
+		for p in ["a", "b", "c", "d"] {
+			files.push(file(p, b"x"));
+		}
+		msgs.push(JobMsg::Artefacts { files });
+		for p in ["a", "b", "c", "d"] {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"x".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	let req = RunRequest {
+		outputs: vec!["*".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	let why: Vec<(String, String)> = evs
+		.iter()
+		.filter_map(|e| match e {
+			JobEvent::Skipped { path, reason } => Some((path.clone(), reason.clone())),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(why.len(), 2, "{why:?}");
+	assert!(
+		why[0].0 == "big.bin" && why[0].1.contains("jobs.max_download_mb (1 MB)"),
+		"{why:?}"
+	);
+	assert!(why[1].0 == "d" && why[1].1.contains("files.max_files (3)"), "{why:?}");
+	assert!(["a", "b", "c"].iter().all(|p| root.join(p).exists()) && !root.join("d").exists());
+
+	for (what, size, files) in [("bytes", u64::MAX, 1), ("entries", 1, 4)] {
+		let id = sc_proto::MsgId::random().to_string();
+		let (origin, root) = scripted_with(&tmp.path().join(what), c.clone(), move |_| {
+			vec![
+				JobMsg::Accepted { cached_files: 0 },
+				JobMsg::Kept {
+					entry: StashEntry {
+						id: id.clone(),
+						size,
+						files,
+						..Default::default()
+					},
+				},
+				JobMsg::Done,
+			]
+		});
+		let req = RunRequest {
+			keep_remote: true,
+			return_changed: true,
+			..Default::default()
+		};
+		let (r, _, job) = run_scripted(&origin, &root, req).await;
+		let err = format!("{:#}", r.expect_err(what));
+		assert!(
+			err.contains("more than") && err.contains("nothing was recorded"),
+			"{what}: {err}"
+		);
+		assert!(origin.take_kept(job).is_none(), "{what}");
+	}
+}
+
+fn blob(n: usize, size: usize) -> JobMsg {
+	JobMsg::Blob {
+		path: format!("junk/{n}"),
+		offset: 0,
+		data: vec![0; size],
+		last: true,
+	}
+}
+
+fn deliver(e: &Executor, job: JobId, seq: u32, msg: JobMsg) {
+	e.deliver("alpha", JobFrame { job, seq, msg });
+}
+
+/// A running job takes no frames but `Cancel` (A3 of the agent-surface review): an origin that floods one after its
+/// inputs are in has them dropped, and the job runs on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_job_drops_the_frames_it_did_not_ask_for() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(JobSpec {
+			shell: Some("sleep 30".into()),
+			..spec(vec![])
+		}),
+	);
+	while !e.running().iter().any(|j| j.state == "running") {
+		assert!(!matches!(
+			answer(&mut rx).await,
+			JobMsg::Error { .. } | JobMsg::Rejected { .. }
+		));
+	}
+	for n in 0..10_000 {
+		deliver(&e, job, n as u32 + 1, blob(n, 64));
+	}
+	assert_eq!(e.running().len(), 1, "the job runs on");
+	assert_eq!(e.queued(job), Some(0), "nothing held for it");
+	assert!(e.cancel(job));
+	loop {
+		if let JobMsg::Error { reason } = answer(&mut rx).await {
+			assert_eq!(reason, "cancelled");
+			break;
+		}
+	}
+}
+
+/// While it reads frames, a job holds at most `run::FRAME_BYTES` of them: more stops it (A3).
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_job_flooded_while_it_reads_frames_is_stopped() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(JobSpec {
+			manifest_parts: 2,
+			..spec(vec![])
+		}),
+	);
+	// One thread: the job's task cannot read any of these before they are all delivered.
+	let chunk = sc_proto::BLOB_CHUNK;
+	for n in 0..=crate::run::FRAME_BYTES / chunk {
+		deliver(&e, job, n as u32 + 1, blob(n, chunk));
+	}
+	assert!(e.queued(job).unwrap() <= crate::run::FRAME_BYTES);
+	loop {
+		match answer(&mut rx).await {
+			JobMsg::Error { reason } => {
+				assert!(reason.contains("alpha sent more than this node holds"), "{reason}");
+				break;
+			}
+			m => assert!(!matches!(m, JobMsg::Done | JobMsg::Rejected { .. }), "{m:?}"),
+		}
+	}
+}
+
+/// An origin holds at most `run::FRAME_BYTES` of frames for a job whose events nobody reads, then stops it (A3).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_stops_a_job_whose_frames_pile_up() {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (tx, mut rx) = mpsc::channel(64);
+	let origin = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.path().join("a")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let (o2, (cancelled, mut seen)) = (origin.clone(), mpsc::channel(1));
+	tokio::spawn(async move {
+		while let Some((_, f)) = rx.recv().await {
+			match f.msg {
+				JobMsg::Submit(_) => {
+					let say = |seq: u32, msg| o2.deliver("beta", JobFrame { job: f.job, seq, msg });
+					say(0, JobMsg::Accepted { cached_files: 0 });
+					// Four times the bound, made one frame at a time.
+					for seq in 1..=4 * crate::run::FRAME_BYTES / crate::run::OUTPUT_CHUNK {
+						let data = vec![b'x'; crate::run::OUTPUT_CHUNK];
+						say(
+							seq as u32,
+							JobMsg::Output {
+								stream: Stream::Stdout,
+								data,
+							},
+						);
+					}
+				}
+				JobMsg::Cancel => {
+					let _ = cancelled.send(()).await;
+				}
+				_ => {}
+			}
+		}
+	});
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		shell: Some("true".into()),
+		..Default::default()
+	};
+	// Kept, never read: a reader that stopped reading.
+	let (etx, mut erx) = mpsc::channel(4);
+	let o3 = origin.clone();
+	let run = tokio::spawn(async move {
+		o3.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
+		.await
+	});
+	tokio::time::timeout(Duration::from_secs(10), seen.recv())
+		.await
+		.expect("the origin stopped the job");
+	let mut evs = Vec::new();
+	while let Some(e) = erx.recv().await {
+		evs.push(e);
+	}
+	let r = run.await.unwrap();
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(err.contains("beta sent more than this node holds"), "{err}");
+	assert!(evs.iter().any(|e| matches!(e, JobEvent::Failed { .. })), "{evs:?}");
+}
+
+/// Kills `pid` when dropped, so a failed assertion leaves no `sleep 300` behind.
+#[cfg(target_os = "linux")]
+struct Reap(u32);
+
+#[cfg(target_os = "linux")]
+impl Drop for Reap {
+	fn drop(&mut self) {
+		let _ = std::process::Command::new("kill")
+			.args(["-9", &self.0.to_string()])
+			.status();
+	}
+}
+
+/// A cancel ends what left the job's process group (the deploy of 2026-12-05 left test daemons behind): a
+/// child in a session of its own, found by the job's mark, and one with a cleared environment in a group of its
+/// own, found by the job's session.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_what_left_the_process_group() {
+	let path = std::env::var("PATH").unwrap();
+	let tool = |p: &str| sc_config::os::which(p, &path).map(|p| p.display().to_string());
+	let (Some(_), Some(timeout), Some(sleep)) = (tool("setsid"), tool("timeout"), tool("sleep")) else {
+		eprintln!("skipped: needs setsid and timeout");
+		return;
+	};
+	let escapes = [
+		"setsid sleep 300".to_string(),
+		// GNU timeout puts itself in a group of its own; `env -i` drops the mark.
+		format!("env -i {timeout} 300 {sleep} 300"),
+	];
+	for escape in escapes {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		let (h, mut rx) = n.start(n.req(&format!("( {escape} </dev/null >/dev/null 2>&1 & echo $! ); sleep 300")));
+		let (job, pid) = job_and_pid(&mut rx).await;
+		let _reap = Reap(pid);
+		eventually("the escape to start", || alive(pid)).await;
+		assert!(n.origin.cancel(job));
+		let err = h.await.unwrap().unwrap_err();
+		assert!(err.to_string().contains("cancelled"), "{err}");
+		eventually(&format!("{escape} to die"), || !alive(pid)).await;
+	}
 }

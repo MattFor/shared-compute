@@ -2,7 +2,7 @@
 
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
-use crate::run::{self, Job, Kill, KillTx, Launch, Sink, Stop, set_kill, to_event};
+use crate::run::{self, FrameQ, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, set_kill, to_event};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
@@ -48,7 +48,7 @@ struct Shared {
 
 struct Entry {
 	executor: String,
-	frames: Option<mpsc::UnboundedSender<JobMsg>>,
+	frames: Option<FrameQ>,
 	kill: KillTx,
 	summary: JobSummary,
 }
@@ -109,9 +109,15 @@ impl Origin {
 	/// Run a job to the end: build the manifest, place it (`nodes` from the mesh, including this node), submit,
 	/// answer `Need`s, stream `JobEvent`s into `events`, write artefacts under the root. On `Rejected` it tries
 	/// the next candidate. Returns after `Done`, a failure, or cancellation; a failure is also sent as
-	/// `JobEvent::Failed`. The job id is the one in `JobEvent::Placed`.
-	pub async fn run(&self, req: RunRequest, nodes: Vec<NodeStatus>, events: mpsc::Sender<JobEvent>) -> Result<()> {
-		let job = JobId::random();
+	/// `JobEvent::Failed`. `job` is a fresh id (`JobId::random()`), so the caller can cancel or record the job
+	/// before it is placed.
+	pub async fn run(
+		&self,
+		job: JobId,
+		req: RunRequest,
+		nodes: Vec<NodeStatus>,
+		events: mpsc::Sender<JobEvent>,
+	) -> Result<()> {
 		let kill: KillTx = Arc::new(watch::channel(None).0);
 		let summary = JobSummary {
 			job: job.to_string(),
@@ -153,9 +159,12 @@ impl Origin {
 			Some(Entry {
 				executor: x,
 				frames: Some(f),
+				kill,
 				..
 			}) if x == executor => {
-				let _ = f.send(frame.msg);
+				if !f.push(frame.msg) {
+					set_kill(kill, Kill::Overflow);
+				}
 			}
 			_ => tracing::debug!("dropping a frame for job {:?} from {executor}", frame.job),
 		}
@@ -176,6 +185,12 @@ impl Origin {
 			.values()
 			.map(|e| JobSummary {
 				ms: now.saturating_sub(e.summary.started_ms),
+				// Cancelled from the moment it is asked: placing and syncing take a while to notice.
+				state: if matches!(*e.kill.borrow(), Some(Kill::Cancel)) {
+					"cancelled".into()
+				} else {
+					e.summary.state.clone()
+				},
 				..e.summary.clone()
 			})
 			.collect()
@@ -263,6 +278,11 @@ impl Shared {
 		events: &mpsc::Sender<JobEvent>,
 	) -> Result<()> {
 		let me = self.cfg.name.clone();
+		let mut kill = self.kill_rx(job)?;
+		// A cancel ends a job still placing: a big manifest takes a while to build.
+		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes))
+			.await
+			.map_err(|_| anyhow!("cancelled"))??;
 		let Plan {
 			root,
 			cwd_abs,
@@ -271,7 +291,7 @@ impl Shared {
 			total,
 			ws,
 			mut cands,
-		} = self.prepare(req, &nodes).await?;
+		} = plan;
 		let synced = lock(&self.synced).clone();
 		let cached = |n: &str| synced.contains(&(n.to_string(), ws.clone()));
 		if !cands.iter().any(|c| c.eligible) {
@@ -479,7 +499,7 @@ impl Shared {
 
 	/// One executor's part of the job, from `Submit` to `Done`.
 	async fn attempt(&self, ctx: &Ctx<'_>, node: &str, spec: &JobSpec) -> Result<Outcome> {
-		let (ftx, mut frx) = mpsc::unbounded_channel();
+		let (ftx, mut frx) = run::frame_queue();
 		self.update(ctx.job, |e| {
 			e.executor = node.into();
 			e.frames = Some(ftx);
@@ -501,175 +521,226 @@ impl Shared {
 		let rules = KeptRules::of(spec);
 		let mut hashes: Option<HashCache> = None;
 		let mut inc = Incoming::default();
+		let mut sent: HashSet<String> = HashSet::new();
+		// Bytes and entries taken back so far.
+		let mut back = (0u64, 0u64);
 		let mut accepted = false;
 		let grace = Duration::from_secs(self.cfg.jobs.orphan_grace_s);
 		let mut last_seen = Instant::now();
 		let mut tick = tokio::time::interval(POLL);
-		let ev = |e: JobEvent| ctx.events.send(e);
-		loop {
-			let msg = tokio::select! {
-				m = frx.recv() => m.context("the job's frames stopped")?,
-				_ = tick.tick() => {
-					if (self.reachable)(node) {
-						last_seen = Instant::now();
-					} else if last_seen.elapsed() >= grace {
-						bail!("lost {node} for {} s", grace.as_secs())
-					}
-					continue;
-				}
-				_ = run::killed(&mut kill) => {
-					sink.send(JobMsg::Cancel).await;
-					bail!("cancelled")
-				}
-			};
-			match msg {
-				JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(said(&reason))),
-				JobMsg::Accepted { .. } => {
-					accepted = true;
-					self.update(ctx.job, |e| e.summary.state = "syncing".into());
-				}
-				JobMsg::Queued { ahead } => {
-					tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
-					self.update(ctx.job, |e| e.summary.state = "queued".into());
-					let _ = ev(JobEvent::Queued { ahead }).await;
-				}
-				JobMsg::Need { paths } => {
-					let files: Vec<&FileEntry> = paths
-						.iter()
-						.filter_map(|p| by_path.get(p.as_str()).copied())
-						.filter(|e| e.link.is_none())
-						.collect();
-					let _ = ev(JobEvent::Syncing {
-						files: files.len() as u64,
-						bytes: files.iter().map(|e| e.size).sum(),
-					})
-					.await;
-					for e in files {
-						if let Err(err) = run::send_file(&mut sink, &ctx.root, &e.path, e.size).await {
-							sink.send(JobMsg::Cancel).await;
-							bail!("sending {}: {err}", e.path)
+		let events = ctx.events;
+		// Any kill, seen here or while an event waits for a slow reader, ends the loop and is handled after it.
+		let r = async {
+			loop {
+				let msg = tokio::select! {
+					m = frx.recv() => m.context("the job's frames stopped")?,
+					_ = tick.tick() => {
+						if (self.reachable)(node) {
+							last_seen = Instant::now();
+						} else if last_seen.elapsed() >= grace {
+							bail!("lost {node} for {} s", grace.as_secs())
 						}
-					}
-					sink.send(JobMsg::InputsDone).await;
-				}
-				m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
-					match &m {
-						JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
-						JobMsg::Exited { code, .. } => {
-							let code = *code;
-							self.update(ctx.job, |e| {
-								e.summary.code = code;
-								e.summary.state = "exited".into();
-							});
-						}
-						_ => {}
-					}
-					if let Some(e) = to_event(node, m) {
-						let _ = ev(e).await;
-					}
-				}
-				JobMsg::Artefacts { files } => {
-					for mut e in files {
-						let path = e.path.clone();
-						let was = by_path.get(path.as_str()).copied();
-						let verdict = if spec.keep_remote {
-							Err("this job keeps its results there (--keep-remote)".into())
-						} else {
-							artefact_ok(&e, &rules, &globs, was)
-						};
-						match verdict {
-							Err(why) => {
-								let _ = ev(JobEvent::Skipped { path, reason: why }).await;
-							}
-							Ok(asked) => match &e.link {
-								Some(t) => {
-									let cache = hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
-									let r = if changed_locally(&target, was, cache) {
-										Err(anyhow!("changed here during the job"))
-									} else {
-										write_link(&target, &e.path, t)
-									};
-									let _ = ev(match r {
-										Ok(()) => JobEvent::Artefact { path, size: 0 },
-										Err(err) => JobEvent::Skipped {
-											path,
-											reason: format!("{err:#}"),
-										},
-									})
-									.await;
-								}
-								None => {
-									// Exec bits only where the manifest had them, unless `outputs` asked for it.
-									if !asked {
-										e.mode &= !0o111 | was.map_or(0, |w| w.mode & 0o111);
-									}
-									inc.expect(e)
-								}
-							},
-						}
-					}
-				}
-				JobMsg::Blob {
-					path,
-					offset,
-					data,
-					last,
-				} => {
-					if !inc.expects(&path) {
-						tracing::debug!("ignoring data for {path:?} from {node}: not announced or refused");
 						continue;
 					}
-					let arrived = match inc.blob(&target, &path, offset, &data, last) {
-						Ok(a) => a,
-						Err(err) => {
-							let _ = ev(JobEvent::Skipped {
-								path,
-								reason: format!("{err:#}"),
-							})
-							.await;
+					_ = run::killed(&mut kill) => bail!("killed"),
+				};
+				match msg {
+					JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(said(&reason))),
+					JobMsg::Accepted { .. } => {
+						accepted = true;
+						self.update(ctx.job, |e| e.summary.state = "syncing".into());
+					}
+					JobMsg::Queued { ahead } => {
+						tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
+						self.update(ctx.job, |e| e.summary.state = "queued".into());
+						pass(events, &mut kill, JobEvent::Queued { ahead }).await?;
+					}
+					JobMsg::Need { paths } => {
+						// Each file goes once per attempt: a repeat would make this node upload without end.
+						if let Some(p) = paths.iter().find(|p| !sent.insert(p.to_string())) {
+							sink.send(JobMsg::Cancel).await;
+							bail!("{node} asked for {} twice: job stopped", p.escape_debug())
+						}
+						let files: Vec<&FileEntry> = paths
+							.iter()
+							.filter_map(|p| by_path.get(p.as_str()).copied())
+							.filter(|e| e.link.is_none())
+							.collect();
+						pass(
+							events,
+							&mut kill,
+							JobEvent::Syncing {
+								files: files.len() as u64,
+								bytes: files.iter().map(|e| e.size).sum(),
+							},
+						)
+						.await?;
+						for e in files {
+							if let Err(err) = run::send_file(&mut sink, &ctx.root, &e.path, e.size).await {
+								sink.send(JobMsg::Cancel).await;
+								bail!("sending {}: {err}", e.path)
+							}
+						}
+						sink.send(JobMsg::InputsDone).await;
+					}
+					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
+						match &m {
+							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
+							JobMsg::Exited { code, .. } => {
+								let code = *code;
+								self.update(ctx.job, |e| {
+									e.summary.code = code;
+									e.summary.state = "exited".into();
+								});
+							}
+							_ => {}
+						}
+						if let Some(e) = to_event(node, m) {
+							pass(events, &mut kill, e).await?;
+						}
+					}
+					JobMsg::Artefacts { files } => {
+						for mut e in files {
+							let path = e.path.clone();
+							let was = by_path.get(path.as_str()).copied();
+							let verdict = if spec.keep_remote {
+								Err("this job keeps its results there (--keep-remote)".into())
+							} else {
+								artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
+									let next = (back.0.saturating_add(e.size), back.1 + 1);
+									within(&self.cfg, next.0, next.1)?;
+									back = next;
+									Ok(asked)
+								})
+							};
+							match verdict {
+								Err(why) => {
+									pass(events, &mut kill, JobEvent::Skipped { path, reason: why }).await?;
+								}
+								Ok(asked) => match &e.link {
+									Some(t) => {
+										let cache =
+											hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
+										let r = if changed_locally(&target, was, cache) {
+											Err(anyhow!("changed here during the job"))
+										} else {
+											write_link(&target, &e.path, t)
+										};
+										pass(
+											events,
+											&mut kill,
+											match r {
+												Ok(()) => JobEvent::Artefact { path, size: 0 },
+												Err(err) => JobEvent::Skipped {
+													path,
+													reason: format!("{err:#}"),
+												},
+											},
+										)
+										.await?;
+									}
+									None => {
+										// Exec bits only where the manifest had them, unless `outputs` asked for it.
+										let here = local_at(&target, &e.path).ok().flatten();
+										e.mode =
+											mode_here(e.mode, here.as_ref(), asked, was.map_or(0, |w| w.mode & 0o111));
+										inc.expect(e)
+									}
+								},
+							}
+						}
+					}
+					JobMsg::Blob {
+						path,
+						offset,
+						data,
+						last,
+					} => {
+						if !inc.expects(&path) {
+							tracing::debug!("ignoring data for {path:?} from {node}: not announced or refused");
 							continue;
 						}
-					};
-					let Some(a) = arrived else { continue };
-					let cache = hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
-					let size = a.entry.size;
-					let event = if changed_locally(&target, by_path.get(path.as_str()).copied(), cache) {
-						JobEvent::Skipped {
-							path,
-							reason: "changed here during the job".into(),
-						}
-					} else {
-						match a.place() {
-							Ok(()) => JobEvent::Artefact { path, size },
-							Err(err) => JobEvent::Skipped {
+						let arrived = match inc.blob(&target, &path, offset, &data, last) {
+							Ok(a) => a,
+							Err(err) => {
+								pass(
+									events,
+									&mut kill,
+									JobEvent::Skipped {
+										path,
+										reason: format!("{err:#}"),
+									},
+								)
+								.await?;
+								continue;
+							}
+						};
+						let Some(a) = arrived else { continue };
+						let cache = hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
+						let size = a.entry.size;
+						let event = if changed_locally(&target, by_path.get(path.as_str()).copied(), cache) {
+							JobEvent::Skipped {
 								path,
-								reason: format!("{err:#}"),
-							},
+								reason: "changed here during the job".into(),
+							}
+						} else {
+							match a.place() {
+								Ok(()) => JobEvent::Artefact { path, size },
+								Err(err) => JobEvent::Skipped {
+									path,
+									reason: format!("{err:#}"),
+								},
+							}
+						};
+						pass(events, &mut kill, event).await?;
+					}
+					JobMsg::Kept { entry } => {
+						if !spec.keep_remote {
+							bail!(
+								"{node} kept the results there, but this job did not ask for --keep-remote: nothing was recorded"
+							)
 						}
-					};
-					let _ = ev(event).await;
-				}
-				JobMsg::Kept { entry } => {
-					if !spec.keep_remote {
-						bail!(
-							"{node} kept the results there, but this job did not ask for --keep-remote: nothing was recorded"
-						)
+						let mut kept = lock(&self.kept);
+						if kept.remove(&ctx.job).is_some() {
+							bail!("{node} kept the results twice: nothing was recorded")
+						}
+						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
 					}
-					let mut kept = lock(&self.kept);
-					if kept.remove(&ctx.job).is_some() {
-						bail!("{node} kept the results twice: nothing was recorded")
+					JobMsg::Done => {
+						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
+						return Ok(Outcome::Done);
 					}
-					kept.insert(ctx.job, (kept_entry(node, entry, &target)?, rules.clone()));
+					JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
+					other => tracing::debug!("ignoring {other:?} from {node}"),
 				}
-				JobMsg::Done => {
-					lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
-					return Ok(Outcome::Done);
-				}
-				JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
-				other => tracing::debug!("ignoring {other:?} from {node}"),
 			}
 		}
+		.await;
+		let k = *kill.borrow();
+		match (r, k) {
+			(Err(_), Some(k)) => {
+				sink.send(JobMsg::Cancel).await;
+				match k {
+					Kill::Overflow => bail!(
+						"job stopped: {node} sent more than this node holds for one job ({} MiB waiting); it sent too \
+						 fast, or nothing read this job's events",
+						run::FRAME_BYTES >> 20
+					),
+					_ => bail!("cancelled"),
+				}
+			}
+			(r, _) => r,
+		}
 	}
+}
+
+/// Pass `e` on to the job's reader, waiting for a slow one only until the job is killed. A reader that has gone
+/// is no error.
+async fn pass(events: &mpsc::Sender<JobEvent>, kill: &mut KillRx, e: JobEvent) -> Result<()> {
+	run::or_kill(kill, events.send(e))
+		.await
+		.map(drop)
+		.map_err(|k| anyhow!("killed: {k:?}"))
 }
 
 fn no_node(cands: &[Candidate]) -> anyhow::Error {
@@ -697,11 +768,30 @@ fn artefact_ok(
 	globs: &globset::GlobSet,
 	was: Option<&FileEntry>,
 ) -> Result<bool, String> {
+	safe_path(e)?;
+	returned(&e.path, e.link.is_some(), globs.is_match(&e.path), was.is_some(), rules)
+}
+
+/// A path (and link target) that stays inside the folder, with no control characters in its name on any OS.
+fn safe_path(e: &FileEntry) -> Result<(), String> {
 	fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
+	if e.path.chars().any(char::is_control) {
+		return Err("a name with control characters".into());
+	}
 	if let Some(t) = &e.link {
 		fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
 	}
-	returned(&e.path, e.link.is_some(), globs.is_match(&e.path), was.is_some(), rules)
+	Ok(())
+}
+
+/// The mode a returned file gets here: the read and write bits of the local file it replaces (an executor or
+/// holder never widens who may change it), else the sent ones without group or other write. Exec bits as sent,
+/// only where reading is allowed, and only those in `exec` unless `outputs` asked for the file.
+fn mode_here(sent: u32, here: Option<&fs::Metadata>, asked: bool, exec: u32) -> u32 {
+	let rw = here
+		.filter(|m| m.is_file())
+		.map_or(sent & 0o644, |m| os::mode_of(m) & 0o666);
+	rw | sent & 0o111 & (rw >> 2) & if asked { 0o111 } else { exec }
 }
 
 /// The artefact rules (DESIGN.md, Artefacts) for a checked path: `asked` when an `outputs` glob matches it, `known`
@@ -773,10 +863,7 @@ impl KeptRules {
 		if e.path.ends_with('/') {
 			return Err("a folder never comes back on its own".into());
 		}
-		fsx::check_rel(&e.path).map_err(|e| e.to_string())?;
-		if let Some(t) = &e.link {
-			fsx::check_link(&e.path, t).map_err(|e| e.to_string())?;
-		}
+		safe_path(e)?;
 		let here = local_at(root, &e.path)?;
 		let matched = globs.is_match(&e.path);
 		let asked = if own {
@@ -787,12 +874,13 @@ impl KeptRules {
 		} else {
 			matched
 		};
+		let exec = here
+			.as_ref()
+			.filter(|m| m.is_file() && !(own && self.no_inputs))
+			.map_or(0, |m| os::mode_of(m) & 0o111);
 		let mut e = e.clone();
-		if !asked {
-			let keep = here
-				.filter(|m| m.is_file() && !(own && self.no_inputs))
-				.map_or(0, |m| os::mode_of(&m) & 0o111);
-			e.mode &= !0o111 | keep;
+		if e.link.is_none() {
+			e.mode = mode_here(e.mode, here.as_ref(), asked, exec);
 		}
 		Ok(e)
 	}
@@ -816,6 +904,23 @@ fn local_at(root: &Path, rel: &str) -> Result<Option<fs::Metadata>, String> {
 	Ok(fs::symlink_metadata(p.join(last)).ok())
 }
 
+/// Refuses `bytes` and `files` past `jobs.max_download_mb` and `files.max_files` for one job's results.
+fn within(cfg: &Config, bytes: u64, files: u64) -> Result<(), String> {
+	if bytes > cfg.jobs.max_download_mb.saturating_mul(1 << 20) {
+		return Err(format!(
+			"more than jobs.max_download_mb ({} MB) for one job",
+			cfg.jobs.max_download_mb
+		));
+	}
+	if files > cfg.files.max_files {
+		return Err(format!(
+			"more than files.max_files ({}) for one job",
+			cfg.files.max_files
+		));
+	}
+	Ok(())
+}
+
 /// An executor's reason as it may be shown here: no control characters (no terminal escapes), at most 500.
 fn said(reason: &str) -> String {
 	reason.chars().filter(|c| !c.is_control()).take(500).collect()
@@ -823,11 +928,14 @@ fn said(reason: &str) -> String {
 
 /// The record of a job's kept results, from the executor's `Kept` answer. Only the item's id and its size come from
 /// the executor: the holder is the executor itself, the folder is the job's own, and the name is cleaned.
-fn kept_entry(node: &str, claim: StashEntry, folder: &Path) -> Result<StashEntry> {
+fn kept_entry(node: &str, claim: StashEntry, folder: &Path, cfg: &Config) -> Result<StashEntry> {
 	let id: MsgId = claim
 		.id
 		.parse()
 		.map_err(|_| anyhow!("{node} kept the results under a bad item id: nothing was recorded"))?;
+	// `stash get` takes at most what is recorded here, so the claim is bounded before it is.
+	within(cfg, claim.size, claim.files)
+		.map_err(|why| anyhow!("{node} kept {why}: nothing was recorded (that limit set on this node)"))?;
 	let name: String = claim.name.chars().filter(|c| !c.is_control()).take(100).collect();
 	Ok(StashEntry {
 		id: id.to_string(),

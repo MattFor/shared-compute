@@ -159,8 +159,9 @@ for groups never widens the request to the whole mesh. No tool changes a group.
 with its id, and `job_result` (with `wait_s` up to 300) returns the outcome later. Without it, the call waits for the
 end, and sends progress notifications when the client asked for them (a `progressToken`). Either way the server
 follows the job to its end, so `job_result` also has the outcome of a call whose client stopped waiting. It keeps
-the last 32 jobs, with the last 256 KB of output each. A job lives as long as the server: when the agent closes it,
-the daemon stops the job.
+32 jobs, forgetting the oldest finished one first, and refuses a new job while all 32 still run. For each it keeps
+at least the last 256 KB of output and names at most 100 files of each kind. A job lives as long as the server:
+when the agent closes it, the daemon stops the job.
 
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message

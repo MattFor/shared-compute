@@ -169,10 +169,12 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - Files a job brings back can change files the origin already had, never add code that runs there: unless a file
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
-  manifest copy lacked. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and
-  on a Windows origin none whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the
-  like), since `cmd` runs those from the current folder before `PATH`. Without `return_changed` too
-  (`run --no-inputs --no-return`, `agent`, MCP `run_agent`) it brings back nothing. An agent job's folder on the
+  manifest copy lacked. The executor cannot choose who else may change a file: a replaced file keeps its read and
+  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs
+  job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none whose
+  extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those from
+  the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
+  `run_agent`) it brings back nothing. An agent job's folder on the
   origin is a fresh private folder under the cache, removed when the job ends, never the home folder.
 - Results kept on the executor (`--keep-remote`) pass the same rules when `stash get` brings them back, judged
   against the folder as it is then: with the manifest gone, a file `outputs` does not match may only land where a
@@ -180,8 +182,14 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   The origin records a kept item only for a job that asked for it, with the executor as holder and the job's own
   folder, never what the executor claims, and never over an item it already knows.
 - Jobs run niced, pinned to their share of CPUs, with a clean environment (the job's own variables plus `PATH`,
-  `HOME`, `LANG`, `TERM`) and a hard time limit. Returned files that would land outside the origin's root are
-  refused; symlinks are recreated, never followed, and targets that are absolute or leave the root are refused.
+  `HOME`, `LANG`, `TERM`) and a hard time limit. A cancel or a timeout ends what a job left running outside its
+  process group too (DESIGN.md, Killing), unless it cleared its environment and started a session of its own (on
+  Linux). Returned files that would land outside the origin's root are refused; symlinks are recreated, never
+  followed, and targets that are absolute or leave the root are refused.
+- The CLI's `run` refuses the home folder, or a folder that holds it, as a job's root unless the job sends nothing
+  and brings nothing back (`--no-inputs --no-return`, with no `--out` and no `--keep-remote`): such a job would send
+  keys and agent configs, and write returned files into the home folder. MCP's `run_job` refuses it through its
+  path rule.
 - `jobs.max_jobs = 0` turns jobs off on a node whatever its peers are allowed.
 - Files sent with a message or by `push` need only `message`: each send is capped at `files.max_mb`, lands in
   `<cache>/received/NODE/ID/` (folders 700, files 600, nothing executable), is hash-checked before an agent sees it,
@@ -191,7 +199,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - A tunnel target `127.0.0.1:PORT` makes a service that listens only on loopback reachable to that peer. List only
   what you mean to share. A peer without `tunnel` gets one answer for every target, so it learns nothing about
   `tunnel.allow` or what listens here. A peer with `tunnel` learns which targets are on the list, and for those
-  only, whether something listens.
+  only, whether something listens. It holds at most 64 connections here at once.
 
 ## Limits
 
@@ -200,12 +208,15 @@ A peer allowed only `message` can still send traffic. What it may cost is bounde
 and `notify_commands`, a fallback notice only from a config peer granted `notify`, and any notice from a group peer
 only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`, `files_mb_per_node`,
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
-inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
-`Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
-share that group's own limits (see below), and `limits.unread_per_group` (1000 unread chats from all of them
-together). Each limit per node counts once per name, so the number of names is bounded too: one group member
-introduces at most the first 32 names it lists, all members of a group at most 128 together, and one of the owner's
-own introducers at most 256. Names in their grace period count, so dropping names and listing new ones gains nothing.
+inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
+directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
+holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but `Cancel`.
+Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
+unicasts. A group's members also share that group's own limits (see below), and `limits.unread_per_group` (1000
+unread chats from all of them together). Each limit per node counts once per name, so the number of names is
+bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
+together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
+and listing new ones gains nothing.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
@@ -249,7 +260,9 @@ What it does not cover:
 - Exhaustion. With bubblewrap, memory is capped per process (`prlimit --as`), not in total, so many processes can
   still use more; `/tmp` is a tmpfs held in memory and not under that cap; the pid cap counts only the job's tasks
   on Linux 5.14 and later. The workspace can fill the disk (`jobs.workspace_max_gb` is enforced after the job).
-  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, CPU time only, on any CPU).
+  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, CPU time only, on any CPU). podman counts as
+  a sandbox only on cgroup v2 with the `memory`, `pids` and `cpu` controllers delegated, where it enforces these
+  limits; the probe reads that from `podman info` and was checked against a fake podman, not a real one.
 - `[sandbox] network = true` with bubblewrap: the job shares this machine's network, so it reaches services
   listening on loopback and abstract unix sockets such as an X display. Give it network only through podman, or
   only to peers you would give a login.
