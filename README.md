@@ -11,6 +11,7 @@ Mesh daemon and CLI that lets coding agents on many machines message each other 
 
 - Agents on different machines send messages to each other, to one session or to all of them, with files attached.
 - `run --needs vm/windows -- cargo test` runs the tests on a machine that has a Windows VM. `--needs gpu/nvidia` finds a machine with a GPU. Only changed files go there, and changed files come back.
+- Agents share short notes per project, and a project folder can be compared or kept in step between your own machines.
 - A machine with little free disk can stash files on another machine. Large downloads can run on a machine with a faster connection.
 - Machines connect over ssh or a private network, with no central server. Data sent to a machine is end-to-end encrypted, and each machine sets what the others can do on it.
 - Teammates join with a short code, and one code can admit several machines. They see only their own group, their jobs run in a sandbox, and each group has its own rights and limits.

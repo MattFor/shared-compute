@@ -459,7 +459,8 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
   a job's whole process tree is killed with `taskkill`. There is no `nice`, CPU pinning or sandbox; symlinks in a
   workspace are skipped, and paths Windows cannot hold as written (`:`, device names such as `NUL`, trailing dots)
   are refused. Files sent from a Windows machine have no exec bits on a Unix one: run scripts there as `sh script`.
-- **Sandboxed jobs** need bubblewrap or podman on Linux. A macOS or Windows node runs no sandboxed jobs, so group
+- **Sandboxed jobs** need bubblewrap or podman on Linux. Podman counts only with a systemd user session: without
+  one it drops the memory, process and CPU limits. A macOS or Windows node runs no sandboxed jobs, so group
   peers' jobs go to Linux nodes or are refused.
 - **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery
   and the OS version are found on both. Windows has no load average: its share of busy CPU time stands in. The kind
