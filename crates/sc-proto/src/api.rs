@@ -413,7 +413,7 @@ pub enum ApiResponse {
 		/// Groups, in config order.
 		groups: Vec<GroupStatus>,
 	},
-	/// A line for the person on a stream that stays open (`Forward`: a connection the far node refused).
+	/// A line for the person on a stream that stays open.
 	Note {
 		/// The line.
 		message: String,

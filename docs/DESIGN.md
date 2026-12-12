@@ -889,8 +889,9 @@ Have { hash, link }                         what a path holds: content hash, or 
   peer. A mirror runs a pass when its peer comes up, and every `workspace.interval_s` (60) while
   both are online, one mirror after the other. A mirror whose folder now holds another project fails its passes
   and stays until a person removes it. A scan hashes only files whose size or times changed (the job hash cache).
-  There is no file watcher. A mirror skips its pass while a job of this node runs from a folder inside or above the
-  root, or another pass holds the root.
+  There is no file watcher. A pass holds its root. The same lock gates job registration: a pass cannot start while
+  an overlapping job runs, and a job waits while a pass holds its root. A waiting job retries every 200 ms, tells
+  the caller once, and fails after 120 s. Both paths lock the pass roots before the origin's job table.
 - **Bounds on the far node**: 4 passes at once, one per folder; 30 `Open`s per peer a minute; a pass silent for
   60 s is dropped with its temporary files; a new pass from the same peer on the same folder ends its older one
   (that peer holds the folder for a pass, so the older one died there); file lists in at most 32 parts; one `Get`
@@ -1216,7 +1217,8 @@ pipe for reading only: such a client can send no challenge and gets nothing. New
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
 
 - `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
-  (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result;
+  (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result.
+  `Run` may send a `Note` while it waits for a workspace pass;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
 - `AttachLink` answers `Ok`, then the socket is a raw mesh link.
 

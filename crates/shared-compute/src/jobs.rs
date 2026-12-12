@@ -157,6 +157,9 @@ impl Shown {
 	}
 
 	fn show(&mut self, r: &ApiResponse) {
+		if let ApiResponse::Note { message } = r {
+			return out::note(message);
+		}
 		let ev = match r {
 			ApiResponse::Job(ev) => ev,
 			ApiResponse::Kept { entry } => {

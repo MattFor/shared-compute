@@ -185,6 +185,9 @@ fn shown_path(p: &str) -> String {
 
 /// Take one answer of a `Run` stream into account.
 fn take(s: &mut State, r: &ApiResponse) {
+	if let ApiResponse::Note { message } = r {
+		s.note = sc_config::text::one_line(message, 120);
+	}
 	if let ApiResponse::Job(ev) = r {
 		match ev {
 			JobEvent::Output { data_b64, .. } => {
@@ -371,6 +374,18 @@ mod tests {
 			s.done = done.then(|| ("ok".to_string(), false));
 		});
 		t
+	}
+
+	#[test]
+	fn workspace_wait_note_is_shown_before_placement() {
+		let mut s = State::default();
+		take(
+			&mut s,
+			&ApiResponse::Note {
+				message: "waiting for a workspace pass to release /work/app".into(),
+			},
+		);
+		assert_eq!(s.note, "waiting for a workspace pass to release /work/app");
 	}
 
 	#[test]
