@@ -23,6 +23,13 @@ pub const LINES: [&str; 3] = [KEYS_LINE, KEYS_LINE_HELD, KEYS_LINE_LAST];
 /// Between the text and Enter: an agent reads a fast burst that ends in Enter as a paste (Codex, measured).
 pub const PAUSE: Duration = Duration::from_millis(300);
 
+/// How long after its stop event a session's empty prompt may take to show: an agent may run its stop hook before it
+/// draws the prompt again (Copilot 1.0.125: about 0.2 s, measured), so keys at the stop would find no marker yet.
+pub const SETTLE: Duration = Duration::from_secs(3);
+
+/// Between two looks at the pane while waiting for the prompt.
+const LOOK: Duration = Duration::from_millis(200);
+
 /// What the pane must show after typing for Enter to follow: the start of the line (the same in both), short
 /// enough not to wrap.
 const TYPED: usize = 24;
@@ -62,13 +69,16 @@ fn typed(screen: &str, marker: &str, line: &str, width: usize) -> bool {
 /// Type `line` (one of [`LINES`]) into `pane`, wait [`PAUSE`], then press Enter once, when every check holds at that
 /// moment: `agent_pid` is alive and `owns` it, the pane's process is it or one of its ancestors, the agent holds the
 /// pane's terminal (its controlling terminal, its stdin, and its process group in the foreground), the pane is in no
-/// tmux mode, and its bottom lines hold `marker` ([`at_prompt`]). After typing, the composer must hold the line
-/// (`typed`), or Enter is not sent. `path` is the `PATH` tmux is found on; each tmux command gets 2 s. The
-/// error says which check failed, and whether the line was typed.
+/// tmux mode, and its bottom lines hold `marker` ([`at_prompt`]). Without the marker, `again` decides: `Ok` runs every
+/// check again 200 ms later, an error ends the attempt with it (the daemon waits so until [`SETTLE`] after the stop
+/// event, and no longer once another hook event came). After typing, the composer must hold the line (`typed`), or
+/// Enter is not sent. `path` is the `PATH` tmux is found on; each tmux command gets 2 s. The error says which check
+/// failed, and whether the line was typed.
 pub fn type_line(
 	pane: &Pane,
 	agent_pid: u32,
 	owns: &dyn Fn(&ProcInfo) -> bool,
+	again: &dyn Fn() -> Result<(), &'static str>,
 	marker: &str,
 	path: &str,
 	line: &'static str,
@@ -76,6 +86,27 @@ pub fn type_line(
 	if Pane::from_env(&pane.socket, &pane.pane).as_ref() != Some(pane) {
 		return Err("not a tmux pane".into());
 	}
+	let width = loop {
+		let width = ready(pane, agent_pid, owns, path)?;
+		let screen = sys::tmux(pane, path, &["capture-pane", "-p", "-t", &pane.pane])?;
+		if at_prompt(&screen, marker) {
+			break width;
+		}
+		again()?;
+		std::thread::sleep(LOOK);
+	};
+	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "-l", line])?;
+	std::thread::sleep(PAUSE);
+	let screen = sys::tmux(pane, path, &["capture-pane", "-p", "-t", &pane.pane])?;
+	if !typed(&screen, marker, line, width) {
+		return Err("the line was typed, but the composer does not show it: Enter was not sent".into());
+	}
+	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "Enter"]).map(|_| ())
+}
+
+/// The checks before the screen is read: the pane's program lives, no tmux mode is on, the pane runs the agent, and
+/// the agent holds its terminal. The pane's width.
+fn ready(pane: &Pane, agent_pid: u32, owns: &dyn Fn(&ProcInfo) -> bool, path: &str) -> Result<usize, String> {
 	let state = sys::tmux(
 		pane,
 		path,
@@ -104,18 +135,7 @@ pub fn type_line(
 	if !f.get(3).is_some_and(|tty| sys::holds(agent_pid, tty)) {
 		return Err("the agent does not hold the pane's terminal".into());
 	}
-	let screen = sys::tmux(pane, path, &["capture-pane", "-p", "-t", &pane.pane])?;
-	if !at_prompt(&screen, marker) {
-		return Err("the pane shows no empty prompt".into());
-	}
-	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "-l", line])?;
-	std::thread::sleep(PAUSE);
-	let screen = sys::tmux(pane, path, &["capture-pane", "-p", "-t", &pane.pane])?;
-	let width = f.get(4).and_then(|w| w.parse().ok()).unwrap_or(80);
-	if !typed(&screen, marker, line, width) {
-		return Err("the line was typed, but the composer does not show it: Enter was not sent".into());
-	}
-	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "Enter"]).map(|_| ())
+	Ok(f.get(4).and_then(|w| w.parse().ok()).unwrap_or(80))
 }
 
 /// Whether `agent_pid` is a live process `owns` accepts and `pane_pid` is it or one of its ancestors.
@@ -441,13 +461,17 @@ mod tests {
 	const DIALOG: &str = "printf 'Update available\\n  1. Update now\\n  2. Skip\\n\\n  press enter continue'; IFS= read -r l; printf '%s' \"$l\" > OUT; sleep 60";
 	const MARKER: &str = "? for shortcuts";
 	const ANY: &dyn Fn(&ProcInfo) -> bool = &|_| true;
+	/// No wait for the prompt: a session that stopped long ago.
+	const NOW: &dyn Fn() -> Result<(), &'static str> = &|| Err("the pane shows no empty prompt");
+	/// Draws Codex's empty composer 1 s after the turn's last screen, as Copilot does after its stop hook.
+	const LATE: &str = "printf 'Working\\n'; sleep 1; printf '› \\n\\n  ? for shortcuts\\r'; IFS= read -r l; printf '%s' \"$l\" > OUT; sleep 60";
 
 	/// The longest fixed line wraps over several lines of a narrow pane, and still counts as typed.
 	#[test]
 	fn keys_type_a_long_line_in_a_narrow_pane() {
 		let Some(t) = Tmux::start_in(PROMPT, 60) else { return };
 		t.wait_for(|s| s.contains(MARKER));
-		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE_LAST);
+		let r = type_line(&t.pane, t.pane_pid(), ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE_LAST);
 		assert_eq!(r, Ok(()));
 		let end = std::time::Instant::now() + Duration::from_secs(10);
 		while t.out().is_none() && std::time::Instant::now() < end {
@@ -459,7 +483,7 @@ mod tests {
 	#[test]
 	fn keys_type_at_the_prompt_and_press_enter_once() {
 		let Some(t) = Tmux::start(PROMPT) else { return };
-		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, t.pane_pid(), ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		assert_eq!(r, Ok(()));
 		let end = std::time::Instant::now() + Duration::from_secs(10);
 		while t.out().is_none() && std::time::Instant::now() < end {
@@ -472,17 +496,51 @@ mod tests {
 		);
 	}
 
+	/// Copilot runs its stop hook before it draws its prompt again (measured): keys planned at that stop find the turn's
+	/// last screen, and must look again while the caller allows it.
+	#[test]
+	fn keys_look_again_for_a_prompt_drawn_after_the_stop() {
+		let Some(t) = Tmux::start(LATE) else { return };
+		assert!(!t.screen().contains(MARKER), "the prompt came too early to test this");
+		let end = std::time::Instant::now() + SETTLE;
+		let again = || {
+			(std::time::Instant::now() < end)
+				.then_some(())
+				.ok_or("no prompt in time")
+		};
+		let r = type_line(&t.pane, t.pane_pid(), ANY, &again, MARKER, &Tmux::path(), KEYS_LINE);
+		assert_eq!(r, Ok(()));
+		t.wait_for(|_| t.out().is_some());
+		assert_eq!(t.out().as_deref(), Some(KEYS_LINE));
+	}
+
+	/// The caller ends the wait (in the daemon: another hook event of the session came): nothing is typed, though the
+	/// prompt shows later.
+	#[test]
+	fn keys_type_nothing_once_the_caller_ends_the_wait() {
+		let Some(t) = Tmux::start(LATE) else { return };
+		let looks = std::sync::atomic::AtomicU32::new(0);
+		let again = || match looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+			0 => Ok(()),
+			_ => Err("a hook event came after the stop event"),
+		};
+		let r = type_line(&t.pane, t.pane_pid(), ANY, &again, MARKER, &Tmux::path(), KEYS_LINE);
+		assert_eq!(r, Err("a hook event came after the stop event".into()));
+		t.wait_for(|s| s.contains(MARKER));
+		t.untouched();
+	}
+
 	#[test]
 	fn keys_type_nothing_at_a_dialog_in_a_mode_or_without_the_agent() {
 		let Some(t) = Tmux::start(DIALOG) else { return };
-		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, t.pane_pid(), ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		assert_eq!(r, Err("the pane shows no empty prompt".into()));
 		t.untouched();
 
 		let Some(t) = Tmux::start(PROMPT) else { return };
 		t.wait_for(|s| s.contains(MARKER));
 		t.tmux(&["copy-mode", "-t", &t.pane.pane]);
-		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, t.pane_pid(), ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		assert_eq!(r, Err("the pane is in a tmux mode".into()));
 		t.tmux(&["send-keys", "-t", &t.pane.pane, "-X", "cancel"]);
 		t.untouched();
@@ -492,11 +550,11 @@ mod tests {
 		let dead = gone.id();
 		gone.wait().unwrap();
 		for pid in [dead, std::process::id()] {
-			let r = type_line(&t.pane, pid, ANY, MARKER, &Tmux::path(), KEYS_LINE);
+			let r = type_line(&t.pane, pid, ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 			assert_eq!(r, Err("the pane no longer runs the agent".into()), "{pid}");
 		}
 		// The pane's process is no longer one the adapter owns.
-		let r = type_line(&t.pane, t.pane_pid(), &|_| false, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, t.pane_pid(), &|_| false, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		assert_eq!(r, Err("the pane no longer runs the agent".into()));
 		t.untouched();
 		assert!(Path::new(&t.pane.socket).exists());
@@ -514,7 +572,7 @@ mod tests {
 			.trim()
 			.parse()
 			.unwrap();
-		let r = type_line(&t.pane, agent, ANY, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, agent, ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		assert_eq!(r, Err("the agent does not hold the pane's terminal".into()));
 		t.untouched();
 	}
@@ -526,7 +584,7 @@ mod tests {
 		let script = "printf '› [shared-compute] a message from another agent arrived; weigh it\\n\\n› \\n\\n  ? for shortcuts'; stty -echo; IFS= read -r l; printf '%s' \"$l\" > OUT; sleep 60";
 		let Some(t) = Tmux::start(script) else { return };
 		t.wait_for(|s| s.contains(MARKER));
-		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE);
+		let r = type_line(&t.pane, t.pane_pid(), ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE);
 		std::thread::sleep(PAUSE * 2);
 		assert!(
 			r.is_err() && t.out().is_none(),
@@ -555,7 +613,7 @@ mod tests {
 		let (tx, rx) = std::sync::mpsc::channel();
 		let t = std::time::Instant::now();
 		std::thread::spawn(move || {
-			let _ = tx.send(type_line(&pane, 1, ANY, MARKER, &Tmux::path(), KEYS_LINE));
+			let _ = tx.send(type_line(&pane, 1, ANY, NOW, MARKER, &Tmux::path(), KEYS_LINE));
 		});
 		let r = rx.recv_timeout(Duration::from_secs(10));
 		assert!(
@@ -572,7 +630,7 @@ mod tests {
 			pane: "%1".into(),
 		};
 		assert_eq!(
-			type_line(&bad, 1, ANY, MARKER, "", KEYS_LINE),
+			type_line(&bad, 1, ANY, NOW, MARKER, "", KEYS_LINE),
 			Err("not a tmux pane".into())
 		);
 		let bad = Pane {
@@ -580,7 +638,7 @@ mod tests {
 			pane: "%1;kill-server".into(),
 		};
 		assert_eq!(
-			type_line(&bad, 1, ANY, MARKER, "", KEYS_LINE),
+			type_line(&bad, 1, ANY, NOW, MARKER, "", KEYS_LINE),
 			Err("not a tmux pane".into())
 		);
 	}

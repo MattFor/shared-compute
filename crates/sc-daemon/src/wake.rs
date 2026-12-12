@@ -581,7 +581,7 @@ struct Todo {
 	messages: Vec<InboxItem>,
 	/// The keys line.
 	line: &'static str,
-	/// When the plan was made after the session's stop event.
+	/// When the session's stop event was reported (`Sess::at`).
 	at: Instant,
 	/// Woken too often in a row: the notice says why it got no wake.
 	capped: bool,
@@ -671,7 +671,7 @@ async fn round(node: &Arc<Node>) {
 }
 
 /// Type `line` into the session's pane, all checks done now.
-/// `planned`: when the plan was made after the session's stop event; any hook event since then cancels the keys.
+/// `planned`: when the session's stop event was reported (`Sess::at`); any hook event since then cancels the keys.
 async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant) -> Result<(), String> {
 	let (pane, pid) = {
 		let w = lock(&node.wake);
@@ -690,9 +690,22 @@ async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant)
 	let a = sc_agents::adapter(&key.0).ok_or("no such agent")?;
 	let marker = a.prompt_marker().ok_or("no prompt marker")?;
 	let path = node.path_env.clone();
-	tokio::task::spawn_blocking(move || sc_agents::keys::type_line(&pane, pid, &|p| a.owns(p), marker, &path, line))
-		.await
-		.map_err(|e| e.to_string())?
+	let (node, key) = (Arc::clone(node), key.clone());
+	// An agent may draw its prompt only after its stop hook: look again until SETTLE after the stop event.
+	let again = move || {
+		if lock(&node.wake).sessions.get(&key).is_none_or(|s| s.at != planned) {
+			Err("a hook event came after the stop event")
+		} else if planned.elapsed() >= sc_agents::keys::SETTLE {
+			Err("the pane shows no empty prompt")
+		} else {
+			Ok(())
+		}
+	};
+	tokio::task::spawn_blocking(move || {
+		sc_agents::keys::type_line(&pane, pid, &|p| a.owns(p), &again, marker, &path, line)
+	})
+	.await
+	.map_err(|e| e.to_string())?
 }
 
 /// A notice naming the session and the nodes its messages came from; nothing of their text. `capped`: the session

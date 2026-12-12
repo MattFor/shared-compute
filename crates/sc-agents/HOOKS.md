@@ -44,8 +44,8 @@ marker gone: all three markers vanish once the composer holds text (measured).
 |--------------------|---------------|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with the waiter against a scratch daemon (see below); 2.1.341 wakes the same way    |
 | Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured by the orchestrator: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted |
-| Copilot 1.0.124    | `keys`        | none / `/ commands`             | measured by the orchestrator, the same way as Codex                                                                                                                                 |
-| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by the orchestrator, the same way as Codex                                                                                                                                 |
+| Copilot 1.0.125    | `keys`        | none / `/ commands`             | measured by hand on 1.0.124 by the orchestrator, the same way as Codex; through the daemon on 1.0.125 by the keys2 agent (see below)                                                |
+| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by hand by the orchestrator, the same way as Codex; through the daemon by the keys2 agent (see below)                                                                      |
 | Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                                  |
 | Cursor             | `notice` only | none / none                     | not measured: `cursor-agent` on the machine measured started Grok Build 2.0.15, whose composer took the line (the account was out of usage, and no positive marker exists)          |
 
@@ -137,8 +137,31 @@ marker gone: all three markers vanish once the composer holds text (measured).
   then, discovery finds the UI process and takes the newest rollout with its folder, an older session's. So
   `sessions` lists the UI under the old id with no hooks. After the first prompt the hooks register the new id.
   Discovery cannot do better: no file ties the UI to its thread.
-- Keys through the daemon are not measured on a real Copilot or Antigravity. Codex asks the person to review a new
-  or changed hook ("Hooks need review") and runs it only once trusted.
+- Codex asks the person to review a new or changed hook ("Hooks need review") and runs it only once trusted.
+- **Keys on a real Copilot and Antigravity** (measured by the keys2 agent on 2026-12-12: Copilot 1.0.125 with
+  Copilot Fusion, Antigravity 1.5.30 with Claude Sonnet 5.5, each in a tmux pane; a scratch daemon; the installed
+  hooks, plus the stop hook in the folder's own hook file). An idle session after one turn got the fixed line
+  within a second of `send`. Each started a turn, and its hook showed the message:
+  Copilot's `userPromptSubmitted`, Antigravity's `PreInvocation`. Antigravity's model named the message's code
+  word in that turn. Copilot's answered that it saw no request; asked by a person next, it quoted the message.
+  Both registered with the pid of the agent process in the pane, and its pane.
+- **The stop hook comes before the prompt** (measured on Copilot 1.0.125). Copilot ran `agentStop` about 0.2 s
+  before it drew `/ commands` again (two turns). Keys planned at that event found the turn's last screen, failed
+  the marker check, and the message got a notice and no wake. So the daemon looks for the marker again until 3 s
+  after the stop event, and a hook event ends the wait. With that, a message sent mid-turn woke the session after
+  the turn. Antigravity's prompt was back in time: a mid-turn message woke it after the turn without the wait.
+- **The prompt hook comes after the turn shows.** Copilot ran its `userPromptSubmitted` hook about 1.85 s after
+  Enter, and showed `Working` within 0.5 s of Enter. A message in that gap finds the session still stopped, but
+  no marker, so no keys; the prompt hook then shows the message in that turn (measured).
+  Antigravity, right after Enter, once showed its empty composer and `? for shortcuts` before `Generating...`.
+  A wake in that moment would type the line into a turn that is starting.
+- **Refusals measured on both.** Text in the composer: no marker, nothing typed, a notice. Mid-turn: nothing
+  typed. The agent suspended with Ctrl+Z (both support it) and `cat` in the foreground under a copy of the
+  marker: "the agent does not hold the pane's terminal", and `cat` read nothing.
+- **The stop hook must be installed.** The installed hooks of Copilot and Antigravity on the machine measured had
+  no stop hook (`doctor`: "no stop hook"), so no session of theirs ever counted as idle. The proof
+  added it in the folder's own hook file: `.github/hooks/*.json` for Copilot, `.agents/hooks.json` for
+  Antigravity. Both load a folder's hooks only once the folder is trusted (by their help and changelog).
 - **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
   saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
 
@@ -182,12 +205,16 @@ marker gone: all three markers vanish once the composer holds text (measured).
 
 ## GitHub Copilot CLI (`copilot`)
 
-- Examined: 1.0.117.
+- Examined: 1.0.117; hooks and keys seen live on 1.0.125.
 - Processes: `copilot`. A supervisor process may run the CLI as a child of the same name. Commands it runs get no
-  session variable.
+  session variable. 1.0.125 started from a shell was one process with `argv[0]` `copilot` and `comm`
+  `MainThread`.
 - Live sessions: `~/.copilot/session-state/<id>/` (or under `$COPILOT_HOME`). `workspace.yaml` there has `id:`
-  and `cwd:`. A running CLI holds an `inuse.<pid>.lock` file in the folder (inferred from the build's strings,
-  not seen live). Discovery uses the lock, else the newest `workspace.yaml` with a matching cwd.
+  and `cwd:`. A running CLI holds an `inuse.<pid>.lock` file in the folder (seen live on 1.0.125, beside
+  `inuse.<pid>.hold`). Discovery uses the lock, else the newest `workspace.yaml` with a matching cwd. Discovery
+  listed a new session under the id its hooks later used, before its first hook.
+- Events seen live on 1.0.125: `sessionStart` fires at the first prompt, not at launch, with `source: "new"` and
+  `initialPrompt`. `agentStop` has `stopReason` (`end_turn`) and `stop_hook_active`.
 - Hook config: any `*.json` in `~/.copilot/hooks/`: `{"version": 1, "hooks": {"sessionStart": [{"type":
   "command", "bash": "..."}]}}` (`command` sets the commands for every OS). Default timeout 30 s.
 - Copilot also runs the same `hooks` object from `~/.copilot/settings.json`, with no `hooks/` folder at all
@@ -249,14 +276,16 @@ marker gone: all three markers vanish once the composer holds text (measured).
 
 ## Google Antigravity (`antigravity`)
 
-- Examined: agy 1.5.19.
+- Examined: agy 1.5.19; hooks and keys seen live on 1.5.30.
 - Processes: `agy`. Commands it runs get `ANTIGRAVITY_CONVERSATION_ID`.
 - Live sessions: `~/.gemini/antigravity-cli/conversations/<id>.db` (SQLite, not read) and
   `presence/<id>.lock`. Lock files stay behind after a session ends, so they are not proof of life. Discovery
   takes the conversation whose lock or database the process holds open (from `/proc/<pid>/fd`). Otherwise it
   takes the newest entry in `history.jsonl` (`conversationId`, `workspace`, `timestamp`; the prompt text is
-  never kept) whose `workspace` matches the process's cwd. Neither path has been seen working against a live
-  process.
+  never kept) whose `workspace` matches the process's cwd. A live 1.5.30 held `presence/<id>.lock` open, from its
+  first prompt; before it, no conversation existed. The fallback has not been seen working.
+- Events seen live on 1.5.30: `SessionStart` at the first prompt. `PreInvocation`, `PostInvocation` and `Stop` in
+  each turn; `Stop` has `continuationActive`.
 - Hook config: `~/.gemini/config/hooks.json`, one entry per hook name: `{"name": {"SessionStart": [{"type":
   "command", "command": "...", "timeout": 30}], "PreToolUse": [{"matcher": "...", "hooks": [...]}]}}`.
   `SessionStart`, `PreInvocation`, `PostInvocation` and `Stop` take a flat list. The tool events take

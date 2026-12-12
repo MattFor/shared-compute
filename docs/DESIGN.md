@@ -1745,11 +1745,13 @@ in over a link in this node's own name, so a remote node cannot send as this nod
      that pane does not;
    - the pane is in no tmux mode, and one of the last two non-empty lines of the visible pane holds the marker.
 
-   Then the line is typed literally and 300 ms pass. The pane is read again: the marker must be gone (the composer
-   holds text) and the line's start must be on one of its last five non-empty lines, plus the lines the line wraps
-   to at the pane's width, not anywhere on screen. Then
-   Enter is sent once, never retried. A hook event between the plan and the typing cancels the keys. When a check
-   fails, nothing more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is
+   An agent may run its stop hook before it draws its prompt again (Copilot 1.0.125: about 0.2 s later, measured).
+   So while the marker is missing, every check runs again every 200 ms until 3 s after the stop event (`SETTLE`);
+   a hook event of the session ends the wait. A session that stopped earlier gets one look. Then the line is typed
+   literally and 300 ms pass. The pane is read again: the marker must be gone (the composer holds text) and the
+   line's start must be on one of its last five non-empty lines, plus the lines the line wraps to at the pane's
+   width, not anywhere on screen. Then Enter is sent once, never retried. A hook event between the plan and the
+   typing cancels the keys. When a check fails, nothing more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is
    idle is also the finish-notice hook, so `integrate` registers it once for such an agent. The line is `KEYS_LINE`,
    chosen by this node: no byte of it comes from a message, a sender's name or any remote field. After a hold by
    the limits it is `KEYS_LINE_HELD`, the same line plus a fixed sentence on the limit; for the last wake before a
