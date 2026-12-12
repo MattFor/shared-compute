@@ -592,11 +592,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
-  sends `Cancel`. The executor takes frames only while it reads them, from `Submit` until the manifest is complete
-  and from its first `Need` until the last `InputsDone`; at other times it drops every frame but `Cancel`. The
-  origin reads frames while it passes events on, so a reader that stops reading a job's events (a paused pipe) has
-  that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than the link can reach the
-  bound too, after 64 MiB of backlog.
+  sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can
+  take them stop the job at that cap. The executor takes frames only while it reads them, from `Submit` until the
+  manifest is complete and from its first `Need` until the last `InputsDone`; at other times it drops every frame
+  but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
+  (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
+  the link can reach the bound too, after 64 MiB of backlog.
 
 ### Sandbox
 
