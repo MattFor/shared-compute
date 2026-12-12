@@ -573,9 +573,18 @@ mod tests {
 		assert_eq!(w.sessions.len(), KEEP);
 		assert!(w.waited().contains(&("claude".to_string(), "waited".to_string())));
 		// A session whose agent process is gone is dropped; one with a waiter stays until the waiter ends.
-		let mut gone = std::process::Command::new("true").spawn().unwrap();
-		let dead = gone.id();
-		gone.wait().unwrap();
+		// A short-lived process on every OS: this test binary listing its tests. Dropped before the check, since an
+		// open handle keeps an ended process in Windows' table.
+		let dead = {
+			let mut gone = std::process::Command::new(std::env::current_exe().unwrap())
+				.arg("--list")
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+				.unwrap();
+			gone.wait().unwrap();
+			gone.id()
+		};
 		w.report(("codex".into(), "dead".into()), Activity::Stopped, Some(dead), None);
 		w.prune();
 		assert!(!w.sessions.contains_key(&("codex".to_string(), "dead".to_string())));

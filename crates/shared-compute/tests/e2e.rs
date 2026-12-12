@@ -345,14 +345,7 @@ impl Mesh {
 	/// Four nodes set up through the CLI, `tweak` applied to each config before its daemon starts; returns once
 	/// every node sees all four online.
 	fn new(tweak: impl Fn(&Node, &mut Config)) -> Self {
-		// Unix socket paths are limited to about 108 bytes.
-		let tmp = std::env::temp_dir();
-		let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
-			PathBuf::from("/tmp")
-		} else {
-			tmp
-		};
-		let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+		let root = scratch();
 		let nodes = NAMES
 			.iter()
 			.map(|n| Node {
@@ -473,6 +466,17 @@ impl Drop for Mesh {
 			}
 		}
 	}
+}
+
+/// A fresh folder for a test's nodes, short enough for their Unix sockets (about 108 bytes) on every OS.
+fn scratch() -> tempfile::TempDir {
+	let tmp = std::env::temp_dir();
+	let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
+		PathBuf::from("/tmp")
+	} else {
+		tmp
+	};
+	tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap()
 }
 
 /// Ask the daemon at `sock` to stop, waiting up to 2 s for its answer.
@@ -1431,13 +1435,7 @@ impl Drop for Stopping<'_> {
 /// The first run of a team: three fresh machines, five commands, no config edited by hand except a faster gossip.
 #[test]
 fn first_run_a_team_of_three_in_five_commands() {
-	let tmp = std::env::temp_dir();
-	let base = if cfg!(unix) && tmp.as_os_str().len() > 40 {
-		PathBuf::from("/tmp")
-	} else {
-		tmp
-	};
-	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in(base).unwrap();
+	let root = scratch();
 	let node = |name| Node {
 		name,
 		home: root.path().join(name),
@@ -1628,10 +1626,8 @@ fn first_run_a_team_of_three_in_five_commands() {
 }
 
 /// Stops one daemon when the test ends, passed or not.
-#[cfg(unix)]
 struct Stops<'a>(&'a Node);
 
-#[cfg(unix)]
 impl Drop for Stops<'_> {
 	fn drop(&mut self) {
 		shutdown(&self.0.path("state/daemon.sock"));
@@ -1901,10 +1897,10 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 /// The pressure hint (DESIGN.md, Agents, Pressure hint): a busy node whose peer is idle tells a hook, once per
 /// session and subagent, `status` and MCP `mesh_status` say it too, and `[hints] pressure = false` silences it. The
 /// load comes from test files (only a debug build reads them); the admission mode is the default.
-#[cfg(all(unix, debug_assertions))]
+#[cfg(debug_assertions)]
 #[test]
 fn a_busy_node_tells_its_sessions_where_to_run() {
-	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let root = scratch();
 	let (a, b) = (
 		Node {
 			name: "a",

@@ -147,12 +147,9 @@ mod sys {
 	}
 }
 
-#[cfg(all(test, unix))]
-#[allow(clippy::unwrap_used)] // clippy's test exemption does not see `all(test, unix)`
-mod tests {
+#[cfg(test)]
+mod marker_tests {
 	use super::*;
-	use std::path::Path;
-	use std::process::Command;
 
 	#[test]
 	fn the_marker_is_on_the_last_line() {
@@ -170,6 +167,15 @@ mod tests {
 		assert!(!at_prompt("", "? for shortcuts"));
 		assert!(!at_prompt(codex, ""));
 	}
+}
+
+/// Keys go only through tmux, which runs only on Unix.
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)] // clippy's test exemption does not see `all(test, unix)`
+mod tests {
+	use super::*;
+	use std::path::Path;
+	use std::process::Command;
 
 	/// A private tmux server running `script` in one pane; stopped on drop.
 	struct Tmux {
