@@ -324,7 +324,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   lends no more than it has), so a new machine joins the whole
   mesh by being added on one introducer. A node an
   introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
-  removing the introducer, or its `introduce`, from the config ends its introductions at once. A claim holds its
+  removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
+  into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
   whatever the order of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
@@ -762,7 +763,8 @@ A group's **members** are its config peers and the nodes they introduced. What a
   limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
   nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
-  together; an introducer outside groups at most 256. The rest are ignored, with one warning per introducer.
+  together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
+  one warning per introducer.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's

@@ -205,14 +205,13 @@ inodes; part-by-part file lists one per node; seen envelope ids 200,000 per orig
 share that group's own limits (see below), and `limits.unread_per_group` (1000 unread chats from all of them
 together). Each limit per node counts once per name, so the number of names is bounded too: one group member
 introduces at most the first 32 names it lists, all members of a group at most 128 together, and one of the owner's
-own introducers at most 256.
+own introducers at most 256. Names in their grace period count, so dropping names and listing new ones gains nothing.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
 every string. It keeps at most 64 sessions, each with an agent name of at most 64 bytes and an id of at most 256
-(a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder of
-
-4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
+(a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder
+of 4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
 32 attributes, and a description of 200 characters. OS and architecture keep 32 characters, the host name 255, the
 software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes, and prekeys 4. A chat's
 sending session is dropped unless its agent, id and node are plain and within the same limits.
@@ -315,7 +314,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   toward it but are written by the executor without a check, against this limit or `stash.max_gb`: a member
   allowed `jobs` can pass both that way, up to the disk.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
-  node, so each name it adds brings its own chat budget. The group limits do not grow with the number of members.
+  node, so each name it adds brings its own chat budget. It brings at most 32 names (the first it lists), the group
+  at most 128, names in their 10-minute grace included, and all members' unread chats together stop at
+  `limits.unread_per_group`. The other group limits do not grow with the number of members.
 - Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
   that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
   member loses its dialer and link at once.
