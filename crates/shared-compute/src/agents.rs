@@ -67,7 +67,8 @@ pub fn hook(agent: &str, event: &str) -> ! {
 async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<String> {
 	let mut session = a.hook_session(event, input)?;
 	session.hooks = true;
-	session.pid = sc_agents::agent_pid(a);
+	let (pid, pane) = sc_agents::hook_agent(a, &session.cwd);
+	session.pid = pid;
 	let paths = Paths::resolve().ok()?;
 	let cfg = Config::load(&paths).ok();
 	let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
@@ -80,7 +81,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		.request(&ApiRequest::Register {
 			session: session.clone(),
 			activity: a.activity(event),
-			pane: sc_agents::tmux_pane(session.pid),
+			pane,
 			hint: shows.then(|| sc_agents::subagent(input).unwrap_or_default()),
 			// One bit, never the prompt.
 			person: prompt && sc_agents::person_prompt(input),

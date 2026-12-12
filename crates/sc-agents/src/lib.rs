@@ -50,6 +50,13 @@ pub trait AgentAdapter: Send + Sync {
 		p.names.iter().any(|n| self.process_names().contains(&n.as_str()))
 	}
 
+	/// Whether `p`, one of this agent's processes, is a server that runs sessions for other clients and has no
+	/// terminal (Codex's app server): a hook under it belongs to the session's terminal UI ([`hook_agent`]).
+	fn hosts_clients(&self, p: &ProcInfo) -> bool {
+		let _ = p;
+		false
+	}
+
 	/// The session run by process `p` (default: `session_of(p.pid, p.cwd)`).
 	fn session_of_proc(&self, p: &ProcInfo, home: &Path) -> Option<SessionInfo> {
 		self.session_of(p.pid, &p.cwd, home)
@@ -268,11 +275,63 @@ pub fn claude_headless(pid: u32) -> bool {
 /// with (an agent may not pass them on to hooks).
 pub fn tmux_pane(agent_pid: Option<u32>) -> Option<Pane> {
 	let own = || Pane::from_env(&std::env::var("TMUX").ok()?, &std::env::var("TMUX_PANE").ok()?);
-	let agent = || {
-		let (procs, pid) = (procs::some(), agent_pid?);
-		Pane::from_env(&procs.env_var(pid, "TMUX")?, &procs.env_var(pid, "TMUX_PANE")?)
-	};
-	own().or_else(agent)
+	own().or_else(|| process_pane(&*procs::some(), agent_pid?))
+}
+
+/// The tmux pane named by the `TMUX` and `TMUX_PANE` process `pid` started with.
+fn process_pane(procs: &dyn Procs, pid: u32) -> Option<Pane> {
+	Pane::from_env(&procs.env_var(pid, "TMUX")?, &procs.env_var(pid, "TMUX_PANE")?)
+}
+
+/// The agent process a hook of `a` runs under and its tmux pane: [`agent_pid`] and [`tmux_pane`]. When that process
+/// runs sessions for other clients ([`AgentAdapter::hosts_clients`]), the hook's environment is the server's, from
+/// whichever pane first started it. Then both come from the session's terminal UI, found by the session's folder `cwd`
+/// ([`terminal_ui`]), the pane from that UI's own environment; none found, or several: neither.
+pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>) {
+	let pid = agent_pid(a);
+	if !pid.and_then(process).is_some_and(|p| a.hosts_clients(&p)) {
+		return (pid, tmux_pane(pid));
+	}
+	// A table that knows no terminals finds no UI: spare the hook the scan.
+	if !procs::TERMINALS {
+		return (None, None);
+	}
+	let procs = procs::all();
+	match terminal_ui(a, &*procs, Path::new(cwd)) {
+		Ok(ui) => (Some(ui), process_pane(&*procs, ui)),
+		Err(_) => (None, None),
+	}
+}
+
+/// The terminal UI of a session in folder `cwd` whose hooks run under a server of `a`. No file ties a Codex terminal
+/// UI to its session (HOOKS.md), so it is the one terminal held in the foreground by processes of `a` and of this
+/// user, other than servers, that work in `cwd`. A launcher and the program it starts share a terminal and count
+/// once; the lowest pid is taken. No such terminal, or several: an error that says so.
+pub(crate) fn terminal_ui(a: &dyn AgentAdapter, procs: &dyn Procs, cwd: &Path) -> Result<u32, String> {
+	let me = procs.me().ok_or("this user is unknown")?;
+	// `/proc/PID/cwd` is a real path.
+	let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+	let mut found: Vec<(u64, u32)> = procs
+		.pids()
+		.into_iter()
+		.filter_map(|pid| procs.read(pid))
+		.filter(|p| p.user.as_ref() == Some(&me) && p.cwd == cwd && a.owns(p) && !a.hosts_clients(p))
+		.filter_map(|p| Some((p.terminal?, p.pid)))
+		.collect();
+	found.sort_unstable();
+	found.dedup_by_key(|f| f.0);
+	match found[..] {
+		[(_, pid)] => Ok(pid),
+		[] => Err(format!(
+			"no {} process holds a terminal in the session's folder",
+			a.name()
+		)),
+		_ => Err(format!(
+			"{} terminals run {} in the session's folder",
+			found.len(),
+			a.name()
+		)),
+	}
 }
 
 /// The text that shows `messages` to an agent: each one wrapped by [`format_message`], a blank line between.
@@ -394,6 +453,9 @@ mod procs {
 	pub(crate) fn some() -> Box<dyn Procs> {
 		all()
 	}
+
+	/// It says which process holds a terminal in the foreground ([`super::ProcInfo::terminal`]).
+	pub(crate) const TERMINALS: bool = true;
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -436,6 +498,9 @@ pub struct ProcInfo {
 	pub started_ms: Option<u64>,
 	/// The user it runs as: its real uid (on Windows the account's SID); `None` when unreadable.
 	pub user: Option<String>,
+	/// Its controlling terminal (device number) while its process group is that terminal's foreground group; `None`
+	/// without one, in the background, or where the process table does not say (macOS, Windows).
+	pub terminal: Option<u64>,
 }
 
 impl ProcInfo {
@@ -446,6 +511,9 @@ impl ProcInfo {
 		// `comm` may hold spaces and parentheses: the fields start after the last `)`.
 		let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
 		let ppid = fields.get(1)?.parse().ok()?;
+		// pgrp, tty_nr and tpgid (-1 without a terminal, so no number).
+		let num = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok());
+		let terminal = num(4).filter(|t| *t != 0 && num(2).is_some() && num(2) == num(5));
 		// ponytail: assumes USER_HZ = 100, true on every mainstream Linux; read sysconf if one differs.
 		let started_ms = fields
 			.get(19)
@@ -470,6 +538,7 @@ impl ProcInfo {
 			cwd: std::fs::read_link(dir.join("cwd")).unwrap_or_default(),
 			started_ms,
 			user: uid_of(&dir),
+			terminal,
 		})
 	}
 }
@@ -540,7 +609,8 @@ fn whoami_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs,
 					agent: a.name().into(),
 					id,
 					cwd: path_str(&p.cwd),
-					pid: Some(p.pid),
+					// A server outlives the sessions it runs: no proof that this one lives.
+					pid: (!a.hosts_clients(&p)).then_some(p.pid),
 					started_ms: p.started_ms,
 					last_seen_ms: now_ms(),
 					..Default::default()
@@ -580,6 +650,8 @@ struct Agent {
 	procs: &'static [&'static str],
 	/// Text that must appear in the command line too (for generic process names).
 	argv_hint: Option<&'static str>,
+	/// The first argument of a process that runs sessions for other clients (Codex: `app-server`).
+	server: Option<&'static str>,
 	env: Option<&'static str>,
 	/// Events to register; every one of them can carry text.
 	events: &'static [&'static str],
@@ -604,6 +676,7 @@ fn builtin() -> Vec<Agent> {
 			name: "claude",
 			procs: &["claude"],
 			argv_hint: None,
+			server: None,
 			env: Some("CLAUDE_CODE_SESSION_ID"),
 			events: &["SessionStart", "UserPromptSubmit", "PostToolUse"],
 			out: Out::Nested,
@@ -620,6 +693,7 @@ fn builtin() -> Vec<Agent> {
 			name: "codex",
 			procs: &["codex"],
 			argv_hint: None,
+			server: Some("app-server"),
 			env: Some("CODEX_THREAD_ID"),
 			events: &["SessionStart", "UserPromptSubmit", "PostToolUse"],
 			out: Out::Nested,
@@ -637,6 +711,7 @@ fn builtin() -> Vec<Agent> {
 			name: "copilot",
 			procs: &["copilot"],
 			argv_hint: None,
+			server: None,
 			env: None,
 			events: &["sessionStart", "userPromptSubmitted", "postToolUse"],
 			out: Out::Flat("additionalContext"),
@@ -653,6 +728,7 @@ fn builtin() -> Vec<Agent> {
 			name: "cursor",
 			procs: &["cursor-agent", "agent"],
 			argv_hint: Some("cursor"),
+			server: None,
 			env: Some("CURSOR_CONVERSATION_ID"),
 			events: &["sessionStart", "beforeSubmitPrompt", "postToolUse"],
 			out: Out::Flat("additional_context"),
@@ -669,6 +745,7 @@ fn builtin() -> Vec<Agent> {
 			name: "vibe",
 			procs: &["vibe-app-server", "vibe-rs", "vibe", "vibe-acp"],
 			argv_hint: None,
+			server: None,
 			env: None,
 			events: &["session_start", "pre_agent", "post_tool"],
 			out: Out::SnakeNested,
@@ -685,6 +762,7 @@ fn builtin() -> Vec<Agent> {
 			name: "antigravity",
 			procs: &["agy"],
 			argv_hint: None,
+			server: None,
 			env: Some("ANTIGRAVITY_CONVERSATION_ID"),
 			events: &["SessionStart", "PreInvocation"],
 			out: Out::InjectSteps,
@@ -789,6 +867,11 @@ impl AgentAdapter for Agent {
 
 	fn owns(&self, p: &ProcInfo) -> bool {
 		p.names.iter().any(|n| self.procs.contains(&n.as_str())) && self.argv_hint.is_none_or(|h| p.cmdline.contains(h))
+	}
+
+	fn hosts_clients(&self, p: &ProcInfo) -> bool {
+		// Only the first argument: a terminal UI given a prompt that names the server is no server.
+		self.server.is_some() && p.cmdline.split(' ').nth(1) == self.server
 	}
 
 	fn session_of_proc(&self, p: &ProcInfo, home: &Path) -> Option<SessionInfo> {

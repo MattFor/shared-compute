@@ -31,6 +31,9 @@ pub(crate) fn all() -> Box<dyn Procs> {
 	})
 }
 
+/// sysinfo does not say which process holds a terminal: [`ProcInfo::terminal`] is always `None` here.
+pub(crate) const TERMINALS: bool = false;
+
 /// The process table, read one process at a time (`whoami` walks a few parents and needs nothing else).
 pub(crate) fn some() -> Box<dyn Procs> {
 	Box::new(Table {
@@ -65,6 +68,7 @@ impl Procs for Table {
 			cwd: p.cwd().map(PathBuf::from).unwrap_or_default(),
 			started_ms: Some(p.start_time() * 1000).filter(|t| *t > 0),
 			user: p.user_id().map(|u| format!("{u:?}")),
+			terminal: None,
 		})
 	}
 

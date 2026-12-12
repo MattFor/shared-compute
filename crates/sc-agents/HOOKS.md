@@ -95,12 +95,47 @@ marker gone: all three markers vanish once the composer holds text (measured).
   only from its stop event (`Stop`, `agentStop`, `Stop`). `integrate` registers it with the other hooks, and
   `doctor` says when it is missing. Codex passes `TMUX` and `TMUX_PANE` to its hooks only as an inference (the
   Codex process has them); when a hook lacks them, the pane comes from the agent process's own environment.
-- **Codex's app server: keys do not reach it.** Where Codex runs its app-server daemon (seen with the 0.177.3
-  app-server package under the 0.177.1 terminal UI), a session's hooks run under `codex app-server`, which has no
-  terminal. The session is then registered with that process, the daemon finds no pane for it, and it types
-  nothing: a real session named in `[wake] keys` got no line in 60 s. The table's Codex row is the typing alone.
-  Keys through the daemon are not measured on a real Copilot or Antigravity either. Codex also asks the person to
-  review a new `Stop` hook before it runs it.
+- **Codex's app server.** Measured by the keys agent on 2026-12-12 (terminal UI 0.177.1, app-server package
+  0.177.3). `codex` in a tmux pane is one native process with no arguments: the npm launcher replaces itself through
+  `process.execve`. On a Node without `execve` the launcher stays as the parent, on the same terminal. The UI talks
+  over a Unix socket to `codex app-server --listen`, a child of `codex app-server daemon` (parent pid 1). Neither
+  server has a terminal. Hooks run under `--listen` with the environment the daemon started with: its `TMUX` and
+  `TMUX_PANE` named the pane that first started it, in a tmux server gone long before. Earlier builds registered
+  the session with the server's pid and that pane. So keys found no pane that runs the agent: a real session named
+  in `[wake] keys` got no line in 60 s.
+- **Nothing ties the Codex terminal UI to its session id** (measured, same session). Not its arguments: none for a
+  new session (`codex resume ID` would name one). Not its open files: its tty, sockets and Codex's SQLite
+  databases. The server, not the UI, holds the rollout and `thread-writer-locks/<id>.lock`. Not its environment:
+  no thread id. Not its socket: it goes to the server, the same for every thread. Of the files Codex writes,
+  `tui-thread-reference-capabilities/<id>` is an empty file made at thread start and held by no process. The
+  `threads` table of `state_5.sqlite` has no pid. In `logs_2.sqlite` the server's rows tie thread ids to its own
+  connection numbers, and the UI's rows carry its pid but no thread id. The daemon reads no SQLite in any case.
+- **So one narrow rule.** The agent process above a hook may run sessions for other clients (Codex: its first
+  argument is `app-server`). Then the hook looks for `codex` processes of this user, other than servers, whose
+  working folder is the hook's `cwd`. It takes the one terminal they hold in the foreground. A launcher and its
+  binary on one terminal count once. That terminal's process is the session's agent process, and its own `TMUX`
+  and `TMUX_PANE` name the pane, never the hook's. None, or several: the hook names no process and no pane, and
+  the session gets notices. Each hook event names the pane anew. Measured on the real Codex: the UI's working
+  folder is the session's `cwd`, and it holds its pane's terminal in the foreground. The server's working folder
+  was that folder too, so the server is skipped by its argument, not by its folder. The rule is checked against
+  stand-ins only: the line typed through the daemon into a real Codex under its app server is the orchestrator's
+  to prove.
+- **Limits of the rule.** Two Codex terminal UIs in one folder get no keys. The server runs the turn, so a hook
+  can fire for a session with no terminal UI of its own in the foreground. That session may belong to an editor
+  extension, its UI may have quit or been suspended mid-turn, or it may be a thread the turn spawned with an id of
+  its own. Then it is tied to the one other terminal UI in its folder. A UI that started a new session (`/new`)
+  keeps the older session's keys until the new one's first hook event. From then the daemon gives keys only to the
+  session that last reported the process. On macOS the process table does not say which process holds a terminal,
+  so such a session gets notices there.
+- **Before the first prompt.** The terminal UI makes its thread at start (`tui-thread-reference-capabilities/<id>`
+  appeared then) but writes no rollout and fires no hook until the first prompt. The server's log shows three hook
+  runs after the first `turn/start` and none before; two `SessionStart` commands and one `UserPromptSubmit` were
+  registered, so `SessionStart` runs at the first turn (inferred from the count: the log names no event). Until
+  then, discovery finds the UI process and takes the newest rollout with its folder, an older session's. So
+  `sessions` lists the UI under the old id with no hooks. After the first prompt the hooks register the new id.
+  Discovery cannot do better: no file ties the UI to its thread.
+- Keys through the daemon are not measured on a real Copilot or Antigravity. Codex asks the person to review a new
+  or changed hook ("Hooks need review") and runs it only once trusted.
 - **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
   saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
 
@@ -125,7 +160,8 @@ marker gone: all three markers vanish once the composer holds text (measured).
 - Examined: 0.172.0. The `hooks` feature is `stable` and on by default (`codex features list`).
 - Processes: `codex`. The npm launcher (`node .../codex`) wraps the native binary. Commands it runs get
   `CODEX_THREAD_ID` (inferred from the binary's strings, not seen in a live shell). A `codex app-server` process
-  hosts threads for several clients, so discovery skips it and `whoami` relies on `CODEX_THREAD_ID`.
+  hosts threads for several clients, so discovery skips it and `whoami` relies on `CODEX_THREAD_ID`, with no pid.
+  Hooks may run under it: then the session's process is its terminal UI (see Wake).
 - Live sessions: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` (or under `$CODEX_HOME`). Its first
   line is `{"type": "session_meta", "payload": {"id", "cwd", ...}}`, and `payload.id` equals the hook's
   `session_id`. No file names the pid, so discovery takes the newest rollout whose cwd matches the process's.

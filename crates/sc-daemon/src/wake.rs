@@ -218,7 +218,8 @@ impl Wake {
 			(s.activity, s.at, s.at_ms) = (r.activity, Instant::now(), s.at_ms.max(r.at_ms));
 		}
 		s.pid = r.pid.or(s.pid);
-		s.pane = r.pane.or(s.pane.take());
+		// A hook names the pane its session runs in now, none included (a Codex terminal UI not found).
+		s.pane = if r.waiter { r.pane.or(s.pane.take()) } else { r.pane };
 		if r.person {
 			s.unattended = 0;
 		}
@@ -243,6 +244,17 @@ impl Wake {
 			.filter(|(_, s)| s.waiter.is_some())
 			.map(|(k, _)| k.clone())
 			.collect()
+	}
+
+	/// Whether another session of `key`'s agent reported `key`'s agent process since `key` did: a process runs one
+	/// session at a time (Codex's `/new`), so its pane is no longer `key`'s.
+	fn superseded(&self, key: &Key) -> bool {
+		let Some(s) = self.sessions.get(key).filter(|s| s.pid.is_some()) else {
+			return false;
+		};
+		self.sessions
+			.iter()
+			.any(|(k, o)| k != key && k.0 == key.0 && o.pid == s.pid && o.at >= s.at)
 	}
 
 	/// Drop sessions whose agent process is gone, or, with none known, that went quiet long ago.
@@ -580,11 +592,10 @@ async fn round(node: &Arc<Node>) {
 		let now = Instant::now();
 		for (key, s) in w.sessions.iter_mut() {
 			let a = sc_agents::adapter(&key.0);
-			let keys = sc_agents::keys::AVAILABLE
+			let wanted = sc_agents::keys::AVAILABLE
 				&& a.as_ref().and_then(|a| a.prompt_marker()).is_some()
-				&& cfg.wake.keys.contains(&key.0)
-				&& s.pane.is_some()
-				&& s.pid.is_some();
+				&& cfg.wake.keys.contains(&key.0);
+			let keys = wanted && s.pane.is_some() && s.pid.is_some();
 			let native = cfg.wake.native && a.is_some_and(|a| !a.wake_events().is_empty());
 			let plan = plan(s, now, &cfg.wake, keys, native);
 			if plan == Plan::Nothing {
@@ -605,6 +616,13 @@ async fn round(node: &Arc<Node>) {
 				(false, false) => sc_agents::keys::KEYS_LINE,
 			};
 			let capped = s.capped(&cfg.wake);
+			if wanted && !keys && plan == Plan::Notice && s.activity == Activity::Stopped {
+				debug!(
+					session = %key.1,
+					"no keys: its hooks named no tmux pane or agent process (run outside tmux, or under a server such as \
+					 Codex's app server with no single terminal UI of the agent in the session's folder)"
+				);
+			}
 			todo.push(Todo {
 				key: key.clone(),
 				plan,
@@ -643,6 +661,9 @@ async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant)
 		let s = w.sessions.get(key).ok_or("the session is gone")?;
 		if s.at != planned {
 			return Err("a hook event came after the stop event".into());
+		}
+		if w.superseded(key) {
+			return Err("a newer session of the agent reported its agent process".into());
 		}
 		(s.pane.clone(), s.pid)
 	};
@@ -971,6 +992,53 @@ mod tests {
 		let long = "x".repeat(10 * 1024);
 		assert!(!w.hint_due(&key, &long, t0, true), "a 10 KiB subagent name");
 		assert!(w.sessions[&key].hinted.iter().all(|(s, _)| s.len() <= SUBAGENT_LEN));
+	}
+
+	/// A process runs one session at a time: after `/new` in a Codex terminal UI, keys for the old session would reach
+	/// the new one. And a hook that names no pane (no single Codex terminal UI found) leaves the session none.
+	#[test]
+	fn keys_follow_the_session_that_last_reported_the_process() {
+		let mut w = Wake::default();
+		let (x, z): (Key, Key) = (("codex".into(), "x".into()), ("codex".into(), "z".into()));
+		let pane = Some(Pane {
+			socket: "/tmp/s".into(),
+			pane: "%1".into(),
+		});
+		let with_pane = |activity| Report {
+			pane: pane.clone(),
+			..hook(activity, Some(7))
+		};
+		w.report(x.clone(), with_pane(Activity::Stopped));
+		w.report(("claude".into(), "c".into()), hook(Activity::Working, Some(7)));
+		assert!(!w.superseded(&x), "another agent's session");
+		std::thread::sleep(Duration::from_millis(2));
+		w.report(z.clone(), with_pane(Activity::Working));
+		assert!(w.superseded(&x) && !w.superseded(&z));
+		std::thread::sleep(Duration::from_millis(2));
+		w.report(x.clone(), with_pane(Activity::Stopped));
+		assert!(!w.superseded(&x) && w.superseded(&z), "x resumed in the process");
+
+		w.report(x.clone(), hook(Activity::Stopped, None));
+		assert_eq!(
+			(w.sessions[&x].pane.as_ref(), w.sessions[&x].pid),
+			(None, Some(7)),
+			"no pane from the last hook, none kept"
+		);
+		w.report(
+			x.clone(),
+			Report {
+				waiter: true,
+				..with_pane(Activity::Stopped)
+			},
+		);
+		w.report(
+			x.clone(),
+			Report {
+				waiter: true,
+				..hook(Activity::Stopped, None)
+			},
+		);
+		assert!(w.sessions[&x].pane.is_some(), "a waiter that names none keeps it");
 	}
 
 	#[test]

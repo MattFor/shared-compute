@@ -1342,9 +1342,10 @@ the session is `working` until its next hook event. A waiter's report changes th
 newer than the last report: a waiter that reconnects mid-turn after a restart does not make the session idle. At
 most 256 sessions are kept. A new one replaces the oldest without a waiter, else the oldest (whose waiter then
 ends), and the daemon refuses a new waiter while all 256 have one. A session whose agent process is gone is
-dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of it; a
-native waiter reconnects and registers its session again (Daemon restart, below), and a session without one is
-deaf until its next hook event.
+dropped, and one with no known process 12 hours after its last hook event. A server that runs sessions for other
+clients outlives them, so it is never a session's agent process (`keys` below says what is). A daemon restart
+forgets all of it; a native waiter reconnects and registers its session again (Daemon restart, below), and a
+session without one is deaf until its next hook event.
 
 **Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
 one of its config peers without `group`. A message from this node came through the local API, which answers only
@@ -1404,10 +1405,19 @@ in over a link in this node's own name, so a remote node cannot send as this nod
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
    Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
    live session has it (Codex, Copilot, Antigravity). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
-   learns that the session is idle. Every check runs at the moment of typing:
+   learns that the session is idle. The agent process is the nearest one of the agent above the hook. When that
+   one runs sessions for other clients and has no terminal (Codex's app server, whose environment names whichever
+   pane first started it), no file ties a terminal UI to the session (HOOKS.md). So the hook takes the one terminal
+   held in the foreground by the agent's processes of this user, other than such servers, whose working folder is
+   the session's `cwd`. A launcher and its program on one terminal count once. That terminal's process is the agent
+   process, and its own `TMUX` and `TMUX_PANE` name the pane. None, or several: the hook names no process and no
+   pane. Each hook event names the pane anew: a session whose last hook named none has none. A process runs one
+   session at a time, so a session gets no keys once another session of the agent reported its process later
+   (Codex's `/new`). Every check runs at the moment of typing:
    - the session's last hook event was a stop event;
-   - the pane named by the hook's `TMUX` and `TMUX_PANE` (else by the agent process's own) still runs the agent
-     process: the pane's process is that process or one of its ancestors;
+   - the pane named by the hook's `TMUX` and `TMUX_PANE` (else by the agent process's own; under a server, only by
+     the terminal UI's own) still runs the agent process: the pane's process is that process or one of its
+     ancestors;
    - the agent holds the pane's terminal (`#{pane_tty}`): it is the agent's controlling terminal and its stdin, and
      the agent's process group is the terminal's foreground group (Linux: `/proc/PID/stat` and fd 0; other Unix:
      `ps` and `lsof`). An agent that runs in the background, is suspended, or was started from another terminal in
@@ -1426,6 +1436,12 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    `TMUX` names, with the values checked and passed as arguments. Each tmux command gets 2 s, then it is killed, so
    a tmux server that never answers cannot stop the wake task; it runs with only `PATH`, `HOME` and `TMUX_TMPDIR`
    from the daemon's environment, since the tmux client sends its environment to the server. Windows has no `keys`.
+   The `debug` log says why a session got a notice instead (a failed check, or no pane or process known), never
+   the text. Known limits of the folder rule: two terminal UIs in one folder get no keys. A session with no
+   terminal UI of its own in the foreground when its hook fires (an editor's, one whose UI quit or was suspended
+   mid-turn, a thread the turn spawned) is tied to the one other terminal UI in its folder. A UI that started a new
+   session keeps the older one's keys until the new one's first hook event. macOS's process table does not say who
+   holds a terminal, so such a session gets notices there.
 3. `notice` (`[wake] notice`, default on): a notice by the `active` route, topic `agent-message`, naming the session
    (its name or folder, its address) and the sending node. It carries nothing of the text.
 
