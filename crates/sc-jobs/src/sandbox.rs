@@ -223,17 +223,23 @@ impl Sandbox {
 		}
 	}
 
-	/// Remove what outlives a killed command: a podman container keeps running when its client dies.
+	/// Remove what outlives a killed command: a podman container keeps running when its client dies. The kill also
+	/// takes conmon, which carries the job's mark; the first `rm` then stops the container but fails to remove it
+	/// (podman 5.4: "conmon exited prematurely"), and a second one removes it.
 	pub async fn cleanup(&self) {
 		let Backend::Podman(prog) = &self.backend else { return };
-		let mut c = tokio::process::Command::new(prog);
-		c.args(["rm", "--force", "--ignore", "--time", "0", &self.name])
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.kill_on_drop(true);
-		if let Ok(mut child) = c.spawn() {
-			let _ = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+		for _ in 0..2 {
+			let mut c = tokio::process::Command::new(prog);
+			c.args(["rm", "--force", "--ignore", "--time", "0", &self.name])
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.kill_on_drop(true);
+			let Ok(mut child) = c.spawn() else { return };
+			match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+				Ok(Ok(s)) if !s.success() => continue,
+				_ => return,
+			}
 		}
 	}
 }
