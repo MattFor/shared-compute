@@ -158,6 +158,7 @@ async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
 		 cat {m} 2>/dev/null && echo LEAK; ls {s} >/dev/null 2>&1 && echo LISTED; \
 		 touch {o}/new 2>/dev/null && echo WROTE; rm -f {o}/keep 2>/dev/null; \
 		 test -e /proc/{pid} && echo SEES-HOST; echo procs=$(ls /proc | grep -c '^[0-9]'); \
+		 grep -E '^(CapEff|NoNewPrivs):' /proc/self/status; \
 		 ln -s {m} leak; ln -s {o} dlink; printf '[\"dlink/keep\"]' > .shared-compute-manifest; echo SANDBOX-OK",
 		m = secret.join("marker").display(),
 		s = secret.display(),
@@ -182,6 +183,10 @@ async fn sees_and_changes_only_its_workspace(backend: SandboxBackend) {
 	for bad in ["LEAK", "LISTED", "WROTE", "SEES-HOST"] {
 		assert!(!out.contains(bad), "{bad}: {out}");
 	}
+	assert!(
+		out.contains("CapEff:\t0000000000000000\nNoNewPrivs:\t1\n"),
+		"no capabilities, no_new_privs: {out}"
+	);
 	let procs: u32 = out
 		.split("procs=")
 		.nth(1)
