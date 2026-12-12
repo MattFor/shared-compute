@@ -152,7 +152,10 @@ impl Net {
 	fn start(&self, req: RunRequest) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<JobEvent>) {
 		let (tx, rx) = mpsc::channel(1024);
 		let (o, nodes) = (self.origin.clone(), self.nodes.clone());
-		(tokio::spawn(async move { o.run(req, nodes, tx).await }), rx)
+		(
+			tokio::spawn(async move { o.run(JobId::random(), req, nodes, tx).await }),
+			rx,
+		)
 	}
 
 	async fn run(&self, req: RunRequest) -> (anyhow::Result<()>, Vec<JobEvent>) {
@@ -606,7 +609,12 @@ async fn origin_refuses_hostile_artefacts() {
 	};
 	let (etx, mut erx) = mpsc::channel(64);
 	origin
-		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
 		.await
 		.unwrap();
 	let mut evs = Vec::new();
@@ -695,7 +703,12 @@ async fn run_scripted(origin: &Origin, root: &Path, mut req: RunRequest) -> (any
 	req.shell = Some("true".into());
 	let (etx, mut erx) = mpsc::channel(256);
 	let r = origin
-		.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+		.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
 		.await;
 	let evs: Vec<JobEvent> = std::iter::from_fn(|| erx.try_recv().ok()).collect();
 	let job = evs
@@ -1288,6 +1301,48 @@ async fn wakes_an_offline_node() {
 	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
 }
 
+/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion.
+#[cfg(unix)]
+struct Unblock(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unblock {
+	fn drop(&mut self) {
+		let _ = fs::OpenOptions::new().write(true).open(&self.0);
+	}
+}
+
+/// A cancel ends a job still placing, and the job shows as cancelled at once (the deploy of 2026-12-05 kept one
+/// `placing`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_cancelled_while_placing_ends_and_shows_cancelled() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	// The manifest build reads the hash cache first: a FIFO with no writer holds it there.
+	let fifo = Paths::from_home(&n.home.path().join("alpha")).hash_cache();
+	fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+	assert!(
+		std::process::Command::new("mkfifo")
+			.arg(&fifo)
+			.status()
+			.unwrap()
+			.success()
+	);
+	let _unblock = Unblock(fifo);
+	let (h, _rx) = n.start(n.req("true"));
+	eventually("the job to be listed", || n.origin.running().len() == 1).await;
+	let s = n.origin.running().remove(0);
+	assert_eq!(s.state, "placing");
+	assert!(n.origin.cancel(s.job.parse().unwrap()));
+	assert_eq!(n.origin.running()[0].state, "cancelled");
+	let r = tokio::time::timeout(Duration::from_secs(5), h)
+		.await
+		.expect("the cancel ended the job")
+		.unwrap();
+	assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+	assert!(n.origin.running().is_empty());
+}
+
 #[test]
 fn no_new_job_while_short_of_memory_or_busy() {
 	use crate::executor::room;
@@ -1447,7 +1502,12 @@ async fn a_file_goes_up_at_most_once_per_attempt() {
 		let (etx, _erx) = mpsc::channel(1024);
 		let r = tokio::time::timeout(
 			Duration::from_secs(10),
-			origin.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx),
+			origin.run(
+				JobId::random(),
+				req,
+				vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+				etx,
+			),
 		)
 		.await
 		.expect("the job ended");
@@ -1804,8 +1864,13 @@ async fn an_origin_stops_a_job_whose_frames_pile_up() {
 	let (etx, mut erx) = mpsc::channel(4);
 	let o3 = origin.clone();
 	let run = tokio::spawn(async move {
-		o3.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
-			.await
+		o3.run(
+			JobId::random(),
+			req,
+			vec![status("alpha", 0, vec![]), status("beta", 1, vec![])],
+			etx,
+		)
+		.await
 	});
 	tokio::time::timeout(Duration::from_secs(10), seen.recv())
 		.await

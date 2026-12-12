@@ -209,6 +209,10 @@ changed files come back afterwards (`--no-return` turns that off). New files, hi
 back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
 
+`run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
+anywhere with `--no-inputs --no-return`. `cancel` ends a job at any stage, placing included, with the processes it
+left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on.
+
 Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
 see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows
 it; a machine with neither refuses them instead of running them unsandboxed. A peer entry with `sandbox = true`

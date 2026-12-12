@@ -542,7 +542,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   through a path whose parent is a symlink.
 - **Lifetime**: the origin sends `Heartbeat`s anyway; an executor that has had no route to a job's origin for
   `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
-  origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once.
+  origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once,
+  and ends a job still placing (its manifest can take a while to build); `jobs` lists the job `cancelled` from that
+  moment, and the origin records it even when it was never placed.
   Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
 - **Killing**: each command of a job (runner stages too) starts with `SHARED_COMPUTE_RUN=<random>` in its
   environment and, on Linux, through `setsid`, so it leads a session of its own. A cancel, a timeout, an orphan

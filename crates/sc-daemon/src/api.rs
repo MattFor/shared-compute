@@ -613,8 +613,8 @@ const NOTE_REPEAT: Duration = Duration::from_secs(10);
 
 async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	let (tx, mut rx) = mpsc::channel(256);
-	let (n, rq, nodes) = (node.clone(), req.clone(), node.nodes());
-	let run = tokio::spawn(async move { n.origin.run(rq, nodes, tx).await });
+	let (n, rq, nodes, id) = (node.clone(), req.clone(), node.nodes(), JobId::random());
+	let run = tokio::spawn(async move { n.origin.run(id, rq, nodes, tx).await });
 	let started = now_ms();
 	let (mut job, mut placed, mut code, mut gone) = (None::<JobId>, String::new(), None, false);
 	loop {
@@ -640,14 +640,14 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 			}
 			_ = closed(r), if !gone => {
 				gone = true;
-				if let Some(j) = job {
-					node.origin.cancel(j);
-				}
+				node.origin.cancel(id);
 			}
 		}
 	}
 	let result = run.await;
-	let Some(job) = job else {
+	let cancelled = matches!(&result, Ok(Err(e)) if format!("{e:#}").contains("cancelled"));
+	// A job cancelled before it was placed is recorded too, so `jobs` shows it cancelled.
+	let Some(job) = job.or(cancelled.then_some(id)) else {
 		return send(w, &ApiResponse::End).await;
 	};
 	let mut unrecorded = false;
@@ -665,7 +665,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	}
 	let state = match &result {
 		Ok(Ok(())) if !unrecorded => "exited",
-		Ok(Err(e)) if format!("{e:#}").contains("cancelled") => "cancelled",
+		_ if cancelled => "cancelled",
 		_ => "failed",
 	};
 	let summary = JobSummary {

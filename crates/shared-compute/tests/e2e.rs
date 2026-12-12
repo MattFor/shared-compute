@@ -1585,7 +1585,7 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 					 sleep 0.1; done; echo side by side"
 				);
 				let a = &a;
-				s.spawn(move || a.sc(&["run", "--no-inputs", "--", "sh", "-c", &script]))
+				s.spawn(move || a.sc(&["run", "--no-inputs", "--no-return", "--", "sh", "-c", &script]))
 			})
 			.collect();
 		jobs.into_iter().map(|j| j.join().unwrap()).collect()
@@ -1599,4 +1599,56 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 		let me = &v.as_array().unwrap().iter().find(|n| n["info"]["name"] == "a").unwrap()["info"]["slots"];
 		me["auto"] == true && me["max"] == 8
 	});
+}
+
+/// A job cancelled while it is still placing is listed as cancelled at once and recorded so when it ends (the
+/// deploy of 2026-12-05 kept one `placing`).
+#[cfg(unix)]
+#[test]
+fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node {
+		name: "a",
+		home: root.path().join("a"),
+	};
+	std::fs::create_dir(&a.home).unwrap();
+	a.ok(&["init", "--name", "a"]);
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.env.path = std::env::var("PATH").unwrap_or_default();
+	c.jobs.probe_tools.clear();
+	c.presence.source = "none".into();
+	c.save(&p).unwrap();
+	// The manifest build reads the hash cache first: a FIFO with no writer holds the job in `placing`.
+	let fifo = p.hash_cache();
+	std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+	assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let state = |id: &str| {
+		let v = a.json(&["jobs"]);
+		v.as_array()
+			.unwrap()
+			.iter()
+			.find(|j| j["job"] == id)
+			.map(|j| j["state"].clone())
+	};
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "true"]));
+		let mut id = String::new();
+		until("the job to be listed as placing", || {
+			let v = a.json(&["jobs"]);
+			let j = v.as_array().unwrap().iter().find(|j| j["state"] == "placing");
+			j.map(|j| id = j["job"].as_str().unwrap().into()).is_some()
+		});
+		a.ok(&["cancel", &id]);
+		assert_eq!(state(&id), Some(json!("cancelled")));
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+		assert_eq!(state(&id), Some(json!("cancelled")), "recorded");
+	});
+	// Let the blocked build end, so the daemon can stop.
+	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
 }

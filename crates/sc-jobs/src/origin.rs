@@ -109,9 +109,15 @@ impl Origin {
 	/// Run a job to the end: build the manifest, place it (`nodes` from the mesh, including this node), submit,
 	/// answer `Need`s, stream `JobEvent`s into `events`, write artefacts under the root. On `Rejected` it tries
 	/// the next candidate. Returns after `Done`, a failure, or cancellation; a failure is also sent as
-	/// `JobEvent::Failed`. The job id is the one in `JobEvent::Placed`.
-	pub async fn run(&self, req: RunRequest, nodes: Vec<NodeStatus>, events: mpsc::Sender<JobEvent>) -> Result<()> {
-		let job = JobId::random();
+	/// `JobEvent::Failed`. `job` is a fresh id (`JobId::random()`), so the caller can cancel or record the job
+	/// before it is placed.
+	pub async fn run(
+		&self,
+		job: JobId,
+		req: RunRequest,
+		nodes: Vec<NodeStatus>,
+		events: mpsc::Sender<JobEvent>,
+	) -> Result<()> {
 		let kill: KillTx = Arc::new(watch::channel(None).0);
 		let summary = JobSummary {
 			job: job.to_string(),
@@ -179,6 +185,12 @@ impl Origin {
 			.values()
 			.map(|e| JobSummary {
 				ms: now.saturating_sub(e.summary.started_ms),
+				// Cancelled from the moment it is asked: placing and syncing take a while to notice.
+				state: if matches!(*e.kill.borrow(), Some(Kill::Cancel)) {
+					"cancelled".into()
+				} else {
+					e.summary.state.clone()
+				},
 				..e.summary.clone()
 			})
 			.collect()
@@ -266,6 +278,11 @@ impl Shared {
 		events: &mpsc::Sender<JobEvent>,
 	) -> Result<()> {
 		let me = self.cfg.name.clone();
+		let mut kill = self.kill_rx(job)?;
+		// A cancel ends a job still placing: a big manifest takes a while to build.
+		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes))
+			.await
+			.map_err(|_| anyhow!("cancelled"))??;
 		let Plan {
 			root,
 			cwd_abs,
@@ -274,7 +291,7 @@ impl Shared {
 			total,
 			ws,
 			mut cands,
-		} = self.prepare(req, &nodes).await?;
+		} = plan;
 		let synced = lock(&self.synced).clone();
 		let cached = |n: &str| synced.contains(&(n.to_string(), ws.clone()));
 		if !cands.iter().any(|c| c.eligible) {
