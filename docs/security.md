@@ -604,11 +604,11 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   and only when, at the moment of typing, the session's last hook event was a stop event, the pane's process is the
   agent or one of its ancestors, the agent holds the pane's terminal in the foreground, no tmux mode is on and the
   agent's empty-prompt marker is on screen. An agent may draw its prompt just after its stop hook, so while the
-  marker is missing every check runs again every 200 ms for up to 3 s; a hook event of the session ends the wait.
-  The wake task serves one session at a time, so one wait delays others by at most 3 s. The text and Enter are
-  separate sends 300 ms apart. Enter goes once, only when the marker is gone and the typed line shows at the bottom
-  of the pane. A dialog (an update offer, a
-  trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
+  marker is missing every check runs again every 200 ms until 3 s after the stop event; a hook event of the
+  session ends the wait. Only a session that stopped less than 3 s ago waits, and the wake task serves one session
+  at a time, so such a wait delays other sessions by at most 3 s. The text and Enter are separate sends 300 ms
+  apart. Enter goes once, only when the marker is gone and the typed line shows at the bottom of the pane. A dialog
+  (an update offer, a trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
   notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
   A Codex session whose hooks run under Codex's app server takes the one Codex terminal UI of this user that holds
   a terminal in the foreground in the session's folder, and the pane that UI's own environment names. The server's

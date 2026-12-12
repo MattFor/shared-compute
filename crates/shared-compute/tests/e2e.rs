@@ -2080,6 +2080,59 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 	tmux(&["kill-server"]);
 }
 
+/// A message that arrives mid-turn wakes the session after the turn, though the agent draws its prompt only 1 s after
+/// its stop hook (Copilot does so, measured): keys look again until `SETTLE` after the stop. Skipped without tmux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_mid_turn_is_typed_once_the_prompt_follows_the_stop_hook() {
+	if Command::new("tmux").arg("-V").output().is_err() {
+		eprintln!("skipped: tmux is not installed");
+		return;
+	}
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |c| {
+		c.wake.keys = vec!["codex".into()];
+		// No gap after the daemon starts: the first look must come at the stop event.
+		c.wake.min_gap_s = 0;
+	});
+	let _stops = Stops(&a);
+	let codex = a.path("codex");
+	std::fs::copy("/bin/sh", &codex).unwrap();
+	let (ready, go, got) = (a.path("ready"), a.path("go"), a.path("got"));
+	let input = |event: &str| json!({"session_id": SID, "cwd": a.home, "hook_event_name": event, "prompt": "go on"});
+	// The turn: its prompt hook, a message from the test, its stop hook, and the prompt 1 s later.
+	let script = format!(
+		"printf 'Working\\n'; printf %s {prompt} | {bin} hook codex UserPromptSubmit >/dev/null 2>&1; : > {ready}; \
+		 while [ ! -e {go} ]; do sleep 0.1; done; printf %s {stop} | {bin} hook codex Stop >/dev/null 2>&1; sleep 1; \
+		 printf '› \\n\\n  ? for shortcuts\\r'; read l; printf %s \"$l\" > {got}; sleep 60",
+		prompt = q(&input("UserPromptSubmit").to_string()),
+		stop = q(&input("Stop").to_string()),
+		bin = q(BIN),
+		ready = q(&ready.display().to_string()),
+		go = q(&go.display().to_string()),
+		got = q(&got.display().to_string()),
+	);
+	let socket = a.path("tmux.sock").display().to_string();
+	let tmux = |args: &[&str]| {
+		let mut all = vec!["-S", socket.as_str(), "-f", "/dev/null"];
+		all.extend(args);
+		finish(a.program(Path::new("tmux"), &all, false), "", WAIT)
+	};
+	let codex = codex.display().to_string();
+	let o = tmux(&["new-session", "-d", "-x", "100", "-y", "20", &codex, "-c", &script]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	until("the prompt hook to register the session", || {
+		ready.exists() && a.has_session(SID)
+	});
+	a.ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
+	std::fs::write(&go, "").unwrap();
+	until("the line to be typed and submitted", || {
+		std::fs::read_to_string(&got).is_ok_and(|s| !s.is_empty())
+	});
+	assert_eq!(std::fs::read_to_string(&got).unwrap(), sc_agents::keys::KEYS_LINE);
+	tmux(&["kill-server"]);
+}
+
 /// A Codex session whose hooks run under Codex's app server (HOOKS.md, Wake): `uis` stand-in terminal UIs (copies of
 /// `sh` named `codex`) show the empty prompt in tmux panes in the session's folder, each writing what it reads to its
 /// own file. Then a stand-in `codex app-server` in a different folder, in a process group of its own (so it holds no

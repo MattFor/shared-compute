@@ -147,9 +147,9 @@ marker gone: all three markers vanish once the composer holds text (measured).
   Both registered with the pid of the agent process in the pane, and its pane.
 - **The stop hook comes before the prompt** (measured on Copilot 1.0.125). Copilot ran `agentStop` about 0.2 s
   before it drew `/ commands` again (two turns). Keys planned at that event found the turn's last screen, failed
-  the marker check, and the message got a notice and no wake. So the daemon waits up to 3 s for the marker after
-  the plan, and a hook event in that time ends the wait. With that, a message sent mid-turn woke the session
-  after the turn. Antigravity's prompt was back in time: a mid-turn message woke it after the turn without the wait.
+  the marker check, and the message got a notice and no wake. So the daemon looks for the marker again until 3 s
+  after the stop event, and a hook event ends the wait. With that, a message sent mid-turn woke the session after
+  the turn. Antigravity's prompt was back in time: a mid-turn message woke it after the turn without the wait.
 - **The prompt hook comes after the turn shows.** Copilot showed `Working` about 1.5 to 1.8 s before its
   `userPromptSubmitted` hook ran. A message in that gap finds the session still stopped. The marker is gone by
   then, and the prompt hook ends the wait; the hook then shows the message in that turn (all measured).
