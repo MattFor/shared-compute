@@ -208,6 +208,77 @@ async fn a_pass_waits_while_a_job_or_another_pass_holds_the_folder() {
 	assert_eq!(t.read(1, "proj/f"), None);
 }
 
+#[test]
+fn a_job_starts_only_after_an_overlapping_pass_drops_its_hold() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = fs::canonicalize(dir.path()).unwrap();
+	let (tx, _rx) = mpsc::channel(1);
+	let ws = Workspaces::new("a", Paths::from_home(&root.join("state")), tx);
+	let held = ws.hold(&root).unwrap();
+	let output = root.join("result");
+	assert!(!ws.start_job(&root, || fs::write(&output, "job").unwrap()));
+	assert!(!output.exists());
+	drop(held);
+	assert!(ws.start_job(&root, || fs::write(&output, "job").unwrap()));
+	assert_eq!(fs::read_to_string(output).unwrap(), "job");
+}
+
+#[test]
+fn a_job_registration_and_a_pass_hold_share_one_lock() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = fs::canonicalize(dir.path()).unwrap();
+	let (tx, _rx) = mpsc::channel(1);
+	let ws = Arc::new(Workspaces::new("a", Paths::from_home(&root.join("state")), tx));
+	let jobs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+	let lookup = jobs.clone();
+	let checking = ws.clone();
+	ws.set_jobs(Arc::new(move |pass_root| {
+		assert!(
+			checking.busy.try_lock().is_err(),
+			"the job check must hold the pass lock"
+		);
+		lookup
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|job| job.starts_with(pass_root) || pass_root.starts_with(job))
+	}));
+	let registered = jobs.clone();
+	let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+	let (release_tx, release_rx) = std::sync::mpsc::channel();
+	let start_ws = ws.clone();
+	let start_root = root.join("sub");
+	let registered_root = start_root.clone();
+	let start = std::thread::spawn(move || {
+		start_ws.start_job(&start_root, || {
+			assert!(
+				start_ws.busy.try_lock().is_err(),
+				"registration must hold the pass lock"
+			);
+			entered_tx.send(()).unwrap();
+			release_rx.recv().unwrap();
+			registered.lock().unwrap().push(registered_root);
+		})
+	});
+	entered_rx.recv().unwrap();
+	let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+	let pass_ws = ws.clone();
+	let pass_root = root.clone();
+	let pass = std::thread::spawn(move || {
+		locked_tx.send(pass_ws.busy.try_lock().is_err()).unwrap();
+		pass_ws.hold(&pass_root).is_ok()
+	});
+	assert!(locked_rx.recv().unwrap(), "the pass must wait for registration");
+	release_tx.send(()).unwrap();
+	assert!(start.join().unwrap());
+	assert!(!pass.join().unwrap(), "the pass must observe the registered job");
+	let job_roots = [root.join("sub"), root.clone(), root.parent().unwrap().to_path_buf()];
+	for job_root in &job_roots {
+		let result = ws.hold(job_root);
+		assert!(result.is_err(), "a pass must not hold {}", job_root.display());
+	}
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_of_many_files_both_ways_ends() {
 	let t = Two::new(true);

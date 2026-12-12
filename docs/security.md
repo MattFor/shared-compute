@@ -672,6 +672,8 @@ The rules that hold this:
   for (each within its own `max_file_mb`) plus 64 MiB; more ends the pass.
 - A status holds the folder for its scan and removes temporary files that a stopped pass left there
   (`.sc-ws-tmp-` and the tail a pass gives the name; another file with that prefix stays). It writes nothing else.
+- A pass and a job cannot write overlapping folders at the same time. The daemon serialises pass holds and job
+  registration under one lock. A job waits at most 120 s for a pass to end, then fails without starting.
 - Limits: the check before a rename and the rename are two steps, so an edit saved in the microseconds between
   them is replaced and lost, as with other sync tools. Mode changes alone are not carried; a written file takes
   the far mode without setuid bits.

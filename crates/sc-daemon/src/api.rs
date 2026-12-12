@@ -10,6 +10,7 @@ use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, 
 use sc_store::JobRecord;
 use sc_transport::local::{self, ServerRead, ServerStream, ServerWrite as OwnedWriteHalf};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,6 +20,8 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_LINE: usize = 1 << 20;
 /// Longest `Inbox { wait_s }`.
 const MAX_WAIT_S: u64 = 3600;
+const WORKSPACE_WAIT: Duration = Duration::from_secs(120);
+const WORKSPACE_POLL: Duration = Duration::from_millis(200);
 
 type Reader = BufReader<ServerRead>;
 
@@ -740,6 +743,39 @@ const NOTE_REPEAT: Duration = Duration::from_secs(10);
 async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	let (tx, mut rx) = mpsc::channel(256);
 	let (n, rq, nodes, id) = (node.clone(), req.clone(), node.nodes(), JobId::random());
+	let started = Instant::now();
+	if !begin_job(node, id, &req) {
+		send(
+			w,
+			&ApiResponse::Note {
+				message: format!("waiting for a workspace pass to release {}", req.root),
+			},
+		)
+		.await?;
+		let remaining = WORKSPACE_WAIT.saturating_sub(started.elapsed());
+		let wait = wait_for_workspace(&node.workspaces, Path::new(&req.root), remaining, || {
+			node.origin.begin(id, &req)
+		});
+		tokio::pin!(wait);
+		let registered = tokio::select! {
+			_ = closed(r) => return send(w, &ApiResponse::End).await,
+			started = &mut wait => started,
+		};
+		if !registered {
+			send(
+				w,
+				&ApiResponse::Job(JobEvent::Failed {
+					reason: format!(
+						"a workspace pass holds {} after waiting {} s",
+						req.root,
+						WORKSPACE_WAIT.as_secs()
+					),
+				}),
+			)
+			.await?;
+			return send(w, &ApiResponse::End).await;
+		}
+	}
 	let run = tokio::spawn(async move { n.origin.run(id, rq, nodes, tx).await });
 	let started = now_ms();
 	let (mut job, mut placed, mut code, mut gone) = (None::<JobId>, String::new(), None, false);
@@ -808,4 +844,58 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 		tracing::warn!("could not record job {}: {e:#}", job.short());
 	}
 	send(w, &ApiResponse::End).await
+}
+
+fn begin_job(node: &Node, job: JobId, req: &RunRequest) -> bool {
+	node.workspaces
+		.start_job(Path::new(&req.root), || node.origin.begin(job, req))
+}
+
+async fn wait_for_workspace(
+	workspaces: &sc_workspace::Workspaces,
+	root: &Path,
+	timeout: Duration,
+	mut begin: impl FnMut(),
+) -> bool {
+	let deadline = Instant::now() + timeout;
+	loop {
+		if Instant::now() >= deadline {
+			return false;
+		}
+		if workspaces.start_job(root, &mut begin) {
+			return true;
+		}
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			return false;
+		}
+		tokio::time::sleep(WORKSPACE_POLL.min(remaining)).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	#[tokio::test]
+	async fn workspace_wait_times_out_without_registering_the_job() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("project");
+		std::fs::create_dir(&root).unwrap();
+		let (tx, _rx) = mpsc::channel(1);
+		let ws = sc_workspace::Workspaces::new("test", sc_config::Paths::from_home(&dir.path().join("state")), tx);
+		let _held = ws.hold(&root).unwrap();
+		let registered = AtomicBool::new(false);
+		let waited = tokio::time::timeout(
+			Duration::from_millis(100),
+			wait_for_workspace(&ws, &root, Duration::from_millis(10), || {
+				registered.store(true, Ordering::SeqCst)
+			}),
+		)
+		.await
+		.expect("the injected wait limit ends the retry");
+		assert!(!waited);
+		assert!(!registered.load(Ordering::SeqCst));
+	}
 }

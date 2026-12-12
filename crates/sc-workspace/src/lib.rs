@@ -189,19 +189,30 @@ impl Workspaces {
 	/// Hold `root` for a pass: refused while another pass holds it, or a job of this node runs from a folder inside
 	/// or above it.
 	pub fn hold(&self, root: &Path) -> Result<Hold> {
+		let mut busy = lock(&self.busy);
 		if self.job_busy(root) {
 			bail!(
 				"a job of this node runs from {}: its results would land during the pass, so wait until it ends",
 				root.display()
 			)
 		}
-		if !lock(&self.busy).insert(root.to_path_buf()) {
+		if !busy.insert(root.to_path_buf()) {
 			bail!("another pass holds {} now: try again when it ends", root.display())
 		}
 		Ok(Hold {
 			busy: self.busy.clone(),
 			root: root.to_path_buf(),
 		})
+	}
+
+	/// Begin a job under the pass lock; `begin` registers its root before a pass can take it.
+	pub fn start_job(&self, root: &Path, begin: impl FnOnce()) -> bool {
+		let busy = lock(&self.busy);
+		if busy.iter().any(|held| overlaps(held, root)) {
+			return false;
+		}
+		begin();
+		true
 	}
 
 	/// The project folder of `cwd` here, when a pass may touch it.
@@ -299,6 +310,10 @@ impl Workspaces {
 		w.1 += 1;
 		w.1 <= OPENS_PER_MINUTE
 	}
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+	a.starts_with(b) || b.starts_with(a)
 }
 
 /// Whether this node shares workspaces with `peer` by its config: a config peer outside groups, not sandboxed,

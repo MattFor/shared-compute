@@ -134,6 +134,26 @@ impl Origin {
 		*lock(&self.s.in_use) = Some(f);
 	}
 
+	/// Register a job before it starts; a later `run` keeps this entry and remains safe to call directly.
+	pub fn begin(&self, job: JobId, req: &RunRequest) {
+		let kill: KillTx = Arc::new(watch::channel(None).0);
+		let summary = JobSummary {
+			job: job.to_string(),
+			origin: self.s.cfg.name.clone(),
+			command: req.listed(),
+			state: "placing".into(),
+			started_ms: now_ms(),
+			..Default::default()
+		};
+		lock(&self.s.jobs).entry(job).or_insert_with(|| Entry {
+			executor: String::new(),
+			frames: None,
+			kill,
+			summary,
+			root: PathBuf::from(&req.root),
+		});
+	}
+
 	/// The nodes a person is using now, as placement counts them.
 	pub fn in_use(&self) -> HashSet<String> {
 		self.s.in_use_now()
@@ -151,25 +171,7 @@ impl Origin {
 		nodes: Vec<NodeStatus>,
 		events: mpsc::Sender<JobEvent>,
 	) -> Result<()> {
-		let kill: KillTx = Arc::new(watch::channel(None).0);
-		let summary = JobSummary {
-			job: job.to_string(),
-			origin: self.s.cfg.name.clone(),
-			command: req.listed(),
-			state: "placing".into(),
-			started_ms: now_ms(),
-			..Default::default()
-		};
-		lock(&self.s.jobs).insert(
-			job,
-			Entry {
-				executor: String::new(),
-				frames: None,
-				kill,
-				summary,
-				root: PathBuf::from(&req.root),
-			},
-		);
+		self.begin(job, &req);
 		let r = self.s.run(job, &req, nodes, &events).await;
 		lock(&self.s.jobs).remove(&job);
 		if let Err(e) = &r {
