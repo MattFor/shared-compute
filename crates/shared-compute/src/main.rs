@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 mod agents;
 mod cmds;
 mod jobs;
+mod notes;
 mod out;
 mod team;
 
@@ -181,6 +182,9 @@ enum Cmd {
 	/// Lend storage: move files to a node with free disk and back.
 	#[command(subcommand)]
 	Stash(StashCmd),
+	/// Short facts agents save for a project or the whole mesh; every own machine that takes notes keeps a copy.
+	#[command(subcommand)]
+	Note(notes::NoteCmd),
 	/// Carry local TCP connections to TARGET on NODE until Ctrl-C.
 	Forward {
 		/// Node at the far end.
@@ -321,8 +325,8 @@ struct PeerAddArgs {
 	name: String,
 	/// Its key (`mldsa87-ed448:...`).
 	key: String,
-	/// What it may do here: message, jobs, introduce, store, tunnel (comma-separated; default message, or the
-	/// group's rights with --group, which this may only narrow).
+	/// What it may do here: message, jobs, introduce, store, tunnel, notes (comma-separated; default message, or
+	/// the group's rights with --group, which this may only narrow; notes only without --group).
 	#[arg(long, value_delimiter = ',')]
 	allow: Vec<String>,
 	/// What this node may send to it: jobs, store, notify (comma-separated; default all three, or the group's with
@@ -648,6 +652,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			eprintln!("cancelled {job}");
 		}
 		Cmd::Stash(s) => return jobs::stash(&paths, s, json).await,
+		Cmd::Note(n) => return notes::note(&paths, n, json).await,
 		Cmd::Forward { node, target, listen } => jobs::forward(&paths, node, target, listen).await?,
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
@@ -720,6 +725,9 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					.map(|p| parse_permission(p))
 					.collect::<Result<Vec<_>>>()?,
 			};
+			if group.is_some() && allow.contains(&Permission::Notes) {
+				bail!("`notes` is only for own peers outside groups: drop it, or add the peer without --group");
+			}
 			let send = match (&group, a.send.is_empty()) {
 				(Some(g), true) => g.send.clone(),
 				_ => parse_grants(&a.send)?,
@@ -803,7 +811,8 @@ fn parse_permission(s: &str) -> Result<Permission> {
 		"introduce" => Permission::Introduce,
 		"store" => Permission::Store,
 		"tunnel" => Permission::Tunnel,
-		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel"),
+		"notes" => Permission::Notes,
+		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel, notes"),
 	})
 }
 

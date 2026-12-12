@@ -1598,7 +1598,7 @@ any other, so its finish is announced, once: a woken turn's finish is a finish.
 ```text
 shared-compute [--json] COMMAND                    --json: JSON instead of text from read commands
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
-shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel] [--send jobs,store,notify|none]
+shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... |
                    rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
@@ -1625,6 +1625,8 @@ shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT.
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
 shared-compute jobs | cancel JOB
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
+shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
+                                                   notes for this folder's project or the whole mesh (Notes)
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
 shared-compute push NODE PATH...                  files into NODE's received folder
