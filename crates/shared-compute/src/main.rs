@@ -923,14 +923,29 @@ fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
 	}
 }
 
-/// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it has closed its API (10 s at most).
+/// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it closes its API.
 async fn stop_daemon(paths: &Paths) -> Result<()> {
-	let Ok(mut c) = connect(paths, false).await else {
-		println!("not running");
-		return Ok(());
+	stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await
+}
+
+async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<()> {
+	let deadline = tokio::time::Instant::now() + wait;
+	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
+		Ok(Ok(c)) => c,
+		Ok(Err(_)) => {
+			println!("not running");
+			return Ok(());
+		}
+		Err(_) => bail!(
+			"the daemon did not answer the initial connection before {} s; see {}",
+			wait.as_secs(),
+			paths.log().display()
+		),
 	};
 	// Stopping cancels every job still running from or on this node: say so before it happens.
-	if let Ok(ApiResponse::JobList { jobs }) = c.request(&ApiRequest::Jobs).await {
+	let response =
+		stop_before_deadline(deadline, c.request(&ApiRequest::Jobs), "the jobs request", wait, paths).await?;
+	if let ApiResponse::JobList { jobs } = response {
 		for j in jobs
 			.iter()
 			.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
@@ -949,22 +964,61 @@ async fn stop_daemon(paths: &Paths) -> Result<()> {
 	}
 	// This daemon closes an idle connection only as it stops. A new daemon answers new connections at once: an
 	// agent hook, an MCP server or a peer's `link` starts one when it needs it.
-	let mut idle = sc_transport::local::connect(&paths.socket()).await?;
-	let _ = c.request(&ApiRequest::Shutdown).await;
+	let mut idle = stop_before_deadline(
+		deadline,
+		async { Ok(sc_transport::local::connect(&paths.socket()).await?) },
+		"the idle connection",
+		wait,
+		paths,
+	)
+	.await?;
+	stop_before_deadline(
+		deadline,
+		c.request(&ApiRequest::Shutdown),
+		"the shutdown request",
+		wait,
+		paths,
+	)
+	.await?;
 	let mut byte = [0u8; 1];
 	let read = tokio::io::AsyncReadExt::read(&mut idle, &mut byte);
-	if tokio::time::timeout(std::time::Duration::from_secs(10), read)
-		.await
-		.is_err()
-	{
-		bail!("the daemon still answers after 10 s; see {}", paths.log().display())
+	if tokio::time::timeout_at(deadline, read).await.is_err() {
+		bail!(
+			"the daemon did not close the idle connection before {} s; see {}",
+			wait.as_secs(),
+			paths.log().display()
+		)
 	}
-	if sc_transport::local::connect(&paths.socket()).await.is_ok() {
+	if tokio::time::timeout_at(deadline, sc_transport::local::connect(&paths.socket()))
+		.await
+		.is_ok_and(|r| r.is_ok())
+	{
 		println!("stopped; a new daemon answers already (an agent hook, an MCP server or a peer's link started it)");
 	} else {
 		println!("stopped");
 	}
 	Ok(())
+}
+
+async fn stop_before_deadline<T>(
+	deadline: tokio::time::Instant,
+	future: impl std::future::Future<Output = Result<T>>,
+	action: &str,
+	wait: std::time::Duration,
+	paths: &Paths,
+) -> Result<T> {
+	match tokio::time::timeout_at(deadline, future).await {
+		Ok(Ok(value)) => Ok(value),
+		Ok(Err(error)) => Err(anyhow!(
+			"the daemon did not answer {action}: {error:#}; see {}",
+			paths.log().display()
+		)),
+		Err(_) => bail!(
+			"the daemon did not answer {action} before {} s; see {}",
+			wait.as_secs(),
+			paths.log().display()
+		),
+	}
 }
 
 async fn notify(paths: &Paths, a: NotifyArgs) -> Result<()> {
@@ -1012,6 +1066,30 @@ async fn link(paths: &Paths, from: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn daemon_stop_reports_a_socket_that_never_answers() {
+		let home = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(home.path());
+		paths.ensure().unwrap();
+		let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+		let (tx, rx) = std::sync::mpsc::channel();
+		let server = std::thread::spawn(move || {
+			let (_stream, _) = listener.accept().unwrap();
+			let _ = rx.recv();
+		});
+
+		let result = tokio::time::timeout(
+			std::time::Duration::from_secs(1),
+			stop_daemon_with_wait(&paths, std::time::Duration::from_millis(100)),
+		)
+		.await;
+		tx.send(()).unwrap();
+		server.join().unwrap();
+		let error = result.expect("the stop deadline").unwrap_err();
+		assert!(error.to_string().contains("jobs request"), "{error}");
+	}
 
 	#[test]
 	fn sizes() {
