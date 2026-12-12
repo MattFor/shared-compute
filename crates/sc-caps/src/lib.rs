@@ -693,16 +693,19 @@ pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Ve
 }
 
 /// Whether podman can hold a job to `--memory`, `--pids-limit` and `--cpus`: cgroup v2 with the `memory`, `pids` and
-/// `cpu` controllers delegated. On cgroup v1 rootless podman ignores the limits; without a controller it drops that
-/// limit or fails each job. Reads `host.cgroupVersion` and `host.cgroupControllers` from `podman info --format json`
-/// (libpod `define.HostInfo`); output without them counts as no.
+/// `cpu` controllers delegated, and the systemd cgroup manager. On cgroup v1 rootless podman ignores the limits;
+/// without a controller it drops that limit or fails each job; without a systemd user session it falls back to
+/// `cgroupfs` and ignores all three. Reads `host.cgroupVersion`, `host.cgroupControllers` and `host.cgroupManager`
+/// from `podman info --format json` (libpod `define.HostInfo`); output without them counts as no.
 fn podman_limits(json: &str) -> bool {
 	let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
 		return false;
 	};
 	let host = &v["host"];
 	let have = host["cgroupControllers"].as_array().map_or(&[][..], Vec::as_slice);
-	host["cgroupVersion"] == "v2" && ["memory", "pids", "cpu"].iter().all(|c| have.iter().any(|h| h == c))
+	host["cgroupVersion"] == "v2"
+		&& host["cgroupManager"] == "systemd"
+		&& ["memory", "pids", "cpu"].iter().all(|c| have.iter().any(|h| h == c))
 }
 
 /// A POSIX shell: the one on `path_env` (Android has no `/bin/sh`), else `/bin/sh`.
