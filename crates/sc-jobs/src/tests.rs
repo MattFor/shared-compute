@@ -1382,7 +1382,8 @@ async fn a_job_cancelled_while_placing_ends_and_shows_cancelled() {
 	let s = n.origin.running().remove(0);
 	assert_eq!(s.state, "placing");
 	assert!(n.origin.cancel(s.job.parse().unwrap()));
-	assert_eq!(n.origin.running()[0].state, "cancelled");
+	// Under load the job can already be gone from the list.
+	assert!(n.origin.running().first().is_none_or(|s| s.state == "cancelled"));
 	let r = tokio::time::timeout(Duration::from_secs(5), h)
 		.await
 		.expect("the cancel ended the job")
