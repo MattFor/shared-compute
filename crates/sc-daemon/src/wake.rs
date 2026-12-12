@@ -690,9 +690,13 @@ async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant)
 	let a = sc_agents::adapter(&key.0).ok_or("no such agent")?;
 	let marker = a.prompt_marker().ok_or("no prompt marker")?;
 	let path = node.path_env.clone();
-	tokio::task::spawn_blocking(move || sc_agents::keys::type_line(&pane, pid, &|p| a.owns(p), marker, &path, line))
-		.await
-		.map_err(|e| e.to_string())?
+	let (node, key) = (Arc::clone(node), key.clone());
+	let still = move || lock(&node.wake).sessions.get(&key).is_some_and(|s| s.at == planned);
+	tokio::task::spawn_blocking(move || {
+		sc_agents::keys::type_line(&pane, pid, &|p| a.owns(p), &still, marker, &path, line)
+	})
+	.await
+	.map_err(|e| e.to_string())?
 }
 
 /// A notice naming the session and the nodes its messages came from; nothing of their text. `capped`: the session
