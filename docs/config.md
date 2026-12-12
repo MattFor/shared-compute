@@ -139,15 +139,16 @@ command = 'Add-Content -LiteralPath "$HOME\notices.log" -Value ($env:SC_TITLE + 
 What each other node may cost this one; traffic over a limit is dropped (the sender's custody still ends: a message
 arrived and was refused, it was not lost).
 
-| key                  | type    | default | meaning                                                                                            |
-|----------------------|---------|---------|----------------------------------------------------------------------------------------------------|
-| `chat_per_hour`      | integer | `600`   | Chat messages accepted from one node per hour.                                                     |
-| `chat_mb_per_hour`   | integer | `16`    | Chat bytes accepted from one node per hour, in MB.                                                 |
-| `chat_text_kb`       | integer | `64`    | Longest chat text accepted, in KB; `send` refuses longer text here too.                            |
-| `unread_per_node`    | integer | `200`   | Unread messages kept from one node; more are dropped until some are read.                          |
-| `unread_per_group`   | integer | `1000`  | Unread messages kept from all members of one group together; more are dropped until some are read. |
-| `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                             |
-| `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start.      |
+| key                  | type    | default | meaning                                                                                                         |
+|----------------------|---------|---------|-----------------------------------------------------------------------------------------------------------------|
+| `chat_per_hour`      | integer | `600`   | Chat messages accepted from one node per hour.                                                                  |
+| `chat_mb_per_hour`   | integer | `16`    | Chat bytes accepted from one node per hour, in MB.                                                              |
+| `chat_text_kb`       | integer | `64`    | Longest chat text accepted, in KB; `send` refuses longer text here too.                                         |
+| `unread_per_node`    | integer | `200`   | Unread messages kept from one node; more are dropped until some are read.                                       |
+| `unread_per_group`   | integer | `1000`  | Unread messages kept from all members of one group together; more are dropped until some are read.              |
+| `files_mb_per_node`  | integer | `2048`  | Drops (attachments, pushes) kept here from one node, in MB, until they expire or are deleted; more are refused. |
+| `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                                          |
+| `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start.                   |
 
 `notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
 `notify`.
@@ -192,20 +193,21 @@ Open invites are advertised on the local network while they last, whatever `mdns
 A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
 other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
 
-| key                | type                                | default                    | meaning                                                                                                                               |
-|--------------------|-------------------------------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
-| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                                                     |
-| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                                           |
-| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                                                 |
-| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                                       |
-| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                                           |
-| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here. Unset: `policy.introduced_allow`. Always narrowed to `allow`.                         |
-| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce. Unset: `policy.introduced_send`. Always narrowed to `send`.                 |
-| `max_jobs`         | integer                             | `0`                        | Most jobs of the group's members running here at once, counted inside `jobs.max_jobs`. 0: only `jobs.max_jobs`.                       |
-| `cpus_per_job`     | integer                             | `0`                        | CPUs for each of the members' jobs. 0: `jobs.cpus_per_job`. Only ever lowers it.                                                      |
-| `max_runtime_s`    | integer                             | `0`                        | Longest run of one of the members' jobs, in seconds; also caps a job's own `--timeout`. 0: `jobs.max_runtime_s`. Only ever lowers it. |
-| `files_max_mb`     | integer                             | `0`                        | Largest drop (`send --attach`, `push`) one member may send here, in MB. 0: `files.max_mb`. Only ever lowers it.                       |
-| `stash_max_gb`     | integer                             | `0`                        | Space all members together may fill with stashed files and kept job results here, in GB. 0: only `stash.max_gb`.                      |
+| key                | type                                | default                    | meaning                                                                                                                                     |
+|--------------------|-------------------------------------|----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------|
+| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                                                           |
+| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                                                 |
+| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                                                       |
+| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                                             |
+| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                                                 |
+| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here. Unset: `policy.introduced_allow`. Always narrowed to `allow`.                               |
+| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce. Unset: `policy.introduced_send`. Always narrowed to `send`.                       |
+| `max_jobs`         | integer                             | `0`                        | Most jobs of the group's members running here at once, counted inside `jobs.max_jobs`. 0: only `jobs.max_jobs`.                             |
+| `cpus_per_job`     | integer                             | `0`                        | CPUs for each of the members' jobs. 0: `jobs.cpus_per_job`. Only ever lowers it.                                                            |
+| `max_runtime_s`    | integer                             | `0`                        | Longest run of one of the members' jobs, in seconds; also caps a job's own `--timeout`. 0: `jobs.max_runtime_s`. Only ever lowers it.       |
+| `files_max_mb`     | integer                             | `0`                        | Largest drop (`send --attach`, `push`) one member may send here, in MB. 0: `files.max_mb`. Only ever lowers it.                             |
+| `stash_max_gb`     | integer                             | `0`                        | Space all members together may fill with stashed files and kept job results here, in GB. 0: only `stash.max_gb`.                            |
+| `files_total_mb`   | integer                             | `0`                        | Drops all members together may keep here, in MB, counted by the group each arrived for. 0: `limits.files_mb_per_node`. Only ever lowers it. |
 
 Its members are its peers and the nodes they introduce. `invite` and `join` make a group with these defaults when the
 config has none of that name (`join` joins an existing group only when named with `--group`, or when the inviter is in
@@ -224,7 +226,9 @@ with `jobs` in both `allow` and `introduced_allow`.
 The limits apply to all members together, on this node, keyed on the group this node puts the member in (never on
 what the member says). A job over `max_jobs` is refused with a reason that names the group's limit, or waits with
 `--queue`. A stash offer is refused when what the group holds here, plus what its offers still arriving promise,
-would pass `stash_max_gb`; an item counts for the group it was stored for. A job or offer from a group this config no
+would pass `stash_max_gb`; an item counts for the group it was stored for. A drop is refused when the drops kept from
+the group, plus those still arriving, would pass `files_total_mb`. Kept job results of a member need `stash.max_gb`
+above 0 and room within it and `stash_max_gb`. A job or offer from a group this config no
 longer has is refused. The limits are read from the config each time, so a reload applies them to the next job.
 
 ## `[[peer]]`

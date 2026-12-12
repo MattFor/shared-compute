@@ -616,8 +616,14 @@ counts the room promised to offers still arriving (drops included) and keeps a t
 offer from a member of a group (see Teams) also meets that group's `[[group]]` entry: a drop at most `files_max_mb`,
 and a stash offer only while everything held for the group plus what its offers still arriving promise stays within
 `stash_max_gb`. A held item counts for the group it was stored for (`meta.json` records it, kept job results
-included), whoever stored it, so names the group introduces later cannot dodge the limit; an offer whose group the
-config no longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
+included), whoever stored it, so names the group introduces later cannot dodge the limit. Drops kept from one node
+stop at `limits.files_mb_per_node` (2048), and drops kept from all of a group's members together at its
+`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving.
+`<received>/.drops` records each drop's origin, size and the group it arrived for; a drop whose folder is gone
+(expired or deleted) no longer counts. The executor checks kept job results the same way before it writes them: a
+group member's only within `stash.max_gb` (0 keeps none for groups) and the group's `stash_max_gb`, another node's
+within `stash.max_gb` when it is set, and every one above `stash.min_free_gb`. An offer whose group the config no
+longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.
 
@@ -703,6 +709,7 @@ cpus_per_job = 4                   # default 0: `jobs.cpus_per_job`; only ever l
 max_runtime_s = 3600               # default 0: `jobs.max_runtime_s`; only ever lowers it
 files_max_mb = 64                  # default 0: `files.max_mb`; only ever lowers it
 stash_max_gb = 10                  # default 0: only `stash.max_gb` limits what the group stashes here
+files_total_mb = 512               # default 0: `limits.files_mb_per_node`; drops of all members together
 
 [[peer]]
 name = "guest"
@@ -757,7 +764,8 @@ A group's **members** are its config peers and the nodes they introduced. What a
 - **Limits**, checked by the executing or holding node against the origin's group as it sees it
   (`Delivery.group`: the peer entry's group, or the introducer's), whatever the origin sent: `max_jobs` jobs of the
   group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
-  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything held
+  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
+  from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
   limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
@@ -1077,6 +1085,7 @@ chat_mb_per_hour = 16
 chat_text_kb = 64
 unread_per_node = 200
 unread_per_group = 1000         # all members of one group together
+files_mb_per_node = 2048        # drops kept from one node
 notices_per_minute = 10
 notify_commands = 2             # at once, for all nodes
 
@@ -1094,7 +1103,8 @@ allow = ["message", "introduce"]
 send = []
 sandbox = true
 share_sessions = false
-# introduced_allow, introduced_send, max_jobs, cpus_per_job, max_runtime_s, files_max_mb, stash_max_gb: see Teams
+# introduced_allow, introduced_send, max_jobs, cpus_per_job, max_runtime_s, files_max_mb, stash_max_gb,
+# files_total_mb: see Teams
 
 [[peer]]
 name = "desktop"

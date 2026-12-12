@@ -27,7 +27,7 @@ use sc_proto::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,9 @@ struct Record {
 	rules: Option<KeptRules>,
 }
 
+/// Drops kept in `received`, by origin and item: the origin's group when each arrived, and its bytes.
+type Drops = BTreeMap<(String, MsgId), (Option<String>, u64)>;
+
 /// Both roles of one node.
 pub struct Stash {
 	cfg: Arc<Config>,
@@ -85,6 +88,9 @@ pub struct Stash {
 	index: Mutex<()>,
 	/// Verified drops not yet taken by the daemon.
 	arrived: Mutex<Vec<(String, MsgId, PathBuf)>>,
+	/// Holder side: drops kept in `received`, by origin and item: the origin's group when it arrived, and the bytes.
+	/// Kept in `<received>/.drops`; a drop whose folder is gone (expired, deleted) no longer counts.
+	drops: Mutex<Drops>,
 }
 
 /// Whether the daemon must check the `store` permission before handing `msg` to [`Stash::deliver`]: only for a
@@ -162,6 +168,7 @@ impl Stash {
 				}
 			}
 		}
+		let drops = Mutex::new(load_drops(&paths.received()));
 		Self {
 			cfg,
 			paths,
@@ -173,6 +180,7 @@ impl Stash {
 			lists: Mutex::default(),
 			index: Mutex::default(),
 			arrived: Mutex::default(),
+			drops,
 		}
 	}
 
@@ -920,6 +928,9 @@ impl Stash {
 		if held.contains_key(&(from.to_string(), item)) || dst.exists() {
 			bail!("item {item} exists")
 		}
+		if drop {
+			self.drop_room(from, group, &held, total)?;
+		}
 		let reserved = held.values().filter(|h| !h.drop).map(|h| h.inc.total).sum::<u64>();
 		if !drop
 			&& self.held_bytes(|_| true).saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB)
@@ -1014,6 +1025,13 @@ impl Stash {
 			let dst = self.received_dir(from, item);
 			fs::rename(&h.partial, &dst)?;
 			os::sync_dir(&self.paths.received().join(from))?;
+			let mut drops = lock(&self.drops);
+			drops.insert((from.to_string(), item), (h.group.clone(), h.inc.total));
+			// Counted in memory at once; on disk for the next start.
+			if let Err(e) = save_drops(&self.paths.received(), &drops) {
+				tracing::warn!("cannot record a drop's size: {e:#}");
+			}
+			drop(drops);
 			lock(&self.arrived).push((from.to_string(), item, dst));
 			Ok(())
 		};
@@ -1093,6 +1111,59 @@ impl Stash {
 		self.dir.join(origin).join(item.to_string())
 	}
 
+	/// Whether a drop of `total` bytes from `from` fits: what this node keeps from `from` and, for a group's node, from
+	/// the whole group (counted by the group each drop arrived for, offers still arriving included) stays within
+	/// `limits.files_mb_per_node` and the group's `files_total_mb`.
+	fn drop_room(
+		&self,
+		from: &str,
+		group: Option<&GroupConfig>,
+		held: &HashMap<(String, MsgId), Held>,
+		total: u64,
+	) -> Result<()> {
+		let node_mb = self.cfg.limits.files_mb_per_node;
+		let mut drops = lock(&self.drops);
+		drops.retain(|(o, i), _| self.received_dir(o, *i).is_dir());
+		let arriving = held.iter().filter(|(_, h)| h.drop);
+		let from_node = drops
+			.iter()
+			.filter(|((o, _), _)| o == from)
+			.map(|(_, (_, b))| *b)
+			.chain(
+				arriving
+					.clone()
+					.filter(|((o, _), _)| o == from)
+					.map(|(_, h)| h.inc.total),
+			)
+			.fold(total, u64::saturating_add);
+		if from_node > node_mb.saturating_mul(MB) {
+			bail!(
+				"no room: {} keeps at most {node_mb} MB of files from one node (limits.files_mb_per_node)",
+				self.cfg.name
+			)
+		}
+		let Some(g) = group else { return Ok(()) };
+		let group_mb = match g.files_total_mb {
+			0 => node_mb,
+			n => n.min(node_mb),
+		};
+		let mine = |x: &Option<String>| x.as_deref() == Some(g.name.as_str());
+		let from_group = drops
+			.values()
+			.filter(|(x, _)| mine(x))
+			.map(|(_, b)| *b)
+			.chain(arriving.filter(|(_, h)| mine(&h.group)).map(|(_, h)| h.inc.total))
+			.fold(total, u64::saturating_add);
+		if from_group > group_mb.saturating_mul(MB) {
+			bail!(
+				"no room: {} keeps at most {group_mb} MB of files from group {} (its files_total_mb)",
+				self.cfg.name,
+				g.name
+			)
+		}
+		Ok(())
+	}
+
 	/// Bytes in the held items whose record passes `keep`, read from disk because sc-jobs adds kept results here too.
 	fn held_bytes(&self, keep: impl Fn(&Record) -> bool) -> u64 {
 		let mut sum = 0u64;
@@ -1112,6 +1183,35 @@ impl Stash {
 		}
 		sum
 	}
+}
+
+/// The drops recorded in `<received>/.drops`, one `ORIGIN ITEM BYTES [GROUP]` line each; bad lines are skipped.
+fn load_drops(received: &Path) -> Drops {
+	let text = fs::read_to_string(received.join(".drops")).unwrap_or_default();
+	text.lines()
+		.filter_map(|l| {
+			let mut w = l.split(' ');
+			let origin = w.next().filter(|o| sc_config::is_name(o))?;
+			let item = w.next()?.parse::<MsgId>().ok()?;
+			let bytes = w.next()?.parse::<u64>().ok()?;
+			let group = w.next().filter(|g| sc_config::is_name(g)).map(String::from);
+			Some(((origin.to_string(), item), (group, bytes)))
+		})
+		.collect()
+}
+
+fn save_drops(received: &Path, drops: &Drops) -> Result<()> {
+	let text: String = drops
+		.iter()
+		.map(|((o, i), (g, b))| format!("{o} {i} {b} {}\n", g.as_deref().unwrap_or_default()))
+		.collect();
+	let tmp = received.join(".drops.tmp");
+	let mut f = os::private_file(fs::OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
+	f.write_all(text.as_bytes())?;
+	f.sync_all()?;
+	drop(f);
+	fs::rename(&tmp, received.join(".drops"))?;
+	Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2676,6 +2776,7 @@ mod tests {
 		};
 		c.files.max_files = 2;
 		c.files.max_mb = 1 << 20;
+		c.limits.files_mb_per_node = 1 << 20;
 		let free = || os::free_disk(home.path()).unwrap();
 		// Between 2 and 3 GB to spare: one 1.5 GB drop fits, a second one while the first is arriving does not.
 		c.stash.min_free_gb = (free() / GB).saturating_sub(2);
@@ -2797,6 +2898,61 @@ mod tests {
 		b.deliver_group("a", offer_of(20 * MB, true), Some(&team(100, 0)));
 		let m = reply(&mut rx).await;
 		assert!(rejected(&m, &["over the 10 MB limit"]), "never raised: {m:?}");
+	}
+
+	/// Drops kept from one node stop at `limits.files_mb_per_node`, and from all of a group's nodes together at its
+	/// `files_total_mb`, counted by the group each drop arrived for, arriving offers included.
+	#[tokio::test]
+	async fn drops_have_a_node_and_a_group_total() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, mut rx) = mpsc::channel(16);
+		let mut c = Config {
+			name: "b".into(),
+			..Default::default()
+		};
+		(c.files.max_mb, c.stash.min_free_gb, c.limits.files_mb_per_node) = (10, 0, 15);
+		let c = Arc::new(c);
+		let b = Stash::new(c.clone(), Paths::from_home(home.path()), tx.clone());
+		let g = GroupConfig {
+			files_total_mb: 12,
+			..team(0, 0)
+		};
+		b.deliver_group("a", offer_of(8 * MB, true), Some(&g));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Accepted));
+		b.deliver_group("c", offer_of(8 * MB, true), Some(&g));
+		let m = reply(&mut rx).await;
+		assert!(rejected(&m, &["group team", "files_total_mb"]), "{m:?}");
+		b.deliver("d", offer_of(8 * MB, true));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Accepted), "outside the group");
+		b.deliver("d", offer_of(8 * MB, true));
+		let m = reply(&mut rx).await;
+		assert!(rejected(&m, &["files_mb_per_node"]), "{m:?}");
+
+		// A finished drop counts for the group it arrived for, across a restart, until its folder goes.
+		let b = Stash::new(c.clone(), Paths::from_home(home.path()), tx.clone());
+		b.deliver_group("a", offer_of(0, true), Some(&g));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Accepted));
+		assert!(matches!(reply(&mut rx).await, StashMsg::Stored { ok: true, .. }));
+		let (key, _) = lock(&b.drops)
+			.iter()
+			.next()
+			.map(|(k, v)| (k.clone(), v.clone()))
+			.unwrap();
+		lock(&b.drops).insert(key.clone(), (Some("team".into()), 10 * MB));
+		save_drops(&b.paths.received(), &lock(&b.drops)).unwrap();
+		let b = Stash::new(c, Paths::from_home(home.path()), tx);
+		b.deliver_group("fresh", offer_of(5 * MB, true), Some(&g));
+		let m = reply(&mut rx).await;
+		assert!(
+			rejected(&m, &["files_total_mb"]),
+			"a name the group never used counts too: {m:?}"
+		);
+		fs::remove_dir_all(b.received_dir(&key.0, key.1)).unwrap();
+		b.deliver_group("fresh", offer_of(5 * MB, true), Some(&g));
+		assert!(
+			matches!(reply(&mut rx).await, StashMsg::Accepted),
+			"a deleted drop frees its room"
+		);
 	}
 
 	#[tokio::test]

@@ -212,6 +212,7 @@ fn optional_keys(t: &mut Table, g: &GroupConfig) -> Result<()> {
 		("max_runtime_s", g.max_runtime_s),
 		("files_max_mb", g.files_max_mb),
 		("stash_max_gb", g.stash_max_gb),
+		("files_total_mb", g.files_total_mb),
 	];
 	for (k, n) in limits {
 		if n == 0 {

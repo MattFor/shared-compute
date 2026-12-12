@@ -48,6 +48,9 @@ pub struct GroupOpts {
 	/// Gigabytes its members may stash here together (0: only `[stash] max_gb`).
 	#[arg(long, value_name = "N")]
 	stash_max_gb: Option<u64>,
+	/// Megabytes of drops its members may keep here together (0: `[limits] files_mb_per_node`; only ever lowers it).
+	#[arg(long, value_name = "N")]
+	files_total_mb: Option<u64>,
 }
 
 /// A comma-separated list, `none` for an empty one.
@@ -101,6 +104,7 @@ impl GroupOpts {
 			max_runtime_s: self.max_runtime,
 			files_max_mb: self.files_max_mb,
 			stash_max_gb: self.stash_max_gb,
+			files_total_mb: self.files_total_mb,
 		})
 	}
 }

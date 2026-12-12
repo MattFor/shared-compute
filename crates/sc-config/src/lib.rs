@@ -421,6 +421,8 @@ pub struct LimitsConfig {
 	pub unread_per_node: u64,
 	/// Unread messages kept from all members of one group together; more are dropped until some are read.
 	pub unread_per_group: u64,
+	/// Drops (attachments, pushes) kept here from one node, in MB, until they expire or are deleted; more are refused.
+	pub files_mb_per_node: u64,
 	/// Notices shown for one node per minute.
 	pub notices_per_minute: u64,
 	/// Notify commands running at once; a notice beyond that is dropped.
@@ -435,6 +437,7 @@ impl Default for LimitsConfig {
 			chat_text_kb: 64,
 			unread_per_node: 200,
 			unread_per_group: 1000,
+			files_mb_per_node: 2048,
 			notices_per_minute: 10,
 			notify_commands: 2,
 		}
@@ -510,6 +513,10 @@ pub struct GroupConfig {
 	/// Space all its nodes together may fill with stashed files here, in GB; 0: only `stash.max_gb` limits them.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub stash_max_gb: u64,
+	/// Drops all its nodes together may keep here, in MB, counted by the group each drop arrived for; 0:
+	/// `limits.files_mb_per_node`. It only ever lowers that, so a whole group gets no more than one node.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub files_total_mb: u64,
 }
 
 fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
@@ -531,6 +538,7 @@ impl Default for GroupConfig {
 			max_runtime_s: 0,
 			files_max_mb: 0,
 			stash_max_gb: 0,
+			files_total_mb: 0,
 		}
 	}
 }
@@ -573,6 +581,8 @@ pub struct GroupEdit {
 	pub files_max_mb: Option<u64>,
 	/// New `stash_max_gb` (0: unset).
 	pub stash_max_gb: Option<u64>,
+	/// New `files_total_mb` (0: unset).
+	pub files_total_mb: Option<u64>,
 }
 
 impl GroupEdit {
@@ -600,6 +610,7 @@ impl GroupEdit {
 		set(&mut g.max_runtime_s, &self.max_runtime_s);
 		set(&mut g.files_max_mb, &self.files_max_mb);
 		set(&mut g.stash_max_gb, &self.stash_max_gb);
+		set(&mut g.files_total_mb, &self.files_total_mb);
 		g
 	}
 }
