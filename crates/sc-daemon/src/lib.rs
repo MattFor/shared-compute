@@ -272,6 +272,7 @@ async fn serve(
 		wake: Mutex::new(wake::Wake::started()),
 		touches: Default::default(),
 		traffic: Default::default(),
+		group_refusal: Default::default(),
 		hints: Default::default(),
 		inbox_seq: inbox_seq.clone(),
 		info: info_tx,

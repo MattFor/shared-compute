@@ -356,6 +356,7 @@ NodeInfo {
   links: Vec<String>,                  // live direct links
   peers: Vec<PeerRef { name, key }>,   // introductions (only honoured from introducers)
   accepts_jobs_from: Vec<String>,      // names, or "*" for any node allowed `jobs`
+  group_jobs_refused: Option<bool>,    // this group needs a sandbox, but `jobs.sandbox = "never"`
   auto_place: bool,
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
   sessions: Vec<SessionInfo>,
@@ -590,10 +591,11 @@ A sandboxed job sees and changes nothing on the executing machine but its own wo
 machines the operator does not control (group peers); the owner's own machines keep the plain path.
 
 - **Which jobs**: `jobs.sandbox` on the executing node: `group` (default) sandboxes jobs flagged `JobSpec.sandbox`,
-  `always` every job (its own in-place runs too), `never` none (flagged jobs then run like any other: the operator
-  trusts every peer allowed `jobs`). The executing daemon sets the flag for jobs from a peer in a group whose
-  `sandbox` is on, before `Executor::check` and `deliver`, whatever the origin sent; an origin may also ask for it
-  (`RunRequest.sandbox`), so the flag only ever tightens.
+  `always` every job (its own in-place runs too), and `never` refuses flagged jobs. A group with `sandbox = false`
+  adds no sandbox requirement. The executing daemon sets the flag for jobs from a peer in a group whose `sandbox`
+  is on, before `Executor::check` and `deliver`, whatever the origin sent; an origin may also ask for it
+  (`RunRequest.sandbox`), so the flag only ever tightens. A refusal says why and names `[jobs] sandbox` or that
+  group's `sandbox` setting.
 - **Backends**, `[sandbox] backend`: `bwrap`, `podman`, `none` (refuse sandboxed jobs) or `auto` (bwrap, then podman).
   A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
   `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
@@ -831,6 +833,11 @@ group = "hack"                     # rights: the group's; its own allow and send
 dial = { tcp = "192.168.1.40:7810" }
 ```
 
+The owner may add any permission except `notes` to `allow`, and any grant to `send`. `sandbox = false` removes the
+group's sandbox requirement. `[jobs] sandbox = "always"`, an origin request, or a peer's `sandbox = true` can still
+require a sandbox. `share_sessions = true` gives members this node's live sessions. A peer's own `allow` and `send`
+lists still narrow the group settings.
+
 A node's **scope** is its group here, or none (the owner's own mesh) for a peer outside groups; an introduced node
 takes its introducer's scope. Scopes partition everything a node passes on:
 
@@ -854,7 +861,7 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   A node lists group peers only to their own group, so the owner's machines never learn a guest either.
 - Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
-  origin sent.
+  origin sent. With `sandbox = false`, the group adds no sandbox requirement. Other sandbox rules still apply.
 - `group leave NAME` removes the `[[group]]` and every `[[peer]]` in it (their keys go with their entries); the nodes
   they introduced are forgotten at once. `group kick NAME PEER` removes one `[[peer]]` of the group the same way,
   and refuses a peer of another group or of none. It also writes the peer's key (its SHA3-256 in hex) to the

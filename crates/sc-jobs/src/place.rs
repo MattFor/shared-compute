@@ -98,6 +98,10 @@ fn score(
 		c.eligible = false;
 		c.notes.push(why);
 	};
+	// A run that names this node still goes there: the node answers with the reason and its owner sees the try.
+	if (req.dry_run || req.on.is_none()) && i.group_jobs_refused == Some(true) {
+		exclude(&mut c, crate::GROUP_SANDBOX_REFUSAL.into());
+	}
 	let mut score = 0.0;
 	match needs {
 		Err(e) => exclude(&mut c, format!("bad requirement: {e}")),
@@ -837,6 +841,32 @@ mod tests {
 			&|_| false,
 		);
 		assert!(c[0].eligible, "a sandbox_ok runner needs no sandbox/... beside it");
+	}
+
+	#[test]
+	fn where_reports_a_known_group_job_refusal() {
+		let mut refusing = node("refusing", 2, vec![cap("sandbox/bwrap", false, CapState::Ready)]);
+		refusing.info.group_jobs_refused = Some(true);
+		let mut where_request = RunRequest {
+			dry_run: true,
+			..req(&[])
+		};
+		let candidates = place(&[refusing.clone()], "me", &where_request, 0.0, &|_| false);
+		assert!(!candidates[0].eligible);
+		assert!(
+			candidates[0]
+				.notes
+				.iter()
+				.any(|note| note == crate::GROUP_SANDBOX_REFUSAL)
+		);
+
+		where_request.dry_run = false;
+		let candidates = place(&[refusing.clone()], "me", &where_request, 0.0, &|_| false);
+		assert!(!candidates[0].eligible, "a run that names no node skips a node that would refuse");
+
+		where_request.on = Some("refusing".into());
+		let candidates = place(&[refusing], "me", &where_request, 0.0, &|_| false);
+		assert!(candidates[0].eligible, "a run that names the node gets its detailed refusal");
 	}
 
 	#[test]

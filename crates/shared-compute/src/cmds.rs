@@ -42,7 +42,20 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		})
 		.collect();
 	let list = |v: Vec<String>| if v.is_empty() { "-".to_string() } else { v.join(", ") };
-	out::table(&[
+	let widened = Config::load(paths)
+		.ok()
+		.map(|cfg| {
+			cfg.groups
+				.iter()
+				.filter_map(|g| {
+					let fields = crate::team::widened_config(g);
+					(!fields.is_empty()).then(|| format!("{} ({})", g.name, fields.join(", ")))
+				})
+				.collect::<Vec<_>>()
+				.join("; ")
+		})
+		.unwrap_or_default();
+	let mut rows = vec![
 		row(["node", &s.name]),
 		row(["key", &s.key]),
 		row(["software", &s.software]),
@@ -59,7 +72,14 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 			},
 		]),
 		row(["invites", &format!("{} open", s.invites)]),
-	]);
+	];
+	if !widened.is_empty() {
+		rows.push(row(["widened groups", &widened]));
+	}
+	if let Some(reason) = &s.last_group_refusal {
+		rows.push(row(["recent group refusal", reason]));
+	}
+	out::table(&rows);
 	if let Some(h) = &s.hint {
 		println!("\n{h}");
 	}
@@ -434,6 +454,19 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		),
 		Err(e) => line(false, "config", format!("{e:#}; run `shared-compute init`")),
 	}
+	if let Ok(c) = &cfg {
+		for g in &c.groups {
+			let fields = crate::team::widened_config(g);
+			if !fields.is_empty() {
+				println!(
+					"WARN  {:<10} {} widens defaults: {}",
+					"group",
+					g.name,
+					fields.join(", ")
+				);
+			}
+		}
+	}
 	let idf = paths.identity_file();
 	match std::fs::read_to_string(&idf) {
 		Ok(seed) => match sc_proto::Identity::from_seed_hex("doctor", &seed) {
@@ -474,6 +507,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 		Err(e) => return line(false, "daemon", format!("{e:#}")),
 	};
 	line(true, "daemon", format!("{} as node {}", st.software, st.name));
+	if let Some(reason) = &st.last_group_refusal {
+		println!("WARN  group job {reason}");
+	}
 	for l in &st.links {
 		line(
 			true,

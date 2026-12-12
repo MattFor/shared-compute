@@ -1794,6 +1794,64 @@ async fn heard(r: &mut Raw, ms: u64) -> Vec<Signed> {
 }
 
 #[tokio::test]
+async fn group_scope_reports_its_sandbox_refusal_and_shares_requested_sessions() {
+	use sc_config::{Grant, SandboxMode};
+	use sc_proto::SessionInfo;
+	let (io, ig) = (ident("owner"), ident("guest"));
+	let mut config = cfg(
+		&io,
+		vec![PeerConfig {
+			group: Some("team".into()),
+			allow: vec![
+				Permission::Message,
+				Permission::Introduce,
+				Permission::Jobs,
+				Permission::Store,
+				Permission::Tunnel,
+			],
+			send: vec![Grant::Jobs, Grant::Store, Grant::Notify],
+			..peer(&ig, &[])
+		}],
+	);
+	config.jobs.sandbox = SandboxMode::Never;
+	config.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![
+			Permission::Message,
+			Permission::Introduce,
+			Permission::Jobs,
+			Permission::Store,
+			Permission::Tunnel,
+		],
+		send: vec![Grant::Jobs, Grant::Store, Grant::Notify],
+		share_sessions: true,
+		..Default::default()
+	}];
+	let owner = start(&io, config);
+	let state = owner.mesh.st();
+	let info = NodeInfo {
+		sessions: vec![SessionInfo {
+			node: "owner".into(),
+			agent: "tester".into(),
+			id: "1".into(),
+			..Default::default()
+		}],
+		..Default::default()
+	};
+	let team = state.scoped_info(&info, Some("team"));
+	let own = state.scoped_info(&info, None);
+	assert_eq!(team.group_jobs_refused, Some(true));
+	assert_eq!(own.group_jobs_refused, None);
+	assert_eq!(team.sessions.len(), 1);
+	assert_eq!(state.allow_of("guest").len(), 5);
+	assert_eq!(state.send_of("guest"), [Grant::Jobs, Grant::Store, Grant::Notify]);
+	assert!(state.sandboxed("guest"));
+	let closed = GroupConfig::default();
+	assert_eq!(closed.allow, [Permission::Message, Permission::Introduce]);
+	assert!(closed.send.is_empty() && closed.sandbox && !closed.share_sessions);
+}
+
+#[tokio::test]
 async fn a_group_sees_only_itself_and_cannot_introduce_outsiders() {
 	use sc_proto::SessionInfo;
 	// o is the node under test: p is its own other machine (which vouches for q), aaa a group peer.

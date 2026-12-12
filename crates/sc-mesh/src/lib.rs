@@ -513,6 +513,11 @@ impl State {
 		v.accepts_jobs_from.retain(|n| if n == "*" { jobs } else { mine(n) });
 		v.stash_from.retain(|n| if n == "*" { store } else { mine(n) });
 		v.notes_from.retain(mine);
+		v.group_jobs_refused = scope.and_then(|g| {
+			self.cfg
+				.group(g)
+				.map(|g| g.sandbox && self.cfg.jobs.sandbox == sc_config::SandboxMode::Never)
+		});
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}

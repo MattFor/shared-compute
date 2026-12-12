@@ -1412,4 +1412,52 @@ stop_idle_min = 30
 			assert!(e.contains("only for own peers outside groups"), "{group} {policy}: {e}");
 		}
 	}
+
+	#[test]
+	fn group_settings_round_trip_and_keep_closed_defaults() {
+		let key = Identity::generate("guest").public();
+		let text = format!(
+			r#"name = "owner"
+[[group]]
+name = "team"
+allow = ["message", "introduce", "jobs", "store", "tunnel"]
+send = ["jobs", "store", "notify"]
+sandbox = false
+share_sessions = true
+[[peer]]
+name = "guest"
+key = "{key}"
+group = "team"
+"#
+		);
+		let wide = Config::parse(&text).unwrap();
+		let round_trip = Config::parse(&toml::to_string(&wide).unwrap()).unwrap();
+		let group = round_trip.group("team").unwrap();
+		assert_eq!(
+			group.allow,
+			[
+				Permission::Message,
+				Permission::Introduce,
+				Permission::Jobs,
+				Permission::Store,
+				Permission::Tunnel
+			]
+		);
+		assert_eq!(group.send, [Grant::Jobs, Grant::Store, Grant::Notify]);
+		assert!(!group.sandbox && group.share_sessions);
+		let guest = round_trip.peer("guest").unwrap();
+		assert_eq!(guest.allow, group.allow);
+		assert_eq!(guest.send, group.send);
+
+		let closed = Config::parse(&format!(
+			"name = \"owner\"\n[[group]]\nname = \"team\"\n[[peer]]\nname = \"guest\"\nkey = \"{key}\"\ngroup = \"team\""
+		))
+		.unwrap();
+		let group = closed.group("team").unwrap();
+		assert_eq!(group.allow, [Permission::Message, Permission::Introduce]);
+		assert!(group.send.is_empty() && group.sandbox && !group.share_sessions);
+		let guest = closed.peer("guest").unwrap();
+		assert_eq!(guest.allow, group.allow);
+		assert!(guest.send.is_empty());
+	}
 }

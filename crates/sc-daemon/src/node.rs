@@ -33,6 +33,7 @@ const SESSIONS_EVERY: Duration = Duration::from_secs(10);
 const PROBE_EVERY: Duration = Duration::from_secs(300);
 const DESKTOP_RETRY: Duration = Duration::from_secs(60);
 const PATHS_EVERY: Duration = Duration::from_secs(60);
+const GROUP_REFUSAL_KEEP: Duration = Duration::from_secs(600);
 /// How often admission by measured room reads this machine (a reading older than 10 s counts as none).
 const METER_EVERY: Duration = Duration::from_secs(2);
 
@@ -62,6 +63,8 @@ pub(crate) struct Node {
 	/// Local time of the latest prompt typed at each node (this one, or one an ssh session came from).
 	pub touches: Mutex<HashMap<String, u64>>,
 	pub traffic: Mutex<VecDeque<TrafficEvent>>,
+	/// The last group job refused because this node never sandboxes jobs.
+	pub group_refusal: Mutex<Option<(Instant, String)>>,
 	/// How each peer is reached (`kind`, `via`, `metered`), classified here.
 	pub hints: Mutex<BTreeMap<String, PathInfo>>,
 	/// Bumped whenever an inbox may have changed (a message or a drop arrived).
@@ -319,6 +322,10 @@ impl Node {
 
 	pub fn status(&self) -> StatusInfo {
 		let (links, down) = self.mesh.links();
+		let last_group_refusal = lock(&self.group_refusal)
+			.as_ref()
+			.filter(|(at, _)| at.elapsed() < GROUP_REFUSAL_KEEP)
+			.map(|(_, reason)| reason.clone());
 		let paths = [
 			("config", &self.paths.config_dir),
 			("state", &self.paths.state_dir),
@@ -341,6 +348,7 @@ impl Node {
 			listen: self.listening().iter().map(ToString::to_string).collect(),
 			hint: crate::hint::line(self),
 			wake_off: lock(&self.wake).foreground_line(),
+			last_group_refusal,
 		}
 	}
 
@@ -662,7 +670,12 @@ impl Node {
 			match verdict {
 				Ok(()) => self.executor.deliver_group(from, f, limits.ok().flatten().as_ref()),
 				Err(reason) => {
-					info!(from = %from, "refused a job: {reason}");
+					if reason == sc_jobs::GROUP_SANDBOX_REFUSAL {
+						*lock(&self.group_refusal) = Some((Instant::now(), reason.clone()));
+						warn!("refused a group job: {reason}");
+					} else {
+						info!(from = %from, "refused a job: {reason}");
+					}
 					let msg = JobMsg::Rejected { reason };
 					self.send_bg(
 						from,

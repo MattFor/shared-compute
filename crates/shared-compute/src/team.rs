@@ -195,6 +195,38 @@ fn limits(g: &GroupStatus) -> String {
 	if set.is_empty() { "-".into() } else { set.join(",") }
 }
 
+fn widened_settings(allow: &[String], send: &[String], sandbox: bool, share_sessions: bool) -> Vec<String> {
+	let added: Vec<&str> = allow
+		.iter()
+		.map(String::as_str)
+		.filter(|p| !matches!(*p, "message" | "introduce"))
+		.collect();
+	let mut fields = Vec::new();
+	if !added.is_empty() {
+		fields.push(format!("allow={}", added.join(",")));
+	}
+	if !send.is_empty() {
+		fields.push(format!("send={}", send.join(",")));
+	}
+	if !sandbox {
+		fields.push("sandbox=false".into());
+	}
+	if share_sessions {
+		fields.push("share_sessions=true".into());
+	}
+	fields
+}
+
+pub(crate) fn widened_config(g: &GroupConfig) -> Vec<String> {
+	let allow: Vec<String> = g.allow.iter().map(ToString::to_string).collect();
+	let send: Vec<String> = g.send.iter().map(ToString::to_string).collect();
+	widened_settings(&allow, &send, g.sandbox, g.share_sessions)
+}
+
+fn widened_status(g: &GroupStatus) -> Vec<String> {
+	widened_settings(&g.allow, &g.send, g.sandbox, g.share_sessions)
+}
+
 /// A group as the config alone has it: its config peers as members, nothing known about links or jobs.
 fn from_config(cfg: &Config, g: &GroupConfig) -> GroupStatus {
 	let strings = |v: &[_]| -> Vec<String> { v.iter().map(|x: &Permission| x.to_string()).collect() };
@@ -250,6 +282,7 @@ fn dash(v: &[String]) -> String {
 
 fn show(g: &GroupStatus) {
 	let introduced = g.members.iter().filter(|m| m.introduced_by.is_some()).count();
+	let wider = widened_status(g);
 	out::table(&[
 		row(["group", &g.name]),
 		row(["allow", &dash(&g.allow)]),
@@ -272,6 +305,7 @@ fn show(g: &GroupStatus) {
 		]),
 		row(["introduced allow", &dash(&g.introduced_allow)]),
 		row(["introduced send", &dash(&g.introduced_send)]),
+		row(["wider than defaults", &dash(&wider)]),
 		row(["limits", &limits(g)]),
 		row([
 			"jobs",
