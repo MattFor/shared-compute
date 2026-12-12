@@ -2,15 +2,12 @@
 
 use crate::out::{self, row};
 use crate::{GroupCmd, parse_grants, parse_permission, reload, unexpected};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::BoolishValueParser;
 use sc_config::{Config, GroupConfig, GroupEdit, Paths, Permission, is_name};
 use sc_mcp::connect;
 use sc_proto::api::{ApiRequest, ApiResponse, GroupMember, GroupStatus};
-
-/// Where `invite --listen` binds when it names no address.
-const DEFAULT_LISTEN: &str = "0.0.0.0:7810";
 
 /// The keys `group create` and `group set` take; `group set` changes only those given.
 #[derive(Debug, Default, Args)]
@@ -458,9 +455,9 @@ async fn after_kick(paths: &Paths, group: &str, peer: &str) {
 	}
 }
 
-/// Bind a listener for `invite --listen [ADDR]`: ADDR always, the default only when there is none yet. Says what
-/// opened and how to close it.
-async fn listen(paths: &Paths, addr: &str) -> Result<()> {
+/// Bind listeners for `invite --listen [ADDR]`: ADDR always; without it, only when there is none yet, port 7810 of
+/// this machine's private addresses ([`sc_daemon::private_listen`]). Says what opened, and returns it.
+async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 	let bound = || async {
 		match connect(paths, true).await?.request(&ApiRequest::Status).await? {
 			ApiResponse::Status(s) => Ok::<_, anyhow::Error>(s.listen),
@@ -469,30 +466,48 @@ async fn listen(paths: &Paths, addr: &str) -> Result<()> {
 	};
 	let before = bound().await?;
 	if addr.is_empty() && !before.is_empty() {
-		return Ok(());
+		return Ok(Vec::new());
 	}
-	let addr = if addr.is_empty() { DEFAULT_LISTEN } else { addr };
-	match connect(paths, true)
-		.await?
-		.request(&ApiRequest::Listen { addr: addr.into() })
-		.await?
-	{
-		ApiResponse::Ok => {}
-		ApiResponse::Error { message } => return Err(anyhow!(message)),
-		other => return Err(unexpected(other)),
+	let want = if addr.is_empty() {
+		sc_daemon::private_listen()
+	} else {
+		vec![addr.to_string()]
+	};
+	if want.is_empty() {
+		bail!(
+			"this machine has no private LAN or VPN address to listen on: name one with `invite --listen ADDR` (never \
+			 a public address)"
+		)
+	}
+	let mut failed = Vec::new();
+	for a in &want {
+		match connect(paths, true)
+			.await?
+			.request(&ApiRequest::Listen { addr: a.clone() })
+			.await?
+		{
+			ApiResponse::Ok => {}
+			ApiResponse::Error { message } => failed.push(message),
+			other => return Err(unexpected(other)),
+		}
+	}
+	if failed.len() == want.len() {
+		bail!("{}", failed.join("; "))
+	}
+	for f in &failed {
+		eprintln!("shared-compute: {f}");
 	}
 	let new: Vec<String> = bound().await?.into_iter().filter(|a| !before.contains(a)).collect();
 	if new.is_empty() {
-		eprintln!("this node listens on {addr} already");
+		eprintln!("this node listens on {} already", want.join(", "));
 	} else {
 		eprintln!(
-			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}; to close it, remove it \
-			 there and restart the daemon",
+			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}",
 			new.join(", "),
 			paths.config_file().display()
 		);
 	}
-	Ok(())
+	Ok(new)
 }
 
 /// `invite`: the code alone on stdout, then the join lines and each joiner on stderr. Exit 0 when a machine joined.
@@ -500,9 +515,10 @@ pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_
 	if !is_name(&group) {
 		bail!("group name {group:?} must be lowercase kebab-case");
 	}
-	if let Some(addr) = &listen_at {
-		listen(paths, addr).await?;
-	}
+	let opened = match &listen_at {
+		Some(addr) => listen(paths, addr).await?,
+		None => Vec::new(),
+	};
 	let mut c = connect(paths, true).await?;
 	c.start(&ApiRequest::Invite {
 		group: group.clone(),
@@ -558,6 +574,14 @@ pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_
 			Some(other) => return Err(unexpected(other)),
 			None => break,
 		}
+	}
+	if !opened.is_empty() {
+		eprintln!(
+			"the listener on {} stays open for links and later invites; to close it, remove it from `[listen] tcp` in \
+			 {} and restart the daemon",
+			opened.join(", "),
+			paths.config_file().display()
+		);
 	}
 	Ok(if joined > 0 { 0 } else { 1 })
 }

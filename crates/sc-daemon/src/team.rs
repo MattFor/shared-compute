@@ -164,17 +164,52 @@ impl Gate {
 	}
 }
 
-/// Bind every `[listen] tcp` address.
+/// Bind every `[listen] tcp` address. One this machine does not have now (it moved to another network) is skipped.
 pub(crate) async fn bind(cfg: &Config) -> Result<Vec<TcpListener>> {
 	let mut out = Vec::new();
 	for a in &cfg.listen.tcp {
-		out.push(
-			TcpListener::bind(a.trim())
-				.await
-				.with_context(|| format!("listening on {a}"))?,
-		);
+		match TcpListener::bind(a.trim()).await {
+			Ok(l) => out.push(l),
+			Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+				warn!("not listening on {a}: this machine has no such address now");
+			}
+			Err(e) => return Err(e).with_context(|| format!("listening on {a}")),
+		}
 	}
 	Ok(out)
+}
+
+/// The port `invite --listen` binds when it names no address.
+const INVITE_PORT: u16 = 7810;
+
+/// Where `invite --listen` binds when it names no address: port 7810 on each private IPv4 and ULA address of the
+/// interfaces that are up. Never an unspecified, public, loopback, link-local or CGNAT address.
+pub fn private_listen() -> Vec<String> {
+	use if_addrs::IfOperStatus::{Unknown, Up};
+	let own: Vec<IpAddr> = if_addrs::get_if_addrs()
+		.map(|v| {
+			v.into_iter()
+				.filter(|i| matches!(i.oper_status, Up | Unknown))
+				.map(|i| i.ip())
+				.collect()
+		})
+		.unwrap_or_default();
+	private_addrs(&own)
+}
+
+fn private_addrs(own: &[IpAddr]) -> Vec<String> {
+	let mut out: Vec<String> = Vec::new();
+	for ip in own {
+		let private = match ip {
+			IpAddr::V4(v4) => v4.is_private(),
+			IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+		};
+		let a = SocketAddr::new(*ip, INVITE_PORT).to_string();
+		if private && !out.contains(&a) {
+			out.push(a);
+		}
+	}
+	out
 }
 
 /// Accept connections on one listener until the daemon stops.
@@ -529,8 +564,8 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32) -> Result<(u16, String, 
 	}
 	let Some(port) = node.listening().first().map(SocketAddr::port) else {
 		bail!(
-			"this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one (on \
-			 0.0.0.0:7810 unless it names another address)"
+			"this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one (on port \
+			 7810 of this machine's private addresses unless it names another address)"
 		)
 	};
 	if !is_name(group) {
@@ -1010,6 +1045,48 @@ mod tests {
 			expand(&[sa("0.0.0.0:7810")], &[ip("127.0.0.1")]).is_empty(),
 			"never 0.0.0.0, even with nothing better"
 		);
+	}
+
+	#[test]
+	fn invite_listens_only_on_private_addresses_by_default() {
+		let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+		let own = [
+			"127.0.0.1",
+			"0.0.0.0",
+			"192.168.1.20",
+			"10.0.0.2",
+			"172.16.5.1",
+			"100.64.0.9",
+			"169.254.1.1",
+			"203.0.113.7",
+			"::1",
+			"fe80::1",
+			"2001:db8::5",
+			"fd12:3456::7",
+			"192.168.1.20",
+		]
+		.map(ip);
+		assert_eq!(
+			private_addrs(&own),
+			[
+				"192.168.1.20:7810",
+				"10.0.0.2:7810",
+				"172.16.5.1:7810",
+				"[fd12:3456::7]:7810",
+			]
+		);
+		assert!(private_addrs(&[ip("203.0.113.7")]).is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_listen_address_this_machine_lacks_is_skipped_at_start() {
+		let mut cfg = Config::default();
+		// Documentation addresses: a host may still bind one (`ip_nonlocal_bind`), but none fails the start.
+		cfg.listen.tcp = vec!["192.0.2.1:0".into(), "[2001:db8::1]:0".into(), "127.0.0.1:0".into()];
+		let bound = bind(&cfg).await.unwrap();
+		assert!(bound.iter().any(|l| l.local_addr().unwrap().ip().is_loopback()));
+		cfg.listen.tcp = vec!["nonsense".into()];
+		assert!(bind(&cfg).await.is_err(), "other errors still stop the start");
 	}
 
 	#[test]

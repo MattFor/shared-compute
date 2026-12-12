@@ -1791,13 +1791,20 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			message: "unexpected".into(),
 		}],
 	});
-	let o = sc(f.path(), &["invite", "--listen", "--uses", "2"], "", &[]);
+	// The bare default depends on this machine's interfaces (`private_listen` has its own test): name an address.
+	let o = sc(
+		f.path(),
+		&["invite", "--listen", "192.168.1.20:7810", "--uses", "2"],
+		"",
+		&[],
+	);
 	let err = text(&o.stderr);
 	assert!(o.status.success(), "{err}");
 	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
 	for want in [
-		"opened a TCP listener on 0.0.0.0:7810",
-		"remove it there and restart the daemon",
+		"opened a TCP listener on 192.168.1.20:7810",
+		"the listener on 192.168.1.20:7810 stays open",
+		"remove it from `[listen] tcp`",
 		"for up to 2 machines, open 10m",
 		"  shared-compute join 7-crystal-orbit   (finds this node on the local network)\n",
 		"  shared-compute join 7-crystal-orbit --at 192.168.1.20:7810\n",
@@ -1815,7 +1822,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	);
 	let seen = f.seen();
 	assert!(
-		matches!(&seen[1], ApiRequest::Listen { addr } if addr == "0.0.0.0:7810"),
+		matches!(&seen[1], ApiRequest::Listen { addr } if addr == "192.168.1.20:7810"),
 		"{seen:?}"
 	);
 	assert!(matches!(seen.last(), Some(ApiRequest::Invite { group, uses: 2, .. }) if group == "team"));

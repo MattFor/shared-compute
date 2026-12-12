@@ -340,8 +340,9 @@ The listener:
 
 - Nothing listens by default. `invite --listen` opens a port only when the person asks, says which, and keeps it in
   `[listen] tcp`: it stays open after the invite ends, and across restarts, until removed there. It takes mesh links
-  as well as joins, so anyone who can reach it can try the handshake below. Bind a LAN or private-network address,
-  never a public one.
+  as well as joins, so anyone who can reach it can try the handshake below. Without an address it binds port 7810 on
+  the machine's private IPv4 and ULA addresses only, never `0.0.0.0`. Bind a LAN or private-network address, never a
+  public one.
 
 - In a Noise `XXpsk3` handshake the responder sends its name and key before the dialer has proven anything, so anyone
   who can reach a `[listen]` port learns them (an mDNS record says as much on the local network). Nothing else is

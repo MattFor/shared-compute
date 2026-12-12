@@ -806,12 +806,16 @@ source (an IPv6 source is its /64), each slot freed when its handshake ends; a c
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
 `SCJ1` is a join. `status` shows the bound addresses and the open invites.
 
-Listeners are bound at start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
+Listeners are bound at start; an address the machine does not have now is skipped with a warning, other bind errors
+stop the start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
 loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
 `[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
-The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds `0.0.0.0:7810` only
-when nothing is bound; `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a restart. A
-reload compares `[listen]` with what is bound and asks for a restart only when they differ.
+The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds only when nothing
+is bound: port 7810 on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces that are up
+(`sc_daemon::private_listen`), never an unspecified, public, loopback, link-local or CGNAT address; with none it
+stops and asks for `--listen ADDR`. `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a
+restart, and `invite` says so when it opened one. A reload compares `[listen]` with what is bound and asks for a
+restart only when they differ.
 
 ### Invite and join
 

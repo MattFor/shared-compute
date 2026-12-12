@@ -170,13 +170,14 @@ arrived and was refused, it was not lost).
 ## `[listen]`
 
 TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
-start: restart the daemon after changing them. `shared-compute invite --listen [ADDR]` binds one more at once
-(`0.0.0.0:7810` when ADDR is left out and nothing listens yet) and adds it to `tcp` as bound. To close a listener,
-remove it from `tcp` and restart the daemon.
+start: restart the daemon after changing them; an address the machine no longer has (it moved to another network) is
+skipped with a warning. `shared-compute invite --listen [ADDR]` binds one more at once and adds it to `tcp` as bound.
+When ADDR is left out and nothing listens yet, it binds port 7810 on each private IPv4 and ULA address of the
+interfaces that are up, never `0.0.0.0`. To close a listener, remove it from `tcp` and restart the daemon.
 
 | key                     | type            | default | meaning                                                                                                                                        |
 |-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
-| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as `0.0.0.0:7810` (every interface) or a LAN address; empty listens nowhere. Never a public address.  |
+| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as a LAN address or `0.0.0.0:7810` (every interface); empty listens nowhere. Never a public address.  |
 | `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                             |
 | `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
 
