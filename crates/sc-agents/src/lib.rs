@@ -215,8 +215,8 @@ pub fn process(pid: u32) -> Option<ProcInfo> {
 
 /// Whether Claude Code process `pid` runs session `id` in the terminal UI, by its session record. A headless one
 /// (`claude -p`, the SDK) waits for every background hook, before its first turn and before it exits (measured on
-/// 2.1.346), so a wake waiter would hold it for up to an hour. The record says how it started: `entrypoint` is
-/// `cli` only for the terminal UI (`sdk-cli` for `-p`).
+/// 2.1.346), so a wake waiter would hold it for the waiter's whole life. The record says how it started:
+/// `entrypoint` is `cli` only for the terminal UI (`sdk-cli` for `-p`).
 pub fn claude_interactive(pid: u32, home: &Path, id: &str) -> bool {
 	let record = agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
 		.join("sessions")

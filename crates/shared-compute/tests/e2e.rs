@@ -2106,8 +2106,22 @@ fn a_waiter_outlives_a_daemon_restart() {
 	let _stops = Stops(&a);
 	// Its environment would let it start a daemon: only its own choice keeps it from doing so.
 	let w = a.waiter_from("restarted", "Stop", "", "cli", true);
-	until("the waiter to register", || a.has_session("restarted"));
+	let cleared = a.waiter("cleared", "Stop", "");
+	until("the waiters to register", || {
+		a.has_session("restarted") && a.has_session("cleared")
+	});
 	a.ok(&["daemon", "--stop"]);
+	// `/clear` while the daemon is down: the record of the process now names another session, so its old waiter ends.
+	let record = std::fs::read_dir(a.path(".claude/sessions"))
+		.unwrap()
+		.map(|e| e.unwrap().path())
+		.find(|p| std::fs::read_to_string(p).unwrap().contains("\"cleared\""))
+		.unwrap();
+	std::fs::write(&record, r#"{"sessionId":"after-clear","entrypoint":"cli"}"#).unwrap();
+	let o = cleared
+		.recv_timeout(Duration::from_secs(10))
+		.expect("a waiter whose session is gone to stop retrying");
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	// A waiter that never reached a daemon ends at once: stops with no daemon leave no waiters behind.
 	let o = a
 		.waiter("never-reached", "Stop", "")
