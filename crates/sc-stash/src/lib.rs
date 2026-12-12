@@ -2406,6 +2406,8 @@ mod tests {
 			fs::create_dir_all(d).unwrap();
 		}
 		fs::write(project.join("ok.txt"), "before").unwrap();
+		// Returned files keep the local file's modes: none may come from the umask.
+		sc_config::set_mode(&project.join("ok.txt"), 0o644).unwrap();
 		fs::write(project.join("tool.sh"), "before").unwrap();
 		sc_config::set_mode(&project.join("tool.sh"), 0o755).unwrap();
 		os::symlink(&s(&outside), &project.join("linked")).unwrap();
