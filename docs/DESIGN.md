@@ -636,6 +636,8 @@ machines the operator does not control (group peers); the owner's own machines k
   stages run in `cmd`, while `{cmd_sh}` is quoted for a POSIX shell), and advertises no `sandbox_ok`.
 - **Killing**: the job's process group as always; in bubblewrap the pid namespace and `--die-with-parent` take every
   process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
+  bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, since only the daemon removes
+  its container.
 
 ### Stash
 
@@ -1689,7 +1691,8 @@ shared-compute doctor                              config, keys, links, probes, 
   `skipped` otherwise; podman also needs `docker.io/library/busybox:latest` pulled): the workspace and nothing else
   (no home folder, node folders, runtime folder, Docker, podman or libvirt socket), no capabilities, no host
   processes, no network unless allowed (podman: never this machine's loopback), the exit code, the memory cap, the
-  whole tree killed (podman: no container, conmon or mount left). `docs/security.md` names the podman version.
+  whole tree killed on a cancel, a timeout and a lost origin (podman: no container, conmon or mount left).
+  `docs/security.md` names the podman version.
 - Teams: in sc-mesh, a raw group peer hears only the node itself (scoped `NodeInfo` and `Heartbeat`, no relayed
   traffic, no presence touches), cannot pass on outsiders' traffic or take a name the owner's mesh vouches for, and a
   spoofed LAN record falls back to the configured dial; in sc-daemon, daemons over TCP on 127.0.0.1 invite and join
