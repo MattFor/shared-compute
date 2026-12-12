@@ -42,9 +42,19 @@ pub(crate) struct Served {
 impl Workspaces {
 	/// A request from `from` for pass `pass`.
 	pub(crate) fn serve(&self, cfg: &Config, from: &str, pass: MsgId, msg: WsMsg, may: bool) {
+		if !may && !matches!(&msg, WsMsg::Close) {
+			lock(&self.served).retain(|_, s| s.peer != from);
+			let reason = if matches!(&msg, WsMsg::Open { .. }) && !self.take_open(from) {
+				self.open_limit(from)
+			} else {
+				self.workspace_refusal(from)
+			};
+			self.send_blocking(from, pass, WsMsg::Refused { reason });
+			return;
+		}
 		match msg {
 			WsMsg::Open { key, path, .. } => {
-				if let Err(e) = self.open_far(cfg, from, pass, &key, &path, may) {
+				if let Err(e) = self.open_far(cfg, from, pass, &key, &path) {
 					info!(from = %from, "refused a workspace pass: {e:#}");
 					self.send_blocking(
 						from,
@@ -72,19 +82,10 @@ impl Workspaces {
 		}
 	}
 
-	fn open_far(&self, cfg: &Config, from: &str, pass: MsgId, key: &str, path: &str, may: bool) -> Result<()> {
+	fn open_far(&self, cfg: &Config, from: &str, pass: MsgId, key: &str, path: &str) -> Result<()> {
 		// Counted first, so a node without the right cannot have this one answer it without bound either.
 		if !self.take_open(from) {
-			bail!(
-				"{from} asked {} for too many passes this minute: try again later",
-				self.me
-			)
-		}
-		if !may {
-			bail!(
-				"{} does not share workspaces with {from}: add `workspace` to {from}'s allow there",
-				self.me
-			)
+			bail!("{}", self.open_limit(from))
 		}
 		self.tidy();
 		if lock(&self.served).len() >= SERVED_MAX {
@@ -136,6 +137,20 @@ impl Workspaces {
 			self.send_blocking(from, pass, WsMsg::FilesPart { files });
 		}
 		Ok(())
+	}
+
+	fn open_limit(&self, from: &str) -> String {
+		format!(
+			"{from} asked {} for too many passes this minute: try again later",
+			self.me
+		)
+	}
+
+	fn workspace_refusal(&self, from: &str) -> String {
+		format!(
+			"{} does not share workspaces with {from}: add `workspace` to {from}'s allow there",
+			self.me
+		)
 	}
 }
 
