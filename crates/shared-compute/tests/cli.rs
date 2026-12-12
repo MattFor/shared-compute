@@ -2293,11 +2293,21 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 				nodes: vec![n("alpha", None), n("b", Some("hack")), x],
 			}]
 		}
-		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
-			listen: vec!["127.0.0.1:7810".into()],
-			invites: 2,
-			..Default::default()
-		})],
+		_ => {
+			let count = |bytes| sc_proto::api::LinkCount { bytes, frames: 3 };
+			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+				listen: vec!["127.0.0.1:7810".into()],
+				invites: 2,
+				links: vec![sc_proto::api::LinkStatus {
+					peer: "b".into(),
+					direction: "dialed".into(),
+					sent: [("beat".to_string(), count(2048)), ("chat".to_string(), count(1024))].into(),
+					received: [("heartbeat".to_string(), count(512))].into(),
+					..Default::default()
+				}],
+				..Default::default()
+			})]
+		}
 	});
 	let o = sc(f.path(), &["nodes"], "", &[]);
 	let out = text(&o.stdout);
@@ -2333,4 +2343,13 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 		out.lines().any(|l| l.starts_with("invites") && l.ends_with("2 open")),
 		"{out}"
 	);
+	assert!(
+		out.lines()
+			.any(|l| l.starts_with("links") && l.contains("b (dialed, -, 3.0K sent, 512B received)")),
+		"one total each way per link: {out}"
+	);
+	let o = sc(f.path(), &["--json", "status"], "", &[]);
+	let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+	assert_eq!(v["links"][0]["sent"]["beat"]["bytes"], 2048, "{v}");
+	assert_eq!(v["links"][0]["received"]["heartbeat"]["frames"], 3, "{v}");
 }

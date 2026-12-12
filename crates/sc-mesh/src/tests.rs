@@ -1480,18 +1480,19 @@ async fn only_gossip_chat_and_presence_travel_as_broadcasts() {
 fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
 	let q = Queue::new();
 	let f = |n| encode(&Frame::Ping(n)).unwrap();
+	let t = Tally::Other;
 	for i in 0..QUEUE_FRAMES as u64 {
-		q.try_push(f(i), Class::Gossip).unwrap();
+		q.try_push(f(i), Class::Gossip, t).unwrap();
 	}
-	q.try_push(f(1000), Class::Control).unwrap();
+	q.try_push(f(1000), Class::Control, t).unwrap();
 	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "control is never dropped");
-	assert!(q.try_push(f(1001), Class::Bulk).unwrap().is_some(), "bulk waits");
-	q.try_push(f(1002), Class::Gossip).unwrap();
+	assert!(q.try_push(f(1001), Class::Bulk, t).unwrap().is_some(), "bulk waits");
+	q.try_push(f(1002), Class::Gossip, t).unwrap();
 	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "the oldest gossip made room");
-	assert_eq!(q.lock().items.front().map(|(b, _)| b.clone()), Some(f(1)));
-	assert_eq!(q.lock().items.back().map(|(b, _)| b.clone()), Some(f(1002)));
+	assert_eq!(q.lock().items.front().map(|(b, _, _)| b.clone()), Some(f(1)));
+	assert_eq!(q.lock().items.back().map(|(b, _, _)| b.clone()), Some(f(1002)));
 	q.close("x");
-	assert!(q.try_push(f(1003), Class::Control).is_err());
+	assert!(q.try_push(f(1003), Class::Control, t).is_err());
 }
 
 #[test]
@@ -2285,4 +2286,5 @@ async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
 	);
 }
 
+mod idle;
 mod teams;

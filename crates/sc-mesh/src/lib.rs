@@ -4,6 +4,7 @@
 //! The daemon feeds it this node's `NodeInfo` and receives what is addressed to this node as [`Delivery`]s.
 
 use anyhow::{Result, anyhow, bail};
+use link::Tally;
 use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
@@ -931,6 +932,19 @@ enum Class {
 	Bulk,
 }
 
+/// A received frame, counted in its link's stats when dropped, under the kind known by then.
+struct Received<'a> {
+	stats: &'a link::Stats,
+	tally: Tally,
+	size: usize,
+}
+
+impl Drop for Received<'_> {
+	fn drop(&mut self) {
+		self.stats.note_received(self.tally, self.size);
+	}
+}
+
 /// Kinds that may travel as broadcasts; every other kind is unicast only, sealed end to end.
 fn broadcast_kind(k: u16) -> bool {
 	matches!(k, kind::NODE_INFO | kind::HEARTBEAT | kind::CHAT | kind::PRESENCE_TOUCH)
@@ -963,7 +977,7 @@ struct Queue {
 
 #[derive(Default)]
 struct QState {
-	items: VecDeque<(Vec<u8>, Class)>,
+	items: VecDeque<(Vec<u8>, Class, Tally)>,
 	bytes: usize,
 	closed: bool,
 }
@@ -983,7 +997,7 @@ impl Queue {
 	}
 
 	/// Queue without waiting; hands a bulk frame back when it has to wait for room.
-	fn try_push(&self, b: Vec<u8>, class: Class) -> Result<Option<Vec<u8>>> {
+	fn try_push(&self, b: Vec<u8>, class: Class, tally: Tally) -> Result<Option<Vec<u8>>> {
 		let mut st = self.lock();
 		if st.closed {
 			bail!("link closed")
@@ -991,9 +1005,9 @@ impl Queue {
 		if st.items.len() >= QUEUE_FRAMES || st.bytes + b.len() > QUEUE_BYTES {
 			match class {
 				Class::Bulk => return Ok(Some(b)),
-				Class::Gossip => match st.items.iter().position(|(_, c)| *c == Class::Gossip) {
+				Class::Gossip => match st.items.iter().position(|(_, c, _)| *c == Class::Gossip) {
 					Some(i) => {
-						let old = st.items.remove(i).map_or(0, |(o, _)| o.len());
+						let old = st.items.remove(i).map_or(0, |(o, _, _)| o.len());
 						st.bytes -= old;
 					}
 					// Nothing older to drop: the new one is the oldest gossip.
@@ -1008,23 +1022,23 @@ impl Queue {
 			}
 		}
 		st.bytes += b.len();
-		st.items.push_back((b, class));
+		st.items.push_back((b, class, tally));
 		drop(st);
 		self.ready.notify_one();
 		Ok(None)
 	}
 
-	fn push_frame(&self, f: &Frame, class: Class) -> Result<()> {
-		self.try_push(encode(f)?, class).map(drop)
+	fn push_frame(&self, f: &Frame, class: Class, tally: Tally) -> Result<()> {
+		self.try_push(encode(f)?, class, tally).map(drop)
 	}
 
 	/// Queue, waiting for room when a bulk frame finds the queue full.
-	async fn push(&self, mut b: Vec<u8>, class: Class) -> Result<()> {
+	async fn push(&self, mut b: Vec<u8>, class: Class, tally: Tally) -> Result<()> {
 		loop {
 			let space = self.space.notified();
 			tokio::pin!(space);
 			space.as_mut().enable();
-			match self.try_push(b, class)? {
+			match self.try_push(b, class, tally)? {
 				None => return Ok(()),
 				Some(back) => b = back,
 			}
@@ -1032,15 +1046,15 @@ impl Queue {
 		}
 	}
 
-	async fn pop(&self) -> Option<Vec<u8>> {
+	async fn pop(&self) -> Option<(Vec<u8>, Tally)> {
 		loop {
 			{
 				let mut st = self.lock();
-				if let Some((b, _)) = st.items.pop_front() {
+				if let Some((b, _, t)) = st.items.pop_front() {
 					st.bytes -= b.len();
 					drop(st);
 					self.space.notify_waiters();
-					return Some(b);
+					return Some((b, t));
 				}
 				if st.closed {
 					return None;
@@ -1061,7 +1075,7 @@ impl Queue {
 			st.closed = true;
 			if let Ok(b) = encode(&Frame::Close { reason: reason.into() }) {
 				st.bytes += b.len();
-				st.items.push_back((b, Class::Control));
+				st.items.push_back((b, Class::Control, Tally::Other));
 			}
 		}
 		drop(st);
@@ -1088,7 +1102,7 @@ async fn write_loop(
 	stats: Arc<link::Stats>,
 ) {
 	let (mut bytes, mut busy, mut backed) = (0usize, Duration::ZERO, true);
-	while let Some(b) = q.pop().await {
+	while let Some((b, tally)) = q.pop().await {
 		let Ok(wire) = link::seal_frame(&noise, &mut nonce, &b) else {
 			q.close("encryption failed");
 			return;
@@ -1098,6 +1112,7 @@ async fn write_loop(
 			q.close("write failed");
 			return;
 		}
+		stats.note_sent(tally, wire.len());
 		(bytes, busy, backed) = (bytes + wire.len(), busy + t.elapsed(), backed && !q.is_empty());
 		if (bytes >= 64 << 10 && busy >= Duration::from_millis(1)) || busy >= Duration::from_millis(100) {
 			if backed {
@@ -1114,7 +1129,9 @@ async fn write_loop(
 async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>) {
 	loop {
 		// Pings carry their send time; the `Pong` echo gives the round trip.
-		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Control).is_err() {
+		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Control, Tally::Other)
+			.is_err()
+		{
 			return;
 		}
 		tokio::time::sleep(PING_EVERY).await;
@@ -1277,7 +1294,7 @@ impl Mesh {
 				} else {
 					Reach::All
 				};
-				self.flood_bytes(encode(&Frame::Envelope(env))?, None, class_of(kind), reach, &[])
+				self.flood_bytes(encode(&Frame::Envelope(env))?, None, kind, reach, &[])
 					.await;
 			}
 			// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
@@ -1302,14 +1319,14 @@ impl Mesh {
 				if let Ok((b, q)) = self
 					.sealed(n, id, rec.kind, rec.body.clone(), Hop::Best, Some(&rec))
 					.await
-					&& q.push(b, Class::Control).await.is_ok()
+					&& q.push(b, Class::Control, Tally::of_kind(kind)).await.is_ok()
 				{
 					self.inner.store.outbox_sent(id, now)?;
 				}
 			}
 			Dest::Node(n) => {
 				let (b, q) = self.sealed(n, id, kind, body, Hop::Best, None).await?;
-				q.push(b, class_of(kind)).await?;
+				q.push(b, class_of(kind), Tally::of_kind(kind)).await?;
 			}
 		}
 		Ok(id)
@@ -1340,7 +1357,11 @@ impl Mesh {
 		};
 		for (q, hides) in qs {
 			let _ = q
-				.push(if hides { bare.clone() } else { body.clone() }, class_of(kind))
+				.push(
+					if hides { bare.clone() } else { body.clone() },
+					class_of(kind),
+					Tally::of_kind(kind),
+				)
 				.await;
 		}
 		Ok(id)
@@ -1585,12 +1606,17 @@ impl Mesh {
 		let mut up: Vec<LinkStatus> = st
 			.links
 			.values()
-			.map(|l| LinkStatus {
-				peer: l.peer.clone(),
-				direction: if l.dialer == self.me() { "dialed" } else { "accepted" }.into(),
-				since_ms: l.since_ms,
-				error: None,
-				stopped: false,
+			.map(|l| {
+				let (sent, received) = l.stats.counts();
+				LinkStatus {
+					peer: l.peer.clone(),
+					direction: if l.dialer == self.me() { "dialed" } else { "accepted" }.into(),
+					since_ms: l.since_ms,
+					error: None,
+					stopped: false,
+					sent,
+					received,
+				}
 			})
 			.collect();
 		up.sort_by(|a, b| a.peer.cmp(&b.peer));
@@ -1607,6 +1633,7 @@ impl Mesh {
 					since_ms: d.map_or(0, |d| d.since_ms),
 					error: d.and_then(|d| d.error.clone()),
 					stopped: d.is_some_and(|d| d.stopped),
+					..Default::default()
 				}
 			})
 			.collect();
@@ -2194,7 +2221,8 @@ impl Mesh {
 				// the peer's scope sees it.
 				let scope = st.scope_of(&peer).map(str::to_string);
 				if let Some(e) = st.self_envs.get(&scope).cloned() {
-					let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Control);
+					let f = Frame::Envelope(Envelope { ttl: 1, ..e });
+					let _ = queue.push_frame(&f, Class::Control, Tally::NodeInfo);
 				}
 				for n in st.intro_order(self.me()) {
 					if let Some(e) = st
@@ -2203,7 +2231,8 @@ impl Mesh {
 						.filter(|node| n != peer && st.online(node, since_ms) && st.scope_of(&n) == scope.as_deref())
 						.and_then(|node| node.info_env.clone())
 					{
-						let _ = queue.push_frame(&Frame::Envelope(Envelope { ttl: 1, ..e }), Class::Gossip);
+						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
+						let _ = queue.push_frame(&f, Class::Gossip, Tally::NodeInfo);
 					}
 				}
 				Some(st.recompute(self.me()))
@@ -2234,19 +2263,29 @@ impl Mesh {
 		let mut shutdown = self.inner.shutdown.subscribe();
 		let end = loop {
 			let f = tokio::select! {
-				f = link::read_sealed(&mut reader, &noise, &mut received) => f,
+				f = link::read_sized(&mut reader, &noise, &mut received) => f,
 				r = closed_reason(&mut closed) => break End::Closed(r),
 				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
 			};
 			last_rx.store(now_ms(), Ordering::Relaxed);
-			match f {
-				Ok(Some(Frame::Envelope(e))) => {
+			let f = match f {
+				Ok(Some((Frame::Envelope(e), size))) => {
 					busy.store(true, Ordering::Relaxed);
-					self.on_envelope(id, e).await;
+					self.on_envelope(id, e, &stats, size).await;
 					busy.store(false, Ordering::Relaxed);
+					continue;
 				}
+				Ok(Some((f, size))) => {
+					stats.note_received(Tally::Other, size);
+					Ok(Some(f))
+				}
+				Ok(None) => Ok(None),
+				Err(e) => Err(e),
+			};
+			match f {
+				Ok(Some(Frame::Envelope(_))) => {}
 				Ok(Some(Frame::Ping(n))) => {
-					let _ = queue.push_frame(&Frame::Pong(n), Class::Control);
+					let _ = queue.push_frame(&Frame::Pong(n), Class::Control, Tally::Other);
 				}
 				Ok(Some(Frame::Pong(sent_ms))) => {
 					let rtt = now_ms().saturating_sub(sent_ms);
@@ -2300,7 +2339,14 @@ impl Mesh {
 		end
 	}
 
-	async fn on_envelope(&self, link: u64, env: Envelope) {
+	/// Take an envelope from link `link`, counting its `size` on the wire in `stats` under its kind (the sealed kind
+	/// inside, once opened here).
+	async fn on_envelope(&self, link: u64, env: Envelope, stats: &link::Stats, size: usize) {
+		let mut rx = Received {
+			stats,
+			tally: Tally::Other,
+			size,
+		};
 		if env.ttl == 0 || env.ttl > MAX_TTL {
 			return;
 		}
@@ -2311,6 +2357,7 @@ impl Mesh {
 				return;
 			}
 		};
+		rx.tally = Tally::of_kind(s.kind);
 		if s.from == self.me() {
 			return;
 		}
@@ -2376,13 +2423,16 @@ impl Mesh {
 				}
 				_ => Vec::new(),
 			};
-			self.flood(env, Some(link), Class::Gossip, &s.from, &skip).await;
+			self.flood(env, Some(link), s.kind, &s.from, &skip).await;
 			return;
 		}
 		// Opened before the duplicate check, so a copy sealed to a prekey we lack cannot hide its re-sealed resend.
 		let (k, body) = match (to_me, s.kind == kind::SEALED) {
 			(true, true) => match self.unseal(&s) {
-				Ok(x) => x,
+				Ok(x) => {
+					rx.tally = Tally::of_kind(x.0);
+					x
+				}
 				Err(e) => {
 					debug!(from = %s.from, "dropped a sealed envelope: {e}");
 					return;
@@ -2401,7 +2451,7 @@ impl Mesh {
 			return;
 		}
 		if !to_me {
-			self.flood(env, Some(link), class_of(k), &s.from, &[]).await;
+			self.flood(env, Some(link), k, &s.from, &[]).await;
 		}
 		if k == kind::E2E_ACK {
 			if to_me && let Ok(a) = from_cbor::<E2eAck>(&body) {
@@ -2538,7 +2588,7 @@ impl Mesh {
 			.sealed(&s.from, MsgId::random(), kind::E2E_ACK, body, Hop::Back(link), None)
 			.await
 		{
-			let _ = q.push(b, Class::Control).await;
+			let _ = q.push(b, Class::Control, Tally::Other).await;
 		}
 	}
 
@@ -2554,24 +2604,26 @@ impl Mesh {
 			return;
 		};
 		if let Ok(b) = encode(&Frame::Envelope(env)) {
-			let _ = q.push(b, class_of(k)).await;
+			let _ = q.push(b, class_of(k), Tally::of_kind(k)).await;
 		}
 	}
 
-	/// Pass a broadcast from `origin` on to the links of its scope.
-	async fn flood(&self, mut env: Envelope, except: Option<u64>, class: Class, origin: &str, skip: &[String]) {
+	/// Pass a broadcast of kind `k` from `origin` on to the links of its scope.
+	async fn flood(&self, mut env: Envelope, except: Option<u64>, k: u16, origin: &str, skip: &[String]) {
 		if env.ttl <= 1 {
 			return;
 		}
 		env.ttl -= 1;
 		let scope = self.st().scope_of(origin).map(str::to_string);
 		if let Ok(b) = encode(&Frame::Envelope(env)) {
-			self.flood_bytes(b, except, class, Reach::Scope(scope.as_deref()), skip)
+			self.flood_bytes(b, except, k, Reach::Scope(scope.as_deref()), skip)
 				.await;
 		}
 	}
 
-	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, class: Class, reach: Reach<'_>, skip: &[String]) {
+	/// Queue an encoded envelope of kind `k` on every link `reach` names but `except` and those to `skip`.
+	async fn flood_bytes(&self, b: Vec<u8>, except: Option<u64>, k: u16, reach: Reach<'_>, skip: &[String]) {
+		let (class, tally) = (class_of(k), Tally::of_kind(k));
 		let qs: Vec<Arc<Queue>> = {
 			let st = self.st();
 			st.links
@@ -2588,7 +2640,7 @@ impl Mesh {
 				.collect()
 		};
 		for q in qs {
-			let _ = q.push(b.clone(), class).await;
+			let _ = q.push(b.clone(), class, tally).await;
 		}
 	}
 
@@ -2630,7 +2682,7 @@ impl Mesh {
 				}
 				Err(_) => continue,
 			};
-			if q.push(b, Class::Control).await.is_ok() {
+			if q.push(b, Class::Control, Tally::of_kind(r.kind)).await.is_ok() {
 				let _ = store.outbox_sent(r.id, now_ms());
 			}
 		}
@@ -2640,8 +2692,9 @@ impl Mesh {
 		let mut shutdown = self.inner.shutdown.subscribe();
 		let mut local_alive = true;
 		let gossip = |m: &Self| Duration::from_secs(m.st().cfg.mesh.gossip_s.max(1));
-		let mut next_hb = Instant::now() + gossip(&self);
-		let mut next_info = Instant::now() + INFO_EVERY;
+		// The runtime's clock, which tests may pause and move on.
+		let mut next_hb = tokio::time::Instant::now() + gossip(&self);
+		let mut next_info = tokio::time::Instant::now() + INFO_EVERY;
 		self.broadcast_info(false).await;
 		loop {
 			let force = tokio::select! {
@@ -2651,12 +2704,12 @@ impl Mesh {
 					false
 				}
 				_ = self.inner.links_changed.notified() => false,
-				_ = tokio::time::sleep_until(next_info.into()) => {
-					next_info = Instant::now() + INFO_EVERY;
+				_ = tokio::time::sleep_until(next_info) => {
+					next_info = tokio::time::Instant::now() + INFO_EVERY;
 					true
 				}
-				_ = tokio::time::sleep_until(next_hb.into()) => {
-					next_hb = Instant::now() + gossip(&self);
+				_ = tokio::time::sleep_until(next_hb) => {
+					next_hb = tokio::time::Instant::now() + gossip(&self);
 					self.broadcast_heartbeat().await;
 					continue;
 				}
@@ -2707,7 +2760,7 @@ impl Mesh {
 		for (scope, env) in envs {
 			match encode(&Frame::Envelope(env)) {
 				Ok(b) => {
-					self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()), &[])
+					self.flood_bytes(b, None, kind::NODE_INFO, Reach::Scope(scope.as_deref()), &[])
 						.await;
 				}
 				Err(e) => warn!("cannot gossip this node's info: {e}"),
@@ -2731,7 +2784,7 @@ impl Mesh {
 		for (scope, hb) in scoped {
 			let env = to_cbor(&hb).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::HEARTBEAT, b));
 			if let Ok(b) = env.and_then(|e| encode(&Frame::Envelope(e))) {
-				self.flood_bytes(b, None, Class::Gossip, Reach::Scope(scope.as_deref()), &[])
+				self.flood_bytes(b, None, kind::HEARTBEAT, Reach::Scope(scope.as_deref()), &[])
 					.await;
 			}
 		}
