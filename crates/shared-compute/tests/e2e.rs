@@ -2372,8 +2372,10 @@ fn whoami_under_app_server_preserves_hook_values_and_pane() {
 		return;
 	};
 	let a = m.node("a");
-	until("whoami to finish", || whoami.exists());
-	let whoami_info: Value = serde_json::from_str(&std::fs::read_to_string(&whoami).unwrap()).unwrap();
+	// The shell makes the file before whoami writes it.
+	let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&whoami).unwrap_or_default()).ok();
+	until("whoami to finish", || read().is_some());
+	let whoami_info = read().unwrap();
 	assert_eq!(whoami_info["id"], SID);
 	assert_eq!(whoami_info["cwd"], a.home.to_string_lossy().as_ref());
 	assert_eq!(whoami_info["hooks"], false);
