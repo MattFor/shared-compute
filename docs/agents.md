@@ -78,7 +78,9 @@ named `shared-compute` from another marketplace is not this one, so `integrate` 
 
 ## Sessions
 
-A session is one live agent conversation, addressed as `AGENT:ID@NODE`; `ID` may be any unique prefix. Each node
+A session is one live agent conversation, addressed as `AGENT:ID@NODE`; `ID` may be any unique prefix. Lists
+show the first 8 characters, or 13 of an id that starts with a clock (Codex): there the first 8 are the same for
+every session started in one minute, and a message to that prefix reaches each of them. Each node
 finds its live sessions from the agents' processes and session files, and hooks announce theirs as they start.
 `shared-compute whoami` walks up the process tree to the nearest agent process and prints its address, so `send` and
 `inbox` know who is asking without being told. `shared-compute sessions --all` lists every session on every node.

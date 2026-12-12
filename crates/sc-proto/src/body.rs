@@ -298,15 +298,17 @@ pub struct SessionInfo {
 	pub hooks: bool,
 }
 
+/// The start of a session id that an address shows: 8 characters, or 13 of a UUIDv7. The first 8 of a UUIDv7
+/// are a clock that sessions started within one minute share (Codex), so they would name each other.
+pub fn short_id(id: &str) -> &str {
+	let n = if id.len() == 36 && id.as_bytes()[14] == b'7' { 13 } else { 8 };
+	id.char_indices().nth(n).map_or(id, |(i, _)| &id[..i])
+}
+
 impl SessionInfo {
-	/// `agent:id@node` with the id shortened to 8 characters.
+	/// `agent:id@node` with the id shortened by [`short_id`].
 	pub fn addr(&self) -> String {
-		format!(
-			"{}:{}@{}",
-			self.agent,
-			self.id.chars().take(8).collect::<String>(),
-			self.node
-		)
+		format!("{}:{}@{}", self.agent, short_id(&self.id), self.node)
 	}
 }
 
@@ -323,13 +325,7 @@ pub struct SessionAddr {
 
 impl std::fmt::Display for SessionAddr {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(
-			f,
-			"{}:{}@{}",
-			self.agent,
-			self.id.chars().take(8).collect::<String>(),
-			self.node
-		)
+		write!(f, "{}:{}@{}", self.agent, short_id(&self.id), self.node)
 	}
 }
 
@@ -444,6 +440,26 @@ pub struct E2eAck {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn two_sessions_started_in_one_minute_get_different_addresses() {
+		// Two Codex ids from one second: equal for 8 characters, apart in the milliseconds.
+		let (a, b) = (
+			"01a26c2a-7c06-7dd2-b68d-f02dbf6b2576",
+			"01a26c2a-7cae-7a42-9bf0-44d652f2d800",
+		);
+		assert_eq!((short_id(a), short_id(b)), ("01a26c2a-7c06", "01a26c2a-7cae"));
+		assert_eq!(short_id("e23a084c-5a0b-4a51-9c1e-2f0d6c7b8a90"), "e23a084c");
+		assert_eq!(short_id("short"), "short");
+		let s = |id: &str| SessionInfo {
+			id: id.into(),
+			node: "pc".into(),
+			agent: "codex".into(),
+			..SessionInfo::default()
+		};
+		let to_a = ChatTarget::parse(&s(a).addr(), &["codex"]);
+		assert!(to_a.matches(&s(a)) && !to_a.matches(&s(b)), "{to_a:?}");
+	}
 	use crate::codec::{from_cbor, to_cbor};
 
 	#[derive(Debug, PartialEq, Serialize, Deserialize)]
