@@ -1117,6 +1117,31 @@ async fn a_join_never_overwrites_a_peer_the_daemon_has_not_loaded_yet() {
 	ta.await.unwrap().unwrap();
 }
 
+/// R8 as the review stated it: a member kicked on disk, before the daemon reloads, joins again. The join must not
+/// write it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_kicked_on_disk_is_not_written_back_by_a_join() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, _waiting) = invite(&a, "team").await;
+	let b = Home::new("b");
+	b.config(vec![]).save(&b.paths).unwrap();
+	// The inviter reloads before it answers, so b is loaded once this returns.
+	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	Config::kick(&a.paths, "team", "b").unwrap();
+	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await;
+	assert!(
+		Config::load(&a.paths).unwrap().peer("b").is_none(),
+		"the kick stays on disk ({again:?})"
+	);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_joins_look_alike_and_count_as_failures() {
 	let (a, c) = (Home::new("a"), Home::new("c"));
