@@ -117,9 +117,10 @@ marker gone: all three markers vanish once the composer holds text (measured).
   and `TMUX_PANE` name the pane, never the hook's. None, or several: the hook names no process and no pane, and
   the session gets notices. Each hook event names the pane anew. Measured on the real Codex: the UI's working
   folder is the session's `cwd`, and it holds its pane's terminal in the foreground. The server's working folder
-  was that folder too, so the server is skipped by its argument, not by its folder. The rule is checked against
-  stand-ins only: the line typed through the daemon into a real Codex under its app server is the orchestrator's
-  to prove.
+  was that folder too, so the server is skipped by its argument, not by its folder. Proven on the real Codex
+  (terminal UI 0.177.1 under the 0.177.3 app server): the session registered with the UI's process, and a message
+  sent by its exact id made the daemon type the fixed line into its idle pane; Codex started a turn and read the
+  message.
 - **Limits of the rule.** Two Codex terminal UIs in one folder get no keys. The server runs the turn, so a hook
   can fire for a session with no terminal UI of its own in the foreground. That session may belong to an editor
   extension, its UI may have quit or been suspended mid-turn, or it may be a thread the turn spawned with an id of
