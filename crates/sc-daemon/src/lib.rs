@@ -55,6 +55,8 @@ pub use team::{Joined, join, private_listen};
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
 const DETACH_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
+const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 4 });
+const SOCKET_PROBE_WAIT: Duration = Duration::from_millis(500);
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
 /// output to the log and return at once in the parent.
@@ -70,13 +72,31 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 		.write(true)
 		.open(paths.lock())
 		.with_context(|| format!("opening {}", paths.lock().display()))?;
-	match lock.try_lock() {
-		Ok(()) => {}
-		Err(std::fs::TryLockError::WouldBlock) => {
-			eprintln!("shared-compute: the daemon is already running");
-			return Ok(());
+	let deadline = Instant::now() + LOCK_WAIT;
+	loop {
+		match lock.try_lock() {
+			Ok(()) => break,
+			Err(std::fs::TryLockError::WouldBlock) => {
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				if remaining.is_zero() {
+					bail!(
+						"the daemon lock is held but no daemon answers on {} within {} s; see {}",
+						paths.socket().display(),
+						LOCK_WAIT.as_secs(),
+						paths.log().display()
+					);
+				}
+				let answers =
+					tokio::time::timeout(SOCKET_PROBE_WAIT.min(remaining), local::connect(&paths.socket())).await;
+				if answers.is_ok_and(|r| r.is_ok()) {
+					eprintln!("shared-compute: the daemon is already running");
+					return Ok(());
+				}
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+			}
+			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
-		Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 	}
 	init_logging(&paths, &cfg);
 	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);

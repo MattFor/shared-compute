@@ -1308,14 +1308,16 @@ The client starts the daemon when its socket does not answer, by running `daemon
 with `daemon --detach`, in its own process group, output to `daemon.log`). `link` does the same before attaching.
 A platform where children die with their parent overrides `daemon.spawn` (for example a phone whose Linux userland
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
-turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides.
+turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
+socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
+and log paths if the wait expires; a held lock alone does not mean a daemon answers.
 
 `daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
 loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
-`jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client can start a new daemon within milliseconds
-of the old one's socket closing (an agent hook, an MCP server or a peer's `link` above all), so the socket alone
-cannot tell the two apart; `--stop` says when a new one answers already.
+`jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client may start a new daemon as the old one
+stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
+old daemon releases the lock; `--stop` says when a new one answers already.
 
 ### PATH
 
