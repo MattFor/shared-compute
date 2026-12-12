@@ -1264,9 +1264,10 @@ so it may wake each of them. The limits below are what stop two sessions that an
 
    Another agent may run Claude Code's hooks without knowing `asyncRewake`, and would then wait for the waiter at
    every stop. A headless Claude Code (`claude -p`, the SDK) waits for every background hook before its first turn
-   and before it exits, so a waiter would hold it for an hour (measured). So the waiter ends at once, silently,
-   unless it runs under an interactive Claude Code: the nearest `claude` process above it has no `-p` or `--print`
-   argument, and its session record (`sessions/<pid>.json`) names the hook's session id with `entrypoint: "cli"`.
+   and before it exits (measured), so a waiter would hold it for the waiter's whole life. So the waiter ends at
+   once, silently, unless it runs under an interactive Claude Code: the nearest `claude` process above it has no
+   `-p` or `--print` argument, and its session record (`sessions/<pid>.json`) names the hook's session id with
+   `entrypoint: "cli"`.
    The daemon, too, gives `native` only to a waiter whose session names a live process of that agent.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
    Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
@@ -1318,7 +1319,9 @@ the model is never woken only to start a new waiter.
 **Daemon restart.** A waiter whose connection to the daemon breaks (a restart, a deploy) never starts the daemon.
 It tries again after 1 s, then doubles the pause up to 5 s, until its week is over or its session is gone (the
 agent process ended, or its session record names another session). Once through, it sends `Waiter` again with the
-time it has left. An `End` answer always ends the waiter: a replaced waiter never comes back.
+time it has left. An `End` answer always ends the waiter: a replaced waiter never comes back. A waiter that finds
+no daemon at its start ends at once, as before, so stop events with no daemon leave no waiters behind; a stop event
+during a restart then leaves its session without one until its next hook event.
 
 **Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
 it once per stop event, and `integrate` registers that hook once per agent. A woken turn ends with a stop event like

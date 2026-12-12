@@ -202,11 +202,16 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 		let paths = Paths::resolve().ok()?;
 		let end = Instant::now() + Duration::from_secs(WAITER_WAIT_S);
 		let mut pause = Duration::from_secs(1);
+		let mut reached = false;
 		// A daemon that goes away (a restart) is waited for, never started from here; `End` always ends the waiter.
+		// One that was never there ends it at once: else every stop with no daemon would leave a waiter behind.
 		let (mut c, messages, note) = loop {
 			let left = end.saturating_duration_since(Instant::now());
 			(!left.is_zero()).then_some(())?;
-			if let Ok(mut c) = sc_client::Client::connect(&paths, false, Duration::from_millis(300)).await {
+			let c = sc_client::Client::connect(&paths, false, Duration::from_millis(300)).await;
+			reached |= c.is_ok();
+			reached.then_some(())?;
+			if let Ok(mut c) = c {
 				let req = ApiRequest::Waiter {
 					pane: sc_agents::tmux_pane(Some(pid)),
 					session: session.clone(),

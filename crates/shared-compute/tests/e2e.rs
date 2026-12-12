@@ -2112,6 +2112,12 @@ fn a_waiter_outlives_a_daemon_restart() {
 	let w = a.waiter_from("restarted", "Stop", "", "cli", true);
 	until("the waiter to register", || a.has_session("restarted"));
 	a.ok(&["daemon", "--stop"]);
+	// A waiter that never reached a daemon ends at once: stops with no daemon leave no waiters behind.
+	let o = a
+		.waiter("never-reached", "Stop", "")
+		.recv_timeout(Duration::from_secs(3))
+		.expect("a waiter with no daemon to end at once");
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	assert!(
 		w.recv_timeout(Duration::from_secs(4)).is_err(),
 		"the waiter ended with its daemon"
