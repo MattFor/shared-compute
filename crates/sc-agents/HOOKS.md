@@ -35,17 +35,18 @@ Not registered by `hook_events`, offered separately by `integrate`:
 ## Wake
 
 How each adapter wakes an idle session (DESIGN.md, Agents, Wake). `wake_events` are the events whose background
-hook runs `shared-compute waiter`; `prompt_marker` is the text that shows an empty prompt with no dialog open,
-looked for in the last two non-empty lines of the pane.
+hook runs the waiter (`shared-compute hook AGENT EVENT+wait`); `prompt_marker` is the text that shows an empty
+prompt with no dialog open, looked for in the last two non-empty lines of the pane. After typing, Enter needs the
+marker gone: all three markers vanish once the composer holds text (measured).
 
 | agent              | method        | `wake_events` / `prompt_marker` | how verified                                                                                                                                                                        |
 |--------------------|---------------|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with `shared-compute waiter` against a scratch daemon (see below)                   |
+| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with the waiter against a scratch daemon (see below); 2.1.341 wakes the same way    |
 | Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured by the orchestrator: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted |
 | Copilot 1.0.124    | `keys`        | none / `/ commands`             | measured by the orchestrator, the same way as Codex                                                                                                                                 |
 | Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by the orchestrator, the same way as Codex                                                                                                                                 |
 | Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                                  |
-| Cursor             | `notice` only | none / none                     | submission measured, turn not measured: the account was out of usage, and no positive marker exists                                                                                 |
+| Cursor             | `notice` only | none / none                     | not measured: `cursor-agent` on the machine measured started Grok Build 2.0.15, whose composer took the line (the account was out of usage, and no positive marker exists)          |
 
 - **The waiter's lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s, silently).
   Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
@@ -54,6 +55,15 @@ looked for in the last two non-empty lines of the pane.
   later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
   `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
   a week. Whether Claude Code keeps a background hook that long is not measured.
+- **Foreground or background** (measured on 2.1.341 and 2.1.346). While a foreground `Stop` hook runs, the session
+  record keeps `"status": "busy"` with the `statusUpdatedAt` of the turn's prompt, and turns `idle` only when the
+  hook ends. With a background (`asyncRewake`) `Stop` hook the record shows `idle` in the second the hook starts. A
+  `SessionStart` hook never blocks the prompt. So a stop waiter that finds `busy` with an older `statusUpdatedAt`,
+  or a record without these fields, ends within 3 s, and `doctor` says native wake is off for that session.
+- **Wakes in a row.** A rewake fires `UserPromptSubmit`, and its `prompt` starts with `<task-notification>`; a
+  person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
+  and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again
+  until the daemon restarts.
 - **Measured live by the wake agent** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
   kept with the work notes). A message from the peer node woke an idle session 80 ms after `send`, with the text
   wrapped as from a hook. The `Stop` waiter started after a woken turn woke it again 72 s later. A second message

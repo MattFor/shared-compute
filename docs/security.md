@@ -183,9 +183,12 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   folder, never what the executor claims, and never over an item it already knows.
 - Jobs run niced, pinned to their share of CPUs, with a clean environment (the job's own variables plus `PATH`,
   `HOME`, `LANG`, `TERM`) and a hard time limit. A cancel or a timeout ends what a job left running outside its
-  process group too (DESIGN.md, Killing), unless it cleared its environment and started a session of its own (on
-  Linux). Returned files that would land outside the origin's root are refused; symlinks are recreated, never
-  followed, and targets that are absolute or leave the root are refused.
+  process group too (DESIGN.md, Killing), unless it cleared or overwrote its environment and started a session of
+  its own (on Linux), or forks faster than the sweep's 20 rounds. The other side of that sweep: a server the job
+  started that outlives it (a tmux server, `gpg-agent`, an ssh ControlMaster) carries the job's mark, and so does
+  what the user later runs under that server, so a cancel of the job kills them too. cgroups would end this; they
+  are not used yet. Returned files that would land outside the origin's root are refused; symlinks are recreated,
+  never followed, and targets that are absolute or leave the root are refused.
 - The CLI's `run` refuses the home folder, or a folder that holds it, as a job's root unless the job sends nothing
   and brings nothing back (`--no-inputs --no-return`, with no `--out` and no `--keep-remote`): such a job would send
   keys and agent configs, and write returned files into the home folder. MCP's `run_job` refuses it through its
@@ -542,30 +545,47 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
 - **Who.** Only a message whose origin is this node or one of its `[[peer]]` entries without `group` wakes a
   session. A message from this node came through the local API, which answers only this user, so it is at least as
   trusted as an own peer's. A session's own message never wakes it. A group member wakes one only with
-  `[wake] from_groups = true`. A node known only by introduction never does. Any other message waits in the inbox
-  for the session's next hook event, as before. A message to a broad target (`all`, `@NODE`) reaches, and may wake,
-  every idle session that matches. The limits below stop two sessions, local or not, that keep answering each other.
+  `[wake] from_groups = true`; a node known only by introduction and in none of this node's groups never does. Any
+  other message waits in the inbox for the session's next hook event, as before. A message to a broad target
+  (`all`, `@NODE`) reaches, and may wake, every idle session that matches. The limits below pace two sessions, local
+  or not, that keep answering each other, and `unattended` ends the exchange.
+- **What counts as this node.** Any process of this user that reaches the local API, an unsandboxed job sent by
+  another node included (a peer with `jobs`, an introduced node or a group that runs unsandboxed here). Such a job
+  can `send` from here and wake every idle session; it could already type into tmux or edit the agents' config. A
+  sandboxed job cannot reach `daemon.sock`: never let a `ro_binds` entry or a job workspace cover `socket_dir`, since
+  a Unix socket accepts connections on a read-only mount. The mesh drops an envelope that comes in over a link in
+  this node's own name.
 - **How often.** Each session is woken at most once per `min_gap_s` (default 60 s) and `per_hour` times (default
   20) in any hour, by any method. A held wake waits, and the first woken text after it opens with a fixed line of
-  this node that names the limit and asks the agent to end the exchange. `per_hour = 0` turns wakes off.
+  this node that names the limit and asks the agent to end the exchange. `per_hour = 0` turns wakes off. After
+  `unattended` wakes in a row (default 50) with no prompt typed by a person, the last one says so in a fixed line,
+  and the session gets notices only until a person prompts it; the notice says why. The prompt hook sends the daemon
+  one bit (a person's prompt or not), never the prompt.
 - **What it says.** A native wake shows the messages wrapped as everywhere else (see below), and a message cannot
   forge the limit line, since every line of a message is quoted. `keys` types one fixed line of this node, never a
   byte from a message, a sender's name or any other remote field. A notice names the session and the sending node
   (checked as a name), never the text.
 - **Where keys go.** Keys are off for every agent until the person names it in `[wake] keys`. They go only to the
   pane the session's own hook (or agent process) named, with the values checked and passed to tmux as arguments,
-  and only when, at the moment of typing, the session's last hook event was a stop event, the pane still runs the
-  agent, no tmux mode is on and the agent's empty-prompt marker is on screen. The text and Enter are separate sends
-  300 ms apart; Enter is sent once. A dialog (an update offer, a trust question) shows no marker, so keys never
-  answer one. Any failed check sends nothing more and falls back to a notice.
+  and only when, at the moment of typing, the session's last hook event was a stop event, the pane's process is the
+  agent or one of its ancestors, the agent holds the pane's terminal in the foreground, no tmux mode is on and the
+  agent's empty-prompt marker is on screen. The text and Enter are separate sends 300 ms apart. Enter goes once,
+  only when the marker is gone and the typed line shows at the bottom of the pane. A dialog (an update offer, a
+  trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
+  notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
-  it), get an immediate, silent exit, never a hang. The daemon keeps one waiter per session and at most 256
-  sessions, and a waiter waits at most a week. A waiter whose daemon went away retries, at most every 5 s, and
-  never starts a daemon.
+  it), get an immediate, silent exit. A Claude Code that runs the stop hook in the foreground (its session record
+  stays `busy`) gets a silent exit within 3 s, and `doctor` says native wake is off for it. The waiter is
+  registered as `hook claude EVENT+wait`, which a binary older than the waiter runs as a silent exit 0, so a hook
+  config newer than the binary never wakes a session. The daemon keeps one waiter per session and at most 256
+  sessions, refusing a new waiter while all 256 have one, and a waiter waits at most a week. A waiter whose daemon
+  went away retries, at most every 5 s, and never starts a daemon.
 - **Who changes it.** `[wake]` is in `config.toml`. No hook and no MCP tool can change it: hooks send only
-  `Register`, `Touch`, `Inbox`, `Notify`, `Waiter` and `Ack`, and the MCP file tools never reach shared-compute's
-  own folders (MCP tools, above). A daemon restart forgets every wake count; waiters reconnect and register again.
+  `Register`, `Touch`, `Inbox`, `Notify`, `Waiter`, `WaiterForeground` and `Ack`, and the MCP file tools never
+  reach shared-compute's own folders (MCP tools, above). A daemon restart forgets every wake count, and the limits
+  start again from zero, except that every session counts as woken when the daemon starts, so `min_gap_s` holds
+  across a restart. Waiters reconnect and register again.
 
 ## Logs
 

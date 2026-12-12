@@ -557,9 +557,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Killing**: each command of a job (runner stages too) starts with `SHARED_COMPUTE_RUN=<random>` in its
   environment and, on Linux, through `setsid`, so it leads a session of its own. A cancel, a timeout, an orphan
   kill or too many frames kills the command's process group, then every process that still carries its mark or
-  belongs to its session, again until none is left. What escapes: on Linux, a process that both clears its
-  environment and starts a new session; on macOS (no `setsid`), one that clears its environment and leaves the
-  group; on Windows, one that clears its environment and whose parent already ended. A command that ends by
+  belongs to its session. It sweeps again, a few ms apart, while it finds any, up to 20 rounds. What escapes: on
+  Linux, a process that both clears or overwrites its initial environment and starts a new session; on macOS (no
+  `setsid`), one that clears or overwrites its environment and leaves the group; on Windows, one that clears or
+  overwrites its environment and whose parent already ended; and anywhere, one that forks again faster than the
+  rounds. The mark is inherited: a server the job starts that outlives it (a tmux server, `gpg-agent`, an ssh
+  ControlMaster, a build daemon) carries it, and so does what the user later runs under that server, so a cancel of
+  the job kills them too. A command that ends by
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
   used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
   a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
@@ -977,12 +981,16 @@ ApiRequest =
   Status | Nodes | Sessions { all } | Caps { needs }
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
-  Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String> }
+  Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String>,
+             person: bool }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
                                              // and, on events that show text, ask for the pressure hint for a
-                                             // subagent (`hint`, empty: the main thread): Hint { line } or Ok
-  Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s }
-                                             // a native waiter (Agents, Wake): Woken, or End when it is not woken
+                                             // subagent (`hint`, empty: the main thread): Hint { line } or Ok;
+                                             // `person`: a prompt a person typed (Wake, Limits)
+  Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
+                                             // a native waiter (Agents, Wake): Woken, or End when it is not woken;
+                                             // `at_ms`: when its hook event fired
+  WaiterForeground { session: SessionInfo }  // a waiter its agent runs in the foreground ends: Ok
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
@@ -1003,7 +1011,9 @@ ApiResponse =
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
   Hint { line }                              // `Register` with `hint`, when the pressure hint applies
-StatusInfo { name, key, software, links, down, ..., hint: Option<String> }   // hint: the pressure hint, no limit
+StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_off: Option<String> }
+                                             // hint: the pressure hint, no limit; wake_off: why native wake was
+                                             // last found off for a session here
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
@@ -1164,6 +1174,7 @@ keys = []                       # agents whose tmux pane gets a fixed line typed
 notice = true                   # otherwise a notice names the session
 min_gap_s = 60                  # per session, every method
 per_hour = 20
+unattended = 50                 # wakes in a row with no prompt from a person, then notices only (0: no cap)
 from_groups = false             # group members' messages wake too
 
 [hints]                         # lines a hook adds for its agent (Agents, Pressure hint)
@@ -1325,34 +1336,49 @@ after a prompt or tool event, `started` after a session start, `stopped` after a
 process, its tmux pane, its live waiter and its recent wakes. Hooks send it in `Register`, waiters in `Waiter`. It
 stays on this node: `SessionInfo`, which is gossiped, does not change. A `working` state older than 10 minutes counts
 as idle for `notice` only, since an interrupted turn may fire no stop event. A wake counts as the start of a turn:
-the session is `working` until its next hook event. At most 256 sessions are kept; a session whose agent process is
-gone is dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of
-it; a native waiter reconnects and registers its session again (Daemon restart, below), and a session without one
-is deaf until its next hook event.
+the session is `working` until its next hook event. A waiter's report changes the activity only when its event is
+newer than the last report: a waiter that reconnects mid-turn after a restart does not make the session idle. At
+most 256 sessions are kept. A new one replaces the oldest without a waiter, else the oldest (whose waiter then
+ends), and the daemon refuses a new waiter while all 256 have one. A session whose agent process is gone is
+dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of it; a
+native waiter reconnects and registers its session again (Daemon restart, below), and a session without one is
+deaf until its next hook event.
 
 **Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
 one of its config peers without `group`. A message from this node came through the local API, which answers only
 this user, so another session here is at least as trusted as an own peer. A session never wakes itself: a message
 whose `from_session` is the session (its own broad target reaches it too) never wakes it. A group member's message
 (a config peer with `group`, or a node in a group by introduction) wakes only with `[wake] from_groups = true`. A
-node known only by introduction never wakes a session. A message that may not wake stays in the inbox for the next
-hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every matching session,
-so it may wake each of them. The limits below are what stop two sessions that answer each other, local ones too.
+node known only by introduction, and in none of this node's groups, never wakes a session. A message that may not
+wake stays in the inbox for the next hook event, as before. A message to a broad target (`all`, `@NODE`,
+`AGENT@NODE`) reaches every matching session, so it may wake each of them. The limits below pace two sessions that
+answer each other, local ones too, and `unattended` ends such an exchange.
+
+"This node" is any process of this user that reaches the local API. That includes an unsandboxed job sent by
+another node (a peer with `jobs`, an introduced node or a group that runs unsandboxed here): it can `send` from
+here and so wake every idle session. Such a job could already type into tmux or edit the agents' config, so this
+adds no power. A sandboxed job cannot reach `daemon.sock`: never let a `ro_binds` entry or a workspace cover
+`socket_dir`, since a Unix socket accepts connections on a read-only mount. The mesh drops any envelope that comes
+in over a link in this node's own name, so a remote node cannot send as this node.
 
 **Methods**, tried in this order for an idle session that holds a message that may wake it:
 
 1. `native` (`[wake] native`, default on): the agent's own way to start a turn from a background hook. Claude Code
-   runs `shared-compute waiter claude EVENT` from a `Stop` and a `SessionStart` hook with `asyncRewake: true`. The
-   waiter sends `Waiter` and blocks. The daemon answers `Woken` once the session is `started` or `stopped` and holds
-   a message that may wake it, within the limits. The waiter prints exactly the text `hook` would inject (the
-   formatter of `hook_output`) on stderr, marks those messages read with `Ack` by id, and exits 2 when `Ack` marked
-   any. Claude Code then starts a turn with that text. Every other end exits 0 and prints nothing: replaced, session
-   gone, wake off, time up, daemon absent. A waiter killed after the answer and before `Ack` leaves the messages
-   unread, so the next hook event shows them, and no later wake repeats them: none is lost. The daemon marks read one
-   call at a time, and `Ack` and the hook's `Inbox` show only what they marked. So when a prompt hook reads a message
-   between `Woken` and `Ack`, the waiter exits 0 and the session sees the message once. A start-event waiter sends its request
-   2 s late, so the start hook marks read what it showed first. A `SessionStart` from compaction (`source:
-   "compact"`), which may run mid-turn, ends its waiter at once.
+   runs `shared-compute hook claude EVENT+wait` from a `Stop` and a `SessionStart` hook with `asyncRewake: true`.
+   A binary older than the waiter runs that command as a hook for an event it does not know: it registers the
+   session and exits 0 with no output, so a hook config newer than the binary never wakes a session. Any other
+   command word would fail the old binary's usage check with exit 2, which `asyncRewake` takes for a wake, after
+   every turn. The waiter sends `Waiter` with the time of its hook event, and blocks. The daemon answers `Woken` once
+   the session is `started` or `stopped` and holds a message that may wake it, within the limits. The waiter prints
+   exactly the text `hook` would inject (the formatter of `hook_output`) on stderr, marks those messages read with
+   `Ack` by id, and exits 2 when `Ack` marked any. Claude Code then starts a turn with that text. Every other end
+   exits 0, which Claude Code shows nothing of: replaced, session gone, wake off, time up, daemon absent, or a prompt
+   hook that marked the messages first (the waiter has printed them to stderr by then). A waiter killed after the
+   answer and before `Ack` leaves the messages unread, so the next hook event shows them, and no later wake repeats
+   them: none is lost. The daemon marks read one call at a time, and `Ack` and the hook's `Inbox` show only what
+   they marked. So when a prompt hook reads a message between `Woken` and `Ack`, the session sees the message once.
+   A start-event waiter sends its request 2 s late, so the start hook marks read what it showed first. A
+   `SessionStart` from compaction (`source: "compact"`), which may run mid-turn, ends its waiter at once.
 
    Another agent may run Claude Code's hooks without knowing `asyncRewake`, and would then wait for the waiter at
    every stop. A headless Claude Code (`claude -p`, the SDK) waits for every background hook before its first turn
@@ -1360,7 +1386,17 @@ so it may wake each of them. The limits below are what stop two sessions that an
    once, silently, unless it runs under an interactive Claude Code: the nearest `claude` process above it has no
    `-p` or `--print` argument, and its session record (`sessions/<pid>.json`) names the hook's session id with
    `entrypoint: "cli"`.
-   The daemon, too, gives `native` only to a waiter whose session names a live process of that agent.
+   A Claude Code that runs the `Stop` hook in the foreground would wait on the waiter for up to a week. Its session
+   record tells (measured on 2.1.341 and 2.1.346): while a foreground hook runs, `status` stays `busy` with the
+   `statusUpdatedAt` of the turn's prompt; a background hook turns it `idle` at once. So a stop waiter reads the
+   record for up to 3 s and stays only when `kind` is `interactive` and `status` is `idle`, or `statusUpdatedAt` is
+   not older than the waiter's start (a new turn began). Otherwise it sends `WaiterForeground`, prints nothing and
+   exits 0. The daemon logs a warning (not again while the same session keeps reporting it), and `doctor` shows a
+   `wake` line, until the agent is updated.
+   That session gets `notice` instead. A `SessionStart` hook never blocks the prompt, so a start waiter skips this
+   check.
+   The daemon, too, gives `native` only to a waiter whose session names a live process of that agent, whose own
+   session record names that session.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
    Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
    live session has it (Codex, Copilot, Antigravity). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
@@ -1368,20 +1404,29 @@ so it may wake each of them. The limits below are what stop two sessions that an
    - the session's last hook event was a stop event;
    - the pane named by the hook's `TMUX` and `TMUX_PANE` (else by the agent process's own) still runs the agent
      process: the pane's process is that process or one of its ancestors;
+   - the agent holds the pane's terminal (`#{pane_tty}`): it is the agent's controlling terminal and its stdin, and
+     the agent's process group is the terminal's foreground group (Linux: `/proc/PID/stat` and fd 0; other Unix:
+     `ps` and `lsof`). An agent that runs in the background, is suspended, or was started from another terminal in
+     that pane does not;
    - the pane is in no tmux mode, and one of the last two non-empty lines of the visible pane holds the marker.
 
-   Then the line is typed literally, 300 ms pass, the pane is read again and must show the line, and Enter is sent
-   once, never retried. A hook event between the plan and the typing cancels the keys. When a check fails, nothing
-   more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is idle is also the
-   finish-notice hook, so `integrate` registers it once for such an agent. The line is
-   `KEYS_LINE`, chosen by this node: no byte of it comes from a message, a sender's name or any remote field. After a
-hold by the limits it is `KEYS_LINE_HELD`, the same line plus a fixed sentence on the limit. tmux
-   is reached through the socket the pane's `TMUX` names, with the values checked and passed as arguments. Windows
-   has no `keys`.
+   Then the line is typed literally and 300 ms pass. The pane is read again: the marker must be gone (the composer
+   holds text) and the line's start must be on one of its last five non-empty lines, not anywhere on screen. Then
+   Enter is sent once, never retried. A hook event between the plan and the typing cancels the keys. When a check
+   fails, nothing more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is
+   idle is also the finish-notice hook, so `integrate` registers it once for such an agent. The line is `KEYS_LINE`,
+   chosen by this node: no byte of it comes from a message, a sender's name or any remote field. After a hold by
+   the limits it is `KEYS_LINE_HELD`, the same line plus a fixed sentence on the limit; for the last wake before a
+   person prompts the session (`unattended`) it is `KEYS_LINE_LAST`. tmux is reached through the socket the pane's
+   `TMUX` names, with the values checked and passed as arguments. Each tmux command gets 2 s, then it is killed, so
+   a tmux server that never answers cannot stop the wake task; it runs with only `PATH`, `HOME` and `TMUX_TMPDIR`
+   from the daemon's environment, since the tmux client sends its environment to the server. Windows has no `keys`.
 3. `notice` (`[wake] notice`, default on): a notice by the `active` route, topic `agent-message`, naming the session
    (its name or folder, its address) and the sending node. It carries nothing of the text.
 
-A session that is `working` gets none of them: its own hooks show the message at its next event.
+A session that is `working` gets none of them: its own hooks show the message at its next event. Nor does a
+session of an agent with `native` in the 5 s after its start or stop event, while its waiter has yet to register
+(a stop waiter reads the session record for up to 3 s first); after that, with no waiter, it gets `notice`.
 
 **One waiter per session.** Claude Code starts a new background hook at every `Stop`, so waiters would stack. Each
 `Waiter` replaces the one before for that session: the older is answered `End`, and its process exits 0 without
@@ -1399,8 +1444,21 @@ hold starts with one fixed line of this node, built only from its own numbers:
 [shared-compute] wake limit: a session here is woken at most once per 60 s and 20 times an hour ([wake] in the config), so this wake waited. If two agents keep waking each other, end the exchange.
 ```
 
-It has no wrapper and no quote mark, and a message cannot produce it: every line of a message is quoted. It is the
-only text a waiter prints besides the wrapped messages.
+`per_hour` only paces two sessions that answer each other. `[wake] unattended` (default 50; 0: no cap) ends the
+exchange: it counts the wakes of a session, `native` and `keys`, since a person last prompted it. A prompt counts as
+a person's when it does not start with `<task-notification>` (a native wake's prompt does, measured) and is not one
+of the fixed `keys` lines; the prompt hook tells the daemon only that one bit, never the prompt. The wake that
+reaches the count opens with one fixed line of this node:
+
+```text
+[shared-compute] this is the last wake until a person prompts this session: it was woken 50 times in a row without one ([wake] unattended in the config). End any exchange with other agents now.
+```
+
+After it the session gets `notice` only, and the notice says why. An agent with no prompt event (Antigravity) never
+resets the count: after `unattended` wakes it gets notices until the daemon restarts.
+
+These lines have no wrapper and no quote mark, and a message cannot produce them: every line of a message is quoted.
+They are the only text a waiter prints besides the wrapped messages.
 
 **Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
 registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after a week, so it
@@ -1413,7 +1471,9 @@ It tries again after 1 s, then doubles the pause up to 5 s, until its week is ov
 agent process ended, or its session record names another session). Once through, it sends `Waiter` again with the
 time it has left. An `End` answer always ends the waiter: a replaced waiter never comes back. A waiter that finds
 no daemon at its start ends at once, as before, so stop events with no daemon leave no waiters behind; a stop event
-during a restart then leaves its session without one until its next hook event.
+during a restart then leaves its session without one until its next hook event. The wake counts live in memory
+only. When the daemon starts, every session counts as woken at that moment, so `min_gap_s` holds across a
+restart; the hourly count and the `unattended` count start again from zero.
 
 **Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
 it once per stop event, and `integrate` registers that hook once per agent. A woken turn ends with a stop event like
@@ -1465,7 +1525,7 @@ shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
 shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
-shared-compute waiter AGENT EVENT                  a native wake waiter, run by the agent's background hook
+shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
 ```
