@@ -513,6 +513,7 @@ impl State {
 		v.accepts_jobs_from.retain(|n| if n == "*" { jobs } else { mine(n) });
 		v.stash_from.retain(|n| if n == "*" { store } else { mine(n) });
 		v.notes_from.retain(mine);
+		v.workspace_from.retain(mine);
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}

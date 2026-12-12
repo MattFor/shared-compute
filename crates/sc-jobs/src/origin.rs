@@ -51,6 +51,7 @@ struct Entry {
 	frames: Option<FrameQ>,
 	kill: KillTx,
 	summary: JobSummary,
+	root: PathBuf,
 }
 
 enum Outcome {
@@ -134,6 +135,7 @@ impl Origin {
 				frames: None,
 				kill,
 				summary,
+				root: PathBuf::from(&req.root),
 			},
 		);
 		let r = self.s.run(job, &req, nodes, &events).await;
@@ -176,6 +178,15 @@ impl Origin {
 			.get(&job)
 			.map(|e| set_kill(&e.kill, Kill::Cancel))
 			.is_some()
+	}
+
+	/// The root folders of the jobs this node asked for that still run: their results land there.
+	pub fn roots(&self) -> Vec<PathBuf> {
+		lock(&self.s.jobs)
+			.values()
+			.map(|e| e.root.clone())
+			.filter(|r| r.is_absolute())
+			.collect()
 	}
 
 	/// Jobs this node asked for that are still running.

@@ -20,6 +20,14 @@ pub fn build(root: &Path, hash_cache: &Path) -> Result<Vec<FileEntry>> {
 	Ok(out)
 }
 
+/// [`build`], keeping only entries whose relative path passes `keep`.
+pub fn build_with(root: &Path, hash_cache: &Path, keep: &dyn Fn(&str) -> bool) -> Result<Vec<FileEntry>> {
+	let mut cache = HashCache::load(hash_cache);
+	let out = walk(root, true, keep, &mut cache)?;
+	cache.save(root)?;
+	Ok(out)
+}
+
 /// Walk `root` with the ignore files (`rules`) or without, keeping entries whose relative path passes `keep`,
 /// hashing regular files through `cache`. Only ignore files inside `root` count, so the result is the same on
 /// every machine. Sockets, devices and paths that are not UTF-8 are left out, and on Windows links and other

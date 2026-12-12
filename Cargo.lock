@@ -1362,6 +1362,7 @@ dependencies = [
  "sc-store",
  "sc-transport",
  "sc-tunnel",
+ "sc-workspace",
  "serde",
  "serde_json",
  "tempfile",
@@ -1530,8 +1531,17 @@ name = "sc-workspace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
+ "jiff",
  "sc-config",
+ "sc-jobs",
+ "sc-notes",
  "sc-proto",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

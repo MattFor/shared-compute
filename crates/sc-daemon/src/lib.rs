@@ -46,6 +46,7 @@ mod notice;
 mod signal;
 mod team;
 mod wake;
+mod workspace;
 
 pub use mdns::find_invite;
 use node::Node;
@@ -209,6 +210,7 @@ async fn serve(
 	let (job_tx, job_rx) = mpsc::channel(256);
 	let (stash_tx, stash_rx) = mpsc::channel(256);
 	let (tunnel_tx, tunnel_rx) = mpsc::channel(256);
+	let (ws_tx, ws_rx) = mpsc::channel(256);
 	let executor = Executor::new(
 		cfg.clone(),
 		paths.clone(),
@@ -251,6 +253,8 @@ async fn serve(
 	let no_desktop = desktop.is_empty();
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let notes = sc_notes::Notes::new(&cfg.name, store.clone());
+	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
+	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -264,6 +268,8 @@ async fn serve(
 		origin,
 		stash: stash.clone(),
 		notes,
+		workspaces: workspaces.clone(),
+		ws_q,
 		tunnels,
 		prober,
 		caps: Mutex::new(caps),
@@ -290,6 +296,17 @@ async fn serve(
 	});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));
+	tokio::task::spawn_blocking(move || workspace::worker(workspaces, ws_q_rx));
+	// Weak: the workspaces live inside the node. A pass waits while a job of this node writes into its root.
+	let weak = Arc::downgrade(&node);
+	node.workspaces.set_jobs(Arc::new(move |root| {
+		weak.upgrade().is_some_and(|n| {
+			n.origin
+				.roots()
+				.iter()
+				.any(|r| r.starts_with(root) || root.starts_with(r))
+		})
+	}));
 	// Weak: the origin lives inside the node.
 	let weak = Arc::downgrade(&node);
 	node.origin.set_in_use(Arc::new(move || {
@@ -301,6 +318,8 @@ async fn serve(
 	tasks.spawn(pump(mesh.clone(), job_rx, kind::JOB, job_custody));
 	tasks.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false));
 	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
+	tasks.spawn(pump(mesh.clone(), ws_rx, kind::WORKSPACE, |_| false));
+	tasks.spawn(workspace::housekeeping(node.clone()));
 	tasks.spawn(notes::housekeeping(node.clone()));
 	tasks.spawn(node.clone().publish_loop());
 	tasks.spawn(node.clone().heartbeat_loop());

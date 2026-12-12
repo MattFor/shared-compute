@@ -1,7 +1,258 @@
 //! Workspaces (DESIGN.md, Workspaces): one project's folder on several own nodes. A status says how two folders
 //! differ, a pass brings them in step once, a mirror repeats passes. Content hashes and the last common state
 //! decide, a pass never loses work, and only a person starts a pass or makes a mirror.
+//!
+//! The daemon decides who may (the `workspace` right) and carries frames: outgoing ones go into a [`FrameTx`],
+//! incoming ones to [`Workspaces::deliver`] on a blocking thread.
 
+use anyhow::{Result, bail};
+use sc_config::{Config, Paths, Permission};
+use sc_proto::api::NodeStatus;
+use sc_proto::{MsgId, WorkspaceFrame, WsMsg, WsReport};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+pub mod disk;
 pub mod engine;
+mod pass;
+pub mod root;
+mod serve;
+pub mod store;
+#[cfg(test)]
+mod tests;
 
 pub use engine::{Base, Files, Op, Plan, base_after, cap, conflict_name, is_conflict_copy, plan};
+pub use pass::{Mode, Request};
+pub use root::Folder;
+
+/// Outgoing frames: `(destination node, frame)`.
+pub type FrameTx = mpsc::Sender<(String, WorkspaceFrame)>;
+
+/// Where the far node's answers for a pass this node opened go.
+type Answers = mpsc::Sender<WsMsg>;
+
+/// Whether a job of this node runs from a folder inside or above a root (its results land there).
+pub type JobBusy = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Passes a node serves at once.
+pub const SERVED_MAX: usize = 4;
+/// `Open`s a node takes from one peer a minute.
+pub const OPENS_PER_MINUTE: u32 = 30;
+/// A pass silent this long ends, on either side.
+pub const IDLE: Duration = Duration::from_secs(60);
+/// Paths one `Get` names at most.
+pub const GET_MAX: usize = 1000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+	m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// This node's workspace passes, both the ones it opened and the ones it serves.
+pub struct Workspaces {
+	me: String,
+	paths: Paths,
+	tx: FrameTx,
+	/// Passes this node opened: the peer, and where that peer's answers go.
+	opened: Mutex<HashMap<MsgId, (String, Answers)>>,
+	served: Mutex<HashMap<MsgId, serve::Served>>,
+	/// Roots a pass holds here, on either side.
+	busy: Arc<Mutex<HashSet<PathBuf>>>,
+	/// `Open`s from each peer in its current minute.
+	opens: Mutex<HashMap<String, (Instant, u32)>>,
+	jobs: Mutex<Option<JobBusy>>,
+	/// The home folder far paths are taken from; `None`: this user's.
+	home: Option<PathBuf>,
+}
+
+/// A root held for one pass; let go when dropped.
+pub struct Hold {
+	busy: Arc<Mutex<HashSet<PathBuf>>>,
+	root: PathBuf,
+}
+
+impl Drop for Hold {
+	fn drop(&mut self) {
+		lock(&self.busy).remove(&self.root);
+	}
+}
+
+impl Workspaces {
+	/// One per daemon.
+	pub fn new(me: &str, paths: Paths, tx: FrameTx) -> Self {
+		Self {
+			me: me.into(),
+			paths,
+			tx,
+			opened: Mutex::default(),
+			served: Mutex::default(),
+			busy: Arc::default(),
+			opens: Mutex::default(),
+			jobs: Mutex::default(),
+			home: None,
+		}
+	}
+
+	/// The real home folder far paths are taken from.
+	fn home(&self) -> Result<PathBuf> {
+		match &self.home {
+			Some(h) => Ok(h.clone()),
+			None => root::home(),
+		}
+	}
+
+	/// How passes learn which roots this node's jobs write into (until this is called, none).
+	pub fn set_jobs(&self, f: JobBusy) {
+		*lock(&self.jobs) = Some(f);
+	}
+
+	/// Hold `root` for a pass: refused while another pass holds it, or a job of this node runs from a folder inside
+	/// or above it.
+	pub fn hold(&self, root: &Path) -> Result<Hold> {
+		if lock(&self.jobs).clone().is_some_and(|f| f(root)) {
+			bail!(
+				"a job of this node runs from {}: its results would land during the pass, so wait until it ends",
+				root.display()
+			)
+		}
+		if !lock(&self.busy).insert(root.to_path_buf()) {
+			bail!("another pass holds {} now: try again when it ends", root.display())
+		}
+		Ok(Hold {
+			busy: self.busy.clone(),
+			root: root.to_path_buf(),
+		})
+	}
+
+	/// The project folder of `cwd` here, when a pass may touch it.
+	pub fn folder(&self, cfg: &Config, cwd: &str) -> Result<Folder> {
+		let p = Path::new(cwd);
+		if !p.is_absolute() {
+			bail!("{cwd:?} is not an absolute path: give the project's folder")
+		}
+		root::local(p, &self.home()?, &root::own_dirs(&self.paths, cfg))
+	}
+
+	/// `WorkspaceStatus` and `WorkspaceSync`: one report for `node`, or for each peer this node may open passes with.
+	pub async fn ask(
+		&self,
+		cfg: &Config,
+		nodes: &[NodeStatus],
+		cwd: &str,
+		node: Option<&str>,
+		mode: Mode,
+	) -> Result<Vec<WsReport>> {
+		let folder = self.folder(cfg, cwd)?;
+		let peers = match node {
+			Some(n) => match why_not(&self.me, cfg, nodes, n) {
+				Some(why) => bail!("{why}"),
+				None => vec![n.to_string()],
+			},
+			None => peers(&self.me, cfg, nodes),
+		};
+		let mut out = Vec::new();
+		for peer in peers {
+			let req = Request {
+				peer,
+				far: folder.rel.clone(),
+				folder: folder.clone(),
+				one_way: false,
+				mode,
+			};
+			out.push(self.pass(cfg, &req).await);
+		}
+		Ok(out)
+	}
+
+	/// A frame from `from`, the origin of its signed envelope. `may`: the daemon found that `from` has the
+	/// `workspace` right here. Runs on a blocking thread (it reads and writes files).
+	pub fn deliver(&self, cfg: &Config, from: &str, f: WorkspaceFrame, may: bool) {
+		// An answer counts only for a pass this node opened, from the node it opened it with.
+		let mine = lock(&self.opened).get(&f.pass).cloned();
+		if let Some((peer, tx)) = mine {
+			if peer == from {
+				let _ = tx.blocking_send(f.msg);
+			}
+			return;
+		}
+		self.serve(cfg, from, f.pass, f.msg, may);
+	}
+
+	/// Send one frame from a blocking thread.
+	fn send_blocking(&self, to: &str, pass: MsgId, msg: WsMsg) {
+		let _ = self.tx.blocking_send((to.to_string(), WorkspaceFrame { pass, msg }));
+	}
+
+	/// Drop served passes silent for [`IDLE`] (their temporary files go with them).
+	pub fn tidy(&self) {
+		lock(&self.served).retain(|_, s| s.last.elapsed() < IDLE);
+	}
+
+	/// Whether `from` may open one more pass this minute.
+	fn take_open(&self, from: &str) -> bool {
+		let mut m = lock(&self.opens);
+		let w = m.entry(from.to_string()).or_insert((Instant::now(), 0));
+		if w.0.elapsed() >= Duration::from_secs(60) {
+			*w = (Instant::now(), 0);
+		}
+		w.1 += 1;
+		w.1 <= OPENS_PER_MINUTE
+	}
+}
+
+/// Whether this node shares workspaces with `peer` by its config: a config peer outside groups, not sandboxed,
+/// whose `allow` has `workspace` (DESIGN.md, Workspaces, Who may).
+pub fn shares(cfg: &Config, peer: &str) -> bool {
+	cfg.peer(peer)
+		.is_some_and(|p| p.group.is_none() && !p.sandbox && p.may(Permission::Workspace))
+}
+
+/// `NodeInfo.workspace_from`: the peers this node serves workspaces to.
+pub fn workspace_from(cfg: &Config) -> Vec<String> {
+	cfg.peers
+		.iter()
+		.filter(|p| shares(cfg, &p.name))
+		.map(|p| p.name.clone())
+		.collect()
+}
+
+/// Why this node opens no pass with `peer` now; `None` when it may. Kind 12 goes only to a node whose
+/// `workspace_from` names this node, so a node one version older never gets it.
+pub fn why_not(me: &str, cfg: &Config, nodes: &[NodeStatus], peer: &str) -> Option<String> {
+	if !sc_config::is_name(peer) || peer == me {
+		return Some(format!("{peer:?} is not another node's name"));
+	}
+	if !shares(cfg, peer) {
+		return Some(format!(
+			"{me} does not share workspaces with {peer}: add `workspace` to {peer}'s allow (peer add {peer} ... --allow ...,workspace)"
+		));
+	}
+	match nodes.iter().find(|n| n.info.name == peer) {
+		Some(n) if n.hops.is_some_and(|h| h > 0) && n.online => {
+			if n.info.workspace_from.iter().any(|x| x == me) {
+				None
+			} else {
+				Some(format!(
+					"{peer} does not share workspaces with {me}: add `workspace` to {me}'s allow there (or update it)"
+				))
+			}
+		}
+		_ => Some(format!("{peer} is offline")),
+	}
+}
+
+/// The peers this node may open passes with now.
+pub fn peers(me: &str, cfg: &Config, nodes: &[NodeStatus]) -> Vec<String> {
+	nodes
+		.iter()
+		.map(|n| n.info.name.clone())
+		.filter(|n| why_not(me, cfg, nodes, n).is_none())
+		.collect()
+}
+
+/// This node's clock as `YYYYMMDD-HHMMSS` (UTC), for conflict copies and bins.
+pub fn stamp() -> String {
+	jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string()
+}

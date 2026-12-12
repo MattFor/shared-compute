@@ -1,0 +1,116 @@
+//! `workspace`: how this project's folder differs on other own machines, and passes that bring them in step
+//! (DESIGN.md, Workspaces). Only a person runs these: no hook and no MCP tool sends a pass.
+
+use crate::out;
+use anyhow::Result;
+use clap::Subcommand;
+use sc_config::Paths;
+use sc_mcp::{connect, unexpected};
+use sc_proto::WsReport;
+use sc_proto::api::{ApiRequest, ApiResponse};
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCmd {
+	/// How this folder's project differs on NODE, or on every own machine that shares workspaces with this one.
+	Status {
+		/// Only this node.
+		node: Option<String>,
+	},
+	/// Bring this folder's project in step with NODE once: changes both ways, both versions kept on a conflict.
+	Sync {
+		/// The other node.
+		node: String,
+		/// Only say what the pass would do.
+		#[arg(long)]
+		dry_run: bool,
+	},
+	/// Conflict copies in this folder's project, from status with every node.
+	Conflicts,
+}
+
+fn cwd() -> Result<String> {
+	Ok(std::env::current_dir()?.display().to_string())
+}
+
+pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let cwd = cwd()?;
+	let (req, conflicts) = match cmd {
+		WorkspaceCmd::Status { node } => (ApiRequest::WorkspaceStatus { cwd, node }, false),
+		WorkspaceCmd::Sync { node, dry_run } => (ApiRequest::WorkspaceSync { cwd, node, dry_run }, false),
+		WorkspaceCmd::Conflicts => (ApiRequest::WorkspaceStatus { cwd, node: None }, true),
+	};
+	let reports = match c.request(&req).await? {
+		ApiResponse::Workspace { reports } => reports,
+		other => return Err(unexpected(other)),
+	};
+	if conflicts {
+		let mut copies: Vec<&String> = reports.iter().flat_map(|r| &r.copies).collect();
+		copies.sort();
+		copies.dedup();
+		if json {
+			out::json(&copies)?;
+		} else if copies.is_empty() {
+			eprintln!("no conflict copies");
+		} else {
+			copies.iter().for_each(|c| println!("{c}"));
+		}
+		return Ok(0);
+	}
+	if json {
+		out::json(&reports)?;
+	} else if reports.is_empty() {
+		eprintln!("no online node shares workspaces with this one (peer add NODE ... --allow ...,workspace, on both)");
+	}
+	for r in &reports {
+		if !json {
+			print(r);
+		}
+	}
+	Ok(i32::from(
+		reports.iter().any(|r| r.error.is_some() || !r.failed.is_empty()),
+	))
+}
+
+fn print(r: &WsReport) {
+	let n = &r.node;
+	if let Some(e) = &r.error {
+		println!("{n}: {e}");
+		return;
+	}
+	let heads = match (&r.here_head, &r.far_head) {
+		(Some(h), Some(f)) if h != f => format!(" (here at commit {}, {n} at {})", short(h), short(f)),
+		_ => String::new(),
+	};
+	let verb = if r.done { "done" } else { "to do" };
+	if !r.differs() && r.failed.is_empty() {
+		println!("{n}: in step at {}{heads}", r.far);
+	} else {
+		println!("{n} ({}): {verb}{heads}", r.far);
+	}
+	let lists: [(&str, &Vec<String>); 5] = [
+		("from {n}", &r.pull),
+		("to {n}", &r.push),
+		("removed here", &r.remove_here),
+		("removed on {n}", &r.remove_there),
+		("changed on both, both kept", &r.conflicts),
+	];
+	for (what, paths) in lists {
+		for p in paths {
+			println!("  {:<28} {p}", what.replace("{n}", n));
+		}
+	}
+	for c in &r.copies {
+		println!("  {:<28} {c}", "conflict copy");
+	}
+	for s in &r.skipped {
+		println!("  {:<28} {s}", "skipped");
+	}
+	for f in &r.failed {
+		println!("  {:<28} {f}", "failed");
+	}
+}
+
+fn short(id: &str) -> &str {
+	&id[..id.len().min(7)]
+}

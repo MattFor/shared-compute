@@ -14,6 +14,7 @@ mod jobs;
 mod notes;
 mod out;
 mod team;
+mod workspace;
 
 /// Mesh of machines for coding agents: messages between sessions, jobs where the environment fits, files, notices.
 #[derive(Debug, Parser)]
@@ -185,6 +186,9 @@ enum Cmd {
 	/// Short facts agents save for a project or the whole mesh; every own machine that takes notes keeps a copy.
 	#[command(subcommand)]
 	Note(notes::NoteCmd),
+	/// This project's folder on other own machines: how it differs, and passes that bring both in step.
+	#[command(subcommand)]
+	Workspace(workspace::WorkspaceCmd),
 	/// Carry local TCP connections to TARGET on NODE until Ctrl-C.
 	Forward {
 		/// Node at the far end.
@@ -653,6 +657,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Stash(s) => return jobs::stash(&paths, s, json).await,
 		Cmd::Note(n) => return notes::note(&paths, n, json).await,
+		Cmd::Workspace(w) => return workspace::workspace(&paths, w, json).await,
 		Cmd::Forward { node, target, listen } => jobs::forward(&paths, node, target, listen).await?,
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
@@ -725,8 +730,14 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					.map(|p| parse_permission(p))
 					.collect::<Result<Vec<_>>>()?,
 			};
-			if group.is_some() && allow.contains(&Permission::Notes) {
-				bail!("`notes` is only for own peers outside groups: drop it, or add the peer without --group");
+			if let Some(p) = sc_config::OWN_ONLY
+				.iter()
+				.find(|p| group.is_some() && allow.contains(p))
+			{
+				bail!("`{p}` is only for own peers outside groups: drop it, or add the peer without --group");
+			}
+			if a.sandbox && allow.contains(&Permission::Workspace) {
+				bail!("`workspace` is refused for a sandboxed peer: it writes this node's project folders");
 			}
 			let send = match (&group, a.send.is_empty()) {
 				(Some(g), true) => g.send.clone(),
@@ -812,7 +823,8 @@ fn parse_permission(s: &str) -> Result<Permission> {
 		"store" => Permission::Store,
 		"tunnel" => Permission::Tunnel,
 		"notes" => Permission::Notes,
-		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel, notes"),
+		"workspace" => Permission::Workspace,
+		other => bail!("unknown permission {other:?}: use message, jobs, introduce, store, tunnel, notes, workspace"),
 	})
 }
 

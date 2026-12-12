@@ -832,8 +832,10 @@ Have { hash, link }                         what a path holds: content hash, or 
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
   made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
-  the next pass decides again. A removed or replaced file moves into the bin: `<cache>/workspace-bin/PEER-KEY/
-  STAMP/PATH` (renamed, or copied then removed across file systems). Folders a pass empties stay.
+  the next pass decides again. A removed or replaced file moves into the bin: `<cache>/workspace-bin/PEER-HASH/
+  STAMP-PASS/PATH`, HASH the first 16 hex digits of the key's SHA-256 (renamed, or copied then removed across file
+  systems). Folders a pass empties stay. A scan removes the temporary files a stopped pass left: the root is held,
+  so no pass writes them then.
 - **Base**: the node that runs a pass keeps the base for each peer and project in `<state>/workspace/` (where no
   job reaches). After a pass it holds each path both sides held equal: found equal, or written and confirmed by
   `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
@@ -853,9 +855,11 @@ Have { hash, link }                         what a path holds: content hash, or 
   runs a pass when its peer comes up, and every `workspace.interval_s` (60) while both are online. A scan hashes
   only files whose size or times changed (the job hash cache). There is no file watcher. A mirror skips its pass
   while a job of this node runs from a folder inside or above the root, or another pass holds the root.
-- **Bounds on the far node**: 4 passes at once, one per peer and folder; 30 `Open`s per peer a minute; a pass
-  silent for 60 s is dropped with its temporary files; file lists in at most 32 parts; one `Get` names at most
-  1000 paths.
+- **Bounds on the far node**: 4 passes at once, one per folder; 30 `Open`s per peer a minute; a pass silent for
+  60 s is dropped with its temporary files; a new pass from the same peer on the same folder ends its older one
+  (that peer holds the folder for a pass, so the older one died there); file lists in at most 32 parts; one `Get`
+  names at most 1000 paths; at most 64 files of one pass on their way at once. Puts count against
+  `workspace.max_files`, `max_total_mb` and `max_file_mb` of the far node.
 - **Hint**: a hook whose event shows text sets `Register.notes`, and the `Registered` answer carries
   `workspace` lines. On a session's first such event the daemon asks each online peer it may open passes with for
   a status of the session's project, in the background, and waits up to 1 s. An answer that comes later rides on
@@ -1780,6 +1784,8 @@ shared-compute jobs | cancel JOB
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
+shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
+                                                   this folder's project on other own machines (Workspaces)
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
 shared-compute push NODE PATH...                  files into NODE's received folder

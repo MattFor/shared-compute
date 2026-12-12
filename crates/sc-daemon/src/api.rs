@@ -224,6 +224,21 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		} => crate::notes::add(node, &text, cwd.as_deref(), from_session),
 		ApiRequest::NoteList { cwd, all, terms } => crate::notes::list(node, cwd.as_deref(), all, &terms),
 		ApiRequest::NoteRm { id } => crate::notes::remove(node, &id),
+		ApiRequest::WorkspaceStatus { cwd, node: peer } => {
+			crate::workspace::ask(node, &cwd, peer.as_deref(), sc_workspace::Mode::Status).await
+		}
+		ApiRequest::WorkspaceSync {
+			cwd,
+			node: peer,
+			dry_run,
+		} => {
+			let mode = if dry_run {
+				sc_workspace::Mode::DryRun
+			} else {
+				sc_workspace::Mode::Pass
+			};
+			crate::workspace::ask(node, &cwd, Some(&peer), mode).await
+		}
 		ApiRequest::AttachLink { .. } => error("AttachLink must be the connection's first request"),
 		ApiRequest::Reload => match node.reload() {
 			Ok(()) => ApiResponse::Ok,

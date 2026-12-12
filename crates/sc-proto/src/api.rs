@@ -264,6 +264,25 @@ pub enum ApiRequest {
 		/// Note id or a unique prefix.
 		id: String,
 	},
+	/// How the project of `cwd` differs from each peer this node may open passes with, or from `node`; answers
+	/// `Workspace`.
+	WorkspaceStatus {
+		/// A folder of the project.
+		cwd: String,
+		/// Only this peer.
+		#[serde(default)]
+		node: Option<String>,
+	},
+	/// One pass with `node` (DESIGN.md, Workspaces; sent only by the CLI); answers `Workspace`.
+	WorkspaceSync {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+		/// Only say what the pass would do.
+		#[serde(default)]
+		dry_run: bool,
+	},
 	/// Stop the daemon.
 	Shutdown,
 }
@@ -413,6 +432,11 @@ pub enum ApiResponse {
 		project: String,
 		/// Notes, newest first.
 		notes: Vec<crate::Note>,
+	},
+	/// `WorkspaceStatus`, `WorkspaceSync`: one report for each peer.
+	Workspace {
+		/// The reports.
+		reports: Vec<crate::WsReport>,
 	},
 	/// End of a stream.
 	End,
