@@ -356,24 +356,6 @@ impl Store {
 		Ok(())
 	}
 
-	/// Messages from `node` that no session has read yet.
-	pub fn inbox_unread_from(&self, node: &str) -> usize {
-		self.lock()
-			.inbox
-			.iter()
-			.filter(|r| r.item.from_node == node && r.read_by.is_empty())
-			.count()
-	}
-
-	/// Messages from the members of `group` that no session has read yet, whichever member sent them.
-	pub fn inbox_unread_in(&self, group: &str) -> usize {
-		self.lock()
-			.inbox
-			.iter()
-			.filter(|r| r.group.as_deref() == Some(group) && r.read_by.is_empty())
-			.count()
-	}
-
 	/// Forget the oldest read messages from the members of `group` until fewer than `keep` of its messages are kept
 	/// here, read or not, so one more fits. Unread ones always stay; the file drops them at the next compaction.
 	pub fn inbox_make_room(&self, group: &str, keep: usize) {
@@ -390,6 +372,24 @@ impl Store {
 			}
 			!gone
 		});
+	}
+
+	/// Messages from `node` that no session has read yet.
+	pub fn inbox_unread_from(&self, node: &str) -> usize {
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.item.from_node == node && r.read_by.is_empty())
+			.count()
+	}
+
+	/// Messages from the members of `group` that no session has read yet, whichever member sent them.
+	pub fn inbox_unread_in(&self, group: &str) -> usize {
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.group.as_deref() == Some(group) && r.read_by.is_empty())
+			.count()
 	}
 
 	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
