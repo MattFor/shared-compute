@@ -297,7 +297,7 @@ Each peer's own `allow` and `send` lists still narrow the group settings. Group 
 `shared-compute group create NAME [OPTIONS]` adds one; `group set NAME [OPTIONS]` changes only the keys it names. Each
 key above is an option: `--allow`, `--send`, `--sandbox true|false`, `--share-sessions true|false`,
 `--introduced-allow`, `--introduced-send`, `--max-jobs`, `--cpus-per-job`, `--max-runtime` (seconds),
-`--files-max-mb`, `--stash-max-gb`. Lists are comma-separated, `none` for an empty one; `default` unsets an
+`--files-max-mb`, `--stash-max-gb`, `--files-total-mb`. Lists are comma-separated, `none` for an empty one; `default` unsets an
 `introduced_*` key, and 0 unsets a limit. Both edit `config.toml` in place (comments stay) and reload the daemon: no
 restart is needed. Its peers follow the group's `allow` and `send` unless their own lists narrow them; `group set`
 names each peer that keeps narrower rights.

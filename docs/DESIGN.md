@@ -57,7 +57,7 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 ## Crates
 
-All crates live in `crates/`, are `publish = false`, and depend only downwards in this list.
+All crates live in `crates/`, are `publish = false`, and depend only on crates above them in this list (`sc-daemon` also on `sc-client`).
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
@@ -67,13 +67,13 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
 | `sc-caps`        | capability probes (built-in, declared, the sandboxes that work here), load sampling, building this node's `NodeInfo`; one `sys` module per OS                                                 | sc-proto, sc-config                         |
 | `sc-agents`      | agent adapters: live session discovery (processes of the daemon's own user only), "which session am I", hook input/output per agent                                                           | sc-proto, sc-config                         |
-| `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config, sc-store               |
-| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store, sc-jobs      |
+| `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config                         |
+| `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-jobs                |
 | `sc-notes`       | mesh notes: the project key, the caps and removals of the notes table, the frames, catch-up, which sessions see which notes                                                                   | sc-proto, sc-config, sc-store               |
 | `sc-workspace`   | workspaces: the three-manifest engine, passes both ways, the far node's side, bases, the bin, mirrors                                                                                         | sc-proto, sc-config, sc-jobs, sc-notes      |
 | `sc-tunnel`      | TCP forwards across the mesh, both ends, with the target allow-list                                                                                                                           | sc-proto, sc-config                         |
 | `sc-mesh`        | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange                                        | sc-proto, sc-config, sc-store, sc-transport |
-| `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
+| `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above, and sc-client             |
 | `sc-client`      | local API client: connect (auto-start the daemon), request/response, event streams                                                                                                            | sc-proto, sc-config, sc-transport           |
 | `sc-mcp`         | MCP server over stdio, a thin layer on sc-client (sessions from sc-agents)                                                                                                                    | sc-proto, sc-config, sc-client, sc-agents   |
 | `shared-compute` | the one binary: CLI (clap), `daemon`, `link`, `mcp`, `hook`, `integrate`, `skill` subcommands                                                                                                 | everything                                  |
@@ -316,7 +316,7 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
 - `send` is the outbound side: whether this node places jobs on that peer (the working tree and env go there,
   files come back), stashes files on it (its `Stored` answer may free the local copy) and routes notices to it.
   Placement, holder choice and notice routing consider only nodes granted the matching entry; others are listed as
-  ineligible with the reason, and `--on` / `stash --on` / `notify --route` cannot override it. A config peer
+  ineligible with the reason, and `--on` / `stash put --on` / `notify --route` cannot override it. A config peer
   without `send` gets all three; an introduced node gets `policy.introduced_send` (default none), or in a group that
   group's `introduced_send` (see Teams).
 - Everything a node says about itself (capabilities, `accepts_jobs_from`, `auto_place`, load, free disk,
@@ -1814,7 +1814,7 @@ any other, so its finish is announced, once: a woken turn's finish is a finish.
 shared-compute [--json] COMMAND                    --json: JSON instead of text from read commands
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
-                   [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... |
+                   [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... [--sandbox] |
                    rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
@@ -1825,7 +1825,7 @@ shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
-                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N
+                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami

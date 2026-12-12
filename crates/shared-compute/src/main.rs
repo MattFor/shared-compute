@@ -9,6 +9,8 @@ use sc_proto::{ChatTarget, Notice, SessionAddr};
 use std::path::{Path, PathBuf};
 
 mod agents;
+#[cfg(test)]
+mod cli_doc;
 mod cmds;
 mod jobs;
 mod notes;

@@ -1,0 +1,29 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command or tool call, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: machines
+    attributes:
+      label: Machines
+      description: For each machine involved, its OS and the output of `shared-compute --version`, and how they link (ssh, TCP, an invite).
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent
+      description: The coding agent and its version, if one is involved, for example "Claude Code 2.1".
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or log
+      description: The command's output, `shared-compute doctor`, or lines from `daemon.log` in the state folder. Leave out host names and addresses you do not want public.
+      render: text

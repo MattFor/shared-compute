@@ -5,6 +5,8 @@
 
 Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best environment.
 
+![A terminal session against three scratch nodes on one machine: agent sessions on desktop, laptop and server, a cargo test placed on laptop, and a message that server's session reads](docs/images/cli-session.png)
+
 ## Features
 
 - Agents on different machines send messages to each other, to one session or to all of them, with files attached.
@@ -22,27 +24,30 @@ cd shared-compute
 scripts/install --autostart systemd   # or desktop, runit
 ```
 
-`scripts/install` needs Rust 1.89 or newer. It puts `shared-compute` in `~/.local/bin` and shows this machine's join line. The other machines need this line. On macOS and Windows, run `cargo install --locked --path crates/shared-compute`, then `shared-compute init`. The [guide](docs/guide.md) has the requirements, the removal steps and the autostart setup for macOS and Windows.
+`scripts/install` needs Rust 1.89 or newer. It puts `shared-compute` in `~/.local/bin` and prints this machine's join line, with the KEY the other machines need. On macOS and Windows, run `cargo install --locked --path crates/shared-compute`, then `shared-compute init`. The [guide](docs/guide.md) has the requirements, the removal steps and the autostart setup for macOS and Windows.
 
 ## Usage
 
-On each machine, add the other machine with `shared-compute peer add NAME KEY --allow message,jobs`. On one of the two, also give `--ssh` and the command that connects to the other machine. `stash` also needs `store`, and `forward` needs `tunnel` ([joining machines](docs/guide.md#joining-machines)). Then:
+Each machine adds the other as a peer; only one of the two needs `--ssh` ([joining machines](docs/guide.md#joining-machines)).
 
 ```sh
+shared-compute peer add laptop KEY --allow message,jobs,store,tunnel --ssh 'ssh laptop shared-compute link --from {self}'
+shared-compute integrate --write claude                # merges Claude Code's hooks, prints its MCP command
 shared-compute sessions --all                          # agent sessions on every machine
 shared-compute send claude@laptop "tests pass" --attach shot.png
 shared-compute run --needs vm/windows -- cargo test    # wherever a Windows VM is
-shared-compute run --needs gpu/nvidia -- python train.py
 shared-compute agent --on server 'Why is the web service down?'   # a coding agent there answers
 shared-compute stash put ~/videos/raw --remove-local   # to the machine with the most free disk
 shared-compute forward desktop 127.0.0.1:11434         # desktop's port 11434, reachable here
 ```
 
-`shared-compute integrate --write claude` adds the hook and MCP entries to an agent's config, and `--dry-run` shows the change first. `shared-compute invite --listen --uses 3` prints a code for three teammates ([working with a team](docs/guide.md#working-with-a-team)). The [skill](skills/shared-compute/SKILL.md) tells agents when to use the mesh, and [AGENTS.md](AGENTS.md) is for agents that work in this repository. The [guide](docs/guide.md) has all other usage. Each config key is in [config.md](docs/config.md), the agent setup is in [agents.md](docs/agents.md), and the security model is in [security.md](docs/security.md).
+The [guide](docs/guide.md) covers teams, jobs, files and removal. Reference: [config.md](docs/config.md) (every key), [agents.md](docs/agents.md) (agent setup), [security.md](docs/security.md) and the agent [skill](skills/shared-compute/SKILL.md).
 
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+<!-- TODO(user): ## Disclosure, in your own words, if you choose to add one. -->
 
 ## License
 
