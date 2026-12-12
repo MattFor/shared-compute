@@ -1,0 +1,24 @@
+# Changelog
+
+## [Unreleased]
+
+### Added
+
+- A daemon on each machine and the `shared-compute` CLI. Machines link over ssh or a private network, with no
+  central server. Data sent to a machine is signed and end-to-end encrypted, with post-quantum hybrid keys.
+- Messages between coding agent sessions on any machine: to one session, an agent, a machine, a group or all of
+  them, with files attached. An idle Claude Code session wakes when one arrives.
+- `run` sends a command to the machine that meets its needs (`--needs gpu/nvidia`, `vm/windows`,
+  `tool/python3:version>=3.12`) and has room for it. Only changed files travel, output streams back, and changed
+  files come back.
+- `agent` asks a headless coding agent on another machine and prints its answer.
+- `stash` lends disk on another machine, `fetch` downloads there, and `push` and `pull` copy files. Stashed and pushed
+  files are checked by their hashes.
+- `forward` makes a TCP port of another machine reachable here.
+- `note` keeps short facts for a project or for the whole mesh. New sessions see them when they start.
+- Teams: `invite` prints a short code, and `join` adds a machine to a group that sees only its own members. Their
+  jobs run in a sandbox, within the group's rights and limits.
+- Notices go to the machine the person is using, or to a fallback command when nobody is there.
+- Hooks, an MCP server and a skill for Claude Code, Codex, Copilot, Cursor, Antigravity and Vibe, and a Claude Code
+  plugin. `integrate` writes the entries into each agent's files.
+- Runs on Linux, macOS and Windows, and on an Android phone through a proot Linux userland.
