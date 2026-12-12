@@ -73,13 +73,21 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 	let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
 		.await
 		.ok()?;
-	c.request(&ApiRequest::Register {
-		session: session.clone(),
-		activity: a.activity(event),
-		pane: sc_agents::tmux_pane(session.pid),
-	})
-	.await
-	.ok()?;
+	// Only events that can carry text ask for the pressure hint (and so use its slot).
+	let shows = has(a.hook_events(), event);
+	let hint = match c
+		.request(&ApiRequest::Register {
+			session: session.clone(),
+			activity: a.activity(event),
+			pane: sc_agents::tmux_pane(session.pid),
+			hint: shows.then(|| sc_agents::subagent(input).unwrap_or_default()),
+		})
+		.await
+		.ok()?
+	{
+		ApiResponse::Hint { line } => Some(line),
+		_ => None,
+	};
 	if has(a.prompt_events(), event) {
 		let client_ip = ["SSH_CONNECTION", "SSH_CLIENT"]
 			.iter()
@@ -97,16 +105,20 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 	};
 	let mut shown = None;
 	// Only events that can carry text fetch (and so acknowledge) messages; others would lose them.
-	if has(a.hook_events(), event) {
+	if shows {
 		let req = ApiRequest::Inbox {
 			session: Some(addr.clone()),
 			ack: true,
 			wait_s: None,
 		};
-		if let Ok(ApiResponse::Messages { messages }) = c.request(&req).await
-			&& !messages.is_empty()
-		{
-			shown = a.hook_output(event, &messages);
+		let messages = match c.request(&req).await {
+			Ok(ApiResponse::Messages { messages }) if !messages.is_empty() => Some(sc_agents::messages_text(&messages)),
+			_ => None,
+		};
+		// The hint first: this node's own line, never inside a message's wrapper.
+		let text: Vec<String> = hint.into_iter().chain(messages).collect();
+		if !text.is_empty() {
+			shown = a.context_output(event, &text.join("\n\n"));
 		}
 	}
 	if has(a.stop_events(), event) && cfg.as_ref().is_some_and(|c| c.notify.on_agent_finish) {

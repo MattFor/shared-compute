@@ -1849,3 +1849,129 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 	assert_eq!(std::fs::read_to_string(&got).unwrap(), sc_agents::keys::KEYS_LINE);
 	tmux(&["kill-server"]);
 }
+
+/// The pressure hint (DESIGN.md, Agents, Pressure hint): a busy node whose peer is idle tells a hook, once per
+/// session and subagent, `status` and MCP `mesh_status` say it too, and `[hints] pressure = false` silences it. The
+/// load comes from test files (only a debug build reads them); the admission mode is the default.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_busy_node_tells_its_sessions_where_to_run() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let (a, b) = (
+		Node {
+			name: "a",
+			home: root.path().join("a"),
+		},
+		Node {
+			name: "b",
+			home: root.path().join("b"),
+		},
+	);
+	let mut keys = BTreeMap::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.mesh.gossip_s = 1;
+		c.save(&p).unwrap();
+		let line = n.ok(&["join-line"]).stdout;
+		keys.insert(n.name, line.split_whitespace().nth(4).unwrap().to_string());
+	}
+	let peer_b = [
+		"peer",
+		"add",
+		"b",
+		&keys["b"],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link_command(&b),
+	];
+	a.ok(&peer_b);
+	b.ok(&["peer", "add", "a", &keys["a"], "--allow", "message,jobs"]);
+	let _stops = (Stops(&a), Stops(&b));
+	for (n, load) in [(&b, "cpus=4 busy=0 load1=0"), (&a, "cpus=4 busy=4 load1=8")] {
+		let file = n.path("load");
+		std::fs::write(&file, format!("{load} mem_total_mb=64000 mem_avail_mb=60000")).unwrap();
+		let mut d = n.command(&["daemon", "--detach"], false);
+		d.env(sc_caps::TEST_LOAD_ENV, &file);
+		let o = finish(d, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	}
+	until("a to see itself busy and b idle", || {
+		a.json(&["status"])["hint"]
+			.as_str()
+			.is_some_and(|h| h.contains("b has 4 free CPUs"))
+	});
+	let hint = a.json(&["status"])["hint"].as_str().unwrap().to_string();
+	assert!(
+		hint.starts_with(&format!(
+			"{} busy (load 8 on 4 CPUs). b has 4 free CPUs: ",
+			sc_agents::PRESSURE
+		)),
+		"{hint}"
+	);
+	assert!(a.ok(&["status"]).stdout.contains(&hint));
+
+	let hook = |event: &str, input: Value| {
+		let o = finish(a.command(&["hook", "claude", event], false), &input.to_string(), WAIT);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		o.stdout
+	};
+	let shown = |out: &str| -> String {
+		let v: Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+		v["hookSpecificOutput"]["additionalContext"]
+			.as_str()
+			.unwrap()
+			.to_string()
+	};
+	let main = json!({"session_id": "h1", "cwd": a.home});
+	assert_eq!(shown(&hook("UserPromptSubmit", main.clone())), hint);
+	assert_eq!(
+		hook("PostToolUse", main.clone()),
+		"",
+		"the same session within 15 minutes"
+	);
+	let sub = json!({"session_id": "h1", "cwd": a.home, "agent_id": "sub-1", "agent_type": "Explore"});
+	assert_eq!(
+		shown(&hook("PostToolUse", sub.clone())),
+		hint,
+		"a subagent sees it once too"
+	);
+	assert_eq!(hook("PostToolUse", sub), "");
+	assert_eq!(
+		hook("Stop", json!({"session_id": "h2", "cwd": a.home})),
+		"",
+		"an event that shows no text"
+	);
+
+	// MCP: `mesh_status` carries the line as a field.
+	let rpc = [
+		json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+		json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mesh_status", "arguments": {}}}),
+	]
+	.map(|v| v.to_string() + "\n")
+	.concat();
+	let o = finish(a.command(&["mcp"], false), &rpc, WAIT);
+	let reply: Value = o
+		.stdout
+		.lines()
+		.map(|l| serde_json::from_str::<Value>(l).unwrap())
+		.find(|v| v["id"] == 2)
+		.unwrap();
+	let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(status["hint"], hint.as_str());
+
+	// Off: nothing in the hook or in `status` (a `peer add` makes the daemon re-read the config).
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.hints.pressure = false;
+	c.save(&p).unwrap();
+	a.ok(&peer_b);
+	until("the hint to go", || a.json(&["status"]).get("hint").is_none());
+	assert_eq!(hook("UserPromptSubmit", json!({"session_id": "h3", "cwd": a.home})), "");
+}

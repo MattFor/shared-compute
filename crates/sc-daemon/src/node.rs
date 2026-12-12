@@ -338,6 +338,7 @@ impl Node {
 			paths,
 			path_env: self.path_env.clone(),
 			listen: self.listening().iter().map(ToString::to_string).collect(),
+			hint: crate::hint::line(self),
 		}
 	}
 
@@ -408,8 +409,9 @@ impl Node {
 		}
 	}
 
-	/// Admission by measured room (`jobs.admit = "load"`): read this machine every few seconds and give the executor
-	/// the reading, with whether a person is using it now (its own presence, by the test notices use).
+	/// Admission by measured room (`jobs.admit = "load"`) and the pressure hint: read this machine every few seconds
+	/// and give the executor the reading, with whether a person is using it now (its own presence, by the test
+	/// notices use).
 	pub async fn meter_loop(self: Arc<Self>) {
 		let mut meter = sc_caps::Meter::new();
 		loop {

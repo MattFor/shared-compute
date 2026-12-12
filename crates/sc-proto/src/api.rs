@@ -83,6 +83,10 @@ pub enum ApiRequest {
 		/// The tmux pane the session runs in, when known.
 		#[serde(default)]
 		pane: Option<Pane>,
+		/// Set by a hook whose event can show text: answer `Hint` when the pressure hint applies, at most once per
+		/// interval for this session and the subagent named here (empty: the session's main thread).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		hint: Option<String>,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -332,6 +336,12 @@ pub enum ApiResponse {
 		#[serde(default)]
 		note: Option<String>,
 	},
+	/// `Register` with `hint`: the session is registered, and its hook shows this line (DESIGN.md, Agents, Pressure
+	/// hint).
+	Hint {
+		/// One line of this node's own numbers and a node name.
+		line: String,
+	},
 	/// End of a stream.
 	End,
 }
@@ -402,6 +412,9 @@ pub struct StatusInfo {
 	pub listen: Vec<String>,
 	/// Open invites.
 	pub invites: u32,
+	/// The pressure hint, when it applies now (DESIGN.md, Agents, Pressure hint).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub hint: Option<String>,
 }
 
 fn one() -> u32 {

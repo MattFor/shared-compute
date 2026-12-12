@@ -147,10 +147,14 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			session,
 			activity,
 			pane,
+			hint,
 		} => match node.register(session.clone()) {
 			Ok(()) => {
 				crate::wake::report(node, &session, activity, pane);
-				ApiResponse::Ok
+				match hint.and_then(|sub| crate::hint::for_session(node, &session, &sub)) {
+					Some(line) => ApiResponse::Hint { line },
+					None => ApiResponse::Ok,
+				}
 			}
 			Err(e) => error(e),
 		},

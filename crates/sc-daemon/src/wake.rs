@@ -23,8 +23,11 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// A session with no known agent process is forgotten this long after its last hook event.
 const FORGET: Duration = Duration::from_secs(12 * 3600);
 
+/// Subagents of one session whose last pressure hint is remembered.
+const SUBAGENTS: usize = 64;
+
 /// A session: `(agent, id)`.
-type Key = (String, String);
+pub(crate) type Key = (String, String);
 
 /// What the hooks of one local session last said, and its wakes.
 struct Sess {
@@ -42,6 +45,8 @@ struct Sess {
 	held: bool,
 	/// Messages a wake was used for.
 	handled: HashSet<MsgId>,
+	/// When the pressure hint was last shown to this session's main thread (an empty name) and each subagent.
+	hinted: VecDeque<(String, Instant)>,
 }
 
 impl Sess {
@@ -55,6 +60,7 @@ impl Sess {
 			wakes: VecDeque::new(),
 			held: false,
 			handled: HashSet::new(),
+			hinted: VecDeque::new(),
 		}
 	}
 
@@ -125,6 +131,26 @@ impl Wake {
 			}
 		}
 		self.sessions.entry(key).or_insert_with(|| Sess::new(activity))
+	}
+
+	/// Whether session `key`'s subagent `sub` (empty: its main thread) may see the pressure hint at `now`, at most
+	/// once per [`crate::hint::EVERY`]; with `take`, it sees it now. A session no hook reported sees none.
+	pub(crate) fn hint_due(&mut self, key: &Key, sub: &str, now: Instant, take: bool) -> bool {
+		let Some(s) = self.sessions.get_mut(key) else {
+			return false;
+		};
+		s.hinted
+			.retain(|(_, t)| now.saturating_duration_since(*t) < crate::hint::EVERY);
+		if s.hinted.iter().any(|(k, _)| k == sub) {
+			return false;
+		}
+		if take {
+			if s.hinted.len() >= SUBAGENTS {
+				s.hinted.pop_front();
+			}
+			s.hinted.push_back((sub.to_string(), now));
+		}
+		true
 	}
 
 	/// A hook reported `activity`; true when it changed.
@@ -546,6 +572,33 @@ mod tests {
 		w.prune();
 		assert!(!w.sessions.contains_key(&("codex".to_string(), "dead".to_string())));
 		assert!(w.sessions.contains_key(&("claude".to_string(), "waited".to_string())));
+	}
+
+	#[test]
+	fn the_hint_shows_once_per_interval_to_each_subagent_of_a_known_session() {
+		let mut w = Wake::default();
+		let key: Key = ("claude".into(), "s".into());
+		let t0 = Instant::now();
+		assert!(!w.hint_due(&key, "", t0, true), "no hook reported the session");
+		w.report(key.clone(), Activity::Working, None, None);
+		assert!(
+			w.hint_due(&key, "", t0, false) && w.hint_due(&key, "", t0, false),
+			"asking takes nothing"
+		);
+		assert!(w.hint_due(&key, "", t0, true));
+		assert!(
+			!w.hint_due(&key, "", t0 + crate::hint::EVERY / 2, true),
+			"within the interval"
+		);
+		assert!(
+			w.hint_due(&key, "a1", t0, true) && !w.hint_due(&key, "a1", t0, true),
+			"each subagent once"
+		);
+		assert!(w.hint_due(&key, "", t0 + crate::hint::EVERY, true), "again after it");
+		for i in 0..SUBAGENTS * 2 {
+			w.hint_due(&key, &format!("x{i}"), t0, true);
+		}
+		assert_eq!(w.sessions[&key].hinted.len(), SUBAGENTS);
 	}
 
 	#[test]

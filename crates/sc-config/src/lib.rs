@@ -174,6 +174,8 @@ pub struct Config {
 	pub limits: LimitsConfig,
 	/// Waking an idle agent session when a message arrives for it.
 	pub wake: WakeConfig,
+	/// Lines a hook adds for its agent.
+	pub hints: HintsConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
 	/// Finding peers on the local network.
@@ -464,6 +466,20 @@ impl Default for WakeConfig {
 			per_hour: 20,
 			from_groups: false,
 		}
+	}
+}
+
+/// `[hints]`: lines a hook adds for its agent, built from this node's own numbers (DESIGN.md, Agents).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HintsConfig {
+	/// Tell a session when this machine is busy or short and placement ranks another node first.
+	pub pressure: bool,
+}
+
+impl Default for HintsConfig {
+	fn default() -> Self {
+		Self { pressure: true }
 	}
 }
 

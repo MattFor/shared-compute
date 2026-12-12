@@ -60,6 +60,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		]),
 		row(["invites", &format!("{} open", s.invites)]),
 	]);
+	if let Some(h) = &s.hint {
+		println!("\n{h}");
+	}
 	Ok(())
 }
 
@@ -255,6 +258,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 				session: me.clone(),
 				activity: None,
 				pane: None,
+				hint: None,
 			})
 			.await;
 	} else {
