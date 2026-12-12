@@ -208,7 +208,8 @@ impl Workspaces {
 	/// Begin a job under the pass lock; `begin` registers its root before a pass can take it.
 	pub fn start_job(&self, root: &Path, begin: impl FnOnce()) -> bool {
 		let busy = lock(&self.busy);
-		if busy.iter().any(|held| overlaps(held, root)) {
+		// A job without a folder (an empty root) writes nowhere: every path starts with the empty path.
+		if root.is_absolute() && busy.iter().any(|held| overlaps(held, root)) {
 			return false;
 		}
 		begin();

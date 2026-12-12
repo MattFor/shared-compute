@@ -218,6 +218,8 @@ fn a_job_starts_only_after_an_overlapping_pass_drops_its_hold() {
 	let output = root.join("result");
 	assert!(!ws.start_job(&root, || fs::write(&output, "job").unwrap()));
 	assert!(!output.exists());
+	// A job without a folder never waits for a pass.
+	assert!(ws.start_job(Path::new(""), || {}));
 	drop(held);
 	assert!(ws.start_job(&root, || fs::write(&output, "job").unwrap()));
 	assert_eq!(fs::read_to_string(output).unwrap(), "job");
