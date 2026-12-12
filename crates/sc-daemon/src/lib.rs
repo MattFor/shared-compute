@@ -43,6 +43,7 @@ mod node;
 mod notice;
 mod signal;
 mod team;
+mod wake;
 
 pub use mdns::find_invite;
 use node::Node;
@@ -264,6 +265,7 @@ async fn serve(
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
+		wake: Default::default(),
 		touches: Default::default(),
 		traffic: Default::default(),
 		hints: Default::default(),
@@ -302,6 +304,7 @@ async fn serve(
 	}
 	tasks.spawn(node.clone().probe_loop());
 	tasks.spawn(node.clone().housekeeping());
+	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	if no_desktop {
 		tasks.spawn(node.clone().desktop_loop());

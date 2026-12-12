@@ -2,7 +2,9 @@
 
 use crate::node::{Node, arrived, lock};
 use crate::notice;
-use sc_proto::api::{ApiRequest, ApiResponse, Attachment, JobEvent, JobSummary, RunRequest, StashEvent, TrafficEvent};
+use sc_proto::api::{
+	ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, JobSummary, RunRequest, StashEvent, TrafficEvent,
+};
 use sc_proto::codec::to_cbor;
 use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, kind, now_ms};
 use sc_store::JobRecord;
@@ -31,7 +33,7 @@ fn error(e: impl std::fmt::Display) -> ApiResponse {
 }
 
 /// Resolves once the client closed its end (anything it writes meanwhile is discarded).
-async fn closed<R: AsyncBufRead + Unpin>(r: &mut R) {
+pub(crate) async fn closed<R: AsyncBufRead + Unpin>(r: &mut R) {
 	loop {
 		match r.fill_buf().await {
 			Ok([]) | Err(_) => return,
@@ -141,10 +143,36 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		},
 		ApiRequest::Push { node: to, paths } => return push(node, to, paths, w).await,
 		ApiRequest::Inbox { session, ack, wait_s } => return inbox(node, session, ack, wait_s, r, w).await,
-		ApiRequest::Register { session } => match node.register(session) {
-			Ok(()) => ApiResponse::Ok,
+		ApiRequest::Register {
+			session,
+			activity,
+			pane,
+		} => match node.register(session.clone()) {
+			Ok(()) => {
+				crate::wake::report(node, &session, activity, pane);
+				ApiResponse::Ok
+			}
 			Err(e) => error(e),
 		},
+		ApiRequest::Waiter {
+			session,
+			activity,
+			pane,
+			wait_s,
+		} => crate::wake::waiter(node, session, activity, pane, wait_s, r).await,
+		ApiRequest::Ack { session, ids } => {
+			let s = node.inbox_session(Some(session));
+			let items: Vec<InboxItem> = node
+				.store
+				.inbox_for(&s, false)
+				.into_iter()
+				.filter(|m| ids.contains(&m.id))
+				.collect();
+			match mark_read(node, &s, items) {
+				Ok(messages) => ApiResponse::Messages { messages },
+				Err(e) => error(format!("{e:#}")),
+			}
+		}
 		ApiRequest::Run(req) => match node.check_group_filter(req.group.as_deref(), req.on.as_deref()) {
 			Err(e) => error(format!("{e:#}")),
 			Ok(()) if req.dry_run => match node.origin.plan(&req, &node.nodes()).await {
@@ -522,21 +550,43 @@ async fn inbox(
 		}
 	};
 	let items = arrived(items);
-	if ack && !items.is_empty() {
-		let addr = SessionAddr {
-			node: node.me.clone(),
-			agent: s.agent.clone(),
-			id: s.id.clone(),
-		};
-		let ids: Vec<MsgId> = items.iter().map(|i| i.id).collect();
-		if let Err(e) = node.store.inbox_mark_read(&ids, &addr) {
-			return send(w, &error(format!("{e:#}"))).await;
+	let items = if ack {
+		match mark_read(node, &s, items) {
+			Ok(marked) => marked,
+			Err(e) => return send(w, &error(format!("{e:#}"))).await,
 		}
-		for i in &items {
-			node.receipt(&i.from_node, i.id, addr.clone(), ReceiptState::Read);
-		}
-	}
+	} else {
+		items
+	};
 	send(w, &ApiResponse::Messages { messages: items }).await
+}
+
+/// Mark `items` read by session `s`, tell their senders, and return those this call marked: of a hook and a wake
+/// waiter reading the same message, only one shows it.
+fn mark_read(node: &Node, s: &sc_proto::SessionInfo, items: Vec<InboxItem>) -> anyhow::Result<Vec<InboxItem>> {
+	if items.is_empty() {
+		return Ok(items);
+	}
+	// The wake lock orders every marking, so the check below and the marking are one step.
+	let _one_at_a_time = lock(&node.wake);
+	let unread = node.store.inbox_for(s, false);
+	let items: Vec<InboxItem> = items
+		.into_iter()
+		.filter(|i| unread.iter().any(|u| u.id == i.id))
+		.collect();
+	let addr = SessionAddr {
+		node: node.me.clone(),
+		agent: s.agent.clone(),
+		id: s.id.clone(),
+	};
+	let ids: Vec<MsgId> = items.iter().map(|i| i.id).collect();
+	if !ids.is_empty() {
+		node.store.inbox_mark_read(&ids, &addr)?;
+	}
+	for i in &items {
+		node.receipt(&i.from_node, i.id, addr.clone(), ReceiptState::Read);
+	}
+	Ok(items)
 }
 
 async fn forward(

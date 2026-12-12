@@ -77,6 +77,32 @@ pub enum ApiRequest {
 	Register {
 		/// The session.
 		session: SessionInfo,
+		/// What the hook event says the session does now (wake); `None` from `whoami` and older hooks.
+		#[serde(default)]
+		activity: Option<Activity>,
+		/// The tmux pane the session runs in, when known.
+		#[serde(default)]
+		pane: Option<Pane>,
+	},
+	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
+	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
+	Waiter {
+		/// The session (`pid`: its agent process).
+		session: SessionInfo,
+		/// The hook event that started the waiter.
+		activity: Activity,
+		/// The tmux pane the session runs in, when known.
+		#[serde(default)]
+		pane: Option<Pane>,
+		/// Longest wait.
+		wait_s: u64,
+	},
+	/// Mark these messages read by `session` (a waiter, once it printed them).
+	Ack {
+		/// The session.
+		session: SessionAddr,
+		/// Message ids.
+		ids: Vec<MsgId>,
 	},
 	/// Run a job; answers with a stream of `JobEvent`s.
 	Run(RunRequest),
@@ -298,6 +324,14 @@ pub enum ApiResponse {
 		/// The line.
 		message: String,
 	},
+	/// `Waiter`: wake the session with these messages (not yet marked read).
+	Woken {
+		/// Messages, oldest first.
+		messages: Vec<InboxItem>,
+		/// One line of this node to print before them (the wake limit held this wake back).
+		#[serde(default)]
+		note: Option<String>,
+	},
 	/// End of a stream.
 	End,
 }
@@ -372,6 +406,45 @@ pub struct StatusInfo {
 
 fn one() -> u32 {
 	1
+}
+
+/// What a hook event says a session does now (wake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+	/// A prompt or tool event: a turn runs.
+	Working,
+	/// The session started and waits at its prompt.
+	Started,
+	/// A turn finished: the session waits at its prompt.
+	Stopped,
+}
+
+/// A tmux pane: the server's socket (the first field of `TMUX`) and the pane (`TMUX_PANE`, `%N`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pane {
+	/// Absolute path of the tmux server's socket.
+	pub socket: String,
+	/// Pane id.
+	pub pane: String,
+}
+
+impl Pane {
+	/// The pane from `TMUX` and `TMUX_PANE` values; `None` unless both look right.
+	pub fn from_env(tmux: &str, pane: &str) -> Option<Self> {
+		let socket = tmux.split(',').next()?;
+		let digits = pane.strip_prefix('%')?;
+		let ok = socket.starts_with('/')
+			&& socket.len() <= 4096
+			&& !socket.chars().any(char::is_control)
+			&& !digits.is_empty()
+			&& digits.len() <= 9
+			&& digits.bytes().all(|b| b.is_ascii_digit());
+		ok.then(|| Self {
+			socket: socket.into(),
+			pane: pane.into(),
+		})
+	}
 }
 
 /// A group as this daemon sees it.

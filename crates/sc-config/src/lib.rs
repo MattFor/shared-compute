@@ -172,6 +172,8 @@ pub struct Config {
 	pub notify: NotifyConfig,
 	/// What one other node may cost this one.
 	pub limits: LimitsConfig,
+	/// Waking an idle agent session when a message arrives for it.
+	pub wake: WakeConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
 	/// Finding peers on the local network.
@@ -430,6 +432,37 @@ impl Default for LimitsConfig {
 			unread_per_node: 200,
 			notices_per_minute: 10,
 			notify_commands: 2,
+		}
+	}
+}
+
+/// `[wake]`: an idle agent session starts a turn when a message arrives for it (DESIGN.md, Agents, Wake).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeConfig {
+	/// Agents with a native way (Claude Code's background hook) start a turn by themselves.
+	pub native: bool,
+	/// Agents whose tmux pane gets a fixed line typed, then Enter (only those with a verified prompt marker).
+	pub keys: Vec<String>,
+	/// Otherwise a notice names the session with a message waiting.
+	pub notice: bool,
+	/// Least time between two wakes of one session.
+	pub min_gap_s: u64,
+	/// Most wakes of one session in any hour.
+	pub per_hour: u32,
+	/// Messages from group members wake sessions too.
+	pub from_groups: bool,
+}
+
+impl Default for WakeConfig {
+	fn default() -> Self {
+		Self {
+			native: true,
+			keys: Vec::new(),
+			notice: true,
+			min_gap_s: 60,
+			per_hour: 20,
+			from_groups: false,
 		}
 	}
 }

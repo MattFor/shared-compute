@@ -249,7 +249,9 @@ async fn three_nodes_end_to_end() {
 	// Chat a -> c across b, with an attachment; receipts come back to a's traffic log.
 	assert!(matches!(
 		c.ask(ApiRequest::Register {
-			session: session("c", "s-0001")
+			session: session("c", "s-0001"),
+			activity: None,
+			pane: None,
 		})
 		.await,
 		ApiResponse::Ok
@@ -726,6 +728,8 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let (ta, tc, tb) = (a.start().await, c.start().await, b.start().await);
 	a.ask(ApiRequest::Register {
 		session: session("a", "s-a"),
+		activity: None,
+		pane: None,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1413,6 +1417,8 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		let r = h
 			.ask(ApiRequest::Register {
 				session: session(h.name, "s-1"),
+				activity: None,
+				pane: None,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");

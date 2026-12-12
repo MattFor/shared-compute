@@ -250,7 +250,13 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 	// Announce it when a daemon is up; whoami itself works without one.
 	if let Ok(mut c) = connect(paths, false).await {
 		me.node = node_name(paths, &mut c).await.unwrap_or_default();
-		let _ = c.request(&ApiRequest::Register { session: me.clone() }).await;
+		let _ = c
+			.request(&ApiRequest::Register {
+				session: me.clone(),
+				activity: None,
+				pane: None,
+			})
+			.await;
 	} else {
 		me.node = Config::load(paths).map(|c| c.name).unwrap_or_default();
 	}

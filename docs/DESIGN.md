@@ -1207,14 +1207,19 @@ a session. A message that may not wake stays in the inbox for the next hook even
    event shows them: none is lost, and in normal running none shows twice. A start-event waiter sends its request
    2 s late, so the start hook marks read what it showed first. A `SessionStart` from compaction (`source:
    "compact"`), which may run mid-turn, ends its waiter at once.
+
+   Another agent may run Claude Code's hooks without knowing `asyncRewake`, and would then wait for the waiter at
+   every stop. So the waiter ends at once, silently, unless it runs under a real Claude Code process: the nearest
+   `claude` process above it, whose session record names the hook's session id. The daemon, too, gives `native`
+   only to a waiter whose session names a live process of that agent.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
-   Enter; the agent's prompt hook then shows the message. Only an adapter with a verified empty-prompt marker has
-   it (Codex). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
+   Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
+   live session has it (Codex, Copilot, Antigravity). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
    learns that the session is idle. Every check runs at the moment of typing:
    - the session's last hook event was a stop event;
    - the pane named by the hook's `TMUX` and `TMUX_PANE` (else by the agent process's own) still runs the agent
      process: the pane's process is that process or one of its ancestors;
-   - the pane is in no tmux mode, and the last non-empty line of the visible pane holds the marker.
+   - the pane is in no tmux mode, and one of the last two non-empty lines of the visible pane holds the marker.
 
    Then the line is typed literally, 300 ms pass, the pane is read again and must show the line, and Enter is sent
    once, never retried. When a check fails, nothing more is sent and the wake falls to `notice`. The line is

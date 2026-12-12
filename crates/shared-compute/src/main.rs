@@ -256,6 +256,13 @@ enum Cmd {
 		/// Hook event name.
 		event: String,
 	},
+	/// A native wake waiter, run by the agent's background hook: exits 2 with the messages when the session is woken.
+	Waiter {
+		/// Agent adapter name.
+		agent: String,
+		/// Hook event name.
+		event: String,
+	},
 }
 
 #[derive(Debug, Subcommand)]
@@ -525,10 +532,13 @@ fn main() {
 	// Hooks bypass clap: a usage error must not fail the agent either.
 	// The first word that is not a flag (`--json hook ...` too).
 	if let Some(i) = args.iter().skip(1).position(|a| !a.starts_with('-')).map(|i| i + 1)
-		&& args[i] == "hook"
+		&& matches!(args[i].as_str(), "hook" | "waiter")
 	{
 		let arg = |n: usize| args.get(i + n).map_or("", String::as_str);
-		agents::hook(arg(1), arg(2));
+		if args[i] == "hook" {
+			agents::hook(arg(1), arg(2));
+		}
+		agents::waiter(arg(1), arg(2));
 	}
 	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
 	let default_hook = std::panic::take_hook();
@@ -664,7 +674,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
-		Cmd::Hook { .. } => {} // handled before parsing
+		Cmd::Hook { .. } | Cmd::Waiter { .. } => {} // handled before parsing
 	}
 	Ok(0)
 }

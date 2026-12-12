@@ -45,7 +45,12 @@ struct Node {
 
 impl Node {
 	fn command(&self, args: &[&str], autostart: bool) -> Command {
-		let mut c = Command::new(BIN);
+		self.program(Path::new(BIN), args, autostart)
+	}
+
+	/// `program` with this node's environment.
+	fn program(&self, program: &Path, args: &[&str], autostart: bool) -> Command {
+		let mut c = Command::new(program);
 		c.args(args).env_clear();
 		if cfg!(windows) {
 			// Without these Windows programs cannot start; the user's home is USERPROFILE there.
@@ -100,6 +105,41 @@ impl Node {
 			&input,
 			WAIT,
 		)
+	}
+
+	/// Claude Code's background `waiter` hook for session `id` and `event`, run the way Claude Code runs it: as the
+	/// child of a process named `claude` (a copy of `sh`) whose session record, `~/.claude/sessions/<pid>.json`,
+	/// names `id`. `redirect` goes after the waiter's command. Its result arrives when it ends.
+	#[cfg(target_os = "linux")]
+	fn waiter(&self, id: &str, event: &str, redirect: &str) -> Receiver<Out> {
+		let claude = self.path("claude");
+		if !claude.exists() {
+			std::fs::copy("/bin/sh", &claude).unwrap();
+			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
+		}
+		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
+		let script = format!(
+			"printf '{{\"sessionId\":\"%s\"}}' {id} > .claude/sessions/$$.json; {BIN} waiter claude {event} {redirect}; \
+			 c=$?; exit $c",
+			id = q(id),
+			BIN = q(BIN),
+			event = q(event),
+		);
+		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": event}).to_string();
+		let cmd = self.program(&claude, &["-c", &script], false);
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
+		rx
+	}
+
+	/// Whether the daemon lists session `id` here.
+	#[cfg(target_os = "linux")]
+	fn has_session(&self, id: &str) -> bool {
+		self.json(&["sessions"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|s| s["id"] == id)
 	}
 
 	fn inbox(&self, session: &str) -> Vec<Value> {
@@ -1599,4 +1639,139 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 		let me = &v.as_array().unwrap().iter().find(|n| n["info"]["name"] == "a").unwrap()["info"]["slots"];
 		me["auto"] == true && me["max"] == 8
 	});
+}
+
+/// Native wake (DESIGN.md, Agents, Wake) with a stand-in for Claude Code: only a's own peer wakes the session,
+/// one waiter per session, the limit holds a wake and says so, and a waiter that dies after the daemon answered it
+/// loses nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.wake.min_gap_s = 5;
+		}
+	});
+	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
+	let target = format!("claude:{SID}@a");
+	let session = format!("claude:{SID}");
+	let send = |from: &Node, text: &str| from.ok(&["send", &target, text]).stdout.trim().to_string();
+
+	// A waiter registers the session; a second one replaces it, and the first ends without a word.
+	let first = a.waiter(SID, "Stop", "");
+	until("the waiter to register the session", || a.has_session(SID));
+	let second = a.waiter(SID, "Stop", "");
+	let o = first.recv_timeout(WAIT).expect("the replaced waiter to end");
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+
+	// d is only introduced to a: its message waits for the next hook event and wakes nothing.
+	let from_d = send(d, "from d");
+	until("d's message to arrive", || by_id(&a.inbox(&session), &from_d).is_some());
+	assert!(
+		second.recv_timeout(Duration::from_secs(3)).is_err(),
+		"d's message woke the session"
+	);
+
+	// b is a's own peer: its message wakes the session, wrapped, and is marked read once shown.
+	let from_b = send(b, "from b");
+	let o = second.recv_timeout(WAIT).expect("b's message to wake the session");
+	let woke = Instant::now();
+	assert_eq!((o.code, o.stdout.as_str()), (Some(2), ""), "{}", o.stderr);
+	let e = &o.stderr;
+	assert!(
+		e.contains("from b") && e.contains("not from your user") && e.contains(&from_b),
+		"{e}"
+	);
+	assert!(!e.contains("from d") && !e.contains("wake limit"), "{e}");
+	let left = a.inbox(&session);
+	assert!(
+		by_id(&left, &from_b).is_none() && by_id(&left, &from_d).is_some(),
+		"{left:?}"
+	);
+
+	// The next wake within `min_gap_s` waits, and the woken text says why, once.
+	let third = a.waiter(SID, "Stop", "");
+	send(b, "again from b");
+	let o = third.recv_timeout(WAIT).expect("the held wake");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(woke.elapsed() >= Duration::from_secs(4), "{:?}", woke.elapsed());
+	assert!(
+		o.stderr
+			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s"),
+		"{}",
+		o.stderr
+	);
+
+	// A waiter that dies after the daemon answered it (here its print fails) leaves the message unread: no wake
+	// repeats it, and the next hook event shows it, once.
+	let fourth = a.waiter(SID, "Stop", "2>/dev/full");
+	let lost = send(b, "not lost");
+	let o = fourth.recv_timeout(WAIT).expect("the failing waiter to end");
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""));
+	assert!(
+		by_id(&a.inbox(&session), &lost).is_some(),
+		"the message was marked read unseen"
+	);
+	// Longer than `min_gap_s`, so the limit cannot be what holds it.
+	let fifth = a.waiter(SID, "Stop", "");
+	assert!(
+		fifth.recv_timeout(Duration::from_secs(7)).is_err(),
+		"the same message woke the session twice"
+	);
+	let shown = a.hook(SID).stdout;
+	assert!(shown.contains("not lost") && shown.contains("from d"), "{shown}");
+	assert!(!a.hook(SID).stdout.contains("not lost"), "shown twice");
+}
+
+/// A member of a's group is no wake sender unless `[wake] from_groups` says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_members_message_does_not_wake() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.listen.tcp = vec!["127.0.0.1:0".into()];
+		}
+	});
+	let (a, b) = (m.node("a"), m.node("b"));
+	let at = a.json(&["status"])["listen"][0].as_str().unwrap().to_string();
+	let e = Node {
+		name: "e",
+		home: m._root.path().join("e"),
+	};
+	std::fs::create_dir(&e.home).unwrap();
+	let _stop = Stopping(vec![&e]);
+	let mut inviting = Bg(a
+		.command(&["invite", "--group", "hack", "--ttl", "2m"], false)
+		.spawn()
+		.unwrap());
+	let mut line = String::new();
+	BufReader::new(inviting.0.stdout.take().unwrap())
+		.read_line(&mut line)
+		.unwrap();
+	let joined = finish(
+		e.command(&["join", line.trim(), "--at", &at, "--name", "e"], true),
+		"",
+		WAIT,
+	);
+	assert_eq!(joined.code, Some(0), "{}{}", joined.stdout, joined.stderr);
+	until("a to see e", || a.online().contains(&"e".to_string()));
+
+	let target = format!("claude:{SID}@a");
+	let waiter = a.waiter(SID, "Stop", "");
+	until("the waiter to register the session", || a.has_session(SID));
+	let from_e = e.ok(&["send", &target, "from", "e"]).stdout.trim().to_string();
+	until("e's message to arrive", || {
+		by_id(&a.inbox(&format!("claude:{SID}")), &from_e).is_some()
+	});
+	assert!(
+		waiter.recv_timeout(Duration::from_secs(3)).is_err(),
+		"a group member woke the session"
+	);
+	b.ok(&["send", &target, "from", "b"]);
+	let o = waiter.recv_timeout(WAIT).expect("b's message to wake the session");
+	assert!(
+		o.code == Some(2) && o.stderr.contains("from b") && !o.stderr.contains("from e"),
+		"{}",
+		o.stderr
+	);
 }
