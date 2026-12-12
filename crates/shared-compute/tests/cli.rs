@@ -694,7 +694,7 @@ fn a_waiter_not_under_its_own_claude_code_ends_at_once() {
 		let t = std::time::Instant::now();
 		let o = sc(
 			f.path(),
-			&["waiter", "claude", event],
+			&["hook", "claude", &format!("{event}+wait")],
 			r#"{"session_id":"s4","cwd":"/w","hook_event_name":"Stop"}"#,
 			&[],
 		);
@@ -710,14 +710,21 @@ fn a_waiter_not_under_its_own_claude_code_ends_at_once() {
 		);
 	}
 	assert!(f.seen().is_empty(), "{:?}", f.seen());
-	// No waiter for an agent without native wake, or an event it does not wait on.
-	let o = sc(
-		f.path(),
-		&["waiter", "codex", "Stop"],
-		r#"{"session_id":"s4","cwd":"/w"}"#,
-		&[],
-	);
-	assert_eq!((o.status.code(), o.stdout.len(), o.stderr.len()), (Some(0), 0, 0));
+	// No waiter for an agent without native wake, or an event it does not wait on; the name pre-release builds
+	// registered waiters under ends silently, never with a usage error (exit 2 would wake the session).
+	for args in [
+		["hook", "codex", "Stop+wait"],
+		["hook", "claude", "PostToolUse+wait"],
+		["waiter", "claude", "Stop"],
+	] {
+		let o = sc(f.path(), &args, r#"{"session_id":"s4","cwd":"/w"}"#, &[]);
+		assert_eq!(
+			(o.status.code(), o.stdout.len(), o.stderr.len()),
+			(Some(0), 0, 0),
+			"{args:?}"
+		);
+	}
+	assert!(f.seen().is_empty(), "{:?}", f.seen());
 }
 
 #[test]

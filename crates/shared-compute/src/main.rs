@@ -254,14 +254,8 @@ enum Cmd {
 	Hook {
 		/// Agent adapter name.
 		agent: String,
-		/// Hook event name.
-		event: String,
-	},
-	/// A native wake waiter, run by the agent's background hook: exits 2 with the messages when the session is woken.
-	Waiter {
-		/// Agent adapter name.
-		agent: String,
-		/// Hook event name.
+		/// Hook event name. `EVENT+wait` runs the native wake waiter of the agent's background hook: it exits 2 with
+		/// the messages when the session is woken.
 		event: String,
 	},
 }
@@ -536,10 +530,12 @@ fn main() {
 		&& matches!(args[i].as_str(), "hook" | "waiter")
 	{
 		let arg = |n: usize| args.get(i + n).map_or("", String::as_str);
-		if args[i] == "hook" {
-			agents::hook(arg(1), arg(2));
+		match (args[i].as_str(), arg(2).strip_suffix(agents::WAIT)) {
+			("hook", Some(event)) => agents::waiter(arg(1), event),
+			("hook", None) => agents::hook(arg(1), arg(2)),
+			// What pre-release builds registered waiters as: never a wake, never a usage error (exit 2 wakes).
+			_ => std::process::exit(0),
 		}
-		agents::waiter(arg(1), arg(2));
 	}
 	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
 	let default_hook = std::panic::take_hook();
@@ -675,7 +671,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
-		Cmd::Hook { .. } | Cmd::Waiter { .. } => {} // handled before parsing
+		Cmd::Hook { .. } => {} // handled before parsing
 	}
 	Ok(0)
 }

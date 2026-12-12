@@ -152,8 +152,8 @@ const WAITER_TIMEOUT_S: u64 = WAITER_WAIT_S + 3600;
 /// Longest pause between two tries to reach a daemon that went away (a restart).
 const WAITER_RETRY: Duration = Duration::from_secs(5);
 
-/// `shared-compute waiter AGENT EVENT`: a native wake waiter (DESIGN.md, Agents, Wake), run by the agent's background
-/// hook. Exits 2 with the wrapped messages on stderr when the daemon wakes the session; else exits 0, printing nothing.
+/// `shared-compute hook AGENT EVENT+wait`: a native wake waiter (DESIGN.md, Agents, Wake), run by the agent's
+/// background hook. Exits 2 with the wrapped messages on stderr when the daemon wakes the session; else exits 0.
 pub fn waiter(agent: &str, event: &str) -> ! {
 	std::panic::set_hook(Box::new(|_| {}));
 	let woken = std::panic::catch_unwind(|| waiter_run(agent, event)).ok().flatten();
@@ -383,7 +383,8 @@ fn shared_skills(home: &Path) -> PathBuf {
 enum Runs {
 	/// `shared-compute hook AGENT EVENT`.
 	Hook,
-	/// `shared-compute waiter AGENT EVENT`, in the background (Agents, Wake).
+	/// `shared-compute hook AGENT EVENT+wait`, in the background (Agents, Wake). A binary older than the waiter runs
+	/// it as a hook for an event it does not know: a silent exit 0, never a wake.
 	Waiter,
 }
 
@@ -393,12 +394,15 @@ fn command(agent: &str, event: &str) -> String {
 }
 
 fn run_command(runs: Runs, agent: &str, event: &str) -> String {
-	let word = match runs {
-		Runs::Hook => "hook",
-		Runs::Waiter => "waiter",
+	let wait = match runs {
+		Runs::Hook => "",
+		Runs::Waiter => WAIT,
 	};
-	format!("shared-compute {word} {agent} {event}")
+	format!("shared-compute hook {agent} {event}{wait}")
 }
+
+/// The end of a waiter's event name.
+pub const WAIT: &str = "+wait";
 
 /// Whether hook config `text` runs `command(agent, event)`, also through a quoted path such as
 /// `"\"$HOME/.local/bin/shared-compute\" hook claude SessionStart"`, and not as the start of a longer event name.
@@ -414,7 +418,7 @@ fn runs(text: &str, r: Runs, agent: &str, event: &str) -> bool {
 		flat[i + cmd.len()..]
 			.chars()
 			.next()
-			.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+			.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '+'))
 	})
 }
 
@@ -1301,7 +1305,7 @@ mod tests {
 			"a longer event name is another event"
 		);
 		// A waiter is not the hook: the finish notice and doctor count them apart.
-		let waiter = r#"{"command": "shared-compute waiter claude Stop", "asyncRewake": true}"#;
+		let waiter = r#"{"command": "shared-compute hook claude Stop+wait", "asyncRewake": true}"#;
 		assert!(!registered(waiter, "claude", "Stop"));
 		assert!(runs(waiter, Runs::Waiter, "claude", "Stop"));
 		assert!(!runs(quoted, Runs::Waiter, "claude", "SessionStart"));
@@ -1392,6 +1396,25 @@ mod tests {
 			hooks["hooks"], printed["hooks"],
 			"hooks/hooks.json and `integrate claude` differ"
 		);
+		// A binary older than the waiter runs `hook AGENT EVENT+wait` as an unknown event: a silent exit 0. Any other
+		// word fails its usage check with exit 2, which `asyncRewake` takes for a wake, after every turn.
+		let mut waiters = 0;
+		for e in hooks["hooks"]
+			.as_object()
+			.unwrap()
+			.values()
+			.flat_map(|v| v.as_array().unwrap())
+		{
+			for h in e["hooks"].as_array().unwrap() {
+				let cmd = h["command"].as_str().unwrap();
+				assert!(cmd.starts_with("shared-compute hook "), "{cmd}");
+				if h["asyncRewake"] == true {
+					waiters += 1;
+					assert!(cmd.ends_with(WAIT), "{cmd}");
+				}
+			}
+		}
+		assert_eq!(waiters, a.wake_events().len());
 		let plugin = read_json(".claude-plugin/plugin.json");
 		assert_eq!(plugin["name"], NAME);
 		assert_eq!(
@@ -1427,7 +1450,7 @@ mod tests {
 		assert_eq!(v, serde_json::from_str::<Value>(&printed).unwrap());
 		assert_eq!(
 			v["hooks"]["Stop"][0]["hooks"][0]["command"],
-			"shared-compute waiter claude Stop"
+			"shared-compute hook claude Stop+wait"
 		);
 		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["asyncRewake"], true);
 		assert!(!backups.exists(), "no backup of a file that did not exist");

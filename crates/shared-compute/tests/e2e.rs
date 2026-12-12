@@ -134,7 +134,7 @@ impl Node {
 		};
 		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
 		let script = format!(
-			"{record} {BIN} waiter claude {event} {redirect}; c=$?; exit $c",
+			"{record} {BIN} hook claude {event}+wait {redirect}; c=$?; exit $c",
 			BIN = q(BIN),
 			event = q(event),
 		);

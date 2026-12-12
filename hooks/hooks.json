@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "shared-compute waiter claude SessionStart",
+            "command": "shared-compute hook claude SessionStart+wait",
             "timeout": 608400,
             "asyncRewake": true,
             "rewakeSummary": "shared-compute: a message from another agent",
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "shared-compute waiter claude Stop",
+            "command": "shared-compute hook claude Stop+wait",
             "timeout": 608400,
             "asyncRewake": true,
             "rewakeSummary": "shared-compute: a message from another agent",
