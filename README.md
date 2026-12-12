@@ -47,6 +47,8 @@ The [guide](docs/guide.md) covers teams, jobs, files and removal; [config.md](do
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+<!-- TODO(user): ## Disclosure, in your own words, if you choose to add one. -->
+
 ## License
 
 MIT, see [LICENSE](LICENSE). By [MattFor](https://github.com/MattFor).
