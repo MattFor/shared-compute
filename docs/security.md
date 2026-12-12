@@ -158,6 +158,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 | `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                                                        |
 | `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                                                     |
 | `notes`     | send notes and removals here, and get this node's (see [Notes](#notes)); only for config peers outside groups                                          |
+| `workspace` | read and write every file a pass covers in this node's project folders that hold a project it holds too (see [Workspaces](#workspaces))                |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -565,6 +566,51 @@ bound it:
 - No hook and no MCP tool changes `allow`. `save_note` and `find_notes` only save and read notes, and the MCP path
   rule is unchanged.
 - A removal is kept `notes.tombstone_days`. A machine away longer can bring a removed note back.
+
+## Workspaces
+
+A workspace pass reads and writes a project's folder on two own machines (DESIGN.md, Workspaces). Granting
+`workspace` to a peer is granting it the files of every project folder on this machine that it holds too.
+
+What a peer with the right can do here, by plain passes it opens:
+
+- Read every file a pass covers in any folder under the home folder that computes the same project key as one of
+  its own folders: for a repository, any clone of the same `origin`; outside git, the folder at the same path. It
+  needs no session or person here.
+- Write, replace or remove any of those files: source, build scripts, `.envrc`, `Makefile`, editor and CI config,
+  hidden files inside the project. The next build, test or shell started in that folder here runs what it wrote.
+  So treat `workspace` like `jobs`: grant it only to machines you would let run commands as you.
+- It cannot: touch `.git` (so no hooks, no `.git/config`), write through a symlinked folder or outside the root,
+  reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), shared-compute's own
+  folders, or a folder whose key differs. It cannot destroy work: every file it removes or replaces goes into this
+  node's bin (`workspace.bin_days`, `bin_mb`); a full bin refuses the change.
+
+The rules that hold this:
+
+- Both nodes must grant each other `workspace`. A node serves a pass only for a config peer outside groups, without
+  `sandbox`, whose `allow` has `workspace`, checked against the signed envelope's origin; a delivery flagged
+  sandboxed is refused too. The right is closed by default and never inherited: the config check refuses it in a
+  group's `allow` and in every `introduced_allow`, and `peer add --group` and `peer add --sandbox` refuse it. A
+  node sends kind 12 only to a node whose `NodeInfo.workspace_from` names it, so a node one version older never
+  gets it, and a group never learns that list.
+- An answer counts only for a pass this node opened, and only from the node it opened it with.
+- Every path from the far node passes the job rules (`check_rel`, `check_link`) before it is compared, and every
+  write goes through the job writer: a temporary file beside the target, opened without following links, checked
+  against size and hash, renamed only when the target still holds the content the plan expected. The far node's
+  project key is compared, never made into a path. A far folder must already exist.
+- Only a person starts a pass or makes, changes or removes a mirror, with the CLI. No hook and no MCP tool sends
+  those requests; `workspace_status` only compares. An agent that can run shell commands can run the CLI too, as it
+  can run any command the person can.
+- The hint line holds only a node name that passes the name rule, commit ids that are hex digits, and numbers. Far
+  paths and errors never reach a session unasked; `workspace status` prints them to the person.
+- What one peer can make a node do is bounded: 4 served passes at once, 30 opens a minute per peer, 60 s of silence
+  ends a pass with its temporary files, 32 manifest parts, 1000 paths per request, 64 files on their way at once,
+  and this node's own `max_files`, `max_total_mb` and `max_file_mb` for what it takes in one pass.
+- A status holds the folder for its scan and removes temporary files that a stopped pass left there
+  (`.sc-ws-tmp-*`). It writes nothing else.
+- Limits: the check before a rename and the rename are two steps, so an edit saved in the microseconds between
+  them is replaced and lost, as with other sync tools. Mode changes alone are not carried; a written file takes
+  the far mode without setuid bits.
 
 ## Wake
 

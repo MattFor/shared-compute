@@ -232,6 +232,14 @@ pub(crate) fn list() -> Value {
 				"terms": strings("Words every note found holds (case ignored)."),
 				"all": boolean("Every note, of every project."),
 			}), &[]),
+		tool("workspace_status", "Compare this project with other machines", read, false,
+			"How this folder's project differs on the user's other machines that share workspaces with this one (or on \
+			`node`): files changed there, here and on both, conflict copies, and each machine's git commit. It reads \
+			only. Only the user brings folders in step or makes a mirror, with the CLI: suggest \
+			`shared-compute workspace sync NODE`, do not run it unasked.",
+			json!({
+				"node": string("Only this machine."),
+			}), &[]),
 		tool("notify", "Notify the user", add, true,
 			"Show a notice to the user on the machine they are using now (or on all, or one by name). Use when the \
 			user asked to be told that something finished.",
@@ -431,6 +439,10 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				terms,
 			}
 		}
+		"workspace_status" => ApiRequest::WorkspaceStatus {
+			cwd: std::env::current_dir()?.display().to_string(),
+			node: s(args, "node"),
+		},
 		"cancel_job" => {
 			let job = resolve_job(&mut c, &s(args, "job").unwrap_or_default()).await?;
 			ApiRequest::Cancel { job }
@@ -614,6 +626,10 @@ fn answer(r: ApiResponse) -> Result<String> {
 		)),
 		ApiResponse::Notes { notes, .. } if notes.is_empty() => Ok("No notes.".into()),
 		ApiResponse::Notes { notes, .. } => Ok(sc_agents::notes_text(&notes)),
+		ApiResponse::Workspace { reports } if reports.is_empty() => {
+			Ok("No online machine shares workspaces with this one.".into())
+		}
+		ApiResponse::Workspace { reports } => Ok(serde_json::to_string_pretty(&reports)?),
 		ApiResponse::Ok => Ok("done".into()),
 		other => Err(unexpected(other)),
 	}

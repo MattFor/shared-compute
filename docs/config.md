@@ -203,6 +203,24 @@ Short facts agents save for a project or the whole mesh, kept on every own machi
 | `tombstone_days` | integer | `90`    | Days a removal is kept. A machine away for longer can bring a removed note back.                          |
 | `per_peer_hour`  | integer | `2000`  | Notes and removals taken from one peer per hour, catch-up included; the rest comes with a later catch-up. |
 
+## `[workspace]`
+
+A project's folder on several own machines ([DESIGN.md](DESIGN.md#workspaces)). By default a session is told when
+another machine holds other work for its project, and nothing moves. `workspace sync` brings two folders in step
+once; `workspace mirror` keeps them in step while both machines are online. Both nodes must have `workspace` in
+each other's `allow`.
+
+| key             | type    | default | meaning                                                                                                   |
+|-----------------|---------|---------|-----------------------------------------------------------------------------------------------------------|
+| `hint`          | boolean | `true`  | Tell a starting session, once, which own machines hold other work for its project. `false`: no hint here. |
+| `interval_s`    | integer | `60`    | Seconds between a mirror's passes while both nodes are online. A mirror also runs when its peer comes up. |
+| `max_file_mb`   | integer | `256`   | Larger files are skipped and listed, on both sides.                                                       |
+| `max_files`     | integer | `20000` | A folder with more files is refused whole.                                                                |
+| `max_total_mb`  | integer | `4096`  | A bigger folder is refused whole.                                                                         |
+| `bin_days`      | integer | `14`    | Days a removed or replaced file stays in `workspace-bin/` in the cache folder.                            |
+| `bin_mb`        | integer | `4096`  | Most the bin holds; a removal or replacement that would not fit is skipped and listed, never deleted.     |
+| `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
+
 ## `[daemon]`
 
 | key          | type   | default | meaning                                                                                                                                                                                                                                                                                                                 |
@@ -313,17 +331,20 @@ node's name), `{peer}` (the peer's name) and `{config}` (this node's config fold
 
 ### Permissions
 
-| permission  | the peer may                                                                  |
-|-------------|-------------------------------------------------------------------------------|
-| `message`   | send messages and gossip here, and relay through here                         |
-| `jobs`      | run jobs here                                                                 |
-| `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow` |
-| `store`     | stash files here, within `stash.max_gb` and `stash.min_free_gb`               |
-| `tunnel`    | open tunnels to the targets in `tunnel.allow`                                 |
-| `notes`     | send notes and removals here, and get this node's ([`[notes]`](#notes))       |
+| permission  | the peer may                                                                      |
+|-------------|-----------------------------------------------------------------------------------|
+| `message`   | send messages and gossip here, and relay through here                             |
+| `jobs`      | run jobs here                                                                     |
+| `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow`     |
+| `store`     | stash files here, within `stash.max_gb` and `stash.min_free_gb`                   |
+| `tunnel`    | open tunnels to the targets in `tunnel.allow`                                     |
+| `notes`     | send notes and removals here, and get this node's ([`[notes]`](#notes))           |
+| `workspace` | compare, read and write this node's project folders ([`[workspace]`](#workspace)) |
 
-`notes` is only for a config peer outside groups: the config check refuses it in a group's `allow` and in every
-`introduced_allow`, and `peer add --group` refuses it.
+`notes` and `workspace` are only for a config peer outside groups: the config check refuses them in a group's
+`allow` and in every `introduced_allow`, and `peer add --group` refuses them. `workspace` also does nothing for a
+peer with `sandbox = true`, and `peer add --sandbox` refuses it. It is a standing right to change files: see
+[security.md](security.md#workspaces).
 
 ### Grants
 
@@ -383,7 +404,9 @@ and never put `{cmd}` inside quotes.
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
-  `notes.jsonl` (notes and removals).
-- cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`; mode 700.
+  `notes.jsonl` (notes and removals), `mirrors.json` and `workspace/` (the last common state of each project and
+  peer).
+- cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
+  `workspace-bin/` (files a workspace pass removed or replaced); mode 700.
 - Windows has no file modes: the folders take the profile's permissions, which let only this user (and
   administrators) in. `daemon.sock` and `link.sock` are small files naming the daemon's named pipes.
