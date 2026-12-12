@@ -42,6 +42,10 @@ pub struct Executor {
 
 struct Shared {
 	cfg: Arc<Config>,
+	/// `cfg.jobs` as load mode reads it: its ceiling (unset `max_jobs`: the CPU count) holds whatever `admit` says.
+	load_jobs: JobsConfig,
+	/// Slots mode's ceiling (unset `max_jobs`: 2), the semaphore's size, whatever `admit` says.
+	slots_max: u32,
 	paths: Paths,
 	path_env: String,
 	reachable: Reachable,
@@ -127,11 +131,18 @@ impl Executor {
 	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: FrameTx) -> Self {
 		let load = cfg.jobs.admit == Admit::Load;
 		// Both modes are ready, so a reload can switch: load mode counts its jobs itself and pins them to CPUs of its
-		// choosing, slots mode takes a slot of the semaphore.
-		let max = cfg.jobs.ceiling(run::ncpus()) as usize;
+		// choosing, slots mode takes a slot of the semaphore. Each keeps its own ceiling.
+		let in_mode = |admit| JobsConfig {
+			admit,
+			..cfg.jobs.clone()
+		};
+		let slots_max = in_mode(Admit::Slots).ceiling(run::ncpus());
+		let max = slots_max as usize;
 		let pins = run::ncpus() as usize;
 		Self {
 			s: Arc::new(Shared {
+				load_jobs: in_mode(Admit::Load),
+				slots_max,
 				cfg,
 				paths,
 				path_env,
@@ -198,7 +209,7 @@ impl Executor {
 				room,
 			};
 		}
-		let max = self.s.cfg.jobs.ceiling(run::ncpus());
+		let max = self.s.slots_max;
 		let busy = max.saturating_sub(self.s.slots.available_permits() as u32);
 		Slots {
 			max,
@@ -483,7 +494,7 @@ impl Shared {
 		let now = self.now();
 		let st = lock(&self.st);
 		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
-		f(&room_of(&self.cfg.jobs, &st, &charges, now), in_use(&st))
+		f(&room_of(&self.load_jobs, &st, &charges, now), in_use(&st))
 	}
 
 	/// Load mode: whether a job of `width` CPUs asking `mem_mb` would be admitted now, or why not; `own`: it runs on
@@ -505,7 +516,7 @@ impl Shared {
 		let busy = in_use(&st);
 		let first = st.queue.front().is_none_or(|t| Some(*t) == turn);
 		let ask = {
-			let rm = room_of(&self.cfg.jobs, &st, &charges, now);
+			let rm = room_of(&self.load_jobs, &st, &charges, now);
 			if own {
 				let mem_mb = mem_mb.unwrap_or(0);
 				rm.fits_device(mem_mb)?;

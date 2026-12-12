@@ -260,6 +260,11 @@ async fn a_reload_switches_admission() {
 	let _clock = fake_clock(&n);
 	n.exec.set_reading(idle(4));
 	assert!(!n.exec.slots().auto);
+	// Each mode keeps the ceiling a fresh start in it gives (max_jobs unset: 2, else the 4 CPUs read).
+	n.exec.set_admit(Admit::Load);
+	assert_eq!(n.exec.slots().max, 4);
+	n.exec.set_admit(Admit::Slots);
+	assert_eq!(n.exec.slots().max, 2);
 	let stop = n.home.path().join("stop");
 	// Slots mode: two jobs at once (unset max_jobs), the third refused.
 	let held: Vec<_> = (0..2).map(|_| n.start(blocking(&n, &stop))).collect();
