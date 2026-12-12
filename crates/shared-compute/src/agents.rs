@@ -146,9 +146,11 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 }
 
 /// Longest wait a waiter asks for. Its hook's `timeout` ([`WAITER_TIMEOUT_S`]) is longer, so it ends by itself first.
-const WAITER_WAIT_S: u64 = 3600;
+const WAITER_WAIT_S: u64 = 7 * 24 * 3600;
 /// The `timeout` a waiter's hook is registered with (Claude Code ends the hook then, silently).
-const WAITER_TIMEOUT_S: u64 = 3900;
+const WAITER_TIMEOUT_S: u64 = WAITER_WAIT_S + 3600;
+/// Longest pause between two tries to reach a daemon that went away (a restart).
+const WAITER_RETRY: Duration = Duration::from_secs(5);
 
 /// `shared-compute waiter AGENT EVENT`: a native wake waiter (DESIGN.md, Agents, Wake), run by the agent's background
 /// hook. Exits 2 with the wrapped messages on stderr when the daemon wakes the session; else exits 0, printing nothing.
@@ -198,17 +200,29 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 		.ok()?;
 	rt.block_on(async {
 		let paths = Paths::resolve().ok()?;
-		let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
-			.await
-			.ok()?;
-		let req = ApiRequest::Waiter {
-			pane: sc_agents::tmux_pane(Some(pid)),
-			session: session.clone(),
-			activity,
-			wait_s: WAITER_WAIT_S,
-		};
-		let ApiResponse::Woken { messages, note } = c.request(&req).await.ok()? else {
-			return None;
+		let end = Instant::now() + Duration::from_secs(WAITER_WAIT_S);
+		let mut pause = Duration::from_secs(1);
+		// A daemon that goes away (a restart) is waited for, never started from here; `End` always ends the waiter.
+		let (mut c, messages, note) = loop {
+			let left = end.saturating_duration_since(Instant::now());
+			(!left.is_zero()).then_some(())?;
+			if let Ok(mut c) = sc_client::Client::connect(&paths, false, Duration::from_millis(300)).await {
+				let req = ApiRequest::Waiter {
+					pane: sc_agents::tmux_pane(Some(pid)),
+					session: session.clone(),
+					activity,
+					wait_s: left.as_secs().max(1),
+				};
+				match c.request(&req).await {
+					Ok(ApiResponse::Woken { messages, note }) => break (c, messages, note),
+					Ok(_) => return None,
+					Err(_) => pause = Duration::from_secs(1),
+				}
+			}
+			tokio::time::sleep(pause.min(left)).await;
+			pause = (pause * 2).min(WAITER_RETRY);
+			// A session that ended, or that `/clear` replaced, needs no waiter.
+			sc_agents::claude_interactive(pid, &home, &session.id).then_some(())?;
 		};
 		if messages.is_empty() {
 			return None;

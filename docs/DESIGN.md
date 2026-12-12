@@ -1235,7 +1235,8 @@ stays on this node: `SessionInfo`, which is gossiped, does not change. A `workin
 as idle for `notice` only, since an interrupted turn may fire no stop event. A wake counts as the start of a turn:
 the session is `working` until its next hook event. At most 256 sessions are kept; a session whose agent process is
 gone is dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of
-it, and a session is deaf until its next hook event.
+it; a native waiter reconnects and registers its session again (Daemon restart, below), and a session without one
+is deaf until its next hook event.
 
 **Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
 one of its config peers without `group`. A message from this node came through the local API, which answers only
@@ -1309,9 +1310,15 @@ It has no wrapper and no quote mark, and a message cannot produce it: every line
 only text a waiter prints besides the wrapped messages.
 
 **Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
-registers the waiter with `timeout` 3900, and the waiter asks for at most 3600 s, so it ends by itself first (a
-62-minute wait is measured: see HOOKS.md). A session whose waiter ended and that fires no new stop event gets
-`notice`: the model is never woken only to start a new waiter.
+registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after a week, so it
+ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md); longer waits are
+being measured by the orchestrator. A session whose waiter ended and that fires no new stop event gets `notice`:
+the model is never woken only to start a new waiter.
+
+**Daemon restart.** A waiter whose connection to the daemon breaks (a restart, a deploy) never starts the daemon.
+It tries again after 1 s, then doubles the pause up to 5 s, until its week is over or its session is gone (the
+agent process ended, or its session record names another session). Once through, it sends `Waiter` again with the
+time it has left. An `End` answer always ends the waiter: a replaced waiter never comes back.
 
 **Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
 it once per stop event, and `integrate` registers that hook once per agent. A woken turn ends with a stop event like

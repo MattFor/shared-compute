@@ -112,12 +112,13 @@ impl Node {
 	/// names `id`. `redirect` goes after the waiter's command. Its result arrives when it ends.
 	#[cfg(target_os = "linux")]
 	fn waiter(&self, id: &str, event: &str, redirect: &str) -> Receiver<Out> {
-		self.waiter_from(id, event, redirect, "cli")
+		self.waiter_from(id, event, redirect, "cli", false)
 	}
 
 	/// [`Node::waiter`] under a Claude Code started as `entrypoint` (`cli`: the terminal UI; `sdk-cli`: `claude -p`).
+	/// `autostart`: whether the waiter's environment would let it start a daemon.
 	#[cfg(target_os = "linux")]
-	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str) -> Receiver<Out> {
+	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str, autostart: bool) -> Receiver<Out> {
 		let claude = self.claude();
 		let record = format!(
 			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
@@ -137,7 +138,7 @@ impl Node {
 			event = q(event),
 		);
 		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": event}).to_string();
-		let cmd = self.program(&claude, &["-c", &script], false);
+		let cmd = self.program(&claude, &["-c", &script], autostart);
 		let (tx, rx) = std::sync::mpsc::channel();
 		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
 		rx
@@ -1718,7 +1719,10 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 
 	// Under a headless Claude Code (`claude -p`), which would wait for it, the waiter ends at once.
 	let t = Instant::now();
-	let o = a.waiter_from(SID, "Stop", "", "sdk-cli").recv_timeout(WAIT).unwrap();
+	let o = a
+		.waiter_from(SID, "Stop", "", "sdk-cli", false)
+		.recv_timeout(WAIT)
+		.unwrap();
 	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 	assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 	assert!(!a.has_session(SID));
@@ -2094,4 +2098,30 @@ fn a_local_session_wakes_another_but_never_itself() {
 		"{}",
 		o.stderr
 	);
+}
+
+/// A waiter outlives a daemon restart: it waits without starting the daemon, registers again once it is back, and
+/// a message sent after the restart wakes the session.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiter_outlives_a_daemon_restart() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |_| {});
+	let _stops = Stops(&a);
+	// Its environment would let it start a daemon: only its own choice keeps it from doing so.
+	let w = a.waiter_from("restarted", "Stop", "", "cli", true);
+	until("the waiter to register", || a.has_session("restarted"));
+	a.ok(&["daemon", "--stop"]);
+	assert!(
+		w.recv_timeout(Duration::from_secs(4)).is_err(),
+		"the waiter ended with its daemon"
+	);
+	assert_ne!(a.sc(&["status"]).code, Some(0), "the waiter started a daemon");
+	a.start();
+	a.ok(&["send", "claude:restarted@a", "after the restart"]);
+	let o = w
+		.recv_timeout(WAIT)
+		.expect("the message to wake the session after the restart");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(o.stderr.contains("after the restart"), "{}", o.stderr);
 }

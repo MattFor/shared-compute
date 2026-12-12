@@ -51,7 +51,9 @@ looked for in the last two non-empty lines of the pane.
   Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
   sleep ended the hook at about 610 s with no wake. Measured by the wake agent on 2.1.346: a `Stop` hook with
   `"timeout": 4000` and a 3720 s sleep started at 16:01:13.94 UTC and woke the session at 17:03:13.96, 62 minutes
-  later. `integrate` registers the waiter with `timeout` 3900 and the waiter asks the daemon for at most 3600 s.
+  later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
+  `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
+  a week. Whether Claude Code keeps a background hook that long is not measured.
 - **Measured live by the wake agent** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
   kept with the work notes). A message from the peer node woke an idle session 80 ms after `send`, with the text
   wrapped as from a hook. The `Stop` waiter started after a woken turn woke it again 72 s later. A second message

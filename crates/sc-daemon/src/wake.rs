@@ -17,8 +17,8 @@ const KEEP: usize = 256;
 const STALE: Duration = Duration::from_secs(600);
 /// How often waiters and the task look again without news (agent processes, limits that expire).
 const TICK: Duration = Duration::from_secs(2);
-/// Longest `Waiter` wait.
-pub(crate) const MAX_WAIT_S: u64 = 3600;
+/// Longest `Waiter` wait: a week, the waiter's own lifetime.
+pub(crate) const MAX_WAIT_S: u64 = 7 * 24 * 3600;
 const HOUR: Duration = Duration::from_secs(3600);
 /// A session with no known agent process is forgotten this long after its last hook event.
 const FORGET: Duration = Duration::from_secs(12 * 3600);

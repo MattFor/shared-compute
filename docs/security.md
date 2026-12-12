@@ -516,11 +516,11 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
   it), get an immediate, silent exit, never a hang. The daemon keeps one waiter per session and at most 256
-  sessions, and a waiter waits at most an hour.
+  sessions, and a waiter waits at most a week. A waiter whose daemon went away retries, at most every 5 s, and
+  never starts a daemon.
 - **Who changes it.** `[wake]` is in `config.toml`. No hook and no MCP tool can change it: hooks send only
   `Register`, `Touch`, `Inbox`, `Notify`, `Waiter` and `Ack`, and the MCP file tools never reach shared-compute's
-  own folders (MCP tools, above). A daemon restart forgets every waiter and wake count; sessions then stay unwoken
-  until their next hook event, which fails safe.
+  own folders (MCP tools, above). A daemon restart forgets every wake count; waiters reconnect and register again.
 
 ## Logs
 
