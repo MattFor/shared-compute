@@ -3,6 +3,7 @@
 use super::*;
 use crate::Reading;
 use crate::admit::WARM_UP;
+use crate::executor::HOLD;
 use sc_config::Admit;
 use std::sync::atomic::AtomicU64;
 
@@ -347,4 +348,64 @@ async fn waiting_jobs_take_room_in_arrival_order() {
 	wide.0.await.unwrap().unwrap();
 	fs::write(&stop3, "").unwrap();
 	narrow2.0.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_holds_later_ones_back_for_a_while_only() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let clock = fake_clock(&n);
+	let reading = Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	};
+	n.exec.set_reading(reading.clone());
+	let (stop1, stop2, stop3) = (
+		n.home.path().join("stop1"),
+		n.home.path().join("stop2"),
+		n.home.path().join("stop3"),
+	);
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("a narrow job to run", || in_state(n.exec.running(), "running") == 1).await;
+	// A wide job that waits as long as its sender likes.
+	let wide = n.start(RunRequest {
+		queue_s: Some(3600),
+		mem_mb: Some(2_500),
+		no_inputs: true,
+		..n.req(&format!(
+			": wide; while [ ! -e '{}' ]; do sleep 0.1; done",
+			stop2.display()
+		))
+	});
+	let wide_waits = || {
+		n.exec
+			.running()
+			.iter()
+			.any(|j| j.command.starts_with(": wide") && j.state == "queued")
+	};
+	eventually("the wide job to wait", wide_waits).await;
+	// Ten minutes on: the first job's warm-up is long over, and it is measured using 1 GB.
+	clock.fetch_add(HOLD.as_millis() as u64 + 1000, Ordering::SeqCst);
+	n.exec.set_reading(Reading {
+		mem_avail_mb: Some(3_000),
+		..reading
+	});
+	// Past the wide job's hold, a narrow job that fits passes it.
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..blocking(&n, &stop3)
+	});
+	eventually("the second narrow job to run", || {
+		in_state(n.exec.running(), "running") == 2 && wide_waits()
+	})
+	.await;
+	for s in [&stop1, &stop2, &stop3] {
+		fs::write(s, "").unwrap();
+	}
+	for (h, _rx) in [narrow1, narrow2] {
+		h.await.unwrap().unwrap();
+	}
+	// Their memory back: the wide job fits at last.
+	n.exec.set_reading(reading);
+	wide.0.await.unwrap().unwrap();
 }

@@ -31,6 +31,9 @@ const BATCH_BYTES: usize = 256 << 10;
 const PARTS_WAIT: Duration = Duration::from_secs(60);
 /// A job waiting for room looks again at least this often (and at once when a job ends or a reading arrives).
 const RECHECK: Duration = Duration::from_secs(5);
+/// How long a waiting job holds later ones back (load mode): long enough for a wide job to get the room narrow ones
+/// free, short enough that a job that never fits (or a peer's job sent to stall others) stops blocking.
+pub(crate) const HOLD: Duration = Duration::from_secs(600);
 
 /// The time admission reads (a test sets its own).
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -80,8 +83,8 @@ struct State {
 	/// Load mode: how many jobs are pinned to each CPU, and where the next search for the least pinned begins.
 	pins: Vec<u32>,
 	next_cpu: usize,
-	/// Load mode: jobs waiting for room, by arrival; only the first may take it.
-	queue: VecDeque<u64>,
+	/// Load mode: jobs waiting for room, by arrival, with when each came; see [`HOLD`].
+	queue: VecDeque<(u64, Instant)>,
 }
 
 /// A job admitted by measured room: what it is charged and the CPUs it is pinned to.
@@ -508,13 +511,19 @@ impl Shared {
 
 	/// Load mode: admit a job of `width` CPUs asking `mem_mb` now, deciding, charging it and choosing its CPUs
 	/// under one lock (so a burst cannot slip in between), or say why not. A job on a device of its own (`own`) is
-	/// charged no CPUs: its device's lock is its slot. Any other job takes room only when no job waits before it.
+	/// charged no CPUs: its device's lock is its slot. Any other job takes room only when no job that came less than
+	/// [`HOLD`] ago waits before it.
 	fn admit(&self, width: u32, mem_mb: Option<u64>, own: bool, turn: Option<u64>) -> Result<RoomSlot<'_>, String> {
 		let now = self.now();
 		let mut st = lock(&self.st);
 		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
 		let busy = in_use(&st);
-		let first = st.queue.front().is_none_or(|t| Some(*t) == turn);
+		let ahead = st
+			.queue
+			.iter()
+			.take_while(|(t, _)| Some(*t) != turn)
+			.filter(|(_, at)| now.saturating_duration_since(*at) < HOLD)
+			.count();
 		let ask = {
 			let rm = room_of(&self.load_jobs, &st, &charges, now);
 			if own {
@@ -524,8 +533,8 @@ impl Shared {
 			} else {
 				let ask = rm.ask(width, mem_mb);
 				rm.fits(ask, busy)?;
-				if !first {
-					return Err(format!("no room now: {} jobs wait before it", st.queue.len()));
+				if ahead > 0 {
+					return Err(format!("no room now: {ahead} jobs wait before it"));
 				}
 				ask
 			}
@@ -575,10 +584,11 @@ impl Shared {
 				.map_err(|_| fail("slots closed"));
 		}
 		let turn = (!own).then(|| {
+			let now = self.now();
 			let mut st = lock(&self.st);
 			let t = st.next_ticket;
 			st.next_ticket += 1;
-			st.queue.push_back(t);
+			st.queue.push_back((t, now));
 			Turn(self, t)
 		});
 		loop {
@@ -917,7 +927,7 @@ struct Turn<'a>(&'a Shared, u64);
 
 impl Drop for Turn<'_> {
 	fn drop(&mut self) {
-		lock(&self.0.st).queue.retain(|t| *t != self.1);
+		lock(&self.0.st).queue.retain(|(t, _)| *t != self.1);
 		// The next in line looks at once.
 		self.0.room_free.notify_waiters();
 	}
