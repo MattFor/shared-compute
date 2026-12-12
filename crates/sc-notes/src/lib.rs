@@ -23,8 +23,11 @@ pub const HOOK_BYTES: usize = 4096;
 pub const ANSWER_BYTES: usize = 256 << 10;
 /// Longest project key a note may carry.
 pub const PROJECT_MAX: usize = 512;
-/// A node answers a peer's digest, and sends that peer its own unasked, at most this often.
+/// A node answering a peer's digest sends its own too, unless it sent that peer one within this time.
 pub const DIGEST_EVERY: Duration = Duration::from_secs(60);
+/// Digests a node answers per peer and hour: enough for restarts and reloads, few enough to bound a peer that asks
+/// for the whole store again and again.
+pub const DIGESTS_PER_HOUR: u64 = 10;
 /// Sessions whose last shown note is remembered.
 const MAX_SESSIONS: usize = 1024;
 const DAY_MS: u64 = 24 * 3600 * 1000;

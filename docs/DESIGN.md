@@ -730,10 +730,12 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
 - **New notes and removals** go at once, without custody, to every such peer that is reachable.
 - **Catch-up**: when such a peer becomes reachable (`NodeUp`), and after a config reload, a node sends it a
   `Digest` of every id it holds. The peer answers with what the digest lacks: its live notes the sender does not
-  hold, and its removals the sender does not hold as removals, in bodies of at most 256 KiB. It answers at most one
-  digest per peer a minute. Unless it sent that peer a digest within the last minute, it sends its own too, so one
-  digest syncs both ways. A node passes on notes it holds from other nodes, so notes reach every own machine
-  through any chain of such peers. The caps keep a digest under 20,000 ids, well inside one frame.
+  hold, and its removals the sender does not hold as removals, in bodies of at most 256 KiB. It answers at most 10
+  digests per peer an hour. Unless it sent that peer a digest within the last minute, it sends its own too, so one
+  digest syncs both ways. Once a minute a node also sends its digest to each such peer it has sent none since it
+  started: a peer whose `notes_from` came to name it after it came up. A node passes on notes it holds from other
+  nodes, so notes reach every own machine through any chain of such peers. The caps keep a digest under 20,000
+  ids, well inside one frame.
 - **Authorship is a claim**: notes are not signed by their writer. A note passed on in a catch-up names its writer
   as the sending peer says; that peer is an own machine the person granted `notes`.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one

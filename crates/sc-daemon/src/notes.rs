@@ -38,11 +38,11 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 		Ok(t) => debug!(from = %from, kept = t.kept, removed = t.removed, dropped = t.dropped, "notes taken"),
 		Err(e) => warn!(from = %from, "notes not stored: {e:#}"),
 	}
-	// Answer a digest at most once a minute per peer, and only a peer that takes notes from this node.
+	// Answer only a peer that takes notes from this node, and a bounded number of times.
 	if let Some(d) = &b.digest
 		&& node
 			.quotas
-			.take(from, "notes-digest", sc_notes::DIGEST_EVERY, (1, u64::MAX), 0)
+			.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
 		&& targets(node).iter().any(|t| t == from)
 	{
 		for a in node.notes.answer(d) {
