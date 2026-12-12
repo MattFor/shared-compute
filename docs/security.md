@@ -614,10 +614,13 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   only when the marker is gone and the typed line shows at the bottom of the pane. A dialog (an update offer, a
   trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
   notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
-  A Codex session whose hooks run under Codex's app server takes the one Codex terminal UI of this user that holds
-  a terminal in the foreground in the session's folder, and the pane that UI's own environment names. The server's
-  environment, which names whichever pane first started it, is never used. None or several such UIs: no keys. A
-  session gets no keys once another session of its agent reported the same process later.
+  A Codex hook under Codex's app server searches `codex` processes in its folder. It proceeds only when one matching
+  terminal exists and reads that process's `TMUX` and `TMUX_PANE`. Key checks require the process to hold its terminal
+  in the foreground. Selection uses the process name and folder. Another process of this user can mimic those values,
+  hold the terminal and receive the fixed line. The hook detects the server by checking the second space-separated
+  command-line field for `app-server`. A path with spaces can hide the sub-command. The hook then uses the server's
+  pane. Later key checks refuse keys because the server has no terminal. None or several matching terminal UIs result
+  in no keys. A session gets no keys once another session of its agent reports the same process later.
   Known limits. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets Enter
   when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof` calls of
   the foreground check have no time limit. A hook can fire for a session with no terminal UI of its own in the
