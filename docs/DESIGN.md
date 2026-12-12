@@ -586,7 +586,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   overwrites its environment and whose parent already ended; and anywhere, one that forks again faster than the
   rounds. The mark is inherited: a server the job starts that outlives it (a tmux server, `gpg-agent`, an ssh
   ControlMaster, a build daemon) carries it, and so does what the user later runs under that server, so a cancel of
-  the job kills them too. A command that ends by
+  the job kills them too. A process that copies a mark into its own environment joins that sweep; it cannot make an
+  unrelated, already-running process join it. A command that ends by
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
   used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
   a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
