@@ -724,7 +724,8 @@ takes its introducer's scope. Scopes partition everything a node passes on:
   `introduced_allow` and `introduced_send` (unset: the `[policy]` ones) narrowed to the group's `allow` and `send`;
   introducers outside groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and
   never a config peer's. A name another group's member vouches for stays with that claim until its grace ends
-  (see Trust and policy).
+  (see Trust and policy). A link whose name an introduction moved to another key is closed as `unknown`, so the old
+  holder retries with backoff; only a config peer's changed key closes it as `auth`.
   A node lists group peers only to their own group, so the owner's machines never learn a guest either.
 - Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the

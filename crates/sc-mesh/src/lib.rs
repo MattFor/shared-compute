@@ -779,12 +779,13 @@ impl State {
 		for n in gone {
 			self.nodes.remove(&n);
 		}
-		// A key this node now holds otherwise is refused for good; a node it merely forgot may come back.
+		// A config peer under another key in the config is refused for good. A name an introduction moved to another
+		// key, or one forgotten, may come back to its holder, which retries with backoff.
 		for l in self.links.values() {
 			match self.key_of(&l.peer) {
 				Some(k) if *k == l.key => {}
-				Some(_) => l.queue.close("auth"),
-				None => l.queue.close("unknown"),
+				Some(_) if self.cfg.peer(&l.peer).is_some() => l.queue.close("auth"),
+				_ => l.queue.close("unknown"),
 			}
 		}
 	}

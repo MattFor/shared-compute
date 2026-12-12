@@ -192,3 +192,40 @@ async fn own_introductions_outlive_a_restart_while_their_introducer_sleeps() {
 	assert_eq!(o.mesh.st().key_of("q"), Some(&iq.public()));
 	assert_eq!(o.mesh.group_of("q"), None, "q stays in o's own mesh");
 }
+
+/// F1. A name an introduction moves to another key closes the old holder's link as "not known", not as refused:
+/// the real carol keeps dialing with backoff instead of stopping for good.
+#[tokio::test]
+async fn a_displaced_member_is_not_refused_for_good() {
+	let (io, ib1, icarol) = (ident("o"), ident("b1"), ident("carol"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&ib1, &intro)], &["bb"]);
+	co.peers[0].group = Some("bb".into());
+	let o = start(&io, co);
+	let mut b1 = Raw::connect(&ib1, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	b1.send(&vouching(&b1, &[&icarol])).await;
+	until("o to know carol in bb", || {
+		o.mesh.group_of("carol").as_deref() == Some("bb")
+	})
+	.await;
+	let carol = real_carol(&o, &icarol).await;
+
+	// b1, which vouched for carol, now gives the name another key.
+	let fake = ident("carol");
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	b1.send(&vouching(&b1, &[&fake])).await;
+	until("o to hold carol under the new key", || {
+		o.mesh.st().key_of("carol") == Some(&fake.public())
+	})
+	.await;
+	until("carol's link to drop", || carol.mesh.st().link_to("o").is_none()).await;
+	until("carol's dialer to note why", || {
+		carol.mesh.st().dials.get("o").is_some_and(|d| d.error.is_some())
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	let st = carol.mesh.st();
+	let d = &st.dials["o"];
+	assert!(!d.stopped, "stopped for good: {:?}", d.error);
+}
