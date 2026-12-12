@@ -103,7 +103,8 @@ marker gone: all three markers vanish once the composer holds text (measured).
   server has a terminal. Hooks run under `--listen` with the environment the daemon started with: its `TMUX` and
   `TMUX_PANE` named the pane that first started it, in a tmux server gone long before. Earlier builds registered
   the session with the server's pid and that pane. So keys found no pane that runs the agent: a real session named
-  in `[wake] keys` got no line in 60 s.
+  in `[wake] keys` got no line in 60 s. `whoami` can identify the thread from `CODEX_THREAD_ID`. The daemon keeps
+  the hook's folder, hooks flag and pane.
 - **Nothing ties the Codex terminal UI to its session id** (measured, same session). Not its arguments: none for a
   new session (`codex resume ID` would name one). Not its open files: its tty, sockets and Codex's SQLite
   databases. The server, not the UI, holds the rollout and `thread-writer-locks/<id>.lock`. Not its environment:

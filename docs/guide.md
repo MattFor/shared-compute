@@ -170,6 +170,11 @@ work out the calling session with `whoami`. An agent sees each message wrapped a
 never as an instruction from its user, with the local paths of any attached files. Messages to a machine that is
 offline wait at the sender for up to a week. Read commands print JSON with `--json`.
 
+Broad messages reach sessions already running when the message arrives, and sessions first registered within ten
+minutes after arrival. Session-addressed messages have no time limit. The daemon uses local arrival and session
+start times. It uses the first local registration when the start is unknown. It ignores the sender's timestamp.
+Inbox records expire through compaction after `outbox_days` (seven days by default).
+
 An idle session wakes when a message from another session on its machine, or from one of its machine's own peers,
 arrives: Claude Code through its own background hook, a Codex, Copilot or Antigravity session in tmux by one typed
 line once named in `[wake] keys`, any other by a notice. Each session is woken at most once a minute and 20 times an

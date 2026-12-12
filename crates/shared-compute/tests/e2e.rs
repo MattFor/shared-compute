@@ -2082,10 +2082,10 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 
 /// A Codex session whose hooks run under Codex's app server (HOOKS.md, Wake): `uis` stand-in terminal UIs (copies of
 /// `sh` named `codex`) show the empty prompt in tmux panes in the session's folder, each writing what it reads to its
-/// own file. Then a stand-in `codex app-server` in that folder, in a process group of its own (so it holds no
-/// terminal) and with a stale `TMUX`, runs the stop hook. `None` (skipped) without tmux.
+/// own file. Then a stand-in `codex app-server` in a different folder, in a process group of its own (so it holds no
+/// terminal) and with a stale `TMUX`, runs the stop hook and `whoami`. `None` (skipped) without tmux.
 #[cfg(target_os = "linux")]
-fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, Bg)> {
+fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, PathBuf, Bg)> {
 	use std::os::unix::process::CommandExt;
 	if Command::new("tmux").arg("-V").output().is_err() {
 		eprintln!("skipped: tmux is not installed");
@@ -2143,33 +2143,53 @@ fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, Bg)> {
 			shown.stdout.contains("? for shortcuts")
 		});
 	}
-	// The real server takes its script from its arguments; this `sh` reads it from the file named `app-server`.
+	// The real server takes its script from its arguments; this `sh` reads the file named `app-server`.
 	let input = json!({"session_id": SID, "cwd": work, "hook_event_name": "Stop"}).to_string();
+	let whoami = a.path("whoami.json");
 	let script = format!(
-		"printf %s {} | {} hook codex Stop >/dev/null 2>&1; sleep 600\n",
+		"printf %s {} | {} hook codex Stop >/dev/null 2>&1; {} whoami --json > {}; sleep 600\n",
 		q(&input),
-		q(BIN)
+		q(BIN),
+		q(BIN),
+		q(&whoami.display().to_string()),
 	);
-	std::fs::write(work.join("app-server"), script).unwrap();
+	std::fs::write(a.path("app-server"), script).unwrap();
 	let mut server = a.program(&codex, &["app-server"], false);
 	server
-		.current_dir(&work)
+		.current_dir(&a.home)
+		.env("CODEX_THREAD_ID", SID)
 		.env("TMUX", "/nonexistent/stale-tmux,1,0")
 		.env("TMUX_PANE", "%0")
 		.stdin(Stdio::null())
 		.process_group(0);
 	let server = Bg(server.spawn().unwrap());
 	until("the stop hook to register the session", || a.has_session(SID));
-	Some((m, got, server))
+	Some((m, got, whoami, server))
 }
 
-/// The line reaches the one terminal UI in the session's folder, though the hook runs under the app server.
+/// `whoami` keeps the hook's folder and pane when it runs under Codex's app server.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_message_types_the_line_into_the_terminal_ui_of_an_app_server_session() {
-	let Some((m, got, _server)) = app_server_session(1) else {
+fn whoami_under_app_server_preserves_hook_values_and_pane() {
+	let Some((m, got, whoami, _server)) = app_server_session(1) else {
 		return;
 	};
+	let a = m.node("a");
+	until("whoami to finish", || whoami.exists());
+	let whoami_info: Value = serde_json::from_str(&std::fs::read_to_string(&whoami).unwrap()).unwrap();
+	assert_eq!(whoami_info["id"], SID);
+	assert_eq!(whoami_info["cwd"], a.home.to_string_lossy().as_ref());
+	assert_eq!(whoami_info["hooks"], false);
+	let sessions = a.json(&["sessions"]);
+	let session = sessions
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|s| s["id"] == SID)
+		.expect("hook registered the session");
+	assert_eq!(session["cwd"], a.path("work").to_string_lossy().as_ref());
+	assert_eq!(session["hooks"], true);
+
 	m.node("b").ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
 	until("the line to be typed and submitted", || {
 		std::fs::read_to_string(&got[0]).is_ok_and(|s| !s.is_empty())
@@ -2177,11 +2197,67 @@ fn a_message_types_the_line_into_the_terminal_ui_of_an_app_server_session() {
 	assert_eq!(std::fs::read_to_string(&got[0]).unwrap(), sc_agents::keys::KEYS_LINE);
 }
 
+#[test]
+fn broad_messages_reach_current_sessions_but_not_sessions_started_after_grace() {
+	let m = Mesh::new(|_, _| {});
+	let (a, b) = (m.node("a"), m.node("b"));
+	let started_ms = sc_proto::now_ms();
+	let register = |id: &str, started_ms| {
+		let client = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		client.block_on(async {
+			let mut c = sc_client::Client::connect(&Paths::from_home(&a.home), false, WAIT)
+				.await
+				.unwrap();
+			let request = sc_proto::api::ApiRequest::Register {
+				session: sc_proto::SessionInfo {
+					agent: "codex".into(),
+					id: id.into(),
+					cwd: a.home.to_string_lossy().into_owned(),
+					started_ms: Some(started_ms),
+					hooks: true,
+					..Default::default()
+				},
+				activity: None,
+				pane: None,
+				hint: None,
+				person: false,
+				notes: false,
+			};
+			assert!(matches!(
+				c.request(&request).await.unwrap(),
+				sc_proto::api::ApiResponse::Ok
+			));
+		});
+	};
+	register("alive-session", started_ms);
+	b.ok(&["send", "@a", "broad"]);
+	until("the current session's inbox", || {
+		!a.inbox("codex:alive-session@a").is_empty()
+	});
+
+	register(
+		"late-session",
+		sc_proto::now_ms() + sc_store::BROAD_MESSAGE_GRACE_MS + 10_000,
+	);
+	assert!(
+		a.inbox("codex:late-session@a").is_empty(),
+		"a session starting after the grace period must not see the broad message"
+	);
+	assert_eq!(
+		a.inbox("codex:alive-session@a")[0]["text"],
+		"broad",
+		"a session alive at arrival must see it"
+	);
+}
+
 /// Two terminal UIs in the session's folder: neither is known to be the session's, so nothing is typed.
 #[cfg(target_os = "linux")]
 #[test]
 fn two_terminal_uis_in_the_folder_of_an_app_server_session_get_no_keys() {
-	let Some((m, got, _server)) = app_server_session(2) else {
+	let Some((m, got, _, _server)) = app_server_session(2) else {
 		return;
 	};
 	let a = m.node("a");

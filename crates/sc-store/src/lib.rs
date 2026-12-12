@@ -24,6 +24,8 @@ pub const SEEN_KEEP_MS: u64 = MAX_AGE_MS + 24 * 3600 * 1000;
 pub const SEEN_PER_ORIGIN: usize = 200_000;
 /// Job records kept by `compact`, newest first.
 pub const JOBS_KEEP: usize = 1000;
+/// A broad message also reaches a session first registered within ten minutes of arrival.
+pub const BROAD_MESSAGE_GRACE_MS: u64 = 10 * 60 * 1000;
 const DAY_MS: u64 = 24 * 3600 * 1000;
 
 /// A message kept for local sessions.
@@ -381,6 +383,15 @@ impl Store {
 			.inbox
 			.iter()
 			.filter(|r| r.target.matches(session))
+			.filter(|r| {
+				include_read
+					|| r.target.session.is_some()
+					|| session.agent.is_empty()
+					|| session.id.is_empty()
+					|| session
+						.started_ms
+						.is_some_and(|started| started <= r.arrived_ms.saturating_add(BROAD_MESSAGE_GRACE_MS))
+			})
 			.filter_map(|r| {
 				let read = r.read_by.contains(&addr);
 				(include_read || !read).then(|| InboxItem { read, ..r.item.clone() })
@@ -855,6 +866,7 @@ mod tests {
 			node: "a".into(),
 			agent: "claude".into(),
 			id: "1234abcd".into(),
+			started_ms: Some(now_ms()),
 			..Default::default()
 		};
 		let other = SessionInfo {
@@ -898,6 +910,77 @@ mod tests {
 		assert_eq!(got.len(), 2);
 		assert!(got.iter().all(|i| i.read));
 		assert_eq!(got[0].text, "for claude", "oldest first");
+	}
+
+	#[test]
+	fn broad_messages_only_reach_sessions_started_by_the_grace_deadline() {
+		let (_d, _, s) = store();
+		let arrived_ms = 1_000;
+		let all = ChatTarget::default();
+		let broad = item("broad");
+		let directed = item("directed");
+		s.inbox_add(InboxRecord {
+			item: broad.clone(),
+			target: all,
+			read_by: vec![],
+			arrived_ms,
+			group: None,
+		})
+		.unwrap();
+		s.inbox_add(InboxRecord {
+			item: directed.clone(),
+			target: ChatTarget {
+				session: Some("late-session".into()),
+				..Default::default()
+			},
+			read_by: vec![],
+			arrived_ms,
+			group: None,
+		})
+		.unwrap();
+
+		let session = |id: &str, started_ms| SessionInfo {
+			node: "a".into(),
+			agent: "claude".into(),
+			id: id.into(),
+			started_ms: Some(started_ms),
+			last_seen_ms: arrived_ms + BROAD_MESSAGE_GRACE_MS + 1,
+			..Default::default()
+		};
+		let alive = session("alive", arrived_ms - 1);
+		let within_grace = session("within-grace", arrived_ms + BROAD_MESSAGE_GRACE_MS);
+		let late = session("late-session", arrived_ms + BROAD_MESSAGE_GRACE_MS + 1);
+
+		assert_eq!(s.inbox_for(&alive, false).len(), 1);
+		assert_eq!(s.inbox_for(&within_grace, false).len(), 1);
+		assert_eq!(
+			s.inbox_for(
+				&SessionInfo {
+					node: "a".into(),
+					..Default::default()
+				},
+				false
+			)
+			.len(),
+			1,
+			"the node-level inbox is not a later session"
+		);
+		assert_eq!(
+			s.inbox_for(&late, false)
+				.iter()
+				.map(|m| m.text.as_str())
+				.collect::<Vec<_>>(),
+			["directed"],
+			"session-addressed messages are not time-limited"
+		);
+		assert_eq!(
+			s.inbox_for(&late, true)
+				.iter()
+				.map(|m| m.text.as_str())
+				.collect::<Vec<_>>(),
+			["broad", "directed"],
+			"listing read messages may include an old broad message"
+		);
 	}
 
 	#[test]
