@@ -167,15 +167,19 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 	// Another agent may run these hooks without running them in the background: then every stop would wait here. So
 	// only a real process of this agent, whose own session record names this session, is waited for.
 	let pid = sc_agents::agent_pid(a.as_ref())?;
-	let home = sc_config::home_dir().ok()?;
-	(a.session_of(pid, Path::new(&session.cwd), &home)?.id == session.id).then_some(())?;
 	// A headless Claude Code would wait for the waiter before its turn and before it exits.
-	(a.name() == "claude" && sc_agents::claude_interactive(pid, &home)).then_some(())?;
-	(session.pid, session.hooks) = (Some(pid), true);
-	if activity == Activity::Started {
-		// The start hook marks read what it shows first.
-		std::thread::sleep(Duration::from_secs(2));
+	(a.name() == "claude" && !sc_agents::claude_headless(pid)).then_some(())?;
+	let home = sc_config::home_dir().ok()?;
+	// At start Claude Code may still be writing its session record (measured), so a start waiter reads it for up
+	// to 2 s, the time the start hook needs to mark read what it showed first.
+	let start = Instant::now();
+	let delay = Duration::from_secs(if activity == Activity::Started { 2 } else { 0 });
+	while !sc_agents::claude_interactive(pid, &home, &session.id) {
+		(start.elapsed() < delay).then_some(())?;
+		std::thread::sleep(Duration::from_millis(100));
 	}
+	std::thread::sleep(delay.saturating_sub(start.elapsed()));
+	(session.pid, session.hooks) = (Some(pid), true);
 	let rt = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()

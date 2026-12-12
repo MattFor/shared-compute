@@ -60,7 +60,11 @@ looked for in the last two non-empty lines of the pane.
   session. `/exit` ended both waiters at once.
 - **Headless Claude Code waits for its background hooks** (measured, 2.1.346). `claude -p` with the waiter hooks
   did not start its turn until the `SessionStart` waiter ended, and did not exit until the `Stop` waiter ended.
-  Its session record has `"entrypoint": "sdk-cli"` (`cli` for the terminal UI), so the waiter ends at once there.
+  Its session record has `"entrypoint": "sdk-cli"` (`cli` for the terminal UI), so the waiter ends at once there:
+  with that check, the same run took 2 to 5 s. At start the record may not yet name the session when the
+  `SessionStart` hooks run (measured: checks at once failed in two of three starts), so a start waiter reads it
+  again for up to its 2 s start delay. With that, two fresh starts kept their start waiter, and a message woke the
+  session 56 ms after `send`.
 - **The waiter needs a real Claude Code above it.** On this machine `cursor-agent` and `agent` start "Grok Build
   2.0.15", which ran Claude Code's hooks from Claude's settings file and registered as a `claude` session with no
   pid (measured by the orchestrator). An agent that runs Claude's hooks without knowing `asyncRewake` would wait

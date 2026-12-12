@@ -642,7 +642,9 @@ fn a_waiter_not_under_its_own_claude_code_ends_at_once() {
 			note: None,
 		}]
 	});
-	for event in ["Stop", "SessionStart"] {
+	// With no Claude Code above, both end at once. Under one with another session, a start waiter reads that
+	// session's record for its 2 s start delay (Claude Code may still be writing the record of its own).
+	for (event, within) in [("Stop", 1500), ("SessionStart", 3000)] {
 		let t = std::time::Instant::now();
 		let o = sc(
 			f.path(),
@@ -656,7 +658,7 @@ fn a_waiter_not_under_its_own_claude_code_ends_at_once() {
 			"{event}"
 		);
 		assert!(
-			t.elapsed() < std::time::Duration::from_millis(1500),
+			t.elapsed() < std::time::Duration::from_millis(within),
 			"{event}: {:?}",
 			t.elapsed()
 		);

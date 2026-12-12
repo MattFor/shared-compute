@@ -526,13 +526,14 @@ fn only_a_terminal_claude_code_session_waits_for_a_wake() {
 		let v = serde_json::json!({"pid": me, "sessionId": "s", "entrypoint": entrypoint});
 		std::fs::write(sessions.join(format!("{me}.json")), v.to_string()).unwrap();
 	};
-	assert!(!claude_interactive(me, home.path()), "no record");
+	assert!(!claude_interactive(me, home.path(), "s"), "no record");
 	record("cli");
-	assert!(claude_interactive(me, home.path()));
+	assert!(claude_interactive(me, home.path(), "s"));
+	assert!(!claude_interactive(me, home.path(), "t"), "another session");
 	record("sdk-cli");
-	assert!(!claude_interactive(me, home.path()), "claude -p");
+	assert!(!claude_interactive(me, home.path(), "s"), "claude -p");
 	record("sdk-ts");
-	assert!(!claude_interactive(me, home.path()), "the SDK");
+	assert!(!claude_interactive(me, home.path(), "s"), "the SDK");
 }
 
 #[test]
