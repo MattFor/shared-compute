@@ -330,7 +330,6 @@ async fn an_old_node_info_counts_once_its_own_beat_names_it() {
 	})
 	.await;
 	// Asked again for the same node within WANT_EVERY_MS: no second request.
-	tokio::time::sleep(BEAT_GAP).await;
 	r.frame(&beat(9)).await;
 	let fs = frames(&mut r, 800).await;
 	assert_eq!(a.mesh.st().nodes["r"].hb.as_ref().map(|h| h.seq), Some(9));
@@ -341,7 +340,7 @@ async fn an_old_node_info_counts_once_its_own_beat_names_it() {
 }
 
 #[tokio::test]
-async fn a_beat_flood_is_taken_twice_a_second_at_most() {
+async fn a_beat_flood_is_taken_twice_a_second_after_a_burst() {
 	let (ia, ir) = (ident("a"), ident("r"));
 	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
 	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
@@ -364,10 +363,7 @@ async fn a_beat_flood_is_taken_twice_a_second_at_most() {
 	until("a takes the first", || node(&a, "r").is_some_and(|n| n.load.cpus > 0)).await;
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	let cpus = node(&a, "r").unwrap().load.cpus;
-	assert!(
-		cpus < 10,
-		"beats past the first in half a second are dropped: took {cpus}"
-	);
+	assert!(cpus < 10, "beats past a burst of four are dropped: took {cpus}");
 }
 
 #[tokio::test]
@@ -466,4 +462,27 @@ async fn a_far_node_hears_a_heartbeat_slowly_but_a_presence_change_at_once() {
 	// Nobody active at a any more: c hears it at a's next tick.
 	a.hb.send_replace(active(10_000_000));
 	until("c sees a idle", || idle_of(&c) == Some(10_000_000)).await;
+}
+
+#[tokio::test]
+async fn new_slots_reach_a_neighbour_at_once() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, quick(&ia, vec![peer(&ib, &[Permission::Message])], 60, 300));
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &[Permission::Message])], 60, 300));
+	link(&a, &b);
+	until("ready", || a.ready("b")).await;
+	let room = |a: &T| node(a, "b").map(|n| n.slots.room);
+	let hb = |room| Heartbeat {
+		slots: sc_proto::Slots {
+			max: 8,
+			auto: true,
+			room,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	b.hb.send_replace(hb(3));
+	until("a hears room 3 long before the next interval", || room(&a) == Some(3)).await;
+	b.hb.send_replace(hb(0));
+	until("and room 0", || room(&a) == Some(0)).await;
 }

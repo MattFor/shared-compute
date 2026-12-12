@@ -51,8 +51,10 @@ const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const FAR_BEAT: Duration = Duration::from_secs(300);
 /// A node whose newer `NodeInfo` this node lacks is asked for at most this often.
 const WANT_EVERY_MS: u64 = 30_000;
-/// A beat sooner than this after the last one taken from the same link is dropped.
-const BEAT_GAP: Duration = Duration::from_millis(500);
+/// Beats taken from one link: two a second, in bursts of up to four; more are dropped, so a flood costs no more
+/// than gossip.
+const BEATS_PER_S: f64 = 2.0;
+const BEAT_BURST: f64 = 4.0;
 /// Most `NodeInfo` bytes one link's peer gets per minute in answer to its requests.
 const WANT_BYTES: usize = 256 << 10;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
@@ -2473,8 +2475,8 @@ impl Mesh {
 		let mut shutdown = self.inner.shutdown.subscribe();
 		// NodeInfo bytes this link's peer got on request in the current minute.
 		let mut answered = (tokio::time::Instant::now(), 0);
-		// When the peer's last beat was taken: one in each half second at most, so beats cost no more than gossip.
-		let mut beat_at: Option<tokio::time::Instant> = None;
+		// Beats this link's peer may still send now, and when that was counted: see `BEATS_PER_S`.
+		let mut beats = (BEAT_BURST, tokio::time::Instant::now());
 		let end = loop {
 			let f = tokio::select! {
 				f = link::read_sized(&mut reader, &noise, &mut received) => f,
@@ -2491,8 +2493,10 @@ impl Mesh {
 				}
 				Ok(Some((Frame::Beat(b), size))) => {
 					stats.note_received(Tally::Beat, size);
-					if beat_at.is_none_or(|t| t.elapsed() >= BEAT_GAP) {
-						beat_at = Some(tokio::time::Instant::now());
+					let refill = beats.1.elapsed().as_secs_f64() * BEATS_PER_S;
+					beats = ((beats.0 + refill).min(BEAT_BURST), tokio::time::Instant::now());
+					if beats.0 >= 1.0 {
+						beats.0 -= 1.0;
 						let events = self.on_beat(id, b);
 						self.emit(events).await;
 					}
@@ -3010,9 +3014,21 @@ impl Mesh {
 		let mut next_hb = tokio::time::Instant::now() + gossip(&self);
 		let mut next_info = tokio::time::Instant::now() + INFO_EVERY;
 		self.broadcast_info(&BTreeSet::new()).await;
+		// New slots (a load-mode node's room) start a heartbeat round at once and put the next one an interval later.
+		let mut hb_rx = self.inner.heartbeat.clone();
+		let (mut hb_alive, mut slots) = (true, hb_rx.borrow().slots.clone());
 		loop {
 			let force = tokio::select! {
 				_ = stopped(&mut shutdown) => return,
+				r = hb_rx.changed(), if hb_alive => {
+					hb_alive = r.is_ok();
+					let now = hb_rx.borrow_and_update().slots.clone();
+					if now != slots {
+						slots = now;
+						next_hb = tokio::time::Instant::now();
+					}
+					continue;
+				}
 				r = local.changed(), if local_alive => {
 					local_alive = r.is_ok();
 					BTreeSet::new()
@@ -3048,6 +3064,11 @@ impl Mesh {
 	/// `seq`, a new time), and send it to that scope's links.
 	async fn broadcast_info(&self, force: &BTreeSet<Option<String>>) {
 		let mut info = self.inner.local.borrow().clone();
+		// The heartbeat's load and slots are newer than the daemon's last NodeInfo: a NodeInfo never undoes a beat.
+		let hb = self.inner.heartbeat.borrow().clone();
+		if hb != Heartbeat::default() {
+			(info.load, info.slots) = (hb.load, hb.slots);
+		}
 		(info.name, info.key, info.proto) = (self.me().into(), self.inner.key.as_bytes().to_vec(), PROTO);
 		info.prekeys = self.inner.prekeys.lock().unwrap_or_else(|e| e.into_inner()).published();
 		info.migration = self.inner.identity.migration();

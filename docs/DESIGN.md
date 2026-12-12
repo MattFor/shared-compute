@@ -575,6 +575,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 
   A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
   waiting keeps the mode it began in, and the new mode's ceiling does not count it.
+
+  A load-mode node that fills up or gets room again sends a heartbeat at once instead of at the next interval: at
+  most two at once, then one per `mesh.gossip_s`, so its beats at most double. New `slots` in a heartbeat start a
+  heartbeat round in the mesh at once and put the next round an interval later. A direct neighbour thus sees the
+  room within about one reading (2 s), and its `where` line changes. `NodeInfo` carries the load and slots of the
+  newest heartbeat, so a `NodeInfo` never undoes a beat.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no

@@ -2659,3 +2659,82 @@ fn wakes_in_a_row_end_until_a_person_prompts() {
 		"{code} {err}"
 	);
 }
+
+/// A load-mode node's room reaches a direct neighbour over the link beat as soon as it changes, not at the next
+/// heartbeat (here a minute away), and changes the neighbour's `where` line. The load comes from a test file.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
+	let root = scratch();
+	let (a, b) = (
+		Node {
+			name: "a",
+			home: root.path().join("a"),
+		},
+		Node {
+			name: "b",
+			home: root.path().join("b"),
+		},
+	);
+	let mut keys = BTreeMap::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		(c.mesh.gossip_s, c.mesh.offline_s) = (60, 300);
+		if n.name == "b" {
+			(c.jobs.admit, c.jobs.max_jobs, c.jobs.cpus_per_job) = (sc_config::Admit::Load, None, 1);
+		}
+		c.save(&p).unwrap();
+		let line = n.ok(&["join-line"]).stdout;
+		keys.insert(n.name, line.split_whitespace().nth(4).unwrap().to_string());
+	}
+	let link = link_command(&b);
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&keys["b"],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link,
+	]);
+	b.ok(&["peer", "add", "a", &keys["a"], "--allow", "message,jobs"]);
+	let _stops = (Stops(&a), Stops(&b));
+	let load = b.path("load");
+	let full = "cpus=4 busy=4 load1=4 mem_total_mb=64000 mem_avail_mb=60000";
+	std::fs::write(&load, full).unwrap();
+	for n in [&b, &a] {
+		let mut d = n.command(&["daemon", "--detach"], false);
+		d.env(sc_caps::TEST_LOAD_ENV, &load);
+		let o = finish(d, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	}
+	let notes = || -> String {
+		let v = a.json(&["where", "os"]);
+		let c = v.as_array().unwrap().iter().find(|c| c["node"] == "b").cloned();
+		c.map(|c| c["notes"].to_string()).unwrap_or_default()
+	};
+	until("a to see b full", || notes().contains("full now"));
+	std::fs::write(&load, full.replace("busy=4 load1=4", "busy=0 load1=0")).unwrap();
+	let t = Instant::now();
+	until("a to see room on b", || notes().contains("room for 3 more jobs"));
+	assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+	let v = a.json(&["status"]);
+	let l = v["links"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|l| l["peer"] == "b")
+		.unwrap();
+	assert!(l["received"]["beat"]["frames"].as_u64() > Some(1), "{l}");
+	assert!(
+		l["received"]["heartbeat"].is_null(),
+		"beats, not signed heartbeats: {l}"
+	);
+}

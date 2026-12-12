@@ -1589,19 +1589,11 @@ async fn heartbeats_merge_load_links_and_presence() {
 		..Default::default()
 	});
 	link(&a, &b);
-	// The NodeInfo the new link makes b send carries no load here (the daemon's does): the next beat brings it.
-	let cpus = |a: &T| {
-		a.mesh
-			.nodes()
-			.iter()
-			.any(|n| n.info.name == "b" && n.info.load.cpus == 8)
-	};
 	until("a has b's heartbeat", || {
 		a.mesh
 			.presence()
 			.iter()
 			.any(|(n, p, on)| n == "b" && *p == presence && *on)
-			&& cpus(&a)
 	})
 	.await;
 	let nb = a.mesh.nodes().into_iter().find(|n| n.info.name == "b").unwrap();

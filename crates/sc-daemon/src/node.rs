@@ -416,6 +416,8 @@ impl Node {
 	/// notices use).
 	pub async fn meter_loop(self: Arc<Self>) {
 		let mut meter = sc_caps::Meter::new();
+		// Heartbeats this loop may still send at once, refilled one per `gossip_s`: see below.
+		let mut kicks = (2.0_f64, Instant::now());
 		loop {
 			let Ok((m, back)) = tokio::task::spawn_blocking(move || {
 				let r = meter.read();
@@ -436,6 +438,15 @@ impl Node {
 				mem_avail_mb: m.mem_avail_mb,
 				in_use,
 			});
+			// A load-mode node that fills up or gets room again tells its links at once (the mesh beats new slots),
+			// not at the next heartbeat; with the bucket, beats at most double whatever the readings do.
+			let full = |s: &Slots| s.auto && (s.room == 0 || s.busy >= s.max);
+			let g = self.cfg().mesh.gossip_s.max(1) as f64;
+			kicks = ((kicks.0 + kicks.1.elapsed().as_secs_f64() / g).min(2.0), Instant::now());
+			if full(&self.executor.slots()) != full(&self.heartbeat.borrow().slots) && kicks.0 >= 1.0 {
+				kicks.0 -= 1.0;
+				self.beat().await;
+			}
 			tokio::time::sleep(METER_EVERY).await;
 		}
 	}

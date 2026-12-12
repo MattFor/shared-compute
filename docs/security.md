@@ -233,12 +233,12 @@ bounded too: one group member introduces at most the first 32 names it lists, al
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
 
-A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most one beat from a link in
-each half second, and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is answered with at most
-256 KiB of `NodeInfo` per link and minute, only with the signed envelope it already holds of a node in the asker's
-scope, never the asker's own, and with silence otherwise; past the budget, a request costs no encoding. This node
-asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and keeps at most one
-held-aside `NodeInfo` for each node.
+A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most two beats a second from
+a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is
+answered with at most 256 KiB of `NodeInfo` per link and minute, only with the signed envelope it already holds of
+a node in the asker's scope, never the asker's own, and with silence otherwise; past the budget, a request costs no
+encoding. This node asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and
+keeps at most one held-aside `NodeInfo` for each node.
 
 In load mode a job that names a runner or a GPU of this node skips the CPU room: a peer allowed `jobs` can use that
 to start a CPU-heavy job on a full node. It gets one such job per device at a time, within `jobs.max_jobs`,
