@@ -88,6 +88,11 @@ finds its live sessions from the agents' processes and session files, and hooks 
 Send targets: `AGENT:ID@NODE` (one session), `AGENT@NODE` (every session of that agent there), `@NODE` (every session
 on a node), `AGENT` (every session of that agent anywhere), `all`.
 
+Broad messages reach sessions alive at arrival, and sessions first registered within ten minutes after arrival.
+The daemon uses local arrival and session start times. It uses the first local registration when the start is
+unknown. It ignores the sender's timestamp. A session-specific target has no time limit. Inbox records follow
+`outbox_days` (seven days by default); read-inclusive store lookups may show older broad messages.
+
 ## Supported agents
 
 | agent              | name in addresses | CLI | MCP | hooks                                                         |

@@ -336,17 +336,29 @@ pub(crate) fn report(node: &Node, s: &SessionInfo, activity: Option<Activity>, p
 	}
 }
 
+pub(crate) fn ensure_started_ms(session: &mut SessionInfo, previous: Option<&SessionInfo>) {
+	if session.started_ms.is_none() {
+		session.started_ms = previous.and_then(|s| s.started_ms).or(Some(sc_proto::now_ms()));
+	}
+}
+
 /// A waiter found its hook in the foreground and ended at the session's stop event (`at_ms`): the session is idle
 /// with no waiter, so it gets notices. Said in the log (not again while the same session repeats it) and in `status`.
 pub(crate) fn foreground(node: &Node, s: &SessionInfo, at_ms: u64) {
-	if !runs_agent(&s.agent, s.pid) || node.register(s.clone()).is_err() {
+	let mut session = s.clone();
+	let existing = node
+		.sessions()
+		.into_iter()
+		.find(|x| x.agent == session.agent && x.id == session.id);
+	ensure_started_ms(&mut session, existing.as_ref());
+	if !runs_agent(&session.agent, session.pid) || node.register(session.clone()).is_err() {
 		return;
 	}
-	let key = (s.agent.clone(), s.id.clone());
+	let key = (session.agent.clone(), session.id.clone());
 	let r = Report {
 		activity: Activity::Stopped,
 		at_ms,
-		pid: s.pid,
+		pid: session.pid,
 		pane: None,
 		person: false,
 		waiter: true,
@@ -413,7 +425,7 @@ fn last_note(cfg: &WakeConfig) -> String {
 /// hook event fired (wall clock).
 pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 	node: &Arc<Node>,
-	session: SessionInfo,
+	mut session: SessionInfo,
 	activity: Activity,
 	pane: Option<Pane>,
 	wait_s: u64,
@@ -434,6 +446,11 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 		return ApiResponse::End;
 	}
 	let key = (session.agent.clone(), session.id.clone());
+	let existing = node
+		.sessions()
+		.into_iter()
+		.find(|x| x.agent == session.agent && x.id == session.id);
+	ensure_started_ms(&mut session, existing.as_ref());
 	if !lock(&node.wake).room_for_waiter(&key) || node.register(session.clone()).is_err() {
 		return ApiResponse::End;
 	}

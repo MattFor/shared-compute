@@ -144,27 +144,45 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::Push { node: to, paths } => return push(node, to, paths, w).await,
 		ApiRequest::Inbox { session, ack, wait_s } => return inbox(node, session, ack, wait_s, r, w).await,
 		ApiRequest::Register {
-			session,
+			mut session,
 			activity,
 			pane,
 			hint,
 			person,
 			notes,
-		} => match node.register(session.clone()) {
-			Ok(()) => {
-				crate::wake::report(node, &session, activity, pane, person);
-				let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
-				match hint {
-					_ if notes => ApiResponse::Registered {
-						notes: crate::notes::for_session(node, &session),
-						hint,
-					},
-					Some(line) => ApiResponse::Hint { line },
-					None => ApiResponse::Ok,
+		} => {
+			let existing = node
+				.sessions()
+				.into_iter()
+				.find(|s| s.agent == session.agent && s.id == session.id);
+			if activity.is_none()
+				&& let Some(previous) = existing.as_ref().filter(|s| s.hooks)
+			{
+				if !previous.cwd.is_empty() {
+					session.cwd = previous.cwd.clone();
 				}
+				session.hooks = true;
+				session.pid = previous.pid.or(session.pid);
+				session.started_ms = previous.started_ms.or(session.started_ms);
+				session.name = previous.name.clone().or(session.name);
 			}
-			Err(e) => error(e),
-		},
+			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
+			match node.register(session.clone()) {
+				Ok(()) => {
+					crate::wake::report(node, &session, activity, pane, person);
+					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
+					match hint {
+						_ if notes => ApiResponse::Registered {
+							notes: crate::notes::for_session(node, &session),
+							hint,
+						},
+						Some(line) => ApiResponse::Hint { line },
+						None => ApiResponse::Ok,
+					}
+				}
+				Err(e) => error(e),
+			}
+		}
 		ApiRequest::Waiter {
 			session,
 			activity,
