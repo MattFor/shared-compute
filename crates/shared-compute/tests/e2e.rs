@@ -1638,8 +1638,8 @@ fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
 		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
 		assert_eq!(state(&id), Some(json!("cancelled")), "recorded");
 	});
-	// Let the blocked build end, so the daemon can stop.
-	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+	// Let the blocked build end, so the daemon can stop (a thread: with no reader the open never returns).
+	std::thread::spawn(move || std::fs::OpenOptions::new().write(true).open(fifo));
 }
 
 /// Stopping a daemon cancels its jobs: `daemon --stop` names them first (the deploy of 2026-12-05 cancelled jobs

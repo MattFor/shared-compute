@@ -1301,14 +1301,16 @@ async fn wakes_an_offline_node() {
 	assert_eq!(output(&evs, Stream::Stdout), "woke\n");
 }
 
-/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion.
+/// Opens a FIFO for writing when dropped, so a read blocked on it ends even after a failed assertion. A thread of
+/// its own: with no reader the open never returns.
 #[cfg(unix)]
 struct Unblock(PathBuf);
 
 #[cfg(unix)]
 impl Drop for Unblock {
 	fn drop(&mut self) {
-		let _ = fs::OpenOptions::new().write(true).open(&self.0);
+		let p = self.0.clone();
+		std::thread::spawn(move || fs::OpenOptions::new().write(true).open(p));
 	}
 }
 
