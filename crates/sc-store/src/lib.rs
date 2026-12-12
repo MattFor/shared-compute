@@ -1,4 +1,4 @@
-//! Durable queues on disk: inbox, outbox (origin custody), seen envelope ids, job records.
+//! Durable queues on disk: inbox, outbox (origin custody), seen envelope ids, job records, mesh notes.
 //!
 //! Append-only JSON-lines files under the state folder, rewritten by `compact`. Every method takes `&self` and is
 //! safe to call from many tasks (one internal lock). A crash loses at most the line being written.
@@ -67,6 +67,26 @@ pub struct OutboxRecord {
 	/// The SHA3-256 of the destination's key in hex, when a key held the name then: sealed only to that key.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub key_fp: Option<String>,
+}
+
+/// A mesh note as kept here, or the removal of one (DESIGN.md, Notes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoteRecord {
+	/// The note; a removal keeps only its id.
+	pub note: sc_proto::Note,
+	/// When it was removed; `None` while it is live.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub gone_ms: Option<u64>,
+	/// Arrival number here, set by [`Store::note_put`]: each put gets a higher one.
+	#[serde(default)]
+	pub seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NoteLine {
+	Put(NoteRecord),
+	Forget(MsgId),
 }
 
 /// A job as recorded on either side.
@@ -154,6 +174,7 @@ struct Files {
 	inbox: File,
 	outbox: File,
 	jobs: File,
+	notes: File,
 }
 
 /// `seen.jsonl` is fsynced after this many new lines, or on the next line or [`Store::sync`] a second after the last
@@ -170,6 +191,10 @@ struct Inner {
 	outbox: HashMap<MsgId, OutboxRecord>,
 	/// First-put order.
 	jobs: Vec<JobRecord>,
+	/// Notes and removals by id.
+	notes: HashMap<MsgId, NoteRecord>,
+	/// The highest `NoteRecord::seq` given out.
+	note_seq: u64,
 	files: Files,
 }
 
@@ -234,6 +259,18 @@ impl Store {
 		for r in read_lines::<JobRecord>(&paths.jobs())? {
 			upsert_job(&mut jobs, r);
 		}
+		let mut notes = HashMap::new();
+		for l in read_lines::<NoteLine>(&paths.notes())? {
+			match l {
+				NoteLine::Put(r) => {
+					notes.insert(r.note.id, r);
+				}
+				NoteLine::Forget(id) => {
+					notes.remove(&id);
+				}
+			}
+		}
+		let note_seq = notes.values().map(|r: &NoteRecord| r.seq).max().unwrap_or(0);
 		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
 		let files = Files {
 			seen: rewrite(&paths.seen(), seen.lines())?,
@@ -242,6 +279,7 @@ impl Store {
 			inbox: rewrite(&paths.inbox(), inbox.iter())?,
 			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
 			jobs: rewrite(&paths.jobs(), jobs.iter())?,
+			notes: rewrite(&paths.notes(), notes.values().map(|r| NoteLine::Put(r.clone())))?,
 		};
 		Ok(Self {
 			inner: Mutex::new(Inner {
@@ -250,6 +288,8 @@ impl Store {
 				inbox,
 				outbox,
 				jobs,
+				notes,
+				note_seq,
 				files,
 			}),
 			paths: paths.clone(),
@@ -430,8 +470,36 @@ impl Store {
 		idx.into_iter().take(n).map(|i| g.jobs[i].clone()).collect()
 	}
 
+	/// Read the notes table under the store's lock.
+	pub fn notes_read<T>(&self, f: impl FnOnce(&HashMap<MsgId, NoteRecord>) -> T) -> T {
+		f(&self.lock().notes)
+	}
+
+	/// Add or replace a note or removal by its id, with the next arrival number; returns that number.
+	pub fn note_put(&self, mut rec: NoteRecord) -> Result<u64> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		rec.seq = inner.note_seq + 1;
+		append(&mut inner.files.notes, &NoteLine::Put(rec.clone()))?;
+		inner.note_seq = rec.seq;
+		inner.notes.insert(rec.note.id, rec);
+		Ok(inner.note_seq)
+	}
+
+	/// Forget notes and removals entirely (no removal is kept).
+	pub fn notes_forget(&self, ids: &[MsgId]) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		for id in ids {
+			if inner.notes.remove(id).is_some() {
+				append(&mut inner.files.notes, &NoteLine::Forget(*id))?;
+			}
+		}
+		Ok(())
+	}
+
 	/// Rewrite the files without expired or superseded lines: outbox records and inbox messages older than
-	/// `outbox_days`, seen ids older than 8 days, job records beyond the newest [`JOBS_KEEP`].
+	/// `outbox_days`, seen ids older than 8 days, job records beyond the newest [`JOBS_KEEP`], forgotten notes.
 	pub fn compact(&self, outbox_days: u64) -> Result<()> {
 		let now = now_ms();
 		let cutoff = now.saturating_sub(outbox_days.saturating_mul(DAY_MS));
@@ -460,6 +528,7 @@ impl Store {
 		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
 		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
 		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
+		inner.files.notes = rewrite(&p.notes(), inner.notes.values().map(|r| NoteLine::Put(r.clone())))?;
 		Ok(())
 	}
 }
@@ -730,6 +799,38 @@ mod tests {
 		assert_eq!(got.len(), 2);
 		assert!(got.iter().all(|i| i.read));
 		assert_eq!(got[0].text, "for claude", "oldest first");
+	}
+
+	#[test]
+	fn notes_survive_a_restart_with_their_arrival_numbers() {
+		let (_d, p, s) = store();
+		let rec = |b: u8| NoteRecord {
+			note: sc_proto::Note {
+				id: MsgId([b; 16]),
+				project: "p".into(),
+				text: "t".into(),
+				node: "a".into(),
+				session: None,
+				ts_ms: 1,
+			},
+			gone_ms: None,
+			seq: 0,
+		};
+		assert_eq!(s.note_put(rec(1)).unwrap(), 1);
+		assert_eq!(s.note_put(rec(2)).unwrap(), 2);
+		s.notes_forget(&[MsgId([1; 16])]).unwrap();
+		s.note_put(NoteRecord {
+			gone_ms: Some(9),
+			..rec(2)
+		})
+		.unwrap();
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		let held = s.notes_read(|m| m.values().map(|r| (r.note.id, r.gone_ms, r.seq)).collect::<Vec<_>>());
+		assert_eq!(held, [(MsgId([2; 16]), Some(9), 3)]);
+		assert_eq!(s.note_put(rec(4)).unwrap(), 4, "numbers go on rising after a restart");
+		s.compact(7).unwrap();
+		assert_eq!(s.notes_read(|m| m.len()), 2);
 	}
 
 	#[test]

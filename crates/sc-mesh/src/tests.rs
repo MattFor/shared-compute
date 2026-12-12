@@ -1098,6 +1098,7 @@ async fn introduced_members_get_their_groups_introduced_rights() {
 	let info = NodeInfo {
 		accepts_jobs_from: vec!["*".into()],
 		stash_from: vec!["*".into()],
+		notes_from: vec!["a".into()],
 		..Default::default()
 	};
 	for (scope, jobs, store) in [
@@ -1111,6 +1112,11 @@ async fn introduced_members_get_their_groups_introduced_rights() {
 			(v.accepts_jobs_from == ["*"], v.stash_from == ["*"]),
 			(jobs, store),
 			"{scope:?}"
+		);
+		assert_eq!(
+			v.notes_from.is_empty(),
+			scope.is_some(),
+			"a group never learns who takes notes"
 		);
 	}
 }

@@ -50,6 +50,7 @@ pub(crate) struct Node {
 	pub executor: Executor,
 	pub origin: Origin,
 	pub stash: Arc<Stash>,
+	pub notes: sc_notes::Notes,
 	pub tunnels: Tunnels,
 	/// Locked only on blocking threads: `presence()` may run a command for up to a second.
 	pub prober: Arc<Mutex<Prober>>,
@@ -523,7 +524,7 @@ impl Node {
 		match ev {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
-			MeshEvent::NodeUp(_) => {}
+			MeshEvent::NodeUp(n) => crate::notes::sync(self, &n, true),
 			MeshEvent::KeyPinned(n) => {
 				if let Err(e) = self.reload() {
 					warn!(peer = %n, "config reload after pinning its v2 key failed: {e:#}");
@@ -618,6 +619,7 @@ impl Node {
 				Ok(b) => notice::show(self, &from, b),
 				Err(e) => debug!(from = %from, "unreadable notice: {e}"),
 			},
+			kind::NOTES => crate::notes::deliver(self, &from, &body),
 			// A touch steers where notices go: only from a node this one sends notices to.
 			kind::PRESENCE_TOUCH if self.mesh.may_send(&from, Grant::Notify) => {
 				if let Ok(t) = from_cbor::<PresenceTouch>(&body)
@@ -877,6 +879,7 @@ impl Node {
 		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
 		self.reprobe.notify_one();
 		self.republish.notify_one();
+		crate::notes::sync_all(self);
 		info!("config reloaded");
 		Ok(())
 	}
@@ -943,6 +946,7 @@ pub(crate) fn info_of(
 		stash_from: allowed(Permission::Store, engines.stash.max_gb > 0),
 		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
 		stash_used_mb,
+		notes_from: sc_notes::notes_from(cfg),
 		sessions,
 		..Default::default()
 	}

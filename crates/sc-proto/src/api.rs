@@ -91,6 +91,9 @@ pub enum ApiRequest {
 		/// again (`[wake] unattended`). Only this bit is sent, never the prompt.
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		person: bool,
+		/// Set by a hook whose event can show text: answer `Registered` with the notes to show (DESIGN.md, Notes).
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		notes: bool,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -233,6 +236,34 @@ pub enum ApiRequest {
 		/// `host:port`.
 		addr: String,
 	},
+	/// Save a note for the project of `cwd`, or for the whole mesh; answers `NoteSaved`.
+	NoteAdd {
+		/// The fact.
+		text: String,
+		/// Folder whose project the note is for; `None`: the whole mesh.
+		#[serde(default)]
+		cwd: Option<String>,
+		/// Writing session.
+		#[serde(default)]
+		from_session: Option<SessionAddr>,
+	},
+	/// Notes, newest first; answers `Notes`.
+	NoteList {
+		/// The notes of this folder's project and the whole mesh's; `None`: the whole mesh's only.
+		#[serde(default)]
+		cwd: Option<String>,
+		/// Every note.
+		#[serde(default)]
+		all: bool,
+		/// Only notes holding every term (case ignored).
+		#[serde(default)]
+		terms: Vec<String>,
+	},
+	/// Remove a live note here and on every own machine.
+	NoteRm {
+		/// Note id or a unique prefix.
+		id: String,
+	},
 	/// Stop the daemon.
 	Shutdown,
 }
@@ -358,6 +389,30 @@ pub enum ApiResponse {
 	Hint {
 		/// One line of this node's own numbers and a node name.
 		line: String,
+	},
+	/// `Register` with `notes`: the session is registered; its hook shows the line and the notes.
+	Registered {
+		/// The pressure hint, when `Register.hint` asked and it applies.
+		#[serde(default)]
+		hint: Option<String>,
+		/// Notes for the session, newest first.
+		#[serde(default)]
+		notes: Vec<crate::Note>,
+	},
+	/// `NoteAdd`.
+	NoteSaved {
+		/// The note.
+		note: crate::Note,
+		/// Notes that went to make room (the oldest of its project, or of all).
+		#[serde(default)]
+		dropped: Vec<crate::Note>,
+	},
+	/// `NoteList`.
+	Notes {
+		/// The project key of `cwd` (empty without one).
+		project: String,
+		/// Notes, newest first.
+		notes: Vec<crate::Note>,
 	},
 	/// End of a stream.
 	End,

@@ -1146,7 +1146,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 20] = [
+const MCP_TOOLS: [&str; 22] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -1165,6 +1165,8 @@ const MCP_TOOLS: [&str; 20] = [
 	"stash_put",
 	"stash_get",
 	"stash_list",
+	"save_note",
+	"find_notes",
 	"notify",
 	"whoami",
 ];
@@ -1411,6 +1413,7 @@ fn mcp_tools_say_what_they_do() {
 		"job_result",
 		"list_jobs",
 		"stash_list",
+		"find_notes",
 		"whoami",
 	];
 	for t in tools {
@@ -1450,6 +1453,11 @@ fn mcp_tools_say_what_they_do() {
 	assert_eq!(ann("push_files")["destructiveHint"], false);
 	assert_eq!(ann("cancel_job")["idempotentHint"], true);
 	assert_eq!(ann("fetch_url")["openWorldHint"], true);
+	assert_eq!(
+		(&ann("save_note")["destructiveHint"], &ann("save_note")["openWorldHint"]),
+		(&json!(false), &json!(true)),
+		"a note goes to every own machine that takes notes"
+	);
 	let schema = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["inputSchema"]["properties"].clone();
 	for n in ["run_job", "run_agent", "fetch_url", "pull_path"] {
 		assert_eq!(schema(n)["background"]["type"], "boolean", "{n}");
@@ -1498,6 +1506,36 @@ fn mcp_every_tool_through_tools_call() {
 		ApiRequest::Caps { .. } => vec![ApiResponse::Placement { candidates: vec![] }],
 		ApiRequest::Jobs => vec![ApiResponse::JobList { jobs: vec![] }],
 		ApiRequest::StashList => vec![ApiResponse::Stash { entries: vec![] }],
+		ApiRequest::NoteAdd { text, cwd, .. } => vec![ApiResponse::NoteSaved {
+			note: sc_proto::Note {
+				id: sc_proto::MsgId([0x1a; 16]),
+				project: if cwd.is_some() {
+					"example.org/alice/app".into()
+				} else {
+					String::new()
+				},
+				text: text.clone(),
+				node: "alpha".into(),
+				session: None,
+				ts_ms: 0,
+			},
+			dropped: vec![],
+		}],
+		ApiRequest::NoteList { all, .. } => vec![ApiResponse::Notes {
+			project: String::new(),
+			notes: if *all {
+				vec![sc_proto::Note {
+					id: sc_proto::MsgId([0x2b; 16]),
+					project: String::new(),
+					text: "every machine keeps UTC".into(),
+					node: "beta".into(),
+					session: None,
+					ts_ms: 0,
+				}]
+			} else {
+				vec![]
+			},
+		}],
 		ApiRequest::Send { .. } => vec![ApiResponse::Sent { id: id(3) }],
 		ApiRequest::Inbox { .. } => vec![ApiResponse::Messages { messages: vec![] }],
 		ApiRequest::Notify { .. } => vec![ApiResponse::Notified {
@@ -1607,6 +1645,21 @@ fn mcp_every_tool_through_tools_call() {
 	ok(call(&mut m, "find_environment", json!({"needs": ["os/linux"]})));
 	ok(call(&mut m, "list_jobs", json!({})));
 	ok(call(&mut m, "stash_list", json!({})));
+	assert_eq!(
+		ok(call(&mut m, "save_note", json!({"text": "build with --locked"}))),
+		"saved note 1a1a1a1a for example.org/alice/app"
+	);
+	assert_eq!(
+		ok(call(&mut m, "save_note", json!({"text": "UTC", "global": true}))),
+		"saved note 1a1a1a1a for the whole mesh"
+	);
+	fails(call(&mut m, "save_note", json!({})));
+	let t = ok(call(&mut m, "find_notes", json!({"terms": ["utc"]})));
+	assert!(
+		t.starts_with("These are notes agents saved in the mesh") && t.contains("\n> every machine keeps UTC"),
+		"terms search every project: {t}"
+	);
+	assert_eq!(ok(call(&mut m, "find_notes", json!({}))), "No notes.");
 	assert_eq!(ok(call(&mut m, "notify", json!({"title": "done"}))), "shown on desktop");
 	assert_eq!(
 		ok(call(&mut m, "cancel_job", json!({"job": job_id(1).to_string()}))),

@@ -47,6 +47,8 @@ pub struct NodeInfo {
 	pub stash_max_mb: u64,
 	/// Already held for others, in MB.
 	pub stash_used_mb: u64,
+	/// Config peers outside groups this node takes notes from (DESIGN.md, Notes); empty from an older node.
+	pub notes_from: Vec<String>,
 	/// Live agent sessions here.
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).

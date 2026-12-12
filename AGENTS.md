@@ -99,6 +99,7 @@ Each crate depends only on crates above it in this table. [docs/DESIGN.md](docs/
 | `sc-agents`      | agent adapters: session discovery, `whoami`, hook input and output per agent ([HOOKS.md]) |
 | `sc-jobs`        | placement, sync, executor (runners, sandboxes, slots, limits), artefacts                  |
 | `sc-stash`       | holding files for other nodes, verified transfers                                         |
+| `sc-notes`       | mesh notes: project key, caps and removals, catch-up, which sessions see which notes      |
 | `sc-tunnel`      | TCP forwards across the mesh                                                              |
 | `sc-mesh`        | links, handshake, routing, gossip scoped to groups, acks, retries, invites                |
 | `sc-daemon`      | the node process: wires everything, serves the local API, listener, `join`, mDNS          |

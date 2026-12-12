@@ -69,7 +69,11 @@ fn items(s: &str) -> Result<Vec<String>> {
 }
 
 fn permissions(s: &str) -> Result<Vec<Permission>> {
-	items(s)?.iter().map(|p| parse_permission(p)).collect()
+	let v: Vec<Permission> = items(s)?.iter().map(|p| parse_permission(p)).collect::<Result<_>>()?;
+	if v.contains(&Permission::Notes) {
+		bail!("`notes` is only for own peers outside groups: a group and the nodes its members introduce never get it")
+	}
+	Ok(v)
 }
 
 fn grants(s: &str) -> Result<Vec<sc_config::Grant>> {
@@ -649,6 +653,14 @@ mod tests {
 			&["--max-jobs", "-1"],
 		] {
 			assert!(edit(bad).is_err(), "{bad:?}");
+		}
+	}
+
+	#[test]
+	fn a_group_never_gets_notes() {
+		for bad in [&["--allow", "message,notes"][..], &["--introduced-allow", "notes"]] {
+			let e = edit(bad).map(|_| ()).unwrap_err().to_string();
+			assert!(e.contains("only for own peers outside groups"), "{bad:?}: {e}");
 		}
 	}
 

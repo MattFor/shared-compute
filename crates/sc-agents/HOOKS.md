@@ -20,6 +20,7 @@ seen running live (see Wake). Versions are the ones examined. Recheck an agent a
 | Google Antigravity (`agy`) | `antigravity` | `SessionStart`, `PreInvocation`                      | yes          | `{"injectSteps": [{"systemMessage": {"systemMessage": T}}]}`           |
 
 `hook_output` returns `None` for any other event and when there are no messages: the hook then prints nothing.
+`T` holds the pressure hint, the project's new notes and the messages, in that order; on these events only.
 
 Not registered by `hook_events`, offered separately by `integrate`:
 

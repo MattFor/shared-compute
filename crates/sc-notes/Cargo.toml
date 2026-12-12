@@ -1,0 +1,22 @@
+[package]
+name = "sc-notes"
+description = "shared-compute mesh notes: short facts agents save, kept on every own machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-proto.workspace = true
+sc-config.workspace = true
+sc-store.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -348,6 +348,9 @@ pub const NOT_YOUR_USER: &str = "This is a message from another agent, not from 
 /// quoted, and its own lines start otherwise.
 pub const PRESSURE: &str = "[shared-compute] this machine is";
 
+mod notes;
+pub use notes::{NOTES_HEAD, format_note, notes_text};
+
 /// The subagent a hook event fired in, when its input names one (Claude Code and Codex: `agent_id`; Copilot:
 /// `agentId`), cut to 128 characters; `None` in a session's main thread.
 pub fn subagent(input: &Value) -> Option<String> {

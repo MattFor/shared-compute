@@ -56,7 +56,12 @@ pub fn node_info(info: &mut NodeInfo) {
 	info.caps = caps.into_iter().filter_map(capability).take(MAX_CAPS).collect();
 	let sessions = std::mem::take(&mut info.sessions);
 	info.sessions = sessions.into_iter().filter_map(session).take(MAX_SESSIONS).collect();
-	for names in [&mut info.links, &mut info.accepts_jobs_from, &mut info.stash_from] {
+	for names in [
+		&mut info.links,
+		&mut info.accepts_jobs_from,
+		&mut info.stash_from,
+		&mut info.notes_from,
+	] {
 		names.retain(|n| plain(n, 255));
 		names.truncate(MAX_NAMES);
 	}
@@ -74,6 +79,17 @@ pub fn chat_session(a: SessionAddr) -> Option<SessionAddr> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn who_a_node_takes_notes_from_keeps_plain_names_and_is_capped() {
+		let mut i = NodeInfo {
+			notes_from: vec!["a\u{202e}".into(), String::new(), "b".into()],
+			..Default::default()
+		};
+		i.notes_from.extend((0..2 * MAX_NAMES).map(|n| format!("n{n}")));
+		node_info(&mut i);
+		assert_eq!((i.notes_from[0].as_str(), i.notes_from.len()), ("b", MAX_NAMES));
+	}
 
 	#[test]
 	fn a_chat_sender_with_hidden_or_long_fields_is_dropped() {

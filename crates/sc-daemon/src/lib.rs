@@ -41,6 +41,7 @@ mod api;
 mod hint;
 mod mdns;
 mod node;
+mod notes;
 mod notice;
 mod signal;
 mod team;
@@ -249,6 +250,7 @@ async fn serve(
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let no_desktop = desktop.is_empty();
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
+	let notes = sc_notes::Notes::new(&cfg.name, store.clone());
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -261,6 +263,7 @@ async fn serve(
 		executor,
 		origin,
 		stash: stash.clone(),
+		notes,
 		tunnels,
 		prober,
 		caps: Mutex::new(caps),
@@ -298,6 +301,7 @@ async fn serve(
 	tasks.spawn(pump(mesh.clone(), job_rx, kind::JOB, job_custody));
 	tasks.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false));
 	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
+	tasks.spawn(notes::housekeeping(node.clone()));
 	tasks.spawn(node.clone().publish_loop());
 	tasks.spawn(node.clone().heartbeat_loop());
 	// Both admission modes: the pressure hint reads it too.

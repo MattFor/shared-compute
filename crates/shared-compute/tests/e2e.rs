@@ -1390,6 +1390,122 @@ fn help_lists_every_design_command() {
 	assert!(checked > 25, "only {checked} commands found in DESIGN.md");
 }
 
+/// Two machines that take notes from each other, with the same repository cloned under two URL forms: a note saved
+/// on a shows in `note ls` on b, and once in the hook output of a session starting there.
+#[test]
+fn a_note_reaches_the_other_machine_and_shows_once_at_session_start() {
+	let root = scratch();
+	let node = |name| Node {
+		name,
+		home: root.path().join(name),
+	};
+	let (a, b) = (node("a"), node("b"));
+	let mut keys = Vec::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.mesh.gossip_s = 1;
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		c.save(&p).unwrap();
+		keys.push(
+			n.ok(&["join-line"])
+				.stdout
+				.split_whitespace()
+				.nth(4)
+				.unwrap()
+				.to_string(),
+		);
+	}
+	let link = link_command(&b);
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&keys[1],
+		"--allow",
+		"message,notes",
+		"--exec",
+		&link,
+	]);
+	b.ok(&["peer", "add", "a", &keys[0], "--allow", "message,notes"]);
+	assert!(a.ok(&["peer", "ls"]).stdout.contains("message,notes"));
+	// A group never gets notes, whatever the peer entry says.
+	a.ok(&["group", "create", "team"]);
+	let o = a.sc(&[
+		"peer",
+		"add",
+		"guest",
+		&keys[1],
+		"--group",
+		"team",
+		"--allow",
+		"message,notes",
+	]);
+	assert!(
+		o.code != Some(0) && o.stderr.contains("only for own peers outside groups"),
+		"{}",
+		o.stderr
+	);
+	let _stop = Stopping(vec![&a, &b]);
+	b.start();
+	a.start();
+	for (n, other) in [(&a, "b"), (&b, "a")] {
+		until(&format!("{} to see {other} take its notes", n.name), || {
+			n.json(&["nodes"]).as_array().unwrap().iter().any(|x| {
+				x["info"]["name"] == other
+					&& !x["hops"].is_null()
+					&& x["info"]["notes_from"]
+						.as_array()
+						.is_some_and(|f| f.iter().any(|y| y == n.name))
+			})
+		});
+	}
+	let clone = |n: &Node, url: &str| {
+		let d = n.path("work/app");
+		std::fs::create_dir_all(d.join(".git")).unwrap();
+		std::fs::write(d.join(".git/config"), format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
+		d
+	};
+	let pa = clone(&a, "https://alice:secret@example.org/alice/app.git");
+	let pb = clone(&b, "git@example.org:alice/app");
+	let o = a.sc_in(&pa, &["note", "add", "the", "tests", "need", "one", "thread"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout.trim().len(), 32, "{}", o.stdout);
+	until("b to list a's note", || {
+		b.sc_in(&pb, &["note", "ls"])
+			.stdout
+			.contains("the tests need one thread")
+	});
+	let ls = b.sc_in(&pb, &["--json", "note", "ls"]);
+	let notes = ls.json();
+	assert_eq!(notes[0]["project"], "example.org/alice/app", "{}", ls.stdout);
+	assert_eq!(notes[0]["node"], "a");
+
+	let hook = |id: &str, event: &str| {
+		let input = json!({"session_id": id, "cwd": pb, "hook_event_name": event, "source": "startup"});
+		finish(b.command(&["hook", "claude", event], false), &input.to_string(), WAIT)
+	};
+	let o = hook("notes-session", "SessionStart");
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert_eq!(o.stdout.matches("the tests need one thread").count(), 1, "{}", o.stdout);
+	assert!(
+		o.stdout.contains("notes agents saved in the mesh") && o.stdout.contains("for example.org/alice/app:"),
+		"{}",
+		o.stdout
+	);
+	let o = hook("notes-session", "UserPromptSubmit");
+	assert!(
+		!o.stdout.contains("the tests need one thread"),
+		"shown twice: {}",
+		o.stdout
+	);
+}
+
 #[test]
 fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	let m = Mesh::new(|n, c| {
