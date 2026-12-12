@@ -283,6 +283,21 @@ async fn a_reload_switches_admission() {
 async fn waiting_jobs_take_room_in_arrival_order() {
 	let n = net(cfg("alpha", 0), load_cfg("beta", None));
 	let _clock = fake_clock(&n);
+	// A job that could never fit would hold every later one back: refused, even with a queue.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(5_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (r, _) = n
+		.run(RunRequest {
+			queue_s: Some(30),
+			mem_mb: Some(4_500),
+			..n.req("true")
+		})
+		.await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("the most a job gets here is 3976 MB"), "{e}");
 	// 2976 MB free for jobs (1024 kept): one 1024 MB job leaves too little for 2500.
 	n.exec.set_reading(Reading {
 		mem_total_mb: Some(10_000),

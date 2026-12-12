@@ -561,6 +561,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   Room goes to waiting jobs in arrival order: a job takes it only when no job waits before it, and one that arrives
   while others wait is refused or queues behind them. A wide job at the head holds back narrower ones until it fits
   or its `queue_s` ends, so it is never passed for ever. (Slots mode keeps arrival order through its semaphore.)
+  A job whose `mem_mb` is above the total memory less the floor could never start, so it is refused even with
+  `queue_s`: it would hold every later job back.
   With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
   node's own reading, except that a `PresenceTouch` from a node it sends notices to counts towards "in use", as for
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never

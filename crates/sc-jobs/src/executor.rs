@@ -410,6 +410,12 @@ impl Shared {
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let waits = self.load() && spec.queue_s.is_some();
 		if let Some(m) = spec.mem_mb
+			&& let Some(most) = self.load().then(|| self.with_room(|rm, _| rm.mem_for_jobs())).flatten()
+			&& m > most
+		{
+			return Err(format!("needs {m} MB memory, the most a job gets here is {most} MB"));
+		}
+		if let Some(m) = spec.mem_mb
 			&& let Some(avail) = sc_config::os::mem_avail_mb()
 			&& avail < m
 			&& !waits

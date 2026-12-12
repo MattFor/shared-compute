@@ -243,7 +243,9 @@ keeps at most one held-aside `NodeInfo` for each node.
 In load mode a job that names a runner or a GPU of this node skips the CPU room: a peer allowed `jobs` can use that
 to start a CPU-heavy job on a full node. It gets one such job per device at a time, within `jobs.max_jobs`,
 `jobs.max_load` and the memory floor, pinned to `cpus_per_job` CPUs, and a group's own `max_jobs` still applies. A
-node that must not take such jobs while busy sets `jobs.max_load`.
+node that must not take such jobs while busy sets `jobs.max_load`. Waiting load-mode jobs start in arrival order,
+so a queued job holds later ones back until it fits or its `queue_s` ends. One that could never fit (its `mem_mb`
+above the total memory less the floor) is refused at once. A group's waiting jobs hold its `max_jobs` slots.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from

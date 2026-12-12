@@ -107,12 +107,22 @@ impl Room<'_> {
 		f64::from(self.cpus) - f64::from(reserve(self.cpus, in_use)) - measured.unwrap_or(0.0) - f64::from(held)
 	}
 
+	/// The memory kept from jobs in MB: the largest of 1 GiB, a tenth of the total and `jobs.min_mem_mb`.
+	fn mem_floor(r: &Reading, jobs: &JobsConfig) -> u64 {
+		MEM_FLOOR_MB.max(r.mem_total_mb.unwrap_or(0) / 10).max(jobs.min_mem_mb)
+	}
+
+	/// The most memory one job can ever get here in MB (the total less the floor), when it is measured. A waiting
+	/// job asking more would hold every later job back for ever.
+	pub fn mem_for_jobs(&self) -> Option<u64> {
+		let r = self.reading?;
+		Some(r.mem_total_mb?.saturating_sub(Self::mem_floor(r, self.jobs)))
+	}
+
 	/// Memory free for jobs now in MB (above the floor, less the young jobs' asks), when it is measured.
 	fn free_mem(&self) -> Option<i128> {
 		let r = self.reading?;
-		let floor = MEM_FLOOR_MB
-			.max(r.mem_total_mb.unwrap_or(0) / 10)
-			.max(self.jobs.min_mem_mb);
+		let floor = Self::mem_floor(r, self.jobs);
 		let measured = self.measured().is_some();
 		let held: u64 = self
 			.charges
