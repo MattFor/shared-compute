@@ -33,9 +33,6 @@ const MARKER_LINES: usize = 2;
 /// Non-empty lines at the bottom of the pane the typed line must start in (it may wrap, with a status line under it).
 const TYPED_LINES: usize = 5;
 
-/// Longest wait for one tmux command: a server that never answers must not hold the daemon's wake task.
-const TMUX_LIMIT: Duration = Duration::from_secs(2);
-
 /// Whether one of the last [`MARKER_LINES`] non-empty lines of `screen` holds `marker`.
 pub fn at_prompt(screen: &str, marker: &str) -> bool {
 	!marker.is_empty()
@@ -63,7 +60,7 @@ fn typed(screen: &str, marker: &str, line: &str) -> bool {
 /// moment: `agent_pid` is alive and `owns` it, the pane's process is it or one of its ancestors, the agent holds the
 /// pane's terminal (its controlling terminal, its stdin, and its process group in the foreground), the pane is in no
 /// tmux mode, and its bottom lines hold `marker` ([`at_prompt`]). After typing, the composer must hold the line
-/// (`typed`), or Enter is not sent. `path` is the `PATH` tmux is found on; each tmux command gets [`TMUX_LIMIT`]. The
+/// (`typed`), or Enter is not sent. `path` is the `PATH` tmux is found on; each tmux command gets 2 s. The
 /// error says which check failed, and whether the line was typed.
 pub fn type_line(
 	pane: &Pane,
@@ -140,13 +137,15 @@ pub const AVAILABLE: bool = sys::AVAILABLE;
 
 #[cfg(unix)]
 mod sys {
-	use super::TMUX_LIMIT;
 	use sc_proto::api::Pane;
 	use std::io::Read;
 	use std::process::{Command, Stdio};
 	use std::time::{Duration, Instant};
 
 	pub(super) const AVAILABLE: bool = true;
+
+	/// Longest wait for one tmux command: a server that never answers must not hold the daemon's wake task.
+	pub(super) const TMUX_LIMIT: Duration = Duration::from_secs(2);
 
 	/// Run one tmux command against the pane's server; its stdout. Killed after [`TMUX_LIMIT`]. Its environment is
 	/// only what tmux needs: the client sends all of it to whatever listens on the socket.
@@ -516,7 +515,7 @@ mod tests {
 			r.as_ref().is_ok_and(|r| r.is_err()),
 			"type_line still waits on a silent tmux socket after 10 s: {r:?}"
 		);
-		assert!(t.elapsed() < TMUX_LIMIT * 2, "{:?}", t.elapsed());
+		assert!(t.elapsed() < sys::TMUX_LIMIT * 2, "{:?}", t.elapsed());
 	}
 
 	#[test]
