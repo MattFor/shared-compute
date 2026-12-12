@@ -1361,8 +1361,6 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Re
 	Ok(())
 }
 
-/// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
-/// group so it counts against that group's `stash_max_gb`.
 /// Whether kept results of `bytes` in `entries` files fit what this node holds for others in `dir`, as a stash offer
 /// would, counting results others are `keeping` now: a group's node within `stash.max_gb` (0 holds nothing for
 /// groups) and its group's `stash_max_gb`, another node within `stash.max_gb` when set; every origin within
@@ -1442,6 +1440,8 @@ impl Drop for Kept<'_> {
 	}
 }
 
+/// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
+/// group so it counts against that group's `stash_max_gb`.
 fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
 	let origin = asker.origin;
 	let dir = if s.cfg.stash.dir.is_empty() {
