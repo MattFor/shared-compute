@@ -225,8 +225,8 @@ Nothing moves until you say so. Both machines must list each other with `workspa
 shared-compute peer add laptop mldsa87-ed448:... --allow message,notes,workspace   # on desktop, the same on laptop
 ```
 
-This lets the other machine change the files of every project folder you both hold, build scripts included, so
-grant it only where you would grant `jobs` ([security.md](security.md#workspaces)). Then, in the project folder:
+This lets the other machine change files in any eligible folder under your home folder, even folders it does not hold.
+Grant it only where you would grant `jobs` ([security.md](security.md#workspaces)). Then, in the project folder:
 
 ```sh
 shared-compute workspace status laptop        # what differs, file by file
@@ -238,10 +238,10 @@ shared-compute workspace ls                   # mirrors and their last passes
 shared-compute workspace unmirror laptop
 ```
 
-The other machine finds its folder by the same path from its home folder (`--at ~/other/path` for a mirror; status
-and sync then use that path too), and takes it only when it holds the same project: the same `origin` for a
-repository. A pass copies what changed on one
-side, and moves what was deleted on one side into the other's bin. A file changed on both sides is kept twice: this
+The other machine names its folder by a path from its home (`--at ~/other/path` for a mirror; status and sync use
+that path too). The receiver checks the supplied key against that folder, but this does not prove the other machine
+holds the project. A pass copies what changed on one side, and moves what was deleted on one side into the other's
+bin. A file changed on both sides is kept twice: this
 machine's version keeps the name, the other's becomes `NAME.conflict-laptop-DATE-TIME.EXT` on both; `workspace
 conflicts` lists them until you delete them. `.git` never moves: commit on each machine, and pull as usual. Ignored
 files (`.gitignore`, `.shared-compute-ignore`) stay where they are. Caps, the bin and the hint switch:
