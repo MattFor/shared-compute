@@ -553,7 +553,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   environment and starts a new session; on macOS (no `setsid`), one that clears its environment and leaves the
   group; on Windows, one that clears its environment and whose parent already ended. A command that ends by
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
-  used: few machines delegate them to the user.
+  used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
+  a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
   sends `Cancel`. The executor takes frames only while it reads them, from `Submit` until the manifest is complete
@@ -974,11 +975,12 @@ A platform where children die with their parent overrides `daemon.spawn` (for ex
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides.
 
-`daemon --stop` names the jobs the stop cancels, asks the daemon to shut down, and waits until that daemon closes an
-idle API connection it opened first. A job started here loses its results, since nothing is left to take them; its
-executor ends it on `Cancel`, or after `jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client can
-start a new daemon within milliseconds of the old one's socket closing (an agent hook, an MCP server or a peer's
-`link` above all), so the socket alone cannot tell the two apart; `--stop` says when a new one answers already.
+`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
+daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
+loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
+`jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client can start a new daemon within milliseconds
+of the old one's socket closing (an agent hook, an MCP server or a peer's `link` above all), so the socket alone
+cannot tell the two apart; `--stop` says when a new one answers already.
 
 ### PATH
 
