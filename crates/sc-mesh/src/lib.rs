@@ -1532,6 +1532,11 @@ impl Mesh {
 		self.st().scope_of(node).map(String::from)
 	}
 
+	/// This node's card for the join exchange on `ch`, signed for it ([`invite::Card::signed`]).
+	pub fn join_card<S>(&self, ch: &invite::Channel<S>, tcp: Option<String>) -> invite::Card {
+		invite::Card::signed(&self.inner.identity, tcp, ch)
+	}
+
 	/// Whether this node may send `g` to `node` (always to itself).
 	pub fn may_send(&self, node: &str, g: Grant) -> bool {
 		node == self.me() || self.st().send_of(node).contains(&g)

@@ -362,7 +362,9 @@ The listener:
   anything about itself. A code for several machines works for anyone who has it until its last use: read it out
   loud or show it, do not post it where strangers read, and end `invite` (Ctrl-C) once everyone joined.
 - A machine that joins again (already a peer of that group, same name and key) changes nothing on either side and
-  takes no use: a join never rewrites rights the owner narrowed, nor a peer's dial address.
+  takes no use: a join never rewrites rights the owner narrowed, nor a peer's dial address. Each side's card is
+  signed by its key for that one exchange, so only the machine itself can join again; a code holder who knows its
+  name and key is refused, and that counts as a failed attempt.
 - A joiner's name must be new to the inviter's mesh (config peers and introduced nodes alike), and its key unknown
   under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter

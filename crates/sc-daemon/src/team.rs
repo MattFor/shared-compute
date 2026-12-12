@@ -320,15 +320,21 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		.get(&slot)
 		.map(|i| i.group.clone())
 		.context("the invite closed")?;
+	// Its key signed this exchange, so a repeated join is the peer itself, not someone who read its key.
+	if card.proven_key(&ch).is_none() {
+		ch.send(&Msg::Refused {
+			reason: "the joiner did not prove its key: update shared-compute on both machines".into(),
+		})
+		.await?;
+		bail!("the joiner did not prove its key")
+	}
 	if let Err(reason) = check_joiner(node, &card, &group) {
 		ch.send(&Msg::Refused { reason: REFUSED.into() }).await?;
 		bail!("{reason}")
 	}
-	let mine = Card {
-		name: node.me.clone(),
-		key: node.key.as_bytes().to_vec(),
-		tcp: node.listening().first().map(ToString::to_string),
-	};
+	let mine = node
+		.mesh
+		.join_card(&ch, node.listening().first().map(ToString::to_string));
 	ch.send(&Msg::Welcome {
 		card: mine,
 		group: group.clone(),
@@ -772,12 +778,8 @@ pub async fn join(
 	}
 	let s = conn.ok_or_else(|| anyhow!("cannot reach the inviter ({why})"))?;
 	let seen = s.peer_addr()?;
-	let card = Card {
-		name: cfg.name.clone(),
-		key: id.public().as_bytes().to_vec(),
-		// A port the system picks is unknown here: then the inviter does not dial this node, it dials the inviter.
-		tcp: cfg.listen.tcp.first().filter(|t| !t.ends_with(":0")).cloned(),
-	};
+	// A port the system picks is unknown here: then the inviter does not dial this node, it dials the inviter.
+	let tcp = cfg.listen.tcp.first().filter(|t| !t.ends_with(":0")).cloned();
 	// What this node's running daemon knows (introduced nodes live only there); nothing more when none runs.
 	let known = match sc_client::Client::connect(paths, false, Duration::ZERO).await {
 		Ok(mut c) => match c.request(&sc_proto::api::ApiRequest::Nodes).await {
@@ -791,7 +793,7 @@ pub async fn join(
 		known: &known,
 		group,
 	};
-	tokio::time::timeout(JOIN_TIME, joiner_out(paths, mine, s, &code, card, seen))
+	tokio::time::timeout(JOIN_TIME, joiner_out(paths, mine, s, &code, (&id, tcp), seen))
 		.await
 		.map_err(|_| anyhow!("the join timed out"))?
 }
@@ -822,22 +824,25 @@ async fn joiner_out(
 	mine: Mine<'_>,
 	s: TcpStream,
 	code: &str,
-	card: Card,
+	(id, tcp): (&sc_proto::Identity, Option<String>),
 	seen: SocketAddr,
 ) -> Result<Joined> {
 	let cfg = mine.cfg;
 	let mut ch = invite::join(s, code).await?;
-	ch.send(&Msg::Hello(card)).await?;
+	ch.send(&Msg::Hello(Card::signed(id, tcp, &ch))).await?;
 	let (theirs, suggested) = match ch.recv().await {
 		Ok(Msg::Welcome { card, group }) => (card, group),
 		Ok(Msg::Refused { reason }) => bail!("the inviter refused: {}", reason.chars().take(300).collect::<String>()),
 		Ok(_) => bail!("unexpected answer from the inviter"),
 		Err(_) => bail!("the code is wrong, or the invite was closed or expired"),
 	};
-	let key = PublicKey::from_slice(&theirs.key)
-		.ok()
-		.filter(|k| !k.is_legacy())
-		.context("the inviter sent a malformed or protocol 2 key (update shared-compute there)")?;
+	let Some(key) = theirs.proven_key(&ch) else {
+		ch.send(&Msg::Refused {
+			reason: "the inviter did not prove its key: update shared-compute on both machines".into(),
+		})
+		.await?;
+		bail!("the inviter did not prove its key (update shared-compute on both machines)")
+	};
 	// Never the inviter's choice: an existing group only when named here, or when the inviter is in it already with
 	// this key (a repeated join, which changes nothing), so unrelated teams never merge.
 	let group = match mine.group {

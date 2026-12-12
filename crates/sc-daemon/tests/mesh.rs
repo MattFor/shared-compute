@@ -995,6 +995,53 @@ async fn a_group_has_one_unread_total() {
 	ta.await.unwrap().unwrap();
 }
 
+/// F11. A code holder who knows a member's name and key, but not its secret, cannot pass for it in a repeated join:
+/// refused, and that counts as a failed attempt. The member itself joins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_join_proves_the_key() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut ca = a.config(vec![PeerConfig {
+		group: Some("team".into()),
+		..b.peer(&[Permission::Message], false)
+	}]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	b.config(vec![]).save(&b.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	let s = tokio::net::TcpStream::connect(&at).await.unwrap();
+	let mut ch = sc_mesh::invite::join(s, &code).await.unwrap();
+	let posing = sc_mesh::invite::Card {
+		name: "b".into(),
+		key: b.key.as_bytes().to_vec(),
+		tcp: None,
+		sig: vec![7; 4741],
+	};
+	ch.send(&sc_mesh::invite::Msg::Hello(posing)).await.unwrap();
+	assert!(matches!(ch.recv().await, Ok(sc_mesh::invite::Msg::Refused { .. })));
+	for _ in 0..2 {
+		let s = tokio::net::TcpStream::connect(&at).await.unwrap();
+		let mut ch = sc_mesh::invite::join(s, &wrong(&code)).await.unwrap();
+		ch.send(&sc_mesh::invite::Msg::Done).await.unwrap();
+		assert!(ch.recv().await.is_err());
+	}
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	let (code, _waiting) = invite(&a, "team").await;
+	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	let kept = Config::load(&a.paths).unwrap();
+	assert!(kept.peers.len() == 1 && kept.peer("b").is_some_and(|p| p.key == b.key));
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 /// F10. Two machines under one name join through two invites at once: one is saved, the other refused, and the
 /// first entry stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

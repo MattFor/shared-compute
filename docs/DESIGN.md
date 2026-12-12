@@ -831,7 +831,7 @@ left, an `Error` says why. `invite` exits 0 when at least one machine joined.
 `join CODE [--at HOST:PORT] [--name NAME] [--group NAME]` runs in the CLI. It makes a node when there is no config
 yet (named `--name`, else after the host name), finds the inviter (`--at`, else mDNS for 10 s, trying each advertised
 address, private IPv4 first, never loopback) and speaks over one TCP connection, every message after the magic
-prefixed with its length (4 bytes, big-endian, at most 4 KiB):
+prefixed with its length (4 bytes, big-endian, at most 8 KiB):
 
 ```text
 joiner -> inviter   "SCJ1", slot (u16, big-endian) || SPAKE2 message
@@ -839,11 +839,17 @@ inviter -> joiner   SPAKE2 message                     symmetric SPAKE2 on Ed255
 keys: HKDF-SHA256, salt SHA-256("shared-compute invite v1", slot, both messages; each length-prefixed),
       ikm the SPAKE2 key, info "joiner to inviter" / "inviter to joiner"
 then CBOR, each sealed with ChaCha20-Poly1305 under its direction's key (nonce: a counter)
-joiner -> inviter   Hello(Card { name, key, tcp })
+joiner -> inviter   Hello(Card { name, key, tcp, sig })
 inviter -> joiner   Welcome { card, group } | Refused { reason }
 joiner -> inviter   Confirm | Refused { reason }
 inviter -> joiner   Done | Refused { reason }
 ```
+
+`Card.sig` is the card key's signature over `"shared-compute invite card v1"`, the SHA-256 that salts the keys, the
+sender's side (`joiner` or `inviter`) and the card's name and key, each length-prefixed. Each side refuses a card
+without a valid one, so a card proves its key for this exchange and this side only: nobody who merely read a node's
+key can pass for it, and a card does not carry over to another exchange. A card from an older version has no `sig`
+and is refused with a hint to update both machines.
 
 - The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
   side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
@@ -867,7 +873,8 @@ inviter -> joiner   Done | Refused { reason }
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
   narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group
-  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code.
+  its inviter is in already unless `--group` names another. A repeated join costs one full exchange and the code,
+  and its card must prove the key like any other.
 - Each side chooses its own group: the inviter the invite's, the joiner `--group NAME`, else a new group named after
   the inviter (`a`, then `a-2` when taken). An existing group is joined only when named with `--group`, or on a
   repeated join (above), so two teams that both call themselves `team` never merge on a joiner; `Welcome.group` is
