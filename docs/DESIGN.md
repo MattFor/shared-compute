@@ -832,13 +832,16 @@ inviter -> joiner   Done | Refused { reason }
   the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
   answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
   turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. So parallel guesses
-  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. A joiner that proved the
-  code and then stops talking holds the invite until its 30 s end, without a failure.
-- Names are unique in the inviter's whole mesh. A name that is this node, a peer with another key, or a known node
-  with another key is `Refused` with a hint to choose `--name`: the name is bound to the key in every handshake, so
-  there are no per-group aliases. A join never rewrites an existing entry: a node already known here, as a peer
-  outside the invite's group or through an introduction, is refused too, and so is a key known under another name.
-  The joiner refuses an inviter that clashes with its own peers or the nodes its running daemon knows the same way.
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. An exchange that ends
+  before the joiner's `Confirm` counts as a failure too, a refusal or a joiner that proved the code and then stops
+  talking included.
+- One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
+  node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
+  aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group
+  or through an introduction, is refused too, and so is a key known under another name. The joiner refuses an
+  inviter that clashes with its own peers or the nodes its running daemon knows the same way. Each side sends one
+  text for all of these ("this name or key cannot join here", with a hint to choose `--name`) and keeps the reason
+  in its own log, so nobody learns which names or keys exist. A refused exchange counts as a failed attempt.
   Nothing is saved before `Confirm`.
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay

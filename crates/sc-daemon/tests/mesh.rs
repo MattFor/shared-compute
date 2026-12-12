@@ -749,11 +749,14 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let err = sc_daemon::join(&c.paths, &code, Some(&at), None, None)
 		.await
 		.unwrap_err();
-	assert!(format!("{err:#}").contains("outside group team"), "{err:#}");
+	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
 	assert_eq!(Config::load(&c.paths).unwrap(), before_c);
 	assert_eq!(before_a.peers.len(), 1);
+	// A wrong code and two refusals were three failed attempts: that invite is closed.
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Error { .. }));
 
+	let (code, mut waiting) = invite(&a, "team").await;
 	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	assert_eq!(
 		(joined.peer.as_str(), joined.group.as_str(), joined.suggested.as_str()),
@@ -916,6 +919,43 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	for t in [ta, tb, tc] {
 		t.await.unwrap().unwrap();
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_joins_look_alike_and_count_as_failures() {
+	let (a, c) = (Home::new("a"), Home::new("c"));
+	let mut ca = a.config(vec![c.peer(&[Permission::Message], false)]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	// A new machine under a name a holds, and c's own key under a new name.
+	let taken = Home::new("c");
+	taken.config(vec![]).save(&taken.paths).unwrap();
+	let twin = Home::new("zed");
+	std::fs::copy(c.paths.identity_file(), twin.paths.identity_file()).unwrap();
+	twin.config(vec![]).save(&twin.paths).unwrap();
+	let e1 = sc_daemon::join(&taken.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	let e2 = sc_daemon::join(&twin.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert_eq!(format!("{e1:#}"), format!("{e2:#}"), "one answer for both");
+	assert!(format!("{e1:#}").contains("cannot join here"), "{e1:#}");
+	// Two refusals and one wrong code are the three failed attempts that close it.
+	assert!(
+		sc_daemon::join(&taken.paths, &wrong(&code), Some(&at), None, None)
+			.await
+			.is_err()
+	);
+	match ended(&mut waiting).await {
+		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
+		other => panic!("{other:?}"),
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

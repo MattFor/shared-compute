@@ -40,6 +40,8 @@ const FIND_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_USES: u32 = 32;
 /// How often a joiner waiting for its turn looks again.
 const TURN_POLL: Duration = Duration::from_millis(50);
+/// The one answer to every name or key that cannot join, so a code holder cannot test which names and keys exist.
+const REFUSED: &str = "this name or key cannot join here: choose another name (`join --name NAME` on a new node)";
 
 /// What happens to an open invite.
 #[derive(Debug)]
@@ -219,8 +221,8 @@ async fn first_bytes(s: &TcpStream) -> Option<[u8; 4]> {
 	}
 }
 
-/// An invite's one running exchange: clears `busy` when it ends, however it ends, and counts a failed attempt
-/// unless the joiner proved the code, so a valid SPAKE2 message followed by silence cannot hold the invite.
+/// An invite's one running exchange: clears `busy` when it ends, however it ends, and counts a failed attempt unless
+/// the joiner confirmed, so neither silence after a valid SPAKE2 message nor a refused name or key is free.
 struct Busy<'a> {
 	node: &'a Node,
 	slot: u16,
@@ -278,7 +280,6 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		Ok(Ok((_, Err(e)))) | Ok(Err(e)) => return Err(e),
 		Err(_) => bail!("no word within {} s", JOIN_HELLO.as_secs()),
 	};
-	busy.proven = true;
 	let group = lock(&node.invites)
 		.get(&slot)
 		.map(|i| i.group.clone())
@@ -286,7 +287,7 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 	let (key, again) = match check_joiner(node, &card, &group) {
 		Ok(k) => k,
 		Err(reason) => {
-			ch.send(&Msg::Refused { reason: reason.clone() }).await?;
+			ch.send(&Msg::Refused { reason: REFUSED.into() }).await?;
 			bail!("{reason}")
 		}
 	};
@@ -305,6 +306,7 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		Msg::Refused { reason } => bail!("the joiner refused: {}", reason.chars().take(200).collect::<String>()),
 		_ => bail!("unexpected message"),
 	}
+	busy.proven = true;
 	if again {
 		// Its entry stays as the owner left it, rights included: the join proves the code, not the key.
 		joined(node, slot, &card.name, false);
@@ -388,7 +390,8 @@ fn known(nodes: Vec<sc_proto::api::NodeStatus>) -> Vec<(String, Vec<u8>)> {
 /// Why `name` with `key` cannot become a peer in `group` here, if it cannot. The name must be new, or already a
 /// peer in that same group with that key (a repeated join): never this node, another key, a peer outside the group
 /// (whose entry a join would otherwise overwrite), or a node this node knows otherwise (`known`, introduced ones
-/// included); nor may the key be known under another name. Names are unique in the whole mesh.
+/// included); nor may the key be known under another name. One key holds a name here, whatever its scope. The
+/// reason stays in this node's log: the other side hears [`REFUSED`].
 fn clash(cfg: &Config, known: &[(String, Vec<u8>)], name: &str, key: &PublicKey, group: &str) -> Option<String> {
 	if !is_name(name) || name.len() > 64 || !is_name(group) {
 		return Some("names must be lowercase kebab-case".into());
@@ -810,9 +813,8 @@ async fn joiner_out(
 		},
 	};
 	if let Some(reason) = clash(cfg, mine.known, &theirs.name, &key, &group) {
-		let reason = format!("the inviter: {reason}");
-		ch.send(&Msg::Refused { reason: reason.clone() }).await?;
-		bail!("{reason}")
+		ch.send(&Msg::Refused { reason: REFUSED.into() }).await?;
+		bail!("the inviter: {reason}")
 	}
 	ch.send(&Msg::Confirm).await?;
 	match ch.recv().await? {

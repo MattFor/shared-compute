@@ -94,7 +94,11 @@ key the far side merely does not know yet (an introduction still on its way) is 
 "contradicts" goes only to a dialer the far side can place: one whose key it knows (under another name, whatever
 name it claims) or one a transport named (`link --from NAME`). A key it does not know, on a `[listen]` port, hears
 "not known" whether or not another key holds the name it claims, so nobody can test which names exist there; such a
-dialer keeps retrying with backoff, and the far side's log says why.
+dialer keeps retrying with backoff, and the far side's log says why. The handshake alone tells nobody which names
+exist, but a group member allowed `introduce` can test names another way: it vouches for a guess under a key of its
+own and tries the handshake as it. A name held elsewhere stays with its holder, so that handshake is refused; a free
+one links. The far side logs a warning naming the member and the name each time a member vouches for a name held
+outside its group.
 
 ## Routing
 
@@ -335,8 +339,9 @@ The listener:
   can fill with addresses.
 - Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default) and closes after its
-  last use (`--uses`, 1 by default, at most 32) or after three failed attempts in all (a wrong code, or an exchange
-  that stops before proving the code, so nobody can hold the invite by starting exchanges and going quiet). It runs
+  last use (`--uses`, 1 by default, at most 32) or after three failed attempts in all (a wrong code, a refused name
+  or key, or an exchange that stops before the joiner confirms, so nobody can hold the invite by starting exchanges
+  and going quiet). It runs
   one exchange at a time: other joiners wait their turn within the 30 s a join may take, each holding one of the
   pending slots above, so parallel guesses never get more than three answers. With a wrong code neither side sends
   anything about itself. A code for several machines works for anyone who has it until its last use: read it out
@@ -346,7 +351,8 @@ The listener:
 - A joiner's name must be new to the inviter's mesh (config peers and introduced nodes alike), and its key unknown
   under another name, so it can never pose as one of the owner's machines; a join never rewrites an existing peer
   (one of the owner's machines joining by mistake is refused, its entry untouched). The joiner checks the inviter
-  the same way against what it knows.
+  the same way against what it knows. Every such refusal gets one answer, whatever the reason, and counts as a
+  failed attempt, so a code holder can test at most three names or keys and learns only that each cannot join.
 - The inviter dials the joiner's announced listener only when it lies on the network the join came from, so a
   joiner cannot make it connect to another machine.
 - mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
