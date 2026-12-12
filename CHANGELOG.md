@@ -18,7 +18,7 @@
 - `forward` makes a TCP port of another machine reachable here.
 - `note` keeps short facts for a project or for the whole mesh. New sessions see them when they start.
 - `workspace` compares a project folder between two of your own machines, syncs it, or keeps the two in step.
-  Nothing is lost: a replaced or removed file goes into a bin, and a file changed on both sides is kept twice.
+  A removed file goes into a bin, and a file changed on both sides is kept twice.
 - Teams: `invite` prints a short code, and `join` adds a machine to a group that sees only its own members. Their
   jobs run in a sandbox, within the group's rights and limits.
 - Notices go to the machine the person is using, or to a fallback command when nobody is there.
