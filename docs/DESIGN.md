@@ -1016,7 +1016,10 @@ With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-co
 instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
-connection fails; a peer without `dial` is dialed at its LAN address only. Records of other nodes (at most 1024) are
+connection fails; a peer without `dial` is dialed at its LAN address only. No record counts at a loopback,
+unspecified, multicast or IPv6 link-local address (IPv4-mapped ones are read as IPv4). A group peer's record counts
+only at an address on a local network, as other nodes' do; a peer outside groups may be found at any address.
+Records of other nodes (at most 1024) are
 kept, each only at an address on a local network (private, shared `100.64.0.0/10`, IPv4 link-local, unique local
 `fc00::/7`, or the network of an interface here), and matched whenever introductions change, so a record seen
 before its introduction still counts: one whose
