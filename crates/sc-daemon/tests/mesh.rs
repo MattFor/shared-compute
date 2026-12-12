@@ -933,6 +933,17 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_has_one_unread_total() {
+	four_chats_from_a_group_keep_three(|l| l.unread_per_group = 3).await;
+}
+
+/// R6. All members of a group share one node's hourly chat budget, so the names it introduces add none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_has_one_hourly_chat_budget() {
+	four_chats_from_a_group_keep_three(|l| l.chat_per_hour = 3).await;
+}
+
+/// Two members of a group send two chats each to `a`, whose limits `set` lowers so that only three fit.
+async fn four_chats_from_a_group_keep_three(set: fn(&mut sc_config::LimitsConfig)) {
 	use Permission::Message;
 	let (a, m1, m2) = (Home::new("a"), Home::new("m1"), Home::new("m2"));
 	let member = |h: &Home| PeerConfig {
@@ -944,7 +955,7 @@ async fn a_group_has_one_unread_total() {
 		name: "team".into(),
 		..Default::default()
 	}];
-	ca.limits.unread_per_group = 3;
+	set(&mut ca.limits);
 	ca.save(&a.paths).unwrap();
 	let ta = a.start().await;
 	// Bare meshes: each member sends a two chats.

@@ -633,20 +633,26 @@ impl Node {
 		}
 	}
 
-	/// Whether a chat from another node is within `[limits]`: its text length, that node's hourly count and bytes,
-	/// and how many of its messages, and of its group's (`group`), wait unread here.
+	/// Whether a chat from another node is within `[limits]`: its text length, the hourly count and bytes of that node
+	/// and of its group (`group`: all members share one node's), and how many of its messages, and of its group's,
+	/// wait unread here. A group's messages kept here, read or not, stay within `unread_per_group`: its oldest read
+	/// ones make room.
 	fn chat_fits(&self, from: &str, group: Option<&str>, chat: &Chat, bytes: usize) -> bool {
 		let l = self.cfg().limits.clone();
-		chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
+		let (hour, most) = (
+			Duration::from_secs(3600),
+			(l.chat_per_hour, l.chat_mb_per_hour.saturating_mul(1 << 20)),
+		);
+		let fits = chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
 			&& (self.store.inbox_unread_from(from) as u64) < l.unread_per_node
 			&& group.is_none_or(|g| (self.store.inbox_unread_in(g) as u64) < l.unread_per_group)
-			&& self.quotas.take(
-				from,
-				"chat",
-				Duration::from_secs(3600),
-				(l.chat_per_hour, l.chat_mb_per_hour.saturating_mul(1 << 20)),
-				bytes as u64,
-			)
+			&& self.quotas.take(from, "chat", hour, most, bytes as u64)
+			&& group.is_none_or(|g| self.quotas.take(g, "group chat", hour, most, bytes as u64));
+		if let Some(g) = group.filter(|_| fits) {
+			self.store
+				.inbox_make_room(g, usize::try_from(l.unread_per_group).unwrap_or(usize::MAX));
+		}
+		fits
 	}
 
 	/// `(may_run, may_store)`: the origin's `jobs` and `store` here. `sandbox`: the origin's group sandboxes its jobs,

@@ -892,7 +892,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
   from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
-  limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
+  limits) and Stash. All members together share one node's `limits.chat_per_hour` and `chat_mb_per_hour`. Unread
+  chats from all members together stop at `limits.unread_per_group` (1000), and so do their messages kept here, read
+  or not: the oldest read ones make room for a new one, unread ones always stay; each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
   nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
   together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with

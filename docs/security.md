@@ -216,8 +216,9 @@ promised to offers still arriving) and a reserve of free inodes; part-by-part fi
 directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but `Cancel`.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
-unicasts. A group's members also share that group's own limits (see below), and `limits.unread_per_group` (1000
-unread chats from all of them together). Each limit per node counts once per name, so the number of names is
+unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
+`chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
+here read or not: the oldest read ones make room). Each limit per node counts once per name, so the number of names is
 bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
@@ -336,9 +337,11 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   within `stash_max_gb`, within `stash.max_gb` (0 keeps none for a group's members), within `files.max_files`
   entries, above `stash.min_free_gb` and the free-inode reserve, counting other results still being written.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
-  node, so each name it adds brings its own chat budget. It brings at most 32 names (the first it lists), the group
-  at most 128, names in their 10-minute grace included, and all members' unread chats together stop at
-  `limits.unread_per_group`. The other group limits do not grow with the number of members.
+  node, so each name it adds brings its own unread count. It brings at most 32 names (the first it lists), the group
+  at most 128, names in their 10-minute grace included. All members together share one node's hourly chat budget
+  (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
+  `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
+  other group limits do not grow with the number of members.
 - Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
   that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
   member loses its dialer and link at once.

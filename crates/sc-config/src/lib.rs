@@ -425,15 +425,16 @@ impl Default for FilesConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsConfig {
-	/// Chat messages accepted from one node per hour.
+	/// Chat messages accepted from one node per hour, and from all members of one group together.
 	pub chat_per_hour: u64,
-	/// Chat bytes accepted from one node per hour, in MB.
+	/// Chat bytes accepted from one node per hour, in MB, and from all members of one group together.
 	pub chat_mb_per_hour: u64,
 	/// Longest chat text accepted (and sent), in KB.
 	pub chat_text_kb: u64,
 	/// Unread messages kept from one node; more are dropped until some are read.
 	pub unread_per_node: u64,
-	/// Unread messages kept from all members of one group together; more are dropped until some are read.
+	/// Unread messages kept from all members of one group together; more are dropped until some are read. Its
+	/// messages kept here, read or not, stay within it too: the oldest read ones make room.
 	pub unread_per_group: u64,
 	/// Drops (attachments, pushes) kept here from one node, in MB, until they expire or are deleted; more are refused.
 	pub files_mb_per_node: u64,
