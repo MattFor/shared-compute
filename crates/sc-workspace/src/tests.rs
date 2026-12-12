@@ -3,6 +3,7 @@
 
 use super::*;
 use sc_config::Config;
+use sc_proto::MirrorInfo;
 use std::fs;
 
 struct Two {
@@ -341,6 +342,30 @@ fn a_far_node_reads_removes_and_replaces_only_files_of_its_manifest() {
 		let got = answers_after(&send, &mut answers, m);
 		assert_eq!(refused(got).len(), 1);
 	}
+	// A listed file kept aside onto an ignored one, and an ignored one written as new: both land nowhere.
+	for (path, keep_as, expect) in [("src/a", Some(".env"), have("src/a")), (".env", None, None)] {
+		let entry = FileEntryT {
+			path: path.into(),
+			hash: <sha2::Sha256 as sha2::Digest>::digest(b"new").to_vec(),
+			size: 3,
+			..Default::default()
+		};
+		let keep_as = keep_as.map(String::from);
+		let put = WsMsg::Put {
+			entry,
+			expect,
+			keep_as,
+			bin: false,
+		};
+		assert!(answers_after(&send, &mut answers, put).is_empty());
+		let blob = WsMsg::Blob {
+			path: path.into(),
+			offset: 0,
+			data: b"new".to_vec(),
+			last: true,
+		};
+		assert_eq!(refused(answers_after(&send, &mut answers, blob)), [path]);
+	}
 	// Frames from another node for this pass go nowhere.
 	send(
 		"c",
@@ -379,4 +404,63 @@ async fn two_clones_of_one_project_keep_their_own_base() {
 	// The clone never held f: what b holds is new to it, not a file it removed.
 	let r = t.pass_at("clone", "~/proj", Mode::Status, false).await;
 	assert_eq!((r.error, r.pull, r.remove_there), (None, vec!["f".to_string()], vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_of_more_than_the_answer_cap_lands_whole() {
+	let t = Two::new(true);
+	let big = "x".repeat(256 << 10);
+	t.write(0, "proj/here", "h");
+	for i in 0..64 {
+		t.write(1, &format!("proj/{i}"), &big);
+	}
+	let r = t.pass(Mode::Pass, false).await;
+	assert_eq!(
+		(r.error.as_deref(), r.failed.len(), r.pull.len()),
+		(None, 0, 64),
+		"{:?}",
+		r.failed.first()
+	);
+	assert_eq!(t.read(0, "proj/63").map(|s| s.len()), Some(256 << 10));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_sync_take_the_far_path_and_direction_of_a_mirror() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "f");
+	let folder = root::local(&t.homes[0].join("proj"), &t.homes[0], &[]).unwrap();
+	assert_eq!(
+		(
+			t.a.request(&folder, "b", Mode::Status).far.as_str(),
+			folder.rel.as_str()
+		),
+		("~/proj", "~/proj")
+	);
+	let m = MirrorInfo {
+		node: "b".into(),
+		root: folder.root.display().to_string(),
+		far: "~/elsewhere".into(),
+		one_way: true,
+		..Default::default()
+	};
+	store::save_mirrors(&t.a.paths, &[m]).unwrap();
+	let r = t.a.request(&folder, "b", Mode::Status);
+	assert_eq!((r.far.as_str(), r.one_way), ("~/elsewhere", true));
+	assert_eq!(
+		t.a.request(&folder, "c", Mode::Status).far,
+		"~/proj",
+		"only for the mirror's peer"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_count_before_the_right() {
+	let t = Two::new(false);
+	t.write(0, "proj/f", "f");
+	for _ in 0..OPENS_PER_MINUTE {
+		let e = t.pass(Mode::Status, false).await.error.unwrap();
+		assert!(e.contains("does not share workspaces with a"), "{e}");
+	}
+	let e = t.pass(Mode::Status, false).await.error.unwrap();
+	assert!(e.contains("too many passes this minute"), "{e}");
 }

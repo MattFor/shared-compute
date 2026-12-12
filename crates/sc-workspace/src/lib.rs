@@ -35,30 +35,45 @@ pub use root::Folder;
 /// Outgoing frames: `(destination node, frame)`.
 pub type FrameTx = mpsc::Sender<(String, WorkspaceFrame)>;
 
-/// Where the far node's answers for a pass this node opened go, bounded by the bytes they hold ([`ANSWER_BYTES`]):
-/// they never wait, so serving and answers cannot block each other.
+/// Where the far node's answers for a pass this node opened go, bounded by the bytes they hold: they never wait,
+/// so serving and answers cannot block each other.
 #[derive(Clone)]
 struct Answers {
 	tx: mpsc::UnboundedSender<(usize, WsMsg)>,
 	held: Arc<AtomicUsize>,
+	/// Past this the pass ends: [`ANSWER_BYTES`] plus the files asked for now.
+	max: Arc<AtomicUsize>,
 }
 
-/// What the far node's answers for one pass may hold here before the pass ends.
-const ANSWER_BYTES: usize = 64 << 20;
+/// What the far node's answers for one pass may hold here, besides the files this node asked for, before the pass
+/// ends.
+const ANSWER_BYTES: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 
 /// The receiving half of [`Answers`].
 struct AnswerRx {
 	rx: mpsc::UnboundedReceiver<(usize, WsMsg)>,
 	held: Arc<AtomicUsize>,
+	max: Arc<AtomicUsize>,
 }
 
 fn answers() -> (Answers, AnswerRx) {
 	let (tx, rx) = mpsc::unbounded_channel();
-	let held = Arc::new(AtomicUsize::new(0));
-	(Answers { tx, held: held.clone() }, AnswerRx { rx, held })
+	let (held, max) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(ANSWER_BYTES)));
+	let a = Answers {
+		tx,
+		held: held.clone(),
+		max: max.clone(),
+	};
+	(a, AnswerRx { rx, held, max })
 }
 
 impl AnswerRx {
+	/// Allow `bytes` of asked-for files on top of [`ANSWER_BYTES`].
+	fn asked(&self, bytes: u64) {
+		let b = usize::try_from(bytes).unwrap_or(usize::MAX);
+		self.max.store(ANSWER_BYTES.saturating_add(b), Ordering::Relaxed);
+	}
+
 	/// The next answer; an error when the far node stays silent for [`IDLE`] or the pass ended.
 	async fn recv(&mut self) -> Result<WsMsg> {
 		let (w, m) = tokio::time::timeout(IDLE, self.rx.recv())
@@ -245,7 +260,8 @@ impl Workspaces {
 		// An answer counts only from the node the pass was opened with.
 		if peer == from {
 			let w = weight(&f.msg);
-			if a.held.fetch_add(w, Ordering::Relaxed) + w > ANSWER_BYTES || a.tx.send((w, f.msg)).is_err() {
+			let max = a.max.load(Ordering::Relaxed);
+			if a.held.fetch_add(w, Ordering::Relaxed) + w > max || a.tx.send((w, f.msg)).is_err() {
 				a.held.fetch_sub(w, Ordering::Relaxed);
 				// Its receiver then ends the pass.
 				opened.remove(&f.pass);

@@ -3,7 +3,7 @@
 
 use crate::disk::{self, Bin, TMP};
 use crate::engine::{Op, Plan, base_after, cap, conflict_name, is_conflict_copy, plan};
-use crate::{AnswerRx, Folder, GET_MAX, Workspaces, answers, lock, root, stamp, store};
+use crate::{AnswerRx, Folder, Workspaces, answers, lock, root, stamp, store};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::Config;
 use sc_jobs::fsx::{self, Incoming};
@@ -63,6 +63,25 @@ impl Drop for Opened<'_> {
 fn clean(s: &str) -> String {
 	let s: String = s.chars().filter(|c| !c.is_control()).take(300).collect();
 	s
+}
+
+/// Bytes of the files one `Get` asks for, besides the first: a bigger file goes alone.
+const BATCH_BYTES: u64 = crate::ANSWER_BYTES as u64 / 4;
+
+/// The files to ask for, in batches of at most [`WINDOW`] files and [`BATCH_BYTES`].
+fn batches(want: &HashMap<String, (FileEntry, Option<Have>, bool)>) -> Vec<Vec<String>> {
+	let (mut out, mut size): (Vec<Vec<String>>, u64) = (Vec::new(), 0);
+	for (p, w) in want {
+		match out.last_mut() {
+			Some(b) if b.len() < WINDOW && size.saturating_add(w.0.size) <= BATCH_BYTES => b.push(p.clone()),
+			_ => {
+				out.push(vec![p.clone()]);
+				size = 0;
+			}
+		}
+		size = size.saturating_add(w.0.size);
+	}
+	out
 }
 
 /// Take one answer for the files and removals in `pending`; false once the pass ended.
@@ -239,57 +258,63 @@ impl Workspaces {
 			incoming.expect(target.clone());
 			want.insert(src, (target, expect, conflict));
 		}
-		let paths: Vec<String> = want.keys().cloned().collect();
-		for chunk in paths.chunks(GET_MAX) {
-			self.send(peer, id, WsMsg::Get { paths: chunk.to_vec() }).await;
-		}
-		while !want.is_empty() {
-			let msg = match rx.recv().await {
-				Ok(m) => m,
-				Err(e) => {
-					failed.push(format!("{e:#}"));
-					break;
-				}
-			};
-			match msg {
-				WsMsg::Blob {
-					path,
-					offset,
-					data,
-					last,
-				} => {
-					let Some(target) = want.get(&path).map(|w| w.0.path.clone()) else {
-						continue;
-					};
-					let r = match incoming.blob(root, &target, offset, &data, last) {
-						Ok(None) => continue,
-						Ok(Some(a)) => {
-							let expect = want.get(&path).and_then(|w| w.1.clone());
-							disk::land(root, &target, expect.as_ref(), None, None, |_| a.place())
-						}
-						Err(e) => Err(e),
-					};
-					let conflict = want.remove(&path).is_some_and(|w| w.2);
-					match r {
-						Ok(()) if conflict => drop(landed.insert(path)),
-						Ok(()) => drop(done.insert(path)),
-						Err(e) => failed.push(format!("{path}: {e:#}")),
+		// One batch at a time, so the far node never sends more than this node asked for and can take.
+		let mut open = true;
+		for batch in batches(&want) {
+			if !open {
+				break;
+			}
+			rx.asked(batch.iter().filter_map(|p| want.get(p)).map(|w| w.0.size).sum());
+			self.send(peer, id, WsMsg::Get { paths: batch.clone() }).await;
+			while open && batch.iter().any(|p| want.contains_key(p)) {
+				let msg = match rx.recv().await {
+					Ok(m) => m,
+					Err(e) => {
+						failed.push(format!("{e:#}"));
+						open = false;
+						break;
 					}
+				};
+				match msg {
+					WsMsg::Blob {
+						path,
+						offset,
+						data,
+						last,
+					} => {
+						let Some(target) = want.get(&path).map(|w| w.0.path.clone()) else {
+							continue;
+						};
+						let r = match incoming.blob(root, &target, offset, &data, last) {
+							Ok(None) => continue,
+							Ok(Some(a)) => {
+								let expect = want.get(&path).and_then(|w| w.1.clone());
+								disk::land(root, &target, expect.as_ref(), None, None, |_| a.place())
+							}
+							Err(e) => Err(e),
+						};
+						let conflict = want.remove(&path).is_some_and(|w| w.2);
+						match r {
+							Ok(()) if conflict => drop(landed.insert(path)),
+							Ok(()) => drop(done.insert(path)),
+							Err(e) => failed.push(format!("{path}: {e:#}")),
+						}
+					}
+					WsMsg::Done { path, error } if want.remove(&path).is_some() => {
+						failed.push(format!("{path}: {}", clean(error.as_deref().unwrap_or("not sent"))));
+					}
+					WsMsg::Refused { reason } => {
+						failed.push(format!("the far node ended the pass: {}", clean(&reason)));
+						open = false;
+					}
+					_ => {}
 				}
-				WsMsg::Done { path, error } if want.remove(&path).is_some() => {
-					failed.push(format!("{path}: {}", clean(error.as_deref().unwrap_or("not sent"))));
-				}
-				WsMsg::Refused { reason } => {
-					failed.push(format!("the far node ended the pass: {}", clean(&reason)));
-					break;
-				}
-				_ => {}
 			}
 		}
+		rx.asked(0);
 		failed.extend(want.into_keys().map(|p| format!("{p}: no answer from {peer}")));
 		// What goes there: files, the near version of each conflict whose far version landed here, removals.
 		let mut pending = HashSet::new();
-		let mut open = true;
 		for op in ops {
 			while open && pending.len() >= WINDOW {
 				open = settle(rx, &mut pending, &mut done, &mut failed).await;

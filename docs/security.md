@@ -610,8 +610,8 @@ The rules that hold this:
   the right, so a peer without it gets at most 30 refusals a minute), 60 s of silence ends a pass with its
   temporary files, 32 manifest parts, 1000 paths per request, 64 files on their way at once, and this node's own
   `max_files`, `max_total_mb` and `max_file_mb` for what it takes in one pass. A folder over the caps is refused
-  during the walk, before its files are read. Answers for a pass this node opened hold at most 64 MiB; more ends
-  the pass.
+  during the walk, before its files are read. Answers for a pass this node opened hold at most the files it asked
+  for (each within its own `max_file_mb`) plus 64 MiB; more ends the pass.
 - A status holds the folder for its scan and removes temporary files that a stopped pass left there
   (`.sc-ws-tmp-*`). It writes nothing else.
 - Limits: the check before a rename and the rename are two steps, so an edit saved in the microseconds between

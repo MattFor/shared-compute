@@ -870,9 +870,11 @@ Have { hash, link }                         what a path holds: content hash, or 
   `workspace.max_files`, `max_total_mb` and `max_file_mb` of the far node. The far node reads, replaces and removes
   only paths of the manifest it sent in that pass; a new file may land wherever the job rules allow. `Open`s count
   before the right is checked.
-- **Flow**: the node that runs a pass sends files and removals 32 at a time and waits for their `Done`s. Answers
-  for a pass it opened never wait behind the files it serves: they go to the pass at once, up to 64 MiB held, past
-  which the pass ends. Requests from a peer queue for one worker; a full queue slows the links down.
+- **Flow**: the node that runs a pass asks for files in batches of at most 32 files and 16 MiB (a bigger file goes
+  alone), and sends files and removals 32 at a time; it waits for each batch before the next. Answers for a pass
+  it opened never wait behind the files it serves: they go to the pass at once, up to the files it asked for plus
+  64 MiB held, past which the pass ends. Requests from a peer queue for one worker; a full queue slows the links
+  down.
 - **Hint**: a hook whose event shows text sets `Register.notes`, and the `Registered` answer carries
   `workspace` lines. On a session's first such event the daemon asks each online peer it may open passes with for
   a status of the session's project, one after the other in the background (a status holds the folder), and waits
