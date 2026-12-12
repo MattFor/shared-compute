@@ -187,7 +187,9 @@ the clock was set is not rejected forever.
   signature on each copy, four nodes that all link to each other send each heartbeat 3 times, not 9.
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
-  up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing.
+  up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
+  its destination had when it was queued, and the key that held the name then, if any. It is sealed only while the
+  name has both, so a member that later takes the name, or a name nobody held yet, never gets it.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
@@ -320,7 +322,10 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), so a new machine joins the whole
   mesh by being added on one introducer. A node an
   introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
-  removing the introducer, or its `introduce`, from the config ends its introductions at once.
+  removing the introducer, or its `introduce`, from the config ends its introductions at once. A claim holds its
+  name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
+  whatever the order of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  their grace starts only once their introducer is heard again without them.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
@@ -718,7 +723,8 @@ takes its introducer's scope. Scopes partition everything a node passes on:
 - Introductions never cross scopes. What a group peer introduces lands in its group, with the group's
   `introduced_allow` and `introduced_send` (unset: the `[policy]` ones) narrowed to the group's `allow` and `send`;
   introducers outside groups are read first, so a group peer cannot claim a name the owner's mesh vouches for, and
-  never a config peer's.
+  never a config peer's. A name another group's member vouches for stays with that claim until its grace ends
+  (see Trust and policy).
   A node lists group peers only to their own group, so the owner's machines never learn a guest either.
 - Jobs from a node in a group with `sandbox = true` (its config peers and the nodes they introduce) arrive with
   `Delivery.sandbox`; the daemon sets `JobSpec.sandbox` on their `Submit` before `Executor::check`, whatever the
@@ -932,7 +938,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 
 - config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
-  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`.
+  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `introduced.txt` (introductions
+  outside groups: name, introducer and key per line).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
   `jobs.workspace_max_gb` are removed, least recently synced first, never one a job holds.

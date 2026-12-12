@@ -279,9 +279,11 @@ What a group peer can never learn or do through this node:
   scope, so a group peer cannot pass on (or replay) what it got elsewhere, and the owner's machines never hear the
   group through a machine that is in it too.
 - Introduce nodes outside its group: what it vouches for joins its group, with the group's `introduced_allow` (unset:
-  `policy.introduced_allow`) narrowed to the group's `allow`; it cannot take the name of a config peer or of a node
-  the owner's own introducers vouch for, not even while such an introducer restarts and its introductions wait out
-  their grace period.
+  `policy.introduced_allow`) narrowed to the group's `allow`. It cannot take the name of a config peer, nor a name
+  another introducer holds: a claim keeps its name while its introducer lists it and for 10 minutes after. The
+  owner's own introductions are kept on disk, so they also hold their names after this node restarts, until their
+  introducer is heard without them. A name nobody holds yet is the member's to take, but no message queued before
+  goes to it: each message in custody is sealed only to the scope and key its name had when it was sent.
 - Clear the sandbox: with `sandbox = true` (the default), the executing daemon marks every job from the group's
   peers sandboxed, whatever the job asked for.
 - Gain rights from the pairing: `join` exchanges only names, keys and a dial address; each side gives the other the

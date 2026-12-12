@@ -111,3 +111,84 @@ async fn custody_stays_with_the_key_it_was_queued_for() {
 	);
 	assert_eq!(o.store.outbox_len(), 1);
 }
+
+/// Until `o` has taken the newest `NodeInfo` of `by` that lists `n` peers.
+async fn heard_list(o: &T, by: &str, n: usize) {
+	until(&format!("o to hear {by} list {n}"), || {
+		o.mesh
+			.st()
+			.nodes
+			.get(by)
+			.and_then(|x| x.info.as_ref())
+			.is_some_and(|i| i.peers.len() == n)
+	})
+	.await;
+}
+
+/// The real carol, a node of group bb that dials `o`'s listener.
+async fn real_carol(o: &T, icarol: &Arc<Identity>) -> T {
+	let mut cc = cfg(icarol, vec![peer(&o.id, &[Permission::Message])]);
+	cc.peers[0].dial = Some(DialSpec::Tcp(tcp_for(&o.mesh).await));
+	let carol = start(icarol, cc);
+	until("carol to link to o", || o.mesh.st().link_to("carol").is_some()).await;
+	carol
+}
+
+/// F1. b1 (group bb) vouches for carol. a1 (group aa, a name sorting before b1) vouches for "carol" under its own key:
+/// carol stays in bb with her own key, and her link and dialer stay up.
+#[tokio::test]
+async fn a_member_cannot_take_a_name_another_group_vouches_for() {
+	let (io, ia1, ib1, icarol) = (ident("o"), ident("a1"), ident("b1"), ident("carol"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&ia1, &intro), peer(&ib1, &intro)], &["aa", "bb"]);
+	co.peers[0].group = Some("aa".into());
+	co.peers[1].group = Some("bb".into());
+	let o = start(&io, co);
+	let mut b1 = Raw::connect(&ib1, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	b1.send(&vouching(&b1, &[&icarol])).await;
+	until("o to know carol in bb", || {
+		o.mesh.group_of("carol").as_deref() == Some("bb")
+	})
+	.await;
+	let carol = real_carol(&o, &icarol).await;
+
+	let mut a1 = Raw::connect(&ia1, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	a1.send(&vouching(&a1, &[&ident("carol")])).await;
+	heard_list(&o, "a1", 1).await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert_eq!(o.mesh.st().key_of("carol"), Some(&icarol.public()));
+	assert_eq!(o.mesh.group_of("carol").as_deref(), Some("bb"));
+	assert!(o.mesh.st().link_to("carol").is_some(), "carol's link stays up");
+	assert!(carol.mesh.st().dials.get("o").is_some_and(|d| !d.stopped));
+}
+
+/// F1. o's own p vouches for q. o restarts, p stays silent, and group peer aaa vouches for "q" under its own key:
+/// q keeps its owner's key and scope, past the grace period too, because p has not been heard to drop it.
+#[tokio::test]
+async fn own_introductions_outlive_a_restart_while_their_introducer_sleeps() {
+	let (io, ip, ig, iq) = (ident("o"), ident("p"), ident("aaa"), ident("q"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&ip, &intro), peer(&ig, &intro)], &["team"]);
+	co.peers[1].group = Some("team".into());
+	let home = tempfile::tempdir().unwrap();
+	let o = start_in(&io, co.clone(), home.path(), None);
+	let mut p = Raw::connect(&ip, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[&iq])).await;
+	until("o to know p's q", || o.mesh.st().key_of("q") == Some(&iq.public())).await;
+	o.mesh.shutdown().await;
+	drop((o, p));
+
+	let o = start_in(&io, co, home.path(), None);
+	o.mesh.st().intro_grace_ms = 100;
+	let mut g = Raw::connect(&ig, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	g.send(&vouching(&g, &[&ident("q")])).await;
+	heard_list(&o, "aaa", 1).await;
+	// Past the grace and a housekeeping round.
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	assert_eq!(o.mesh.st().key_of("q"), Some(&iq.public()));
+	assert_eq!(o.mesh.group_of("q"), None, "q stays in o's own mesh");
+}

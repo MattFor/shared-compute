@@ -105,6 +105,10 @@ impl Paths {
 	pub fn jobs(&self) -> PathBuf {
 		self.state_dir.join("jobs.jsonl")
 	}
+	/// Introductions of this node's own mesh (outside groups), kept across restarts.
+	pub fn introduced(&self) -> PathBuf {
+		self.state_dir.join("introduced.txt")
+	}
 	/// Default workspace root.
 	pub fn workspaces(&self) -> PathBuf {
 		self.cache_dir.join("ws")

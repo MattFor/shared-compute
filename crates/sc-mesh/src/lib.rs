@@ -58,6 +58,8 @@ const SEAL_MARGIN: usize = 8 << 10;
 /// A node an introducer stops listing stays known this long: a restarted introducer may gossip before it knows
 /// its peers again.
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
+/// Most introductions read back from disk at start.
+const MAX_SAVED_INTROS: usize = 4096;
 /// A LAN address that failed is skipped this long (the configured dial is used meanwhile).
 const LAN_RETRY: Duration = Duration::from_secs(300);
 /// Most mDNS records of nodes that are not config peers kept for matching against introduced group members.
@@ -172,6 +174,11 @@ struct State {
 	introduced: BTreeMap<String, Intro>,
 	/// [`INTRO_GRACE_MS`], shorter in tests.
 	intro_grace_ms: u64,
+	/// Where the introductions outside groups are kept across restarts, and what it holds now.
+	intro_file: std::path::PathBuf,
+	intro_saved: BTreeMap<String, (String, PublicKey)>,
+	/// Group introductions of names held elsewhere that were logged already: (introducer, name).
+	intro_warned: BTreeSet<(String, String)>,
 	/// Shortest paths, used for forwarding.
 	routes: BTreeMap<String, Route>,
 	/// Nodes with a route and a usable prekey: what `reachable`, `hops` and `NodeUp`/`NodeDown` report.
@@ -353,6 +360,41 @@ fn shown(name: &str) -> &str {
 /// Free text from the wire, safe to log.
 fn clip(s: &str) -> String {
 	s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+/// Replace `p` with `b` through a private temporary file and a rename.
+fn write_private(p: &std::path::Path, b: &[u8]) -> Result<()> {
+	use std::io::Write;
+	let tmp = p.with_extension("tmp");
+	let mut f =
+		sc_config::os::private_file(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&tmp)?;
+	f.write_all(b)?;
+	f.sync_all()?;
+	drop(f);
+	std::fs::rename(&tmp, p)?;
+	Ok(())
+}
+
+/// The introductions outside groups saved by [`State::save_intros`] (`NAME INTRODUCER KEY` lines), as held but not
+/// yet heard about again; never this node or a config peer.
+fn load_intros(p: &std::path::Path, cfg: &Config, me: &str) -> BTreeMap<String, Intro> {
+	let text = std::fs::read_to_string(p).unwrap_or_default();
+	text.lines()
+		.take(MAX_SAVED_INTROS)
+		.filter_map(|l| {
+			let mut w = l.split_whitespace();
+			let (name, by, key) = (w.next()?, w.next()?, w.next()?);
+			let key = key.parse::<PublicKey>().ok().filter(|k| !k.is_legacy())?;
+			let ok = sc_config::is_name(name) && sc_config::is_name(by) && name != me && cfg.peer(name).is_none();
+			let intro = Intro {
+				key,
+				by: by.into(),
+				gone_ms: None,
+				group: None,
+			};
+			ok.then(|| (name.to_string(), intro))
+		})
+		.collect()
 }
 
 impl State {
@@ -605,21 +647,39 @@ impl State {
 
 	/// Rebuild the introduced set from the latest `NodeInfo.peers` of every introducer (to a fixpoint, so an
 	/// introduced introducer counts when the policy allows it), forget nodes no longer known, close their links.
-	/// An introduced node joins its introducer's scope. Introducers outside groups go first, and the owner's
-	/// introductions still in their grace period with them, so a group peer can never take a name this node's own
-	/// mesh vouches for, not even while an introducer restarts.
+	/// An introduced node joins its introducer's scope, and introducers outside groups go first. A claim holds its
+	/// name while its introducer lists it and for the grace period after, whatever the order of names, so no other
+	/// claim takes the name meanwhile. An introducer not heard from since this node started (its claims were read
+	/// from disk) has stopped listing nothing yet. So a group peer never takes a name this node's own mesh vouches
+	/// for, not even after a restart while that introducer sleeps.
 	fn recompute_trust(&mut self, me: &str) {
 		let now = now_ms();
 		let mut intro: BTreeMap<String, Intro> = BTreeMap::new();
+		let mut clashes: Vec<(String, String, Option<String>)> = Vec::new();
 		for groups in [false, true] {
+			for (n, old) in &self.introduced {
+				if old.group.is_some() != groups || intro.contains_key(n) || self.cfg.peer(n).is_some() || n == me {
+					continue;
+				}
+				let heard = self.nodes.get(&old.by).is_some_and(|x| x.info.is_some());
+				let gone_ms = if heard {
+					Some(old.gone_ms.unwrap_or(now))
+				} else {
+					old.gone_ms
+				};
+				if gone_ms.is_none_or(|g| now.saturating_sub(g) < self.intro_grace_ms) {
+					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
+				}
+			}
 			loop {
 				let mut added = false;
 				for (name, node) in &self.nodes {
 					let (known, may, group) = match (self.cfg.peer(name), intro.get(name)) {
-						(Some(p), _) => (Some(&p.key), p.may(Permission::Introduce), p.group.clone()),
+						(Some(p), _) => (p.key.clone(), p.may(Permission::Introduce), p.group.clone()),
+						// One in its grace introduces nobody.
 						(None, Some(i)) => (
-							Some(&i.key),
-							self.introduced_may_introduce(i.group.as_deref()),
+							i.key.clone(),
+							i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()),
 							i.group.clone(),
 						),
 						(None, None) => continue,
@@ -627,27 +687,46 @@ impl State {
 					if group.is_some() != groups {
 						continue;
 					}
-					let Some(info) = node.info.as_ref().filter(|_| may && known == Some(&node.key)) else {
+					let Some(info) = node.info.as_ref().filter(|_| may && known == node.key) else {
 						continue;
 					};
 					for p in &info.peers {
-						if p.name == me || !sc_config::is_name(&p.name) || self.cfg.peer(&p.name).is_some() {
+						if p.name == me || !sc_config::is_name(&p.name) {
 							continue;
 						}
 						// A protocol 2 key verifies nothing: wait for the introducer to pin the v2 one.
-						let key = PublicKey::from_slice(&p.key).ok().filter(|k| !k.is_legacy());
-						if let (false, Some(key)) = (intro.contains_key(&p.name), key) {
-							let (by, group) = (name.clone(), group.clone());
-							intro.insert(
-								p.name.clone(),
-								Intro {
-									key,
-									by,
-									gone_ms: None,
-									group,
-								},
-							);
-							added = true;
+						let Some(key) = PublicKey::from_slice(&p.key).ok().filter(|k| !k.is_legacy()) else {
+							continue;
+						};
+						let claim = Intro {
+							key,
+							by: name.clone(),
+							gone_ms: None,
+							group: group.clone(),
+						};
+						// Whether the holder has the same key, and the same scope.
+						let held = self
+							.cfg
+							.peer(&p.name)
+							.map(|c| (c.key == claim.key, c.group == claim.group))
+							.or_else(|| intro.get(&p.name).map(|i| (i.key == claim.key, i.group == claim.group)));
+						match held {
+							None => {
+								intro.insert(p.name.clone(), claim);
+								added = true;
+							}
+							Some((false, false)) => clashes.push((name.clone(), p.name.clone(), group.clone())),
+							// Still listed: by its own introducer, which may change the key, or by another of its scope.
+							Some((same_key, true)) => {
+								if let Some(i) = intro
+									.get_mut(&p.name)
+									.filter(|i| i.gone_ms.is_some() && (same_key || i.by == claim.by))
+								{
+									*i = claim;
+									added = true;
+								}
+							}
+							Some((true, false)) => {}
 						}
 					}
 				}
@@ -655,35 +734,42 @@ impl State {
 					break;
 				}
 			}
-			// Kept a while after its introducer stops listing it, unless the config took that introducer away.
-			let may_introduce = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
-				(Some(p), _) => p.may(Permission::Introduce),
-				(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()),
-				(None, None) => false,
-			};
-			let kept: Vec<(String, Intro)> = self
-				.introduced
-				.iter()
-				.filter(|(n, old)| {
-					old.group.is_some() == groups && !intro.contains_key(*n) && self.cfg.peer(n).is_none() && *n != me
-				})
-				.filter_map(|(n, old)| {
-					let gone = old.gone_ms.unwrap_or(now);
-					let keep = now.saturating_sub(gone) < self.intro_grace_ms && may_introduce(&old.by);
-					keep.then(|| {
-						(
-							n.clone(),
-							Intro {
-								gone_ms: Some(gone),
-								..old.clone()
-							},
-						)
-					})
-				})
-				.collect();
-			intro.extend(kept);
+			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away.
+			loop {
+				let may = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
+					(Some(p), _) => p.may(Permission::Introduce),
+					(None, Some(i)) => i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()),
+					(None, None) => false,
+				};
+				let lost: Vec<String> = intro
+					.iter()
+					.filter(|(_, i)| !may(&i.by))
+					.map(|(n, _)| n.clone())
+					.collect();
+				if lost.is_empty() {
+					break;
+				}
+				for n in lost {
+					intro.remove(&n);
+				}
+			}
 		}
 		self.introduced = intro;
+		// A group peer vouching for a name held elsewhere tests which names exist here: tell the owner once.
+		for (by, name, group) in clashes {
+			if self.intro_warned.len() >= 4096 {
+				self.intro_warned.clear();
+			}
+			if self.intro_warned.insert((by.clone(), name.clone())) {
+				warn!(
+					introducer = %by,
+					group = group.as_deref().unwrap_or_default(),
+					"vouches for {}, a name held here outside its group: ignored",
+					shown(&name)
+				);
+			}
+		}
+		self.save_intros();
 		let gone: Vec<String> = self
 			.nodes
 			.iter()
@@ -700,6 +786,24 @@ impl State {
 				Some(_) => l.queue.close("auth"),
 				None => l.queue.close("unknown"),
 			}
+		}
+	}
+
+	/// Keep the introductions outside groups on disk when they changed, so a restart frees none of their names.
+	fn save_intros(&mut self) {
+		let now: BTreeMap<String, (String, PublicKey)> = self
+			.introduced
+			.iter()
+			.filter(|(_, i)| i.group.is_none())
+			.map(|(n, i)| (n.clone(), (i.by.clone(), i.key.clone())))
+			.collect();
+		if now == self.intro_saved {
+			return;
+		}
+		let text: String = now.iter().map(|(n, (by, k))| format!("{n} {by} {k}\n")).collect();
+		match write_private(&self.intro_file, text.as_bytes()) {
+			Ok(()) => self.intro_saved = now,
+			Err(e) => warn!("cannot keep the introductions in {}: {e:#}", self.intro_file.display()),
 		}
 	}
 
@@ -1003,12 +1107,21 @@ impl Mesh {
 		if let Err(e) = prekeys.maintain(&identity, now_ms()) {
 			warn!("cannot make a prekey: {e}");
 		}
-		let state = State {
+		let intro_file = paths.introduced();
+		let introduced = load_intros(&intro_file, &cfg, &me);
+		let intro_saved = introduced
+			.iter()
+			.map(|(n, i)| (n.clone(), (i.by.clone(), i.key.clone())))
+			.collect();
+		let mut state = State {
 			cfg,
 			links: BTreeMap::new(),
 			nodes: BTreeMap::new(),
-			introduced: BTreeMap::new(),
+			introduced,
 			intro_grace_ms: INTRO_GRACE_MS,
+			intro_file,
+			intro_saved,
+			intro_warned: BTreeSet::new(),
 			routes: BTreeMap::new(),
 			reachable: BTreeSet::new(),
 			dials: BTreeMap::new(),
@@ -1021,6 +1134,8 @@ impl Mesh {
 			self_envs: BTreeMap::new(),
 			self_seq: 0,
 		};
+		// Drops what the config no longer allows (an introducer removed while this node was down).
+		state.recompute_trust(&me);
 		let mesh = Self {
 			inner: Arc::new(Inner {
 				me,
