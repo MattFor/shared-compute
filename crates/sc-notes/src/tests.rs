@@ -284,12 +284,14 @@ fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 	.unwrap();
 	assert_eq!(ids(&n.for_session(&me, "p")), [5, 4], "newest first, within 4 KiB");
 	assert!(n.for_session(&me, "p").is_empty(), "shown once");
-	n.take(&cfg, &body(vec![note(7, "p", 0), note(8, "q", 8)]), || true)
+	let mut mine_later = note(9, "p", 9);
+	mine_later.session = Some(me.clone());
+	n.take(&cfg, &body(vec![note(7, "p", 0), note(8, "q", 8), mine_later]), || true)
 		.unwrap();
 	assert_eq!(
 		ids(&n.for_session(&me, "p")),
 		[7],
-		"a later arrival shows at the next call, old or not"
+		"a later arrival shows at the next call, old or not; its own never"
 	);
 	let other = SessionAddr {
 		id: "s2".into(),
@@ -297,12 +299,12 @@ fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 	};
 	assert_eq!(
 		ids(&n.for_session(&other, "p")),
-		[5, 4],
+		[9, 5],
 		"another session starts with the newest"
 	);
 	assert_eq!(
 		ids(&n.list(Some("p"), false, &[])),
-		[5, 4, 3, 2, 1, 7],
+		[9, 5, 4, 3, 2, 1, 7],
 		"by date, newest first"
 	);
 	assert_eq!(ids(&n.list(None, true, &["FACT".into(), "8".into()])), [8]);
