@@ -149,7 +149,8 @@ impl Node {
 		let Some(child) = self.child.as_mut() else {
 			return;
 		};
-		let end = Instant::now() + Duration::from_secs(5);
+		// A stopped daemon gives its blocking work 2 s, after its jobs get 3 s to end.
+		let end = Instant::now() + Duration::from_secs(10);
 		loop {
 			if child.try_wait().unwrap().is_some() {
 				self.child = None;

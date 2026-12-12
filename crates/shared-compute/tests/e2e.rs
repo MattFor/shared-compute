@@ -2657,6 +2657,35 @@ fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
 /// Stopping a daemon cancels its jobs: `daemon --stop` names them first (the deploy of 2026-12-05 cancelled jobs
 /// without a word).
 #[cfg(unix)]
+/// ssh holds a link's input open after the daemon is gone: the link must end with the daemon, so the peer redials.
+#[test]
+fn a_link_process_ends_with_its_daemon_while_its_input_stays_open() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let mut link = a
+		.command(&["link", "--from", "nobody"], false)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap();
+	let _input = link.stdin.take();
+	std::thread::sleep(Duration::from_secs(1));
+	assert!(link.try_wait().unwrap().is_none(), "the link did not attach");
+	a.ok(&["daemon", "--stop"]);
+	let end = Instant::now() + Duration::from_secs(10);
+	let mut gone = false;
+	while !gone && Instant::now() < end {
+		gone = link.try_wait().unwrap().is_some();
+		std::thread::sleep(Duration::from_millis(100));
+	}
+	let _ = link.kill();
+	let _ = link.wait();
+	assert!(gone, "the link process outlived its daemon by 10 s");
+}
+
 #[test]
 fn stop_names_the_jobs_it_cancels() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();

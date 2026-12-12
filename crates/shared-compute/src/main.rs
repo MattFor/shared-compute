@@ -561,17 +561,19 @@ fn main() {
 	}));
 	let cli = Cli::parse();
 	let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
-	let code = match rt
-		.map_err(anyhow::Error::from)
-		.and_then(|rt| rt.block_on(dispatch(cli)))
-	{
+	let code = match rt.map_err(anyhow::Error::from).and_then(|rt| {
+		let r = rt.block_on(dispatch(cli));
+		// Dropping the runtime waits without end for blocking work: a stdin read (link, mcp) would hold the exit.
+		rt.shutdown_timeout(std::time::Duration::from_secs(2));
+		r
+	}) {
 		Ok(c) => c,
 		Err(e) => {
 			eprintln!("shared-compute: {e:#}");
 			1
 		}
 	};
-	// Exit here: a pending stdin read (link, mcp) would otherwise hold the runtime open.
+	// Threads still blocked end with the process.
 	std::process::exit(code);
 }
 

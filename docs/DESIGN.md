@@ -1306,6 +1306,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 
 The client starts the daemon when its socket does not answer, by running `daemon.spawn` (default: this executable
 with `daemon --detach`, in its own process group, output to `daemon.log`). `link` does the same before attaching.
+A `link` process ends within 2 s of its daemon closing the link, even while its input stays open (ssh holds it), so
+the peer sees the link end and redials.
 A platform where children die with their parent overrides `daemon.spawn` (for example a phone whose Linux userland
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
