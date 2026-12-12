@@ -332,8 +332,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   `stash.min_free_gb`, the free-inode reserve and `files.keep_days` still apply.
 - Stash: `stash_max_gb` caps what is held for the group, counting offers still arriving and every item by the
   group it was stored for, so introducing fresh names adds no room. Kept job results (`run --keep-remote`) count
-  toward it, and the executor checks them before it writes them: within `stash_max_gb`, within `stash.max_gb` (0
-  keeps none for a group's members), and above `stash.min_free_gb`.
+  toward it, and the executor keeps them only for a member allowed `store`. It checks them before it writes them:
+  within `stash_max_gb`, within `stash.max_gb` (0 keeps none for a group's members), within `files.max_files`
+  entries, above `stash.min_free_gb` and the free-inode reserve, counting other results still being written.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
   node, so each name it adds brings its own chat budget. It brings at most 32 names (the first it lists), the group
   at most 128, names in their 10-minute grace included, and all members' unread chats together stop at

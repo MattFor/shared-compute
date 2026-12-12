@@ -663,8 +663,10 @@ counts at least one 4 KiB block there, and so does each drop's folder, so many s
 either total. At most 4096 drops are kept from one node, and 4096 from one group.
 `<received>/.drops` records each drop's origin, size and the group it arrived for; a drop whose folder is gone
 (expired or deleted) no longer counts. The executor checks kept job results the same way before it writes them: a
-group member's only within `stash.max_gb` (0 keeps none for groups) and the group's `stash_max_gb`, another node's
-within `stash.max_gb` when it is set, and every one above `stash.min_free_gb`. An offer whose group the config no
+group member's only with `store` (as for a stash) and within `stash.max_gb` (0 keeps none for groups) and the
+group's `stash_max_gb`, another node's within `stash.max_gb` when it is set, and every one within `files.max_files`
+entries, above `stash.min_free_gb` and with a twentieth of the inodes free. Results still being written count, so
+jobs that finish together never share the same room. An offer whose group the config no
 longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.

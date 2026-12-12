@@ -565,7 +565,8 @@ impl Node {
 			}
 			kind::JOB => {
 				if let Ok(f) = from_cbor::<JobFrame>(&body) {
-					self.deliver_job(&from, may(Permission::Jobs), sandbox, group.as_deref(), f);
+					let rights = (may(Permission::Jobs), may(Permission::Store));
+					self.deliver_job(&from, rights, sandbox, group.as_deref(), f);
 				}
 			}
 			kind::STASH => {
@@ -648,13 +649,25 @@ impl Node {
 			)
 	}
 
-	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says. `group`: the origin's group as
-	/// this node sees it, whose limits its jobs run within.
-	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, group: Option<&str>, mut f: JobFrame) {
+	/// `(may_run, may_store)`: the origin's `jobs` and `store` here. `sandbox`: the origin's group sandboxes its jobs,
+	/// whatever its `Submit` says. `group`: the origin's group as this node sees it, whose limits its jobs run within.
+	fn deliver_job(
+		&self,
+		from: &str,
+		(may_run, may_store): (bool, bool),
+		sandbox: bool,
+		group: Option<&str>,
+		mut f: JobFrame,
+	) {
 		if let JobMsg::Submit(spec) = &mut f.msg {
 			spec.sandbox |= sandbox;
 			let limits = self.group_limits(group);
 			let verdict = match (&limits, may_run) {
+				// Kept results are a stash: a group member needs the same right for them.
+				(Ok(_), true) if spec.keep_remote && group.is_some() && !may_store => Err(format!(
+					"{from} may not keep results on {}: it may not store files there (run without --keep-remote)",
+					self.me
+				)),
 				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
 				(Err(e), true) => Err(e.clone()),
 				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),

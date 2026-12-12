@@ -57,7 +57,12 @@ struct Shared {
 	/// Woken when room may have appeared (load mode): a job ended or a reading arrived.
 	room_free: Notify,
 	clock: Mutex<Clock>,
+	/// Kept results being written: [`kept_room`] counts them until their `meta.json` exists.
+	keeping: Mutex<Vec<Keeping>>,
 }
+
+/// Kept results being written: item id, the origin's group, bytes.
+type Keeping = (String, Option<String>, u64);
 
 #[derive(Default)]
 struct State {
@@ -150,6 +155,7 @@ impl Executor {
 				load,
 				room_free: Notify::new(),
 				clock: Mutex::new(Arc::new(Instant::now)),
+				keeping: Mutex::default(),
 			}),
 		}
 	}
@@ -1357,15 +1363,32 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Re
 
 /// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
 /// group so it counts against that group's `stash_max_gb`.
-/// Whether kept results of `bytes` fit what this node holds for others in `dir`, as a stash offer would: a group's
-/// node within `stash.max_gb` (0 holds nothing for groups) and its group's `stash_max_gb`, another node within
-/// `stash.max_gb` when set; every origin leaves `stash.min_free_gb` free.
-pub(crate) fn kept_room(cfg: &Config, dir: &Path, group: Option<&GroupConfig>, bytes: u64) -> Result<()> {
+/// Whether kept results of `bytes` in `entries` files fit what this node holds for others in `dir`, as a stash offer
+/// would, counting results others are `keeping` now: a group's node within `stash.max_gb` (0 holds nothing for
+/// groups) and its group's `stash_max_gb`, another node within `stash.max_gb` when set; every origin within
+/// `files.max_files` entries, leaving `stash.min_free_gb` and a twentieth of the inodes free.
+pub(crate) fn kept_room(
+	cfg: &Config,
+	dir: &Path,
+	group: Option<&GroupConfig>,
+	(bytes, entries): (u64, u64),
+	keeping: &[Keeping],
+) -> Result<()> {
 	const GB: u64 = 1 << 30;
 	let st = &cfg.stash;
+	if entries > cfg.files.max_files {
+		bail!(
+			"{entries} entries are over the {} entry limit (files.max_files) for results kept on {}",
+			cfg.files.max_files,
+			cfg.name
+		);
+	}
 	// Sizes from each item's `meta.json`, the way the stash counts them.
 	let held = |keep: &dyn Fn(Option<&str>) -> bool| -> u64 {
-		let mut sum = bytes;
+		let mut sum = keeping
+			.iter()
+			.filter(|k| keep(k.1.as_deref()))
+			.fold(bytes, |s, k| s.saturating_add(k.2));
 		for origin in fs::read_dir(dir).into_iter().flatten().flatten() {
 			for item in fs::read_dir(origin.path()).into_iter().flatten().flatten() {
 				if let Ok(b) = fs::read(item.path().join("meta.json"))
@@ -1398,11 +1421,25 @@ pub(crate) fn kept_room(cfg: &Config, dir: &Path, group: Option<&GroupConfig>, b
 	if (group.is_some() || st.max_gb > 0) && held(&|_| true) > st.max_gb.saturating_mul(GB) {
 		bail!("no room: {} holds at most {} GB for others", cfg.name, st.max_gb);
 	}
-	let free = os::free_disk(dir).unwrap_or(0);
-	if free.saturating_sub(bytes) < st.min_free_gb.saturating_mul(GB) {
+	let vfs = os::disk_space(dir).unwrap_or_default();
+	let writing = keeping.iter().fold(bytes, |s, k| s.saturating_add(k.2));
+	if vfs.free.saturating_sub(writing) < st.min_free_gb.saturating_mul(GB) {
 		bail!("not enough free disk: {} keeps {} GB free", cfg.name, st.min_free_gb);
 	}
+	// Empty files cost no space but an inode each.
+	if vfs.inodes > 0 && vfs.inodes_free.saturating_sub(entries) < vfs.inodes / 20 {
+		bail!("not enough free inodes on {}", cfg.name);
+	}
 	Ok(())
+}
+
+/// Gives back the room [`keep`] took for kept results once their `meta.json` is written, or they failed.
+struct Kept<'a>(&'a Mutex<Vec<Keeping>>, String);
+
+impl Drop for Kept<'_> {
+	fn drop(&mut self) {
+		lock(self.0).retain(|k| k.0 != self.1);
+	}
 }
 
 fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
@@ -1413,8 +1450,14 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 		sc_config::expand_home(&s.cfg.stash.dir)
 	};
 	fsx::private_dir(&dir)?;
-	kept_room(&s.cfg, &dir, asker.group, files.iter().map(|e| e.size).sum())?;
-	let id = MsgId::random().to_string();
+	let (id, bytes) = (MsgId::random().to_string(), files.iter().map(|e| e.size).sum());
+	// Checked and taken in one step, so jobs that finish together never share the same room.
+	let _room = {
+		let mut k = lock(&s.keeping);
+		kept_room(&s.cfg, &dir, asker.group, (bytes, files.len() as u64), &k)?;
+		k.push((id.clone(), asker.group.map(|g| g.name.clone()), bytes));
+		Kept(&s.keeping, id.clone())
+	};
 	let item = dir.join(origin).join(&id);
 	let fdir = item.join("files");
 	for d in [&fdir, &item, &dir.join(origin), &dir] {

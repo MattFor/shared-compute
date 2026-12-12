@@ -1829,6 +1829,8 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 		files_max_mb: 1,
 		..Default::default()
 	}];
+	// Room for others' stashes, so only the missing `store` stops the member's kept results.
+	ca.stash.max_gb = 1;
 	ca.save(&a.paths).unwrap();
 	for h in [&b, &c] {
 		h.config(vec![a.peer(&[Message], true)]).save(&h.paths).unwrap();
@@ -1874,6 +1876,17 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 	);
 	let r = c.ask(send(&c)).await;
 	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
+
+	// R2. Kept results are a stash: a member without `store` keeps none here; a plain peer still can.
+	let keep = |h: &Home| {
+		let ApiRequest::Run(mut r) = job(h) else { unreachable!() };
+		(r.keep_remote, r.shell) = (true, Some("echo x > out.txt".into()));
+		ApiRequest::Run(r)
+	};
+	let events = b.stream(keep(&b)).await;
+	assert!(format!("{events:?}").contains("may not keep results"), "{events:?}");
+	let events = c.stream(keep(&c)).await;
+	assert!(format!("{events:?}").contains("Kept"), "{events:?}");
 
 	// The limits come from the live config: a reload lifts them for the next job.
 	let mut ca = Config::load(&a.paths).unwrap();

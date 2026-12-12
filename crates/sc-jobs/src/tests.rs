@@ -1234,20 +1234,35 @@ fn kept_results_stay_within_the_stash_limits() {
 		stash_max_gb,
 		..Default::default()
 	};
-	let refused =
-		|c: &Config, g: Option<&GroupConfig>, bytes| kept_room(c, d.path(), g, bytes).unwrap_err().to_string();
+	let room = |c: &Config, g: Option<&GroupConfig>, bytes| kept_room(c, d.path(), g, (bytes, 1), &[]);
+	let refused = |c: &Config, g: Option<&GroupConfig>, bytes| room(c, g, bytes).unwrap_err().to_string();
 	assert!(
-		kept_room(&c, d.path(), None, GB).is_ok(),
+		room(&c, None, GB).is_ok(),
 		"stash.max_gb 0: the owner's own nodes as before"
 	);
 	assert!(refused(&c, Some(&team(0)), 1).contains("stash.max_gb is 0"));
 	c.stash.max_gb = 2;
-	assert!(kept_room(&c, d.path(), Some(&team(0)), GB / 2).is_ok());
+	assert!(room(&c, Some(&team(0)), GB / 2).is_ok());
 	assert!(
 		refused(&c, Some(&team(1)), 1).contains("stash_max_gb"),
 		"the group holds 1 GB already"
 	);
 	assert!(refused(&c, None, GB + 1).contains("at most 2 GB"));
+
+	// R2. Results another job of the group is writing now count before their meta.json exists, and so do files.
+	let writing = [("y".to_string(), Some("team".to_string()), GB / 2)];
+	let both = kept_room(&c, d.path(), Some(&team(2)), (GB / 2 + 1, 1), &writing);
+	assert!(
+		both.unwrap_err().to_string().contains("stash_max_gb"),
+		"two jobs at once"
+	);
+	assert!(kept_room(&c, d.path(), Some(&team(2)), (GB / 2, 1), &writing).is_ok());
+	let many = kept_room(&c, d.path(), None, (0, c.files.max_files + 1), &[]);
+	assert!(
+		many.unwrap_err().to_string().contains("files.max_files"),
+		"empty files count"
+	);
+
 	c.stash.min_free_gb = u64::MAX / GB;
 	assert!(refused(&c, None, 1).contains("free disk"));
 }
