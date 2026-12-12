@@ -900,7 +900,11 @@ ApiRequest =
   Status | Nodes | Sessions { all } | Caps { needs }
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
-  Register { session: SessionInfo }          // hooks and `whoami` announce a session
+  Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane> }
+                                             // hooks and `whoami` announce a session; hooks add its activity (Wake)
+  Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s }
+                                             // a native waiter (Agents, Wake): Woken, or End when it is not woken
+  Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session
   Run(RunRequest) | Jobs | Cancel { job }
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
@@ -917,6 +921,9 @@ ApiResponse =
   Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
+  Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
+Activity = working | started | stopped
+Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
          | Output { stream, data_b64 } | Exited { code, signal, ms } | Artefact { path, size }
          | Skipped { path, reason } | Kept { entry } | Failed { reason }
@@ -974,6 +981,7 @@ these differences (all inside the per-OS modules):
 | battery                                                                         | `/sys/class/power_supply`                  | `pmset` (each probe refresh)    | `Win32_Battery` (each probe refresh)                                                                                                                         |
 | presence                                                                        | X11                                        | `ioreg` (`HIDIdleTime`)         | `idle_command` only                                                                                                                                          |
 | sessions, `whoami`                                                              | `/proc`                                    | sysinfo (libproc)               | sysinfo (process API); `.exe` dropped from names                                                                                                             |
+| wake by `keys`                                                                  | tmux                                       | tmux                            | none                                                                                                                                                         |
 | uplink kind, metered                                                            | `/sys`, `/proc/net/route`, NetworkManager  | unknown                         | unknown                                                                                                                                                      |
 | hash cache stamp                                                                | size, mtime, ctime, inode                  | same                            | size, write and creation time                                                                                                                                |
 
@@ -1056,6 +1064,14 @@ chat_text_kb = 64
 unread_per_node = 200
 notices_per_minute = 10
 notify_commands = 2             # at once, for all nodes
+
+[wake]                          # an idle session starts a turn when a message arrives (Agents, Wake)
+native = true                   # through the agent's own background hook (Claude Code)
+keys = []                       # agents whose tmux pane gets a fixed line typed: only those with a marker (codex)
+notice = true                   # otherwise a notice names the session
+min_gap_s = 60                  # per session, every method
+per_hour = 20
+from_groups = false             # group members' messages wake too
 
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none
@@ -1161,6 +1177,83 @@ Reply: shared-compute send --reply <id> "..."
 `shared-compute whoami` walks up the process tree to the nearest known agent process and prints its session address;
 `send` and `inbox` use it by default.
 
+### Wake
+
+A message for an idle session wakes it: the session starts a turn by itself and sees the message. The node that holds
+the session decides, when the message lands in that session's inbox. Nothing new goes over the wire, so a node one
+version older sends and receives as before.
+
+**State.** The daemon keeps, for each local session its hooks report, what they last said: its activity (`working`
+after a prompt or tool event, `started` after a session start, `stopped` after a stop event) and when, its agent
+process, its tmux pane, its live waiter and its recent wakes. Hooks send it in `Register`, waiters in `Waiter`. It
+stays on this node: `SessionInfo`, which is gossiped, does not change. A `working` state older than 10 minutes counts
+as idle for `notice` only, since an interrupted turn may fire no stop event. At most 256 sessions are kept; a session
+whose agent process is gone is dropped.
+
+**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
+one of this node's config peers without `group`. A group member's message (a config peer with `group`, or a node in
+a group by introduction) wakes only with `[wake] from_groups = true`. A node known only by introduction never wakes
+a session. A message that may not wake stays in the inbox for the next hook event, as before.
+
+**Methods**, tried in this order for an idle session that holds a message that may wake it:
+
+1. `native` (`[wake] native`, default on): the agent's own way to start a turn from a background hook. Claude Code
+   runs `shared-compute waiter claude EVENT` from a `Stop` and a `SessionStart` hook with `asyncRewake: true`. The
+   waiter sends `Waiter` and blocks. The daemon answers `Woken` once the session is `started` or `stopped` and holds
+   a message that may wake it, within the limits. The waiter prints exactly the text `hook` would inject (the
+   formatter of `hook_output`) on stderr, marks those messages read with `Ack` by id, and exits 2. Claude Code then
+   starts a turn with that text. Every other end exits 0 and prints nothing: replaced, session gone, wake off, time
+   up, daemon absent. A waiter killed after the answer and before `Ack` leaves the messages unread, so the next hook
+   event shows them: none is lost, and in normal running none shows twice. A start-event waiter sends its request
+   2 s late, so the start hook marks read what it showed first. A `SessionStart` from compaction (`source:
+   "compact"`), which may run mid-turn, ends its waiter at once.
+2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
+   Enter; the agent's prompt hook then shows the message. Only an adapter with a verified empty-prompt marker has
+   it (Codex). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
+   learns that the session is idle. Every check runs at the moment of typing:
+   - the session's last hook event was a stop event;
+   - the pane named by the hook's `TMUX` and `TMUX_PANE` (else by the agent process's own) still runs the agent
+     process: the pane's process is that process or one of its ancestors;
+   - the pane is in no tmux mode, and the last non-empty line of the visible pane holds the marker.
+
+   Then the line is typed literally, 300 ms pass, the pane is read again and must show the line, and Enter is sent
+   once, never retried. When a check fails, nothing more is sent and the wake falls to `notice`. The line is
+   `KEYS_LINE`, chosen by this node: no byte of it comes from a message, a sender's name or any remote field. tmux
+   is reached through the socket the pane's `TMUX` names, with the values checked and passed as arguments. Windows
+   has no `keys`.
+3. `notice` (`[wake] notice`, default on): a notice by the `active` route, topic `agent-message`, naming the session
+   (its name or folder, its address) and the sending node. It carries nothing of the text.
+
+A session that is `working` gets none of them: its own hooks show the message at its next event.
+
+**One waiter per session.** Claude Code starts a new background hook at every `Stop`, so waiters would stack. Each
+`Waiter` replaces the one before for that session: the older is answered `End`, and its process exits 0 without
+output. A waiter also ends when its session's agent process is gone. While a waiter waits, the daemon counts its
+session as alive, even when no hook refreshed it for 10 minutes.
+
+**Limits.** Claude Code does not stop a wake loop (43 wakes in a row, measured), and two sessions that answer each
+other would wake each other until a usage limit. So the daemon limits the wakes of each session, by any method:
+`[wake] min_gap_s` (default 60) between two, and `per_hour` (default 20) in any hour. A wake the limits hold back
+waits until they allow it; a hook event in the meantime shows the messages as before. The first woken text after a
+hold starts with one fixed line of this node, built only from its own numbers:
+
+```text
+[shared-compute] wake limit: a session here is woken at most once per 60 s and 20 times an hour ([wake] in the config), so this wake waited. If two agents keep waking each other, end the exchange.
+```
+
+It has no wrapper and no quote mark, and a message cannot produce it: every line of a message is quoted. It is the
+only text a waiter prints besides the wrapped messages.
+
+**Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
+registers the waiter with `timeout` 3900, and the waiter asks for at most 3600 s, so it ends by itself first (a
+62-minute wait is measured: see HOOKS.md). A session whose waiter ended and that fires no new stop event gets
+`notice`: the model is never woken only to start a new waiter.
+
+**Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
+it once per stop event. A woken turn ends with a stop event like any other, so its finish is announced, once.
+
+**No trust change.** No hook and no MCP tool can change `[wake]`: only the person, in the config.
+
 ## CLI
 
 ```text
@@ -1205,6 +1298,7 @@ shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
 shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute waiter AGENT EVENT                  a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
 ```
