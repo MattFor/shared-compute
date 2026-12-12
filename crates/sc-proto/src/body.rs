@@ -301,7 +301,11 @@ pub struct SessionInfo {
 /// The start of a session id that an address shows: 8 characters, or 13 of a UUIDv7. The first 8 of a UUIDv7
 /// are a clock that sessions started within one minute share (Codex), so they would name each other.
 pub fn short_id(id: &str) -> &str {
-	let n = if id.len() == 36 && id.as_bytes()[14] == b'7' { 13 } else { 8 };
+	let n = if id.len() == 36 && id.as_bytes()[14] == b'7' {
+		13
+	} else {
+		8
+	};
 	id.char_indices().nth(n).map_or(id, |(i, _)| &id[..i])
 }
 
