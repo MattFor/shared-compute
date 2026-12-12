@@ -259,6 +259,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 				activity: None,
 				pane: None,
 				hint: None,
+				person: false,
 			})
 			.await;
 	} else {
@@ -496,6 +497,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 		);
 	}
 	line(true, "PATH", st.path_env.clone());
+	if let Some(off) = &st.wake_off {
+		line(false, "wake", off.clone());
+	}
 	if let Ok(ApiResponse::Nodes { nodes }) = c.request(&ApiRequest::Nodes).await
 		&& let Some(me) = nodes.iter().find(|n| n.info.name == st.name)
 	{

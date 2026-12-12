@@ -339,6 +339,7 @@ impl Node {
 			path_env: self.path_env.clone(),
 			listen: self.listening().iter().map(ToString::to_string).collect(),
 			hint: crate::hint::line(self),
+			wake_off: lock(&self.wake).foreground_line(),
 		}
 	}
 

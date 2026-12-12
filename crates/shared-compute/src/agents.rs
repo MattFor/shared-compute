@@ -75,12 +75,15 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		.ok()?;
 	// Only events that can carry text ask for the pressure hint (and so use its slot).
 	let shows = has(a.hook_events(), event);
+	let prompt = has(a.prompt_events(), event);
 	let hint = match c
 		.request(&ApiRequest::Register {
 			session: session.clone(),
 			activity: a.activity(event),
 			pane: sc_agents::tmux_pane(session.pid),
 			hint: shows.then(|| sc_agents::subagent(input).unwrap_or_default()),
+			// One bit, never the prompt.
+			person: prompt && sc_agents::person_prompt(input),
 		})
 		.await
 		.ok()?
@@ -88,7 +91,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		ApiResponse::Hint { line } => Some(line),
 		_ => None,
 	};
-	if has(a.prompt_events(), event) {
+	if prompt {
 		let client_ip = ["SSH_CONNECTION", "SSH_CLIENT"]
 			.iter()
 			.find_map(|k| std::env::var(k).ok()?.split_whitespace().next().map(String::from));
@@ -151,6 +154,8 @@ const WAITER_WAIT_S: u64 = 7 * 24 * 3600;
 const WAITER_TIMEOUT_S: u64 = WAITER_WAIT_S + 3600;
 /// Longest pause between two tries to reach a daemon that went away (a restart).
 const WAITER_RETRY: Duration = Duration::from_secs(5);
+/// How long a stop waiter looks for its session record to show the hook in the background.
+const WAITER_BACKGROUND: Duration = Duration::from_secs(3);
 
 /// `shared-compute hook AGENT EVENT+wait`: a native wake waiter (DESIGN.md, Agents, Wake), run by the agent's
 /// background hook. Exits 2 with the wrapped messages on stderr when the daemon wakes the session; else exits 0.
@@ -161,6 +166,7 @@ pub fn waiter(agent: &str, event: &str) -> ! {
 }
 
 fn waiter_run(agent: &str, event: &str) -> Option<()> {
+	let at_ms = sc_proto::now_ms();
 	let a = sc_agents::adapter(agent).filter(|a| has(a.wake_events(), event))?;
 	let (tx, rx) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
@@ -194,12 +200,27 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 	}
 	std::thread::sleep(delay.saturating_sub(start.elapsed()));
 	(session.pid, session.hooks) = (Some(pid), true);
+	// A Claude Code that runs this hook in the foreground would wait on it, up to a week: its record says so.
+	let background = activity != Activity::Stopped || {
+		while !sc_agents::claude_hook_in_background(pid, &home, at_ms) && start.elapsed() < WAITER_BACKGROUND {
+			std::thread::sleep(Duration::from_millis(200));
+		}
+		sc_agents::claude_hook_in_background(pid, &home, at_ms)
+	};
 	let rt = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()
 		.ok()?;
 	rt.block_on(async {
 		let paths = Paths::resolve().ok()?;
+		if !background {
+			// Said once to the daemon, which logs it and shows it in `doctor`.
+			let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
+				.await
+				.ok()?;
+			let _ = c.request(&ApiRequest::WaiterForeground { session }).await;
+			return None;
+		}
 		let end = Instant::now() + Duration::from_secs(WAITER_WAIT_S);
 		let mut pause = Duration::from_secs(1);
 		let mut reached = false;
@@ -217,6 +238,7 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 					session: session.clone(),
 					activity,
 					wait_s: left.as_secs().max(1),
+					at_ms,
 				};
 				match c.request(&req).await {
 					Ok(ApiResponse::Woken { messages, note }) => break (c, messages, note),

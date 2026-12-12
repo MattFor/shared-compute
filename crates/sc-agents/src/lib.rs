@@ -218,12 +218,39 @@ pub fn process(pid: u32) -> Option<ProcInfo> {
 /// 2.1.346), so a wake waiter would hold it for the waiter's whole life. The record says how it started:
 /// `entrypoint` is `cli` only for the terminal UI (`sdk-cli` for `-p`).
 pub fn claude_interactive(pid: u32, home: &Path, id: &str) -> bool {
-	let record = agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
-		.join("sessions")
-		.join(format!("{pid}.json"));
 	let says = |v: &Value, k: &str, want: &str| v.get(k).and_then(Value::as_str) == Some(want);
 	!claude_headless(pid)
-		&& read_json(&record).is_some_and(|v| says(&v, "sessionId", id) && says(&v, "entrypoint", "cli"))
+		&& read_json(&claude_record(pid, home))
+			.is_some_and(|v| says(&v, "sessionId", id) && says(&v, "entrypoint", "cli"))
+}
+
+/// Whether Claude Code process `pid` runs a `Stop` hook that started at `since_ms` (wall clock) in the background,
+/// by its session record (measured on 2.1.341 and 2.1.346): while a foreground hook runs, `status` stays `busy`
+/// from the turn's prompt, before the hook began; a background one turns it `idle` at once. A status set since is a
+/// new turn. A record without these fields says nothing, so no.
+pub fn claude_hook_in_background(pid: u32, home: &Path, since_ms: u64) -> bool {
+	read_json(&claude_record(pid, home)).is_some_and(|v| {
+		let str_of = |k: &str| v.get(k).and_then(Value::as_str);
+		let since = v.get("statusUpdatedAt").and_then(Value::as_u64);
+		str_of("kind") == Some("interactive")
+			&& (str_of("status") == Some("idle") || since.is_some_and(|t| t >= since_ms))
+	})
+}
+
+/// Claude Code process `pid`'s session record.
+fn claude_record(pid: u32, home: &Path) -> PathBuf {
+	agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
+		.join("sessions")
+		.join(format!("{pid}.json"))
+}
+
+/// Whether a prompt event's `input` holds a prompt a person typed: not a native wake's (Claude Code starts those
+/// with `<task-notification>`, measured) and not one of the fixed lines `keys` types.
+pub fn person_prompt(input: &Value) -> bool {
+	input.get("prompt").and_then(Value::as_str).is_some_and(|p| {
+		let p = p.trim();
+		!p.is_empty() && !p.starts_with("<task-notification>") && !keys::LINES.contains(&p)
+	})
 }
 
 /// Whether process `pid` (gone counts) was started with `-p` or `--print`: a quick check before the session

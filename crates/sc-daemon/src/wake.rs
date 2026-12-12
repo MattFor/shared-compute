@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufRead;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Sessions kept at most.
 const KEEP: usize = 256;
@@ -25,6 +25,11 @@ const FORGET: Duration = Duration::from_secs(12 * 3600);
 
 /// Subagents of one session whose last pressure hint is remembered.
 const SUBAGENTS: usize = 64;
+/// Longest subagent name, in bytes: the hook cuts it to 128 characters of at most 4 bytes.
+const SUBAGENT_LEN: usize = 4 * 128;
+/// After a start or stop event, how long a session with a native waiter to come gets no notice: the waiter
+/// registers up to 3 s after its event.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// A session: `(agent, id)`.
 pub(crate) type Key = (String, String);
@@ -34,6 +39,8 @@ struct Sess {
 	activity: Activity,
 	/// When the activity was reported.
 	at: Instant,
+	/// The wall clock (ms) of the event that reported it: a waiter's older event does not overwrite a hook's newer one.
+	at_ms: u64,
 	/// Its agent process.
 	pid: Option<u32>,
 	pane: Option<Pane>,
@@ -41,6 +48,10 @@ struct Sess {
 	waiter: Option<u64>,
 	/// Wakes within the last hour, oldest first.
 	wakes: VecDeque<Instant>,
+	/// When this daemon started: the gap holds from it as from a wake, so a restart does not wake at once.
+	boot: Option<Instant>,
+	/// Wakes since a person last prompted the session (`[wake] unattended`).
+	unattended: u32,
 	/// The limits held a wake back, and no woken text has said so yet.
 	held: bool,
 	/// Messages a wake was used for.
@@ -54,10 +65,13 @@ impl Sess {
 		Self {
 			activity,
 			at: Instant::now(),
+			at_ms: 0,
 			pid: None,
 			pane: None,
 			waiter: None,
 			wakes: VecDeque::new(),
+			boot: None,
+			unattended: 0,
 			held: false,
 			handled: HashSet::new(),
 			hinted: VecDeque::new(),
@@ -73,10 +87,11 @@ impl Sess {
 		if per_hour == 0 {
 			return None;
 		}
+		// Bounded, so a huge config value cannot overflow the clock.
+		let gap = Duration::from_secs(cfg.min_gap_s.min(HOUR.as_secs()));
 		let mut at = now;
 		if let Some(last) = self.wakes.back() {
-			// Bounded, so a huge config value cannot overflow the clock.
-			at = at.max(*last + Duration::from_secs(cfg.min_gap_s.min(HOUR.as_secs())));
+			at = at.max(*last + gap);
 		}
 		if self.wakes.len() >= per_hour {
 			at = at.max(self.wakes[self.wakes.len() - per_hour] + HOUR);
@@ -84,13 +99,20 @@ impl Sess {
 		Some(at)
 	}
 
-	/// Take one wake now if the limits allow it; else remember that they held one back.
+	/// Take one wake now if the limits allow it; else remember that they held one back. The gap after the daemon's
+	/// start delays a wake too, without counting as a limit that held it.
 	fn take(&mut self, now: Instant, cfg: &WakeConfig) -> Result<(), Option<Instant>> {
+		let after_boot = self
+			.boot
+			.map(|b| b + Duration::from_secs(cfg.min_gap_s.min(HOUR.as_secs())));
 		match self.allowed_at(now, cfg) {
-			Some(at) if at <= now => {
-				self.wakes.push_back(now);
-				Ok(())
-			}
+			Some(at) if at <= now => match after_boot.filter(|b| *b > now) {
+				Some(b) => Err(Some(b)),
+				None => {
+					self.wakes.push_back(now);
+					Ok(())
+				}
+			},
 			later => {
 				self.held = true;
 				Err(later)
@@ -98,14 +120,22 @@ impl Sess {
 		}
 	}
 
+	/// Woken `unattended` times in a row with no person's prompt: notices only until one.
+	fn capped(&self, cfg: &WakeConfig) -> bool {
+		cfg.unattended > 0 && self.unattended >= cfg.unattended
+	}
+
 	fn idle(&self) -> bool {
 		self.activity != Activity::Working
 	}
 
-	/// A wake was used: the session runs a turn now, so nothing else wakes it before its next stop event.
-	fn woken(&mut self, messages: &[InboxItem]) {
+	/// A wake was used: the session runs a turn now, so nothing else wakes it before its next stop event. True when
+	/// it was the last one before a person prompts the session again.
+	fn woken(&mut self, messages: &[InboxItem], cfg: &WakeConfig) -> bool {
 		self.handled.extend(messages.iter().map(|m| m.id));
-		(self.activity, self.at) = (Activity::Working, Instant::now());
+		(self.activity, self.at, self.at_ms) = (Activity::Working, Instant::now(), sc_proto::now_ms());
+		self.unattended = self.unattended.saturating_add(1);
+		self.capped(cfg)
 	}
 }
 
@@ -114,29 +144,54 @@ impl Sess {
 pub(crate) struct Wake {
 	sessions: HashMap<Key, Sess>,
 	next_waiter: u64,
+	/// When this daemon started (`None` in unit tests).
+	boot: Option<Instant>,
+	/// The last session found with its waiter in the foreground, and when (wall clock, ms).
+	foreground: Option<(Key, u64)>,
 }
 
 impl Wake {
-	/// The entry for `key`, made when missing; the oldest one without a waiter goes when the map is full.
+	/// The state of a daemon starting now: every session counts as woken at this moment (`min_gap_s`).
+	pub(crate) fn started() -> Self {
+		Self {
+			boot: Some(Instant::now()),
+			..Self::default()
+		}
+	}
+
+	/// The entry for `key`, made when missing. When the map is full the oldest one without a waiter goes, else the
+	/// oldest one (its waiter then ends).
 	fn entry(&mut self, key: Key, activity: Activity) -> &mut Sess {
 		if !self.sessions.contains_key(&key) && self.sessions.len() >= KEEP {
 			let oldest = self
 				.sessions
 				.iter()
-				.filter(|(_, s)| s.waiter.is_none())
-				.min_by_key(|(_, s)| s.at)
+				.min_by_key(|(_, s)| (s.waiter.is_some(), s.at))
 				.map(|(k, _)| k.clone());
 			if let Some(k) = oldest {
 				self.sessions.remove(&k);
 			}
 		}
-		self.sessions.entry(key).or_insert_with(|| Sess::new(activity))
+		let boot = self.boot;
+		self.sessions.entry(key).or_insert_with(|| Sess {
+			boot,
+			..Sess::new(activity)
+		})
+	}
+
+	/// Whether a new waiter for `key` fits: its session is known, or the map has room, or a session without a waiter
+	/// can go. A full map of waiters takes no more.
+	fn room_for_waiter(&self, key: &Key) -> bool {
+		self.sessions.contains_key(key)
+			|| self.sessions.len() < KEEP
+			|| self.sessions.values().any(|s| s.waiter.is_none())
 	}
 
 	/// Whether session `key`'s subagent `sub` (empty: its main thread) may see the pressure hint at `now`, at most
-	/// once per [`crate::hint::EVERY`]; with `take`, it sees it now. A session no hook reported sees none.
+	/// once per [`crate::hint::EVERY`]; with `take`, it sees it now. A session no hook reported sees none, and nor
+	/// does a subagent name longer than [`SUBAGENT_LEN`].
 	pub(crate) fn hint_due(&mut self, key: &Key, sub: &str, now: Instant, take: bool) -> bool {
-		let Some(s) = self.sessions.get_mut(key) else {
+		let Some(s) = self.sessions.get_mut(key).filter(|_| sub.len() <= SUBAGENT_LEN) else {
 			return false;
 		};
 		s.hinted
@@ -153,14 +208,32 @@ impl Wake {
 		true
 	}
 
-	/// A hook reported `activity`; true when it changed.
-	fn report(&mut self, key: Key, activity: Activity, pid: Option<u32>, pane: Option<Pane>) -> bool {
-		let s = self.entry(key, activity);
-		let changed = s.activity != activity;
-		(s.activity, s.at) = (activity, Instant::now());
-		s.pid = pid.or(s.pid);
-		s.pane = pane.or(s.pane.take());
+	/// A hook or a waiter reported; true when the activity changed. A waiter's report older than the last report (a
+	/// waiter that reconnects after a restart, mid-turn) keeps the activity.
+	fn report(&mut self, key: Key, r: Report) -> bool {
+		let s = self.entry(key, r.activity);
+		let newer = !r.waiter || r.at_ms >= s.at_ms;
+		let changed = newer && s.activity != r.activity;
+		if newer {
+			(s.activity, s.at, s.at_ms) = (r.activity, Instant::now(), s.at_ms.max(r.at_ms));
+		}
+		s.pid = r.pid.or(s.pid);
+		s.pane = r.pane.or(s.pane.take());
+		if r.person {
+			s.unattended = 0;
+		}
 		changed
+	}
+
+	/// Why native wake was last found off here, for `status`.
+	pub(crate) fn foreground_line(&self) -> Option<String> {
+		self.foreground.as_ref().map(|((agent, id), at)| {
+			let ago = sc_proto::now_ms().saturating_sub(*at) / 60_000;
+			format!(
+				"native wake off for {agent}:{id} ({ago} min ago): the agent ran its waiter in the foreground (no \
+				 asyncRewake), so it gets notices instead; update the agent"
+			)
+		})
 	}
 
 	/// Sessions with a live waiter (they count as alive without hook events).
@@ -221,14 +294,52 @@ fn candidates(node: &Node, key: &Key, handled: &mut HashSet<MsgId>) -> Vec<Inbox
 		.collect()
 }
 
+/// What a hook or a waiter says about a session.
+struct Report {
+	activity: Activity,
+	/// Wall clock (ms) of the hook event.
+	at_ms: u64,
+	pid: Option<u32>,
+	pane: Option<Pane>,
+	/// A person prompted the session.
+	person: bool,
+	/// From a waiter, whose event may be older than what hooks said since.
+	waiter: bool,
+}
+
 /// A hook's `Register`: keep what it says about the session.
-pub(crate) fn report(node: &Node, s: &SessionInfo, activity: Option<Activity>, pane: Option<Pane>) {
+pub(crate) fn report(node: &Node, s: &SessionInfo, activity: Option<Activity>, pane: Option<Pane>, person: bool) {
 	let Some(activity) = activity else { return };
 	let pane = pane.filter(|p| Pane::from_env(&p.socket, &p.pane).as_ref() == Some(p));
-	let changed = lock(&node.wake).report((s.agent.clone(), s.id.clone()), activity, s.pid, pane);
-	if changed {
+	let r = Report {
+		activity,
+		at_ms: sc_proto::now_ms(),
+		pid: s.pid,
+		pane,
+		person,
+		waiter: false,
+	};
+	if lock(&node.wake).report((s.agent.clone(), s.id.clone()), r) {
 		node.inbox_seq.send_modify(|n| *n += 1);
 	}
+}
+
+/// A waiter found its hook in the foreground and ended: say so once per session in the log, and in `status`.
+pub(crate) fn foreground(node: &Node, s: &SessionInfo) {
+	if sc_agents::adapter(&s.agent).is_none() {
+		return;
+	}
+	let key = (s.agent.clone(), sc_config::text::one_line(&s.id, 64));
+	let mut w = lock(&node.wake);
+	if w.foreground.as_ref().is_none_or(|(k, _)| *k != key) {
+		warn!(
+			session = %key.1,
+			"native wake is off for this {} session: it runs its waiter in the foreground (no asyncRewake), so it gets \
+			 notices instead; update the agent",
+			key.0
+		);
+	}
+	w.foreground = Some((key, sc_proto::now_ms()));
 }
 
 /// Whether `pid` is a live process of `agent` (proof that a hook runs under that agent).
@@ -239,13 +350,15 @@ fn runs_agent(agent: &str, pid: Option<u32>) -> bool {
 	pid.and_then(sc_agents::process).is_some_and(|p| a.owns(&p))
 }
 
+/// The session agent process `pid` names now (its session record), if known.
+fn session_named(agent: &str, pid: u32) -> Option<String> {
+	let (a, home) = (sc_agents::adapter(agent)?, sc_config::home_dir().ok()?);
+	a.session_of(pid, std::path::Path::new("/"), &home).map(|s| s.id)
+}
+
 /// Whether agent process `pid` now names a session other than `id` (unknown: no).
 fn runs_other_session(agent: &str, pid: u32, id: &str) -> bool {
-	let (Some(a), Ok(home)) = (sc_agents::adapter(agent), sc_config::home_dir()) else {
-		return false;
-	};
-	a.session_of(pid, std::path::Path::new("/"), &home)
-		.is_some_and(|s| s.id != id)
+	session_named(agent, pid).is_some_and(|s| s != id)
 }
 
 /// The limit line, built from this node's own numbers only.
@@ -257,32 +370,62 @@ fn held_note(cfg: &WakeConfig) -> String {
 	)
 }
 
-/// Serve one `Waiter`: wait until the session may be woken and answer `Woken`, or answer `End`.
+/// The line that opens the last wake before a person prompts the session again, from this node's own numbers.
+fn last_note(cfg: &WakeConfig) -> String {
+	format!(
+		"[shared-compute] this is the last wake until a person prompts this session: it was woken {} times in a row \
+		 without one ([wake] unattended in the config). End any exchange with other agents now.",
+		cfg.unattended
+	)
+}
+
+/// Serve one `Waiter`: wait until the session may be woken and answer `Woken`, or answer `End`. `at_ms`: when its
+/// hook event fired (wall clock).
 pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 	node: &Arc<Node>,
 	session: SessionInfo,
 	activity: Activity,
 	pane: Option<Pane>,
 	wait_s: u64,
+	at_ms: u64,
 	r: &mut R,
 ) -> ApiResponse {
 	let has_native = sc_agents::adapter(&session.agent).is_some_and(|a| !a.wake_events().is_empty());
-	if !node.cfg().wake.native
+	let cfg = node.cfg();
+	// Only for a live process of the agent whose own session record names this session.
+	if !cfg.wake.native
 		|| !has_native
 		|| activity == Activity::Working
 		|| !runs_agent(&session.agent, session.pid)
+		|| !session
+			.pid
+			.is_some_and(|pid| session_named(&session.agent, pid).is_some_and(|s| s == session.id))
 	{
 		return ApiResponse::End;
+	}
+	let key = (session.agent.clone(), session.id.clone());
+	{
+		let w = lock(&node.wake);
+		if !w.room_for_waiter(&key) || w.sessions.get(&key).is_some_and(|s| s.capped(&cfg.wake)) {
+			return ApiResponse::End;
+		}
 	}
 	if node.register(session.clone()).is_err() {
 		return ApiResponse::End;
 	}
-	let key = (session.agent.clone(), session.id.clone());
 	let me = {
 		let mut w = lock(&node.wake);
 		w.next_waiter += 1;
 		let n = w.next_waiter;
-		w.report(key.clone(), activity, session.pid, pane);
+		let r = Report {
+			activity,
+			at_ms,
+			pid: session.pid,
+			pane,
+			person: false,
+			waiter: true,
+		};
+		w.report(key.clone(), r);
 		w.entry(key.clone(), activity).waiter = Some(n);
 		n
 	};
@@ -316,8 +459,9 @@ async fn waiting<R: AsyncBufRead + Unpin>(node: &Node, key: &Key, me: u64, wait_
 			if s.waiter != Some(me) || !cfg.wake.native || !s.pid.is_some_and(sc_config::os::pid_alive) {
 				return ApiResponse::End;
 			}
-			// After `/clear` the same process runs another session: this one is gone.
-			if s.pid.is_some_and(|pid| runs_other_session(&key.0, pid, &key.1)) {
+			// After `/clear` the same process runs another session: this one is gone. One woken too often in a row
+			// gets notices only.
+			if s.pid.is_some_and(|pid| runs_other_session(&key.0, pid, &key.1)) || s.capped(&cfg.wake) {
 				return ApiResponse::End;
 			}
 			if s.idle() {
@@ -327,8 +471,9 @@ async fn waiting<R: AsyncBufRead + Unpin>(node: &Node, key: &Key, me: u64, wait_
 				if !messages.is_empty() {
 					// Held back: the next tick looks again.
 					if s.take(now, &cfg.wake).is_ok() {
-						s.woken(&messages);
-						let note = std::mem::take(&mut s.held).then(|| held_note(&cfg.wake));
+						let last = s.woken(&messages, &cfg.wake).then(|| last_note(&cfg.wake));
+						let held = std::mem::take(&mut s.held).then(|| held_note(&cfg.wake));
+						let note = last.into_iter().chain(held).reduce(|a, b| format!("{a} {b}"));
 						return ApiResponse::Woken { messages, note };
 					}
 				}
@@ -351,19 +496,41 @@ enum Plan {
 	Notice,
 }
 
-/// The plan for a session (`keys`: this agent has `keys` turned on and a marker, and the session a pane).
-fn plan(s: &Sess, now: Instant, cfg: &WakeConfig, keys: bool) -> Plan {
-	if s.activity == Activity::Working && now.duration_since(s.at) < STALE {
+/// The plan for a session (`keys`: this agent has `keys` turned on and a marker, and the session a pane; `native`:
+/// native wake is on and the agent has wake events).
+fn plan(s: &Sess, now: Instant, cfg: &WakeConfig, keys: bool, native: bool) -> Plan {
+	let age = now.duration_since(s.at);
+	if s.activity == Activity::Working && age < STALE {
 		return Plan::Nothing;
 	}
-	let idle = s.idle();
-	if idle && s.waiter.is_some() {
+	// Its waiter registers a few seconds after the event: a notice now would take the wake from it.
+	if native && s.idle() && s.waiter.is_none() && age < GRACE {
+		return Plan::Nothing;
+	}
+	let notice = if cfg.notice { Plan::Notice } else { Plan::Nothing };
+	if s.capped(cfg) {
+		return notice;
+	}
+	if s.idle() && s.waiter.is_some() {
 		return Plan::Nothing;
 	}
 	if s.activity == Activity::Stopped && keys {
 		return Plan::Keys;
 	}
-	if cfg.notice { Plan::Notice } else { Plan::Nothing }
+	notice
+}
+
+/// One session's turn in a round of the task.
+struct Todo {
+	key: Key,
+	plan: Plan,
+	messages: Vec<InboxItem>,
+	/// The keys line.
+	line: &'static str,
+	/// When the plan was made after the session's stop event.
+	at: Instant,
+	/// Woken too often in a row: the notice says why it got no wake.
+	capped: bool,
 }
 
 /// Type keys or send a notice for sessions that hold messages that may wake them and no waiter serves.
@@ -381,20 +548,21 @@ pub(crate) async fn task(node: Arc<Node>) {
 
 async fn round(node: &Arc<Node>) {
 	let cfg = node.cfg();
-	let mut todo: Vec<(Key, Plan, Vec<InboxItem>, bool, Instant)> = Vec::new();
+	let mut todo: Vec<Todo> = Vec::new();
 	{
 		let mut w = lock(&node.wake);
 		w.prune();
 		let now = Instant::now();
 		for (key, s) in w.sessions.iter_mut() {
-			let marker = sc_agents::adapter(&key.0).and_then(|a| a.prompt_marker());
+			let a = sc_agents::adapter(&key.0);
 			let keys = sc_agents::keys::AVAILABLE
-				&& marker.is_some()
+				&& a.as_ref().and_then(|a| a.prompt_marker()).is_some()
 				&& cfg.wake.keys.contains(&key.0)
 				&& s.pane.is_some()
 				&& s.pid.is_some();
-			let p = plan(s, now, &cfg.wake, keys);
-			if p == Plan::Nothing {
+			let native = cfg.wake.native && a.is_some_and(|a| !a.wake_events().is_empty());
+			let plan = plan(s, now, &cfg.wake, keys, native);
+			if plan == Plan::Nothing {
 				continue;
 			}
 			let mut handled = std::mem::take(&mut s.handled);
@@ -405,32 +573,46 @@ async fn round(node: &Arc<Node>) {
 			}
 			s.handled.extend(messages.iter().map(|m| m.id));
 			let held = std::mem::take(&mut s.held);
-			todo.push((key.clone(), p, messages, held, s.at));
+			let last = cfg.wake.unattended > 0 && s.unattended.saturating_add(1) >= cfg.wake.unattended;
+			let line = match (last, held) {
+				(true, _) => sc_agents::keys::KEYS_LINE_LAST,
+				(false, true) => sc_agents::keys::KEYS_LINE_HELD,
+				(false, false) => sc_agents::keys::KEYS_LINE,
+			};
+			let capped = s.capped(&cfg.wake);
+			todo.push(Todo {
+				key: key.clone(),
+				plan,
+				messages,
+				line,
+				at: s.at,
+				capped,
+			});
 		}
 	}
-	for (key, p, messages, held, at) in todo {
-		if p == Plan::Keys {
-			match keys(node, &key, held, at).await {
+	for t in todo {
+		if t.plan == Plan::Keys {
+			match keys(node, &t.key, t.line, t.at).await {
 				// The typed line starts a turn.
 				Ok(()) => {
-					if let Some(s) = lock(&node.wake).sessions.get_mut(&key) {
-						s.woken(&messages);
+					if let Some(s) = lock(&node.wake).sessions.get_mut(&t.key) {
+						s.woken(&t.messages, &cfg.wake);
 					}
 					continue;
 				}
-				Err(e) => debug!(session = %key.1, "no keys: {e}"),
+				Err(e) => debug!(session = %t.key.1, "no keys: {e}"),
 			}
 			if !cfg.wake.notice {
 				continue;
 			}
 		}
-		notify(node, &key, &messages).await;
+		notify(node, &t.key, &t.messages, t.capped.then_some(cfg.wake.unattended)).await;
 	}
 }
 
-/// Type the fixed line into the session's pane, all checks done now.
+/// Type `line` into the session's pane, all checks done now.
 /// `planned`: when the plan was made after the session's stop event; any hook event since then cancels the keys.
-async fn keys(node: &Arc<Node>, key: &Key, held: bool, planned: Instant) -> Result<(), String> {
+async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant) -> Result<(), String> {
 	let (pane, pid) = {
 		let w = lock(&node.wake);
 		let s = w.sessions.get(key).ok_or("the session is gone")?;
@@ -444,19 +626,15 @@ async fn keys(node: &Arc<Node>, key: &Key, held: bool, planned: Instant) -> Resu
 	};
 	let a = sc_agents::adapter(&key.0).ok_or("no such agent")?;
 	let marker = a.prompt_marker().ok_or("no prompt marker")?;
-	let line = if held {
-		sc_agents::keys::KEYS_LINE_HELD
-	} else {
-		sc_agents::keys::KEYS_LINE
-	};
 	let path = node.path_env.clone();
 	tokio::task::spawn_blocking(move || sc_agents::keys::type_line(&pane, pid, &|p| a.owns(p), marker, &path, line))
 		.await
 		.map_err(|e| e.to_string())?
 }
 
-/// A notice naming the session and the nodes its messages came from; nothing of their text.
-async fn notify(node: &Arc<Node>, key: &Key, messages: &[InboxItem]) {
+/// A notice naming the session and the nodes its messages came from; nothing of their text. `capped`: the session
+/// was woken this many times in a row with no prompt from a person, so it got no wake.
+async fn notify(node: &Arc<Node>, key: &Key, messages: &[InboxItem], capped: Option<u32>) {
 	let s = node.inbox_session(Some(SessionAddr {
 		node: node.me.clone(),
 		agent: key.0.clone(),
@@ -471,10 +649,13 @@ async fn notify(node: &Arc<Node>, key: &Key, messages: &[InboxItem]) {
 	let folder = std::path::Path::new(&s.cwd)
 		.file_name()
 		.map(|f| f.to_string_lossy().into_owned());
+	let why = capped.map_or_else(String::new, |n| {
+		format!("; no wake: it was woken {n} times in a row with no prompt from a person ([wake] unattended)")
+	});
 	let notice = Notice {
 		topic: "agent-message".into(),
 		title: s.name.clone().or(folder).unwrap_or_else(|| key.0.clone()),
-		body: format!("a message from {} is waiting for {}", from.join(", "), s.addr()),
+		body: format!("a message from {} is waiting for {}{why}", from.join(", "), s.addr()),
 		urgency: "normal".into(),
 		icon: key.0.clone(),
 		session: Some(SessionAddr {
@@ -499,6 +680,18 @@ mod tests {
 			min_gap_s,
 			per_hour,
 			..Default::default()
+		}
+	}
+
+	/// What a hook reports now.
+	fn hook(activity: Activity, pid: Option<u32>) -> Report {
+		Report {
+			activity,
+			at_ms: sc_proto::now_ms(),
+			pid,
+			pane: None,
+			person: false,
+			waiter: false,
 		}
 	}
 
@@ -532,25 +725,29 @@ mod tests {
 		let mut s = Sess::new(Activity::Working);
 		let now = s.at;
 		assert_eq!(
-			plan(&s, now, &c, true),
+			plan(&s, now, &c, true, false),
 			Plan::Nothing,
 			"a working session sees it at its next hook"
 		);
 		assert_eq!(
-			plan(&s, now + STALE, &c, true),
+			plan(&s, now + STALE, &c, true, false),
 			Plan::Notice,
 			"an interrupted turn gets a notice, never keys"
 		);
 		s.activity = Activity::Stopped;
-		assert_eq!(plan(&s, now, &c, true), Plan::Keys);
-		assert_eq!(plan(&s, now, &c, false), Plan::Notice);
+		assert_eq!(plan(&s, now, &c, true, false), Plan::Keys);
+		assert_eq!(plan(&s, now, &c, false, false), Plan::Notice);
 		s.activity = Activity::Started;
-		assert_eq!(plan(&s, now, &c, true), Plan::Notice, "keys only after a stop event");
+		assert_eq!(
+			plan(&s, now, &c, true, false),
+			Plan::Notice,
+			"keys only after a stop event"
+		);
 		s.waiter = Some(1);
-		assert_eq!(plan(&s, now, &c, true), Plan::Nothing, "the waiter wakes it");
+		assert_eq!(plan(&s, now, &c, true, false), Plan::Nothing, "the waiter wakes it");
 		s.activity = Activity::Working;
 		assert_eq!(
-			plan(&s, now + STALE, &c, true),
+			plan(&s, now + STALE, &c, true, false),
 			Plan::Notice,
 			"a waiter does not fire mid-turn"
 		);
@@ -560,7 +757,25 @@ mod tests {
 		};
 		s.waiter = None;
 		s.activity = Activity::Started;
-		assert_eq!(plan(&s, now, &off, true), Plan::Nothing);
+		assert_eq!(plan(&s, now, &off, true, false), Plan::Nothing);
+	}
+
+	/// Claude Code's start waiter registers 2 s after the start hook, its stop waiter up to 3 s after the stop hook: a
+	/// message in between waits for it, and gets a notice only when no waiter came.
+	#[test]
+	fn a_native_session_gets_no_notice_before_its_waiter_registers() {
+		let c = WakeConfig::default();
+		for activity in [Activity::Started, Activity::Stopped] {
+			let s = Sess::new(activity);
+			let now = s.at;
+			assert_eq!(plan(&s, now + Duration::from_secs(1), &c, false, true), Plan::Nothing);
+			assert_eq!(plan(&s, now + Duration::from_secs(6), &c, false, true), Plan::Notice);
+			assert_eq!(
+				plan(&s, now + Duration::from_secs(1), &c, false, false),
+				Plan::Notice,
+				"an agent with no waiter gets its notice at once"
+			);
+		}
 	}
 
 	#[test]
@@ -568,7 +783,7 @@ mod tests {
 		let mut w = Wake::default();
 		w.entry(("claude".into(), "waited".into()), Activity::Stopped).waiter = Some(1);
 		for i in 0..KEEP + 10 {
-			w.report(("claude".into(), format!("s{i}")), Activity::Working, None, None);
+			w.report(("claude".into(), format!("s{i}")), hook(Activity::Working, None));
 		}
 		assert_eq!(w.sessions.len(), KEEP);
 		assert!(w.waited().contains(&("claude".to_string(), "waited".to_string())));
@@ -585,10 +800,114 @@ mod tests {
 			gone.wait().unwrap();
 			gone.id()
 		};
-		w.report(("codex".into(), "dead".into()), Activity::Stopped, Some(dead), None);
+		w.report(("codex".into(), "dead".into()), hook(Activity::Stopped, Some(dead)));
 		w.prune();
 		assert!(!w.sessions.contains_key(&("codex".to_string(), "dead".to_string())));
 		assert!(w.sessions.contains_key(&("claude".to_string(), "waited".to_string())));
+	}
+
+	#[test]
+	fn the_map_stays_bounded_when_every_session_has_a_waiter() {
+		let mut w = Wake::default();
+		for i in 0..KEEP + 10 {
+			w.entry(("claude".into(), format!("w{i}")), Activity::Stopped).waiter = Some(i as u64);
+		}
+		assert!(w.sessions.len() <= KEEP, "{} sessions kept", w.sessions.len());
+		let (known, new) = (
+			("claude".to_string(), "w20".to_string()),
+			("claude".to_string(), "x".to_string()),
+		);
+		assert!(
+			w.room_for_waiter(&known) && !w.room_for_waiter(&new),
+			"a full map of waiters takes no new one"
+		);
+	}
+
+	/// The daemon restarts mid-turn: the turn's next hook says `working`, then the waiter reconnects with its stop
+	/// event. The session must stay working, so no message wakes it mid-turn.
+	#[test]
+	fn a_waiter_that_reconnects_mid_turn_keeps_the_session_working() {
+		let mut w = Wake::default();
+		let key: Key = ("claude".into(), "s".into());
+		let stop = sc_proto::now_ms() - 60_000;
+		w.report(key.clone(), hook(Activity::Working, None));
+		let again = Report {
+			at_ms: stop,
+			waiter: true,
+			..hook(Activity::Stopped, None)
+		};
+		assert!(!w.report(key.clone(), again));
+		assert_eq!(w.sessions[&key].activity, Activity::Working);
+		// A waiter for a newer event (the turn ended) is newer than the hook.
+		let fresh = Report {
+			at_ms: sc_proto::now_ms() + 1,
+			waiter: true,
+			..hook(Activity::Stopped, None)
+		};
+		assert!(w.report(key.clone(), fresh));
+		assert_eq!(w.sessions[&key].activity, Activity::Stopped);
+	}
+
+	/// After a restart every session counts as woken when the daemon started, so `min_gap_s` holds across it.
+	#[test]
+	fn a_restarted_daemon_waits_the_gap_before_any_wake() {
+		let c = cfg(60, 20);
+		let mut w = Wake::started();
+		let boot = w.boot.unwrap();
+		let s = w.entry(("claude".into(), "s".into()), Activity::Stopped);
+		assert_eq!(
+			s.take(boot + Duration::from_secs(1), &c),
+			Err(Some(boot + Duration::from_secs(60)))
+		);
+		assert!(!s.held, "no limit note for it");
+		assert_eq!(s.take(boot + Duration::from_secs(60), &c), Ok(()));
+		assert_eq!(
+			Wake::default()
+				.entry(("claude".into(), "s".into()), Activity::Stopped)
+				.take(boot, &c),
+			Ok(())
+		);
+	}
+
+	#[test]
+	fn wakes_in_a_row_stop_at_the_cap_until_a_person_prompts() {
+		let c = WakeConfig {
+			unattended: 3,
+			..Default::default()
+		};
+		let mut w = Wake::default();
+		let key: Key = ("claude".into(), "s".into());
+		w.report(key.clone(), hook(Activity::Stopped, None));
+		let s = w.sessions.get_mut(&key).unwrap();
+		s.waiter = Some(1);
+		assert!(!s.woken(&[], &c) && !s.woken(&[], &c));
+		assert!(!s.capped(&c));
+		assert!(s.woken(&[], &c), "the third is the last");
+		s.activity = Activity::Stopped;
+		assert!(s.capped(&c));
+		let later = s.at + GRACE;
+		assert_eq!(
+			plan(s, later, &c, false, true),
+			Plan::Notice,
+			"a capped session gets a notice, though it has a waiter"
+		);
+		// Wakes do not reset it: only a person's prompt does.
+		w.report(key.clone(), hook(Activity::Working, None));
+		assert!(w.sessions[&key].capped(&c));
+		w.report(
+			key.clone(),
+			Report {
+				person: true,
+				..hook(Activity::Working, None)
+			},
+		);
+		assert!(!w.sessions[&key].capped(&c));
+		let none = WakeConfig {
+			unattended: 0,
+			..Default::default()
+		};
+		let s = w.sessions.get_mut(&key).unwrap();
+		assert!((0..100).all(|_| !s.woken(&[], &none)) && !s.capped(&none), "0: no cap");
 	}
 
 	#[test]
@@ -597,7 +916,7 @@ mod tests {
 		let key: Key = ("claude".into(), "s".into());
 		let t0 = Instant::now();
 		assert!(!w.hint_due(&key, "", t0, true), "no hook reported the session");
-		w.report(key.clone(), Activity::Working, None, None);
+		w.report(key.clone(), hook(Activity::Working, None));
 		assert!(
 			w.hint_due(&key, "", t0, false) && w.hint_due(&key, "", t0, false),
 			"asking takes nothing"
@@ -616,6 +935,16 @@ mod tests {
 			w.hint_due(&key, &format!("x{i}"), t0, true);
 		}
 		assert_eq!(w.sessions[&key].hinted.len(), SUBAGENTS);
+		let long = "x".repeat(10 * 1024);
+		assert!(!w.hint_due(&key, &long, t0, true), "a 10 KiB subagent name");
+		assert!(w.sessions[&key].hinted.iter().all(|(s, _)| s.len() <= SUBAGENT_LEN));
+	}
+
+	#[test]
+	fn last_note_is_this_nodes_own_text() {
+		let n = last_note(&WakeConfig::default());
+		assert!(n.starts_with("[shared-compute] this is the last wake") && n.contains("50 times"));
+		assert!(!n.contains("\n"));
 	}
 
 	#[test]

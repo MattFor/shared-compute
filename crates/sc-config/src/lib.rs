@@ -466,6 +466,8 @@ pub struct WakeConfig {
 	pub min_gap_s: u64,
 	/// Most wakes of one session in any hour.
 	pub per_hour: u32,
+	/// Most wakes in a row of one session with no prompt a person typed; then notices only, until one. 0: no cap.
+	pub unattended: u32,
 	/// Messages from group members wake sessions too.
 	pub from_groups: bool,
 }
@@ -478,6 +480,7 @@ impl Default for WakeConfig {
 			notice: true,
 			min_gap_s: 60,
 			per_hour: 20,
+			unattended: 50,
 			from_groups: false,
 		}
 	}

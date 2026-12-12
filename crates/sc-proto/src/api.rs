@@ -87,6 +87,10 @@ pub enum ApiRequest {
 		/// interval for this session and the subagent named here (empty: the session's main thread).
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		hint: Option<String>,
+		/// A prompt event whose prompt a person typed (not a wake's): the session's count of wakes in a row starts
+		/// again (`[wake] unattended`). Only this bit is sent, never the prompt.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		person: bool,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -100,6 +104,15 @@ pub enum ApiRequest {
 		pane: Option<Pane>,
 		/// Longest wait.
 		wait_s: u64,
+		/// Wall clock (ms) of the hook event that started the waiter: a hook report newer than it keeps its activity.
+		#[serde(default)]
+		at_ms: u64,
+	},
+	/// A waiter found that its agent runs it in the foreground, where it would hold the session: it ends, and native
+	/// wake is off for this session (said in the log and in `Status`).
+	WaiterForeground {
+		/// The session.
+		session: SessionInfo,
 	},
 	/// Mark these messages read by `session` (a waiter, once it printed them).
 	Ack {
@@ -415,6 +428,9 @@ pub struct StatusInfo {
 	/// The pressure hint, when it applies now (DESIGN.md, Agents, Pressure hint).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub hint: Option<String>,
+	/// Why native wake was last found off for a session here (its agent ran the waiter in the foreground).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub wake_off: Option<String>,
 }
 
 fn one() -> u32 {

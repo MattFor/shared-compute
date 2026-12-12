@@ -148,9 +148,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			activity,
 			pane,
 			hint,
+			person,
 		} => match node.register(session.clone()) {
 			Ok(()) => {
-				crate::wake::report(node, &session, activity, pane);
+				crate::wake::report(node, &session, activity, pane, person);
 				match hint.and_then(|sub| crate::hint::for_session(node, &session, &sub)) {
 					Some(line) => ApiResponse::Hint { line },
 					None => ApiResponse::Ok,
@@ -163,7 +164,12 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			activity,
 			pane,
 			wait_s,
-		} => crate::wake::waiter(node, session, activity, pane, wait_s, r).await,
+			at_ms,
+		} => crate::wake::waiter(node, session, activity, pane, wait_s, at_ms, r).await,
+		ApiRequest::WaiterForeground { session } => {
+			crate::wake::foreground(node, &session);
+			ApiResponse::Ok
+		}
 		ApiRequest::Ack { session, ids } => {
 			let s = node.inbox_session(Some(session));
 			let items: Vec<InboxItem> = node

@@ -253,6 +253,7 @@ async fn three_nodes_end_to_end() {
 			activity: None,
 			pane: None,
 			hint: None,
+			person: false,
 		})
 		.await,
 		ApiResponse::Ok
@@ -732,6 +733,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		activity: None,
 		pane: None,
 		hint: None,
+		person: false,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1612,6 +1614,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 				activity: None,
 				pane: None,
 				hint: None,
+				person: false,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");

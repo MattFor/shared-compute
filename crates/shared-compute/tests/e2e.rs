@@ -120,11 +120,29 @@ impl Node {
 	/// `autostart`: whether the waiter's environment would let it start a daemon.
 	#[cfg(target_os = "linux")]
 	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str, autostart: bool) -> Receiver<Out> {
+		// As Claude Code writes it while a background hook runs (measured).
+		self.waiter_with(id, event, redirect, entrypoint, autostart, "idle")
+	}
+
+	/// [`Node::waiter_from`] with the `status` its session record shows: `idle` while it runs the hook in the
+	/// background, `busy` (with no newer `statusUpdatedAt`) in the foreground.
+	#[cfg(target_os = "linux")]
+	fn waiter_with(
+		&self,
+		id: &str,
+		event: &str,
+		redirect: &str,
+		entrypoint: &str,
+		autostart: bool,
+		status: &str,
+	) -> Receiver<Out> {
 		let claude = self.claude();
 		let record = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"%s\",\
+			 \"statusUpdatedAt\":1}}' {id} {entrypoint} {status} > .claude/sessions/$$.json",
 			id = q(id),
 			entrypoint = q(entrypoint),
+			status = q(status),
 		);
 		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
 		let record = if event == "SessionStart" {
@@ -1804,6 +1822,8 @@ fn a_group_members_message_does_not_wake() {
 	let m = Mesh::new(|n, c| {
 		if n.name == "a" {
 			c.listen.tcp = vec!["127.0.0.1:0".into()];
+			// No wake in the first minute after the daemon started.
+			c.wake.min_gap_s = 1;
 		}
 	});
 	let (a, b) = (m.node("a"), m.node("b"));
@@ -1862,6 +1882,8 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 	let m = Mesh::new(|n, c| {
 		if n.name == "a" {
 			c.wake.keys = vec!["codex".into()];
+			// No wake in the first minute after the daemon started.
+			c.wake.min_gap_s = 1;
 		}
 	});
 	let (a, b) = (m.node("a"), m.node("b"));
@@ -2195,7 +2217,7 @@ fn a_local_session_wakes_another_but_never_itself() {
 #[test]
 fn a_waiter_outlives_a_daemon_restart() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
-	let a = Node::lone(root.path(), |_| {});
+	let a = Node::lone(root.path(), |c| c.wake.min_gap_s = 5);
 	let _stops = Stops(&a);
 	// Its environment would let it start a daemon: only its own choice keeps it from doing so.
 	let w = a.waiter_from("restarted", "Stop", "", "cli", true);
@@ -2226,6 +2248,7 @@ fn a_waiter_outlives_a_daemon_restart() {
 		"the waiter ended with its daemon"
 	);
 	assert_ne!(a.sc(&["status"]).code, Some(0), "the waiter started a daemon");
+	let restart = Instant::now();
 	a.start();
 	a.ok(&["send", "claude:restarted@a", "after the restart"]);
 	let o = w
@@ -2233,4 +2256,32 @@ fn a_waiter_outlives_a_daemon_restart() {
 		.expect("the message to wake the session after the restart");
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
 	assert!(o.stderr.contains("after the restart"), "{}", o.stderr);
+	// Every session counts as woken when the daemon started: a restart does not open the limits.
+	assert!(
+		restart.elapsed() >= Duration::from_secs(5),
+		"woken {:?} after the restart, within min_gap_s",
+		restart.elapsed()
+	);
+}
+
+/// A Claude Code that runs the stop waiter in the foreground would wait on it for a week: the waiter sees it in the
+/// session record, ends within seconds, prints nothing, and the daemon says why native wake is off.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_waiter_in_the_foreground_ends_and_says_why() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |c| c.wake.min_gap_s = 1);
+	let _stops = Stops(&a);
+	let o = a
+		.waiter_with("held", "Stop", "", "cli", false, "busy")
+		.recv_timeout(Duration::from_secs(10))
+		.expect("a waiter in the foreground to end");
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+	let st = a.json(&["status"]);
+	let off = st["wake_off"].as_str().unwrap_or_default();
+	assert!(off.contains("claude:held") && off.contains("foreground"), "{st}");
+	// The same record with the hook in the background keeps its waiter.
+	let w = a.waiter("kept", "Stop", "");
+	until("the waiter to register", || a.has_session("kept"));
+	assert!(w.recv_timeout(Duration::from_secs(5)).is_err(), "the waiter ended");
 }

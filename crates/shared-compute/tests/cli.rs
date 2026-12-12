@@ -598,6 +598,42 @@ fn presence_active() {
 	assert_eq!((o.status.code(), text(&o.stdout).as_str()), (Some(1), ""));
 }
 
+/// Only a prompt a person typed starts the count of wakes in a row again; the daemon gets one bit, never the prompt.
+#[test]
+fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let cases = [
+		("fix the build", true),
+		(
+			"<task-notification>\nshared-compute: a message from another agent",
+			false,
+		),
+		(sc_agents::keys::KEYS_LINE_LAST, false),
+	];
+	for (prompt, person) in cases {
+		let input =
+			json!({"session_id": "sess-p", "cwd": "/w", "hook_event_name": "UserPromptSubmit", "prompt": prompt});
+		let o = sc(
+			f.path(),
+			&["hook", "claude", "UserPromptSubmit"],
+			&input.to_string(),
+			&[],
+		);
+		assert!(o.status.success());
+		let seen = f.seen();
+		let req = seen
+			.iter()
+			.rev()
+			.find(|r| matches!(r, ApiRequest::Register { .. }))
+			.unwrap();
+		assert!(
+			matches!(req, ApiRequest::Register { person: p, .. } if *p == person),
+			"{prompt}: {req:?}"
+		);
+		assert!(!serde_json::to_string(req).unwrap().contains("fix the build"));
+	}
+}
+
 #[test]
 fn hook_delivers_messages_and_never_fails() {
 	let f = fake("", |req| match req {

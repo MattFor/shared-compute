@@ -266,7 +266,7 @@ async fn serve(
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
-		wake: Default::default(),
+		wake: Mutex::new(wake::Wake::started()),
 		touches: Default::default(),
 		traffic: Default::default(),
 		hints: Default::default(),
