@@ -22,7 +22,7 @@ pub use key::project_key;
 pub const HOOK_NOTES: usize = 10;
 /// Most bytes of note text one hook output shows (the first note always goes).
 pub const HOOK_BYTES: usize = 4096;
-/// Most bytes of notes in one body of a catch-up answer.
+/// Most encoded bytes in one body of a catch-up answer.
 pub const ANSWER_BYTES: usize = 256 << 10;
 /// Longest project key a note may carry.
 pub const PROJECT_MAX: usize = 512;
@@ -388,31 +388,37 @@ impl Notes {
 	}
 
 	/// What a node whose digest is `d` lacks: live notes it does not hold, and removals it does not hold as
-	/// removals; in bodies of at most [`ANSWER_BYTES`] of notes.
+	/// removals; in CBOR-encoded bodies of at most [`ANSWER_BYTES`] bytes.
 	pub fn answer(&self, d: &Digest) -> Vec<NotesBody> {
 		let held: HashSet<&MsgId> = d.notes.iter().chain(&d.gone).collect();
 		let gone: HashSet<&MsgId> = d.gone.iter().collect();
 		self.store.notes_read(|m| {
 			let (mut out, mut cur, mut size) = (Vec::new(), NotesBody::default(), 0);
 			for r in m.values() {
-				match r.gone_ms {
-					Some(ms) if !gone.contains(&r.note.id) => {
-						cur.gone.push(NoteGone {
-							id: r.note.id,
-							ts_ms: ms,
-						});
-						size += 64;
-					}
+				let extra = match r.gone_ms {
+					Some(_) if !gone.contains(&r.note.id) => 64,
 					None if !held.contains(&r.note.id) => {
-						cur.notes.push(r.note.clone());
-						size += r.note.text.len() + r.note.project.len() + 512;
+						let session = r
+							.note
+							.session
+							.as_ref()
+							.map_or(0, |s| s.node.len() + s.agent.len() + s.id.len());
+						r.note.text.len() + r.note.project.len() + r.note.node.len() + session + 512
 					}
 					_ => continue,
-				}
-				if size >= ANSWER_BYTES {
+				};
+				if size > 0 && size + extra > ANSWER_BYTES {
 					out.push(std::mem::take(&mut cur));
 					size = 0;
 				}
+				match r.gone_ms {
+					Some(ms) => cur.gone.push(NoteGone {
+						id: r.note.id,
+						ts_ms: ms,
+					}),
+					None => cur.notes.push(r.note.clone()),
+				}
+				size += extra;
 			}
 			if cur != NotesBody::default() {
 				out.push(cur);

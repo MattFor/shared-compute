@@ -80,19 +80,67 @@ pub(crate) fn remote_key(url: &str) -> Option<String> {
 	};
 	let path = path.split(['?', '#']).next().unwrap_or_default().trim_matches('/');
 	let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
-	(!host.is_empty() && !path.is_empty()).then(|| format!("{}/{path}", host.to_lowercase()))
+	(!host.is_empty() && !path.is_empty())
+		.then(|| format!("{}/{}", escape_key_part(&host.to_lowercase()), escape_key_part(path)))
+}
+
+fn escape_key_part(s: &str) -> String {
+	let mut out = String::with_capacity(s.len());
+	for c in s.chars() {
+		match c {
+			'\\' => out.push_str("\\\\"),
+			c if sc_config::text::is_hidden(c) => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+			c => out.push(c),
+		}
+	}
+	out
 }
 
 /// `dir` as `~/a/b` when it is in `home` (`~` for `home` itself), else as its absolute path; `/` between parts.
 fn path_key(dir: &Path, home: Option<&Path>) -> String {
 	match home.and_then(|h| dir.strip_prefix(h).ok()) {
-		Some(rel) => std::iter::once("~".to_string())
-			.chain(rel.components().filter_map(|c| match c {
-				Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-				_ => None,
-			}))
-			.collect::<Vec<_>>()
-			.join("/"),
-		None => dir.to_string_lossy().replace('\\', "/"),
+		Some(rel) => {
+			let mut parts = Vec::new();
+			for c in rel.components() {
+				match c {
+					Component::Normal(s) => parts.push(escape_key_part(&s.to_string_lossy())),
+					Component::ParentDir => {
+						parts.pop();
+					}
+					_ => {}
+				}
+			}
+			std::iter::once("~".to_string())
+				.chain(parts)
+				.collect::<Vec<_>>()
+				.join("/")
+		}
+		None => escape_key_part(&dir.to_string_lossy().replace('\\', "/")),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn home_paths_resolve_parent_parts_without_leaving_home() {
+		let home = Path::new("/home/alice");
+		assert_eq!(path_key(Path::new("/home/alice/a/../b"), Some(home)), "~/b");
+		assert_eq!(path_key(Path::new("/home/alice/../../b"), Some(home)), "~/b");
+		assert_eq!(path_key(Path::new("/srv/a/../b"), Some(home)), "/srv/a/../b");
+	}
+
+	#[test]
+	fn path_keys_escape_hidden_characters_without_losing_the_path() {
+		let home = Path::new("/home/alice");
+		let key = path_key(Path::new("/home/alice/app\u{fe0f}"), Some(home));
+		assert_eq!(key, "~/app\\u{FE0F}");
+		assert!(!key.chars().any(sc_config::text::is_hidden));
+		assert_eq!(path_key(Path::new("/srv/app\u{fe0f}"), Some(home)), "/srv/app\\u{FE0F}");
+		assert_eq!(
+			remote_key("https://example.org/app\u{fe0f}/repo.git").as_deref(),
+			Some("example.org/app\\u{FE0F}/repo")
+		);
 	}
 }

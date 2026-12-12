@@ -262,6 +262,36 @@ fn a_digest_and_its_answers_sync_two_nodes_both_ways() {
 }
 
 #[test]
+fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
+	let (_d, n) = notes("a");
+	let cfg = NotesConfig::default();
+	let project = "💡".repeat(PROJECT_MAX / 4);
+	let field = "💡".repeat(128);
+	let text = "💡".repeat(NOTE_TEXT_MAX / 4);
+	let stored: Vec<Note> = (0..100)
+		.map(|i| Note {
+			id: MsgId([i as u8; 16]),
+			project: project.clone(),
+			text: text.clone(),
+			node: "b".into(),
+			session: Some(SessionAddr {
+				node: "b".into(),
+				agent: field.clone(),
+				id: field.clone(),
+			}),
+			ts_ms: now_ms(),
+		})
+		.collect();
+	assert_eq!(n.take(&cfg, &body(stored), || true).unwrap().kept, 100);
+	let answer = n.answer(&Digest::default());
+	assert!(answer.len() > 1, "maximal notes require multiple bodies");
+	for body in answer {
+		let encoded = sc_proto::codec::to_cbor(&body).unwrap();
+		assert!(encoded.len() <= ANSWER_BYTES, "{} bytes", encoded.len());
+	}
+}
+
+#[test]
 fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 	let (_d, n) = notes("a");
 	let cfg = NotesConfig::default();
@@ -369,4 +399,14 @@ fn notes_go_only_to_own_peers_that_take_them_from_this_node() {
 	assert_eq!(notes_from(&cfg), ["own", "quiet", "away"]);
 	cfg.notes.enabled = false;
 	assert!(targets("a", &cfg, &nodes).is_empty() && notes_from(&cfg).is_empty() && !may_send(&cfg, "own"));
+}
+
+#[test]
+fn a_project_path_with_a_variation_selector_can_save_a_note() {
+	let home = Path::new("/home/alice");
+	let project = project_key(Path::new("/home/alice/app\u{fe0f}"), Some(home));
+	assert_eq!(project, "~/app\\u{FE0F}");
+	let (_d, n) = notes("a");
+	let (saved, _) = n.add(&NotesConfig::default(), project, "a fact", None).unwrap();
+	assert_eq!(saved.project, "~/app\\u{FE0F}");
 }

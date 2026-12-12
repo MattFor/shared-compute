@@ -90,4 +90,20 @@ mod tests {
 			"{mesh}"
 		);
 	}
+
+	#[test]
+	fn note_wrapper_removes_default_ignorables_from_body_and_header() {
+		let n = Note {
+			id: MsgId([1; 16]),
+			project: "github.com/a\u{200b}\u{e0041}pp".into(),
+			text: "a\u{200b}\u{e0041}b".into(),
+			node: "a".into(),
+			session: None,
+			ts_ms: 0,
+		};
+		let shown = format_note(&n);
+		assert!(shown.contains("for github.com/app:"), "{shown}");
+		assert!(shown.contains("> ab"), "{shown}");
+		assert!(!shown.contains(['\u{200b}', '\u{e0041}']), "{shown:?}");
+	}
 }
