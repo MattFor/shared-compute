@@ -170,6 +170,15 @@ introduction never does. [agents.md](agents.md#wake) has the details.
 A wake the limits hold back waits until they allow it, and its woken text then says so. No hook and no MCP tool can
 change this section.
 
+## `[hints]`
+
+Lines a hook adds for its agent, built from this node's own numbers. [agents.md](agents.md#pressure-hint) has the
+details.
+
+| key        | type    | default | meaning                                                                                                                                                              |
+|------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `pressure` | boolean | `true`  | Tell a session, at most every 15 minutes, when this machine is busy or short of memory or disk and placement ranks another node first. `status` shows the same line. |
+
 ## `[daemon]`
 
 | key          | type   | default | meaning                                                                                                                                                                                                                                                                                                                 |

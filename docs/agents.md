@@ -220,6 +220,27 @@ Events and settings for each agent: [crates/sc-agents/HOOKS.md](../crates/sc-age
 Without hooks, nothing interrupts a session: a message waits until the agent runs `shared-compute inbox` (or
 `read_inbox`).
 
+## Pressure hint
+
+Agents read their hook output, so that is where a session learns that its machine is busy. On the hook events that
+show text, the hook adds one line when both hold:
+
+- this machine has no room for one more job by its own load reading, or has under a tenth of its memory available,
+  or under 5 GB of disk free;
+- placement for a plain job ranks another machine above this one (what `shared-compute where` shows).
+
+```text
+[shared-compute] this machine is busy (load 46 on 32 CPUs). laptop has 6 free CPUs: run builds and tests there with "shared-compute run --no-return -- CMD" ("shared-compute where tool/cargo" ranks the machines).
+```
+
+Low memory and low disk get their own words; low disk also names `stash put`, only for files the user agreed to
+move. The line comes before any message and has no message wrapper: it is this node's own text. A session sees it
+at most once in 15 minutes, and so does each subagent the hook input names: Claude Code and Codex send `agent_id`,
+Copilot sends `agentId` (and its child tool hooks a session id of their own). An agent whose hooks do not name a
+subagent shares the session's line. `shared-compute status` prints the same line whenever it applies, and `status
+--json` and the MCP tool `mesh_status` carry it as `hint`, so agents without hooks find it too. Turn it off with
+`[hints] pressure = false` ([config.md](config.md#hints)).
+
 ## Wake
 
 Hooks show a message at the session's next event. An idle session has none, so the message would wait until the

@@ -900,8 +900,10 @@ ApiRequest =
   Status | Nodes | Sessions { all } | Caps { needs }
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
-  Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane> }
+  Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String> }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
+                                             // and, on events that show text, ask for the pressure hint for a
+                                             // subagent (`hint`, empty: the main thread): Hint { line } or Ok
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
@@ -923,6 +925,8 @@ ApiResponse =
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
+  Hint { line }                              // `Register` with `hint`, when the pressure hint applies
+StatusInfo { name, key, software, links, down, ..., hint: Option<String> }   // hint: the pressure hint, no limit
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
@@ -1074,6 +1078,9 @@ min_gap_s = 60                  # per session, every method
 per_hour = 20
 from_groups = false             # group members' messages wake too
 
+[hints]                         # lines a hook adds for its agent (Agents, Pressure hint)
+pressure = true                 # this machine is busy or short and another node ranks first
+
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none
 handshakes_per_minute = 30      # new connections from one address
@@ -1177,6 +1184,43 @@ Reply: shared-compute send --reply <id> "..."
 
 `shared-compute whoami` walks up the process tree to the nearest known agent process and prints its session address;
 `send` and `inbox` use it by default.
+
+### Pressure hint
+
+A session that builds and tests on a busy machine is told where to run instead, on the hook events that already
+show text (Claude Code and Codex: `SessionStart`, `UserPromptSubmit`, `PostToolUse`; the others: their
+`hook_events`). The daemon decides and the hook prints. The hook asks in the `Register` it already sends
+(`hint`), so there is no second round trip; a slow or absent daemon means no line. The daemon answers `Hint
+{ line }` when both hold:
+
+- this machine is under pressure. Either its reading leaves no room for one more job of `cpus_per_job` CPUs by the
+  CPU and `jobs.max_load` rules of Admission (the job ceiling does not count, so a node that runs no jobs is not
+  busy), or it is short of memory or disk by the rule placement scores (under a tenth of memory available, under
+  5 GB of disk free; `sc_jobs::shortage`). The daemon reads its load every 2 s in both admission modes. With no
+  fresh reading the CPU rule says nothing.
+- placement for a plain job from this node (`place_with`, as `where` with no needs calls it) ranks another eligible
+  node first, with a higher score than this node's when this node is eligible. A mesh of one, offline peers and
+  peers that take only named jobs give no line.
+
+Each session sees the line at most once in 15 minutes, and so does each subagent the hook input names (`agent_id`
+from Claude Code and Codex, `agentId` from Copilot; Copilot's and Vibe's child sessions also have ids of their
+own). The state lives with the session's wake state, bounded to 64 subagents, and goes with it. The slot is taken
+only when a line goes out.
+
+The line is this node's own numbers and one node name that passes `is_name`; another node's numbers are clamped
+whole numbers, and its notes or other text never reach it:
+
+```text
+[shared-compute] this machine is busy (load 46 on 32 CPUs). laptop has 6 free CPUs: run builds and tests there with "shared-compute run --no-return -- CMD" ("shared-compute where tool/cargo" ranks the machines).
+```
+
+Low memory says `low on memory (1.2 of 31.3 GB available)` and `laptop has 12.0 GB of memory available`; low disk
+says `low on disk (3.1 GB free)` and adds `, and "shared-compute stash put" only for files the user agreed to
+move`. Several reasons join with `and`. It is not a message and has no wrapper: it comes first in the hook output,
+before any messages, and it starts with `[shared-compute] this machine is`, which no line of a wrapped message can
+(the text is quoted, the sender and attachment names are single lines inside fixed lines). `status` prints the same
+line with no limit, and `StatusInfo.hint` (`status --json`, MCP `mesh_status`) carries it. `[hints] pressure =
+false` turns it off.
 
 ### Wake
 

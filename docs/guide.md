@@ -254,6 +254,15 @@ about 2 GiB available.
 idle machine to one someone uses, and a busy machine in use sheds work first. Its own jobs stay on it while it has
 spare cores.
 
+### When a machine is busy
+
+A machine with a dozen agent sessions building on it slows them all, while another machine may sit idle. Each
+session's hooks tell it when that happens: a line that names the busy machine's load and the machine to use, at most
+every 15 minutes per session and per subagent. `shared-compute status` shows the same line. Builds and test suites
+then go there with `shared-compute run --no-return -- cargo test`, or `--out 'target/release/*'` for build output.
+The line appears only when this machine has no room for another job (or is short of memory or disk) and `where`
+ranks another machine above it. `[hints] pressure = false` turns it off.
+
 ## Coding agents on other machines
 
 ```sh
