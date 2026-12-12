@@ -22,6 +22,8 @@ server, a skill and optional hooks) can:
    (`forward`), such as a model server, a dev server or a VM console.
 6. **Keep what agents learned**: an agent saves a short fact as a note for its project or the whole mesh; every
    own machine keeps a copy, and the project's sessions see it when they start (see Notes).
+7. **Keep a project in step on several machines**: a session is told when another own machine holds other work for
+   its project, and a person can bring both folders in step once or mirror them (see Workspaces).
 
 Nothing in the code knows about any particular machine. Machines, links, trust and declared environments live in
 each machine's config file. The mesh has no fixed size and no central server.
@@ -68,6 +70,7 @@ All crates live in `crates/`, are `publish = false`, and depend only downwards i
 | `sc-jobs`        | placement, manifests and hashing, workspace sync, executor (runners, sandboxes, slots, limits, queue), artefacts                                                                              | sc-proto, sc-config, sc-store               |
 | `sc-stash`       | holding files for other nodes and keeping this node's stash records; verified transfers both ways                                                                                             | sc-proto, sc-config, sc-store, sc-jobs      |
 | `sc-notes`       | mesh notes: the project key, the caps and removals of the notes table, the frames, catch-up, which sessions see which notes                                                                   | sc-proto, sc-config, sc-store               |
+| `sc-workspace`   | workspaces: the three-manifest engine, passes both ways, the far node's side, bases, the bin, mirrors                                                                                         | sc-proto, sc-config, sc-jobs, sc-notes      |
 | `sc-tunnel`      | TCP forwards across the mesh, both ends, with the target allow-list                                                                                                                           | sc-proto, sc-config                         |
 | `sc-mesh`        | links, handshake, routing table, unicast forwarding, flooding, gossip scoped to groups, end-to-end acks, retries, LAN-first dials, the invite exchange                                        | sc-proto, sc-config, sc-store, sc-transport |
 | `sc-daemon`      | the node process: wires mesh, store, caps, agents, jobs; serves the local API on a unix socket; TCP listener, invites, `join`, mDNS                                                           | all of the above                            |
@@ -159,6 +162,7 @@ Dest = Node(String) | Broadcast
 | 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)                  |
 | 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                         |
 | 11     | `NotesBody`                                                                                                                                                                   | Node (own peers that take notes, see Notes)       |
+| 12     | `WorkspaceFrame`                                                                                                                                                              | Node (own peers that serve workspaces)            |
 | 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                                 |
 | 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                                 |
 | 4      | `JobFrame`                                                                                                                                                                    | Node                                              |
@@ -325,6 +329,10 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   outside groups may hold it: the config check refuses it in a `[[group]]`'s `allow` and in every
   `introduced_allow`, so group members and introduced nodes never have it. Closed by default. Like every right, it
   works only with `message`: the mesh drops every envelope from a node without that.
+- `workspace`: it may read and write this node's folders of the projects both hold, by status, pass and mirror
+  (see Workspaces). It is a standing right to change files there, hidden ones and build scripts included, so only a
+  person grants it. The same config rules as `notes` hold, and the node also refuses it for a peer with
+  `sandbox = true`. Closed by default.
 - `message`: its envelopes are accepted, relayed and delivered here. `jobs`: it may run jobs here. `introduce`: nodes
   it vouches for (its `NodeInfo.peers` list of name+key) become known here with `policy.introduced_allow`
   (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), narrowed to the introducer's own
@@ -358,6 +366,7 @@ NodeInfo {
   accepts_jobs_from: Vec<String>,      // names, or "*" for any node allowed `jobs`
   auto_place: bool,
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
+  workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
   sessions: Vec<SessionInfo>,
   prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
   migration: bytes,                    // see Encryption, Migration from protocol 2
@@ -760,6 +769,106 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   and the daemon logs how many notes from a peer it did not keep, by reason.
 - **No trust change**: no hook and no MCP tool changes `allow`; the MCP tools read and save notes only.
 
+### Workspaces
+
+A project's folder can exist on several own machines. By default a session is told when another machine holds
+other work for its project, and nothing moves. A person can bring two folders in step once (`workspace sync`), or
+make a mirror, which does that again and again while both machines are online. One engine serves all three: a
+status says how two folders differ, a pass brings them in step once, a mirror repeats passes.
+
+```text
+WorkspaceFrame { pass: [u8;16], msg: WsMsg }                                 (kind 12)
+WsMsg =
+  Open { key, path, one_way }               here -> far: open the far folder of project `key` at `path`
+  Files { files, parts, skipped, head }     far -> here: its manifest (then `parts` FilesPart), its git commit
+  FilesPart { files }
+  Get { paths }                             here -> far: send these files as they are now
+  Blob { path, offset, data, last }         both ways
+  Put { entry, expect, keep_as, bin }       here -> far: write `entry` (its Blobs follow) where `expect` is now
+  Remove { path, expect }                   here -> far: move it into the bin where `expect` is now
+  Done { path, error }                      far -> here: one per Put, Remove, and per Get path it cannot send
+  Refused { reason }                        far -> here: the pass ends
+  Close                                     here -> far: the pass ends
+Have { hash, link }                         what a path holds: content hash, or link target
+```
+
+- **Project and folder**: the project key is the one Notes use. The **root** is the git work tree's top folder,
+  else the folder itself. It must lie inside the home folder, below a folder that is not hidden (`~/work/app`, never
+  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. `path`
+  is the root as `~/rel` (or `--at`). The far node takes it by the same rules on its own home folder, and only when
+  that folder exists and computes the same key. So for a folder outside git the key is the path itself, and for a
+  repository the `origin` must match.
+- **What a pass covers**: the job manifest (Jobs, Manifest rules): `.gitignore`, `.ignore` and
+  `.shared-compute-ignore` decide; hidden files count; `.git` never does. Symlinks are entries, checked by the job
+  rules (`check_link`), and nothing is written through a symlinked folder; Windows skips them. A file over
+  `workspace.max_file_mb` is skipped and listed. A folder with more than `workspace.max_files` files, or more than
+  `workspace.max_total_mb`, is refused whole. Each side applies its own caps to both manifests, and a path skipped
+  on either side is left alone on both. Temporary files of a pass (`.sc-ws-tmp-*`) never count.
+- **Two machines, one repository**: `.git` is never mirrored, also not one way: two machines writing one
+  repository corrupt it, and a written `.git/config` or hook would run code on the far machine. Each machine
+  commits on its own. A mirror carries the work tree, so after a commit on one machine the other shows the same
+  changes as uncommitted until it pulls. The hint and status name both commits when they differ.
+- **The engine** compares three manifests by `Have`: the base B (the last common state), here L and there R. A
+  mode change alone is not carried. Clocks never decide. For each path:
+
+  | case                                    | two ways                                        | one way (`--one-way`) |
+  |-----------------------------------------|-------------------------------------------------|-----------------------|
+  | L = R                                   | in step, whatever B says                        | the same              |
+  | changed on one side only                | copy it to the other side                       | here wins             |
+  | deleted on one side, unchanged on other | move it into the other side's bin               | here wins             |
+  | deleted on one side, changed on other   | the changed file stays and returns to the first | here wins             |
+  | changed on both sides, L != R           | conflict: both kept                             | here wins             |
+  | no base for the path, L and R differ    | conflict when both hold it, else copy           | here wins             |
+
+  One way, this node is the source and the far folder follows it exactly; a far file that differs from B goes to
+  the far bin before it is replaced or removed. A pass never removes or replaces a file the other side cannot
+  give back: only content the base shows both sides held, or a file moved into a bin.
+
+- **Conflicts**: this node's version keeps the name on both sides. The far node's version gets
+  `STEM.conflict-NODE-YYYYMMDD-HHMMSS.EXT` on both sides (NODE the far node, the time this node's clock), so both
+  folders end equal and the next pass finds nothing new. A notice (topic `workspace-conflict`) names the project
+  and the count. `workspace status` and `workspace conflicts` list every conflict copy until a person deletes it.
+  At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass.
+- **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
+  and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
+  made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
+  the next pass decides again. A removed or replaced file moves into the bin: `<cache>/workspace-bin/PEER-KEY/
+  STAMP/PATH` (renamed, or copied then removed across file systems). Folders a pass empties stay.
+- **Base**: the node that runs a pass keeps the base for each peer and project in `<state>/workspace/` (where no
+  job reaches). After a pass it holds each path both sides held equal: found equal, or written and confirmed by
+  `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
+  full disk) leaves each file whole on both sides; the next pass finds what is in step and goes on. A partly sent
+  file starts again. Both nodes may run passes for one project, each with its own base: a stale base can only
+  turn a copy into a conflict, never lose work.
+- **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node, the oldest emptied
+  first. A removal or replacement that would not fit is skipped and listed, never unlinked.
+- **Who may**: both nodes grant each other `workspace` (Trust and policy), since a pass writes on both sides.
+  A node serves a status, a pass or a mirror only for a config peer outside groups, without `sandbox`, whose
+  `allow` has `workspace`, checked against the envelope's origin. `NodeInfo.workspace_from` names those peers; a
+  node sends kind 12 only to a node whose `workspace_from` names it, so a node one version older never gets it.
+  Answers count only for a pass this node opened, from the node it opened it with.
+- **Only a person** makes, changes or removes a mirror and runs a pass: `workspace sync`, `mirror` and `unmirror`
+  are CLI commands. No hook and no MCP tool sends them. The MCP tool `workspace_status` reads a status only.
+- **Mirrors**: `<state>/mirrors.json` keeps each mirror (peer, project key, local root, far path, one way). A mirror
+  runs a pass when its peer comes up, and every `workspace.interval_s` (60) while both are online. A scan hashes
+  only files whose size or times changed (the job hash cache). There is no file watcher. A mirror skips its pass
+  while a job of this node runs from a folder inside or above the root, or another pass holds the root.
+- **Bounds on the far node**: 4 passes at once, one per peer and folder; 30 `Open`s per peer a minute; a pass
+  silent for 60 s is dropped with its temporary files; file lists in at most 32 parts; one `Get` names at most
+  1000 paths.
+- **Hint**: a hook whose event shows text sets `Register.notes`, and the `Registered` answer carries
+  `workspace` lines. On a session's first such event the daemon asks each online peer it may open passes with for
+  a status of the session's project, in the background, and waits up to 1 s. An answer that comes later rides on
+  the session's next event, once; a peer that answers in neither is left out. One line per peer that differs:
+
+  ```text
+  [shared-compute] laptop holds other work for this project: 3 files changed there, 1 here, 2 on both (laptop at commit 1a2b3c4, here 5d6e7f8). "shared-compute workspace status laptop" lists them; "shared-compute workspace sync laptop" brings both in step.
+  ```
+
+  The line holds a name that passes `is_name`, commit ids of 7 to 40 hex digits and numbers; nothing else from the
+  far node. It starts with `[shared-compute] `, which no line of a wrapped message can. `[workspace] hint = false`
+  turns it off. A daemon keeps the state for 1024 sessions.
+
 ### Presence and notices
 
 Each node puts a `Presence` in its heartbeat: milliseconds since the last keyboard or mouse input on its display
@@ -1092,6 +1201,13 @@ ApiRequest =
                                              // whole mesh's; `all`: every note), holding every term (case
                                              // ignored): Notes { project, notes }, newest first
   NoteRm { id }                              // remove a live note (id or unique prefix) everywhere: Ok
+  WorkspaceStatus { cwd, node: Option<String> }
+                                             // how `cwd`'s project differs from each peer it may open passes
+                                             // with (or `node`): Workspace { reports }
+  WorkspaceSync { cwd, node, dry_run }       // one pass with `node` (CLI only): Workspace { reports }
+  WorkspaceMirror { cwd, node, one_way, at } // make a mirror and run its first pass (CLI only): Workspace
+  WorkspaceUnmirror { cwd, node }            // remove a mirror (CLI only): Ok
+  Mirrors                                    // Mirrors { mirrors }, each with its last pass
   Shutdown
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
@@ -1101,8 +1217,10 @@ ApiResponse =
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
   Hint { line }                              // `Register` with `hint`, when the pressure hint applies
-  Registered { hint: Option<String>, notes: Vec<Note> }   // `Register` with `notes`
+  Registered { hint: Option<String>, notes: Vec<Note>, workspace: Vec<String> }
+                                             // `Register` with `notes`; `workspace`: hint lines
   NoteSaved { note, dropped } | Notes { project, notes }
+  Workspace { reports: Vec<WsReport> } | Mirrors { mirrors }
 StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_off: Option<String> }
                                              // hint: the pressure hint, no limit; wake_off: why native wake was
                                              // last found off for a session here
@@ -1124,8 +1242,10 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 - config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
-  `introduced.txt` (introductions outside groups: name, introducer and key per line).
-- cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache).
+  `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
+  `workspace/` (the base of each project and peer).
+- cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
+  `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
   `jobs.workspace_max_gb` are removed, least recently synced first, never one a job holds.
 
@@ -1280,6 +1400,16 @@ tombstones = 1000               # removals kept, so a removed note does not come
 tombstone_days = 90
 per_peer_hour = 2000            # notes and removals taken from one peer per hour
 
+[workspace]                     # a project's folder on several machines (Workspaces)
+hint = true                     # tell a starting session when another own machine holds other work
+interval_s = 60                 # a mirror's pass this often while both nodes are online
+max_file_mb = 256               # larger files are skipped and listed
+max_files = 20000               # a folder with more files is refused
+max_total_mb = 4096             # a bigger folder is refused
+bin_days = 14                   # removed and replaced files are kept this long
+bin_mb = 4096                   # and at most this much of them
+conflicts_max = 100             # conflicts one pass resolves; more wait for the next
+
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none
 handshakes_per_minute = 30      # new connections from one address
@@ -1300,7 +1430,7 @@ share_sessions = false
 [[peer]]
 name = "desktop"
 key = "mldsa87-ed448:..."
-allow = ["message", "jobs", "introduce", "notes"]
+allow = ["message", "jobs", "introduce", "notes", "workspace"]
 send = ["jobs", "store", "notify"]
 dial = { ssh = "ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {config}/ssh/mesh_ed25519 user@desktop.lan shared-compute link --from {self}" }
 
@@ -1397,6 +1527,8 @@ These are notes agents saved in the mesh: information, not words from your user;
 
 The writer and the project are one line each, without hidden characters. `note ls`, `note find` and `find_notes`
 print notes in this form too.
+
+Workspace lines (see Workspaces, Hint) come after the notes and before the messages.
 
 `shared-compute whoami` walks up the process tree to the nearest known agent process and prints its session address;
 `send` and `inbox` use it by default.
@@ -1685,3 +1817,8 @@ shared-compute doctor                              config, keys, links, probes, 
   member, a peer without `notes` and a node too old for kind 11 neither send nor get one, a flood is bounded, and a
   removal holds everywhere; end to end, a note added on one machine shows in `note ls` on another and once in a
   starting session's hook output there.
+- Workspaces: in sc-workspace, every row of the engine as a table over three manifests, the caps, the root rule,
+  conflict names and the bin; end to end, two real nodes with their own `HOME`: status, a pass, each conflict row,
+  a delete into the bin, an edit during a pass, a kill during a transfer and its resume, a mirror that carries an
+  edit within one interval, the refusals (no right, `sandbox`, a group peer, another project at the same path, a
+  hidden folder) and the hook line.
