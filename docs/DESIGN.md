@@ -832,7 +832,8 @@ Have { hash, link }                         what a path holds: content hash, or 
   `workspace.max_file_mb` is skipped and listed. A folder with more than `workspace.max_files` files, or more than
   `workspace.max_total_mb`, is refused whole, while it is walked and before its files are hashed. Each side applies
   its own caps to both manifests, and a path skipped on either side is left alone on both. Temporary files of a
-  pass (`.sc-ws-tmp-*`) never count.
+  pass (`.sc-ws-tmp-*`) never count. A scan removes one only when its name ends in what a pass gives it (a message
+  id, or six letters and digits); any other file with that prefix stays where it is and is never carried.
 - **Two machines, one repository**: `.git` is never mirrored, also not one way: two machines writing one
   repository corrupt it, and a written `.git/config` or hook would run code on the far machine. Each machine
   commits on its own. A mirror carries the work tree, so after a commit on one machine the other shows the same

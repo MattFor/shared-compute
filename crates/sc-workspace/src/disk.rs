@@ -27,8 +27,11 @@ pub fn scan(root: &Path, hash_cache: &Path, cfg: &WorkspaceConfig, whose: &str) 
 		Cell::new((0u64, 0u64)),
 	);
 	let files = sc_jobs::manifest::build_with(root, hash_cache, &|rel: &str| {
-		if rel.rsplit('/').next().is_some_and(|f| f.starts_with(TMP)) {
-			stale.borrow_mut().push(rel.to_string());
+		if let Some(name) = rel.rsplit('/').next().filter(|f| f.starts_with(TMP)) {
+			// A person's own file with the prefix stays, unlisted: only a name a pass made is removed.
+			if made_by_a_pass(name) {
+				stale.borrow_mut().push(rel.to_string());
+			}
 			return false;
 		}
 		let (n, total) = seen.get();
@@ -81,6 +84,13 @@ pub fn now(root: &Path, rel: &str) -> Result<Option<Have>> {
 		})),
 		Ok(_) => bail!("a folder is at {rel}"),
 	}
+}
+
+/// Whether `name`, which starts with [`TMP`], ends as this crate ends a temporary file's name: a message id (32
+/// characters) or the six characters `tempfile` adds.
+fn made_by_a_pass(name: &str) -> bool {
+	let tail = &name[TMP.len()..];
+	matches!(tail.len(), 6 | 32) && tail.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Put a new version at `rel` where it holds `expect` now. What is there goes to `keep_as` (a conflict), or into
@@ -259,11 +269,22 @@ mod tests {
 		let root = d.path().join("root");
 		fs::create_dir_all(root.join("src")).unwrap();
 		fs::write(root.join("src/a"), "a").unwrap();
-		fs::write(root.join(format!("src/{TMP}x1")), "partial").unwrap();
+		let made = [
+			format!("src/{TMP}{}", sc_proto::MsgId::random()),
+			format!("src/{TMP}aB3dE9"),
+		];
+		let own = [format!("src/{TMP}notes.md"), format!("src/{TMP}x1")];
+		for f in made.iter().chain(&own) {
+			fs::write(root.join(f), "partial").unwrap();
+		}
 		let (files, skipped) = scan(&root, &d.path().join("h"), &WorkspaceConfig::default(), "this").unwrap();
 		assert_eq!(files.keys().collect::<Vec<_>>(), ["src/a"]);
 		assert!(skipped.is_empty());
-		assert!(!root.join(format!("src/{TMP}x1")).exists());
+		assert!(made.iter().all(|f| !root.join(f).exists()), "a pass's leftovers stay");
+		assert!(
+			own.iter().all(|f| root.join(f).exists()),
+			"a person's file with the prefix is gone"
+		);
 	}
 
 	#[test]

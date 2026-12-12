@@ -670,7 +670,7 @@ The rules that hold this:
   during the walk, before its files are read. Answers for a pass this node opened hold at most the files it asked
   for (each within its own `max_file_mb`) plus 64 MiB; more ends the pass.
 - A status holds the folder for its scan and removes temporary files that a stopped pass left there
-  (`.sc-ws-tmp-*`). It writes nothing else.
+  (`.sc-ws-tmp-` and the tail a pass gives the name; another file with that prefix stays). It writes nothing else.
 - Limits: the check before a rename and the rename are two steps, so an edit saved in the microseconds between
   them is replaced and lost, as with other sync tools. Mode changes alone are not carried; a written file takes
   the far mode without setuid bits.
