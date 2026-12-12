@@ -348,3 +348,60 @@ async fn members_bring_a_bounded_number_of_names() {
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	assert_eq!(o.mesh.st().introduced.len(), 128, "the group's total");
 }
+
+/// F5. A member that drops its names and lists new ones gets none of them while the old ones wait out their grace.
+#[tokio::test]
+async fn a_member_cannot_rotate_past_its_cap() {
+	let (io, im) = (ident("o"), ident("m"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&im, &intro)], &["team"]);
+	co.peers[0].group = Some("team".into());
+	let o = start(&io, co);
+	let mut m = Raw::connect(&im, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	let first: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
+	m.send(&vouching(&m, &first.iter().collect::<Vec<_>>())).await;
+	until("o to take the first 32", || o.mesh.st().introduced.len() == 32).await;
+	let next: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("b{i}"))).collect();
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m.send(&vouching(&m, &next.iter().collect::<Vec<_>>())).await;
+	until("o to hear the new list", || {
+		o.mesh.st().nodes["m"]
+			.info
+			.as_ref()
+			.is_some_and(|i| i.peers.iter().any(|p| p.name == "b0"))
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	let st = o.mesh.st();
+	assert_eq!(st.introduced.len(), 32);
+	assert!(
+		st.introduced.keys().all(|n| n.starts_with('a')),
+		"the old names wait out their grace"
+	);
+}
+
+/// F1. Names an introducer vouched for leave with it when the config moves it into a group: they never stay in the
+/// owner's mesh under a group peer's word.
+#[tokio::test]
+async fn introductions_follow_their_introducer_into_a_group() {
+	let (io, ip, iq) = (ident("o"), ident("p"), ident("q"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let co = grouped(&io, vec![peer(&ip, &intro)], &["team"]);
+	let o = start(&io, co.clone());
+	let mut p = Raw::connect(&ip, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[&iq])).await;
+	until("o to know q in its own mesh", || {
+		o.mesh.st().key_of("q") == Some(&iq.public())
+	})
+	.await;
+	assert_eq!(o.mesh.group_of("q"), None);
+	let mut moved = co;
+	moved.peers[0].group = Some("team".into());
+	o.mesh.reload(Arc::new(moved));
+	let scope = || o.mesh.st().introduced.get("q").map(|i| i.group.clone());
+	until("q to leave o's own mesh", || scope() != Some(None)).await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert_eq!(scope(), Some(Some("team".into())), "p now vouches for q in its group");
+}

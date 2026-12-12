@@ -681,7 +681,10 @@ impl State {
 		let mut clashes: Vec<(String, String, Option<String>)> = Vec::new();
 		// Introducers whose list was cut at a cap.
 		let mut capped: Vec<(String, Option<String>)> = Vec::new();
+		// Names held by each group and each introducer, those in their grace included, so dropping names and listing
+		// new ones gains nothing until the old ones expire.
 		let mut per_group: BTreeMap<String, usize> = BTreeMap::new();
+		let mut per_by: BTreeMap<String, usize> = BTreeMap::new();
 		for groups in [false, true] {
 			for (n, old) in &self.introduced {
 				if old.group.is_some() != groups || intro.contains_key(n) || self.cfg.peer(n).is_some() || n == me {
@@ -697,6 +700,7 @@ impl State {
 					if let Some(g) = &old.group {
 						*per_group.entry(g.clone()).or_default() += 1;
 					}
+					*per_by.entry(old.by.clone()).or_default() += 1;
 					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
 				}
 			}
@@ -745,12 +749,14 @@ impl State {
 							.or_else(|| intro.get(&p.name).map(|i| (i.key == claim.key, i.group == claim.group)));
 						match held {
 							None => {
-								if let Some(g) = &group {
-									let n = per_group.entry(g.clone()).or_default();
-									if *n >= MAX_INTROS_GROUP {
-										capped.push((name.clone(), group.clone()));
-										continue;
-									}
+								let mine = per_by.entry(name.clone()).or_default();
+								let all = group.as_ref().map(|g| per_group.entry(g.clone()).or_default());
+								if *mine >= cap || all.as_ref().is_some_and(|n| **n >= MAX_INTROS_GROUP) {
+									capped.push((name.clone(), group.clone()));
+									continue;
+								}
+								*mine += 1;
+								if let Some(n) = all {
 									*n += 1;
 								}
 								intro.insert(p.name.clone(), claim);
@@ -775,16 +781,19 @@ impl State {
 					break;
 				}
 			}
-			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away.
+			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away, or moves the
+			// introducer to another scope.
 			loop {
-				let may = |n: &str| match (self.cfg.peer(n), intro.get(n)) {
-					(Some(p), _) => p.may(Permission::Introduce),
-					(None, Some(i)) => i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()),
+				let may = |n: &str, g: &Option<String>| match (self.cfg.peer(n), intro.get(n)) {
+					(Some(p), _) => p.may(Permission::Introduce) && p.group == *g,
+					(None, Some(i)) => {
+						i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()) && i.group == *g
+					}
 					(None, None) => false,
 				};
 				let lost: Vec<String> = intro
 					.iter()
-					.filter(|(_, i)| !may(&i.by))
+					.filter(|(_, i)| !may(&i.by, &i.group))
 					.map(|(n, _)| n.clone())
 					.collect();
 				if lost.is_empty() {
