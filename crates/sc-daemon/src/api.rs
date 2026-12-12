@@ -149,10 +149,16 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			pane,
 			hint,
 			person,
+			notes,
 		} => match node.register(session.clone()) {
 			Ok(()) => {
 				crate::wake::report(node, &session, activity, pane, person);
-				match hint.and_then(|sub| crate::hint::for_session(node, &session, &sub)) {
+				let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
+				match hint {
+					_ if notes => ApiResponse::Registered {
+						notes: crate::notes::for_session(node, &session),
+						hint,
+					},
 					Some(line) => ApiResponse::Hint { line },
 					None => ApiResponse::Ok,
 				}
@@ -211,6 +217,13 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				error(format!("no running job {job}"))
 			}
 		}
+		ApiRequest::NoteAdd {
+			text,
+			cwd,
+			from_session,
+		} => crate::notes::add(node, &text, cwd.as_deref(), from_session),
+		ApiRequest::NoteList { cwd, all, terms } => crate::notes::list(node, cwd.as_deref(), all, &terms),
+		ApiRequest::NoteRm { id } => crate::notes::remove(node, &id),
 		ApiRequest::AttachLink { .. } => error("AttachLink must be the connection's first request"),
 		ApiRequest::Reload => match node.reload() {
 			Ok(()) => ApiResponse::Ok,

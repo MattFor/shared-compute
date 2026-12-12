@@ -1,0 +1,98 @@
+//! The project key (DESIGN.md, Notes): one project gives one key on every machine.
+
+use std::path::{Component, Path, PathBuf};
+
+/// The key of the project folder `cwd` is in: for a git work tree its `origin` as `host/path`, else the work
+/// tree's top folder, or outside git `cwd` itself, as a path from `home` (`~/work/app`) or, outside it, absolute.
+pub fn project_key(cwd: &Path, home: Option<&Path>) -> String {
+	for dir in cwd.ancestors() {
+		let git = dir.join(".git");
+		if git.exists() {
+			return git_config(&git)
+				.and_then(|c| origin(&c))
+				.and_then(|u| remote_key(&u))
+				.unwrap_or_else(|| path_key(dir, home));
+		}
+	}
+	path_key(cwd, home)
+}
+
+/// The config of the work tree whose `.git` is `git`: `.git/config`, or for a worktree or submodule (a `.git` file)
+/// the config of the folder its `gitdir` names, or of that folder's `commondir`.
+fn git_config(git: &Path) -> Option<String> {
+	let dir: PathBuf = if git.is_dir() {
+		git.into()
+	} else {
+		let text = std::fs::read_to_string(git).ok()?;
+		let to = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+		let gitdir = git.parent()?.join(to);
+		match std::fs::read_to_string(gitdir.join("commondir")) {
+			Ok(common) => gitdir.join(common.trim()),
+			Err(_) => gitdir,
+		}
+	};
+	std::fs::read_to_string(dir.join("config")).ok()
+}
+
+/// `url` of `[remote "origin"]` in git config text.
+fn origin(config: &str) -> Option<String> {
+	let mut in_origin = false;
+	for line in config.lines().map(str::trim) {
+		if let Some(head) = line.strip_prefix('[') {
+			let head = head.split(']').next().unwrap_or_default();
+			let mut w = head.split_whitespace();
+			in_origin = w.next().is_some_and(|s| s.eq_ignore_ascii_case("remote"))
+				&& w.next() == Some("\"origin\"")
+				&& w.next().is_none();
+		} else if in_origin
+			&& let Some((k, v)) = line.split_once('=')
+			&& k.trim().eq_ignore_ascii_case("url")
+		{
+			return Some(v.trim().trim_matches('"').to_string());
+		}
+	}
+	None
+}
+
+/// A remote URL as `host/path` without scheme, user, password, port, query, a trailing `/` or `.git`; `None` for a
+/// local path or a `file:` URL, which name a folder on one machine.
+pub(crate) fn remote_key(url: &str) -> Option<String> {
+	let url = url.trim();
+	let (host, path) = match url.split_once("://") {
+		Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,
+		Some((_, rest)) => {
+			let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
+			let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+			let host = match host.strip_prefix('[') {
+				Some(v6) => &host[..v6.find(']')? + 2],
+				None => host.split(':').next().unwrap_or_default(),
+			};
+			(host, path)
+		}
+		// `[user@]host:path`; a local path has a `/` or `\` before its first `:`, or a drive letter.
+		None => {
+			let (left, path) = url.split_once(':')?;
+			if left.len() < 2 || left.contains(['/', '\\']) {
+				return None;
+			}
+			(left.rsplit_once('@').map_or(left, |(_, h)| h), path)
+		}
+	};
+	let path = path.split(['?', '#']).next().unwrap_or_default().trim_matches('/');
+	let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+	(!host.is_empty() && !path.is_empty()).then(|| format!("{}/{path}", host.to_lowercase()))
+}
+
+/// `dir` as `~/a/b` when it is in `home` (`~` for `home` itself), else as its absolute path; `/` between parts.
+fn path_key(dir: &Path, home: Option<&Path>) -> String {
+	match home.and_then(|h| dir.strip_prefix(h).ok()) {
+		Some(rel) => std::iter::once("~".to_string())
+			.chain(rel.components().filter_map(|c| match c {
+				Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+				_ => None,
+			}))
+			.collect::<Vec<_>>()
+			.join("/"),
+		None => dir.to_string_lossy().replace('\\', "/"),
+	}
+}

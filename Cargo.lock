@@ -1356,6 +1356,7 @@ dependencies = [
  "sc-config",
  "sc-jobs",
  "sc-mesh",
+ "sc-notes",
  "sc-proto",
  "sc-stash",
  "sc-store",
@@ -1428,6 +1429,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "sc-notes"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sc-config",
+ "sc-proto",
+ "sc-store",
+ "tempfile",
 ]
 
 [[package]]

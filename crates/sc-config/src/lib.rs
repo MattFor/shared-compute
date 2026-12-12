@@ -129,6 +129,10 @@ impl Paths {
 	pub fn stash_index(&self) -> PathBuf {
 		self.state_dir.join("stash.jsonl")
 	}
+	/// Mesh notes and removals.
+	pub fn notes(&self) -> PathBuf {
+		self.state_dir.join("notes.jsonl")
+	}
 	/// Origin-side hash cache.
 	pub fn hash_cache(&self) -> PathBuf {
 		self.cache_dir.join("hashes.jsonl")
@@ -180,6 +184,8 @@ pub struct Config {
 	pub wake: WakeConfig,
 	/// Lines a hook adds for its agent.
 	pub hints: HintsConfig,
+	/// Short facts agents save, kept on every own machine.
+	pub notes: NotesConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
 	/// Finding peers on the local network.
@@ -523,6 +529,40 @@ impl Default for ListenConfig {
 	}
 }
 
+/// `[notes]` (DESIGN.md, Notes). The caps above [`NOTES_CAP_MAX`] count as it, so a digest fits in one frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotesConfig {
+	/// Keep, share and show notes here.
+	pub enabled: bool,
+	/// Live notes kept per project (the whole mesh counts as one); the oldest go first.
+	pub per_project: u32,
+	/// Live notes kept in all.
+	pub total: u32,
+	/// Removals kept, so that a removed note does not come back.
+	pub tombstones: u32,
+	/// Days a removal is kept.
+	pub tombstone_days: u64,
+	/// Notes and removals taken from one peer per hour, catch-up included.
+	pub per_peer_hour: u32,
+}
+
+/// Highest value `notes.per_project`, `notes.total` and `notes.tombstones` take.
+pub const NOTES_CAP_MAX: u32 = 10_000;
+
+impl Default for NotesConfig {
+	fn default() -> Self {
+		Self {
+			enabled: true,
+			per_project: 100,
+			total: 1000,
+			tombstones: 1000,
+			tombstone_days: 90,
+			per_peer_hour: 2000,
+		}
+	}
+}
+
 /// `[discovery]`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -767,6 +807,8 @@ pub enum Permission {
 	Store,
 	/// Open tunnels to targets this node allows.
 	Tunnel,
+	/// Send notes here and get this node's (config peers outside groups only).
+	Notes,
 }
 
 impl std::fmt::Display for Permission {
@@ -777,6 +819,7 @@ impl std::fmt::Display for Permission {
 			Self::Introduce => "introduce",
 			Self::Store => "store",
 			Self::Tunnel => "tunnel",
+			Self::Notes => "notes",
 		})
 	}
 }
@@ -972,6 +1015,17 @@ impl Config {
 			if !is_name(&g.name) || !groups.insert(&g.name) {
 				bail!("group name {:?} must be lowercase kebab-case and listed once", g.name)
 			}
+			if g.allow.contains(&Permission::Notes)
+				|| g.introduced_allow.iter().flatten().any(|p| *p == Permission::Notes)
+			{
+				bail!(
+					"group {}: `notes` is only for own peers outside groups; remove it from the group",
+					g.name
+				)
+			}
+		}
+		if self.policy.introduced_allow.contains(&Permission::Notes) {
+			bail!("[policy] introduced_allow: `notes` is only for own peers outside groups; remove it")
 		}
 		let mut seen = std::collections::BTreeSet::new();
 		for p in &self.peers {
@@ -1326,5 +1380,33 @@ stop_idle_min = 30
 		);
 		assert_eq!(load("max_jobs = 6").ceiling(16), 6);
 		assert_eq!(load("max_jobs = 0").ceiling(16), 0, "0 still runs nothing");
+	}
+
+	#[test]
+	fn notes_are_only_for_own_peers_outside_groups() {
+		let k = Identity::generate("x").public();
+		let g = Identity::generate("y").public();
+		let base = format!(
+			"name = \"a\"\n[[group]]\nname = \"team\"\n{{GROUP}}\n[[peer]]\nname = \"own\"\nkey = \"{k}\"\nallow = \
+			 [\"message\", \"notes\"]\n[[peer]]\nname = \"guest\"\nkey = \"{g}\"\ngroup = \"team\"\nallow = \
+			 [\"message\", \"notes\"]\n{{POLICY}}"
+		);
+		let parse =
+			|group: &str, policy: &str| Config::parse(&base.replace("{GROUP}", group).replace("{POLICY}", policy));
+		let c = parse("", "").unwrap();
+		assert!(c.peer("own").unwrap().may(Permission::Notes));
+		assert!(
+			!c.peer("guest").unwrap().may(Permission::Notes),
+			"a group peer's own list only narrows the group's"
+		);
+		assert!(!Config::default().policy.introduced_allow.contains(&Permission::Notes));
+		for (group, policy) in [
+			("allow = [\"message\", \"notes\"]", ""),
+			("introduced_allow = [\"notes\"]", ""),
+			("", "[policy]\nintroduced_allow = [\"message\", \"notes\"]"),
+		] {
+			let e = parse(group, policy).unwrap_err().to_string();
+			assert!(e.contains("only for own peers outside groups"), "{group} {policy}: {e}");
+		}
 	}
 }

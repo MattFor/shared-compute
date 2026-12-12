@@ -18,6 +18,7 @@ sc-caps.workspace = true
 sc-agents.workspace = true
 sc-jobs.workspace = true
 sc-stash.workspace = true
+sc-notes.workspace = true
 sc-tunnel.workspace = true
 sc-mesh.workspace = true
 sc-client.workspace = true

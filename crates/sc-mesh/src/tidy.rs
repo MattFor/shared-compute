@@ -56,7 +56,12 @@ pub fn node_info(info: &mut NodeInfo) {
 	info.caps = caps.into_iter().filter_map(capability).take(MAX_CAPS).collect();
 	let sessions = std::mem::take(&mut info.sessions);
 	info.sessions = sessions.into_iter().filter_map(session).take(MAX_SESSIONS).collect();
-	for names in [&mut info.links, &mut info.accepts_jobs_from, &mut info.stash_from] {
+	for names in [
+		&mut info.links,
+		&mut info.accepts_jobs_from,
+		&mut info.stash_from,
+		&mut info.notes_from,
+	] {
 		names.retain(|n| plain(n, 255));
 		names.truncate(MAX_NAMES);
 	}
