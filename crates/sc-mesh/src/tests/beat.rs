@@ -496,24 +496,29 @@ async fn a_node_info_dropped_before_its_introduction_is_asked_for() {
 		.await
 		.unwrap();
 	// c's NodeInfo, relayed by a, comes before a's introduction of c: b knows no key for c yet and drops it.
-	let info = |name: &str, id: &Identity, links: &[&str], peers: Vec<PeerRef>| NodeInfo {
+	let info = |name: &str, id: &Identity, links: &[&str], peers: Vec<PeerRef>, seq| NodeInfo {
 		name: name.into(),
 		key: id.public().as_bytes().to_vec(),
 		links: links.iter().map(|l| l.to_string()).collect(),
 		peers,
-		seq: 3,
+		seq,
 		..Default::default()
 	};
 	let seal = |id: &Identity, i: &NodeInfo| id.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(i).unwrap()).unwrap();
-	r.send(&seal(&ic, &info("c", &ic, &["a"], vec![]))).await;
-	let c = PeerRef {
-		name: "c".into(),
-		key: ic.public().as_bytes().to_vec(),
+	r.send(&seal(&ic, &info("c", &ic, &["a"], vec![], 3))).await;
+	let pr = |name: &str, id: &Identity| PeerRef {
+		name: name.into(),
+		key: id.public().as_bytes().to_vec(),
 	};
-	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], vec![c]))).await;
+	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], vec![pr("c", &ic)], 3)))
+		.await;
+	let wants = |fs: &[Frame], who: &str| fs.iter().filter(|f| matches!(f, Frame::Want(n) if n == who)).count();
 	let fs = frames(&mut r, 2000).await;
-	assert!(
-		fs.iter().any(|f| matches!(f, Frame::Want(n) if n == "c")),
-		"b asks a for c's NodeInfo: {fs:?}"
-	);
+	assert_eq!(wants(&fs, "c"), 1, "b asks a for c's NodeInfo: {fs:?}");
+	// A second introduction soon after: b asks for the new node only, not again for c.
+	let id = ident("d");
+	let peers = vec![pr("c", &ic), pr("d", &id)];
+	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], peers, 4))).await;
+	let fs = frames(&mut r, 2000).await;
+	assert_eq!((wants(&fs, "c"), wants(&fs, "d")), (0, 1), "{fs:?}");
 }

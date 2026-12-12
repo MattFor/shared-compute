@@ -1025,8 +1025,12 @@ impl State {
 		for n in gone {
 			self.nodes.remove(&n);
 		}
-		let nodes = &self.nodes;
-		self.wanted.retain(|n, _| nodes.contains_key(n));
+		// Kept for every name still known, so a node introduced but not heard yet is not asked for on each introduction.
+		let known: BTreeSet<String> = (self.wanted.keys())
+			.filter(|n| self.nodes.contains_key(*n) || self.key_of(n).is_some())
+			.cloned()
+			.collect();
+		self.wanted.retain(|n, _| known.contains(n));
 		// A config peer under another key in the config is refused for good. A name an introduction moved to another
 		// key, or one forgotten, may come back to its holder, which retries with backoff.
 		for l in self.links.values() {
