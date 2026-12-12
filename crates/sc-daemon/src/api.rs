@@ -106,6 +106,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				let req = RunRequest {
 					needs,
 					group,
+					dry_run: true,
 					..Default::default()
 				};
 				let busy = node.origin.in_use();

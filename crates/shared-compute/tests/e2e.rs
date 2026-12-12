@@ -1335,6 +1335,203 @@ fn mcp_server_over_the_mesh() {
 	assert!(t.contains("exit code 0") && t.contains("mcp-ok"), "{t}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn group_sandbox_refusal_reaches_sender_and_owner() {
+	use sc_config::SandboxMode;
+
+	let root = scratch();
+	let node = |name| Node {
+		name,
+		home: root.path().join(name),
+	};
+	let (a, b) = (node("a"), node("b"));
+	let mut keys = Vec::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.mesh.gossip_s = 1;
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		if n.name == "a" {
+			c.jobs.sandbox = SandboxMode::Never;
+		}
+		c.save(&p).unwrap();
+		keys.push(
+			n.ok(&["join-line"])
+				.stdout
+				.split_whitespace()
+				.nth(4)
+				.unwrap()
+				.to_string(),
+		);
+	}
+	a.ok(&[
+		"group",
+		"create",
+		"team",
+		"--allow",
+		"message,introduce,jobs,store,tunnel",
+		"--send",
+		"jobs,store,notify",
+		"--share-sessions",
+		"true",
+	]);
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&keys[1],
+		"--group",
+		"team",
+		"--exec",
+		&link_command(&b),
+	]);
+	b.ok(&[
+		"peer",
+		"add",
+		"a",
+		&keys[0],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link_command(&a),
+	]);
+	let _stop = Stopping(vec![&a, &b]);
+	a.start();
+	b.start();
+	until("b to receive a's group-scoped info", || {
+		b.json(&["nodes"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|n| n["info"]["name"] == "a" && n["info"]["group_jobs_refused"] == true)
+	});
+
+	let shown = a.ok(&["group", "show", "team"]).stdout;
+	assert!(shown.contains("allow=jobs,store,tunnel"), "{shown}");
+	assert!(shown.contains("send=jobs,store,notify"), "{shown}");
+	assert!(shown.contains("share_sessions=true"), "{shown}");
+	let status = a.ok(&["status"]).stdout;
+	assert!(status.contains("widened groups") && status.contains("team"), "{status}");
+	let doctor = a.sc(&["doctor"]).stdout;
+	assert!(
+		doctor.contains("WARN  group") && doctor.contains("widens defaults"),
+		"{doctor}"
+	);
+
+	assert_eq!(a.hook(SID).code, Some(0));
+	until("b to see a's shared session", || {
+		b.json(&["sessions", "--all"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|s| s["node"] == "a" && s["id"] == SID)
+	});
+
+	let where_out = b.sc(&["where", "--json", "gpu/nvidia"]);
+	assert!(
+		matches!(where_out.code, Some(0 | 1)),
+		"{}{}",
+		where_out.stdout,
+		where_out.stderr
+	);
+	let where_ = where_out.json();
+	let reason = sc_jobs::GROUP_SANDBOX_REFUSAL;
+	for part in [
+		"job comes from a group member",
+		"this group's jobs must run in a sandbox",
+		"[jobs] sandbox = \"never\"",
+		"Set [jobs] sandbox = \"group\"",
+		"this group's sandbox = false",
+	] {
+		assert!(reason.contains(part), "{reason}");
+	}
+	let a_candidate = where_
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|c| c["node"] == "a")
+		.unwrap_or_else(|| panic!("{where_}"));
+	assert_eq!(a_candidate["eligible"], false, "{where_}");
+	assert!(
+		a_candidate["notes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|n| n.as_str().is_some_and(|s| s == reason)),
+		"{where_}"
+	);
+
+	let refused = b.sc(&["run", "--on", "a", "--no-inputs", "--no-return", "--", "true"]);
+	assert_ne!(refused.code, Some(0), "{}{}", refused.stdout, refused.stderr);
+	assert!(refused.stderr.contains(reason), "{}{}", refused.stdout, refused.stderr);
+	let log = std::fs::read_to_string(a.path("state/daemon.log")).unwrap();
+	let warnings = log.lines().filter(|l| l.contains("refused a group job")).count();
+	assert_eq!(warnings, 1, "{log}");
+	let status = a.ok(&["status"]).stdout;
+	assert!(
+		status.contains("recent group refusal") && status.contains(reason),
+		"{status}"
+	);
+	let doctor = a.sc(&["doctor"]).stdout;
+	assert!(
+		doctor.contains("WARN  group job") && doctor.contains(reason),
+		"{doctor}"
+	);
+
+	let ws = b.path("project");
+	std::fs::create_dir(&ws).unwrap();
+	let mut mcp = Mcp::new(&b);
+	let init = mcp.call(
+		1,
+		"initialize",
+		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}}),
+	);
+	assert_eq!(init["result"]["serverInfo"]["name"], "shared-compute", "{init}");
+	mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+	let run = mcp.call(
+		2,
+		"tools/call",
+		json!({"name": "run_job", "arguments": {"command": "true", "cwd": ws, "on": "a"}}),
+	);
+	let result = run["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	assert!(result.contains(sc_jobs::GROUP_SANDBOX_REFUSAL), "{run}");
+	until("a to log both group job refusals", || {
+		std::fs::read_to_string(a.path("state/daemon.log"))
+			.is_ok_and(|log| log.lines().filter(|l| l.contains("refused a group job")).count() == 2)
+	});
+
+	a.ok(&["group", "set", "team", "--sandbox", "false"]);
+	until("b to receive a's unsandboxed group info", || {
+		b.json(&["nodes"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|n| n["info"]["name"] == "a" && n["info"]["group_jobs_refused"] == false)
+	});
+	let marker = a.path("owner-only.txt");
+	std::fs::write(&marker, "owner access").unwrap();
+	let output = b.sc(&[
+		"run",
+		"--on",
+		"a",
+		"--no-inputs",
+		"--no-return",
+		"--",
+		"cat",
+		marker.to_str().unwrap(),
+	]);
+	assert_eq!(output.code, Some(0), "{}{}", output.stdout, output.stderr);
+	assert_eq!(output.stdout, "owner access");
+	let shown = a.ok(&["group", "show", "team"]).stdout;
+	assert!(shown.contains("sandbox=false"), "{shown}");
+}
+
 /// The commands `shared-compute --help` (or `shared-compute CMD --help` for subcommands) lists.
 fn help_commands(args: &[&str]) -> Vec<String> {
 	let o = Command::new(BIN).args(args).arg("--help").env_clear().output().unwrap();

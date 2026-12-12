@@ -51,7 +51,8 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 ## Working with a team
 
 Other people's machines (a hackathon, a study group) join a group of their own. They see only that group and the
-machine that invited them, never your other machines, sessions or presence, and their jobs run sandboxed.
+machine that invited them. They see its sessions only when `share_sessions = true`. Their jobs run sandboxed unless
+the group sets `sandbox = false`.
 
 A hackathon in five commands: `desktop` invites the laptops `alice` and `bob` on the same network.
 
@@ -77,9 +78,10 @@ shared-compute group show team               # desktop: alice and bob, online an
 - `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
   `[discovery] mdns = true` they link directly on the same network.
 
-A new group may send messages and introduce its members to each other, nothing more. `group set` changes only the keys
-it names. Each machine decides for itself: `allow` is what others may do on it, `send` is what it sends them. For
-`alice` to run jobs on `desktop`, both sides say so:
+New groups let members send messages and introduce each other. The owner may grant more rights in `allow` and `send`,
+turn off the sandbox, or share sessions. `group set` changes only the keys it names. Each machine decides for itself:
+`allow` is what others may do on it, `send` is what it sends them. For `alice` to run jobs on `desktop`, both sides
+say so:
 
 ```sh
 shared-compute group set team --allow message,introduce,jobs --max-jobs 2    # desktop: members may run 2 jobs here
@@ -247,12 +249,11 @@ anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`.
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
 restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` names them first.
 
-Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
-see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows
-it; a machine with neither refuses them instead of running them unsandboxed. A peer entry with `sandbox = true`
-does the same for one of your own machines that is easier to break into, such as a server or a phone. Its jobs then
-cannot reach anything the daemon's user can, such as the Docker socket. `jobs.sandbox = "always"` sandboxes every
-job on a machine. See [security.md](security.md) for what the sandbox does and does not protect.
+Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
+workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
+`sandbox = false` to remove its sandbox rule. `[jobs] sandbox = "always"`, an origin request or a peer's
+`sandbox = true` can still require a sandbox. If `[jobs] sandbox = "never"` refuses a group job, the error says how
+to change the refusing node's settings. See [security.md](security.md) for what the sandbox does and does not protect.
 
 A small server or a phone can take jobs only when they name it: `max_jobs = 1`, `auto_place = false`, and `jobs` in
 the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_load` make it refuse a new job while

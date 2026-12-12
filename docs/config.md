@@ -244,26 +244,30 @@ Open invites are advertised on the local network while they last, whatever `mdns
 A group of peers that see only each other and this node: a team, a hackathon. They never learn about this node's
 other peers, its sessions (unless `share_sessions`) or its presence, and what they introduce stays in the group.
 
-| key                | type                                | default                    | meaning                                                                                                                                          |
-|--------------------|-------------------------------------|----------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
-| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                                                                |
-| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here.                                                                                                                      |
-| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers.                                                                                                            |
-| `sandbox`          | boolean                             | `true`                     | Jobs from its members run in the sandboxed job runner (see `[sandbox]`), whatever they ask for.                                                  |
-| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                                                      |
-| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here. Unset: `policy.introduced_allow`. Always narrowed to `allow`.                                    |
-| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce. Unset: `policy.introduced_send`. Always narrowed to `send`.                            |
-| `max_jobs`         | integer                             | `0`                        | Most jobs of the group's members running here at once, counted inside `jobs.max_jobs`. 0: only `jobs.max_jobs`.                                  |
-| `cpus_per_job`     | integer                             | `0`                        | CPUs for each of the members' jobs. 0: `jobs.cpus_per_job`. Only ever lowers it.                                                                 |
-| `max_runtime_s`    | integer                             | `0`                        | Longest run of one of the members' jobs, in seconds; also caps a job's own `--timeout`. 0: `jobs.max_runtime_s`. Only ever lowers it.            |
-| `files_max_mb`     | integer                             | `0`                        | Largest drop (`send --attach`, `push`) one member may send here, in MB. 0: `files.max_mb`. Only ever lowers it.                                  |
-| `stash_max_gb`     | integer                             | `0`                        | Space all members together may fill with stashed files and kept job results here, in GB. 0: only `stash.max_gb`.                                 |
-| `files_total_mb`   | integer                             | `0`                        | Drops all members together may keep here, in MB, counted by the group each arrived for. 0: `limits.files_mb_per_node`. Only ever lowers it.      |
-| `deny`             | list of strings                     | `[]`                       | Keys kicked from the group (SHA3-256 in hex): no member introduces them into it again, and no invite lets them join it. `group kick` adds to it. |
+| key                | type                                | default                    | meaning                                                                                                                                                                      |
+|--------------------|-------------------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `name`             | string                              | required                   | Group name, lowercase kebab-case.                                                                                                                                            |
+| `allow`            | list of [permissions](#permissions) | `["message", "introduce"]` | What its peers may do here. The owner may add any permission except `notes`.                                                                                                 |
+| `send`             | list of [grants](#grants)           | `[]`                       | What this node may send to its peers. The owner may add any grant.                                                                                                           |
+| `sandbox`          | boolean                             | `true`                     | Require a sandbox for its members' jobs. `false` removes this group rule; `[jobs] sandbox = "always"`, an origin request or a peer's `sandbox = true` can still require one. |
+| `share_sessions`   | boolean                             | `false`                    | Its members see this node's agent sessions.                                                                                                                                  |
+| `introduced_allow` | list of [permissions](#permissions) | unset                      | What the nodes its peers introduce may do here. Unset: `policy.introduced_allow`. Always narrowed to `allow`.                                                                |
+| `introduced_send`  | list of [grants](#grants)           | unset                      | What this node may send to the nodes its peers introduce. Unset: `policy.introduced_send`. Always narrowed to `send`.                                                        |
+| `max_jobs`         | integer                             | `0`                        | Most jobs of the group's members running here at once, counted inside `jobs.max_jobs`. 0: only `jobs.max_jobs`.                                                              |
+| `cpus_per_job`     | integer                             | `0`                        | CPUs for each of the members' jobs. 0: `jobs.cpus_per_job`. Only ever lowers it.                                                                                             |
+| `max_runtime_s`    | integer                             | `0`                        | Longest run of one of the members' jobs, in seconds; also caps a job's own `--timeout`. 0: `jobs.max_runtime_s`. Only ever lowers it.                                        |
+| `files_max_mb`     | integer                             | `0`                        | Largest drop (`send --attach`, `push`) one member may send here, in MB. 0: `files.max_mb`. Only ever lowers it.                                                              |
+| `stash_max_gb`     | integer                             | `0`                        | Space all members together may fill with stashed files and kept job results here, in GB. 0: only `stash.max_gb`.                                                             |
+| `files_total_mb`   | integer                             | `0`                        | Drops all members together may keep here, in MB, counted by the group each arrived for. 0: `limits.files_mb_per_node`. Only ever lowers it.                                  |
+| `deny`             | list of strings                     | `[]`                       | Keys kicked from the group (SHA3-256 in hex): no member introduces them into it again, and no invite lets them join it. `group kick` adds to it.                             |
 
 Its members are its peers and the nodes they introduce. `invite` and `join` make a group with these defaults when the
 config has none of that name (`join` joins an existing group only when named with `--group`, or when the inviter is in
 it already; otherwise it makes a new one named after the inviter).
+
+`allow` can grant jobs, file storage and tunnels to services in `[tunnel] allow`. `send` can let this node place jobs,
+store files and route notices to group peers. `share_sessions = true` shows members this node's live agent sessions.
+Each peer's own `allow` and `send` lists still narrow the group settings. Group members never get `notes`.
 
 `shared-compute group create NAME [OPTIONS]` adds one; `group set NAME [OPTIONS]` changes only the keys it names. Each
 key above is an option: `--allow`, `--send`, `--sandbox true|false`, `--share-sessions true|false`,
@@ -274,7 +278,8 @@ restart is needed. Its peers follow the group's `allow` and `send` unless their 
 names each peer that keeps narrower rights.
 
 The `introduced_*` keys give the introduced members their rights: a team shares compute among all its machines only
-with `jobs` in both `allow` and `introduced_allow`.
+with `jobs` in both `allow` and `introduced_allow`. If a group requires sandboxing while `[jobs] sandbox = "never"`,
+the job is refused. The error names `[jobs] sandbox` and the group's `sandbox = false` setting.
 The limits apply to all members together, on this node, keyed on the group this node puts the member in (never on
 what the member says). A job over `max_jobs` is refused with a reason that names the group's limit, or waits with
 `--queue`. A stash offer is refused when what the group holds here, plus what its offers still arriving promise,

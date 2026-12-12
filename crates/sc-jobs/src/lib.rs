@@ -28,6 +28,9 @@ pub use origin::{InUse, KeptRules, Origin, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 
+/// Why a group job is refused when this node never sandboxes jobs.
+pub const GROUP_SANDBOX_REFUSAL: &str = "this job comes from a group member, so this group's jobs must run in a sandbox; the refusing node has [jobs] sandbox = \"never\". Set [jobs] sandbox = \"group\" or this group's sandbox = false there.";
+
 /// Outgoing job frames: `(destination node, frame)`.
 pub type FrameTx = mpsc::Sender<(String, JobFrame)>;
 

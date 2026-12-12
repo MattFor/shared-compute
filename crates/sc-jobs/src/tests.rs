@@ -962,6 +962,7 @@ async fn queue_and_no_free_slot() {
 fn team(f: impl FnOnce(&mut GroupConfig)) -> GroupConfig {
 	let mut g = GroupConfig {
 		name: "team".into(),
+		sandbox: false,
 		..Default::default()
 	};
 	f(&mut g);

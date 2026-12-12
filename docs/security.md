@@ -233,11 +233,12 @@ sending session is dropped unless its agent, id and node are plain and within th
 
 ## Sandboxed jobs
 
-Jobs from group peers and from peers with `sandbox = true`, from nodes either of them introduced, and any job with
-`jobs.sandbox = "always"`, run in bubblewrap or podman (`[sandbox]` in `docs/config.md`). The executing node
-decides: the origin's own flag can only
-ask for a sandbox, never skip one, and a node with no working sandbox refuses the job instead of running it
-unsandboxed.
+Jobs from group peers whose group has `sandbox = true`, peers with `sandbox = true`, nodes either of them introduced,
+and jobs with `jobs.sandbox = "always"` run in bubblewrap or podman (`[sandbox]` in `docs/config.md`). The
+executing node decides. The origin may ask for a sandbox, but it cannot skip one. A node with no working sandbox
+refuses the job instead of running it unsandboxed. `sandbox = false` on a group adds no sandbox requirement.
+When `[jobs] sandbox = "never"` refuses a group job, the sender and owner see why. Set `[jobs] sandbox = "group"`
+or that group's `sandbox = false` on the refusing node.
 
 What a sandboxed job cannot do:
 
@@ -312,8 +313,9 @@ What a group peer can never learn or do through this node:
   owner's own introductions are kept on disk, so they also hold their names after this node restarts, until their
   introducer is heard without them. A name nobody holds yet is the member's to take, but no message queued before
   goes to it: each message in custody is sealed only to the scope and key its name had when it was sent.
-- Clear the sandbox: with `sandbox = true` (the default), the executing daemon marks every job from the group's
-  peers sandboxed, whatever the job asked for.
+- Run jobs with the group's access: `sandbox = false` lets group jobs run as the daemon's user, with that user's
+  access to files, processes and services. Set it only for members who may use that access. With `sandbox = true`
+  (the default), the daemon marks each group job sandboxed, whatever the job asked for.
 - Gain rights from the pairing: `join` exchanges only names, keys and a dial address; each side gives the other the
   rights its own `[[group]]` says. The joiner picks that group itself (`--group`, else a new one named after the
   inviter, made with `message` and `introduce` only), so an inviter cannot put itself into a group the joiner
@@ -340,6 +342,12 @@ What the group's members (its peers and the nodes they introduce) can cost this 
 - Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
   that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
   member loses its dialer and link at once.
+
+The owner may add `jobs`, `store` or `tunnel` to `allow`. These rights let members run jobs here, keep files here,
+or open tunnels to allowed services. `send` may grant jobs, file storage and notices to group peers. `sandbox = false`
+removes the group's sandbox rule. `[jobs] sandbox = "always"`, an origin request or a peer's `sandbox = true` can
+still require one. `share_sessions = true` lets members see this node's live agent sessions. The peer's own `allow`
+and `send` lists can only narrow the group settings. Group members never get `notes`.
 
 A group this config no longer has refuses its members' jobs and offers rather than leave them unlimited. Messages
 this node sends to `@group:NAME` go to the members this node knows, each sealed to that member.

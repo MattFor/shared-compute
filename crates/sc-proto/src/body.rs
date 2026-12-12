@@ -39,6 +39,8 @@ pub struct NodeInfo {
 	pub peers: Vec<PeerRef>,
 	/// Who may run jobs here: node names, or `*` for every node allowed `jobs`.
 	pub accepts_jobs_from: Vec<String>,
+	/// Whether this node refuses group-sandboxed jobs from this scope; `None` for old nodes or the owner's mesh.
+	pub group_jobs_refused: Option<bool>,
 	/// Whether placement may pick this node without `--on`.
 	pub auto_place: bool,
 	/// Who may stash files here: node names, or `*` for every node allowed `store`.

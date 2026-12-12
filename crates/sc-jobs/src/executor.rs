@@ -7,7 +7,7 @@ use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink,
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result, bail};
-use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, is_name, os};
+use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
@@ -394,11 +394,15 @@ impl Shared {
 				}
 			}
 		}
+		let group_sandbox = group.is_some_and(|g| g.sandbox);
+		if group_sandbox && self.cfg.jobs.sandbox == SandboxMode::Never {
+			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
+		}
 		sandbox::mode(
 			&self.cfg,
 			&self.path_env,
 			caps,
-			spec.sandbox,
+			spec.sandbox || group_sandbox,
 			runner_for(&self.cfg, &needs),
 		)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
