@@ -158,7 +158,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 | `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                                                        |
 | `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                                                     |
 | `notes`     | send notes and removals here, and get this node's (see [Notes](#notes)); only for config peers outside groups                                          |
-| `workspace` | read and write every file a pass covers in this node's project folders that hold a project it holds too (see [Workspaces](#workspaces))                |
+| `workspace` | read and write every file a pass covers in any eligible folder under this node's home folder (see [Workspaces](#workspaces))                           |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -626,24 +626,24 @@ bound it:
 
 ## Workspaces
 
-A workspace pass reads and writes a project's folder on two own machines (DESIGN.md, Workspaces). Granting
-`workspace` to a peer is granting it the files of every project folder on this machine that it holds too.
+A workspace pass reads and writes a folder on two own machines (DESIGN.md, Workspaces). Granting `workspace` to
+a peer lets it read and write eligible folders under this node's home folder.
 
 What a peer with the right can do here, by plain passes it opens:
 
-- Read every file a pass covers in any folder under the home folder that computes the same project key as one of
-  its own folders: for a repository, any clone of the same `origin`; outside git, the folder at the same path. It
-  needs no session or person here.
+- Read every file a pass covers in any eligible folder under the home folder. The peer names the path and supplies
+  its project key. The receiver checks the key against the folder, but this does not prove the peer holds it.
+  Outside git, the key is the path; for a repository, it comes from `origin`. No session or person is needed here.
 - Write, replace or remove any of those files: source, build scripts, `.envrc`, `Makefile`, editor and CI config,
   hidden files inside the project. The next build, test or shell started in that folder here runs what it wrote.
   So treat `workspace` like `jobs`: grant it only to machines you would let run commands as you.
 - It cannot: touch `.git` (so no hooks, no `.git/config`), write through a symlinked folder or outside the root,
-  reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), shared-compute's own
-  folders, or a folder whose key differs. It cannot read, replace or remove an ignored or skipped file: only paths
-  of the manifest this node sent in that pass.
-- A file it removes goes into this node's bin (`workspace.bin_days`, `bin_mb`; a full bin refuses the change). A
-  file it replaces goes there only when the peer asks, as an honest one-way pass does. So a lying peer can
-  overwrite a file it may write and leave no copy here.
+  reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), or shared-compute's
+  own folders. It cannot read, replace or remove an ignored or skipped file: only paths of the manifest this node
+  sent in that pass.
+- A file it removes goes into this node's bin (`workspace.bin_days`, `bin_mb`; a full bin refuses the change).
+  The sender sets `Put.bin` from its base; it is false when the base says both nodes last held the far version.
+  This node trusts that flag. A wrong sender base can replace a file without a bin copy.
 
 The rules that hold this:
 
@@ -656,8 +656,9 @@ The rules that hold this:
 - An answer counts only for a pass this node opened, and only from the node it opened it with.
 - Every path from the far node passes the job rules (`check_rel`, `check_link`) before it is compared, and every
   write goes through the job writer: a temporary file beside the target, opened without following links, checked
-  against size and hash, renamed only when the target still holds the content the plan expected. The far node's
-  project key is compared, never made into a path. A far folder must already exist.
+  against size and hash, renamed only when the target still holds the content the plan expected. The far node
+  compares the supplied project key with the selected folder; the peer chooses that key, so it is not proof of
+  ownership. A far folder must already exist.
 - Only a person starts a pass or makes, changes or removes a mirror, with the CLI. No hook and no MCP tool sends
   those requests; `workspace_status` only compares. An agent that can run shell commands can run the CLI too, as it
   can run any command the person can.

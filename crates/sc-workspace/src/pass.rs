@@ -61,8 +61,7 @@ impl Drop for Opened<'_> {
 
 /// Text from the far node, as one short line.
 fn clean(s: &str) -> String {
-	let s: String = s.chars().filter(|c| !c.is_control()).take(300).collect();
-	s
+	sc_config::text::one_line(s, 300)
 }
 
 /// Bytes of the files one `Get` asks for, besides the first: a bigger file goes alone.
@@ -95,12 +94,12 @@ async fn settle(
 		Ok(WsMsg::Done { path, error }) if pending.remove(&path) => {
 			match error {
 				None => drop(done.insert(path)),
-				Some(e) => failed.push(format!("{path}: {}", clean(&e))),
+				Some(e) => failed.push(format!("{path}: the far node reported an error: {:?}", clean(&e))),
 			}
 			true
 		}
 		Ok(WsMsg::Refused { reason }) => {
-			failed.push(format!("the far node ended the pass: {}", clean(&reason)));
+			failed.push(format!("the far node refused: {:?}", clean(&reason)));
 			false
 		}
 		Ok(_) => true,
@@ -301,10 +300,13 @@ impl Workspaces {
 						}
 					}
 					WsMsg::Done { path, error } if want.remove(&path).is_some() => {
-						failed.push(format!("{path}: {}", clean(error.as_deref().unwrap_or("not sent"))));
+						failed.push(format!(
+							"{path}: the far node reported an error: {:?}",
+							clean(error.as_deref().unwrap_or("not sent"))
+						));
 					}
 					WsMsg::Refused { reason } => {
-						failed.push(format!("the far node ended the pass: {}", clean(&reason)));
+						failed.push(format!("the far node refused: {:?}", clean(&reason)));
 						open = false;
 					}
 					_ => {}
@@ -414,7 +416,7 @@ async fn far_files(rx: &mut AnswerRx) -> Result<(Vec<FileEntry>, Vec<String>, Op
 			skipped,
 			head,
 		} => (files, parts, skipped, head),
-		WsMsg::Refused { reason } => bail!("{}", clean(&reason)),
+		WsMsg::Refused { reason } => bail!("the far node refused: {:?}", clean(&reason)),
 		_ => bail!("the far node answered out of turn"),
 	};
 	if parts > MAX_LIST_PARTS {
@@ -423,7 +425,7 @@ async fn far_files(rx: &mut AnswerRx) -> Result<(Vec<FileEntry>, Vec<String>, Op
 	for _ in 0..parts {
 		match rx.recv().await? {
 			WsMsg::FilesPart { files: more } => files.extend(more),
-			WsMsg::Refused { reason } => bail!("{}", clean(&reason)),
+			WsMsg::Refused { reason } => bail!("the far node refused: {:?}", clean(&reason)),
 			_ => bail!("the far node answered out of turn"),
 		}
 	}

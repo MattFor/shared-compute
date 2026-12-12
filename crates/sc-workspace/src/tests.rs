@@ -391,6 +391,191 @@ fn answers_after(send: &dyn Fn(&str, WsMsg), answers: &mut dyn FnMut() -> Vec<Ws
 	answers()
 }
 
+#[test]
+fn losing_the_right_ends_every_served_frame_and_drops_partial_files() {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let (tx, mut rx) = mpsc::channel(256);
+	let mut b = Workspaces::new("b", Paths::from_home(&home.join("sc-b")), tx);
+	b.home = Some(home.clone());
+	let proj = home.join("proj");
+	fs::create_dir_all(&proj).unwrap();
+	fs::write(proj.join("file"), b"original").unwrap();
+	let key = root::local(&proj, &home, &[]).unwrap().key;
+	let cfg = Config::default();
+	let pass = MsgId::random();
+	let send = |msg: WsMsg, may| b.deliver(&cfg, "a", WorkspaceFrame { pass, msg }, may);
+
+	send(
+		WsMsg::Open {
+			key,
+			path: "~/proj".into(),
+			one_way: false,
+		},
+		true,
+	);
+	assert!(matches!(rx.try_recv().unwrap().1.msg, WsMsg::Files { .. }));
+	let replacement = FileEntryT {
+		path: "file".into(),
+		hash: <sha2::Sha256 as sha2::Digest>::digest(b"replacement").to_vec(),
+		size: 11,
+		..Default::default()
+	};
+	let expect = Some(sc_proto::Have {
+		hash: <sha2::Sha256 as sha2::Digest>::digest(b"original").to_vec(),
+		link: None,
+	});
+	send(
+		WsMsg::Put {
+			entry: replacement.clone(),
+			expect: expect.clone(),
+			keep_as: None,
+			bin: false,
+		},
+		true,
+	);
+	send(
+		WsMsg::Blob {
+			path: "file".into(),
+			offset: 0,
+			data: b"repl".to_vec(),
+			last: false,
+		},
+		true,
+	);
+
+	send(
+		WsMsg::Put {
+			entry: replacement,
+			expect,
+			keep_as: None,
+			bin: false,
+		},
+		false,
+	);
+	let WsMsg::Refused { reason } = rx.try_recv().unwrap().1.msg else {
+		panic!("expected Refused for Put");
+	};
+	assert_eq!(
+		reason,
+		"b does not share workspaces with a: add `workspace` to a's allow there"
+	);
+	send(
+		WsMsg::Get {
+			paths: vec!["file".into()],
+		},
+		false,
+	);
+	let WsMsg::Refused { reason } = rx.try_recv().unwrap().1.msg else {
+		panic!("expected Refused for Get");
+	};
+	assert_eq!(
+		reason,
+		"b does not share workspaces with a: add `workspace` to a's allow there"
+	);
+	send(
+		WsMsg::Blob {
+			path: "file".into(),
+			offset: 4,
+			data: b"acement".to_vec(),
+			last: true,
+		},
+		true,
+	);
+	assert!(rx.try_recv().is_err());
+	assert_eq!(fs::read(proj.join("file")).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn refused_reason_is_clean_and_quoted_in_the_report() {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let proj = home.join("proj");
+	fs::create_dir_all(&proj).unwrap();
+	let (tx, mut rx) = mpsc::channel(16);
+	let mut ws = Workspaces::new("a", Paths::from_home(&home.join("sc-a")), tx);
+	ws.home = Some(home.clone());
+	let ws = Arc::new(ws);
+	let cfg = Config::default();
+	let req = Request {
+		peer: "b".into(),
+		folder: root::local(&proj, &home, &[]).unwrap(),
+		far: "~/proj".into(),
+		one_way: false,
+		mode: Mode::Status,
+	};
+	let run = {
+		let ws = ws.clone();
+		tokio::spawn(async move { ws.pass(&cfg, &req).await })
+	};
+	let (_, open) = rx.recv().await.unwrap();
+	ws.answer(
+		"b",
+		WorkspaceFrame {
+			pass: open.pass,
+			msg: WsMsg::Refused {
+				reason: "bad\n\u{202e}\u{200b}reason".into(),
+			},
+		},
+	);
+	let report = run.await.unwrap();
+	assert_eq!(report.error.as_deref(), Some("the far node refused: \"bad reason\""));
+}
+
+#[tokio::test]
+async fn per_file_error_is_quoted_as_far_node_text() {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let proj = home.join("proj");
+	fs::create_dir_all(&proj).unwrap();
+	fs::write(proj.join("file"), "here").unwrap();
+	let (tx, mut rx) = mpsc::channel(16);
+	let mut ws = Workspaces::new("a", Paths::from_home(&home.join("sc-a")), tx);
+	ws.home = Some(home.clone());
+	let ws = Arc::new(ws);
+	let cfg = Config::default();
+	let req = Request {
+		peer: "b".into(),
+		folder: root::local(&proj, &home, &[]).unwrap(),
+		far: "~/proj".into(),
+		one_way: false,
+		mode: Mode::Pass,
+	};
+	let run = {
+		let ws = ws.clone();
+		tokio::spawn(async move { ws.pass(&cfg, &req).await })
+	};
+	let (_, open) = rx.recv().await.unwrap();
+	ws.answer(
+		"b",
+		WorkspaceFrame {
+			pass: open.pass,
+			msg: WsMsg::Files {
+				files: Vec::new(),
+				parts: 0,
+				skipped: Vec::new(),
+				head: None,
+			},
+		},
+	);
+	let (_, put) = rx.recv().await.unwrap();
+	let WsMsg::Put { entry, .. } = put.msg else {
+		panic!("expected Put, got {:?}", put.msg);
+	};
+	ws.answer(
+		"b",
+		WorkspaceFrame {
+			pass: open.pass,
+			msg: WsMsg::Done {
+				path: entry.path,
+				error: Some("bad\n\u{202e}\u{200b}write".into()),
+			},
+		},
+	);
+	let report = run.await.unwrap();
+	assert_eq!(report.failed, ["file: the far node reported an error: \"bad write\""]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_clones_of_one_project_keep_their_own_base() {
 	let t = Two::new(true);

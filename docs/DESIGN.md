@@ -823,9 +823,9 @@ Have { hash, link }                         what a path holds: content hash, or 
 - **Project and folder**: the project key is the one Notes use. The **root** is the git work tree's top folder,
   else the folder itself. It must lie inside the home folder, below a folder that is not hidden (`~/work/app`, never
   `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. `path`
-  is the root as `~/rel` (or `--at`). The far node takes it by the same rules on its own home folder, and only when
-  that folder exists and computes the same key. So for a folder outside git the key is the path itself, and for a
-  repository the `origin` must match.
+  is the root as `~/rel` (or `--at`). The far node checks the supplied key against the folder's computed key.
+  This does not prove the peer holds that project: a peer with `workspace` can name any eligible folder and supply
+  its key. Outside git, the key is the path itself; for a repository, it comes from `origin`.
 - **What a pass covers**: the job manifest (Jobs, Manifest rules): `.gitignore`, `.ignore` and
   `.shared-compute-ignore` decide; hidden files count; `.git` never does. Symlinks are entries, checked by the job
   rules (`check_link`), and nothing is written through a symlinked folder; Windows skips them. A file over
@@ -850,9 +850,7 @@ Have { hash, link }                         what a path holds: content hash, or 
   | changed on both sides, L != R           | conflict: both kept                             | here wins             |
   | no base for the path, L and R differ    | conflict when both hold it, else copy           | here wins             |
 
-  One way, this node is the source and the far folder follows it exactly; a far file that differs from B goes to
-  the far bin before it is replaced or removed. A pass never removes or replaces a file the other side cannot
-  give back: only content the base shows both sides held, or a file moved into a bin.
+  One way, this node is the source and the far folder follows it exactly.
 
 - **Conflicts**: this node's version keeps the name on both sides. The far node's version gets
   `STEM.conflict-NODE-YYYYMMDD-HHMMSS.EXT` on both sides (NODE the far node, the time this node's clock), so both
@@ -863,18 +861,19 @@ Have { hash, link }                         what a path holds: content hash, or 
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
   made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
-  the next pass decides again. A removed file moves into the bin, and so does a far file that a one-way pass
-  replaces while it differs from B: `<cache>/workspace-bin/PEER-HASH/STAMP-PASS/PATH`, HASH the first 16 hex
-  digits of the key's SHA-256 (renamed, or copied then removed across file systems). A file a two-way pass replaces
-  holds what B says both sides held, an older version, and is not kept. Folders a pass empties stay. A scan
-  removes the temporary files a stopped pass left: the root is held, so no pass writes them then.
+  the next pass decides again. A removed file moves into the bin. The sender sets `Put.bin` from its base: false
+  when it believes the far version is the last one both nodes held. The far node trusts this flag, so a wrong
+  sender base can replace a far version without a bin copy. A file a two-way pass replaces, with a correct base,
+  holds an older version both sides held and is not kept. Folders a pass empties stay. A scan removes the
+  temporary files a stopped pass left: the root is held, so no pass writes them then.
 - **Base**: the node that runs a pass keeps the base for each peer and pair of folders (project key, root, far
   path) in `<state>/workspace/` (where no job reaches), so two clones of one project never share one. After a pass
   it holds each path both sides held equal: found equal, or written and confirmed by
   `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
   full disk) leaves each file whole on both sides; the next pass finds what is in step and goes on. A partly sent
-  file starts again. Both nodes may run passes for one project, each with its own base: a stale base can only
-  turn a copy into a conflict, never lose work.
+  file starts again. Both nodes may run passes for one project, each with its own base: a stale base can turn a
+  copy into a conflict. An incorrect base can also cause a far version to be replaced without a bin copy because
+  the far node trusts `Put.bin`.
 - **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node, the oldest emptied
   first. A removal or replacement that would not fit is skipped and listed, never unlinked.
 - **Who may**: both nodes grant each other `workspace` (Trust and policy), since a pass writes on both sides.
