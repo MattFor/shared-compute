@@ -81,6 +81,17 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn who_a_node_takes_notes_from_keeps_plain_names_and_is_capped() {
+		let mut i = NodeInfo {
+			notes_from: vec!["a\u{202e}".into(), String::new(), "b".into()],
+			..Default::default()
+		};
+		i.notes_from.extend((0..2 * MAX_NAMES).map(|n| format!("n{n}")));
+		node_info(&mut i);
+		assert_eq!((i.notes_from[0].as_str(), i.notes_from.len()), ("b", MAX_NAMES));
+	}
+
+	#[test]
 	fn a_chat_sender_with_hidden_or_long_fields_is_dropped() {
 		let a = |agent: &str, id: &str| SessionAddr {
 			node: "beta".into(),
