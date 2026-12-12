@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -24,6 +25,85 @@ pub(crate) enum Kill {
 	Cancel,
 	Orphan,
 	Timeout,
+	/// The far side sent more than this node holds for one job ([`FRAME_BYTES`]).
+	Overflow,
+}
+
+/// Bytes of frames from the far side one job may have waiting, on either side. Job frames have no flow control, so
+/// a side past it stops the job ([`Kill::Overflow`]) rather than hold more.
+pub(crate) const FRAME_BYTES: usize = 64 << 20;
+
+/// What a frame holds here, about: its payload plus a fixed cost, so that many small frames count too.
+fn weight(m: &JobMsg) -> usize {
+	let entries = |f: &[sc_proto::FileEntry]| -> usize {
+		f.iter()
+			.map(|e| 128 + e.path.len() + e.hash.len() + e.link.as_ref().map_or(0, String::len))
+			.sum()
+	};
+	256 + match m {
+		JobMsg::Blob { path, data, .. } => path.len() + data.len(),
+		JobMsg::Output { data, .. } => data.len(),
+		JobMsg::ManifestPart { files } | JobMsg::Artefacts { files } => entries(files),
+		JobMsg::Need { paths } => paths.iter().map(|p| 32 + p.len()).sum(),
+		// Rare frames: their encoding, which one frame bounds.
+		m => sc_proto::codec::to_cbor(m).map_or(sc_proto::MAX_FRAME, |b| b.len()),
+	}
+}
+
+/// The sending half of a job's frame queue: [`FrameQ::push`] refuses a frame past [`FRAME_BYTES`].
+pub(crate) struct FrameQ {
+	tx: mpsc::UnboundedSender<(usize, JobMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+/// The receiving half of a job's frame queue.
+pub(crate) struct FrameRx {
+	rx: mpsc::UnboundedReceiver<(usize, JobMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+/// A queue for one job's frames from the far side, bounded by what they hold.
+pub(crate) fn frame_queue() -> (FrameQ, FrameRx) {
+	let (tx, rx) = mpsc::unbounded_channel();
+	let held = Arc::new(AtomicUsize::new(0));
+	(FrameQ { tx, held: held.clone() }, FrameRx { rx, held })
+}
+
+impl FrameQ {
+	/// Queue `m`; `false`, with nothing queued, when it would pass [`FRAME_BYTES`].
+	pub(crate) fn push(&self, m: JobMsg) -> bool {
+		let w = weight(&m);
+		if self.held.fetch_add(w, Ordering::Relaxed) + w > FRAME_BYTES {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+			return false;
+		}
+		if self.tx.send((w, m)).is_err() {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+		}
+		true
+	}
+
+	/// Bytes waiting.
+	#[cfg(test)]
+	pub(crate) fn held(&self) -> usize {
+		self.held.load(Ordering::Relaxed)
+	}
+}
+
+impl FrameRx {
+	/// The next frame, `None` once every sender is gone.
+	pub(crate) async fn recv(&mut self) -> Option<JobMsg> {
+		let (w, m) = self.rx.recv().await?;
+		self.held.fetch_sub(w, Ordering::Relaxed);
+		Some(m)
+	}
+
+	/// Drop every frame waiting now.
+	pub(crate) fn clear(&mut self) {
+		while let Ok((w, _)) = self.rx.try_recv() {
+			self.held.fetch_sub(w, Ordering::Relaxed);
+		}
+	}
 }
 
 pub(crate) type KillTx = Arc<watch::Sender<Option<Kill>>>;

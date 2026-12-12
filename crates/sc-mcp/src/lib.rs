@@ -224,6 +224,9 @@ pub fn show_message(item: &InboxItem) -> String {
 	sc_agents::format_message(item)
 }
 
+/// Files a [`JobOutcome`] lists of each kind; past it, it only counts them.
+pub const LISTED: usize = 100;
+
 /// What a job's event stream added up to.
 #[derive(Debug, Default)]
 pub struct JobOutcome {
@@ -233,10 +236,14 @@ pub struct JobOutcome {
 	pub exited: Option<(Option<i32>, Option<i32>, u64)>,
 	/// Why it failed outside the command.
 	pub failed: Option<String>,
-	/// Files that came back: `(path, size)`.
+	/// Files that came back: `(path, size)`, the first [`LISTED`].
 	pub artefacts: Vec<(String, u64)>,
-	/// Files that did not come back: `(path, reason)`.
+	/// Files that came back past those listed.
+	pub more_artefacts: u64,
+	/// Files that did not come back: `(path, reason)`, the first [`LISTED`].
 	pub skipped: Vec<(String, String)>,
+	/// Files that did not come back past those listed.
+	pub more_skipped: u64,
 	/// The stashed item the results stayed in (`keep_remote`).
 	pub kept: Option<StashEntry>,
 }
@@ -256,8 +263,14 @@ impl JobOutcome {
 		match ev {
 			JobEvent::Placed { node, .. } | JobEvent::Started { node, .. } => self.node = Some(node.clone()),
 			JobEvent::Exited { code, signal, ms } => self.exited = Some((*code, *signal, *ms)),
-			JobEvent::Artefact { path, size } => self.artefacts.push((path.clone(), *size)),
-			JobEvent::Skipped { path, reason } => self.skipped.push((path.clone(), reason.clone())),
+			JobEvent::Artefact { path, size } if self.artefacts.len() < LISTED => {
+				self.artefacts.push((path.clone(), *size))
+			}
+			JobEvent::Artefact { .. } => self.more_artefacts += 1,
+			JobEvent::Skipped { path, reason } if self.skipped.len() < LISTED => {
+				self.skipped.push((path.clone(), reason.clone()))
+			}
+			JobEvent::Skipped { .. } => self.more_skipped += 1,
 			JobEvent::Kept { entry } => self.kept = Some(entry.clone()),
 			JobEvent::Failed { reason } => self.failed = Some(reason.clone()),
 			JobEvent::Syncing { .. } | JobEvent::Output { .. } | JobEvent::Queued { .. } => {}

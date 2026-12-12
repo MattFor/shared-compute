@@ -1671,3 +1671,151 @@ async fn results_past_the_download_caps_are_skipped_and_not_recorded() {
 		assert!(origin.take_kept(job).is_none(), "{what}");
 	}
 }
+
+fn blob(n: usize, size: usize) -> JobMsg {
+	JobMsg::Blob {
+		path: format!("junk/{n}"),
+		offset: 0,
+		data: vec![0; size],
+		last: true,
+	}
+}
+
+fn deliver(e: &Executor, job: JobId, seq: u32, msg: JobMsg) {
+	e.deliver("alpha", JobFrame { job, seq, msg });
+}
+
+/// A running job takes no frames but `Cancel` (A3 of the agent-surface review): an origin that floods one after its
+/// inputs are in has them dropped, and the job runs on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_job_drops_the_frames_it_did_not_ask_for() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(JobSpec {
+			shell: Some("sleep 30".into()),
+			..spec(vec![])
+		}),
+	);
+	while !e.running().iter().any(|j| j.state == "running") {
+		assert!(!matches!(
+			answer(&mut rx).await,
+			JobMsg::Error { .. } | JobMsg::Rejected { .. }
+		));
+	}
+	for n in 0..10_000 {
+		deliver(&e, job, n as u32 + 1, blob(n, 64));
+	}
+	assert_eq!(e.running().len(), 1, "the job runs on");
+	assert_eq!(e.queued(job), Some(0), "nothing held for it");
+	assert!(e.cancel(job));
+	loop {
+		if let JobMsg::Error { reason } = answer(&mut rx).await {
+			assert_eq!(reason, "cancelled");
+			break;
+		}
+	}
+}
+
+/// While it reads frames, a job holds at most `run::FRAME_BYTES` of them: more stops it (A3).
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_job_flooded_while_it_reads_frames_is_stopped() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(JobSpec {
+			manifest_parts: 2,
+			..spec(vec![])
+		}),
+	);
+	// One thread: the job's task cannot read any of these before they are all delivered.
+	let chunk = sc_proto::BLOB_CHUNK;
+	for n in 0..=crate::run::FRAME_BYTES / chunk {
+		deliver(&e, job, n as u32 + 1, blob(n, chunk));
+	}
+	assert!(e.queued(job).unwrap() <= crate::run::FRAME_BYTES);
+	loop {
+		match answer(&mut rx).await {
+			JobMsg::Error { reason } => {
+				assert!(reason.contains("alpha sent more than this node holds"), "{reason}");
+				break;
+			}
+			m => assert!(!matches!(m, JobMsg::Done | JobMsg::Rejected { .. }), "{m:?}"),
+		}
+	}
+}
+
+/// An origin holds at most `run::FRAME_BYTES` of frames for a job whose events nobody reads, then stops it (A3).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_stops_a_job_whose_frames_pile_up() {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (tx, mut rx) = mpsc::channel(64);
+	let origin = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.path().join("a")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let (o2, (cancelled, mut seen)) = (origin.clone(), mpsc::channel(1));
+	tokio::spawn(async move {
+		while let Some((_, f)) = rx.recv().await {
+			match f.msg {
+				JobMsg::Submit(_) => {
+					let say = |seq: u32, msg| o2.deliver("beta", JobFrame { job: f.job, seq, msg });
+					say(0, JobMsg::Accepted { cached_files: 0 });
+					// Four times the bound, made one frame at a time.
+					for seq in 1..=4 * crate::run::FRAME_BYTES / crate::run::OUTPUT_CHUNK {
+						let data = vec![b'x'; crate::run::OUTPUT_CHUNK];
+						say(
+							seq as u32,
+							JobMsg::Output {
+								stream: Stream::Stdout,
+								data,
+							},
+						);
+					}
+				}
+				JobMsg::Cancel => {
+					let _ = cancelled.send(()).await;
+				}
+				_ => {}
+			}
+		}
+	});
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		shell: Some("true".into()),
+		..Default::default()
+	};
+	// Kept, never read: a reader that stopped reading.
+	let (etx, mut erx) = mpsc::channel(4);
+	let o3 = origin.clone();
+	let run = tokio::spawn(async move {
+		o3.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx)
+			.await
+	});
+	tokio::time::timeout(Duration::from_secs(10), seen.recv())
+		.await
+		.expect("the origin stopped the job");
+	let mut evs = Vec::new();
+	while let Some(e) = erx.recv().await {
+		evs.push(e);
+	}
+	let r = run.await.unwrap();
+	let err = format!("{:#}", r.unwrap_err());
+	assert!(err.contains("beta sent more than this node holds"), "{err}");
+	assert!(evs.iter().any(|e| matches!(e, JobEvent::Failed { .. })), "{evs:?}");
+}

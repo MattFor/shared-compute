@@ -544,6 +544,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
   origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once.
   Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
+- **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
+  other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
+  sends `Cancel`. The executor takes frames only while it reads them, from `Submit` until the manifest is complete
+  and from its first `Need` until the last `InputsDone`; at other times it drops every frame but `Cancel`. The
+  origin reads frames while it passes events on, so a reader that stops reading a job's events (a paused pipe) has
+  that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than the link can reach the
+  bound too, after 64 MiB of backlog.
 
 ### Sandbox
 
@@ -1143,8 +1150,11 @@ the MCP server and the hooks `integrate claude` prints; a test keeps the two hoo
 
 The MCP server returns `instructions` in `initialize` and annotates every tool. It follows each job it starts to
 the end in a task of its own: `background: true` answers once the job is placed, and `job_result` returns the
-outcome later (the last 32 jobs, 256 KB of output each). No MCP tool and no hook can, through the daemon, invite,
-join, leave, kick, create or change a group, open a listener, edit peers, delete a stashed item or forward a port.
+outcome later. It remembers 32 jobs, forgetting the oldest finished one first; while all 32 still run it refuses a
+new one. For each it keeps 256 KB to 512 KB of the newest output (it trims back to 256 KB once twice that came)
+and names at most 100 files of each kind (back, not brought back), counting the rest. No MCP tool and no hook
+can, through the daemon, invite, join, leave, kick, create or change a group, open a listener, edit peers, delete a
+stashed item or forward a port.
 
 A message can talk a model into any tool call, so two more rules hold for MCP tools. First, `run_job` and
 `run_agent` run any command on the machine they land on, as its user, so a job an MCP tool starts never lands on

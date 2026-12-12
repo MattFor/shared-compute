@@ -198,10 +198,11 @@ A peer allowed only `message` can still send traffic. What it may cost is bounde
 and `notify_commands`, a fallback notice only from a config peer granted `notify`, and any notice from a group peer
 only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`,
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
-inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back, directly
-or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Only `NodeInfo`, `Heartbeat`,
-`Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
-share that group's own limits (see below).
+inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
+directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
+holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but `Cancel`.
+Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
+unicasts. A group's members also share that group's own limits (see below).
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
