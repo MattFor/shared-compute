@@ -123,12 +123,20 @@ impl Node {
 			std::fs::copy("/bin/sh", &claude).unwrap();
 			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
 		}
-		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
-		let script = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json; \
-			 {BIN} waiter claude {event} {redirect}; c=$?; exit $c",
+		let record = format!(
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
 			id = q(id),
 			entrypoint = q(entrypoint),
+		);
+		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
+		let record = if event == "SessionStart" {
+			format!("(sleep 0.5; {record}) &")
+		} else {
+			format!("{record};")
+		};
+		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
+		let script = format!(
+			"{record} {BIN} waiter claude {event} {redirect}; c=$?; exit $c",
 			BIN = q(BIN),
 			event = q(event),
 		);
@@ -1671,10 +1679,11 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
 	assert!(!a.has_session(SID));
 
-	// A waiter registers the session; a second one replaces it, and the first ends without a word.
+	// A waiter registers the session; a second one replaces it, and the first ends without a word. The second is a
+	// start waiter whose session record appears only after it started.
 	let first = a.waiter(SID, "Stop", "");
 	until("the waiter to register the session", || a.has_session(SID));
-	let second = a.waiter(SID, "Stop", "");
+	let second = a.waiter(SID, "SessionStart", "");
 	let o = first.recv_timeout(WAIT).expect("the replaced waiter to end");
 	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 
