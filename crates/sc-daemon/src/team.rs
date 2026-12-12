@@ -380,7 +380,7 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		.map_err(|_| anyhow!("no confirmation within {} s", JOIN_CONFIRM.as_secs()))??;
 	match confirm {
 		Msg::Confirm => {}
-		Msg::Refused { reason } => bail!("the joiner refused: {}", reason.chars().take(200).collect::<String>()),
+		Msg::Refused { reason } => return Err(refusal("the joiner", &reason)),
 		_ => bail!("unexpected message"),
 	}
 	// Checked again under the lock, as another invite may have saved this name or key since: what the joiner hears,
@@ -393,17 +393,25 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 			Ok(_) if !lock(&node.invites).contains_key(&slot) => {
 				Err(("the invite closed", "the invite closed during the exchange".into()))
 			}
-			Ok((key, false)) => member(
-				&node.paths,
-				&group,
-				&card.name,
-				key,
-				card.tcp.as_deref().and_then(|t| dial_addr(t, from.ip())),
-			)
-			.and_then(|peer| Config::upsert_peer(&node.paths, &peer))
-			.and_then(|()| node.reload())
-			.map(|()| true)
-			.map_err(|e| ("the inviter could not save the peer", format!("saving the peer: {e:#}"))),
+			Ok((key, false)) => {
+				let known = known(node.mesh.nodes());
+				// config.toml may hold an edit the daemon has not loaded yet: checked again there, under its lock.
+				let refuse = |c: &Config| {
+					(c.peer(&card.name).is_some())
+						.then(|| format!("{} is in config.toml already, not loaded yet", card.name))
+						.or_else(|| clash(c, &known, &card.name, &key, &group))
+				};
+				let tcp = card.tcp.as_deref().and_then(|t| dial_addr(t, from.ip()));
+				let saving =
+					|e: anyhow::Error| ("the inviter could not save the peer", format!("saving the peer: {e:#}"));
+				match member(&node.paths, &group, &card.name, key.clone(), tcp)
+					.and_then(|peer| Config::add_peer_unless(&node.paths, &peer, refuse))
+				{
+					Ok(Some(why)) => Err((REFUSED, why)),
+					Ok(None) => node.reload().map(|()| true).map_err(saving),
+					Err(e) => Err(saving(e)),
+				}
+			}
 		}
 	};
 	let new = match saved {
@@ -462,6 +470,11 @@ fn fail(node: &Node, slot: u16) {
 			)),
 		);
 	}
+}
+
+/// The other side's refusal, safe to print and log: one line without control or bidi characters.
+fn refusal(who: &str, reason: &str) -> anyhow::Error {
+	anyhow!("{who} refused: {}", sc_config::text::one_line(reason, 300))
 }
 
 fn taken(name: &str) -> String {
@@ -867,7 +880,7 @@ async fn joiner_out(
 	ch.send(&Msg::Hello(Card::signed(id, tcp, &ch))).await?;
 	let (theirs, suggested) = match ch.recv().await {
 		Ok(Msg::Welcome { card, group }) => (card, group),
-		Ok(Msg::Refused { reason }) => bail!("the inviter refused: {}", reason.chars().take(300).collect::<String>()),
+		Ok(Msg::Refused { reason }) => return Err(refusal("the inviter", &reason)),
 		Ok(_) => bail!("unexpected answer from the inviter"),
 		Err(_) => bail!("the code is wrong, or the invite was closed or expired"),
 	};
@@ -899,7 +912,7 @@ async fn joiner_out(
 	ch.send(&Msg::Confirm).await?;
 	match ch.recv().await? {
 		Msg::Done => {}
-		Msg::Refused { reason } => bail!("the inviter refused: {}", reason.chars().take(300).collect::<String>()),
+		Msg::Refused { reason } => return Err(refusal("the inviter", &reason)),
 		_ => bail!("unexpected answer from the inviter"),
 	}
 	// A repeated join keeps the entry as it is, as the inviter does.
@@ -961,6 +974,12 @@ mod tests {
 			assert_eq!(w.await.unwrap().unwrap(), "7-a-b");
 		}
 		assert_eq!(lock(invites)[&7].waiting, 0);
+	}
+
+	#[test]
+	fn a_refusal_from_the_other_side_carries_no_escapes() {
+		let e = refusal("the inviter", "no\x1b]52;c;aGk=\x07 way\u{202e}\nhere");
+		assert_eq!(e.to_string(), "the inviter refused: no]52;c;aGk= way here");
 	}
 
 	#[test]

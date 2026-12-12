@@ -112,6 +112,41 @@ async fn custody_stays_with_the_key_it_was_queued_for() {
 	assert_eq!(o.store.outbox_len(), 1);
 }
 
+/// R4. An introducer that moves a name to a key of its own cannot have that key acknowledge, and so release, a
+/// message in custody for the key the name had when it was sent.
+#[tokio::test]
+async fn a_new_key_cannot_ack_away_custody_for_the_old_one() {
+	let (io, i1, iy) = (ident("o"), ident("m1"), ident("y"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&i1, &intro)], &["team"]);
+	co.peers[0].group = Some("team".into());
+	let mut o = start(&io, co);
+	let mut m1 = Raw::connect(&i1, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m1.send(&vouching(&m1, &[&iy])).await;
+	until("o to know m1's y", || o.mesh.st().key_of("y") == Some(&iy.public())).await;
+	let id = o
+		.mesh
+		.send(Dest::Node("y".into()), kind::CHAT, b"for the real y".to_vec(), true)
+		.await
+		.unwrap();
+
+	let fake = ident("y");
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m1.send(&vouching(&m1, &[&fake])).await;
+	until("o to hold y under m1's new key", || {
+		o.mesh.st().key_of("y") == Some(&fake.public())
+	})
+	.await;
+	let mut y = Raw::connect(&fake, &o).await;
+	y.send(&sealed(&fake, &o, kind::E2E_ACK, &to_cbor(&E2eAck { id }).unwrap()))
+		.await;
+	// Envelopes from one link are taken in order: once this chat is delivered, the ack was handled.
+	y.send(&sealed(&fake, &o, kind::CHAT, b"after the ack")).await;
+	assert_eq!(delivery(&mut o).await.from, "y");
+	assert_eq!(o.store.outbox_len(), 1, "the new key released the old key's custody");
+}
+
 /// Until `o` has taken the newest `NodeInfo` of `by` that lists `n` peers.
 async fn heard_list(o: &T, by: &str, n: usize) {
 	until(&format!("o to hear {by} list {n}"), || {
@@ -312,6 +347,148 @@ async fn an_introducer_lends_no_more_than_it_has() {
 	assert_eq!(st.allow_of("y"), [Message, Introduce], "m lacks jobs");
 	assert_eq!(st.allow_of("z"), [Message, Introduce], "through y, m still lacks jobs");
 	assert!(!st.sandboxed("y") && !st.sandboxed("z"));
+}
+
+/// Group `team` (jobs, unsandboxed, introduced nodes get jobs) with zoe (jobs) and alice (no jobs, sandboxed), both
+/// allowed to introduce.
+fn zoe_and_alice(io: &Arc<Identity>, iz: &Arc<Identity>, ia: &Arc<Identity>) -> Config {
+	use Permission::{Introduce, Jobs, Message};
+	let alice = PeerConfig {
+		sandbox: true,
+		..peer(ia, &[Message, Introduce])
+	};
+	let mut co = cfg(io, vec![alice, peer(iz, &[Message, Introduce, Jobs])]);
+	for p in &mut co.peers {
+		p.group = Some("team".into());
+	}
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Introduce, Jobs],
+		sandbox: false,
+		introduced_allow: Some(vec![Message, Jobs]),
+		..Default::default()
+	}];
+	co
+}
+
+fn sponsor(o: &T, name: &str) -> Option<String> {
+	o.mesh.st().introduced.get(name).map(|i| i.by.clone())
+}
+
+/// R5. zoe introduces carol. alice, a narrower member whose name sorts first, lists carol too: carol stays zoe's,
+/// with zoe's rights, while zoe lists her. Once zoe stops, alice takes her over, and her rights narrow to alice's.
+#[tokio::test]
+async fn a_member_cannot_take_over_a_name_its_introducer_still_lists() {
+	use Permission::{Jobs, Message};
+	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
+	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
+	let mut zoe = Raw::connect(&iz, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[&icarol])).await;
+	until("o to know zoe's carol", || {
+		sponsor(&o, "carol").as_deref() == Some("zoe")
+	})
+	.await;
+
+	let mut alice = Raw::connect(&ia, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	alice.send(&vouching(&alice, &[&icarol])).await;
+	heard_list(&o, "alice", 1).await;
+	assert_eq!(sponsor(&o, "carol").as_deref(), Some("zoe"), "alice took zoe's carol");
+	assert_eq!(o.mesh.st().allow_of("carol"), [Message, Jobs]);
+	assert!(!o.mesh.st().sandboxed("carol"));
+
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[])).await;
+	heard_list(&o, "zoe", 0).await;
+	assert_eq!(
+		sponsor(&o, "carol").as_deref(),
+		Some("alice"),
+		"alice still lists carol"
+	);
+	assert_eq!(o.mesh.st().allow_of("carol"), [Message]);
+	assert!(o.mesh.st().sandboxed("carol"));
+}
+
+/// R5. A member at its cap of names cannot take one over from another member that stops listing it.
+#[tokio::test]
+async fn a_takeover_counts_against_the_cap() {
+	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
+	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
+	let own: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
+	let mut alice = Raw::connect(&ia, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	alice.send(&vouching(&alice, &own.iter().collect::<Vec<_>>())).await;
+	until("o to take alice's 32", || o.mesh.st().introduced.len() == 32).await;
+	let mut zoe = Raw::connect(&iz, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[&icarol])).await;
+	until("o to know zoe's carol", || {
+		sponsor(&o, "carol").as_deref() == Some("zoe")
+	})
+	.await;
+
+	// alice drops a31, which keeps counting through its grace, and lists carol in its place.
+	let mut list: Vec<&Arc<Identity>> = own.iter().take(31).collect();
+	list.push(&icarol);
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	alice.send(&vouching(&alice, &list)).await;
+	until("o to hear alice list carol", || {
+		o.mesh.st().nodes["alice"]
+			.info
+			.as_ref()
+			.is_some_and(|i| i.peers.iter().any(|p| p.name == "carol"))
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[])).await;
+	heard_list(&o, "zoe", 0).await;
+	let st = o.mesh.st();
+	assert_eq!(
+		st.introduced.get("carol").map(|i| i.by.as_str()),
+		Some("zoe"),
+		"past alice's cap"
+	);
+	assert_eq!(st.introduced.values().filter(|i| i.by == "alice").count(), 32);
+}
+
+/// R7. p introduces q, q introduces r. When p stops listing q, q waits out its grace, and so does r: r is not dropped
+/// the moment q enters it, though q in its grace brings no new name. Both go when the grace ends.
+#[tokio::test]
+async fn a_second_hop_keeps_its_grace_while_the_first_waits_out_its_own() {
+	let (io, ip, iq, ir, is) = (ident("o"), ident("p"), ident("q"), ident("r"), ident("s"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = cfg(&io, vec![peer(&ip, &intro)]);
+	co.policy.introduced_allow = intro.to_vec();
+	let o = start(&io, co);
+	let mut p = Raw::connect(&ip, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[&iq])).await;
+	until("o to know p's q", || sponsor(&o, "q").as_deref() == Some("p")).await;
+	let mut q = Raw::connect(&iq, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	q.send(&vouching(&q, &[&ir])).await;
+	until("o to know q's r", || sponsor(&o, "r").as_deref() == Some("q")).await;
+
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[])).await;
+	heard_list(&o, "p", 0).await;
+	let graced = |n: &str| o.mesh.st().introduced.get(n).is_some_and(|i| i.gone_ms.is_some());
+	assert!(graced("q"), "q waits out its grace");
+	assert!(
+		graced("r"),
+		"r was dropped with q's grace, or kept as if q still vouched"
+	);
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	q.send(&vouching(&q, &[&ir, &is])).await;
+	heard_list(&o, "q", 2).await;
+	assert!(sponsor(&o, "s").is_none(), "q in its grace brought a new name");
+
+	o.mesh.st().intro_grace_ms = 100;
+	until("q and r to go when the grace ends", || {
+		sponsor(&o, "q").is_none() && sponsor(&o, "r").is_none()
+	})
+	.await;
 }
 
 /// F5. One group peer vouching for as many names as one NodeInfo holds brings only the first 32 it lists, and all

@@ -933,6 +933,17 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_has_one_unread_total() {
+	four_chats_from_a_group_keep_three(|l| l.unread_per_group = 3).await;
+}
+
+/// R6. All members of a group share one node's hourly chat budget, so the names it introduces add none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_has_one_hourly_chat_budget() {
+	four_chats_from_a_group_keep_three(|l| l.chat_per_hour = 3).await;
+}
+
+/// Two members of a group send two chats each to `a`, whose limits `set` lowers so that only three fit.
+async fn four_chats_from_a_group_keep_three(set: fn(&mut sc_config::LimitsConfig)) {
 	use Permission::Message;
 	let (a, m1, m2) = (Home::new("a"), Home::new("m1"), Home::new("m2"));
 	let member = |h: &Home| PeerConfig {
@@ -944,7 +955,7 @@ async fn a_group_has_one_unread_total() {
 		name: "team".into(),
 		..Default::default()
 	}];
-	ca.limits.unread_per_group = 3;
+	set(&mut ca.limits);
 	ca.save(&a.paths).unwrap();
 	let ta = a.start().await;
 	// Bare meshes: each member sends a two chats.
@@ -1077,6 +1088,56 @@ async fn two_invites_never_save_one_name() {
 	let p = saved.peer("same").unwrap();
 	assert_eq!(p.key, winner.key, "the first entry stays");
 	assert_eq!(saved.peers.len(), 1);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// R8. The owner adds peer `b` to config.toml (`peer add` writes, then asks for a reload). A joiner named `b` that
+/// confirms before the reload is checked against the file, not the daemon's older config: the owner's entry stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_never_overwrites_a_peer_the_daemon_has_not_loaded_yet() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, _waiting) = invite(&a, "team").await;
+	let own = sc_proto::Identity::generate("b").public();
+	Config::upsert_peer(&a.paths, &PeerConfig::new("b", own.clone())).unwrap();
+	let b = Home::new("b");
+	b.config(vec![]).save(&b.paths).unwrap();
+	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
+	let p = Config::load(&a.paths).unwrap().peer("b").cloned().unwrap();
+	assert_eq!((p.key, p.group), (own, None), "the owner's entry stays");
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// R8 as the review stated it: a member kicked on disk, before the daemon reloads, joins again. The join must not
+/// write it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_kicked_on_disk_is_not_written_back_by_a_join() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, _waiting) = invite(&a, "team").await;
+	let b = Home::new("b");
+	b.config(vec![]).save(&b.paths).unwrap();
+	// The inviter reloads before it answers, so b is loaded once this returns.
+	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	Config::kick(&a.paths, "team", "b").unwrap();
+	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await;
+	assert!(
+		Config::load(&a.paths).unwrap().peer("b").is_none(),
+		"the kick stays on disk ({again:?})"
+	);
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
 }
@@ -1804,6 +1865,8 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 		files_max_mb: 1,
 		..Default::default()
 	}];
+	// Room for others' stashes, so only the missing `store` stops the member's kept results.
+	ca.stash.max_gb = 1;
 	ca.save(&a.paths).unwrap();
 	for h in [&b, &c] {
 		h.config(vec![a.peer(&[Message], true)]).save(&h.paths).unwrap();
@@ -1849,6 +1912,17 @@ async fn a_group_peer_is_held_to_its_groups_limits_and_a_plain_peer_is_not() {
 	);
 	let r = c.ask(send(&c)).await;
 	assert!(matches!(r, ApiResponse::Sent { .. }), "{r:?}");
+
+	// R2. Kept results are a stash: a member without `store` keeps none here; a plain peer still can.
+	let keep = |h: &Home| {
+		let ApiRequest::Run(mut r) = job(h) else { unreachable!() };
+		(r.keep_remote, r.shell) = (true, Some("echo x > out.txt".into()));
+		ApiRequest::Run(r)
+	};
+	let events = b.stream(keep(&b)).await;
+	assert!(format!("{events:?}").contains("may not keep results"), "{events:?}");
+	let events = c.stream(keep(&c)).await;
+	assert!(format!("{events:?}").contains("Kept"), "{events:?}");
 
 	// The limits come from the live config: a reload lifts them for the next job.
 	let mut ca = Config::load(&a.paths).unwrap();

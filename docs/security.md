@@ -211,14 +211,15 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 A peer allowed only `message` can still send traffic. What it may cost is bounded per node: chat by
 `limits.chat_per_hour`, `chat_mb_per_hour`, `chat_text_kb` and `unread_per_node`; notices by `notices_per_minute`
 and `notify_commands`, a fallback notice only from a config peer granted `notify`, and any notice from a group peer
-only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`, `files_mb_per_node`,
-`files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
-inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
+only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`, `files_mb_per_node`
+(each entry counting at least a 4 KiB block), 4096 kept drops, `files.max_files`, `stash.min_free_gb` (counting room
+promised to offers still arriving) and a reserve of free inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back,
 directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but `Cancel`.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
-unicasts. A group's members also share that group's own limits (see below), and `limits.unread_per_group` (1000
-unread chats from all of them together). Each limit per node counts once per name, so the number of names is
+unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
+`chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
+here read or not: the oldest read ones make room). Each limit per node counts once per name, so the number of names is
 bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
@@ -330,16 +331,20 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from
   one node stop at `limits.files_mb_per_node` (2048 MB), and from the whole group at `files_total_mb` (by default the
-  same), counted by the group each drop arrived for, so introducing fresh names adds no room. `stash.min_free_gb`,
-  the free-inode reserve and `files.keep_days` still apply.
+  same), counted by the group each drop arrived for, so introducing fresh names adds no room. Each entry counts at
+  least a 4 KiB block, so small or empty files add up too, and the group keeps at most 4096 drops here.
+  `stash.min_free_gb`, the free-inode reserve and `files.keep_days` still apply.
 - Stash: `stash_max_gb` caps what is held for the group, counting offers still arriving and every item by the
   group it was stored for, so introducing fresh names adds no room. Kept job results (`run --keep-remote`) count
-  toward it, and the executor checks them before it writes them: within `stash_max_gb`, within `stash.max_gb` (0
-  keeps none for a group's members), and above `stash.min_free_gb`.
+  toward it, and the executor keeps them only for a member allowed `store`. It checks them before it writes them:
+  within `stash_max_gb`, within `stash.max_gb` (0 keeps none for a group's members), within `files.max_files`
+  entries, above `stash.min_free_gb` and the free-inode reserve, counting other results still being written.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
-  node, so each name it adds brings its own chat budget. It brings at most 32 names (the first it lists), the group
-  at most 128, names in their 10-minute grace included, and all members' unread chats together stop at
-  `limits.unread_per_group`. The other group limits do not grow with the number of members.
+  node, so each name it adds brings its own unread count. It brings at most 32 names (the first it lists), the group
+  at most 128, names in their 10-minute grace included. All members together share one node's hourly chat budget
+  (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
+  `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
+  other group limits do not grow with the number of members.
 - Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
   that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
   member loses its dialer and link at once.
@@ -405,8 +410,8 @@ The listener:
 - mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
   checked against its key fingerprint; a spoofed record costs one failed dial and that node's LAN address is skipped
   for 5 minutes, whatever address its records give and however often they are withdrawn and sent again. A group
-  member's record counts only at an address on a local network (private, shared, link-local, unique local, or the
-  network of an interface here). The fingerprint is public, so it only picks whom to dial: the handshake checks the
+  peer's or member's record counts only at an address on a local network (private, shared, link-local, unique local,
+  or the network of an interface here), and no record at a loopback, unspecified or multicast address. The fingerprint is public, so it only picks whom to dial: the handshake checks the
   key itself.
 
 ## Signatures over opaque bytes

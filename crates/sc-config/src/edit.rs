@@ -130,6 +130,17 @@ pub(crate) fn upsert_peer(f: &Path, p: &PeerConfig) -> Result<()> {
 	locked(f, || upsert_peer_unlocked(f, p))
 }
 
+pub(crate) fn add_peer_unless(
+	f: &Path,
+	p: &PeerConfig,
+	refuse: impl FnOnce(&crate::Config) -> Option<String>,
+) -> Result<Option<String>> {
+	locked(f, || match refuse(&load(f)?) {
+		Some(why) => Ok(Some(why)),
+		None => upsert_peer_unlocked(f, p).map(|()| None),
+	})
+}
+
 fn upsert_peer_unlocked(f: &Path, p: &PeerConfig) -> Result<()> {
 	let group = match &p.group {
 		Some(g) => Some(

@@ -358,6 +358,24 @@ impl Store {
 		Ok(())
 	}
 
+	/// Forget the oldest read messages from the members of `group` until fewer than `keep` of its messages are kept
+	/// here, read or not, so one more fits. Unread ones always stay; the file drops them at the next compaction.
+	pub fn inbox_make_room(&self, group: &str, keep: usize) {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		let mine = |r: &InboxRecord| r.group.as_deref() == Some(group);
+		let mut over = (inner.inbox.iter().filter(|r| mine(r)).count() + 1).saturating_sub(keep);
+		let ids = &mut inner.inbox_ids;
+		inner.inbox.retain(|r| {
+			let gone = over > 0 && mine(r) && !r.read_by.is_empty();
+			if gone {
+				over -= 1;
+				ids.remove(&r.item.id);
+			}
+			!gone
+		});
+	}
+
 	/// Messages from `node` that no session has read yet.
 	pub fn inbox_unread_from(&self, node: &str) -> usize {
 		self.lock()
@@ -911,6 +929,43 @@ mod tests {
 		assert_eq!(got.len(), 2);
 		assert!(got.iter().all(|i| i.read));
 		assert_eq!(got[0].text, "for claude", "oldest first");
+	}
+
+	/// R6. A group's oldest read messages make room for its new ones; unread ones and other groups' stay.
+	#[test]
+	fn a_group_keeps_a_bounded_number_of_messages_read_or_not() {
+		let (_d, _p, s) = store();
+		let reader = SessionAddr {
+			node: "a".into(),
+			agent: "claude".into(),
+			id: "1".into(),
+		};
+		let mut ids = Vec::new();
+		for (text, group, read) in [
+			("r1", "team", true),
+			("u2", "team", false),
+			("other", "other", true),
+			("r3", "team", true),
+			("r4", "team", true),
+		] {
+			let i = item(text);
+			ids.push(i.id);
+			let rec = InboxRecord {
+				item: i,
+				target: ChatTarget::default(),
+				read_by: if read { vec![reader.clone()] } else { vec![] },
+				arrived_ms: now_ms(),
+				group: Some(group.into()),
+			};
+			s.inbox_add(rec).unwrap();
+		}
+		s.inbox_make_room("team", 3);
+		let left: Vec<String> = s.lock().inbox.iter().map(|r| r.item.text.clone()).collect();
+		assert_eq!(left, ["u2", "other", "r4"]);
+		s.inbox_make_room("team", 1);
+		let left: Vec<String> = s.lock().inbox.iter().map(|r| r.item.text.clone()).collect();
+		assert_eq!(left, ["u2", "other"], "unread stays, even over the bound");
+		assert!(!s.lock().inbox_ids.contains(&ids[0]));
 	}
 
 	#[test]

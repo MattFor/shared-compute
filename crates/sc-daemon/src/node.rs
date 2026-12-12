@@ -579,7 +579,8 @@ impl Node {
 			}
 			kind::JOB => {
 				if let Ok(f) = from_cbor::<JobFrame>(&body) {
-					self.deliver_job(&from, may(Permission::Jobs), sandbox, group.as_deref(), f);
+					let rights = (may(Permission::Jobs), may(Permission::Store));
+					self.deliver_job(&from, rights, sandbox, group.as_deref(), f);
 				}
 			}
 			kind::STASH => {
@@ -647,29 +648,47 @@ impl Node {
 		}
 	}
 
-	/// Whether a chat from another node is within `[limits]`: its text length, that node's hourly count and bytes,
-	/// and how many of its messages, and of its group's (`group`), wait unread here.
+	/// Whether a chat from another node is within `[limits]`: its text length, the hourly count and bytes of that node
+	/// and of its group (`group`: all members share one node's), and how many of its messages, and of its group's,
+	/// wait unread here. A group's messages kept here, read or not, stay within `unread_per_group`: its oldest read
+	/// ones make room.
 	fn chat_fits(&self, from: &str, group: Option<&str>, chat: &Chat, bytes: usize) -> bool {
 		let l = self.cfg().limits.clone();
-		chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
+		let (hour, most) = (
+			Duration::from_secs(3600),
+			(l.chat_per_hour, l.chat_mb_per_hour.saturating_mul(1 << 20)),
+		);
+		let fits = chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
 			&& (self.store.inbox_unread_from(from) as u64) < l.unread_per_node
 			&& group.is_none_or(|g| (self.store.inbox_unread_in(g) as u64) < l.unread_per_group)
-			&& self.quotas.take(
-				from,
-				"chat",
-				Duration::from_secs(3600),
-				(l.chat_per_hour, l.chat_mb_per_hour.saturating_mul(1 << 20)),
-				bytes as u64,
-			)
+			&& self.quotas.take(from, "chat", hour, most, bytes as u64)
+			&& group.is_none_or(|g| self.quotas.take(g, "group chat", hour, most, bytes as u64));
+		if let Some(g) = group.filter(|_| fits) {
+			self.store
+				.inbox_make_room(g, usize::try_from(l.unread_per_group).unwrap_or(usize::MAX));
+		}
+		fits
 	}
 
-	/// `sandbox`: the origin's group sandboxes its jobs, whatever its `Submit` says. `group`: the origin's group as
-	/// this node sees it, whose limits its jobs run within.
-	fn deliver_job(&self, from: &str, may_run: bool, sandbox: bool, group: Option<&str>, mut f: JobFrame) {
+	/// `(may_run, may_store)`: the origin's `jobs` and `store` here. `sandbox`: the origin's group sandboxes its jobs,
+	/// whatever its `Submit` says. `group`: the origin's group as this node sees it, whose limits its jobs run within.
+	fn deliver_job(
+		&self,
+		from: &str,
+		(may_run, may_store): (bool, bool),
+		sandbox: bool,
+		group: Option<&str>,
+		mut f: JobFrame,
+	) {
 		if let JobMsg::Submit(spec) = &mut f.msg {
 			spec.sandbox |= sandbox;
 			let limits = self.group_limits(group);
 			let verdict = match (&limits, may_run) {
+				// Kept results are a stash: a group member needs the same right for them.
+				(Ok(_), true) if spec.keep_remote && group.is_some() && !may_store => Err(format!(
+					"{from} may not keep results on {}: it may not store files there (run without --keep-remote)",
+					self.me
+				)),
 				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
 				(Err(e), true) => Err(e.clone()),
 				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),

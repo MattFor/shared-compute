@@ -439,15 +439,16 @@ impl Default for FilesConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LimitsConfig {
-	/// Chat messages accepted from one node per hour.
+	/// Chat messages accepted from one node per hour, and from all members of one group together.
 	pub chat_per_hour: u64,
-	/// Chat bytes accepted from one node per hour, in MB.
+	/// Chat bytes accepted from one node per hour, in MB, and from all members of one group together.
 	pub chat_mb_per_hour: u64,
 	/// Longest chat text accepted (and sent), in KB.
 	pub chat_text_kb: u64,
 	/// Unread messages kept from one node; more are dropped until some are read.
 	pub unread_per_node: u64,
-	/// Unread messages kept from all members of one group together; more are dropped until some are read.
+	/// Unread messages kept from all members of one group together; more are dropped until some are read. Its
+	/// messages kept here, read or not, stay within it too: the oldest read ones make room.
 	pub unread_per_group: u64,
 	/// Drops (attachments, pushes) kept here from one node, in MB, until they expire or are deleted; more are refused.
 	pub files_mb_per_node: u64,
@@ -1154,6 +1155,16 @@ impl Config {
 	/// Add or replace a peer in `config.toml`, keeping the rest of the file (comments included) as it is.
 	pub fn upsert_peer(paths: &Paths, peer: &PeerConfig) -> Result<()> {
 		edit::upsert_peer(&paths.config_file(), peer)
+	}
+
+	/// Add a peer to `config.toml` unless `refuse`, given the config as it is on disk, names a reason; checked under
+	/// the file's lock, so no other edit comes between. Returns that reason.
+	pub fn add_peer_unless(
+		paths: &Paths,
+		peer: &PeerConfig,
+		refuse: impl FnOnce(&Config) -> Option<String>,
+	) -> Result<Option<String>> {
+		edit::add_peer_unless(&paths.config_file(), peer, refuse)
 	}
 
 	/// Change the key of peer `name` in `config.toml`, keeping the rest of the file as it is. Returns whether the peer

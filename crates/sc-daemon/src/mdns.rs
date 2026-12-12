@@ -29,20 +29,31 @@ impl Node {
 	}
 }
 
-/// A record's addresses worth dialing, private IPv4 first. Never loopback (that would be this machine, maybe its own
-/// listener on the same port), nor IPv6 link-local (it needs a scope a `host:port` cannot carry).
+/// A record's addresses worth dialing, IPv4-mapped ones as IPv4, private IPv4 first. Never loopback (that would be
+/// this machine, maybe its own listener on the same port), unspecified or multicast, nor IPv6 link-local (it needs a
+/// scope a `host:port` cannot carry).
 fn candidates(addrs: &HashSet<ScopedIp>) -> Vec<IpAddr> {
 	let mut ips: Vec<IpAddr> = addrs
 		.iter()
-		.map(ScopedIp::to_ip_addr)
-		.filter(|ip| !ip.is_loopback() && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+		.map(|ip| ip.to_ip_addr().to_canonical())
+		.filter(|ip| {
+			!ip.is_loopback()
+				&& !ip.is_unspecified()
+				&& !ip.is_multicast()
+				&& !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+		})
 		.collect();
 	ips.sort_by_key(|ip| (!ip.is_ipv4(), !matches!(ip, IpAddr::V4(v4) if v4.is_private()), *ip));
+	ips.dedup();
 	ips
 }
 
-fn pick(addrs: &HashSet<ScopedIp>) -> Option<IpAddr> {
-	candidates(addrs).first().copied()
+/// The address to dial among a record's [`candidates`]: the first, or with `nets` the first on a local network
+/// ([`member_ip`]).
+fn lan_ip(addrs: &HashSet<ScopedIp>, nets: Option<&[(IpAddr, IpAddr)]>) -> Option<IpAddr> {
+	candidates(addrs)
+		.into_iter()
+		.find(|ip| nets.is_none_or(|n| member_ip(*ip, n)))
 }
 
 /// Whether a record of a node that is not a config peer may have this node dial `ip`: a private, shared (CGNAT),
@@ -117,14 +128,18 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 				let Some(name) = instance(&s.fullname).filter(|n| sc_config::is_name(n)) else {
 					continue;
 				};
-				let (Some(ip), fp) = (pick(&s.addresses), s.txt_properties.get_property_val_str("fp")) else {
-					continue;
-				};
-				let addr = SocketAddr::new(ip, s.port).to_string();
+				let fp = s.txt_properties.get_property_val_str("fp");
 				let cfg = node.cfg();
 				match cfg.peer(name) {
 					// A protocol 2 key never matches the v2 key's record; the handshake pins or refuses it.
 					Some(p) if p.key.is_legacy() || fp == Some(fingerprint(&p.key).as_str()) => {
+						// Anyone can send a record with a peer's public name and fp: a group peer's counts only on a
+						// local network, as a member's does. The owner's own peers may be found at any address.
+						let nets = p.group.is_some().then(local_nets);
+						let Some(ip) = lan_ip(&s.addresses, nets.as_deref()) else {
+							continue;
+						};
+						let addr = SocketAddr::new(ip, s.port).to_string();
 						debug!(peer = %name, addr = %addr, "found on the local network");
 						found.insert(name.to_string(), addr);
 						node.mesh.set_lan_addrs(found.clone());
@@ -137,8 +152,7 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 						else {
 							continue;
 						};
-						let nets = local_nets();
-						let Some(ip) = candidates(&s.addresses).into_iter().find(|ip| member_ip(*ip, &nets)) else {
+						let Some(ip) = lan_ip(&s.addresses, Some(&local_nets())) else {
 							continue;
 						};
 						let (addr, fp) = (SocketAddr::new(ip, s.port).to_string(), fp.to_string());
@@ -232,6 +246,35 @@ mod tests {
 		assert_eq!(candidates(&set), want);
 		let fp = fingerprint(&sc_proto::Identity::generate("x").public());
 		assert_eq!(fp.len(), 16);
+	}
+
+	#[test]
+	fn records_never_point_at_this_machine_or_nowhere() {
+		let set = |v: &[&str]| -> HashSet<ScopedIp> {
+			v.iter()
+				.map(|s| ScopedIp::from(s.parse::<IpAddr>().unwrap_or(IpAddr::from([1, 1, 1, 1]))))
+				.collect()
+		};
+		let ip = |s: &str| s.parse::<IpAddr>().ok();
+		let bad = [
+			"0.0.0.0",
+			"::",
+			"::1",
+			"::ffff:127.0.0.1",
+			"::ffff:0.0.0.0",
+			"224.0.0.251",
+			"ff02::fb",
+		];
+		let mut all = bad.to_vec();
+		all.extend(["::ffff:192.168.1.9", "192.168.1.9", "203.0.113.5"]);
+		let want: Vec<IpAddr> = ["192.168.1.9", "203.0.113.5"].iter().filter_map(|s| ip(s)).collect();
+		assert_eq!(candidates(&set(&all)), want);
+		assert_eq!(lan_ip(&set(&bad), None), None);
+		// A group peer's record counts only on a local network; the owner's own peer may name any address.
+		let public = set(&["203.0.113.5", "::ffff:203.0.113.6"]);
+		assert_eq!(lan_ip(&public, Some(&[])), None);
+		assert_eq!(lan_ip(&public, None), ip("203.0.113.5"));
+		assert_eq!(lan_ip(&set(&all), Some(&[])), ip("192.168.1.9"));
 	}
 
 	#[test]

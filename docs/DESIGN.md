@@ -197,7 +197,8 @@ the clock was set is not rejected forever.
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
   up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
   its destination had when it was queued, and the key that held the name then, if any. It is sealed only while the
-  name has both, so a member that later takes the name, or a name nobody held yet, never gets it.
+  name has both, so a member that later takes the name, or a name nobody held yet, never gets it. Only an `E2eAck`
+  from the name while it has both releases the record: a new key cannot acknowledge away what was meant for the old.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
@@ -339,11 +340,14 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   `allow` and `send` up the chain of introducers, and sandboxed when an introducer on that chain is (an introducer
   lends no more than it has), so a new machine joins the whole
   mesh by being added on one introducer. A node an
-  introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
-  removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
+  introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers).
+  An introduced introducer in those 10 minutes brings no new name, and the nodes it introduced wait out their own 10
+  minutes, never longer than it stays known; removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
-  whatever the order of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  whatever the order of names: the name keeps its key and scope. Only once its introducer stops listing it may
+  another introducer of its scope that lists the same key become its sponsor, within that one's cap of names; the
+  node then has that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
@@ -666,11 +670,15 @@ and a stash offer only while everything held for the group plus what its offers 
 `stash_max_gb`. A held item counts for the group it was stored for (`meta.json` records it, kept job results
 included), whoever stored it, so names the group introduces later cannot dodge the limit. Drops kept from one node
 stop at `limits.files_mb_per_node` (2048), and drops kept from all of a group's members together at its
-`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving.
+`files_total_mb` (0: `limits.files_mb_per_node`; it only lowers that), counting offers still arriving. Each entry
+counts at least one 4 KiB block there, and so does each drop's folder, so many small or empty files cannot dodge
+either total. At most 4096 drops are kept from one node, and 4096 from one group.
 `<received>/.drops` records each drop's origin, size and the group it arrived for; a drop whose folder is gone
 (expired or deleted) no longer counts. The executor checks kept job results the same way before it writes them: a
-group member's only within `stash.max_gb` (0 keeps none for groups) and the group's `stash_max_gb`, another node's
-within `stash.max_gb` when it is set, and every one above `stash.min_free_gb`. An offer whose group the config no
+group member's only with `store` (as for a stash) and within `stash.max_gb` (0 keeps none for groups) and the
+group's `stash_max_gb`, another node's within `stash.max_gb` when it is set, and every one within `files.max_files`
+entries, above `stash.min_free_gb` and with a twentieth of the inodes free. Results still being written count, so
+jobs that finish together never share the same room. An offer whose group the config no
 longer has is refused. An origin that sent its list in parts deletes nothing unless `Stored.files` counts every entry, so a holder
 too old for parts (which would verify only the first) can never cause a local copy to go. Small lists stay in one
 frame.
@@ -1027,7 +1035,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
   from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
-  limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
+  limits) and Stash. All members together share one node's `limits.chat_per_hour` and `chat_mb_per_hour`. Unread
+  chats from all members together stop at `limits.unread_per_group` (1000), and so do their messages kept here, read
+  or not: the oldest read ones make room for a new one, unread ones always stay; each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
   nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
   together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
@@ -1130,7 +1140,9 @@ and is refused with a hint to update both machines.
   in its own log, so nobody learns which names or keys exist. A refused exchange counts as a failed attempt.
   Nothing is saved before `Confirm`. After it the inviter checks the name and key again and saves the peer under one
   lock for all its invites, so two invites never save one name or key: the later join is refused and counts as a
-  failed attempt.
+  failed attempt. That check also reads `config.toml` under its lock, so an entry written there but not loaded yet
+  (`peer add` before its reload) is never overwritten. A `Refused.reason` from the other side is shown as one line
+  without control or bidi characters.
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
   narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group
@@ -1153,7 +1165,10 @@ With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-co
 instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
-connection fails; a peer without `dial` is dialed at its LAN address only. Records of other nodes (at most 1024) are
+connection fails; a peer without `dial` is dialed at its LAN address only. No record counts at a loopback,
+unspecified, multicast or IPv6 link-local address (IPv4-mapped ones are read as IPv4). A group peer's record counts
+only at an address on a local network, as other nodes' do; a peer outside groups may be found at any address.
+Records of other nodes (at most 1024) are
 kept, each only at an address on a local network (private, shared `100.64.0.0/10`, IPv4 link-local, unique local
 `fc00::/7`, or the network of an interface here), and matched whenever introductions change, so a record seen
 before its introduction still counts: one whose

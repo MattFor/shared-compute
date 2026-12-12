@@ -720,6 +720,9 @@ impl State {
 					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
 				}
 			}
+			// Introducers first refresh what they still list, whatever the order of names; only then may another of the
+			// scope take over a name its introducer no longer lists, within its own cap.
+			let mut takeover = false;
 			loop {
 				let mut added = false;
 				for (name, node) in &self.nodes {
@@ -785,30 +788,42 @@ impl State {
 							Some((false, false)) => clashes.push((name.clone(), p.name.clone(), group.clone())),
 							// Still listed: by its own introducer, which may change the key, or by another of its scope.
 							Some((same_key, true)) => {
-								if let Some(i) = intro
-									.get_mut(&p.name)
-									.filter(|i| i.gone_ms.is_some() && (same_key || i.by == claim.by))
-								{
-									*i = claim;
-									added = true;
+								let Some(i) = intro.get_mut(&p.name).filter(|i| i.gone_ms.is_some()) else {
+									continue;
+								};
+								if i.by != claim.by {
+									if !(same_key && takeover) {
+										continue;
+									}
+									let mine = per_by.entry(name.clone()).or_default();
+									if *mine >= cap {
+										capped.push((name.clone(), group.clone()));
+										continue;
+									}
+									*mine += 1;
+									if let Some(n) = per_by.get_mut(&i.by) {
+										*n = n.saturating_sub(1);
+									}
 								}
+								*i = claim;
+								added = true;
 							}
 							Some((true, false)) => {}
 						}
 					}
 				}
-				if !added {
-					break;
+				match (added, takeover) {
+					(true, _) => takeover = false,
+					(false, false) => takeover = true,
+					(false, true) => break,
 				}
 			}
 			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away, or moves the
-			// introducer to another scope.
+			// introducer to another scope. One whose introducer is in its grace waits out a grace of its own.
 			loop {
 				let may = |n: &str, g: &Option<String>| match (self.cfg.peer(n), intro.get(n)) {
 					(Some(p), _) => p.may(Permission::Introduce) && p.group == *g,
-					(None, Some(i)) => {
-						i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()) && i.group == *g
-					}
+					(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()) && i.group == *g,
 					(None, None) => false,
 				};
 				let lost: Vec<String> = intro
@@ -2525,12 +2540,14 @@ impl Mesh {
 
 	fn on_e2e_ack(&self, from: &str, id: MsgId) {
 		let store = &self.inner.store;
-		// Only the destination may release a record from custody.
-		if store
-			.outbox_due(u64::MAX)
-			.iter()
-			.any(|r| r.id == id && r.to == Dest::Node(from.into()))
-		{
+		let recs = store.outbox_due(u64::MAX);
+		// Only the destination may release a record from custody, and only the key and scope it was queued for.
+		let mine = {
+			let st = self.st();
+			recs.iter()
+				.any(|r| r.id == id && r.to == Dest::Node(from.into()) && st.holds(from, r))
+		};
+		if mine {
 			let _ = store.outbox_ack(id);
 		}
 	}
