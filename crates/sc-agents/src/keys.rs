@@ -30,7 +30,8 @@ const TYPED: usize = 24;
 /// Non-empty lines at the bottom of the pane the marker is looked for in (an agent may draw a status line under it).
 const MARKER_LINES: usize = 2;
 
-/// Non-empty lines at the bottom of the pane the typed line must start in (it may wrap, with a status line under it).
+/// Non-empty lines at the bottom of the pane, besides those the typed line wraps to, that it must start in (status
+/// lines may sit under the composer).
 const TYPED_LINES: usize = 5;
 
 /// Whether one of the last [`MARKER_LINES`] non-empty lines of `screen` holds `marker`.
@@ -44,15 +45,17 @@ pub fn at_prompt(screen: &str, marker: &str) -> bool {
 			.any(|l| l.contains(marker))
 }
 
-/// Whether the composer holds `line`: one of the last [`TYPED_LINES`] non-empty lines of `screen` holds its start,
+/// Whether the composer holds `line`, typed into a pane `width` columns wide: one of the last [`TYPED_LINES`]
+/// non-empty lines of `screen`, plus the lines the wrapped line takes, holds its start,
 /// and the empty-prompt `marker` is gone (all three measured markers vanish once the composer holds text).
-fn typed(screen: &str, marker: &str, line: &str) -> bool {
+fn typed(screen: &str, marker: &str, line: &str, width: usize) -> bool {
+	let wrapped = line.chars().count().div_ceil(width.max(20));
 	!at_prompt(screen, marker)
 		&& screen
 			.lines()
 			.rev()
 			.filter(|l| !l.trim().is_empty())
-			.take(TYPED_LINES)
+			.take(TYPED_LINES + wrapped)
 			.any(|l| l.contains(&line[..TYPED.min(line.len())]))
 }
 
@@ -81,7 +84,7 @@ pub fn type_line(
 			"-p",
 			"-t",
 			&pane.pane,
-			"#{pane_pid} #{pane_in_mode} #{pane_dead} #{pane_tty}",
+			"#{pane_pid} #{pane_in_mode} #{pane_dead} #{pane_tty} #{pane_width}",
 		],
 	)?;
 	let f: Vec<&str> = state.split_whitespace().collect();
@@ -108,7 +111,8 @@ pub fn type_line(
 	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "-l", line])?;
 	std::thread::sleep(PAUSE);
 	let screen = sys::tmux(pane, path, &["capture-pane", "-p", "-t", &pane.pane])?;
-	if !typed(&screen, marker, line) {
+	let width = f.get(4).and_then(|w| w.parse().ok()).unwrap_or(80);
+	if !typed(&screen, marker, line, width) {
 		return Err("the line was typed, but the composer does not show it: Enter was not sent".into());
 	}
 	sys::tmux(pane, path, &["send-keys", "-t", &pane.pane, "Enter"]).map(|_| ())
@@ -267,6 +271,29 @@ mod sys {
 mod marker_tests {
 	use super::*;
 
+	/// A composer whose wrapped line has status lines under it: the window for the line's start grows with the
+	/// lines it wraps to in this pane, and only with those.
+	#[test]
+	fn a_wrapped_line_counts_as_typed_above_the_status_lines() {
+		let chars: Vec<char> = KEYS_LINE_LAST.chars().collect();
+		let wrapped: Vec<String> = chars.chunks(60).map(|c| c.iter().collect()).collect();
+		let screen = format!(
+			"old output\n\n› {}\n\n  footer one\n  footer two\n  footer three\n  status",
+			wrapped.join("\n")
+		);
+		assert!(typed(&screen, "? for shortcuts", KEYS_LINE_LAST, 60));
+		assert!(!typed(&screen, "? for shortcuts", KEYS_LINE_LAST, 400));
+		assert!(
+			!typed(
+				&format!("{screen}\n  ? for shortcuts"),
+				"? for shortcuts",
+				KEYS_LINE_LAST,
+				60
+			),
+			"the marker is back"
+		);
+	}
+
 	#[test]
 	fn the_marker_is_on_the_last_line() {
 		let codex = "› \n\n  ? for shortcuts            100% context left\n\n\n";
@@ -302,6 +329,11 @@ mod tests {
 	impl Tmux {
 		/// `None` (the test says it skipped) when tmux is not installed.
 		fn start(script: &str) -> Option<Self> {
+			Self::start_in(script, 100)
+		}
+
+		/// [`Tmux::start`] in a pane `width` columns wide.
+		fn start_in(script: &str, width: u32) -> Option<Self> {
 			let dir = tempfile::Builder::new().prefix("sc-keys").tempdir_in("/tmp").unwrap();
 			let socket = dir.path().join("s").display().to_string();
 			let out = dir.path().join("out").display().to_string();
@@ -315,7 +347,7 @@ mod tests {
 					"new-session",
 					"-d",
 					"-x",
-					"100",
+					&width.to_string(),
 					"-y",
 					"20",
 					"sh",
@@ -408,6 +440,20 @@ mod tests {
 	const DIALOG: &str = "printf 'Update available\\n  1. Update now\\n  2. Skip\\n\\n  press enter continue'; IFS= read -r l; printf '%s' \"$l\" > OUT; sleep 60";
 	const MARKER: &str = "? for shortcuts";
 	const ANY: &dyn Fn(&ProcInfo) -> bool = &|_| true;
+
+	/// The longest fixed line wraps over several lines of a narrow pane, and still counts as typed.
+	#[test]
+	fn keys_type_a_long_line_in_a_narrow_pane() {
+		let Some(t) = Tmux::start_in(PROMPT, 60) else { return };
+		t.wait_for(|s| s.contains(MARKER));
+		let r = type_line(&t.pane, t.pane_pid(), ANY, MARKER, &Tmux::path(), KEYS_LINE_LAST);
+		assert_eq!(r, Ok(()));
+		let end = std::time::Instant::now() + Duration::from_secs(10);
+		while t.out().is_none() && std::time::Instant::now() < end {
+			std::thread::sleep(Duration::from_millis(50));
+		}
+		assert_eq!(t.out().as_deref(), Some(KEYS_LINE_LAST));
+	}
 
 	#[test]
 	fn keys_type_at_the_prompt_and_press_enter_once() {
