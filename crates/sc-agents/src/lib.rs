@@ -292,6 +292,10 @@ pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>
 	if !pid.and_then(process).is_some_and(|p| a.hosts_clients(&p)) {
 		return (pid, tmux_pane(pid));
 	}
+	// A table that knows no terminals finds no UI: spare the hook the scan.
+	if !procs::TERMINALS {
+		return (None, None);
+	}
 	let procs = procs::all();
 	match terminal_ui(a, &*procs, Path::new(cwd)) {
 		Ok(ui) => (Some(ui), process_pane(&*procs, ui)),
@@ -449,6 +453,9 @@ mod procs {
 	pub(crate) fn some() -> Box<dyn Procs> {
 		all()
 	}
+
+	/// It says which process holds a terminal in the foreground ([`super::ProcInfo::terminal`]).
+	pub(crate) const TERMINALS: bool = true;
 }
 
 #[cfg(any(target_os = "macos", windows))]

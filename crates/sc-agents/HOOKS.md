@@ -120,16 +120,20 @@ marker gone: all three markers vanish once the composer holds text (measured).
   was that folder too, so the server is skipped by its argument, not by its folder. The rule is checked against
   stand-ins only: the line typed through the daemon into a real Codex under its app server is the orchestrator's
   to prove.
-- **Limits of the rule.** Two Codex terminal UIs in one folder get no keys. A session of another client of the
-  app server (an editor extension) in a folder that holds one terminal UI is tied to that UI. A UI that started a
-  new session (`/new`) keeps the older session's keys until the new one's first hook event; from then the daemon
-  gives keys only to the session that last reported the process. On macOS the process table does not say which
-  process holds a terminal, so such a session gets notices there.
+- **Limits of the rule.** Two Codex terminal UIs in one folder get no keys. The server runs the turn, so a hook
+  can fire for a session with no terminal UI of its own in the foreground. That session may belong to an editor
+  extension, its UI may have quit or been suspended mid-turn, or it may be a thread the turn spawned with an id of
+  its own. Then it is tied to the one other terminal UI in its folder. A UI that started a new session (`/new`)
+  keeps the older session's keys until the new one's first hook event. From then the daemon gives keys only to the
+  session that last reported the process. On macOS the process table does not say which process holds a terminal,
+  so such a session gets notices there.
 - **Before the first prompt.** The terminal UI makes its thread at start (`tui-thread-reference-capabilities/<id>`
-  appeared then) but writes no rollout and fires no hook until the first prompt: `SessionStart` runs at the first
-  turn (measured in the server's log). Until then, discovery finds the UI process and takes the newest rollout
-  with its folder, an older session's. So `sessions` lists the UI under the old id with no hooks. After the first
-  prompt the hooks register the new id. Discovery cannot do better: no file ties the UI to its thread.
+  appeared then) but writes no rollout and fires no hook until the first prompt. The server's log shows three hook
+  runs after the first `turn/start` and none before; two `SessionStart` commands and one `UserPromptSubmit` were
+  registered, so `SessionStart` runs at the first turn (inferred from the count: the log names no event). Until
+  then, discovery finds the UI process and takes the newest rollout with its folder, an older session's. So
+  `sessions` lists the UI under the old id with no hooks. After the first prompt the hooks register the new id.
+  Discovery cannot do better: no file ties the UI to its thread.
 - Keys through the daemon are not measured on a real Copilot or Antigravity. Codex asks the person to review a new
   or changed hook ("Hooks need review") and runs it only once trusted.
 - **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter

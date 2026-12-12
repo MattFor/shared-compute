@@ -1437,8 +1437,9 @@ in over a link in this node's own name, so a remote node cannot send as this nod
    a tmux server that never answers cannot stop the wake task; it runs with only `PATH`, `HOME` and `TMUX_TMPDIR`
    from the daemon's environment, since the tmux client sends its environment to the server. Windows has no `keys`.
    The `debug` log says why a session got a notice instead (a failed check, or no pane or process known), never
-   the text. Known limits of the folder rule: two terminal UIs in one folder get no keys. A session of another
-   client of the server (an editor) in a folder with one terminal UI is tied to that UI. A UI that started a new
+   the text. Known limits of the folder rule: two terminal UIs in one folder get no keys. A session with no
+   terminal UI of its own in the foreground when its hook fires (an editor's, one whose UI quit or was suspended
+   mid-turn, a thread the turn spawned) is tied to the one other terminal UI in its folder. A UI that started a new
    session keeps the older one's keys until the new one's first hook event. macOS's process table does not say who
    holds a terminal, so such a session gets notices there.
 3. `notice` (`[wake] notice`, default on): a notice by the `active` route, topic `agent-message`, naming the session

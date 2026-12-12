@@ -582,10 +582,11 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   session gets no keys once another session of its agent reported the same process later.
   Known limits. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets Enter
   when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof` calls of
-  the foreground check have no time limit. The folder rule cannot tell the session of another app-server client
-  (an editor) from the one terminal UI in its folder, so the line may go to that UI's session. A terminal UI that
-  started a new session (`/new`) keeps the older session's keys until the new one's first hook event. Either way
-  the line is this node's fixed text and the message stays in its own session's inbox.
+  the foreground check have no time limit. A hook can fire for a session with no terminal UI of its own in the
+  foreground: an editor's, one whose UI quit or was suspended mid-turn, or a thread the turn spawned. The folder
+  rule then ties it to the one other terminal UI in its folder, so the line may go to that UI's session. A terminal
+  UI that started a new session (`/new`) keeps the older session's keys until the new one's first hook event.
+  Either way the line is this node's fixed text and the message stays in its own session's inbox.
 - **Who runs the waiter.** The waiter waits only under an interactive Claude Code process whose session record names
   the hook's session. Another agent that runs Claude Code's hooks, and a headless `claude -p` (which would wait for
   it), get an immediate, silent exit. A Claude Code too old to run the stop hook in the background (its session
