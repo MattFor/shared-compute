@@ -150,9 +150,9 @@ marker gone: all three markers vanish once the composer holds text (measured).
   the marker check, and the message got a notice and no wake. So the daemon looks for the marker again until 3 s
   after the stop event, and a hook event ends the wait. With that, a message sent mid-turn woke the session after
   the turn. Antigravity's prompt was back in time: a mid-turn message woke it after the turn without the wait.
-- **The prompt hook comes after the turn shows.** Copilot showed `Working` about 1.5 to 1.8 s before its
-  `userPromptSubmitted` hook ran. A message in that gap finds the session still stopped. The marker is gone by
-  then, and the prompt hook ends the wait; the hook then shows the message in that turn (all measured).
+- **The prompt hook comes after the turn shows.** Copilot ran its `userPromptSubmitted` hook about 1.85 s after
+  Enter, and showed `Working` within 0.5 s of Enter. A message in that gap finds the session still stopped, but
+  no marker, so no keys; the prompt hook then shows the message in that turn (measured).
   Antigravity, right after Enter, once showed its empty composer and `? for shortcuts` before `Generating...`.
   A wake in that moment would type the line into a turn that is starting.
 - **Refusals measured on both.** Text in the composer: no marker, nothing typed, a notice. Mid-turn: nothing
@@ -161,7 +161,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
 - **The stop hook must be installed.** The installed hooks of Copilot and Antigravity on the machine measured had
   no stop hook (`doctor`: "no stop hook"), so no session of theirs ever counted as idle. The proof
   added it in the folder's own hook file: `.github/hooks/*.json` for Copilot, `.agents/hooks.json` for
-  Antigravity. Both load a folder's hooks only once the folder is trusted.
+  Antigravity. Both load a folder's hooks only once the folder is trusted (by their help and changelog).
 - **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
   saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
 
@@ -276,7 +276,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
 
 ## Google Antigravity (`antigravity`)
 
-- Examined: agy 1.5.19; hooks and keys seen live on 1.5.30. Its hooks run in `sh` children of the `agy` process.
+- Examined: agy 1.5.19; hooks and keys seen live on 1.5.30.
 - Processes: `agy`. Commands it runs get `ANTIGRAVITY_CONVERSATION_ID`.
 - Live sessions: `~/.gemini/antigravity-cli/conversations/<id>.db` (SQLite, not read) and
   `presence/<id>.lock`. Lock files stay behind after a session ends, so they are not proof of life. Discovery
