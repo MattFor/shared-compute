@@ -283,6 +283,29 @@ pub enum ApiRequest {
 		#[serde(default)]
 		dry_run: bool,
 	},
+	/// Make or change the mirror of `cwd`'s project with `node` and run its first pass (sent only by the CLI);
+	/// answers `Workspace`.
+	WorkspaceMirror {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+		/// The far folder follows this one.
+		#[serde(default)]
+		one_way: bool,
+		/// The far folder as `~/path`, when not the same path as here.
+		#[serde(default)]
+		at: Option<String>,
+	},
+	/// Remove the mirror of `cwd`'s project with `node` (sent only by the CLI).
+	WorkspaceUnmirror {
+		/// A folder of the project.
+		cwd: String,
+		/// The peer.
+		node: String,
+	},
+	/// This node's mirrors; answers `Mirrors`.
+	Mirrors,
 	/// Stop the daemon.
 	Shutdown,
 }
@@ -436,10 +459,15 @@ pub enum ApiResponse {
 		/// Notes, newest first.
 		notes: Vec<crate::Note>,
 	},
-	/// `WorkspaceStatus`, `WorkspaceSync`: one report for each peer.
+	/// `WorkspaceStatus`, `WorkspaceSync`, `WorkspaceMirror`: one report for each peer.
 	Workspace {
 		/// The reports.
 		reports: Vec<crate::WsReport>,
+	},
+	/// `Mirrors`.
+	Mirrors {
+		/// This node's mirrors.
+		mirrors: Vec<crate::MirrorInfo>,
 	},
 	/// End of a stream.
 	End,

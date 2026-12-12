@@ -5,6 +5,11 @@ use super::*;
 
 /// a and b, a dialing b, each allowing the other what `a_allows` and `b_allows` say; not started.
 fn pair(root: &Path, a_allows: &str, b_allows: &str) -> (Node, Node) {
+	pair_with(root, a_allows, b_allows, |_, _| {})
+}
+
+/// [`pair`], with `tweak` changing each node's config.
+fn pair_with(root: &Path, a_allows: &str, b_allows: &str, tweak: impl Fn(&str, &mut Config)) -> (Node, Node) {
 	let node = |name| Node {
 		name,
 		home: root.join(name),
@@ -21,6 +26,7 @@ fn pair(root: &Path, a_allows: &str, b_allows: &str) -> (Node, Node) {
 		c.jobs.probe_tools.clear();
 		c.presence.source = "none".into();
 		c.hints.pressure = false;
+		tweak(n.name, &mut c);
 		c.save(&p).unwrap();
 		let line = n.ok(&["join-line"]).stdout;
 		keys.push(line.split_whitespace().nth(4).unwrap().to_string());
@@ -380,4 +386,76 @@ fn the_hook_says_once_when_another_machine_holds_other_work() {
 	.to_string();
 	assert!(out.contains(&want[1..want.len() - 1]), "{out}");
 	assert_eq!(text(&pa, "src/b.rs"), None, "a hint moves nothing");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mirror_carries_edits_while_both_are_online_until_it_is_removed() {
+	let root = scratch();
+	let notices = root.path().join("notices.txt");
+	let file = q(&notices.display().to_string());
+	let (a, b) = pair_with(root.path(), "message,workspace", "message,workspace", |name, c| {
+		c.workspace.interval_s = 1;
+		if name == "a" {
+			c.presence.source = "command".into();
+			c.presence.idle_command = "echo 1000".into();
+			c.notify.command = format!("printf '%s\\n' \"$SC_BODY\" >> {file}");
+		}
+	});
+	let _stop = Stopping(vec![&a, &b]);
+	b.start();
+	a.start();
+	sees(&a, "b", true);
+	let (pa, pb) = (a.path("work/app"), b.path("work/app"));
+	for (d, who) in [(&pa, "a"), (&pb, "b")] {
+		put(d, "f", "one");
+		put(d, "c.txt", format!("{who}'s"));
+	}
+	put(&pa, "src/x", "x");
+	// A mirror whose first pass fails is not kept.
+	put(&a.path("work/none"), "f", "a");
+	let o = a.sc_in(&a.path("work/none"), &["workspace", "mirror", "b"]);
+	assert!(o.stdout.contains("there is no folder ~/work/none here"), "{}", o.stdout);
+	assert!(a.json(&["workspace", "ls"]).as_array().unwrap().is_empty());
+
+	let o = a.sc_in(&pa, &["workspace", "mirror", "b"]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert_eq!(text(&pb, "src/x").as_deref(), Some("x"));
+	until("the notice of the conflict", || {
+		std::fs::read_to_string(&notices).is_ok_and(|n| n.contains("1 file kept twice"))
+	});
+	let ls = a.ok(&["workspace", "ls"]).stdout;
+	assert!(ls.contains(&format!("{} with b at ~/work/app: ", pa.display())), "{ls}");
+	let doctor = a.sc(&["doctor"]).stdout;
+	assert!(
+		doctor.lines().any(|l| l.starts_with("ok") && l.contains("mirror")),
+		"{doctor}"
+	);
+
+	// Edits go both ways within a few intervals.
+	put(&pb, "f", "two");
+	until("a to get b's edit", || text(&pa, "f").as_deref() == Some("two"));
+	put(&pa, "g", "new");
+	until("b to get a's new file", || text(&pb, "g").as_deref() == Some("new"));
+
+	// One way: b's folder follows a's, b's own edit goes to its bin.
+	a.ok(&["workspace", "ls"]);
+	let o = a.sc_in(&pa, &["workspace", "mirror", "b", "--one-way"]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert!(a.ok(&["workspace", "ls"]).stdout.contains("one way to b"));
+	put(&pb, "f", "b's own");
+	until("a's version back on b", || text(&pb, "f").as_deref() == Some("two"));
+	let binned = named(&b.path("cache/workspace-bin"), "f");
+	assert!(
+		binned.iter().any(|p| std::fs::read_to_string(p).unwrap() == "b's own"),
+		"{binned:?}"
+	);
+	assert_eq!(text(&pa, "f").as_deref(), Some("two"));
+
+	// Removed: nothing moves any more.
+	a.sc_in(&pa, &["workspace", "unmirror", "b"]);
+	assert!(a.json(&["workspace", "ls"]).as_array().unwrap().is_empty());
+	put(&pa, "h", "later");
+	std::thread::sleep(Duration::from_secs(3));
+	assert_eq!(text(&pb, "h"), None);
 }

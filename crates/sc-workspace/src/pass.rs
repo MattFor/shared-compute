@@ -151,6 +151,7 @@ impl Workspaces {
 				&& done.contains(&here.path)
 			{
 				rep.copies.push(name.clone());
+				rep.kept += 1;
 			}
 		}
 		let after = base_after(&base, &here, &there, &skip, &p.ops, &done);

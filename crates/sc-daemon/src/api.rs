@@ -240,6 +240,16 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			};
 			crate::workspace::ask(node, &cwd, Some(&peer), mode).await
 		}
+		ApiRequest::WorkspaceMirror {
+			cwd,
+			node: peer,
+			one_way,
+			at,
+		} => crate::workspace::mirror(node, &cwd, &peer, one_way, at).await,
+		ApiRequest::WorkspaceUnmirror { cwd, node: peer } => crate::workspace::unmirror(node, &cwd, &peer),
+		ApiRequest::Mirrors => ApiResponse::Mirrors {
+			mirrors: node.workspaces.mirrors(),
+		},
 		ApiRequest::AttachLink { .. } => error("AttachLink must be the connection's first request"),
 		ApiRequest::Reload => match node.reload() {
 			Ok(()) => ApiResponse::Ok,

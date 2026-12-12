@@ -185,3 +185,19 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 	}
 	None
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_waits_while_a_job_or_another_pass_holds_the_folder() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "a");
+	let root = fs::canonicalize(t.homes[0].join("proj")).unwrap();
+	let held = t.a.hold(&root).unwrap();
+	let e = t.pass(Mode::Pass, false).await.error.unwrap();
+	assert!(e.contains("another pass holds"), "{e}");
+	drop(held);
+	let r = root.clone();
+	t.a.set_jobs(Arc::new(move |x: &Path| x == r.join("sub") || r.starts_with(x)));
+	let e = t.pass(Mode::Pass, false).await.error.unwrap();
+	assert!(e.contains("a job of this node runs from"), "{e}");
+	assert_eq!(t.read(1, "proj/f"), None);
+}

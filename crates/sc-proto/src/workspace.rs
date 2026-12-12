@@ -159,6 +159,8 @@ pub struct WsReport {
 	pub one_way: bool,
 	/// Why there is no answer.
 	pub error: Option<String>,
+	/// Conflicts this pass kept both versions of.
+	pub kept: u32,
 }
 
 impl WsReport {
@@ -193,6 +195,8 @@ pub struct MirrorInfo {
 	pub last_ms: u64,
 	/// What its last pass did, or why it failed.
 	pub last: String,
+	/// Its last pass did all it planned.
+	pub ok: bool,
 }
 
 #[cfg(test)]

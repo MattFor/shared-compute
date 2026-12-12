@@ -320,6 +320,7 @@ async fn serve(
 	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
 	tasks.spawn(pump(mesh.clone(), ws_rx, kind::WORKSPACE, |_| false));
 	tasks.spawn(workspace::housekeeping(node.clone()));
+	tasks.spawn(workspace::mirrors(node.clone()));
 	tasks.spawn(notes::housekeeping(node.clone()));
 	tasks.spawn(node.clone().publish_loop());
 	tasks.spawn(node.clone().heartbeat_loop());

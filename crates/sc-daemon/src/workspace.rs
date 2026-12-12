@@ -4,7 +4,7 @@ use crate::node::Node;
 use sc_config::Config;
 use sc_proto::api::ApiResponse;
 use sc_proto::codec::from_cbor;
-use sc_proto::{SessionInfo, WorkspaceFrame};
+use sc_proto::{Notice, SessionInfo, WorkspaceFrame, WsReport};
 use sc_workspace::{Mode, Request, Workspaces, hint};
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,9 +81,80 @@ pub(crate) async fn hint(node: &Arc<Node>, s: &SessionInfo) -> Vec<String> {
 pub(crate) async fn ask(node: &Node, cwd: &str, peer: Option<&str>, mode: Mode) -> ApiResponse {
 	let cfg = node.cfg();
 	match node.workspaces.ask(&cfg, &node.nodes(), cwd, peer, mode).await {
-		Ok(reports) => ApiResponse::Workspace { reports },
-		Err(e) => ApiResponse::Error {
-			message: format!("{e:#}"),
-		},
+		Ok(reports) => {
+			for r in &reports {
+				kept_twice(node, r).await;
+			}
+			ApiResponse::Workspace { reports }
+		}
+		Err(e) => error(e),
+	}
+}
+
+fn error(e: anyhow::Error) -> ApiResponse {
+	ApiResponse::Error {
+		message: format!("{e:#}"),
+	}
+}
+
+/// `WorkspaceMirror`: make or change a mirror and run its first pass.
+pub(crate) async fn mirror(node: &Node, cwd: &str, peer: &str, one_way: bool, at: Option<String>) -> ApiResponse {
+	let cfg = node.cfg();
+	match node
+		.workspaces
+		.mirror(&cfg, &node.nodes(), cwd, peer, one_way, at)
+		.await
+	{
+		Ok(r) => {
+			kept_twice(node, &r).await;
+			ApiResponse::Workspace { reports: vec![r] }
+		}
+		Err(e) => error(e),
+	}
+}
+
+/// `WorkspaceUnmirror`.
+pub(crate) fn unmirror(node: &Node, cwd: &str, peer: &str) -> ApiResponse {
+	match node.workspaces.unmirror(&node.cfg(), cwd, peer) {
+		Ok(true) => ApiResponse::Ok,
+		Ok(false) => error(anyhow::anyhow!("this folder has no mirror with {peer}")),
+		Err(e) => error(e),
+	}
+}
+
+/// Every second: the mirror passes that are due, one after the other.
+pub(crate) async fn mirrors(node: Arc<Node>) {
+	let mut next = std::collections::HashMap::new();
+	loop {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		let cfg = node.cfg();
+		for r in node.workspaces.tick(&cfg, &node.nodes(), &mut next).await {
+			if let Some(e) = &r.error {
+				tracing::info!(peer = %r.node, "mirror pass of {} failed: {e}", r.root);
+			}
+			kept_twice(&node, &r).await;
+		}
+	}
+}
+
+/// The notice for a pass that kept both versions of files changed on both sides.
+async fn kept_twice(node: &Node, r: &WsReport) {
+	if r.kept == 0 {
+		return;
+	}
+	let notice = Notice {
+		topic: "workspace-conflict".into(),
+		title: format!("{} changed on both {} and {}", r.root, node.me, r.node),
+		body: format!(
+			"{} file{} kept twice: `shared-compute workspace conflicts` lists the copies",
+			r.kept,
+			if r.kept == 1 { "" } else { "s" }
+		),
+		urgency: "normal".into(),
+		cwd: r.root.clone(),
+		..Default::default()
+	};
+	if let Err(e) = crate::notice::notify(node, notice, None).await {
+		debug!("no notice for a workspace conflict: {e:#}");
 	}
 }

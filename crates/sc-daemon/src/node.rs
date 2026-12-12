@@ -527,7 +527,10 @@ impl Node {
 		match ev {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
-			MeshEvent::NodeUp(n) => crate::notes::sync(self, &n, true),
+			MeshEvent::NodeUp(n) => {
+				crate::notes::sync(self, &n, true);
+				self.workspaces.peer_up(&n);
+			}
 			MeshEvent::KeyPinned(n) => {
 				if let Err(e) = self.reload() {
 					warn!(peer = %n, "config reload after pinning its v2 key failed: {e:#}");

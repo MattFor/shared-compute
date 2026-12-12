@@ -826,8 +826,9 @@ Have { hash, link }                         what a path holds: content hash, or 
 
 - **Conflicts**: this node's version keeps the name on both sides. The far node's version gets
   `STEM.conflict-NODE-YYYYMMDD-HHMMSS.EXT` on both sides (NODE the far node, the time this node's clock), so both
-  folders end equal and the next pass finds nothing new. A notice (topic `workspace-conflict`) names the project
-  and the count. `workspace status` and `workspace conflicts` list every conflict copy until a person deletes it.
+  folders end equal and the next pass finds nothing new. The node that ran the pass sends a notice (topic
+  `workspace-conflict`, route `active`) that names the folder and the count. `workspace status` and `workspace
+  conflicts` (from a status with each online peer) list every conflict copy until a person deletes it.
   At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass.
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
@@ -851,10 +852,13 @@ Have { hash, link }                         what a path holds: content hash, or 
   Answers count only for a pass this node opened, from the node it opened it with.
 - **Only a person** makes, changes or removes a mirror and runs a pass: `workspace sync`, `mirror` and `unmirror`
   are CLI commands. No hook and no MCP tool sends them. The MCP tool `workspace_status` reads a status only.
-- **Mirrors**: `<state>/mirrors.json` keeps each mirror (peer, project key, local root, far path, one way). A mirror
-  runs a pass when its peer comes up, and every `workspace.interval_s` (60) while both are online. A scan hashes
-  only files whose size or times changed (the job hash cache). There is no file watcher. A mirror skips its pass
-  while a job of this node runs from a folder inside or above the root, or another pass holds the root.
+- **Mirrors**: `<state>/mirrors.json` keeps each mirror (peer, project key, local root, far path, one way, its last
+  pass). `workspace mirror` runs the first pass and keeps the mirror only when that pass could start; run again,
+  it changes the mirror. A mirror runs a pass when its peer comes up, and every `workspace.interval_s` (60) while
+  both are online, one mirror after the other. A mirror whose folder now holds another project fails its passes
+  and stays until a person removes it. A scan hashes only files whose size or times changed (the job hash cache).
+  There is no file watcher. A mirror skips its pass while a job of this node runs from a folder inside or above the
+  root, or another pass holds the root.
 - **Bounds on the far node**: 4 passes at once, one per folder; 30 `Open`s per peer a minute; a pass silent for
   60 s is dropped with its temporary files; a new pass from the same peer on the same folder ends its older one
   (that peer holds the folder for a pass, so the older one died there); file lists in at most 32 parts; one `Get`
@@ -1787,6 +1791,8 @@ shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM..
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
+shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | ls
+                                                   keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
 shared-compute push NODE PATH...                  files into NODE's received folder

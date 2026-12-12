@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 pub mod disk;
 pub mod engine;
 pub mod hint;
+mod mirror;
 mod pass;
 pub mod root;
 mod serve;
@@ -68,6 +69,10 @@ pub struct Workspaces {
 	home: Option<PathBuf>,
 	/// The hint state of each session.
 	pub hints: hint::Sessions,
+	/// Held while the kept mirrors change.
+	mirrors_lock: Mutex<()>,
+	/// Peers that came up since the last mirror tick.
+	came_up: Mutex<Vec<String>>,
 }
 
 /// A root held for one pass; let go when dropped.
@@ -96,6 +101,8 @@ impl Workspaces {
 			jobs: Mutex::default(),
 			home: None,
 			hints: hint::Sessions::default(),
+			mirrors_lock: Mutex::default(),
+			came_up: Mutex::default(),
 		}
 	}
 
@@ -112,10 +119,19 @@ impl Workspaces {
 		*lock(&self.jobs) = Some(f);
 	}
 
+	/// Whether a pass holds `root` now, or a job of this node runs from a folder inside or above it.
+	pub fn busy(&self, root: &Path) -> bool {
+		lock(&self.busy).contains(root) || self.job_busy(root)
+	}
+
+	fn job_busy(&self, root: &Path) -> bool {
+		lock(&self.jobs).clone().is_some_and(|f| f(root))
+	}
+
 	/// Hold `root` for a pass: refused while another pass holds it, or a job of this node runs from a folder inside
 	/// or above it.
 	pub fn hold(&self, root: &Path) -> Result<Hold> {
-		if lock(&self.jobs).clone().is_some_and(|f| f(root)) {
+		if self.job_busy(root) {
 			bail!(
 				"a job of this node runs from {}: its results would land during the pass, so wait until it ends",
 				root.display()

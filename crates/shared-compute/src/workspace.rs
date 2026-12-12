@@ -24,8 +24,27 @@ pub enum WorkspaceCmd {
 		#[arg(long)]
 		dry_run: bool,
 	},
-	/// Conflict copies in this folder's project, from status with every node.
+	/// Conflict copies in this folder's project, from a status with each online node.
 	Conflicts,
+	/// Keep this folder's project in step with NODE while both are online: a pass now, at link-up and every
+	/// [workspace] interval_s. Run it again to change the mirror.
+	Mirror {
+		/// The other node.
+		node: String,
+		/// NODE's folder follows this one exactly; its own changes go to its bin.
+		#[arg(long)]
+		one_way: bool,
+		/// NODE's folder as ~/path, when it is not the same path as here.
+		#[arg(long, value_name = "PATH")]
+		at: Option<String>,
+	},
+	/// Stop mirroring this folder's project with NODE (no file changes).
+	Unmirror {
+		/// The other node.
+		node: String,
+	},
+	/// This node's mirrors and their last passes.
+	Ls,
 }
 
 fn cwd() -> Result<String> {
@@ -39,6 +58,21 @@ pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i
 		WorkspaceCmd::Status { node } => (ApiRequest::WorkspaceStatus { cwd, node }, false),
 		WorkspaceCmd::Sync { node, dry_run } => (ApiRequest::WorkspaceSync { cwd, node, dry_run }, false),
 		WorkspaceCmd::Conflicts => (ApiRequest::WorkspaceStatus { cwd, node: None }, true),
+		WorkspaceCmd::Mirror { node, one_way, at } => (ApiRequest::WorkspaceMirror { cwd, node, one_way, at }, false),
+		WorkspaceCmd::Unmirror { node } => {
+			match c
+				.request(&ApiRequest::WorkspaceUnmirror {
+					cwd,
+					node: node.clone(),
+				})
+				.await?
+			{
+				ApiResponse::Ok => eprintln!("no longer mirrored with {node}; no file changed"),
+				other => return Err(unexpected(other)),
+			}
+			return Ok(0);
+		}
+		WorkspaceCmd::Ls => return ls(&mut c, json).await,
 	};
 	let reports = match c.request(&req).await? {
 		ApiResponse::Workspace { reports } => reports,
@@ -70,6 +104,30 @@ pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i
 	Ok(i32::from(
 		reports.iter().any(|r| r.error.is_some() || !r.failed.is_empty()),
 	))
+}
+
+async fn ls(c: &mut sc_client::Client, json: bool) -> Result<i32> {
+	let mirrors = match c.request(&ApiRequest::Mirrors).await? {
+		ApiResponse::Mirrors { mirrors } => mirrors,
+		other => return Err(unexpected(other)),
+	};
+	if json {
+		out::json(&mirrors)?;
+		return Ok(0);
+	}
+	if mirrors.is_empty() {
+		eprintln!("no mirrors (workspace mirror NODE, in a project folder)");
+	}
+	for m in &mirrors {
+		let way = if m.one_way { "one way to" } else { "with" };
+		let when = if m.last_ms == 0 {
+			"no pass yet".to_string()
+		} else {
+			format!("{} ago", out::age(sc_proto::now_ms().saturating_sub(m.last_ms)))
+		};
+		println!("{} {way} {} at {}: {} ({when})", m.root, m.node, m.far, m.last);
+	}
+	Ok(0)
 }
 
 fn print(r: &WsReport) {
