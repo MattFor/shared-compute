@@ -77,12 +77,8 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 		match lock.try_lock() {
 			Ok(()) => break,
 			Err(std::fs::TryLockError::WouldBlock) => {
-				let answers = tokio::time::timeout(SOCKET_PROBE_WAIT, local::connect(&paths.socket())).await;
-				if answers.is_ok_and(|r| r.is_ok()) {
-					eprintln!("shared-compute: the daemon is already running");
-					return Ok(());
-				}
-				if Instant::now() >= deadline {
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				if remaining.is_zero() {
 					bail!(
 						"the daemon lock is held but no daemon answers on {} within {} s; see {}",
 						paths.socket().display(),
@@ -90,7 +86,14 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 						paths.log().display()
 					);
 				}
-				tokio::time::sleep(Duration::from_millis(50)).await;
+				let answers =
+					tokio::time::timeout(SOCKET_PROBE_WAIT.min(remaining), local::connect(&paths.socket())).await;
+				if answers.is_ok_and(|r| r.is_ok()) {
+					eprintln!("shared-compute: the daemon is already running");
+					return Ok(());
+				}
+				let remaining = deadline.saturating_duration_since(Instant::now());
+				tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
 			}
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
