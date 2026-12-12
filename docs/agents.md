@@ -235,8 +235,8 @@ starts a turn in it. The receiving node decides; nothing new goes over the wire.
 - **native.** Claude Code runs `shared-compute waiter claude Stop` (and `SessionStart`) in the background. The
   waiter waits for the daemon. When a message that may wake the session arrives, it prints the wrapped message and
   exits 2, and Claude Code starts a turn with it. It ends by itself after an hour, before Claude Code's `timeout`;
-  then the session gets a notice instead. It ends at once unless a real Claude Code process runs it, so an agent
-  that copies Claude's hooks never waits on it.
+  then the session gets a notice instead. It ends at once unless an interactive Claude Code runs it, so neither an
+  agent that copies Claude's hooks nor `claude -p` waits on it.
 - **keys.** For an agent named in `[wake] keys` and running in tmux, the daemon types one fixed line into the
   session's pane and presses Enter; the prompt hook then shows the message. It types only when the session's last
   hook event was a stop, the pane still runs the agent, no tmux mode is on, and the agent's empty-prompt marker is

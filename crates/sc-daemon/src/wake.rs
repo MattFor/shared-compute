@@ -205,6 +205,15 @@ fn runs_agent(agent: &str, pid: Option<u32>) -> bool {
 	pid.and_then(sc_agents::process).is_some_and(|p| a.owns(&p))
 }
 
+/// Whether agent process `pid` now names a session other than `id` (unknown: no).
+fn runs_other_session(agent: &str, pid: u32, id: &str) -> bool {
+	let (Some(a), Ok(home)) = (sc_agents::adapter(agent), sc_config::home_dir()) else {
+		return false;
+	};
+	a.session_of(pid, std::path::Path::new("/"), &home)
+		.is_some_and(|s| s.id != id)
+}
+
 /// The limit line, built from this node's own numbers only.
 fn held_note(cfg: &WakeConfig) -> String {
 	format!(
@@ -271,6 +280,10 @@ async fn waiting<R: AsyncBufRead + Unpin>(node: &Node, key: &Key, me: u64, wait_
 				return ApiResponse::End;
 			};
 			if s.waiter != Some(me) || !cfg.wake.native || !s.pid.is_some_and(sc_config::os::pid_alive) {
+				return ApiResponse::End;
+			}
+			// After `/clear` the same process runs another session: this one is gone.
+			if s.pid.is_some_and(|pid| runs_other_session(&key.0, pid, &key.1)) {
 				return ApiResponse::End;
 			}
 			if s.idle() {

@@ -206,6 +206,19 @@ pub fn process(pid: u32) -> Option<ProcInfo> {
 	procs::some().read(pid)
 }
 
+/// Whether Claude Code process `pid` runs a session in the terminal UI. A headless one (`claude -p`, the SDK)
+/// waits for every background hook, before its first turn and before it exits (measured on 2.1.346), so a wake
+/// waiter would hold it for up to an hour. Its session record says how it started: `entrypoint` is `cli` only for
+/// the terminal UI (`sdk-cli` for `-p`).
+pub fn claude_interactive(pid: u32, home: &Path) -> bool {
+	let Some(p) = process(pid) else { return false };
+	let headless = p.cmdline.split(' ').any(|a| matches!(a, "-p" | "--print"));
+	let record = agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
+		.join("sessions")
+		.join(format!("{pid}.json"));
+	!headless && read_json(&record).is_some_and(|v| v.get("entrypoint").and_then(Value::as_str) == Some("cli"))
+}
+
 /// The tmux pane a hook runs in: from its own `TMUX` and `TMUX_PANE`, else from those its agent process started
 /// with (an agent may not pass them on to hooks).
 pub fn tmux_pane(agent_pid: Option<u32>) -> Option<Pane> {

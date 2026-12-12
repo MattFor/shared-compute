@@ -169,6 +169,8 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 	let pid = sc_agents::agent_pid(a.as_ref())?;
 	let home = sc_config::home_dir().ok()?;
 	(a.session_of(pid, Path::new(&session.cwd), &home)?.id == session.id).then_some(())?;
+	// A headless Claude Code would wait for the waiter before its turn and before it exits.
+	(a.name() == "claude" && sc_agents::claude_interactive(pid, &home)).then_some(())?;
 	(session.pid, session.hooks) = (Some(pid), true);
 	if activity == Activity::Started {
 		// The start hook marks read what it shows first.

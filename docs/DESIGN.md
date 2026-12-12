@@ -1216,9 +1216,11 @@ matching session, so it may wake each of them.
    "compact"`), which may run mid-turn, ends its waiter at once.
 
    Another agent may run Claude Code's hooks without knowing `asyncRewake`, and would then wait for the waiter at
-   every stop. So the waiter ends at once, silently, unless it runs under a real Claude Code process: the nearest
-   `claude` process above it, whose session record names the hook's session id. The daemon, too, gives `native`
-   only to a waiter whose session names a live process of that agent.
+   every stop. A headless Claude Code (`claude -p`, the SDK) waits for every background hook before its first turn
+   and before it exits, so a waiter would hold it for an hour (measured). So the waiter ends at once, silently,
+   unless it runs under an interactive Claude Code: the nearest `claude` process above it has no `-p` or `--print`
+   argument, and its session record (`sessions/<pid>.json`) names the hook's session id with `entrypoint: "cli"`.
+   The daemon, too, gives `native` only to a waiter whose session names a live process of that agent.
 2. `keys` (`[wake] keys = [AGENT...]`, default none): one fixed line typed into the session's tmux pane, then
    Enter; the agent's prompt hook then shows the message. Only an adapter with an empty-prompt marker verified on a
    live session has it (Codex, Copilot, Antigravity). `integrate` registers such an agent's stop event (`hook AGENT STOP`): without it the daemon never
@@ -1243,8 +1245,9 @@ A session that is `working` gets none of them: its own hooks show the message at
 
 **One waiter per session.** Claude Code starts a new background hook at every `Stop`, so waiters would stack. Each
 `Waiter` replaces the one before for that session: the older is answered `End`, and its process exits 0 without
-output. A waiter also ends when its session's agent process is gone. While a waiter waits, the daemon counts its
-session as alive, even when no hook refreshed it for 10 minutes.
+output. A waiter also ends when its session's agent process is gone, or names another session in its record
+(after `/clear`). While a waiter waits, the daemon counts its session as alive, even when no hook refreshed it for
+10 minutes.
 
 **Limits.** Claude Code does not stop a wake loop (43 wakes in a row, measured), and two sessions that answer each
 other would wake each other until a usage limit. So the daemon limits the wakes of each session, by any method:

@@ -516,6 +516,26 @@ fn prompt_and_stop_events() {
 }
 
 #[test]
+fn only_a_terminal_claude_code_session_waits_for_a_wake() {
+	let home = tempfile::tempdir().unwrap();
+	let sessions = home.path().join(".claude/sessions");
+	std::fs::create_dir_all(&sessions).unwrap();
+	// This test process stands in for Claude Code; its record says how it started.
+	let me = std::process::id();
+	let record = |entrypoint: &str| {
+		let v = serde_json::json!({"pid": me, "sessionId": "s", "entrypoint": entrypoint});
+		std::fs::write(sessions.join(format!("{me}.json")), v.to_string()).unwrap();
+	};
+	assert!(!claude_interactive(me, home.path()), "no record");
+	record("cli");
+	assert!(claude_interactive(me, home.path()));
+	record("sdk-cli");
+	assert!(!claude_interactive(me, home.path()), "claude -p");
+	record("sdk-ts");
+	assert!(!claude_interactive(me, home.path()), "the SDK");
+}
+
+#[test]
 fn every_agent_runs_headless() {
 	for a in agent_names() {
 		let argv = headless_argv(a, "the prompt").unwrap();

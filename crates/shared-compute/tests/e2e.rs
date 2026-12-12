@@ -112,6 +112,12 @@ impl Node {
 	/// names `id`. `redirect` goes after the waiter's command. Its result arrives when it ends.
 	#[cfg(target_os = "linux")]
 	fn waiter(&self, id: &str, event: &str, redirect: &str) -> Receiver<Out> {
+		self.waiter_from(id, event, redirect, "cli")
+	}
+
+	/// [`Node::waiter`] under a Claude Code started as `entrypoint` (`cli`: the terminal UI; `sdk-cli`: `claude -p`).
+	#[cfg(target_os = "linux")]
+	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str) -> Receiver<Out> {
 		let claude = self.path("claude");
 		if !claude.exists() {
 			std::fs::copy("/bin/sh", &claude).unwrap();
@@ -119,9 +125,10 @@ impl Node {
 		}
 		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
 		let script = format!(
-			"printf '{{\"sessionId\":\"%s\"}}' {id} > .claude/sessions/$$.json; {BIN} waiter claude {event} {redirect}; \
-			 c=$?; exit $c",
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json; \
+			 {BIN} waiter claude {event} {redirect}; c=$?; exit $c",
 			id = q(id),
+			entrypoint = q(entrypoint),
 			BIN = q(BIN),
 			event = q(event),
 		);
@@ -1657,6 +1664,13 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	let session = format!("claude:{SID}");
 	let send = |from: &Node, text: &str| from.ok(&["send", &target, text]).stdout.trim().to_string();
 
+	// Under a headless Claude Code (`claude -p`), which would wait for it, the waiter ends at once.
+	let t = Instant::now();
+	let o = a.waiter_from(SID, "Stop", "", "sdk-cli").recv_timeout(WAIT).unwrap();
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+	assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+	assert!(!a.has_session(SID));
+
 	// A waiter registers the session; a second one replaces it, and the first ends without a word.
 	let first = a.waiter(SID, "Stop", "");
 	until("the waiter to register the session", || a.has_session(SID));
@@ -1718,6 +1732,12 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 		fifth.recv_timeout(Duration::from_secs(7)).is_err(),
 		"the same message woke the session twice"
 	);
+	// After `/clear` the agent process names another session: the old session's waiter ends, silently.
+	for e in std::fs::read_dir(a.path(".claude/sessions")).unwrap() {
+		std::fs::write(e.unwrap().path(), r#"{"sessionId":"after-clear"}"#).unwrap();
+	}
+	let o = fifth.recv_timeout(WAIT).expect("the old session's waiter to end");
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 	let shown = a.hook(SID).stdout;
 	assert!(shown.contains("not lost") && shown.contains("from d"), "{shown}");
 	assert!(!a.hook(SID).stdout.contains("not lost"), "shown twice");

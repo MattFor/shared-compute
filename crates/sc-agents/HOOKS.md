@@ -51,11 +51,22 @@ looked for in the last two non-empty lines of the pane.
   Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
   sleep ended the hook at about 610 s with no wake. `integrate` registers the waiter with `timeout` 3900 and the
   waiter asks the daemon for at most 3600 s.
+- **Measured live by the wake agent** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
+  kept with the work notes). A message from the peer node woke an idle session 80 ms after `send`, with the text
+  wrapped as from a hook. The `Stop` waiter started after a woken turn woke it again 72 s later. A second message
+  30 s after a wake was held, then woke the session exactly 60 s after the first, its text opening with the
+  wake-limit line. `/clear` gives the same process a new session id in `sessions/<pid>.json` and starts a new
+  `SessionStart` waiter; the old session's waiter lives on, so the daemon ends it when the record names another
+  session. `/exit` ended both waiters at once.
+- **Headless Claude Code waits for its background hooks** (measured, 2.1.346). `claude -p` with the waiter hooks
+  did not start its turn until the `SessionStart` waiter ended, and did not exit until the `Stop` waiter ended.
+  Its session record has `"entrypoint": "sdk-cli"` (`cli` for the terminal UI), so the waiter ends at once there.
 - **The waiter needs a real Claude Code above it.** On this machine `cursor-agent` and `agent` start "Grok Build
   2.0.15", which ran Claude Code's hooks from Claude's settings file and registered as a `claude` session with no
   pid (measured by the orchestrator). An agent that runs Claude's hooks without knowing `asyncRewake` would wait
   for the waiter at every stop. So the waiter ends at once, silently, unless the nearest `claude` process above it
-  has a session record (`~/.claude/sessions/<pid>.json`) naming the hook's `session_id`. The Cursor adapter
+  has a session record (`~/.claude/sessions/<pid>.json`) naming the hook's `session_id` with `entrypoint` `cli`,
+  and no `-p` argument. The Cursor adapter
   above was examined against cursor-agent 2026.11 and is unverified against this build.
 - **Keys agents need their stop hook.** The daemon learns that a Codex, Copilot or Antigravity session is idle
   only from its stop event (`Stop`, `agentStop`, `Stop`). `integrate` registers it with the other hooks, and
