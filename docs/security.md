@@ -189,7 +189,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 - A tunnel target `127.0.0.1:PORT` makes a service that listens only on loopback reachable to that peer. List only
   what you mean to share. A peer without `tunnel` gets one answer for every target, so it learns nothing about
   `tunnel.allow` or what listens here. A peer with `tunnel` learns which targets are on the list, and for those
-  only, whether something listens.
+  only, whether something listens. It holds at most 64 connections here at once.
 
 ## Limits
 

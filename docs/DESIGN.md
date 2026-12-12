@@ -636,6 +636,12 @@ with the same "may not open tunnels" and never looks at the target. With `tunnel
 peer learn whether something listens. A side that sees a frame out of order, over its window or larger than
 `CHUNK` drops the connection and sends `Error`, so the other side closes too instead of waiting.
 
+One peer may have at most 64 connections open through this node at once; its next `Open` gets "too many tunnel
+connections". A connection has no idle timeout, by design: a forwarded database or ssh session may rest for hours.
+The cost of that choice: tunnel frames have no custody, so when the far side's `Close` or `Error` is lost the
+connection stays open until the local client closes it, or the link to that peer goes down (`peer_down` ends all
+its connections). The 64-connection cap bounds what such leftovers hold.
+
 ### Presence and notices
 
 Each node puts a `Presence` in its heartbeat: milliseconds since the last keyboard or mouse input on its display
