@@ -158,6 +158,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 					_ if notes => ApiResponse::Registered {
 						notes: crate::notes::for_session(node, &session),
 						hint,
+						workspace: crate::workspace::hint(node, &session).await,
 					},
 					Some(line) => ApiResponse::Hint { line },
 					None => ApiResponse::Ok,

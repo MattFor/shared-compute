@@ -324,3 +324,60 @@ fn a_workspace_pass_is_refused_without_the_right_both_ways_and_for_other_folders
 		o.stderr
 	);
 }
+
+/// A clone of one repository at `commit`.
+fn clone(dir: &Path, commit: &str) {
+	put(
+		dir,
+		".git/config",
+		"[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n",
+	);
+	put(dir, ".git/HEAD", "ref: refs/heads/main\n");
+	put(dir, ".git/refs/heads/main", format!("{commit}\n"));
+}
+
+#[test]
+fn the_hook_says_once_when_another_machine_holds_other_work() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), "message,workspace", "message,workspace");
+	let _stop = Stopping(vec![&a, &b]);
+	b.start();
+	a.start();
+	sees(&a, "b", true);
+	let (pa, pb) = (a.path("work/app"), b.path("work/app"));
+	for d in [&pa, &pb] {
+		clone(d, &"1".repeat(40));
+		put(d, "src/main.rs", "fn main() {}");
+	}
+	let hook = |id: &str, event: &str| {
+		let input = json!({"session_id": id, "cwd": pa.join("src"), "hook_event_name": event, "source": "startup"});
+		let o = finish(a.command(&["hook", "claude", event], false), &input.to_string(), WAIT);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		o.stdout
+	};
+	// The line shows once: at the first event, or when the answer comes late, at the next.
+	let lines = |id: &str| {
+		let events = ["SessionStart", "UserPromptSubmit", "UserPromptSubmit"];
+		let out: Vec<String> = events.iter().map(|e| hook(id, e)).collect();
+		let shown: Vec<usize> = (0..3)
+			.filter(|&i| out[i].contains("[shared-compute] b holds"))
+			.collect();
+		(shown, out.concat())
+	};
+	let (shown, out) = lines("equal");
+	assert!(shown.is_empty(), "the same work on both: {out}");
+
+	clone(&pb, &"2".repeat(40));
+	put(&pb, "src/main.rs", "fn main() { b() }");
+	put(&pb, "src/b.rs", "fn b() {}");
+	let (shown, out) = lines("differs");
+	assert!(shown.len() == 1 && shown[0] < 2, "{shown:?}: {out}");
+	let want = json!(
+		"[shared-compute] b holds other work for this project: 1 file changed there, 0 here, 1 on both (b at commit \
+		 2222222, here 1111111). \"shared-compute workspace status b\" lists them; \"shared-compute workspace sync \
+		 b\" brings both in step."
+	)
+	.to_string();
+	assert!(out.contains(&want[1..want.len() - 1]), "{out}");
+	assert_eq!(text(&pa, "src/b.rs"), None, "a hint moves nothing");
+}

@@ -417,6 +417,9 @@ pub enum ApiResponse {
 		/// Notes for the session, newest first.
 		#[serde(default)]
 		notes: Vec<crate::Note>,
+		/// Workspace hint lines, each shown once (DESIGN.md, Workspaces, Hint).
+		#[serde(default)]
+		workspace: Vec<String>,
 	},
 	/// `NoteAdd`.
 	NoteSaved {

@@ -862,15 +862,16 @@ Have { hash, link }                         what a path holds: content hash, or 
   `workspace.max_files`, `max_total_mb` and `max_file_mb` of the far node.
 - **Hint**: a hook whose event shows text sets `Register.notes`, and the `Registered` answer carries
   `workspace` lines. On a session's first such event the daemon asks each online peer it may open passes with for
-  a status of the session's project, in the background, and waits up to 1 s. An answer that comes later rides on
-  the session's next event, once; a peer that answers in neither is left out. One line per peer that differs:
+  a status of the session's project, one after the other in the background (a status holds the folder), and waits
+  up to 0.7 s (the hook has 1.5 s). An answer that comes later rides on the session's next event, once; a peer that
+  never answers is left out. One line per peer that differs:
 
   ```text
   [shared-compute] laptop holds other work for this project: 3 files changed there, 1 here, 2 on both (laptop at commit 1a2b3c4, here 5d6e7f8). "shared-compute workspace status laptop" lists them; "shared-compute workspace sync laptop" brings both in step.
   ```
 
-  The line holds a name that passes `is_name`, commit ids of 7 to 40 hex digits and numbers; nothing else from the
-  far node. It starts with `[shared-compute] `, which no line of a wrapped message can. `[workspace] hint = false`
+  The line holds a name that passes `is_name`, the first 7 digits of commit ids of 7 to 64 hex digits, and
+  numbers; nothing else from the far node. With no file different it says `no file differs` before the commits. It starts with `[shared-compute] `, which no line of a wrapped message can. `[workspace] hint = false`
   turns it off. A daemon keeps the state for 1024 sessions.
 
 ### Presence and notices

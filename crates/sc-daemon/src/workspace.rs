@@ -2,10 +2,10 @@
 
 use crate::node::Node;
 use sc_config::Config;
-use sc_proto::WorkspaceFrame;
 use sc_proto::api::ApiResponse;
 use sc_proto::codec::from_cbor;
-use sc_workspace::{Mode, Workspaces};
+use sc_proto::{SessionInfo, WorkspaceFrame};
+use sc_workspace::{Mode, Request, Workspaces, hint};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -46,6 +46,35 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 		tokio::time::sleep(TICK).await;
 		tick += 1;
 	}
+}
+
+/// The hint lines for session `s` at an event that shows text (DESIGN.md, Workspaces, Hint).
+pub(crate) async fn hint(node: &Arc<Node>, s: &SessionInfo) -> Vec<String> {
+	if !node.cfg().workspace.hint {
+		return Vec::new();
+	}
+	let (n, cwd) = (node.clone(), s.cwd.clone());
+	let key = format!("{}:{}", s.agent, s.id);
+	// One peer after the other: a status holds the folder.
+	let ask = |sink: hint::Sink| async move {
+		let cfg = n.cfg();
+		let Ok(folder) = n.workspaces.folder(&cfg, &cwd) else {
+			return;
+		};
+		for peer in sc_workspace::peers(&n.me, &cfg, &n.nodes()) {
+			let req = Request {
+				peer,
+				far: folder.rel.clone(),
+				folder: folder.clone(),
+				one_way: false,
+				mode: Mode::Status,
+			};
+			if let Some(l) = hint::line(&n.workspaces.pass(&cfg, &req).await) {
+				sink.push(l);
+			}
+		}
+	};
+	node.workspaces.hints.take(&key, ask).await
 }
 
 /// `WorkspaceStatus` and `WorkspaceSync`.

@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 pub mod disk;
 pub mod engine;
+pub mod hint;
 mod pass;
 pub mod root;
 mod serve;
@@ -65,6 +66,8 @@ pub struct Workspaces {
 	jobs: Mutex<Option<JobBusy>>,
 	/// The home folder far paths are taken from; `None`: this user's.
 	home: Option<PathBuf>,
+	/// The hint state of each session.
+	pub hints: hint::Sessions,
 }
 
 /// A root held for one pass; let go when dropped.
@@ -92,6 +95,7 @@ impl Workspaces {
 			opens: Mutex::default(),
 			jobs: Mutex::default(),
 			home: None,
+			hints: hint::Sessions::default(),
 		}
 	}
 

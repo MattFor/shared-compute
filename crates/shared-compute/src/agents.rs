@@ -77,7 +77,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 	// Only events that can carry text ask for the pressure hint (and so use its slot).
 	let shows = has(a.hook_events(), event);
 	let prompt = has(a.prompt_events(), event);
-	let (hint, notes) = match c
+	let (hint, notes, workspace) = match c
 		.request(&ApiRequest::Register {
 			session: session.clone(),
 			activity: a.activity(event),
@@ -90,9 +90,9 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		.await
 		.ok()?
 	{
-		ApiResponse::Hint { line } => (Some(line), Vec::new()),
-		ApiResponse::Registered { hint, notes } => (hint, notes),
-		_ => (None, Vec::new()),
+		ApiResponse::Hint { line } => (Some(line), Vec::new(), Vec::new()),
+		ApiResponse::Registered { hint, notes, workspace } => (hint, notes, workspace),
+		_ => (None, Vec::new(), Vec::new()),
 	};
 	if prompt {
 		let client_ip = ["SSH_CONNECTION", "SSH_CLIENT"]
@@ -123,7 +123,8 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		};
 		// The hint first: this node's own line, never inside a message's wrapper.
 		let notes = (!notes.is_empty()).then(|| sc_agents::notes_text(&notes));
-		let text: Vec<String> = hint.into_iter().chain(notes).chain(messages).collect();
+		let workspace = (!workspace.is_empty()).then(|| workspace.join("\n"));
+		let text: Vec<String> = hint.into_iter().chain(notes).chain(workspace).chain(messages).collect();
 		if !text.is_empty() {
 			shown = a.context_output(event, &text.join("\n\n"));
 		}
