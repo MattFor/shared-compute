@@ -38,11 +38,13 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 mod api;
+mod hint;
 mod mdns;
 mod node;
 mod notice;
 mod signal;
 mod team;
+mod wake;
 
 pub use mdns::find_invite;
 use node::Node;
@@ -264,6 +266,7 @@ async fn serve(
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
+		wake: Default::default(),
 		touches: Default::default(),
 		traffic: Default::default(),
 		hints: Default::default(),
@@ -297,11 +300,11 @@ async fn serve(
 	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
 	tasks.spawn(node.clone().publish_loop());
 	tasks.spawn(node.clone().heartbeat_loop());
-	if node.engines.jobs.admit == sc_config::Admit::Load {
-		tasks.spawn(node.clone().meter_loop());
-	}
+	// Both admission modes: the pressure hint reads it too.
+	tasks.spawn(node.clone().meter_loop());
 	tasks.spawn(node.clone().probe_loop());
 	tasks.spawn(node.clone().housekeeping());
+	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	if no_desktop {
 		tasks.spawn(node.clone().desktop_loop());

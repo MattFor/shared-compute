@@ -201,6 +201,13 @@ impl Executor {
 		}
 	}
 
+	/// Whether this machine has no room for one more job of `cpus_per_job` CPUs by its fresh reading, in either
+	/// admission mode (the pressure hint); `None` without one.
+	pub fn busy(&self) -> Option<bool> {
+		let width = self.s.cfg.cpus_per_job(run::ncpus());
+		self.s.with_room(|rm, _| rm.busy(rm.ask(width, None)))
+	}
+
 	/// A frame for a job running here arrived from `origin` (whose permission the daemon already checked for
 	/// `Submit`). `Submit` starts the job conversation; everything else continues it.
 	pub fn deliver(&self, origin: &str, frame: JobFrame) {

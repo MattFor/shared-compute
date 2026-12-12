@@ -46,7 +46,12 @@ struct Node {
 
 impl Node {
 	fn command(&self, args: &[&str], autostart: bool) -> Command {
-		let mut c = Command::new(BIN);
+		self.program(Path::new(BIN), args, autostart)
+	}
+
+	/// `program` with this node's environment.
+	fn program(&self, program: &Path, args: &[&str], autostart: bool) -> Command {
+		let mut c = Command::new(program);
 		c.args(args).env_clear();
 		if cfg!(windows) {
 			// Without these Windows programs cannot start; the user's home is USERPROFILE there.
@@ -101,6 +106,56 @@ impl Node {
 			&input,
 			WAIT,
 		)
+	}
+
+	/// Claude Code's background `waiter` hook for session `id` and `event`, run the way Claude Code runs it: as the
+	/// child of a process named `claude` (a copy of `sh`) whose session record, `~/.claude/sessions/<pid>.json`,
+	/// names `id`. `redirect` goes after the waiter's command. Its result arrives when it ends.
+	#[cfg(target_os = "linux")]
+	fn waiter(&self, id: &str, event: &str, redirect: &str) -> Receiver<Out> {
+		self.waiter_from(id, event, redirect, "cli")
+	}
+
+	/// [`Node::waiter`] under a Claude Code started as `entrypoint` (`cli`: the terminal UI; `sdk-cli`: `claude -p`).
+	#[cfg(target_os = "linux")]
+	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str) -> Receiver<Out> {
+		let claude = self.path("claude");
+		if !claude.exists() {
+			std::fs::copy("/bin/sh", &claude).unwrap();
+			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
+		}
+		let record = format!(
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
+			id = q(id),
+			entrypoint = q(entrypoint),
+		);
+		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
+		let record = if event == "SessionStart" {
+			format!("(sleep 0.5; {record}) &")
+		} else {
+			format!("{record};")
+		};
+		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
+		let script = format!(
+			"{record} {BIN} waiter claude {event} {redirect}; c=$?; exit $c",
+			BIN = q(BIN),
+			event = q(event),
+		);
+		let input = json!({"session_id": id, "cwd": self.home, "hook_event_name": event}).to_string();
+		let cmd = self.program(&claude, &["-c", &script], false);
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
+		rx
+	}
+
+	/// Whether the daemon lists session `id` here.
+	#[cfg(target_os = "linux")]
+	fn has_session(&self, id: &str) -> bool {
+		self.json(&["sessions"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|s| s["id"] == id)
 	}
 
 	fn inbox(&self, session: &str) -> Vec<Value> {
@@ -322,6 +377,8 @@ impl Mesh {
 		c.jobs.probe_tools.clear();
 		c.stash.min_free_gb = 0;
 		c.presence.source = "none".into();
+		// A busy test machine must not add the pressure hint to the hook output these tests compare.
+		c.hints.pressure = false;
 		match n.name {
 			"a" => c.policy.introduced_allow = vec![Permission::Message, Permission::Jobs],
 			"c" => c.policy.introduced_allow = vec![Permission::Message, Permission::Store],
@@ -1600,4 +1657,338 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 		let me = &v.as_array().unwrap().iter().find(|n| n["info"]["name"] == "a").unwrap()["info"]["slots"];
 		me["auto"] == true && me["max"] == 8
 	});
+}
+
+/// Native wake (DESIGN.md, Agents, Wake) with a stand-in for Claude Code: only a's own peer wakes the session,
+/// one waiter per session, the limit holds a wake and says so, and a waiter that dies after the daemon answered it
+/// loses nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.wake.min_gap_s = 5;
+		}
+	});
+	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
+	let target = format!("claude:{SID}@a");
+	let session = format!("claude:{SID}");
+	let send = |from: &Node, text: &str| from.ok(&["send", &target, text]).stdout.trim().to_string();
+
+	// Under a headless Claude Code (`claude -p`), which would wait for it, the waiter ends at once.
+	let t = Instant::now();
+	let o = a.waiter_from(SID, "Stop", "", "sdk-cli").recv_timeout(WAIT).unwrap();
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+	assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+	assert!(!a.has_session(SID));
+
+	// A waiter registers the session; a second one replaces it, and the first ends without a word. The second is a
+	// start waiter whose session record appears only after it started.
+	let first = a.waiter(SID, "Stop", "");
+	until("the waiter to register the session", || a.has_session(SID));
+	let second = a.waiter(SID, "SessionStart", "");
+	let o = first.recv_timeout(WAIT).expect("the replaced waiter to end");
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+
+	// d is only introduced to a: its message waits for the next hook event and wakes nothing.
+	let from_d = send(d, "from d");
+	until("d's message to arrive", || by_id(&a.inbox(&session), &from_d).is_some());
+	assert!(
+		second.recv_timeout(Duration::from_secs(3)).is_err(),
+		"d's message woke the session"
+	);
+
+	// b is a's own peer: its message wakes the session, wrapped, and is marked read once shown.
+	let from_b = send(b, "from b");
+	let o = second.recv_timeout(WAIT).expect("b's message to wake the session");
+	let woke = Instant::now();
+	assert_eq!((o.code, o.stdout.as_str()), (Some(2), ""), "{}", o.stderr);
+	let e = &o.stderr;
+	assert!(
+		e.contains("from b") && e.contains("not from your user") && e.contains(&from_b),
+		"{e}"
+	);
+	assert!(!e.contains("from d") && !e.contains("wake limit"), "{e}");
+	let left = a.inbox(&session);
+	assert!(
+		by_id(&left, &from_b).is_none() && by_id(&left, &from_d).is_some(),
+		"{left:?}"
+	);
+
+	// The next wake within `min_gap_s` waits, and the woken text says why, once.
+	let third = a.waiter(SID, "Stop", "");
+	send(b, "again from b");
+	let o = third.recv_timeout(WAIT).expect("the held wake");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(woke.elapsed() >= Duration::from_secs(4), "{:?}", woke.elapsed());
+	assert!(
+		o.stderr
+			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s"),
+		"{}",
+		o.stderr
+	);
+
+	// A waiter that dies after the daemon answered it (here its print fails) leaves the message unread: no wake
+	// repeats it, and the next hook event shows it, once.
+	let fourth = a.waiter(SID, "Stop", "2>/dev/full");
+	let lost = send(b, "not lost");
+	let o = fourth.recv_timeout(WAIT).expect("the failing waiter to end");
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""));
+	assert!(
+		by_id(&a.inbox(&session), &lost).is_some(),
+		"the message was marked read unseen"
+	);
+	// Longer than `min_gap_s`, so the limit cannot be what holds it.
+	let fifth = a.waiter(SID, "Stop", "");
+	assert!(
+		fifth.recv_timeout(Duration::from_secs(7)).is_err(),
+		"the same message woke the session twice"
+	);
+	// After `/clear` the agent process names another session: the old session's waiter ends, silently.
+	for e in std::fs::read_dir(a.path(".claude/sessions")).unwrap() {
+		std::fs::write(e.unwrap().path(), r#"{"sessionId":"after-clear"}"#).unwrap();
+	}
+	let o = fifth.recv_timeout(WAIT).expect("the old session's waiter to end");
+	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
+	let shown = a.hook(SID).stdout;
+	assert!(shown.contains("not lost") && shown.contains("from d"), "{shown}");
+	assert!(!a.hook(SID).stdout.contains("not lost"), "shown twice");
+}
+
+/// A member of a's group is no wake sender unless `[wake] from_groups` says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_group_members_message_does_not_wake() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.listen.tcp = vec!["127.0.0.1:0".into()];
+		}
+	});
+	let (a, b) = (m.node("a"), m.node("b"));
+	let at = a.json(&["status"])["listen"][0].as_str().unwrap().to_string();
+	let e = Node {
+		name: "e",
+		home: m._root.path().join("e"),
+	};
+	std::fs::create_dir(&e.home).unwrap();
+	let _stop = Stopping(vec![&e]);
+	let mut inviting = Bg(a
+		.command(&["invite", "--group", "hack", "--ttl", "2m"], false)
+		.spawn()
+		.unwrap());
+	let mut line = String::new();
+	BufReader::new(inviting.0.stdout.take().unwrap())
+		.read_line(&mut line)
+		.unwrap();
+	let joined = finish(
+		e.command(&["join", line.trim(), "--at", &at, "--name", "e"], true),
+		"",
+		WAIT,
+	);
+	assert_eq!(joined.code, Some(0), "{}{}", joined.stdout, joined.stderr);
+	until("a to see e", || a.online().contains(&"e".to_string()));
+
+	let target = format!("claude:{SID}@a");
+	let waiter = a.waiter(SID, "Stop", "");
+	until("the waiter to register the session", || a.has_session(SID));
+	let from_e = e.ok(&["send", &target, "from", "e"]).stdout.trim().to_string();
+	until("e's message to arrive", || {
+		by_id(&a.inbox(&format!("claude:{SID}")), &from_e).is_some()
+	});
+	assert!(
+		waiter.recv_timeout(Duration::from_secs(3)).is_err(),
+		"a group member woke the session"
+	);
+	b.ok(&["send", &target, "from", "b"]);
+	let o = waiter.recv_timeout(WAIT).expect("b's message to wake the session");
+	assert!(
+		o.code == Some(2) && o.stderr.contains("from b") && !o.stderr.contains("from e"),
+		"{}",
+		o.stderr
+	);
+}
+
+/// Keys wake (DESIGN.md, Agents, Wake) with a stand-in for Codex in a private tmux server: after its stop hook, a
+/// peer's message makes a type the fixed line into the pane and submit it. Skipped without tmux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
+	if Command::new("tmux").arg("-V").output().is_err() {
+		eprintln!("skipped: tmux is not installed");
+		return;
+	}
+	let m = Mesh::new(|n, c| {
+		if n.name == "a" {
+			c.wake.keys = vec!["codex".into()];
+		}
+	});
+	let (a, b) = (m.node("a"), m.node("b"));
+	// A copy of `sh` named `codex`: it shows Codex's empty prompt, runs its stop hook, and waits for a line.
+	let codex = a.path("codex");
+	std::fs::copy("/bin/sh", &codex).unwrap();
+	let got = a.path("got");
+	let input = json!({"session_id": SID, "cwd": a.home, "hook_event_name": "Stop"}).to_string();
+	let script = format!(
+		"printf '› \\n\\n  ? for shortcuts\\n'; printf %s {input} | {bin} hook codex Stop >/dev/null 2>&1; read l; \
+		 printf %s \"$l\" > {got}; sleep 60",
+		input = q(&input),
+		bin = q(BIN),
+		got = q(&got.display().to_string()),
+	);
+	let socket = a.path("tmux.sock").display().to_string();
+	let tmux = |args: &[&str]| {
+		let mut all = vec!["-S", socket.as_str(), "-f", "/dev/null"];
+		all.extend(args);
+		finish(a.program(Path::new("tmux"), &all, false), "", WAIT)
+	};
+	let codex = codex.display().to_string();
+	let o = tmux(&["new-session", "-d", "-x", "100", "-y", "20", &codex, "-c", &script]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	until("the stop hook to register the session", || a.has_session(SID));
+	b.ok(&["send", &format!("codex:{SID}@a"), "wake", "up"]);
+	until("the line to be typed and submitted", || {
+		std::fs::read_to_string(&got).is_ok_and(|s| !s.is_empty())
+	});
+	assert_eq!(std::fs::read_to_string(&got).unwrap(), sc_agents::keys::KEYS_LINE);
+	tmux(&["kill-server"]);
+}
+
+/// The pressure hint (DESIGN.md, Agents, Pressure hint): a busy node whose peer is idle tells a hook, once per
+/// session and subagent, `status` and MCP `mesh_status` say it too, and `[hints] pressure = false` silences it. The
+/// load comes from test files (only a debug build reads them); the admission mode is the default.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_busy_node_tells_its_sessions_where_to_run() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let (a, b) = (
+		Node {
+			name: "a",
+			home: root.path().join("a"),
+		},
+		Node {
+			name: "b",
+			home: root.path().join("b"),
+		},
+	);
+	let mut keys = BTreeMap::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.mesh.gossip_s = 1;
+		c.save(&p).unwrap();
+		let line = n.ok(&["join-line"]).stdout;
+		keys.insert(n.name, line.split_whitespace().nth(4).unwrap().to_string());
+	}
+	let peer_b = [
+		"peer",
+		"add",
+		"b",
+		&keys["b"],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link_command(&b),
+	];
+	a.ok(&peer_b);
+	b.ok(&["peer", "add", "a", &keys["a"], "--allow", "message,jobs"]);
+	let _stops = (Stops(&a), Stops(&b));
+	for (n, load) in [(&b, "cpus=4 busy=0 load1=0"), (&a, "cpus=4 busy=4 load1=8")] {
+		let file = n.path("load");
+		std::fs::write(&file, format!("{load} mem_total_mb=64000 mem_avail_mb=60000")).unwrap();
+		let mut d = n.command(&["daemon", "--detach"], false);
+		d.env(sc_caps::TEST_LOAD_ENV, &file);
+		let o = finish(d, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	}
+	until("a to see itself busy and b idle", || {
+		a.json(&["status"])["hint"]
+			.as_str()
+			.is_some_and(|h| h.contains("b has 4 free CPUs"))
+	});
+	let hint = a.json(&["status"])["hint"].as_str().unwrap().to_string();
+	// The real disk may be short too, which adds its own words.
+	assert!(
+		hint.starts_with(&format!("{} busy (load 8 on 4 CPUs)", sc_agents::PRESSURE))
+			&& hint.contains("b has 4 free CPUs")
+			&& hint.contains("run builds and tests there with \"shared-compute run --no-return -- CMD\""),
+		"{hint}"
+	);
+	assert!(a.ok(&["status"]).stdout.contains(&hint));
+
+	let hook = |event: &str, input: Value| {
+		let o = finish(a.command(&["hook", "claude", event], false), &input.to_string(), WAIT);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		o.stdout
+	};
+	let shown = |out: &str| -> String {
+		let v: Value = serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+		v["hookSpecificOutput"]["additionalContext"]
+			.as_str()
+			.unwrap()
+			.to_string()
+	};
+	let main = json!({"session_id": "h1", "cwd": a.home});
+	assert_eq!(shown(&hook("UserPromptSubmit", main.clone())), hint);
+	assert_eq!(
+		hook("PostToolUse", main.clone()),
+		"",
+		"the same session within 15 minutes"
+	);
+	let sub = json!({"session_id": "h1", "cwd": a.home, "agent_id": "sub-1", "agent_type": "Explore"});
+	assert_eq!(
+		shown(&hook("PostToolUse", sub.clone())),
+		hint,
+		"a subagent sees it once too"
+	);
+	assert_eq!(hook("PostToolUse", sub), "");
+	assert_eq!(
+		hook("Stop", json!({"session_id": "h2", "cwd": a.home})),
+		"",
+		"an event that shows no text"
+	);
+
+	// MCP: `mesh_status` carries the line as a field.
+	let rpc = [
+		json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+		json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mesh_status", "arguments": {}}}),
+	]
+	.map(|v| v.to_string() + "\n")
+	.concat();
+	let o = finish(a.command(&["mcp"], false), &rpc, WAIT);
+	let reply: Value = o
+		.stdout
+		.lines()
+		.map(|l| serde_json::from_str::<Value>(l).unwrap())
+		.find(|v| v["id"] == 2)
+		.unwrap();
+	let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(status["hint"], hint.as_str());
+
+	// Calm CPUs but under a tenth of the memory available: the line says that instead.
+	std::fs::write(
+		a.path("load"),
+		"cpus=4 busy=0 load1=0 mem_total_mb=64000 mem_avail_mb=4000",
+	)
+	.unwrap();
+	until("a to see itself short of memory", || {
+		a.json(&["status"])["hint"].as_str().is_some_and(|h| {
+			h.contains("low on memory (3.9 of 62.5 GB available)")
+				&& h.contains("b has 58.6 GB of memory available")
+				&& !h.contains("busy")
+		})
+	});
+
+	// Off: nothing in the hook or in `status` (a `peer add` makes the daemon re-read the config).
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.hints.pressure = false;
+	c.save(&p).unwrap();
+	a.ok(&peer_b);
+	until("the hint to go", || a.json(&["status"]).get("hint").is_none());
+	assert_eq!(hook("UserPromptSubmit", json!({"session_id": "h3", "cwd": a.home})), "");
 }

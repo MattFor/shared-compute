@@ -56,6 +56,8 @@ pub(crate) struct Node {
 	pub caps: Mutex<Vec<Capability>>,
 	pub desktop: Mutex<BTreeMap<String, String>>,
 	pub sessions: Mutex<Sessions>,
+	/// What each local session's hooks last said, its waiter and its wakes.
+	pub wake: Mutex<crate::wake::Wake>,
 	/// Local time of the latest prompt typed at each node (this one, or one an ssh session came from).
 	pub touches: Mutex<HashMap<String, u64>>,
 	pub traffic: Mutex<VecDeque<TrafficEvent>>,
@@ -273,10 +275,12 @@ impl Node {
 	}
 
 	fn set_found(&self, found: Vec<SessionInfo>) {
+		// A session whose waiter still waits is alive without hook events.
+		let waited = lock(&self.wake).waited();
 		let mut s = lock(&self.sessions);
 		s.found = found;
 		s.registered
-			.retain(|_, (x, at)| at.elapsed() < SESSION_KEEP && x.pid.is_none_or(pid_alive));
+			.retain(|k, (x, at)| (at.elapsed() < SESSION_KEEP || waited.contains(k)) && x.pid.is_none_or(pid_alive));
 	}
 
 	/// A hook or `whoami` announced a session.
@@ -334,6 +338,7 @@ impl Node {
 			paths,
 			path_env: self.path_env.clone(),
 			listen: self.listening().iter().map(ToString::to_string).collect(),
+			hint: crate::hint::line(self),
 		}
 	}
 
@@ -404,8 +409,9 @@ impl Node {
 		}
 	}
 
-	/// Admission by measured room (`jobs.admit = "load"`): read this machine every few seconds and give the executor
-	/// the reading, with whether a person is using it now (its own presence, by the test notices use).
+	/// Admission by measured room (`jobs.admit = "load"`) and the pressure hint: read this machine every few seconds
+	/// and give the executor the reading, with whether a person is using it now (its own presence, by the test
+	/// notices use).
 	pub async fn meter_loop(self: Arc<Self>) {
 		let mut meter = sc_caps::Meter::new();
 		loop {

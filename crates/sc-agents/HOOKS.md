@@ -5,8 +5,8 @@ hook receives and prints, and whether the printed text reaches the model. `share
 reads the input, and `hook_output` prints the output.
 
 "How verified" names what was read. Claude Code was checked end to end. For the other five, the formats come
-from the installed build's own schema, source or documentation, and none was run with a hook. Versions are the
-ones examined. Recheck an agent after a major update.
+from the installed build's own schema, source or documentation. Codex, Copilot and Antigravity hooks were later
+seen running live (see Wake). Versions are the ones examined. Recheck an agent after a major update.
 
 ## Summary
 
@@ -32,6 +32,56 @@ Not registered by `hook_events`, offered separately by `integrate`:
 | vibe        | `pre_agent`                                               | `post_agent`                  | no (empty stdout is a no-op)                       |
 | antigravity | none (`PreInvocation` also fires after every tool result) | `Stop`                        | yes, every event: print `{}`                       |
 
+## Wake
+
+How each adapter wakes an idle session (DESIGN.md, Agents, Wake). `wake_events` are the events whose background
+hook runs `shared-compute waiter`; `prompt_marker` is the text that shows an empty prompt with no dialog open,
+looked for in the last two non-empty lines of the pane.
+
+| agent              | method        | `wake_events` / `prompt_marker` | how verified                                                                                                                                                                        |
+|--------------------|---------------|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with `shared-compute waiter` against a scratch daemon (see below)                   |
+| Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured by the orchestrator: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted |
+| Copilot 1.0.124    | `keys`        | none / `/ commands`             | measured by the orchestrator, the same way as Codex                                                                                                                                 |
+| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by the orchestrator, the same way as Codex                                                                                                                                 |
+| Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                                  |
+| Cursor             | `notice` only | none / none                     | submission measured, turn not measured: the account was out of usage, and no positive marker exists                                                                                 |
+
+- **The waiter's lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s, silently).
+  Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
+  sleep ended the hook at about 610 s with no wake. Measured by the wake agent on 2.1.346: a `Stop` hook with
+  `"timeout": 4000` and a 3720 s sleep started at 16:01:13.94 UTC and woke the session at 17:03:13.96, 62 minutes
+  later. `integrate` registers the waiter with `timeout` 3900 and the waiter asks the daemon for at most 3600 s.
+- **Measured live by the wake agent** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
+  kept with the work notes). A message from the peer node woke an idle session 80 ms after `send`, with the text
+  wrapped as from a hook. The `Stop` waiter started after a woken turn woke it again 72 s later. A second message
+  30 s after a wake was held, then woke the session exactly 60 s after the first, its text opening with the
+  wake-limit line. `/clear` gives the same process a new session id in `sessions/<pid>.json` and starts a new
+  `SessionStart` waiter; the old session's waiter lives on, so the daemon ends it when the record names another
+  session. With that, the old waiter was gone 11 s after `/clear` and a message woke the new session. The daemon
+  reads the record under its own home folder, so it must run as the same user with the same `HOME` (or
+  `CLAUDE_CONFIG_DIR`). `/exit` ended both waiters at once.
+- **Headless Claude Code waits for its background hooks** (measured, 2.1.346). `claude -p` with the waiter hooks
+  did not start its turn until the `SessionStart` waiter ended, and did not exit until the `Stop` waiter ended.
+  Its session record has `"entrypoint": "sdk-cli"` (`cli` for the terminal UI), so the waiter ends at once there:
+  with that check, the same run took 2 to 5 s. At start the record may not yet name the session when the
+  `SessionStart` hooks run (measured: a check at once failed), so a start waiter reads it again for up to its 2 s
+  start delay. With that, three fresh starts kept their start waiter, and a message woke the session 56 ms after
+  `send`.
+- **The waiter needs a real Claude Code above it.** On this machine `cursor-agent` and `agent` start "Grok Build
+  2.0.15", which ran Claude Code's hooks from Claude's settings file and registered as a `claude` session with no
+  pid (measured by the orchestrator). An agent that runs Claude's hooks without knowing `asyncRewake` would wait
+  for the waiter at every stop. So the waiter ends at once, silently, unless the nearest `claude` process above it
+  has a session record (`~/.claude/sessions/<pid>.json`) naming the hook's `session_id` with `entrypoint` `cli`,
+  and no `-p` argument. The Cursor adapter
+  above was examined against cursor-agent 2026.11 and is unverified against this build.
+- **Keys agents need their stop hook.** The daemon learns that a Codex, Copilot or Antigravity session is idle
+  only from its stop event (`Stop`, `agentStop`, `Stop`). `integrate` registers it with the other hooks, and
+  `doctor` says when it is missing. Codex passes `TMUX` and `TMUX_PANE` to its hooks only as an inference (the
+  Codex process has them); when a hook lacks them, the pane comes from the agent process's own environment.
+- **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
+  saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
+
 ## Claude Code (`claude`)
 
 - Examined: 2.1.x.
@@ -40,7 +90,10 @@ Not registered by `hook_events`, offered separately by `integrate`:
   `startedAt` (ms).
 - Hook config: `~/.claude/settings.json`, `"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command":
   "..."}]}]}`. Tool events take a `matcher`.
-- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event.
+- Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event. A hook that fires
+  inside a subagent also gets `agent_id` and `agent_type`, with the parent's `session_id` (the 2.1.346 binary's
+  schema text). Measured by the wake agent on 2.1.346: two subagents each got the pressure hint from their first
+  `PostToolUse`, in their own transcript, after the main thread had it from `SessionStart`.
 - Output: `hookSpecificOutput.additionalContext` reaches the model on `SessionStart`, `UserPromptSubmit` and
   `PostToolUse`.
 - How verified: checked end to end on a live install.
@@ -58,7 +111,8 @@ Not registered by `hook_events`, offered separately by `integrate`:
 - Events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact`,
   `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, `SessionEnd`.
 - Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, `model`, `permission_mode`, plus `source`
-  (`SessionStart`) or `prompt` and `turn_id` (`UserPromptSubmit`).
+  (`SessionStart`) or `prompt` and `turn_id` (`UserPromptSubmit`). The 0.177.1 schemas also have `agent_id` and
+  `agent_type` (read in `post-tool-use.command.input`; not seen live).
 - Output: `hookSpecificOutput` with `hookEventName` and `additionalContext` on `SessionStart`,
   `UserPromptSubmit` and `PostToolUse` (also `PreToolUse` and `SubagentStart`). The schemas have
   `additionalProperties: false`, so print nothing else inside `hookSpecificOutput`.
@@ -82,7 +136,8 @@ Not registered by `hook_events`, offered separately by `integrate`:
   `postToolUseFailure`, `agentStop`, `subagentStart`, `permissionRequest`, `notification`, ... Claude Code's
   PascalCase names also work, but those hooks get Claude Code's snake_case field names.
 - Input (camelCase events): `sessionId`, `timestamp`, `cwd`, plus fields for each event (`prompt`, `toolName`,
-  `toolArgs`).
+  `toolArgs`). The 1.0.125 SDK's `BaseHookInput` adds `agentId` for a subagent, and child tool hooks carry the
+  child's own `sessionId` (read in `types.d.ts`; whether command hooks get the same fields is not seen live).
 - Output: a top-level `additionalContext`, injected on `sessionStart`, `userPromptSubmitted`, `postToolUse` and
   `preToolUse`.
 - How verified: `copilot help hooks`, the SDK's `types.d.ts` (`SessionStartHookOutput`,

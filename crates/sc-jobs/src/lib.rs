@@ -25,7 +25,7 @@ mod tests;
 pub use admit::Reading;
 pub use executor::{Executor, SUBMIT_MAX_AGE_MS};
 pub use origin::{InUse, KeptRules, Origin, WAKE_WAIT};
-pub use place::{best_runner, place, place_with};
+pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 
 /// Outgoing job frames: `(destination node, frame)`.

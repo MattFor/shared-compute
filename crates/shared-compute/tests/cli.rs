@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
 use base64::Engine;
-use sc_proto::api::{ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, TrafficEvent};
+use sc_proto::api::{Activity, ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, TrafficEvent};
 use sc_proto::{ChatTarget, MsgId, Presence, SessionAddr, Stream};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -573,7 +573,8 @@ fn hook_delivers_messages_and_never_fails() {
 	);
 	let seen = f.seen();
 	assert!(
-		matches!(&seen[0], ApiRequest::Register { session } if session.id == "sess-1" && session.hooks),
+		matches!(&seen[0], ApiRequest::Register { session, activity: Some(Activity::Working), .. }
+			if session.id == "sess-1" && session.hooks),
 		"{seen:?}"
 	);
 	assert!(
@@ -628,6 +629,48 @@ fn hook_gives_up_within_its_budget() {
 	assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
 	// A global flag in front still takes the hook path, not clap's.
 	let o = sc(f.path(), &["--json", "hook", "nobody", "x"], "", &[]);
+	assert_eq!((o.status.code(), o.stdout.len(), o.stderr.len()), (Some(0), 0, 0));
+}
+
+#[test]
+fn a_waiter_not_under_its_own_claude_code_ends_at_once() {
+	// A daemon that would wake anything: the waiter must not even ask it, since no Claude Code process with this
+	// session runs it (in CI none at all; under an agent, one with another session).
+	let f = fake("", |_| {
+		vec![ApiResponse::Woken {
+			messages: vec![],
+			note: None,
+		}]
+	});
+	// With no Claude Code above, both end at once. Under one with another session, a start waiter reads that
+	// session's record for its 2 s start delay (Claude Code may still be writing the record of its own).
+	for (event, within) in [("Stop", 1500), ("SessionStart", 3000)] {
+		let t = std::time::Instant::now();
+		let o = sc(
+			f.path(),
+			&["waiter", "claude", event],
+			r#"{"session_id":"s4","cwd":"/w","hook_event_name":"Stop"}"#,
+			&[],
+		);
+		assert_eq!(
+			(o.status.code(), o.stdout.len(), o.stderr.len()),
+			(Some(0), 0, 0),
+			"{event}"
+		);
+		assert!(
+			t.elapsed() < std::time::Duration::from_millis(within),
+			"{event}: {:?}",
+			t.elapsed()
+		);
+	}
+	assert!(f.seen().is_empty(), "{:?}", f.seen());
+	// No waiter for an agent without native wake, or an event it does not wait on.
+	let o = sc(
+		f.path(),
+		&["waiter", "codex", "Stop"],
+		r#"{"session_id":"s4","cwd":"/w"}"#,
+		&[],
+	);
 	assert_eq!((o.status.code(), o.stdout.len(), o.stderr.len()), (Some(0), 0, 0));
 }
 

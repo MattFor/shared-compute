@@ -249,7 +249,10 @@ async fn three_nodes_end_to_end() {
 	// Chat a -> c across b, with an attachment; receipts come back to a's traffic log.
 	assert!(matches!(
 		c.ask(ApiRequest::Register {
-			session: session("c", "s-0001")
+			session: session("c", "s-0001"),
+			activity: None,
+			pane: None,
+			hint: None,
 		})
 		.await,
 		ApiResponse::Ok
@@ -726,6 +729,9 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let (ta, tc, tb) = (a.start().await, c.start().await, b.start().await);
 	a.ask(ApiRequest::Register {
 		session: session("a", "s-a"),
+		activity: None,
+		pane: None,
+		hint: None,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1603,6 +1609,9 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		let r = h
 			.ask(ApiRequest::Register {
 				session: session(h.name, "s-1"),
+				activity: None,
+				pane: None,
+				hint: None,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");
@@ -1913,4 +1922,44 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 	dm.shutdown().await;
 	assert!(matches!(a.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));
 	tokio::time::timeout(WAIT, ta).await.unwrap().unwrap().unwrap();
+}
+
+/// Of a hook and a wake waiter reading the same message, only the one that marks it read shows it (DESIGN.md, Agents,
+/// Wake): `Ack` answers what it marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_read_by_a_hook_is_not_acked_again_by_a_waiter() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let _t = a.start().await;
+	a.ask(ApiRequest::Send {
+		target: ChatTarget::parse("tester:s-1@a", &["tester"]),
+		text: "once".into(),
+		from_session: None,
+		reply_to: None,
+		attachments: vec![],
+		group: None,
+	})
+	.await;
+	let peek = |ack| ApiRequest::Inbox {
+		session: Some(addr("a", "s-1")),
+		ack,
+		wait_s: Some(10),
+	};
+	let ApiResponse::Messages { messages } = a.ask(peek(false)).await else {
+		panic!()
+	};
+	let ids: Vec<_> = messages.iter().map(|m| m.id).collect();
+	assert_eq!(ids.len(), 1);
+	// The hook shows it first.
+	let ApiResponse::Messages { messages } = a.ask(peek(true)).await else {
+		panic!()
+	};
+	assert_eq!(messages.len(), 1);
+	// The waiter, which peeked before, marks nothing, so it does not wake the session with it.
+	let ack = ApiRequest::Ack {
+		session: addr("a", "s-1"),
+		ids,
+	};
+	assert!(matches!(a.ask(ack).await, ApiResponse::Messages { messages } if messages.is_empty()));
+	let _ = a.ask(ApiRequest::Shutdown).await;
 }

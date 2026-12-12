@@ -3,7 +3,7 @@
 use crate::admit::reserve;
 use sc_config::{CapabilityConfig, Config};
 use sc_proto::api::{Candidate, NodeStatus, RunRequest};
-use sc_proto::{CapState, Capability, PathInfo, Requirement};
+use sc_proto::{CapState, Capability, Load, PathInfo, Requirement};
 
 /// Most CPUs placement credits a node with, whatever it reports.
 const MAX_CPUS: u32 = 256;
@@ -11,6 +11,15 @@ const MAX_CPUS: u32 = 256;
 const WEIGHT: (f64, f64) = (0.1, 4.0);
 /// Points a node a person is using loses, so an idle machine wins a tie.
 const IN_USE: f64 = 2.0;
+
+/// Whether a node with load `l` is short of memory (under a tenth available) and of disk (under 5 GB free): each
+/// costs it placement points, and the pressure hint names them.
+pub fn shortage(l: &Load) -> (bool, bool) {
+	(
+		l.mem_total_mb > 0 && l.mem_avail_mb.saturating_mul(10) < l.mem_total_mb,
+		l.disk_free_mb < 5 * 1024,
+	)
+}
 
 /// Rank nodes for a job (DESIGN.md, Placement). Includes excluded nodes with `eligible = false` and the reason in
 /// `notes`, so `where` can explain itself. `self_name` is this node; it competes without transfer cost.
@@ -238,8 +247,8 @@ fn score(
 			c.notes.push(format!("metered, {:.0} MB to move -20", up + back));
 		}
 	}
-	let low_mem = l.mem_total_mb > 0 && l.mem_avail_mb * 10 < l.mem_total_mb;
-	if low_mem || l.disk_free_mb < 5 * 1024 {
+	let (low_mem, low_disk) = shortage(l);
+	if low_mem || low_disk {
 		score -= 10.0;
 		c.notes.push(
 			if low_mem {

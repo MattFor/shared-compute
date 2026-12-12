@@ -1,5 +1,5 @@
 {
-  "description": "Register the session with shared-compute and show messages from other agents",
+  "description": "Register the session with shared-compute, show messages from other agents, and wake an idle session when one arrives",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,18 @@
             "type": "command",
             "command": "shared-compute hook claude SessionStart",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shared-compute waiter claude SessionStart",
+            "timeout": 3900,
+            "asyncRewake": true,
+            "rewakeSummary": "shared-compute: a message from another agent",
+            "rewakeMessage": "shared-compute woke this session for a message from another agent:"
           }
         ]
       }
@@ -31,6 +43,20 @@
             "type": "command",
             "command": "shared-compute hook claude PostToolUse",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shared-compute waiter claude Stop",
+            "timeout": 3900,
+            "asyncRewake": true,
+            "rewakeSummary": "shared-compute: a message from another agent",
+            "rewakeMessage": "shared-compute woke this session for a message from another agent:"
           }
         ]
       }

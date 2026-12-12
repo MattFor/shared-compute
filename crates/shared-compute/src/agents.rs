@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use edit::{Doc, Format, Json};
 use sc_agents::AgentAdapter;
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse};
+use sc_proto::api::{Activity, ApiRequest, ApiResponse};
 use sc_proto::{Notice, SessionAddr};
 use serde_json::Value;
 use std::ffi::OsString;
@@ -67,16 +67,27 @@ pub fn hook(agent: &str, event: &str) -> ! {
 async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<String> {
 	let mut session = a.hook_session(event, input)?;
 	session.hooks = true;
+	session.pid = sc_agents::agent_pid(a);
 	let paths = Paths::resolve().ok()?;
 	let cfg = Config::load(&paths).ok();
 	let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
 		.await
 		.ok()?;
-	c.request(&ApiRequest::Register {
-		session: session.clone(),
-	})
-	.await
-	.ok()?;
+	// Only events that can carry text ask for the pressure hint (and so use its slot).
+	let shows = has(a.hook_events(), event);
+	let hint = match c
+		.request(&ApiRequest::Register {
+			session: session.clone(),
+			activity: a.activity(event),
+			pane: sc_agents::tmux_pane(session.pid),
+			hint: shows.then(|| sc_agents::subagent(input).unwrap_or_default()),
+		})
+		.await
+		.ok()?
+	{
+		ApiResponse::Hint { line } => Some(line),
+		_ => None,
+	};
 	if has(a.prompt_events(), event) {
 		let client_ip = ["SSH_CONNECTION", "SSH_CLIENT"]
 			.iter()
@@ -94,16 +105,20 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 	};
 	let mut shown = None;
 	// Only events that can carry text fetch (and so acknowledge) messages; others would lose them.
-	if has(a.hook_events(), event) {
+	if shows {
 		let req = ApiRequest::Inbox {
 			session: Some(addr.clone()),
 			ack: true,
 			wait_s: None,
 		};
-		if let Ok(ApiResponse::Messages { messages }) = c.request(&req).await
-			&& !messages.is_empty()
-		{
-			shown = a.hook_output(event, &messages);
+		let messages = match c.request(&req).await {
+			Ok(ApiResponse::Messages { messages }) if !messages.is_empty() => Some(sc_agents::messages_text(&messages)),
+			_ => None,
+		};
+		// The hint first: this node's own line, never inside a message's wrapper.
+		let text: Vec<String> = hint.into_iter().chain(messages).collect();
+		if !text.is_empty() {
+			shown = a.context_output(event, &text.join("\n\n"));
 		}
 	}
 	if has(a.stop_events(), event) && cfg.as_ref().is_some_and(|c| c.notify.on_agent_finish) {
@@ -128,6 +143,96 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			.await;
 	}
 	shown
+}
+
+/// Longest wait a waiter asks for. Its hook's `timeout` ([`WAITER_TIMEOUT_S`]) is longer, so it ends by itself first.
+const WAITER_WAIT_S: u64 = 3600;
+/// The `timeout` a waiter's hook is registered with (Claude Code ends the hook then, silently).
+const WAITER_TIMEOUT_S: u64 = 3900;
+
+/// `shared-compute waiter AGENT EVENT`: a native wake waiter (DESIGN.md, Agents, Wake), run by the agent's background
+/// hook. Exits 2 with the wrapped messages on stderr when the daemon wakes the session; else exits 0, printing nothing.
+pub fn waiter(agent: &str, event: &str) -> ! {
+	std::panic::set_hook(Box::new(|_| {}));
+	let woken = std::panic::catch_unwind(|| waiter_run(agent, event)).ok().flatten();
+	std::process::exit(if woken.is_some() { 2 } else { 0 });
+}
+
+fn waiter_run(agent: &str, event: &str) -> Option<()> {
+	let a = sc_agents::adapter(agent).filter(|a| has(a.wake_events(), event))?;
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let mut buf = Vec::new();
+		let _ = std::io::stdin().take(8 << 20).read_to_end(&mut buf);
+		let _ = tx.send(buf);
+	});
+	let json: Value = serde_json::from_slice(&rx.recv_timeout(HOOK_BUDGET / 2).ok()?).ok()?;
+	if json.get("cursor_version").is_some() {
+		return None;
+	}
+	let activity = a.activity(event).filter(|x| *x != Activity::Working)?;
+	// Compaction may run mid-turn: no wake from it.
+	if activity == Activity::Started && json.get("source").and_then(Value::as_str) == Some("compact") {
+		return None;
+	}
+	let mut session = a.hook_session(event, &json)?;
+	// Another agent may run these hooks without running them in the background: then every stop would wait here. So
+	// only a real process of this agent, whose own session record names this session, is waited for.
+	let pid = sc_agents::agent_pid(a.as_ref())?;
+	// A headless Claude Code would wait for the waiter before its turn and before it exits.
+	(a.name() == "claude" && !sc_agents::claude_headless(pid)).then_some(())?;
+	let home = sc_config::home_dir().ok()?;
+	// At start Claude Code may still be writing its session record (measured), so a start waiter reads it for up
+	// to 2 s, the time the start hook needs to mark read what it showed first.
+	let start = Instant::now();
+	let delay = Duration::from_secs(if activity == Activity::Started { 2 } else { 0 });
+	while !sc_agents::claude_interactive(pid, &home, &session.id) {
+		(start.elapsed() < delay).then_some(())?;
+		std::thread::sleep(Duration::from_millis(100));
+	}
+	std::thread::sleep(delay.saturating_sub(start.elapsed()));
+	(session.pid, session.hooks) = (Some(pid), true);
+	let rt = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.ok()?;
+	rt.block_on(async {
+		let paths = Paths::resolve().ok()?;
+		let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
+			.await
+			.ok()?;
+		let req = ApiRequest::Waiter {
+			pane: sc_agents::tmux_pane(Some(pid)),
+			session: session.clone(),
+			activity,
+			wait_s: WAITER_WAIT_S,
+		};
+		let ApiResponse::Woken { messages, note } = c.request(&req).await.ok()? else {
+			return None;
+		};
+		if messages.is_empty() {
+			return None;
+		}
+		let text = sc_agents::messages_text(&messages);
+		let text = note.map_or_else(
+			|| text.clone(),
+			|n| format!("{}\n\n{text}", sc_config::text::one_line(&n, 1000)),
+		);
+		let mut err = std::io::stderr();
+		err.write_all(text.as_bytes()).ok()?;
+		err.flush().ok()?;
+		// Marked read only once printed: a waiter killed before this leaves them for the next hook event.
+		let ack = ApiRequest::Ack {
+			session: SessionAddr {
+				node: String::new(),
+				agent: session.agent,
+				id: session.id,
+			},
+			ids: messages.iter().map(|m| m.id).collect(),
+		};
+		// Exit 2 (wake) only for messages this waiter marked: a hook that showed them first keeps them its own.
+		matches!(c.request(&ack).await, Ok(ApiResponse::Messages { messages }) if !messages.is_empty()).then_some(())
+	})
 }
 
 /// The agent skill, embedded at build time from its one source, `skills/shared-compute/SKILL.md`.
@@ -254,15 +359,38 @@ fn shared_skills(home: &Path) -> PathBuf {
 	home.join(".agents/skills")
 }
 
+/// What a hook entry runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runs {
+	/// `shared-compute hook AGENT EVENT`.
+	Hook,
+	/// `shared-compute waiter AGENT EVENT`, in the background (Agents, Wake).
+	Waiter,
+}
+
+#[cfg(test)]
 fn command(agent: &str, event: &str) -> String {
-	format!("shared-compute hook {agent} {event}")
+	run_command(Runs::Hook, agent, event)
+}
+
+fn run_command(runs: Runs, agent: &str, event: &str) -> String {
+	let word = match runs {
+		Runs::Hook => "hook",
+		Runs::Waiter => "waiter",
+	};
+	format!("shared-compute {word} {agent} {event}")
 }
 
 /// Whether hook config `text` runs `command(agent, event)`, also through a quoted path such as
 /// `"\"$HOME/.local/bin/shared-compute\" hook claude SessionStart"`, and not as the start of a longer event name.
 fn registered(text: &str, agent: &str, event: &str) -> bool {
+	runs(text, Runs::Hook, agent, event)
+}
+
+/// [`registered`] for what `r` runs.
+fn runs(text: &str, r: Runs, agent: &str, event: &str) -> bool {
 	let flat = text.replace(['\\', '"'], "");
-	let cmd = command(agent, event);
+	let cmd = run_command(r, agent, event);
 	flat.match_indices(&cmd).any(|(i, _)| {
 		flat[i + cmd.len()..]
 			.chars()
@@ -272,12 +400,24 @@ fn registered(text: &str, agent: &str, event: &str) -> bool {
 }
 
 /// The one entry that registers `event` in a JSON hook file of `agent`.
-fn hook_entry(agent: &str, event: &str) -> Json {
-	let cmd = Json::from(command(agent, event));
+fn hook_entry(agent: &str, event: &str, r: Runs) -> Json {
+	let cmd = Json::from(run_command(r, agent, event));
 	match agent {
 		"claude" | "codex" => {
 			let mut hook = vec![("type".to_string(), "command".into()), ("command".to_string(), cmd)];
-			if agent == "claude" {
+			if r == Runs::Waiter {
+				// In the background; the summary and message only label the woken text (Claude Code's own fields).
+				hook.push(("timeout".into(), Json::Num(WAITER_TIMEOUT_S.into())));
+				hook.push(("asyncRewake".into(), Json::Bool(true)));
+				hook.push((
+					"rewakeSummary".into(),
+					"shared-compute: a message from another agent".into(),
+				));
+				hook.push((
+					"rewakeMessage".into(),
+					"shared-compute woke this session for a message from another agent:".into(),
+				));
+			} else if agent == "claude" {
 				hook.push(("timeout".into(), 5.into()));
 			}
 			let hooks = Json::Arr(vec![Json::Obj(hook)]);
@@ -338,17 +478,45 @@ fn toml_list<'a>(doc: &'a toml_edit::DocumentMut, key: &str) -> Vec<&'a dyn toml
 	}
 }
 
-/// Add `agent`'s entries for `events` to `doc` (one hook file), skipping those `done` says are registered; `name`
-/// names the entries where the format has names. Returns the events added; errs when the file's shape is not the
-/// one the agent documents, having changed nothing.
-fn add_hooks(
-	agent: &str,
-	doc: &mut Doc,
-	events: &[&str],
-	name: &str,
-	done: &dyn Fn(&str) -> bool,
-) -> Result<Vec<String>> {
-	let todo: Vec<&str> = events.iter().copied().filter(|e| !done(e)).collect();
+/// Hook events, what their entries run, and the name the entries carry where the format has names.
+#[derive(Clone, Copy)]
+struct HookSet<'a> {
+	events: &'a [&'a str],
+	runs: Runs,
+	name: &'a str,
+}
+
+/// `events` running `hook`, in entries named `name`.
+fn hook_set<'a>(events: &'a [&'a str], name: &'a str) -> HookSet<'a> {
+	HookSet {
+		events,
+		runs: Runs::Hook,
+		name,
+	}
+}
+
+/// What `integrate` registers for `a` by default: the hook events; the waiters of a `native` wake; and the stop
+/// events of an agent with `keys`, whose daemon must learn when a session is idle.
+fn main_sets(a: &dyn AgentAdapter) -> Vec<HookSet<'static>> {
+	let mut sets = vec![hook_set(a.hook_events(), NAME)];
+	if !a.wake_events().is_empty() {
+		sets.push(HookSet {
+			events: a.wake_events(),
+			runs: Runs::Waiter,
+			name: NAME,
+		});
+	}
+	if a.prompt_marker().is_some() {
+		sets.push(hook_set(a.stop_events(), NAME));
+	}
+	sets
+}
+
+/// Add `agent`'s entries for `set` to `doc` (one hook file), skipping those `done` says are registered. Returns
+/// what was added; errs when the file's shape is not the one the agent documents, having changed nothing.
+fn add_hooks(agent: &str, doc: &mut Doc, set: &HookSet, done: &dyn Fn(Runs, &str) -> bool) -> Result<Vec<String>> {
+	let (r, name) = (set.runs, set.name);
+	let todo: Vec<&str> = set.events.iter().copied().filter(|e| !done(r, e)).collect();
 	match doc {
 		Doc::Toml(d) => {
 			let mut copy = d.clone();
@@ -356,7 +524,7 @@ fn add_hooks(
 				let mut t = toml_edit::Table::new();
 				t["name"] = toml_edit::value(format!("{name}-{e}"));
 				t["type"] = toml_edit::value(*e);
-				t["command"] = toml_edit::value(command(agent, e));
+				t["command"] = toml_edit::value(run_command(r, agent, e));
 				t["timeout"] = toml_edit::value(5);
 				push_toml(&mut copy, "hooks", t)?;
 			}
@@ -374,12 +542,16 @@ fn add_hooks(
 				} else {
 					["hooks", e]
 				};
-				push_json(root, &path, hook_entry(agent, e))?;
+				push_json(root, &path, hook_entry(agent, e, r))?;
 			}
 			*v = copy;
 		}
 	}
-	Ok(todo.iter().map(|e| e.to_string()).collect())
+	let label = |e: &&str| match r {
+		Runs::Hook => e.to_string(),
+		Runs::Waiter => format!("{e} (wake waiter)"),
+	};
+	Ok(todo.iter().map(label).collect())
 }
 
 /// What adding the MCP server found.
@@ -497,12 +669,14 @@ fn add_mcp(agent: &str, doc: &mut Doc) -> Result<Added> {
 }
 
 /// The hook config registering `events`, in the agent's format, as a new file would hold it.
-fn hook_snippet(agent: &str, format: Format, events: &[&str], name: &str) -> String {
+fn hook_snippet(agent: &str, format: Format, sets: &[HookSet]) -> String {
 	let mut doc = Doc::empty(format);
-	match add_hooks(agent, &mut doc, events, name, &|_| false) {
-		Ok(_) => doc.render("").unwrap_or_default().trim_end().to_string(),
-		Err(_) => String::new(),
+	for set in sets {
+		if add_hooks(agent, &mut doc, set, &|_, _| false).is_err() {
+			return String::new();
+		}
 	}
+	doc.render("").unwrap_or_default().trim_end().to_string()
 }
 
 /// What registers the MCP server: the entry for its file, or the agent's command.
@@ -641,9 +815,19 @@ fn print_agent(a: &dyn AgentAdapter, f: &Files) {
 	println!(
 		"== {name}\n\nHooks ({how} {}):\n\n{}\n",
 		f.hooks.display(),
-		hook_snippet(name, f.format, a.hook_events(), NAME)
+		hook_snippet(name, f.format, &main_sets(a))
 	);
-	if !a.stop_events().is_empty() {
+	if !a.wake_events().is_empty() {
+		println!(
+			"The `waiter` entries run in the background and wake an idle session when a message arrives ([wake] native).\n"
+		);
+	}
+	if a.prompt_marker().is_some() {
+		println!(
+			"The stop hook tells shared-compute when a session is idle, for [wake] keys (off until the agent is named \
+			 there). With `notify.on_agent_finish` it also sends the finish notice.\n"
+		);
+	} else if !a.stop_events().is_empty() {
 		let how = if name == "copilot" {
 			"another new file"
 		} else {
@@ -653,7 +837,7 @@ fn print_agent(a: &dyn AgentAdapter, f: &Files) {
 			"Optional finish notice (with `notify.on_agent_finish`; skip it where another notifier already reports \
 			 finished turns; {how} {}):\n\n{}\n",
 			f.finish.display(),
-			hook_snippet(name, f.format, a.stop_events(), "shared-compute-finish")
+			hook_snippet(name, f.format, &[hook_set(a.stop_events(), "shared-compute-finish")])
 		);
 	}
 	match &f.mcp {
@@ -696,9 +880,6 @@ enum Outcome {
 	Manual,
 }
 
-/// Hook events and the name their entries carry.
-type HookSet<'a> = (&'a [&'a str], &'a str);
-
 /// Merge `a`'s entries into its files (or show the diff, `DryRun`). False when a file needs merging by hand.
 fn merge_agent(a: &dyn AgentAdapter, f: &Files, mode: Mode, finish: bool, backups: &Path) -> Result<bool> {
 	let name = a.name();
@@ -720,34 +901,30 @@ fn merge_agent(a: &dyn AgentAdapter, f: &Files, mode: Mode, finish: bool, backup
 		.filter_map(|p| std::fs::read_to_string(p).ok())
 		.collect::<Vec<_>>()
 		.join("\n");
-	let done = |e: &str| registered(&known, name, e);
-	let mut hook_files = vec![(&f.hooks, a.hook_events(), NAME)];
-	if finish && !a.stop_events().is_empty() {
-		hook_files.push((&f.finish, a.stop_events(), "shared-compute-finish"));
+	let done = |r: Runs, e: &str| runs(&known, r, name, e);
+	let mut hook_files: Vec<(&PathBuf, HookSet)> = main_sets(a).into_iter().map(|s| (&f.hooks, s)).collect();
+	// A keys agent's stop hook is in the main set already, and the same hook sends the finish notice.
+	if finish && !a.stop_events().is_empty() && a.prompt_marker().is_none() {
+		hook_files.push((&f.finish, hook_set(a.stop_events(), "shared-compute-finish")));
 	}
 	// Two hook sets in one file are merged in one write.
 	let mut by_file: Vec<(&PathBuf, Vec<HookSet>)> = Vec::new();
-	for (p, events, entry) in hook_files {
+	for (p, set) in hook_files {
 		match by_file.iter_mut().find(|(q, _)| *q == p) {
-			Some((_, sets)) => sets.push((events, entry)),
-			None => by_file.push((p, vec![(events, entry)])),
+			Some((_, sets)) => sets.push(set),
+			None => by_file.push((p, vec![set])),
 		}
 	}
 	for (path, sets) in by_file {
-		let snippet = sets
-			.iter()
-			.map(|(events, entry)| hook_snippet(name, f.format, events, entry))
-			.collect::<Vec<_>>()
-			.join("\n\n");
 		let t = Target {
 			path,
 			format: f.format,
-			snippet,
+			snippet: hook_snippet(name, f.format, &sets),
 		};
 		let r = merge_file(name, &t, mode, backups, |doc| {
 			let mut added = Vec::new();
-			for (events, entry) in &sets {
-				added.extend(add_hooks(name, doc, events, entry, &done)?);
+			for set in &sets {
+				added.extend(add_hooks(name, doc, set, &done)?);
 			}
 			Ok((!added.is_empty()).then(|| format!("hooks {}", added.join(", "))))
 		})?;
@@ -909,8 +1086,26 @@ fn hooks_state(a: &dyn AgentAdapter, f: &Files, plugin: Option<&str>) -> String 
 		(n, None) if n == want => format!("{n}/{want} events registered in {at}"),
 		(n, None) => format!("{n}/{want} events registered in {at}: re-check with `integrate`"),
 	};
+	let keys = a.prompt_marker().is_some();
 	if !a.stop_events().is_empty() && count(a.stop_events()) > 0 {
-		state.push_str(", finish notice on");
+		state.push_str(if keys { ", stop hook on" } else { ", finish notice on" });
+	}
+	// Wake: the plugin brings its own entries.
+	let fix = format!("`shared-compute integrate --write {}`", a.name());
+	if plugin.is_none() && !a.wake_events().is_empty() {
+		let missing: Vec<&str> = (a.wake_events().iter().copied())
+			.filter(|e| !runs(&text, Runs::Waiter, a.name(), e))
+			.collect();
+		if missing.is_empty() {
+			state.push_str(", wake waiter on");
+		} else {
+			state.push_str(&format!(", no wake waiter for {} ({fix})", missing.join(", ")));
+		}
+	}
+	if plugin.is_none() && keys && count(a.stop_events()) < a.stop_events().len() {
+		state.push_str(&format!(
+			", no stop hook: [wake] keys cannot tell when a session is idle ({fix})"
+		));
 	}
 	// The command itself, so a lookalike (`echo ...`, another program's path) shows for what it is.
 	let events = [a.hook_events(), a.stop_events()].concat();
@@ -1086,6 +1281,11 @@ mod tests {
 			!registered(longer, "claude", "PostToolUse"),
 			"a longer event name is another event"
 		);
+		// A waiter is not the hook: the finish notice and doctor count them apart.
+		let waiter = r#"{"command": "shared-compute waiter claude Stop", "asyncRewake": true}"#;
+		assert!(!registered(waiter, "claude", "Stop"));
+		assert!(runs(waiter, Runs::Waiter, "claude", "Stop"));
+		assert!(!runs(quoted, Runs::Waiter, "claude", "SessionStart"));
 	}
 
 	#[test]
@@ -1109,7 +1309,9 @@ mod tests {
 		// Plus a file in the hooks folder: both count.
 		std::fs::create_dir(f.hooks.parent().unwrap()).unwrap();
 		let other = f.hooks.with_file_name("mine.json");
-		std::fs::write(&other, hook_snippet("copilot", Format::Json, &events[1..], NAME)).unwrap();
+		// With the stop hook a keys agent needs ([wake] keys).
+		let sets = [hook_set(&events[1..], NAME), hook_set(&["agentStop"], NAME)];
+		std::fs::write(&other, hook_snippet("copilot", Format::Json, &sets)).unwrap();
 		assert!(events.iter().all(|e| has("copilot", e)));
 		assert_eq!(f.sources("copilot").len(), 2);
 		// So `--write` adds nothing: every event is registered somewhere Copilot reads.
@@ -1123,9 +1325,17 @@ mod tests {
 		for a in sc_agents::adapters() {
 			let name = a.name();
 			let f = files(name);
-			let s = hook_snippet(name, f.format, a.hook_events(), NAME);
+			let s = hook_snippet(name, f.format, &main_sets(a.as_ref()));
 			for e in a.hook_events() {
 				assert!(s.contains(&command(name, e)), "{name}: {s}");
+			}
+			for e in a.wake_events() {
+				assert!(s.contains(&run_command(Runs::Waiter, name, e)), "{name}: {s}");
+			}
+			if a.prompt_marker().is_some() {
+				for e in a.stop_events() {
+					assert!(s.contains(&command(name, e)), "{name}: a keys agent's stop hook: {s}");
+				}
 			}
 			if name == "vibe" {
 				assert!(s.parse::<toml::Table>().is_ok(), "{s}");
@@ -1136,7 +1346,11 @@ mod tests {
 			let m = mcp_snippet(name, &f.mcp);
 			assert!(m.contains("shared-compute") && m.contains("mcp"), "{m}");
 		}
-		let claude = hook_snippet("claude", Format::Json, &["SessionStart", "PostToolUse"], "x");
+		let claude = hook_snippet(
+			"claude",
+			Format::Json,
+			&[hook_set(&["SessionStart", "PostToolUse"], "x")],
+		);
 		let v: Value = serde_json::from_str(&claude).unwrap();
 		assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
 		assert!(v["hooks"]["SessionStart"][0].get("matcher").is_none());
@@ -1154,7 +1368,7 @@ mod tests {
 		let hooks = read_json("hooks/hooks.json");
 		let a = agent("claude");
 		let printed: Value =
-			serde_json::from_str(&hook_snippet("claude", Format::Json, a.hook_events(), NAME)).unwrap();
+			serde_json::from_str(&hook_snippet("claude", Format::Json, &main_sets(a.as_ref()))).unwrap();
 		assert_eq!(
 			hooks["hooks"], printed["hooks"],
 			"hooks/hooks.json and `integrate claude` differ"
@@ -1190,14 +1404,13 @@ mod tests {
 		// Empty (missing) file: created with the three events.
 		assert!(write_mode(&f, "claude", false, &backups));
 		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
-		let printed: Value = serde_json::from_str(&hook_snippet(
-			"claude",
-			Format::Json,
-			agent("claude").hook_events(),
-			NAME,
-		))
-		.unwrap();
-		assert_eq!(v, printed);
+		let printed = hook_snippet("claude", Format::Json, &main_sets(agent("claude").as_ref()));
+		assert_eq!(v, serde_json::from_str::<Value>(&printed).unwrap());
+		assert_eq!(
+			v["hooks"]["Stop"][0]["hooks"][0]["command"],
+			"shared-compute waiter claude Stop"
+		);
+		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["asyncRewake"], true);
 		assert!(!backups.exists(), "no backup of a file that did not exist");
 		// Ours already: nothing changes, twice.
 		let before = read(&f.hooks);
@@ -1223,7 +1436,11 @@ mod tests {
 			v["hooks"]["PostToolUse"][1]["hooks"][0]["command"],
 			command("claude", "PostToolUse")
 		);
-		assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], command("claude", "Stop"));
+		assert_eq!(
+			v["hooks"]["Stop"][0]["hooks"][0]["command"],
+			run_command(Runs::Waiter, "claude", "Stop")
+		);
+		assert_eq!(v["hooks"]["Stop"][1]["hooks"][0]["command"], command("claude", "Stop"));
 		assert!(text.contains("\n    \"model\""), "the file's indent is kept: {text}");
 		assert_eq!(backed_up(&backups), [other], "one backup of the previous file");
 		// A file that does not parse: left alone, false returned.
@@ -1299,6 +1516,23 @@ mod tests {
 	}
 
 	#[test]
+	fn a_keys_agents_stop_hook_is_registered_once() {
+		let (tmp, files) = home();
+		for a in sc_agents::adapters().iter().filter(|a| a.prompt_marker().is_some()) {
+			let (name, f) = (a.name(), files(a.name()));
+			std::fs::create_dir_all(&f.dir).unwrap();
+			// With the finish notice asked for, twice: one stop hook serves both, so each turn notifies once.
+			for _ in 0..2 {
+				assert!(write_mode(&f, name, true, &tmp.path().join("b")), "{name}");
+			}
+			let text: String = f.sources(name).iter().map(|p| read(p)).collect();
+			for e in a.stop_events() {
+				assert_eq!(text.matches(&command(name, e)).count(), 1, "{name}: {text}");
+			}
+		}
+	}
+
+	#[test]
 	fn codex_write_into_empty_other_ours_and_broken() {
 		let (tmp, files) = home();
 		let f = files("codex");
@@ -1367,8 +1601,9 @@ mod tests {
 			(v["version"].clone(), v["hooks"]["postToolUse"][0]["bash"].clone()),
 			(json!(1), json!(command("copilot", "postToolUse")))
 		);
-		let fin: Value = serde_json::from_str(&read(&f.finish)).unwrap();
-		assert_eq!(fin["hooks"]["agentStop"][0]["bash"], command("copilot", "agentStop"));
+		// The stop hook ([wake] keys and the finish notice) is in the same file, so there is no second one.
+		assert_eq!(v["hooks"]["agentStop"][0]["bash"], command("copilot", "agentStop"));
+		assert!(!f.finish.exists());
 		let m: Value = serde_json::from_str(&read(mcp)).unwrap();
 		assert_eq!(
 			m["mcpServers"][NAME],
@@ -1480,10 +1715,8 @@ mod tests {
 		assert!(write_mode(&f, "antigravity", true, &b));
 		let v: Value = serde_json::from_str(&read(&f.hooks)).unwrap();
 		assert_eq!(v[NAME]["SessionStart"][0]["timeout"], 30);
-		assert_eq!(
-			v["shared-compute-finish"]["Stop"][0]["command"],
-			command("antigravity", "Stop")
-		);
+		assert_eq!(v[NAME]["Stop"][0]["command"], command("antigravity", "Stop"));
+		assert!(v.get("shared-compute-finish").is_none(), "one stop hook: {v}");
 		let before = read(&f.hooks);
 		assert!(write_mode(&f, "antigravity", true, &b));
 		assert_eq!(read(&f.hooks), before);
