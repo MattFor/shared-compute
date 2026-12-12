@@ -847,10 +847,11 @@ inviter -> joiner   Done | Refused { reason }
   side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
   the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
   answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
-  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. So parallel guesses
+  turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. At most 4 wait: the
+  inviter hangs up on a fifth at once, which frees its slot. So parallel guesses
   cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. An exchange that ends
   before the joiner's `Confirm` counts as a failure too, a refusal or a joiner that proved the code and then stops
-  talking included.
+  talking included; the joiner has 10 s after `Welcome` to confirm.
 - One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
   node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
   aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group

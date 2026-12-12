@@ -40,6 +40,10 @@ const FIND_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_USES: u32 = 32;
 /// How often a joiner waiting for its turn looks again.
 const TURN_POLL: Duration = Duration::from_millis(50);
+/// Joiners that may wait for one invite's turn; more are hung up on at once, which frees their listener slot.
+const MAX_WAITING: u32 = 4;
+/// How long a joiner that proved the code has to confirm.
+const JOIN_CONFIRM: Duration = Duration::from_secs(10);
 /// The one answer to every name or key that cannot join, so a code holder cannot test which names and keys exist.
 const REFUSED: &str = "this name or key cannot join here: choose another name (`join --name NAME` on a new node)";
 
@@ -69,6 +73,8 @@ pub(crate) struct OpenInvite {
 	failures: u32,
 	/// A join exchange is running: one at a time, so parallel guesses cannot outrun the failure count.
 	busy: bool,
+	/// Joiners waiting for their turn.
+	waiting: u32,
 	/// Room for one event per use and the closing one, so sending never waits.
 	events: mpsc::Sender<Event>,
 	/// Its mDNS record, withdrawn when it closes.
@@ -240,17 +246,45 @@ impl Drop for Busy<'_> {
 	}
 }
 
+/// One joiner waiting for an invite's turn, counted until it gets the turn or gives up.
+struct Waiting<'a> {
+	invites: &'a Mutex<HashMap<u16, OpenInvite>>,
+	slot: u16,
+}
+
+impl Drop for Waiting<'_> {
+	fn drop(&mut self) {
+		if let Some(i) = lock(self.invites).get_mut(&self.slot) {
+			i.waiting = i.waiting.saturating_sub(1);
+		}
+	}
+}
+
 /// Wait until invite `slot` runs no other exchange, then take its turn and return its code. Waiting costs no
-/// attempt; the caller's time limit bounds it. Fails once the invite is closed.
-async fn turn(node: &Node, slot: u16) -> Result<String> {
+/// attempt; the caller's time limit bounds it, and at most [`MAX_WAITING`] joiners wait. Fails once the invite is
+/// closed, or at once when that many wait already.
+async fn turn(invites: &Mutex<HashMap<u16, OpenInvite>>, slot: u16) -> Result<String> {
+	let mut waiting = None;
 	loop {
-		{
-			let mut all = lock(&node.invites);
+		let code = {
+			let mut all = lock(invites);
 			let i = all.get_mut(&slot).with_context(|| format!("no open invite {slot}"))?;
 			if !i.busy {
 				i.busy = true;
-				return Ok(i.code.clone());
+				Some(i.code.clone())
+			} else {
+				if waiting.is_none() {
+					if i.waiting >= MAX_WAITING {
+						bail!("{MAX_WAITING} joiners wait for invite {slot} already")
+					}
+					i.waiting += 1;
+					waiting = Some(Waiting { invites, slot });
+				}
+				None
 			}
+		};
+		if let Some(code) = code {
+			return Ok(code);
 		}
 		tokio::time::sleep(TURN_POLL).await;
 	}
@@ -261,7 +295,7 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 	let (slot, theirs) = tokio::time::timeout(JOIN_HELLO, invite::opening(&mut s))
 		.await
 		.map_err(|_| anyhow!("no join message within {} s", JOIN_HELLO.as_secs()))??;
-	let code = turn(node, slot).await?;
+	let code = turn(&node.invites, slot).await?;
 	let mut busy = Busy {
 		node,
 		slot,
@@ -301,7 +335,10 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		group: group.clone(),
 	})
 	.await?;
-	match ch.recv().await? {
+	let confirm = tokio::time::timeout(JOIN_CONFIRM, ch.recv())
+		.await
+		.map_err(|_| anyhow!("no confirmation within {} s", JOIN_CONFIRM.as_secs()))??;
+	match confirm {
 		Msg::Confirm => {}
 		Msg::Refused { reason } => bail!("the joiner refused: {}", reason.chars().take(200).collect::<String>()),
 		_ => bail!("unexpected message"),
@@ -525,6 +562,7 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32) -> Result<(u16, String, 
 			left: uses,
 			failures: 0,
 			busy: false,
+			waiting: 0,
 			events: tx,
 			mdns,
 		},
@@ -845,6 +883,43 @@ async fn joiner_out(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// F7. While one exchange runs, four joiners wait for their turn and a fifth is turned away at once; the four
+	/// then take their turns one by one.
+	#[tokio::test]
+	async fn at_most_four_joiners_wait_for_an_invite() {
+		let (tx, _rx) = mpsc::channel(4);
+		let invite = OpenInvite {
+			code: "7-a-b".into(),
+			group: "team".into(),
+			left: 1,
+			failures: 0,
+			busy: true,
+			waiting: 0,
+			events: tx,
+			mdns: None,
+		};
+		let invites: &'static Mutex<HashMap<u16, OpenInvite>> =
+			Box::leak(Box::new(Mutex::new(HashMap::from([(7, invite)]))));
+		let waiters: Vec<_> = (0..4).map(|_| tokio::spawn(turn(invites, 7))).collect();
+		tokio::time::sleep(TURN_POLL * 4).await;
+		let fifth = tokio::time::timeout(Duration::from_secs(1), turn(invites, 7)).await;
+		assert!(matches!(fifth, Ok(Err(_))), "turned away at once");
+		for _ in 0..4 {
+			lock(invites).get_mut(&7).unwrap().busy = false;
+			tokio::time::timeout(Duration::from_secs(1), async {
+				while !lock(invites)[&7].busy {
+					tokio::time::sleep(TURN_POLL / 5).await;
+				}
+			})
+			.await
+			.unwrap();
+		}
+		for w in waiters {
+			assert_eq!(w.await.unwrap().unwrap(), "7-a-b");
+		}
+		assert_eq!(lock(invites)[&7].waiting, 0);
+	}
 
 	#[test]
 	fn dial_addresses() {

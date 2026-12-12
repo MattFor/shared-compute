@@ -353,7 +353,10 @@ The listener:
   or key, or an exchange that stops before the joiner confirms, so nobody can hold the invite by starting exchanges
   and going quiet). It runs
   one exchange at a time: other joiners wait their turn within the 30 s a join may take, each holding one of the
-  pending slots above, so parallel guesses never get more than three answers. With a wrong code neither side sends
+  pending slots above, so parallel guesses never get more than three answers. At most 4 joiners wait for one invite;
+  a fifth is hung up on at once and frees its slot. The cost of that bound: anyone who reaches the listener can close
+  an open invite with three connections that send garbage, since a wrong code and garbage look alike, and the
+  invite's slot number is public through mDNS on the local network. Open a new invite then. With a wrong code neither side sends
   anything about itself. A code for several machines works for anyone who has it until its last use: read it out
   loud or show it, do not post it where strangers read, and end `invite` (Ctrl-C) once everyone joined.
 - A machine that joins again (already a peer of that group, same name and key) changes nothing on either side and
