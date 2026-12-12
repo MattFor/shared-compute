@@ -557,7 +557,10 @@ machines the operator does not control (group peers); the owner's own machines k
   (`RunRequest.sandbox`), so the flag only ever tightens.
 - **Backends**, `[sandbox] backend`: `bwrap`, `podman`, `none` (refuse sandboxed jobs) or `auto` (bwrap, then podman).
   A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
-  `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when `podman info` answers.
+  `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
+  `podman info --format json` reports `host.cgroupVersion` `v2` and `memory`, `pids` and `cpu` among
+  `host.cgroupControllers` (the controllers delegated to this user). On cgroup v1 rootless podman ignores the limits
+  below, and without a controller it drops that limit or fails each job, so podman does not count there.
   Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
 - **bubblewrap**: `--unshare-all` (new user, pid, ipc, uts, network and cgroup namespaces; `--share-net` only with
   `[sandbox] network = true`), `--die-with-parent`, `--new-session`; `[sandbox] ro_binds` bound read-only (`/usr`,

@@ -244,7 +244,9 @@ What it does not cover:
 - Exhaustion. With bubblewrap, memory is capped per process (`prlimit --as`), not in total, so many processes can
   still use more; `/tmp` is a tmpfs held in memory and not under that cap; the pid cap counts only the job's tasks
   on Linux 5.14 and later. The workspace can fill the disk (`jobs.workspace_max_gb` is enforced after the job).
-  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, CPU time only, on any CPU).
+  CPU is bounded by `nice`, `ionice` and `taskset` (podman: `--cpus`, CPU time only, on any CPU). podman counts as
+  a sandbox only on cgroup v2 with the `memory`, `pids` and `cpu` controllers delegated, where it enforces these
+  limits; the probe reads that from `podman info` and was checked against a fake podman, not a real one.
 - `[sandbox] network = true` with bubblewrap: the job shares this machine's network, so it reaches services
   listening on loopback and abstract unix sockets such as an X display. Give it network only through podman, or
   only to peers you would give a login.

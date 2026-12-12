@@ -652,8 +652,8 @@ fn parse_ollama_list(text: &str) -> Vec<Capability> {
 }
 
 /// `sandbox/bwrap` and `sandbox/podman` for the sandboxes that work here and `[sandbox] backend` allows: bwrap must
-/// start a throwaway sandbox (user namespaces may be off), podman must answer `podman info`. Executors run
-/// sandboxed jobs only with a backend listed here.
+/// start a throwaway sandbox (user namespaces may be off), podman must be able to hold a job to its limits
+/// ([`podman_limits`]). Executors run sandboxed jobs only with a backend listed here.
 pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Vec<Capability> {
 	use sc_config::SandboxBackend as B;
 	let mut caps = Vec::new();
@@ -681,13 +681,28 @@ pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Ve
 	}
 	if matches!(cfg.backend, B::Auto | B::Podman)
 		&& let Some(p) = which("podman", &path_env)
-		&& run(&p, &["info"], Some(&path_env), &[]).await.is_some_and(|o| o.ok)
+		&& let Some(o) = run(&p, &["info", "--format", "json"], Some(&path_env), &[]).await
+		&& o.ok
+		&& podman_limits(&o.stdout)
 	{
 		let mut c = cap("sandbox/podman", "podman sandbox for jobs");
 		c.attrs.insert("image".into(), cfg.image);
 		caps.push(c);
 	}
 	caps
+}
+
+/// Whether podman can hold a job to `--memory`, `--pids-limit` and `--cpus`: cgroup v2 with the `memory`, `pids` and
+/// `cpu` controllers delegated. On cgroup v1 rootless podman ignores the limits; without a controller it drops that
+/// limit or fails each job. Reads `host.cgroupVersion` and `host.cgroupControllers` from `podman info --format json`
+/// (libpod `define.HostInfo`); output without them counts as no.
+fn podman_limits(json: &str) -> bool {
+	let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+		return false;
+	};
+	let host = &v["host"];
+	let have = host["cgroupControllers"].as_array().map_or(&[][..], Vec::as_slice);
+	host["cgroupVersion"] == "v2" && ["memory", "pids", "cpu"].iter().all(|c| have.iter().any(|h| h == c))
 }
 
 /// A POSIX shell: the one on `path_env` (Android has no `/bin/sh`), else `/bin/sh`.
