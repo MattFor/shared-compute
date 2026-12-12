@@ -556,6 +556,12 @@ bound it:
   characters, a node name that passes the name rule, a session whose node passes it too and whose agent and id are
   at most 128 characters, and a time at most 5 minutes ahead. A project key is only compared, never made into a
   path.
+- A folder chooses its project through `.git` metadata. Its config, or the config reached through `gitdir` and
+  `commondir` pointers, supplies `origin`. Whoever writes that metadata chooses the key. A folder that names another
+  project's `origin` shows its notes to its sessions, and those sessions can add notes there. Notes are claims;
+  never put secrets in them.
+- The key holds the origin's host and path. It removes the scheme, user, password, port, query, fragment, trailing
+  `/` and `.git`, and lowercases the host. A token in the URL path stays in the key and travels with notes.
 - What one peer can make a node hold is bounded: `notes.per_peer_hour` notes and removals an hour, `per_project`
   and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10 times per
   peer an hour. Past a cap the oldest note goes, by its claimed time and id, the same on every node.

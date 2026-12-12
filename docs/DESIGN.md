@@ -705,17 +705,20 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
 
 - **Scope**: `project` is a project key, or empty for the whole mesh. `text` is 1 to 2048 bytes
   (`NOTE_TEXT_MAX`). `node` and `session` name the writer; `ts_ms` is when it wrote the note.
-- **Project key**: one project gives one key on every machine. In a git work tree (the nearest folder above with a
-  `.git` folder or file, so worktrees and submodules count), the key is the `origin` URL from its git config as
-  `host/path`: scheme, user name, password, port, query, a trailing `/` and a trailing `.git` go, and the host is
-  lowercased. `https://alice:token@GitHub.com/alice/app.git`, `git@github.com:alice/app` and
+- **Project key**: one project gives one key on every machine. A folder chooses its key through `.git` metadata.
+  The nearest `.git` folder or file above it supplies the metadata. Worktrees and submodules count. Its config, or
+  the config reached through `gitdir` and `commondir` pointers, supplies `origin`. Whoever writes the metadata
+  chooses the key. A folder that names another project's `origin` shows its notes to its sessions,
+  and those sessions can add notes there. Notes are claims; never put secrets in them.
+  The key uses the origin's host and path. It removes the scheme, user, password, port, query, fragment, trailing `/`
+  and `.git`. It lowercases the host. A token in the URL path stays in the key and travels with notes.
+  `https://alice:token@GitHub.com/alice/app.git`, `git@github.com:alice/app` and
   `ssh://git@github.com:22/alice/app/` all give `github.com/alice/app`. A work tree without `origin`, or whose
   `origin` is a local path or a `file:` URL, gives its top folder's path. Outside git the key is the folder's own
   path. A path inside the home folder is written from it, `~/work/app` (`/` between parts on every OS). `..` removes
-  the previous part without going above `~`. One outside keeps its absolute path. The daemon computes the key from a
-  folder on this machine (the CLI's, the MCP server's,
-  a hook's session folder); a key from the wire is only ever compared, never made into a path. A folder that is
-  not an absolute path has no project: `NoteAdd` refuses it, `NoteList` and a hook see no project notes.
+  the previous part without going above `~`. A path outside home keeps its absolute form. The daemon computes the key
+  from a folder here: the CLI, MCP server or hook session folder. It compares a key from the wire and never uses it
+  as a path. A relative folder has no project: `NoteAdd` refuses it, and `NoteList` and hooks see no project notes.
 - **Hidden characters in keys**: Control characters, line separators, bidi controls and default-ignorable code
   points in a host or path are written as `\u{...}`. Literal backslashes are doubled.
 - **Store**: `notes.jsonl` in the state folder keeps live notes and removals (sc-store). Live notes are capped per
