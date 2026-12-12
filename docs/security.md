@@ -172,12 +172,13 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
   manifest copy lacked. The executor cannot choose who else may change a file: a replaced file keeps its read and
-  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs
-  job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none whose
-  extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those from
-  the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
-  `run_agent`) it brings back nothing. An agent job's folder on the
-  origin is a fresh private folder under the cache, removed when the job ends, never the home folder.
+  write bits. A new file uses the job's read bits and executable bits only where reading is allowed, but not group
+  or other write or setuid bits. An output can be executable. A name with a control character is refused. A
+  no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none
+  whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those
+  from the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
+  `run_agent`) it brings back nothing. An agent job's folder on the origin is a fresh private folder under the
+  cache, removed when the job ends, never the home folder.
 - Results kept on the executor (`--keep-remote`) pass the same rules when `stash get` brings them back, judged
   against the folder as it is then: with the manifest gone, a file `outputs` does not match may only land where a
   file is already. `stash get --to` another folder takes new files, but no hidden path and no new executable bit.
