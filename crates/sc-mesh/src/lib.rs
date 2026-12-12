@@ -40,7 +40,8 @@ const INFO_EVERY: Duration = Duration::from_secs(600);
 /// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
 const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
-const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// The longest wait before a redial. A peer that restarts a few times in a row is back within this time.
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A link that lasted this long resets the dial backoff.
 const STABLE: Duration = Duration::from_secs(30);
 const COMPACT_EVERY: Duration = Duration::from_secs(3600);

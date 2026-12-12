@@ -385,7 +385,6 @@ fn exercise(rounds: usize) {
 	let mut messages = Vec::new();
 	let mut counts = Counts::default();
 	let mut round_ten = None;
-	let mut findings = Vec::new();
 
 	eprintln!("soak seed={SEED:#x} rounds={rounds}");
 	for round in 0..rounds {
@@ -415,21 +414,11 @@ fn exercise(rounds: usize) {
 				let pause_ms = 5 + rng.next() % 36;
 				thread::sleep(Duration::from_millis(pause_ms));
 				mesh.nodes[index].start(SEED, round);
-				if !mesh.settle(SEED, round) {
-					// finding: repeated kills can leave a mesh link down past the settle bound.
-					let finding = format!("seed={SEED:#x} round={round}: mesh did not settle after node restart");
-					eprintln!("finding: {finding}; restarting b and c to continue");
-					findings.push(finding);
-					mesh.nodes[1].stop(SEED, round);
-					mesh.nodes[2].stop(SEED, round);
-					counts.stops += 2;
-					mesh.nodes[2].start(SEED, round);
-					mesh.nodes[1].start(SEED, round);
-					assert!(
-						mesh.settle(SEED, round),
-						"seed={SEED:#x} round={round}: mesh remained disconnected after restarting b and c"
-					);
-				}
+				// Restarts in a row grow the dialer's wait up to its cap of 60 s: three settle times cover it.
+				assert!(
+					(0..3).any(|_| mesh.settle(SEED, round)),
+					"seed={SEED:#x} round={round}: a link stayed down for 90 s after a node restart"
+				);
 			}
 			3 => {
 				let origin = (rng.next() as usize) % NAMES.len();
@@ -541,7 +530,7 @@ fn exercise(rounds: usize) {
 		);
 	}
 	eprintln!(
-		"soak seed={SEED:#x} rounds={rounds} messages={} jobs={} stashes={} stops={} kills={} round10_state_bytes={:?} round10_open_fds={:?} end_state_bytes={:?} end_open_fds={:?} findings={findings:?}",
+		"soak seed={SEED:#x} rounds={rounds} messages={} jobs={} stashes={} stops={} kills={} round10_state_bytes={:?} round10_open_fds={:?} end_state_bytes={:?} end_open_fds={:?}",
 		counts.messages,
 		counts.jobs,
 		counts.stashes,
