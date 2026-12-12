@@ -572,7 +572,7 @@ impl Shared {
 	}
 
 	/// Wait for a node slot or for room: looked at again when a job ends, a reading arrives, and every few seconds.
-	/// Room goes to waiting jobs in arrival order, so a wide job is never passed for ever by narrow ones.
+	/// Room goes to waiting jobs in arrival order, each holding later ones back for at most [`HOLD`].
 	async fn node_slot(&self, width: u32, mem_mb: Option<u64>, own: bool) -> Result<NodeSlot<'_>, End> {
 		if !self.load() {
 			return self
