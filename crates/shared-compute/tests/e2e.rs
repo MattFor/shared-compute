@@ -376,6 +376,8 @@ impl Mesh {
 		c.jobs.probe_tools.clear();
 		c.stash.min_free_gb = 0;
 		c.presence.source = "none".into();
+		// A busy test machine must not add the pressure hint to the hook output these tests compare.
+		c.hints.pressure = false;
 		match n.name {
 			"a" => c.policy.introduced_allow = vec![Permission::Message, Permission::Jobs],
 			"c" => c.policy.introduced_allow = vec![Permission::Message, Permission::Store],
@@ -1908,11 +1910,11 @@ fn a_busy_node_tells_its_sessions_where_to_run() {
 			.is_some_and(|h| h.contains("b has 4 free CPUs"))
 	});
 	let hint = a.json(&["status"])["hint"].as_str().unwrap().to_string();
+	// The real disk may be short too, which adds its own words.
 	assert!(
-		hint.starts_with(&format!(
-			"{} busy (load 8 on 4 CPUs). b has 4 free CPUs: ",
-			sc_agents::PRESSURE
-		)),
+		hint.starts_with(&format!("{} busy (load 8 on 4 CPUs)", sc_agents::PRESSURE))
+			&& hint.contains("b has 4 free CPUs")
+			&& hint.contains("run builds and tests there with \"shared-compute run --no-return -- CMD\""),
 		"{hint}"
 	);
 	assert!(a.ok(&["status"]).stdout.contains(&hint));
@@ -1965,6 +1967,20 @@ fn a_busy_node_tells_its_sessions_where_to_run() {
 		.unwrap();
 	let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
 	assert_eq!(status["hint"], hint.as_str());
+
+	// Calm CPUs but under a tenth of the memory available: the line says that instead.
+	std::fs::write(
+		a.path("load"),
+		"cpus=4 busy=0 load1=0 mem_total_mb=64000 mem_avail_mb=4000",
+	)
+	.unwrap();
+	until("a to see itself short of memory", || {
+		a.json(&["status"])["hint"].as_str().is_some_and(|h| {
+			h.contains("low on memory (3.9 of 62.5 GB available)")
+				&& h.contains("b has 58.6 GB of memory available")
+				&& !h.contains("busy")
+		})
+	});
 
 	// Off: nothing in the hook or in `status` (a `peer add` makes the daemon re-read the config).
 	let p = Paths::from_home(&a.home);
