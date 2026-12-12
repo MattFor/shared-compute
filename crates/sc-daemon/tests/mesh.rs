@@ -1421,6 +1421,62 @@ async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_waits_for_a_held_lock_without_a_listening_daemon() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	let gave_up = task.is_finished();
+	drop(held);
+	assert!(!gave_up, "the start returned while the lock holder was still active");
+
+	until("a to answer after the lock is released", async || {
+		let Ok(mut c) = Client::connect(&a.paths, false, Duration::ZERO).await else {
+			return false;
+		};
+		matches!(
+			tokio::time::timeout(Duration::from_secs(1), c.request(&ApiRequest::Status)).await,
+			Ok(Ok(ApiResponse::Status(_)))
+		)
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_reports_a_lock_held_without_a_listening_daemon() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	let wait = if cfg!(windows) { 16 } else { 8 };
+	let result = tokio::time::timeout(Duration::from_secs(wait), task)
+		.await
+		.expect("a locked startup ends within its bound")
+		.unwrap();
+	drop(held);
+	let error = result.unwrap_err().to_string();
+	assert!(error.contains("daemon lock is held but no daemon answers"), "{error}");
+	assert!(error.contains("daemon.log"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_counts_the_jobs_its_members_run_here() {
 	use Permission::{Jobs, Message};
 	let (a, b) = (Home::new("a"), Home::new("b"));
