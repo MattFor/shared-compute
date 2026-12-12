@@ -161,6 +161,13 @@ impl Room<'_> {
 		Ok(())
 	}
 
+	/// Whether this machine is busy by its fresh reading: the CPUs or `jobs.max_load` leave no room for one more job
+	/// charged `ask`, whatever the job ceiling (a node that runs no jobs is not busy). `None` without a reading.
+	pub fn busy(&self, ask: Ask) -> Option<bool> {
+		self.measured()?;
+		Some(self.over_load().is_some() || self.free_cpus(false) + 1e-9 < f64::from(ask.cpus))
+	}
+
 	/// How many more jobs charged `ask` fit now.
 	pub fn more(&self, ask: Ask, in_use: bool) -> u32 {
 		if self.over_load().is_some() {
@@ -365,6 +372,36 @@ mod tests {
 			8.0,
 			"the load average stands in"
 		);
+	}
+
+	#[test]
+	fn busy_is_measured_room_whatever_the_ceiling_or_admission_mode() {
+		let now = Instant::now();
+		let ask = |rm: &Room<'_>| rm.ask(8, None);
+		// A node that runs no jobs, or counts slots, is busy only by what it measures.
+		let calm = idle(16);
+		for jobs in [load(Some(0)), JobsConfig::default()] {
+			let rm = room(&jobs, Some(&calm), &[], now);
+			assert_eq!(rm.busy(ask(&rm)), Some(false), "{:?}", jobs.admit);
+			let full = Reading {
+				busy: Some(7.0),
+				..idle(16)
+			};
+			let rm = room(&jobs, Some(&full), &[], now);
+			assert_eq!(rm.busy(ask(&rm)), Some(true), "16 - 2 kept - 7 < 8");
+			assert_eq!(room(&jobs, None, &[], now).busy(ask(&rm)), None, "nothing measured");
+		}
+		let over = JobsConfig {
+			max_load: 4.0,
+			..Default::default()
+		};
+		let loaded = Reading {
+			busy: None,
+			load1: Some(5.0),
+			..idle(16)
+		};
+		let rm = room(&over, Some(&loaded), &[], now);
+		assert_eq!(rm.busy(ask(&rm)), Some(true), "above jobs.max_load");
 	}
 
 	#[test]
