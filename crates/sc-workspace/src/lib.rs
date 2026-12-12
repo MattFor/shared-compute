@@ -2,8 +2,9 @@
 //! differ, a pass brings them in step once, a mirror repeats passes. Content hashes and the last common state
 //! decide, a pass never loses work, and only a person starts a pass or makes a mirror.
 //!
-//! The daemon decides who may (the `workspace` right) and carries frames: outgoing ones go into a [`FrameTx`],
-//! incoming ones to [`Workspaces::deliver`] on a blocking thread.
+//! The daemon decides who may (the `workspace` right) and carries frames: outgoing ones go into a [`FrameTx`].
+//! Incoming answers for passes this node opened go to [`Workspaces::answer`] at once; requests go to
+//! [`Workspaces::deliver`] on a blocking thread, since serving reads and writes files.
 
 use anyhow::{Result, bail};
 use sc_config::{Config, Paths, Permission};
@@ -11,6 +12,7 @@ use sc_proto::api::NodeStatus;
 use sc_proto::{MsgId, WorkspaceFrame, WsMsg, WsReport};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -33,8 +35,49 @@ pub use root::Folder;
 /// Outgoing frames: `(destination node, frame)`.
 pub type FrameTx = mpsc::Sender<(String, WorkspaceFrame)>;
 
-/// Where the far node's answers for a pass this node opened go.
-type Answers = mpsc::Sender<WsMsg>;
+/// Where the far node's answers for a pass this node opened go, bounded by the bytes they hold ([`ANSWER_BYTES`]):
+/// they never wait, so serving and answers cannot block each other.
+#[derive(Clone)]
+struct Answers {
+	tx: mpsc::UnboundedSender<(usize, WsMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+/// What the far node's answers for one pass may hold here before the pass ends.
+const ANSWER_BYTES: usize = 64 << 20;
+
+/// The receiving half of [`Answers`].
+struct AnswerRx {
+	rx: mpsc::UnboundedReceiver<(usize, WsMsg)>,
+	held: Arc<AtomicUsize>,
+}
+
+fn answers() -> (Answers, AnswerRx) {
+	let (tx, rx) = mpsc::unbounded_channel();
+	let held = Arc::new(AtomicUsize::new(0));
+	(Answers { tx, held: held.clone() }, AnswerRx { rx, held })
+}
+
+impl AnswerRx {
+	/// The next answer; an error when the far node stays silent for [`IDLE`] or the pass ended.
+	async fn recv(&mut self) -> Result<WsMsg> {
+		let (w, m) = tokio::time::timeout(IDLE, self.rx.recv())
+			.await
+			.map_err(|_| anyhow::anyhow!("the far node stopped answering"))?
+			.ok_or_else(|| anyhow::anyhow!("the pass ended (the far node sent more than this node holds at once)"))?;
+		self.held.fetch_sub(w, Ordering::Relaxed);
+		Ok(m)
+	}
+}
+
+/// What a frame holds, for [`ANSWER_BYTES`].
+fn weight(m: &WsMsg) -> usize {
+	256 + match m {
+		WsMsg::Blob { data, .. } => data.len(),
+		WsMsg::Files { files, .. } | WsMsg::FilesPart { files } => files.len() * 128,
+		_ => 0,
+	}
+}
 
 /// Whether a job of this node runs from a folder inside or above a root (its results land there).
 pub type JobBusy = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -174,30 +217,50 @@ impl Workspaces {
 		};
 		let mut out = Vec::new();
 		for peer in peers {
-			let req = Request {
-				peer,
-				far: folder.rel.clone(),
-				folder: folder.clone(),
-				one_way: false,
-				mode,
-			};
-			out.push(self.pass(cfg, &req).await);
+			out.push(self.pass(cfg, &self.request(&folder, &peer, mode)).await);
 		}
 		Ok(out)
 	}
 
-	/// A frame from `from`, the origin of its signed envelope. `may`: the daemon found that `from` has the
-	/// `workspace` right here. Runs on a blocking thread (it reads and writes files).
-	pub fn deliver(&self, cfg: &Config, from: &str, f: WorkspaceFrame, may: bool) {
-		// An answer counts only for a pass this node opened, from the node it opened it with.
-		let mine = lock(&self.opened).get(&f.pass).cloned();
-		if let Some((peer, tx)) = mine {
-			if peer == from {
-				let _ = tx.blocking_send(f.msg);
-			}
-			return;
+	/// A pass with `peer` on `folder`: where this folder's mirror with `peer` points, if it has one.
+	fn request(&self, folder: &Folder, peer: &str, mode: Mode) -> Request {
+		let root = folder.root.display().to_string();
+		let m = self.mirrors().into_iter().find(|m| m.node == peer && m.root == root);
+		Request {
+			peer: peer.into(),
+			far: m.as_ref().map_or_else(|| folder.rel.clone(), |m| m.far.clone()),
+			folder: folder.clone(),
+			one_way: m.is_some_and(|m| m.one_way),
+			mode,
 		}
-		self.serve(cfg, from, f.pass, f.msg, may);
+	}
+
+	/// A frame from `from`, the origin of its signed envelope: an answer for a pass this node opened goes to it
+	/// at once (`None`); anything else comes back for [`Workspaces::deliver`]. Never waits.
+	pub fn answer(&self, from: &str, f: WorkspaceFrame) -> Option<WorkspaceFrame> {
+		let mut opened = lock(&self.opened);
+		let Some((peer, a)) = opened.get(&f.pass) else {
+			return Some(f);
+		};
+		// An answer counts only from the node the pass was opened with.
+		if peer == from {
+			let w = weight(&f.msg);
+			if a.held.fetch_add(w, Ordering::Relaxed) + w > ANSWER_BYTES || a.tx.send((w, f.msg)).is_err() {
+				a.held.fetch_sub(w, Ordering::Relaxed);
+				// Its receiver then ends the pass.
+				opened.remove(&f.pass);
+			}
+		}
+		None
+	}
+
+	/// A request from `from`, the origin of its signed envelope (an answer goes to its pass, as in
+	/// [`Workspaces::answer`]). `may`: the daemon found that `from` has the `workspace` right here. Runs on a
+	/// blocking thread: it reads and writes files.
+	pub fn deliver(&self, cfg: &Config, from: &str, f: WorkspaceFrame, may: bool) {
+		if let Some(f) = self.answer(from, f) {
+			self.serve(cfg, from, f.pass, f.msg, may);
+		}
 	}
 
 	/// Send one frame from a blocking thread.

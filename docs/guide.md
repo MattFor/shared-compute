@@ -229,8 +229,9 @@ shared-compute workspace ls                   # mirrors and their last passes
 shared-compute workspace unmirror laptop
 ```
 
-The other machine finds its folder by the same path from its home folder (`--at ~/other/path` for a mirror), and
-takes it only when it holds the same project: the same `origin` for a repository. A pass copies what changed on one
+The other machine finds its folder by the same path from its home folder (`--at ~/other/path` for a mirror; status
+and sync then use that path too), and takes it only when it holds the same project: the same `origin` for a
+repository. A pass copies what changed on one
 side, and moves what was deleted on one side into the other's bin. A file changed on both sides is kept twice: this
 machine's version keeps the name, the other's becomes `NAME.conflict-laptop-DATE-TIME.EXT` on both; `workspace
 conflicts` lists them until you delete them. `.git` never moves: commit on each machine, and pull as usual. Ignored

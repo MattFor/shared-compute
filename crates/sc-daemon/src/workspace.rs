@@ -20,6 +20,10 @@ pub(crate) async fn deliver(node: &Node, from: &str, body: &[u8], sandbox: bool)
 		Ok(f) => f,
 		Err(e) => return debug!(from = %from, "unreadable workspace frame: {e}"),
 	};
+	// Answers for this node's own passes never wait behind the files the worker serves.
+	let Some(f) = node.workspaces.answer(from, f) else {
+		return;
+	};
 	let cfg = node.cfg();
 	let may = !sandbox && sc_workspace::shares(&cfg, from);
 	// Ordered, blocking reads and writes on the worker; a full queue slows the links down.
@@ -38,7 +42,9 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 	const TICK: Duration = Duration::from_secs(10);
 	let mut tick = 0u64;
 	loop {
-		node.workspaces.tidy();
+		// Blocking: the worker holds the served passes while it sends a file.
+		let ws = node.workspaces.clone();
+		let _ = tokio::task::spawn_blocking(move || ws.tidy()).await;
 		if tick.is_multiple_of(360) {
 			let (bins, w) = (node.paths.workspace_bin(), node.cfg().workspace.clone());
 			let _ = tokio::task::spawn_blocking(move || sc_workspace::disk::expire(&bins, w.bin_days, w.bin_mb)).await;

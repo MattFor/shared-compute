@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use sc_config::Config;
 use sc_jobs::fsx::{self, Incoming};
 use sc_proto::{BLOB_CHUNK, FileEntry, Have, MsgId, WsMsg};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -30,9 +30,11 @@ pub(crate) struct Served {
 	incoming: Incoming,
 	puts: HashMap<String, Put>,
 	bin: Bin,
+	/// The paths of the manifest this pass sent: the only ones it reads, removes or replaces.
+	listed: HashSet<String>,
 	/// Files and bytes the peer put in this pass.
-	files: u64,
-	bytes: u64,
+	put_files: u64,
+	put_bytes: u64,
 	pub(crate) last: Instant,
 	_hold: Hold,
 }
@@ -61,24 +63,26 @@ impl Workspaces {
 				let Some(s) = served.get_mut(&pass).filter(|s| s.peer == from) else {
 					return debug!(from = %from, "a workspace frame for no pass it holds here");
 				};
-				s.last = Instant::now();
 				for (path, error) in s.step(cfg, msg, &|m| self.send_blocking(from, pass, m)) {
 					self.send_blocking(from, pass, WsMsg::Done { path, error });
 				}
+				// After the step: sending a big file can take longer than the idle time.
+				s.last = Instant::now();
 			}
 		}
 	}
 
 	fn open_far(&self, cfg: &Config, from: &str, pass: MsgId, key: &str, path: &str, may: bool) -> Result<()> {
-		if !may {
-			bail!(
-				"{} does not share workspaces with {from}: add `workspace` to {from}'s allow there",
-				self.me
-			)
-		}
+		// Counted first, so a node without the right cannot have this one answer it without bound either.
 		if !self.take_open(from) {
 			bail!(
 				"{from} asked {} for too many passes this minute: try again later",
+				self.me
+			)
+		}
+		if !may {
+			bail!(
+				"{} does not share workspaces with {from}: add `workspace` to {from}'s allow there",
 				self.me
 			)
 		}
@@ -94,6 +98,7 @@ impl Workspaces {
 		let whose = format!("{}'s", self.me);
 		let (files, skipped) = disk::scan(&real, &self.paths.hash_cache(), &cfg.workspace, &whose)?;
 		let head = root::head(&real);
+		let listed = files.keys().cloned().collect();
 		let mut parts = sc_proto::split_list(files.into_values().collect());
 		let first = parts.remove(0);
 		lock(&self.served).insert(
@@ -110,8 +115,9 @@ impl Workspaces {
 				root: real,
 				incoming: Incoming::with_prefix(TMP),
 				puts: HashMap::new(),
-				files: 0,
-				bytes: 0,
+				listed,
+				put_files: 0,
+				put_bytes: 0,
 				last: Instant::now(),
 				_hold: hold,
 			},
@@ -176,7 +182,9 @@ impl Served {
 				}
 			},
 			WsMsg::Remove { path, expect } => {
-				let r = disk::remove(&self.root, &path, &expect, &mut self.bin);
+				let r = self
+					.covered(&path)
+					.and_then(|()| disk::remove(&self.root, &path, &expect, &mut self.bin));
 				vec![(path, r.err().and_then(err))]
 			}
 			_ => Vec::new(),
@@ -192,10 +200,14 @@ impl Served {
 		if self.is_tmp(&e.path) || p.keep_as.as_deref().is_some_and(|k| self.is_tmp(k)) {
 			bail!("refused path {:?}", e.path)
 		}
+		// Replacing takes only a file of the manifest; a new file may go anywhere the job rules allow.
+		if p.expect.is_some() {
+			self.covered(&e.path)?;
+		}
 		let w = &cfg.workspace;
-		self.files += 1;
-		self.bytes = self.bytes.saturating_add(e.size);
-		if self.files > w.max_files || self.bytes > w.max_total_mb.saturating_mul(1 << 20) {
+		self.put_files += 1;
+		self.put_bytes = self.put_bytes.saturating_add(e.size);
+		if self.put_files > w.max_files || self.put_bytes > w.max_total_mb.saturating_mul(1 << 20) {
 			bail!("more than this folder's caps in one pass ([workspace] max_files, max_total_mb)")
 		}
 		if e.size > w.max_file_mb.saturating_mul(1 << 20) {
@@ -226,12 +238,21 @@ impl Served {
 		disk::land(&self.root, path, p.expect.as_ref(), p.keep_as.as_deref(), bin, place)
 	}
 
+	/// Refused unless `path` is in the manifest this pass sent (never `.git`, an ignored file or a skipped one).
+	fn covered(&self, path: &str) -> Result<()> {
+		if !self.listed.contains(path) {
+			bail!("{path:?} is not a file this pass covers")
+		}
+		Ok(())
+	}
+
 	fn is_tmp(&self, path: &str) -> bool {
 		path.rsplit('/').next().is_some_and(|f| f.starts_with(TMP))
 	}
 
 	/// Send file `path` as it is now, in blobs.
 	fn send_file(&self, path: &str, send: &dyn Fn(WsMsg)) -> Result<()> {
+		self.covered(path)?;
 		let abs = fsx::existing(&self.root, path).ok_or_else(|| anyhow::anyhow!("no such file"))?;
 		let mut f = fsx::open_nofollow(&abs)?;
 		if !f.metadata()?.is_file() {

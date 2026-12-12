@@ -802,8 +802,9 @@ Have { hash, link }                         what a path holds: content hash, or 
   `.shared-compute-ignore` decide; hidden files count; `.git` never does. Symlinks are entries, checked by the job
   rules (`check_link`), and nothing is written through a symlinked folder; Windows skips them. A file over
   `workspace.max_file_mb` is skipped and listed. A folder with more than `workspace.max_files` files, or more than
-  `workspace.max_total_mb`, is refused whole. Each side applies its own caps to both manifests, and a path skipped
-  on either side is left alone on both. Temporary files of a pass (`.sc-ws-tmp-*`) never count.
+  `workspace.max_total_mb`, is refused whole, while it is walked and before its files are hashed. Each side applies
+  its own caps to both manifests, and a path skipped on either side is left alone on both. Temporary files of a
+  pass (`.sc-ws-tmp-*`) never count.
 - **Two machines, one repository**: `.git` is never mirrored, also not one way: two machines writing one
   repository corrupt it, and a written `.git/config` or hook would run code on the far machine. Each machine
   commits on its own. A mirror carries the work tree, so after a commit on one machine the other shows the same
@@ -833,12 +834,14 @@ Have { hash, link }                         what a path holds: content hash, or 
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
   made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
-  the next pass decides again. A removed or replaced file moves into the bin: `<cache>/workspace-bin/PEER-HASH/
-  STAMP-PASS/PATH`, HASH the first 16 hex digits of the key's SHA-256 (renamed, or copied then removed across file
-  systems). Folders a pass empties stay. A scan removes the temporary files a stopped pass left: the root is held,
-  so no pass writes them then.
-- **Base**: the node that runs a pass keeps the base for each peer and project in `<state>/workspace/` (where no
-  job reaches). After a pass it holds each path both sides held equal: found equal, or written and confirmed by
+  the next pass decides again. A removed file moves into the bin, and so does a far file that a one-way pass
+  replaces while it differs from B: `<cache>/workspace-bin/PEER-HASH/STAMP-PASS/PATH`, HASH the first 16 hex
+  digits of the key's SHA-256 (renamed, or copied then removed across file systems). A file a two-way pass replaces
+  holds what B says both sides held, an older version, and is not kept. Folders a pass empties stay. A scan
+  removes the temporary files a stopped pass left: the root is held, so no pass writes them then.
+- **Base**: the node that runs a pass keeps the base for each peer and pair of folders (project key, root, far
+  path) in `<state>/workspace/` (where no job reaches), so two clones of one project never share one. After a pass
+  it holds each path both sides held equal: found equal, or written and confirmed by
   `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
   full disk) leaves each file whole on both sides; the next pass finds what is in step and goes on. A partly sent
   file starts again. Both nodes may run passes for one project, each with its own base: a stale base can only
@@ -854,7 +857,8 @@ Have { hash, link }                         what a path holds: content hash, or 
   are CLI commands. No hook and no MCP tool sends them. The MCP tool `workspace_status` reads a status only.
 - **Mirrors**: `<state>/mirrors.json` keeps each mirror (peer, project key, local root, far path, one way, its last
   pass). `workspace mirror` runs the first pass and keeps the mirror only when that pass could start; run again,
-  it changes the mirror. A mirror runs a pass when its peer comes up, and every `workspace.interval_s` (60) while
+  it changes the mirror. `workspace status`, `sync` and the hint use a mirror's far path and direction for its
+  peer. A mirror runs a pass when its peer comes up, and every `workspace.interval_s` (60) while
   both are online, one mirror after the other. A mirror whose folder now holds another project fails its passes
   and stays until a person removes it. A scan hashes only files whose size or times changed (the job hash cache).
   There is no file watcher. A mirror skips its pass while a job of this node runs from a folder inside or above the
@@ -863,7 +867,12 @@ Have { hash, link }                         what a path holds: content hash, or 
   60 s is dropped with its temporary files; a new pass from the same peer on the same folder ends its older one
   (that peer holds the folder for a pass, so the older one died there); file lists in at most 32 parts; one `Get`
   names at most 1000 paths; at most 64 files of one pass on their way at once. Puts count against
-  `workspace.max_files`, `max_total_mb` and `max_file_mb` of the far node.
+  `workspace.max_files`, `max_total_mb` and `max_file_mb` of the far node. The far node reads, replaces and removes
+  only paths of the manifest it sent in that pass; a new file may land wherever the job rules allow. `Open`s count
+  before the right is checked.
+- **Flow**: the node that runs a pass sends files and removals 32 at a time and waits for their `Done`s. Answers
+  for a pass it opened never wait behind the files it serves: they go to the pass at once, up to 64 MiB held, past
+  which the pass ends. Requests from a peer queue for one worker; a full queue slows the links down.
 - **Hint**: a hook whose event shows text sets `Register.notes`, and the `Registered` answer carries
   `workspace` lines. On a session's first such event the daemon asks each online peer it may open passes with for
   a status of the session's project, one after the other in the background (a status holds the folder), and waits

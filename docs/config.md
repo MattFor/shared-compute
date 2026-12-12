@@ -217,8 +217,8 @@ each other's `allow`.
 | `max_file_mb`   | integer | `256`   | Larger files are skipped and listed, on both sides.                                                       |
 | `max_files`     | integer | `20000` | A folder with more files is refused whole.                                                                |
 | `max_total_mb`  | integer | `4096`  | A bigger folder is refused whole.                                                                         |
-| `bin_days`      | integer | `14`    | Days a removed or replaced file stays in `workspace-bin/` in the cache folder.                            |
-| `bin_mb`        | integer | `4096`  | Most the bin holds; a removal or replacement that would not fit is skipped and listed, never deleted.     |
+| `bin_days`      | integer | `14`    | Days a removed file, or one a one-way pass replaced, stays in `workspace-bin/` in the cache folder.       |
+| `bin_mb`        | integer | `4096`  | Most the bin holds; a change whose file would not fit is skipped and listed, never deleted.               |
 | `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
 
 ## `[daemon]`

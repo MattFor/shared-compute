@@ -3,7 +3,7 @@
 
 use crate::disk::{self, Bin, TMP};
 use crate::engine::{Op, Plan, base_after, cap, conflict_name, is_conflict_copy, plan};
-use crate::{Folder, GET_MAX, IDLE, Workspaces, lock, root, stamp, store};
+use crate::{AnswerRx, Folder, GET_MAX, Workspaces, answers, lock, root, stamp, store};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::Config;
 use sc_jobs::fsx::{self, Incoming};
@@ -11,7 +11,9 @@ use sc_proto::{BLOB_CHUNK, FileEntry, Have, MAX_LIST_PARTS, MsgId, WorkspaceFram
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+
+/// Files and removals sent to the far node before this side waits for their answers.
+const WINDOW: usize = 32;
 
 /// What a pass does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +65,31 @@ fn clean(s: &str) -> String {
 	s
 }
 
-async fn recv(rx: &mut mpsc::Receiver<WsMsg>) -> Result<WsMsg> {
-	tokio::time::timeout(IDLE, rx.recv())
-		.await
-		.map_err(|_| anyhow!("the far node stopped answering"))?
-		.context("the pass ended")
+/// Take one answer for the files and removals in `pending`; false once the pass ended.
+async fn settle(
+	rx: &mut AnswerRx,
+	pending: &mut HashSet<String>,
+	done: &mut BTreeSet<String>,
+	failed: &mut Vec<String>,
+) -> bool {
+	match rx.recv().await {
+		Ok(WsMsg::Done { path, error }) if pending.remove(&path) => {
+			match error {
+				None => drop(done.insert(path)),
+				Some(e) => failed.push(format!("{path}: {}", clean(&e))),
+			}
+			true
+		}
+		Ok(WsMsg::Refused { reason }) => {
+			failed.push(format!("the far node ended the pass: {}", clean(&reason)));
+			false
+		}
+		Ok(_) => true,
+		Err(e) => {
+			failed.push(format!("{e:#}"));
+			false
+		}
+	}
 }
 
 impl Workspaces {
@@ -94,7 +116,7 @@ impl Workspaces {
 	async fn run(&self, cfg: &Config, req: &Request, rep: &mut WsReport) -> Result<()> {
 		let root = &req.folder.root;
 		let _hold = self.hold(root)?;
-		let (tx, mut rx) = mpsc::channel(64);
+		let (tx, mut rx) = answers();
 		let id = MsgId::random();
 		lock(&self.opened).insert(id, (req.peer.clone(), tx));
 		let _opened = Opened {
@@ -121,7 +143,9 @@ impl Workspaces {
 			.chain(unlinked)
 			.chain(far_skipped.into_iter().filter(|p| fsx::check_rel(p).is_ok()))
 			.collect();
-		let base = store::base(&self.paths, &req.peer, &req.folder.key);
+		// One base per folder pair: two clones of one project on a node never share one.
+		let pair = format!("{}\n{}\n{}", req.folder.key, root.display(), req.far);
+		let base = store::base(&self.paths, &req.peer, &pair);
 		let stamp = stamp();
 		let name = |p: &str| conflict_name(p, &req.peer, &stamp);
 		let p = plan(
@@ -155,7 +179,7 @@ impl Workspaces {
 			}
 		}
 		let after = base_after(&base, &here, &there, &skip, &p.ops, &done);
-		store::save_base(&self.paths, &req.peer, &req.folder.key, &after)?;
+		store::save_base(&self.paths, &req.peer, &pair, &after)?;
 		rep.done = true;
 		Ok(())
 	}
@@ -166,7 +190,7 @@ impl Workspaces {
 		&self,
 		req: &Request,
 		id: MsgId,
-		rx: &mut mpsc::Receiver<WsMsg>,
+		rx: &mut AnswerRx,
 		ops: &[Op],
 		rep: &mut WsReport,
 		bin: &mut Bin,
@@ -220,7 +244,13 @@ impl Workspaces {
 			self.send(peer, id, WsMsg::Get { paths: chunk.to_vec() }).await;
 		}
 		while !want.is_empty() {
-			let Ok(msg) = recv(rx).await else { break };
+			let msg = match rx.recv().await {
+				Ok(m) => m,
+				Err(e) => {
+					failed.push(format!("{e:#}"));
+					break;
+				}
+			};
 			match msg {
 				WsMsg::Blob {
 					path,
@@ -259,7 +289,14 @@ impl Workspaces {
 		failed.extend(want.into_keys().map(|p| format!("{p}: no answer from {peer}")));
 		// What goes there: files, the near version of each conflict whose far version landed here, removals.
 		let mut pending = HashSet::new();
+		let mut open = true;
 		for op in ops {
+			while open && pending.len() >= WINDOW {
+				open = settle(rx, &mut pending, &mut done, &mut failed).await;
+			}
+			if !open {
+				break;
+			}
 			let (entry, msg) = match op {
 				Op::Push { entry, expect, bin } => (
 					entry,
@@ -296,19 +333,8 @@ impl Workspaces {
 				self.send_file(peer, id, root, &entry.path).await;
 			}
 		}
-		while !pending.is_empty() {
-			let Ok(msg) = recv(rx).await else { break };
-			match msg {
-				WsMsg::Done { path, error } if pending.remove(&path) => match error {
-					None => drop(done.insert(path)),
-					Some(e) => failed.push(format!("{path}: {}", clean(&e))),
-				},
-				WsMsg::Refused { reason } => {
-					failed.push(format!("the far node ended the pass: {}", clean(&reason)));
-					break;
-				}
-				_ => {}
-			}
+		while open && !pending.is_empty() {
+			open = settle(rx, &mut pending, &mut done, &mut failed).await;
 		}
 		failed.extend(pending.into_iter().map(|p| format!("{p}: no answer from {peer}")));
 		failed.sort();
@@ -355,8 +381,8 @@ impl Workspaces {
 }
 
 /// The far manifest: `Files` and its parts.
-async fn far_files(rx: &mut mpsc::Receiver<WsMsg>) -> Result<(Vec<FileEntry>, Vec<String>, Option<String>)> {
-	let (mut files, parts, skipped, head) = match recv(rx).await? {
+async fn far_files(rx: &mut AnswerRx) -> Result<(Vec<FileEntry>, Vec<String>, Option<String>)> {
+	let (mut files, parts, skipped, head) = match rx.recv().await? {
 		WsMsg::Files {
 			files,
 			parts,
@@ -370,7 +396,7 @@ async fn far_files(rx: &mut mpsc::Receiver<WsMsg>) -> Result<(Vec<FileEntry>, Ve
 		bail!("the far manifest comes in {parts} parts, over {MAX_LIST_PARTS}")
 	}
 	for _ in 0..parts {
-		match recv(rx).await? {
+		match rx.recv().await? {
 			WsMsg::FilesPart { files: more } => files.extend(more),
 			WsMsg::Refused { reason } => bail!("{}", clean(&reason)),
 			_ => bail!("the far node answered out of turn"),

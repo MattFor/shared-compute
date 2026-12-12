@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use sc_config::{WorkspaceConfig, os};
 use sc_jobs::fsx;
 use sc_proto::Have;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,23 +15,51 @@ use std::time::{Duration, SystemTime};
 /// Temporary files of passes start with this; no manifest lists them.
 pub const TMP: &str = ".sc-ws-tmp-";
 
-/// The manifest of `root` within `cfg`'s caps, and the paths the caps left out. Temporary files of passes are left
-/// out too and removed: the caller holds `root`, so no pass writes them now.
+/// The manifest of `root` within `cfg`'s caps, and the paths the caps left out. The caps apply before hashing, so a
+/// folder over them costs a walk, not a read of every file. Temporary files of passes are left out too and
+/// removed: the caller holds `root`, so no pass writes them now.
 pub fn scan(root: &Path, hash_cache: &Path, cfg: &WorkspaceConfig, whose: &str) -> Result<(Files, Vec<String>)> {
-	let stale = RefCell::new(Vec::new());
+	let mb = |v: u64| v.saturating_mul(1 << 20);
+	let (max_file, max_total) = (mb(cfg.max_file_mb), mb(cfg.max_total_mb));
+	let (stale, big, seen) = (
+		RefCell::new(Vec::new()),
+		RefCell::new(Vec::new()),
+		Cell::new((0u64, 0u64)),
+	);
 	let files = sc_jobs::manifest::build_with(root, hash_cache, &|rel: &str| {
-		let tmp = rel.rsplit('/').next().is_some_and(|f| f.starts_with(TMP));
-		if tmp {
+		if rel.rsplit('/').next().is_some_and(|f| f.starts_with(TMP)) {
 			stale.borrow_mut().push(rel.to_string());
+			return false;
 		}
-		!tmp
+		let (n, total) = seen.get();
+		if n > cfg.max_files || total > max_total {
+			return false;
+		}
+		let size = fs::symlink_metadata(root.join(rel)).map_or(0, |m| m.len());
+		if size > max_file {
+			big.borrow_mut().push(rel.to_string());
+			return false;
+		}
+		seen.set((n + 1, total.saturating_add(size)));
+		true
 	})?;
 	for rel in stale.into_inner() {
 		if let Some(abs) = fsx::existing(root, &rel) {
 			let _ = fs::remove_file(abs);
 		}
 	}
-	cap(files, cfg, whose)
+	let (n, total) = seen.get();
+	if n > cfg.max_files || total > max_total {
+		bail!(
+			"{whose} folder holds more than [workspace] max_files ({}) files or max_total_mb ({}) MB: ignore some in \
+			 .shared-compute-ignore",
+			cfg.max_files,
+			cfg.max_total_mb
+		)
+	}
+	let (files, mut skipped) = cap(files, cfg, whose)?;
+	skipped.extend(big.into_inner());
+	Ok((files, skipped))
 }
 
 /// What `rel` holds under `root` now: nothing (or a missing folder on the way), a file's hash or a link's target.
@@ -236,5 +264,31 @@ mod tests {
 		assert_eq!(files.keys().collect::<Vec<_>>(), ["src/a"]);
 		assert!(skipped.is_empty());
 		assert!(!root.join(format!("src/{TMP}x1")).exists());
+	}
+
+	#[test]
+	fn a_folder_over_the_caps_is_refused_before_it_is_read() {
+		let d = tempfile::tempdir().unwrap();
+		let (root, cache) = (d.path().join("root"), d.path().join("hashes.jsonl"));
+		fs::create_dir_all(&root).unwrap();
+		for i in 0..50 {
+			fs::write(root.join(format!("f{i}")), "x").unwrap();
+		}
+		fs::write(root.join("big"), vec![0u8; (1 << 20) + 1]).unwrap();
+		let cfg = WorkspaceConfig {
+			max_files: 5,
+			max_file_mb: 1,
+			..Default::default()
+		};
+		let e = scan(&root, &cache, &cfg, "this").unwrap_err().to_string();
+		assert!(e.contains("max_files (5)"), "{e}");
+		let hashed = fs::read_to_string(&cache).unwrap_or_default().lines().count();
+		assert!(hashed <= 6, "{hashed} files hashed");
+		let cfg = WorkspaceConfig {
+			max_file_mb: 1,
+			..Default::default()
+		};
+		let (files, skipped) = scan(&root, &cache, &cfg, "this").unwrap();
+		assert_eq!((files.len(), skipped), (50, vec!["big".to_string()]));
 	}
 }

@@ -582,8 +582,11 @@ What a peer with the right can do here, by plain passes it opens:
   So treat `workspace` like `jobs`: grant it only to machines you would let run commands as you.
 - It cannot: touch `.git` (so no hooks, no `.git/config`), write through a symlinked folder or outside the root,
   reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), shared-compute's own
-  folders, or a folder whose key differs. It cannot destroy work: every file it removes or replaces goes into this
-  node's bin (`workspace.bin_days`, `bin_mb`); a full bin refuses the change.
+  folders, or a folder whose key differs. It cannot read, replace or remove an ignored or skipped file: only paths
+  of the manifest this node sent in that pass.
+- A file it removes goes into this node's bin (`workspace.bin_days`, `bin_mb`; a full bin refuses the change). A
+  file it replaces goes there only when the peer asks, as an honest one-way pass does. So a lying peer can
+  overwrite a file it may write and leave no copy here.
 
 The rules that hold this:
 
@@ -603,9 +606,12 @@ The rules that hold this:
   can run any command the person can.
 - The hint line holds only a node name that passes the name rule, commit ids that are hex digits, and numbers. Far
   paths and errors never reach a session unasked; `workspace status` prints them to the person.
-- What one peer can make a node do is bounded: 4 served passes at once, 30 opens a minute per peer, 60 s of silence
-  ends a pass with its temporary files, 32 manifest parts, 1000 paths per request, 64 files on their way at once,
-  and this node's own `max_files`, `max_total_mb` and `max_file_mb` for what it takes in one pass.
+- What one peer can make a node do is bounded: 4 served passes at once, 30 opens a minute per peer (counted before
+  the right, so a peer without it gets at most 30 refusals a minute), 60 s of silence ends a pass with its
+  temporary files, 32 manifest parts, 1000 paths per request, 64 files on their way at once, and this node's own
+  `max_files`, `max_total_mb` and `max_file_mb` for what it takes in one pass. A folder over the caps is refused
+  during the walk, before its files are read. Answers for a pass this node opened hold at most 64 MiB; more ends
+  the pass.
 - A status holds the folder for its scan and removes temporary files that a stopped pass left there
   (`.sc-ws-tmp-*`). It writes nothing else.
 - Limits: the check before a rename and the rename are two steps, so an edit saved in the microseconds between

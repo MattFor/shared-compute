@@ -56,11 +56,16 @@ impl Two {
 	}
 
 	async fn pass(&self, mode: Mode, one_way: bool) -> WsReportT {
+		self.pass_at("proj", "~/proj", mode, one_way).await
+	}
+
+	/// A pass between a's `here` and b's `far`.
+	async fn pass_at(&self, here: &str, far: &str, mode: Mode, one_way: bool) -> WsReportT {
 		let own = vec![self.homes[0].join("own")];
-		let folder = root::local(&self.homes[0].join("proj"), &self.homes[0], &own).unwrap();
+		let folder = root::local(&self.homes[0].join(here), &self.homes[0], &own).unwrap();
 		let req = Request {
 			peer: "b".into(),
-			far: folder.rel.clone(),
+			far: far.into(),
 			folder,
 			one_way,
 			mode,
@@ -200,4 +205,178 @@ async fn a_pass_waits_while_a_job_or_another_pass_holds_the_folder() {
 	let e = t.pass(Mode::Pass, false).await.error.unwrap();
 	assert!(e.contains("a job of this node runs from"), "{e}");
 	assert_eq!(t.read(1, "proj/f"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_of_many_files_both_ways_ends() {
+	let t = Two::new(true);
+	for i in 0..500 {
+		t.write(0, &format!("proj/a/{i}"), "a");
+		t.write(1, &format!("proj/b/{i}"), "b");
+	}
+	let r = tokio::time::timeout(Duration::from_secs(60), t.pass(Mode::Pass, false))
+		.await
+		.expect("the pass ends");
+	assert_eq!(
+		(r.error.as_deref(), r.failed.len(), r.push.len(), r.pull.len()),
+		(None, 0, 500, 500)
+	);
+	assert_eq!(
+		(t.read(1, "proj/a/499").as_deref(), t.read(0, "proj/b/499").as_deref()),
+		(Some("a"), Some("b"))
+	);
+}
+
+/// Node b alone, its home `proj` a repository with an ignored `.env`; frames a test crafts as node a go to it, and
+/// what it sends comes back on the receiver.
+#[test]
+fn a_far_node_reads_removes_and_replaces_only_files_of_its_manifest() {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let (tx, mut rx) = mpsc::channel(256);
+	let mut b = Workspaces::new("b", Paths::from_home(&home.join("sc-b")), tx);
+	b.home = Some(home.clone());
+	let proj = home.join("proj");
+	for (rel, text) in [
+		("src/a", "a"),
+		(".gitignore", ".env\n"),
+		(".env", "TOKEN=1"),
+		(
+			".git/config",
+			"[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n",
+		),
+		(".git/HEAD", "ref: refs/heads/main\n"),
+	] {
+		fs::create_dir_all(proj.join(rel).parent().unwrap()).unwrap();
+		fs::write(proj.join(rel), text).unwrap();
+	}
+	let key = root::local(&proj, &home, &[]).unwrap().key;
+	let cfg = Config::default();
+	let pass = MsgId::random();
+	let send = |from: &str, msg: WsMsg| b.deliver(&cfg, from, WorkspaceFrame { pass, msg }, true);
+	let mut answers = || {
+		let mut out = Vec::new();
+		while let Ok((to, f)) = rx.try_recv() {
+			assert_eq!((to.as_str(), f.pass), ("a", pass));
+			out.push(f.msg);
+		}
+		out
+	};
+	send(
+		"a",
+		WsMsg::Open {
+			key,
+			path: "~/proj".into(),
+			one_way: false,
+		},
+	);
+	let listed: Vec<String> = match &answers()[..] {
+		[WsMsg::Files { files, .. }] => files.iter().map(|f| f.path.clone()).collect(),
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(listed, [".gitignore", "src/a"]);
+	// What a file holds, as a peer that read it would claim (check_rel keeps `disk::now` out of `.git`).
+	let have = |rel: &str| {
+		let hash = <sha2::Sha256 as sha2::Digest>::digest(fs::read(proj.join(rel)).unwrap()).to_vec();
+		Some(sc_proto::Have { hash, link: None })
+	};
+	let entry = |path: &str| FileEntryT {
+		path: path.into(),
+		hash: vec![1; 32],
+		size: 1,
+		..Default::default()
+	};
+	let refused = |msgs: Vec<WsMsg>| -> Vec<String> {
+		msgs.into_iter()
+			.filter_map(|m| match m {
+				WsMsg::Done { path, error: Some(_) } => Some(path),
+				_ => None,
+			})
+			.collect()
+	};
+
+	let paths = [".git/config", ".env", "../x", "src/a"].map(String::from).to_vec();
+	let got = answers_after(&send, &mut answers, WsMsg::Get { paths });
+	assert!(
+		got.iter()
+			.any(|m| matches!(m, WsMsg::Blob { path, .. } if path == "src/a"))
+	);
+	assert_eq!(refused(got), [".git/config", ".env", "../x"]);
+
+	let puts = [
+		WsMsg::Put {
+			entry: entry(".git/hooks/pre-commit"),
+			expect: None,
+			keep_as: None,
+			bin: false,
+		},
+		WsMsg::Put {
+			entry: entry("src/new"),
+			expect: None,
+			keep_as: Some(".git/x".into()),
+			bin: false,
+		},
+		WsMsg::Put {
+			entry: entry(".env"),
+			expect: have(".env"),
+			keep_as: None,
+			bin: false,
+		},
+		WsMsg::Remove {
+			path: ".git/HEAD".into(),
+			expect: have(".git/HEAD").unwrap(),
+		},
+		WsMsg::Remove {
+			path: ".env".into(),
+			expect: have(".env").unwrap(),
+		},
+		WsMsg::Blob {
+			path: "src/a".into(),
+			offset: 0,
+			data: b"x".to_vec(),
+			last: true,
+		},
+	];
+	for m in puts {
+		let got = answers_after(&send, &mut answers, m);
+		assert_eq!(refused(got).len(), 1);
+	}
+	// Frames from another node for this pass go nowhere.
+	send(
+		"c",
+		WsMsg::Get {
+			paths: vec!["src/a".into()],
+		},
+	);
+	assert!(answers().is_empty());
+	for (rel, text) in [
+		(".env", "TOKEN=1"),
+		(".git/HEAD", "ref: refs/heads/main\n"),
+		("src/a", "a"),
+	] {
+		assert_eq!(fs::read_to_string(proj.join(rel)).unwrap(), text, "{rel}");
+	}
+	assert!(!proj.join(".git/hooks").exists() && !proj.join("src/new").exists());
+}
+
+type FileEntryT = sc_proto::FileEntry;
+
+fn answers_after(send: &dyn Fn(&str, WsMsg), answers: &mut dyn FnMut() -> Vec<WsMsg>, m: WsMsg) -> Vec<WsMsg> {
+	send("a", m);
+	answers()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clones_of_one_project_keep_their_own_base() {
+	let t = Two::new(true);
+	let origin = "[remote \"origin\"]\n\turl = https://example.org/alice/app.git\n";
+	for (i, dir) in [(0, "proj"), (0, "clone"), (1, "proj")] {
+		t.write(i, &format!("{dir}/.git/config"), origin);
+	}
+	t.write(0, "proj/f", "f");
+	t.write(1, "proj/f", "f");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	// The clone never held f: what b holds is new to it, not a file it removed.
+	let r = t.pass_at("clone", "~/proj", Mode::Status, false).await;
+	assert_eq!((r.error, r.pull, r.remove_there), (None, vec!["f".to_string()], vec![]));
 }

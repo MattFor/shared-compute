@@ -8,14 +8,15 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-fn base_file(paths: &Paths, peer: &str, key: &str) -> PathBuf {
-	let key = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(key))[..16];
+/// `pair` names the two folders: project key, the root here and the far path.
+fn base_file(paths: &Paths, peer: &str, pair: &str) -> PathBuf {
+	let key = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(pair))[..16];
 	paths.workspace_bases().join(format!("{peer}-{key}.json"))
 }
 
-/// The base of `peer` and project `key`: empty when there is none yet, or it cannot be read.
-pub fn base(paths: &Paths, peer: &str, key: &str) -> Base {
-	let text = std::fs::read_to_string(base_file(paths, peer, key)).unwrap_or_default();
+/// The base of `peer` and the folder pair `pair`: empty when there is none yet, or it cannot be read.
+pub fn base(paths: &Paths, peer: &str, pair: &str) -> Base {
+	let text = std::fs::read_to_string(base_file(paths, peer, pair)).unwrap_or_default();
 	let m: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
 	m.into_iter()
 		.filter_map(|(p, v)| {
@@ -34,8 +35,8 @@ pub fn base(paths: &Paths, peer: &str, key: &str) -> Base {
 		.collect()
 }
 
-/// Keep `b` as the base of `peer` and project `key`.
-pub fn save_base(paths: &Paths, peer: &str, key: &str, b: &Base) -> Result<()> {
+/// Keep `b` as the base of `peer` and the folder pair `pair`.
+pub fn save_base(paths: &Paths, peer: &str, pair: &str, b: &Base) -> Result<()> {
 	let m: BTreeMap<&String, String> = b
 		.iter()
 		.map(|(p, h)| {
@@ -46,7 +47,7 @@ pub fn save_base(paths: &Paths, peer: &str, key: &str, b: &Base) -> Result<()> {
 			(p, v)
 		})
 		.collect();
-	write(&base_file(paths, peer, key), &serde_json::to_vec(&m)?)
+	write(&base_file(paths, peer, pair), &serde_json::to_vec(&m)?)
 }
 
 /// This node's mirrors.
@@ -99,6 +100,7 @@ mod tests {
 		assert!(base(&paths, "far", "k").is_empty());
 		save_base(&paths, "far", "k", &b).unwrap();
 		assert_eq!(base(&paths, "far", "k"), b);
-		assert!(base(&paths, "far", "other").is_empty(), "one base per project");
+		assert!(base(&paths, "far", "other").is_empty(), "one base per pair of folders");
+		assert!(base(&paths, "near", "k").is_empty(), "one base per peer");
 	}
 }
