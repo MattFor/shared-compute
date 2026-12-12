@@ -130,10 +130,11 @@ pub fn rel_string(rel: &Path) -> Option<String> {
 }
 
 /// Kill what a command `pid` started and [`kill_tree`] cannot reach: every process whose environment holds `mark`
-/// (one `KEY=VALUE` entry) or whose session `pid` leads (Unix; a command started through `setsid`). A process that
-/// both cleared its environment and started a session of its own is not found. Sweeps again until none is left,
-/// since one may fork while the others die (at most 20 rounds); never this process. Call it before `pid` is reaped,
-/// so its id cannot have been reused. Returns how many it killed.
+/// (one `KEY=VALUE` entry) or whose session `pid` leads (Unix; a command started through `setsid`). Not found: a
+/// process that started a session of its own and cleared or overwrote its initial environment. Sweeps again while
+/// any is found, a few ms apart, since one may fork while the others die: at most 20 rounds, so one that forks
+/// faster than that outlives it. Never this process. Call it before `pid` is reaped, so its id cannot have been
+/// reused. Returns how many it killed.
 pub fn kill_marked(pid: u32, mark: &str) -> usize {
 	use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 	let (me, leader) = (sysinfo::Pid::from_u32(std::process::id()), sysinfo::Pid::from_u32(pid));
@@ -154,6 +155,8 @@ pub fn kill_marked(pid: u32, mark: &str) -> usize {
 			break;
 		}
 		killed += hits.into_iter().filter(|p| p.kill()).count();
+		// Time for a child forked by one just killed to show in the next scan.
+		std::thread::sleep(std::time::Duration::from_millis(5));
 	}
 	killed
 }
