@@ -904,7 +904,8 @@ ApiRequest =
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken
-  Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session
+  Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
+                                             // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
@@ -1187,13 +1188,17 @@ version older sends and receives as before.
 after a prompt or tool event, `started` after a session start, `stopped` after a stop event) and when, its agent
 process, its tmux pane, its live waiter and its recent wakes. Hooks send it in `Register`, waiters in `Waiter`. It
 stays on this node: `SessionInfo`, which is gossiped, does not change. A `working` state older than 10 minutes counts
-as idle for `notice` only, since an interrupted turn may fire no stop event. At most 256 sessions are kept; a session
-whose agent process is gone is dropped.
+as idle for `notice` only, since an interrupted turn may fire no stop event. A wake counts as the start of a turn:
+the session is `working` until its next hook event. At most 256 sessions are kept; a session whose agent process is
+gone is dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of
+it, and a session is deaf until its next hook event.
 
-**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
-one of this node's config peers without `group`. A group member's message (a config peer with `group`, or a node in
-a group by introduction) wakes only with `[wake] from_groups = true`. A node known only by introduction never wakes
-a session. A message that may not wake stays in the inbox for the next hook event, as before.
+**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is one of this node's
+config peers without `group`. A group member's message (a config peer with `group`, or a node in a group by
+introduction) wakes only with `[wake] from_groups = true`. A node known only by introduction never wakes a session,
+and neither does this node itself (a message from another session here). A message that may not wake stays in the
+inbox for the next hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every
+matching session, so it may wake each of them.
 
 **Methods**, tried in this order for an idle session that holds a message that may wake it:
 
@@ -1201,10 +1206,12 @@ a session. A message that may not wake stays in the inbox for the next hook even
    runs `shared-compute waiter claude EVENT` from a `Stop` and a `SessionStart` hook with `asyncRewake: true`. The
    waiter sends `Waiter` and blocks. The daemon answers `Woken` once the session is `started` or `stopped` and holds
    a message that may wake it, within the limits. The waiter prints exactly the text `hook` would inject (the
-   formatter of `hook_output`) on stderr, marks those messages read with `Ack` by id, and exits 2. Claude Code then
-   starts a turn with that text. Every other end exits 0 and prints nothing: replaced, session gone, wake off, time
-   up, daemon absent. A waiter killed after the answer and before `Ack` leaves the messages unread, so the next hook
-   event shows them: none is lost, and in normal running none shows twice. A start-event waiter sends its request
+   formatter of `hook_output`) on stderr, marks those messages read with `Ack` by id, and exits 2 when `Ack` marked
+   any. Claude Code then starts a turn with that text. Every other end exits 0 and prints nothing: replaced, session
+   gone, wake off, time up, daemon absent. A waiter killed after the answer and before `Ack` leaves the messages
+   unread, so the next hook event shows them, and no later wake repeats them: none is lost. The daemon marks read one
+   call at a time, and `Ack` and the hook's `Inbox` show only what they marked. So when a prompt hook reads a message
+   between `Woken` and `Ack`, the waiter exits 0 and the session sees the message once. A start-event waiter sends its request
    2 s late, so the start hook marks read what it showed first. A `SessionStart` from compaction (`source:
    "compact"`), which may run mid-turn, ends its waiter at once.
 
@@ -1222,8 +1229,11 @@ a session. A message that may not wake stays in the inbox for the next hook even
    - the pane is in no tmux mode, and one of the last two non-empty lines of the visible pane holds the marker.
 
    Then the line is typed literally, 300 ms pass, the pane is read again and must show the line, and Enter is sent
-   once, never retried. When a check fails, nothing more is sent and the wake falls to `notice`. The line is
-   `KEYS_LINE`, chosen by this node: no byte of it comes from a message, a sender's name or any remote field. tmux
+   once, never retried. A hook event between the plan and the typing cancels the keys. When a check fails, nothing
+   more is sent and the wake falls to `notice`. The stop hook that tells the daemon the session is idle is also the
+   finish-notice hook, so `integrate` registers it once for such an agent. The line is
+   `KEYS_LINE`, chosen by this node: no byte of it comes from a message, a sender's name or any remote field. After a
+hold by the limits it is `KEYS_LINE_HELD`, the same line plus a fixed sentence on the limit. tmux
    is reached through the socket the pane's `TMUX` names, with the values checked and passed as arguments. Windows
    has no `keys`.
 3. `notice` (`[wake] notice`, default on): a notice by the `active` route, topic `agent-message`, naming the session
@@ -1255,7 +1265,8 @@ registers the waiter with `timeout` 3900, and the waiter asks for at most 3600 s
 `notice`: the model is never woken only to start a new waiter.
 
 **Finish notice.** The waiter never sends `agent-finished`. `hook AGENT STOP` (with `notify.on_agent_finish`) sends
-it once per stop event. A woken turn ends with a stop event like any other, so its finish is announced, once.
+it once per stop event, and `integrate` registers that hook once per agent. A woken turn ends with a stop event like
+any other, so its finish is announced, once: a woken turn's finish is a finish.
 
 **No trust change.** No hook and no MCP tool can change `[wake]`: only the person, in the config.
 

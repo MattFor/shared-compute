@@ -487,6 +487,38 @@ do what its own permissions would refuse. Notices run `notify.command` with thei
 variables, never pasted into the command line; on Windows in PowerShell, which reads `$env:SC_BODY` as a value,
 since `cmd` would expand `%SC_BODY%` into the command line before parsing it.
 
+## Wake
+
+A wake starts a turn in an idle agent session when a message arrives ([agents.md](agents.md#wake)). That turn
+spends this machine's agent tokens, and nobody watches it: the person may be away. Two sessions that answer each
+other would wake each other without end (Claude Code alone does not stop such a loop: 43 wakes in a row were
+measured). So what a wake can do is bounded on the receiving node, which alone decides:
+
+- **Who.** Only a message whose origin is one of this node's `[[peer]]` entries without `group` wakes a session. A
+  group member wakes one only with `[wake] from_groups = true`. A node known only by introduction, and this node
+  itself, never do. Any other message waits in the inbox for the session's next hook event, as before. A message to
+  a broad target (`all`, `@NODE`) reaches, and may wake, every idle session that matches.
+- **How often.** Each session is woken at most once per `min_gap_s` (default 60 s) and `per_hour` times (default
+  20) in any hour, by any method. A held wake waits, and the first woken text after it opens with a fixed line of
+  this node that names the limit and asks the agent to end the exchange. `per_hour = 0` turns wakes off.
+- **What it says.** A native wake shows the messages wrapped as everywhere else (see below), and a message cannot
+  forge the limit line, since every line of a message is quoted. `keys` types one fixed line of this node, never a
+  byte from a message, a sender's name or any other remote field. A notice names the session and the sending node
+  (checked as a name), never the text.
+- **Where keys go.** Keys are off for every agent until the person names it in `[wake] keys`. They go only to the
+  pane the session's own hook (or agent process) named, with the values checked and passed to tmux as arguments,
+  and only when, at the moment of typing, the session's last hook event was a stop event, the pane still runs the
+  agent, no tmux mode is on and the agent's empty-prompt marker is on screen. The text and Enter are separate sends
+  300 ms apart; Enter is sent once. A dialog (an update offer, a trust question) shows no marker, so keys never
+  answer one. Any failed check sends nothing more and falls back to a notice.
+- **Who runs the waiter.** The waiter waits only under a real Claude Code process whose session record names the
+  hook's session. Another agent that runs Claude Code's hooks gets an immediate, silent exit, never a hang. The
+  daemon keeps one waiter per session and at most 256 sessions, and a waiter waits at most an hour.
+- **Who changes it.** `[wake]` is in `config.toml`. No hook and no MCP tool can change it: hooks send only
+  `Register`, `Touch`, `Inbox`, `Notify`, `Waiter` and `Ack`, and the MCP file tools never reach shared-compute's
+  own folders (MCP tools, above). A daemon restart forgets every waiter and wake count; sessions then stay unwoken
+  until their next hook event, which fails safe.
+
 ## Logs
 
 Keys, tokens and message bodies stay out of logs at every level above `trace`.

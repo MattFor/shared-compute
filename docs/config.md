@@ -151,6 +151,25 @@ arrived and was refused, it was not lost).
 `notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
 `notify`.
 
+## `[wake]`
+
+How a message wakes an idle agent session on this node: the session starts a turn by itself and sees it. A wake
+spends this machine's agent tokens with nobody watching, so the limits below always apply. Only a message from a
+`[[peer]]` without `group` wakes a session; a message from this node itself or from a node known only by
+introduction never does. [agents.md](agents.md#wake) has the details.
+
+| key           | type    | default | meaning                                                                                                                                            |
+|---------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------|
+| `native`      | boolean | `true`  | Wake Claude Code sessions with their own background hook (`shared-compute waiter`, registered by `integrate`).                                     |
+| `keys`        | list    | `[]`    | Agents (`codex`, `copilot`, `antigravity`) whose idle session is woken by typing one fixed line into its tmux pane. Off until the agent is named.  |
+| `notice`      | boolean | `true`  | Send a notice (topic `agent-message`, route `active`) for an idle session that no other method woke. It names the session and the sender, no text. |
+| `min_gap_s`   | integer | `60`    | Shortest time between two wakes of one session, in seconds (at most 3600 counts).                                                                  |
+| `per_hour`    | integer | `20`    | Most wakes of one session in any hour; `0` turns every wake off.                                                                                   |
+| `from_groups` | boolean | `false` | Let members of this node's groups wake sessions too.                                                                                               |
+
+A wake the limits hold back waits until they allow it, and its woken text then says so. No hook and no MCP tool can
+change this section.
+
 ## `[daemon]`
 
 | key          | type   | default | meaning                                                                                                                                                                                                                                                                                                                 |

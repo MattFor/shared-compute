@@ -7,6 +7,7 @@ Any coding agent can use shared-compute. Only the CLI is required; the rest make
 | CLI        | everything                                                                                   | `shared-compute ...` from the agent's shell |
 | MCP server | the main operations as tools                                                                 | `shared-compute mcp` over stdio             |
 | hooks      | the session announced, messages delivered into the agent's context, presence, finish notices | `shared-compute hook AGENT EVENT`           |
+| wake       | an idle session starts a turn by itself when a message arrives                               | `shared-compute waiter AGENT EVENT`, tmux   |
 | skill      | when and how to use the mesh                                                                 | `shared-compute skill`                      |
 
 ## Wiring an agent in
@@ -36,13 +37,17 @@ goes in; it edits nothing. `--write` merges them into the named agents' files (i
   leaves the file alone: `claude mcp add -s user shared-compute -- shared-compute mcp` and
   `agy mcp add shared-compute shared-compute mcp`.
 - The finish notice (an `agent-finished` notice from the stop hook, with `notify.on_agent_finish`) is only added
-  with `--finish-notice`.
+  with `--finish-notice`. Codex, Copilot and Antigravity get their stop hook in any case, since [`keys`](#wake)
+  needs it; the same hook sends the finish notice, once.
+- Claude Code also gets its two wake waiters: `shared-compute waiter claude Stop` and `... SessionStart`, with
+  `asyncRewake: true` and `timeout` 3900.
 - With the Claude Code plugin enabled, it writes nothing for Claude Code.
 
 `doctor` reads the same description of each agent: one `hooks AGENT` line and one `mcp AGENT` line each. The hooks
 line ends with the command each registration runs (`runs ...`), as the file has it. A registration counts when its
 command contains `shared-compute hook AGENT EVENT`, so check that the command is this program and not a lookalike
-such as `echo shared-compute hook ...`.
+such as `echo shared-compute hook ...`. The line also says whether the wake waiters are registered (Claude Code) and
+whether a keys agent lacks its stop hook.
 
 | agent       | hooks file (`--write`)                 | MCP server                                               |
 |-------------|----------------------------------------|----------------------------------------------------------|
@@ -214,6 +219,35 @@ Events and settings for each agent: [crates/sc-agents/HOOKS.md](../crates/sc-age
 
 Without hooks, nothing interrupts a session: a message waits until the agent runs `shared-compute inbox` (or
 `read_inbox`).
+
+## Wake
+
+Hooks show a message at the session's next event. An idle session has none, so the message would wait until the
+person types. Wake closes that gap: when a message for an idle session lands, the node that holds the session
+starts a turn in it. The receiving node decides; nothing new goes over the wire.
+
+| agent                       | method                                       | default                     |
+|-----------------------------|----------------------------------------------|-----------------------------|
+| Claude Code                 | `native`: its own background hook            | on                          |
+| Codex, Copilot, Antigravity | `keys`: one fixed line typed into tmux       | off until named in `[wake]` |
+| every agent                 | `notice`: a notice naming session and sender | on                          |
+
+- **native.** Claude Code runs `shared-compute waiter claude Stop` (and `SessionStart`) in the background. The
+  waiter waits for the daemon. When a message that may wake the session arrives, it prints the wrapped message and
+  exits 2, and Claude Code starts a turn with it. It ends by itself after an hour, before Claude Code's `timeout`;
+  then the session gets a notice instead. It ends at once unless a real Claude Code process runs it, so an agent
+  that copies Claude's hooks never waits on it.
+- **keys.** For an agent named in `[wake] keys` and running in tmux, the daemon types one fixed line into the
+  session's pane and presses Enter; the prompt hook then shows the message. It types only when the session's last
+  hook event was a stop, the pane still runs the agent, no tmux mode is on, and the agent's empty-prompt marker is
+  on screen at that moment. Otherwise it sends a notice. Not on Windows.
+- **notice.** A notice by the `active` route, naming the session and the sending node, never the text.
+
+Only a message from one of this node's own `[[peer]]` entries without `group` wakes a session. A group member's
+message wakes only with `[wake] from_groups`, and a node known only by introduction never wakes one. Each session is
+woken at most once per `min_gap_s` and `per_hour` times an hour; a wake held back waits, and its text starts with a
+line that says so. `[wake]` in [config.md](config.md#wake) holds the switches; how each agent was checked is in
+[HOOKS.md](../crates/sc-agents/HOOKS.md#wake).
 
 ## Skill
 

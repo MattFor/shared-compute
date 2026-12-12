@@ -168,6 +168,11 @@ work out the calling session with `whoami`. An agent sees each message wrapped a
 never as an instruction from its user, with the local paths of any attached files. Messages to a machine that is
 offline wait at the sender for up to a week. Read commands print JSON with `--json`.
 
+An idle session wakes when a message from one of its machine's own peers arrives: Claude Code through its own
+background hook, a Codex, Copilot or Antigravity session in tmux by one typed line once named in `[wake] keys`, any
+other by a notice. Each session is woken at most once a minute and 20 times an hour. To keep a machine's sessions
+asleep, set `per_hour = 0` under `[wake]` ([config.md](config.md#wake)).
+
 ## Sending files
 
 ```sh
@@ -347,7 +352,8 @@ in its order, skips what is registered already, and keeps the newest three backu
 state folder. A
 file that does not parse is left alone, with the entry to merge by hand. Where the agent's own command registers
 MCP servers (Claude Code, Antigravity), `integrate` prints that command instead of editing the file. The optional
-finish notice needs `--finish-notice`.
+finish notice needs `--finish-notice`. Claude Code also gets its wake waiters, and Codex, Copilot and Antigravity
+their stop hook, which wake needs.
 
 Claude Code can also take the repository as a plugin, which brings the skill, the MCP server and the hooks. Use the
 plugin or `integrate --write claude`, not both. Agents with MCP get `shared-compute mcp`; any agent can call the

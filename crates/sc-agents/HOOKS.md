@@ -5,8 +5,8 @@ hook receives and prints, and whether the printed text reaches the model. `share
 reads the input, and `hook_output` prints the output.
 
 "How verified" names what was read. Claude Code was checked end to end. For the other five, the formats come
-from the installed build's own schema, source or documentation, and none was run with a hook. Versions are the
-ones examined. Recheck an agent after a major update.
+from the installed build's own schema, source or documentation. Codex, Copilot and Antigravity hooks were later
+seen running live (see Wake). Versions are the ones examined. Recheck an agent after a major update.
 
 ## Summary
 
@@ -31,6 +31,38 @@ Not registered by `hook_events`, offered separately by `integrate`:
 | cursor      | `beforeSubmitPrompt`                                      | `stop`                        | no (an empty reply blocks only `failClosed` hooks) |
 | vibe        | `pre_agent`                                               | `post_agent`                  | no (empty stdout is a no-op)                       |
 | antigravity | none (`PreInvocation` also fires after every tool result) | `Stop`                        | yes, every event: print `{}`                       |
+
+## Wake
+
+How each adapter wakes an idle session (DESIGN.md, Agents, Wake). `wake_events` are the events whose background
+hook runs `shared-compute waiter`; `prompt_marker` is the text that shows an empty prompt with no dialog open,
+looked for in the last two non-empty lines of the pane.
+
+| agent              | method        | `wake_events` / `prompt_marker` | how verified                                                                                                                                                                        |
+|--------------------|---------------|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with `shared-compute waiter` against a scratch daemon (see below)                   |
+| Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured by the orchestrator: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted |
+| Copilot 1.0.124    | `keys`        | none / `/ commands`             | measured by the orchestrator, the same way as Codex                                                                                                                                 |
+| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by the orchestrator, the same way as Codex                                                                                                                                 |
+| Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                                  |
+| Cursor             | `notice` only | none / none                     | submission measured, turn not measured: the account was out of usage, and no positive marker exists                                                                                 |
+
+- **The waiter's lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s, silently).
+  Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
+  sleep ended the hook at about 610 s with no wake. `integrate` registers the waiter with `timeout` 3900 and the
+  waiter asks the daemon for at most 3600 s.
+- **The waiter needs a real Claude Code above it.** On this machine `cursor-agent` and `agent` start "Grok Build
+  2.0.15", which ran Claude Code's hooks from Claude's settings file and registered as a `claude` session with no
+  pid (measured by the orchestrator). An agent that runs Claude's hooks without knowing `asyncRewake` would wait
+  for the waiter at every stop. So the waiter ends at once, silently, unless the nearest `claude` process above it
+  has a session record (`~/.claude/sessions/<pid>.json`) naming the hook's `session_id`. The Cursor adapter
+  above was examined against cursor-agent 2026.11 and is unverified against this build.
+- **Keys agents need their stop hook.** The daemon learns that a Codex, Copilot or Antigravity session is idle
+  only from its stop event (`Stop`, `agentStop`, `Stop`). `integrate` registers it with the other hooks, and
+  `doctor` says when it is missing. Codex passes `TMUX` and `TMUX_PANE` to its hooks only as an inference (the
+  Codex process has them); when a hook lacks them, the pane comes from the agent process's own environment.
+- **Dialogs.** Codex shows an update dialog a few seconds after start (Enter installs) and a trust dialog (Enter
+  saves). Neither shows the marker, so keys never answer them. The pane is read at the moment of typing.
 
 ## Claude Code (`claude`)
 
