@@ -501,6 +501,7 @@ impl Shared {
 		let rules = KeptRules::of(spec);
 		let mut hashes: Option<HashCache> = None;
 		let mut inc = Incoming::default();
+		let mut sent: HashSet<String> = HashSet::new();
 		let mut accepted = false;
 		let grace = Duration::from_secs(self.cfg.jobs.orphan_grace_s);
 		let mut last_seen = Instant::now();
@@ -534,6 +535,11 @@ impl Shared {
 					let _ = ev(JobEvent::Queued { ahead }).await;
 				}
 				JobMsg::Need { paths } => {
+					// Each file goes once per attempt: a repeat would make this node upload without end.
+					if let Some(p) = paths.iter().find(|p| !sent.insert(p.to_string())) {
+						sink.send(JobMsg::Cancel).await;
+						bail!("{node} asked for {} twice: job stopped", p.escape_debug())
+					}
 					let files: Vec<&FileEntry> = paths
 						.iter()
 						.filter_map(|p| by_path.get(p.as_str()).copied())

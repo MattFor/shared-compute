@@ -1379,3 +1379,75 @@ async fn an_executor_sends_nothing_back_unasked() {
 	assert!(!evs.iter().any(|e| matches!(e, JobEvent::Artefact { .. })), "{evs:?}");
 	assert!(!dl.join("out.bin").exists());
 }
+
+/// An executor that asks for a file again, in the same `Need` or a later one, gets it at most once and the job stops
+/// (A5 of the agent-surface review): a repeated `Need` cannot make this node upload without end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_up_at_most_once_per_attempt() {
+	for needs in [vec![vec!["big.bin"; 200]], vec![vec!["big.bin"], vec!["big.bin"]]] {
+		let home = tempfile::tempdir().unwrap();
+		let root = home.path().join("project");
+		write(&root, "big.bin", &"x".repeat(100_000));
+		let (tx, mut rx) = mpsc::channel(64);
+		let origin = Arc::new(Origin::new(
+			Arc::new(cfg("alpha", 0)),
+			Paths::from_home(&home.path().join("a")),
+			tx,
+			Arc::new(|_| true),
+		));
+		let o2 = origin.clone();
+		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let s2 = sent.clone();
+		let rounds = needs.len();
+		tokio::spawn(async move {
+			let mut seq = 0u32;
+			let mut say = |job: JobId, msg: JobMsg| {
+				o2.deliver("beta", JobFrame { job, seq, msg });
+				seq += 1;
+			};
+			let mut needs = needs.into_iter();
+			while let Some((_, f)) = rx.recv().await {
+				match f.msg {
+					JobMsg::Submit(_) => {
+						say(f.job, JobMsg::Accepted { cached_files: 0 });
+						let paths = needs.next().unwrap().into_iter().map(String::from).collect();
+						say(f.job, JobMsg::Need { paths });
+					}
+					JobMsg::Blob { last: true, .. } => {
+						s2.fetch_add(1, Ordering::Relaxed);
+					}
+					JobMsg::InputsDone => match needs.next() {
+						Some(p) => say(
+							f.job,
+							JobMsg::Need {
+								paths: p.into_iter().map(String::from).collect(),
+							},
+						),
+						None => say(f.job, JobMsg::Done),
+					},
+					_ => {}
+				}
+			}
+		});
+		let req = RunRequest {
+			root: root.to_string_lossy().into(),
+			shell: Some("true".into()),
+			..Default::default()
+		};
+		let (etx, _erx) = mpsc::channel(1024);
+		let r = tokio::time::timeout(
+			Duration::from_secs(10),
+			origin.run(req, vec![status("alpha", 0, vec![]), status("beta", 1, vec![])], etx),
+		)
+		.await
+		.expect("the job ended");
+		let e = format!("{:#}", r.unwrap_err());
+		assert!(e.contains("asked for big.bin twice"), "{e}");
+		assert_eq!(
+			sent.load(Ordering::Relaxed),
+			rounds - 1,
+			"uploads for {rounds} Need frames"
+		);
+	}
+}
