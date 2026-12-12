@@ -1803,6 +1803,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
 	for want in [
 		"opened a TCP listener on 192.168.1.20:7810",
+		"remove it there and restart the daemon",
 		"the listener on 192.168.1.20:7810 stays open",
 		"remove it from `[listen] tcp`",
 		"for up to 2 machines, open 10m",

@@ -50,8 +50,8 @@ enum Cmd {
 		/// How many machines may join with it (1 to 32).
 		#[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=32))]
 		uses: u32,
-		/// Open a TCP listener first when there is none (ADDR; default: port 7810 of this machine's private LAN and
-		/// VPN addresses), and keep it in `[listen]`.
+		/// Open a TCP listener first when there is none (ADDR; default: port 7810 of this machine's private
+		/// addresses, 10.x, 172.16-31.x, 192.168.x and fc00::/7), and keep it in `[listen]`.
 		#[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
 		listen: Option<String>,
 	},

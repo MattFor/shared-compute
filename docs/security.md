@@ -93,12 +93,12 @@ whose key contradicts what the far side knows stops dialing that peer until its 
 key the far side merely does not know yet (an introduction still on its way) is retried with backoff. The verdict
 "contradicts" goes only to a dialer the far side can place: one whose key it knows (under another name, whatever
 name it claims) or one a transport named (`link --from NAME`). A key it does not know, on a `[listen]` port, hears
-"not known" whether or not another key holds the name it claims, so nobody can test which names exist there; such a
-dialer keeps retrying with backoff, and the far side's log says why. The handshake alone tells nobody which names
-exist, but a group member allowed `introduce` can test names another way: it vouches for a guess under a key of its
-own and tries the handshake as it. A name held elsewhere stays with its holder, so that handshake is refused; a free
-one links. The far side logs a warning naming the member and the name each time a member vouches for a name held
-outside its group.
+"not known" whether or not another key holds the name it claims, so that answer tells nothing about which names
+exist there; such a dialer keeps retrying with backoff, and the far side's log says why. The handshake alone tells
+nobody which names exist, but a group member allowed `introduce` can test names another way: it vouches for a guess
+under a key of its own and tries the handshake as it. A name held elsewhere stays with its holder, so that handshake
+is refused; a free one links. The far side logs a warning naming the member and the name each time a member vouches
+for a name held outside its group.
 
 ## Routing
 

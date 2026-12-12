@@ -475,8 +475,8 @@ async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 	};
 	if want.is_empty() {
 		bail!(
-			"this machine has no private LAN or VPN address to listen on: name one with `invite --listen ADDR` (never \
-			 a public address)"
+			"this machine has no private address (10.x, 172.16-31.x, 192.168.x, fc00::/7) to listen on: name one with \
+			 `invite --listen ADDR`, such as a VPN address (never a public address)"
 		)
 	}
 	let mut failed = Vec::new();
@@ -502,7 +502,8 @@ async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 		eprintln!("this node listens on {} already", want.join(", "));
 	} else {
 		eprintln!(
-			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}",
+			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}; to close it, remove it \
+			 there and restart the daemon",
 			new.join(", "),
 			paths.config_file().display()
 		);
