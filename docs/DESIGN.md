@@ -552,7 +552,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Long manifests**: a `Submit` whose encoding would not fit one frame (with 64 KiB to spare) carries the first part
   of the manifest and `manifest_parts`, followed at once by that many `ManifestPart`s of at most 512 KiB of entries
   each, all in custody. The executor checks and validates nothing until it has every part (at most 32, some 200,000
-  files), and refuses the job when a part is more than 60 s late. A manifest that fits stays in one `Submit`.
+  files), and refuses the job when a part is more than 60 s late. Before a job starts, pending submissions are
+  limited by `jobs.pending_per_origin` (8), `jobs.pending_jobs` (32) and `jobs.pending_manifest_mb` (256). The last
+  limit estimates 128 bytes per entry plus its path, hash and link text. It applies while the executor gathers a
+  manifest and while a job waits to start; a running job is never dropped to make room. A refusal names the limit.
+  A manifest that fits stays in one `Submit`.
 - **Queue**: with `queue_s`, a node with no free slot (in load mode: no room) answers `Queued { ahead }` and starts
   the job when a slot frees (room appears), or rejects it after `queue_s`.
 - **Group limits**: a job from a member of a group (see Teams) also runs within that group's `[[group]]` entry on

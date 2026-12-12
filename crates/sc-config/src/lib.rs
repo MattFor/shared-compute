@@ -270,6 +270,12 @@ pub struct JobsConfig {
 	/// (see [`JobsConfig::ceiling`]).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub max_jobs: Option<u32>,
+	/// Most jobs from one origin gathering manifests or waiting to start.
+	pub pending_per_origin: u32,
+	/// Most jobs from all origins gathering manifests or waiting to start.
+	pub pending_jobs: u32,
+	/// Most manifest bytes held by jobs that have not started, in MB.
+	pub pending_manifest_mb: u64,
 	/// CPUs each job is pinned to; 0 means half the CPUs.
 	pub cpus_per_job: u32,
 	/// Niceness of jobs.
@@ -348,6 +354,9 @@ impl Default for JobsConfig {
 		Self {
 			admit: Admit::Slots,
 			max_jobs: None,
+			pending_per_origin: 8,
+			pending_jobs: 32,
+			pending_manifest_mb: 256,
 			cpus_per_job: 0,
 			nice: 10,
 			auto_place: true,

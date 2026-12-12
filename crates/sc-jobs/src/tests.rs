@@ -436,6 +436,117 @@ fn link(path: &str, target: &str) -> FileEntry {
 	}
 }
 
+#[tokio::test]
+async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_bytes() {
+	let home = tempfile::tempdir().unwrap();
+	let mut config = cfg("beta", 2);
+	config.jobs.pending_per_origin = 1;
+	config.jobs.pending_jobs = 2;
+	config.jobs.pending_manifest_mb = 0;
+	let (tx, mut rx) = mpsc::channel(64);
+	let exec = Executor::new(
+		Arc::new(config),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		tx,
+	);
+	let submit = |origin: &str, job: JobId| {
+		exec.deliver(
+			origin,
+			JobFrame {
+				job,
+				seq: 1,
+				msg: JobMsg::Submit(JobSpec {
+					manifest_parts: 1,
+					..spec(vec![])
+				}),
+			},
+		);
+	};
+	let first = JobId::random();
+	let second = JobId::random();
+	let third = JobId::random();
+	let fourth = JobId::random();
+	submit("alpha", first);
+	submit("alpha", second);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_per_origin")
+	));
+	submit("gamma", third);
+	submit("delta", fourth);
+	assert!(matches!(
+		answer(&mut rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_jobs")
+	));
+	assert_eq!(exec.running().len(), 2, "existing jobs keep their reservations");
+	exec.cancel(first);
+	exec.cancel(third);
+
+	let cap_home = tempfile::tempdir().unwrap();
+	let mut cap_config = cfg("beta", 2);
+	cap_config.jobs.pending_manifest_mb = 0;
+	let (cap_tx, mut cap_rx) = mpsc::channel(64);
+	let cap_exec = Executor::new(
+		Arc::new(cap_config),
+		Paths::from_home(cap_home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		cap_tx,
+	);
+	let too_large = JobId::random();
+	cap_exec.deliver(
+		"epsilon",
+		JobFrame {
+			job: too_large,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				manifest: vec![FileEntry {
+					path: "x".into(),
+					..Default::default()
+				}],
+				..spec(vec![])
+			}),
+		},
+	);
+	assert!(matches!(
+	answer(&mut cap_rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+	));
+
+	let part = JobId::random();
+	cap_exec.deliver(
+		"zeta",
+		JobFrame {
+			job: part,
+			seq: 1,
+			msg: JobMsg::Submit(JobSpec {
+				manifest_parts: 1,
+				..spec(vec![])
+			}),
+		},
+	);
+	cap_exec.deliver(
+		"zeta",
+		JobFrame {
+			job: part,
+			seq: 2,
+			msg: JobMsg::ManifestPart {
+				files: vec![FileEntry {
+					path: "x".into(),
+					..Default::default()
+				}],
+			},
+		},
+	);
+	assert!(matches!(
+		answer(&mut cap_rx).await,
+		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+	));
+}
+
 #[test]
 fn unknown_need_paths_do_not_grow_sent_and_repeated_requests_stop() {
 	let entries = [file("known", b"data")];
