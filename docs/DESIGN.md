@@ -865,12 +865,15 @@ instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT,
 pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
 connection fails; a peer without `dial` is dialed at its LAN address only. Records of other nodes (at most 1024) are
-kept and matched whenever introductions change, so a record seen before its introduction still counts: one whose
+kept, each only at an address on a local network (private, shared `100.64.0.0/10`, IPv4 link-local, unique local
+`fc00::/7`, or the network of an interface here), and matched whenever introductions change, so a record seen
+before its introduction still counts: one whose
 instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
 (at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
 the introducer leaves the config) loses its dialer and its link at once. A record is only a
 hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
-address its record gives next (so a spoofer cannot make this node dial more often), and the dialer never stops. An
+address its record gives next and even when the record is withdrawn and sent again (so a spoofer cannot make this
+node dial more often), and the dialer never stops. An
 address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
 mDNS that cannot start is logged, never fatal.
 

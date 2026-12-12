@@ -356,8 +356,11 @@ The listener:
 - The inviter dials the joiner's announced listener only when it lies on the network the join came from, so a
   joiner cannot make it connect to another machine.
 - mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
-  checked against its key fingerprint; a spoofed record costs one failed dial and is skipped for 5 minutes. The
-  fingerprint is public, so it only picks whom to dial: the handshake checks the key itself.
+  checked against its key fingerprint; a spoofed record costs one failed dial and that node's LAN address is skipped
+  for 5 minutes, whatever address its records give and however often they are withdrawn and sent again. A group
+  member's record counts only at an address on a local network (private, shared, link-local, unique local, or the
+  network of an interface here). The fingerprint is public, so it only picks whom to dial: the handshake checks the
+  key itself.
 
 ## Signatures over opaque bytes
 

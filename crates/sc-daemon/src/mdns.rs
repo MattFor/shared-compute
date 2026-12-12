@@ -45,6 +45,46 @@ fn pick(addrs: &HashSet<ScopedIp>) -> Option<IpAddr> {
 	candidates(addrs).first().copied()
 }
 
+/// Whether a record of a node that is not a config peer may have this node dial `ip`: a private, shared (CGNAT),
+/// IPv4 link-local or unique local address, or one on the network of an interface here (`nets`: address and mask).
+/// Its name and fingerprint are public, so anyone on the network could otherwise point this node at any host.
+fn member_ip(ip: IpAddr, nets: &[(IpAddr, IpAddr)]) -> bool {
+	let local = match ip.to_canonical() {
+		IpAddr::V4(v4) => {
+			let o = v4.octets();
+			v4.is_private() || v4.is_link_local() || (o[0] == 100 && o[1] & 0xc0 == 64)
+		}
+		IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+	};
+	// A mask shorter than /16 (IPv4) or /48 (IPv6) is no local network.
+	let on = |(net, mask): &(IpAddr, IpAddr)| match (ip.to_canonical(), net, mask) {
+		(IpAddr::V4(a), IpAddr::V4(n), IpAddr::V4(m)) => {
+			let m = u32::from(*m);
+			m.leading_ones() >= 16 && u32::from(a) & m == u32::from(*n) & m
+		}
+		(IpAddr::V6(a), IpAddr::V6(n), IpAddr::V6(m)) => {
+			let m = u128::from(*m);
+			m.leading_ones() >= 48 && u128::from(a) & m == u128::from(*n) & m
+		}
+		_ => false,
+	};
+	local || nets.iter().any(on)
+}
+
+/// Each interface's address and mask.
+fn local_nets() -> Vec<(IpAddr, IpAddr)> {
+	if_addrs::get_if_addrs()
+		.map(|v| {
+			v.into_iter()
+				.map(|i| match i.addr {
+					if_addrs::IfAddr::V4(a) => (IpAddr::V4(a.ip), IpAddr::V4(a.netmask)),
+					if_addrs::IfAddr::V6(a) => (IpAddr::V6(a.ip), IpAddr::V6(a.netmask)),
+				})
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
 /// The instance name of a record of [`SERVICE`].
 fn instance(fullname: &str) -> Option<&str> {
 	fullname.strip_suffix(SERVICE)?.strip_suffix('.')
@@ -90,13 +130,18 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 						node.mesh.set_lan_addrs(found.clone());
 					}
 					Some(_) => {}
-					// Anyone on the network can advertise: kept up to a bound, matched by the mesh against keys only.
+					// Anyone on the network can advertise: kept up to a bound, matched by the mesh against keys only, and
+					// only at an address on a local network.
 					None => {
 						let Some(fp) = fp.filter(|_| others.len() < MAX_LAN_RECORDS || others.contains_key(name))
 						else {
 							continue;
 						};
-						let fp = fp.to_string();
+						let nets = local_nets();
+						let Some(ip) = candidates(&s.addresses).into_iter().find(|ip| member_ip(*ip, &nets)) else {
+							continue;
+						};
+						let (addr, fp) = (SocketAddr::new(ip, s.port).to_string(), fp.to_string());
 						others.insert(name.to_string(), LanRecord { addr, fp });
 						node.mesh.set_lan_members(others.clone());
 					}
@@ -187,5 +232,36 @@ mod tests {
 		assert_eq!(candidates(&set), want);
 		let fp = fingerprint(&sc_proto::Identity::generate("x").public());
 		assert_eq!(fp.len(), 16);
+	}
+
+	#[test]
+	fn member_records_point_only_at_local_networks() {
+		let ip = |s: &str| s.parse::<IpAddr>().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+		let nets = [
+			(ip("2001:db8:1:2::7"), ip("ffff:ffff:ffff:ffff::")),
+			(ip("203.0.113.7"), ip("255.255.255.0")),
+			(ip("198.51.100.1"), ip("0.0.0.0")),
+		];
+		for ok in [
+			"192.168.1.9",
+			"10.1.2.3",
+			"172.16.0.5",
+			"100.64.0.9",
+			"169.254.3.4",
+			"fd7a::5",
+			"2001:db8:1:2::9",
+		] {
+			assert!(member_ip(ip(ok), &nets), "{ok}");
+		}
+		for no in [
+			"8.8.8.8",
+			"203.0.114.9",
+			"2001:db8:1:3::9",
+			"198.51.100.9",
+			"100.128.0.1",
+		] {
+			assert!(!member_ip(ip(no), &nets), "{no}");
+		}
+		assert!(member_ip(ip("203.0.113.9"), &nets), "on this machine's own network");
 	}
 }

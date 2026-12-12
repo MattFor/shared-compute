@@ -229,3 +229,42 @@ async fn a_displaced_member_is_not_refused_for_good() {
 	let d = &st.dials["o"];
 	assert!(!d.stopped, "stopped for good: {:?}", d.error);
 }
+
+/// F3. A spoofed member record that is withdrawn (an mDNS goodbye) and sent again, at the same address or at a new
+/// one each time, is dialed once: the 5-minute skip of its failed LAN address outlives the record.
+#[tokio::test]
+async fn a_record_that_comes_and_goes_is_dialed_once() {
+	use std::sync::atomic::AtomicU64;
+	let (a, _b, _h, _ia, ib) = members_of_h().await;
+	let count = Arc::new(AtomicU64::new(0));
+	let mut addrs = Vec::new();
+	for _ in 0..3 {
+		let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		addrs.push(l.local_addr().unwrap().to_string());
+		let c = count.clone();
+		tokio::spawn(async move {
+			while let Ok((s, _)) = l.accept().await {
+				c.fetch_add(1, Ordering::SeqCst);
+				drop(s);
+			}
+		});
+	}
+	let record = |addr: &str| {
+		BTreeMap::from([(
+			"b".to_string(),
+			LanRecord {
+				addr: addr.into(),
+				fp: fingerprint(&ib.public()),
+			},
+		)])
+	};
+	a.mesh.set_lan_members(record(&addrs[0]));
+	until("a to dial the spoofed address", || count.load(Ordering::SeqCst) >= 1).await;
+	until("a to skip it", || a.mesh.lan().failed.contains_key("b")).await;
+	for addr in [&addrs[0], &addrs[0], &addrs[1], &addrs[2]] {
+		a.mesh.set_lan_members(BTreeMap::new());
+		a.mesh.set_lan_members(record(addr));
+		tokio::time::sleep(Duration::from_millis(300)).await;
+	}
+	assert_eq!(count.load(Ordering::SeqCst), 1, "dialed again within the skip");
+}

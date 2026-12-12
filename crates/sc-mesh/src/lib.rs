@@ -1553,10 +1553,9 @@ impl Mesh {
 				.filter(|(n, a)| lan.addrs.get(*n) != Some(*a))
 				.map(|(n, _)| n.clone())
 				.collect();
-			let members = std::mem::take(&mut lan.members);
-			lan.failed
-				.retain(|n, _| addrs.contains_key(n) || members.contains_key(n));
-			(lan.addrs, lan.members) = (addrs, members);
+			// By time only: a record withdrawn and sent again is still skipped.
+			lan.failed.retain(|_, t| t.elapsed() < LAN_RETRY);
+			lan.addrs = addrs;
 			changed
 		};
 		self.lan_changed(changed);
@@ -1576,10 +1575,8 @@ impl Mesh {
 				.filter(|(n, r)| lan.members.get(*n) != Some(*r))
 				.map(|(n, _)| n.clone())
 				.collect();
-			let addrs = std::mem::take(&mut lan.addrs);
-			lan.failed
-				.retain(|n, _| addrs.contains_key(n) || records.contains_key(n));
-			(lan.addrs, lan.members) = (addrs, records);
+			lan.failed.retain(|_, t| t.elapsed() < LAN_RETRY);
+			lan.members = records;
 			changed
 		};
 		self.lan_changed(changed);
