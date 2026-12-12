@@ -294,7 +294,7 @@ pub fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
 }
 
 /// Kill process `pid` and every process it started (`taskkill /T /F`). Children whose parent already ended are
-/// not found this way.
+/// not found this way; [`super::kill_marked`] finds those that kept the command's environment.
 pub fn kill_tree(pid: u32) {
 	let _ = std::process::Command::new("taskkill")
 		.args(["/T", "/F", "/PID", &pid.to_string()])

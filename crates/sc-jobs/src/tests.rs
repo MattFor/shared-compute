@@ -1819,3 +1819,46 @@ async fn an_origin_stops_a_job_whose_frames_pile_up() {
 	assert!(err.contains("beta sent more than this node holds"), "{err}");
 	assert!(evs.iter().any(|e| matches!(e, JobEvent::Failed { .. })), "{evs:?}");
 }
+
+/// Kills `pid` when dropped, so a failed assertion leaves no `sleep 300` behind.
+#[cfg(target_os = "linux")]
+struct Reap(u32);
+
+#[cfg(target_os = "linux")]
+impl Drop for Reap {
+	fn drop(&mut self) {
+		let _ = std::process::Command::new("kill")
+			.args(["-9", &self.0.to_string()])
+			.status();
+	}
+}
+
+/// A cancel ends what left the job's process group (the deploy of 2026-12-05 left test daemons behind): a
+/// child in a session of its own, found by the job's mark, and one with a cleared environment in a group of its
+/// own, found by the job's session.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_what_left_the_process_group() {
+	let path = std::env::var("PATH").unwrap();
+	let tool = |p: &str| sc_config::os::which(p, &path).map(|p| p.display().to_string());
+	let (Some(_), Some(timeout), Some(sleep)) = (tool("setsid"), tool("timeout"), tool("sleep")) else {
+		eprintln!("skipped: needs setsid and timeout");
+		return;
+	};
+	let escapes = [
+		"setsid sleep 300".to_string(),
+		// GNU timeout puts itself in a group of its own; `env -i` drops the mark.
+		format!("env -i {timeout} 300 {sleep} 300"),
+	];
+	for escape in escapes {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		let (h, mut rx) = n.start(n.req(&format!("( {escape} </dev/null >/dev/null 2>&1 & echo $! ); sleep 300")));
+		let (job, pid) = job_and_pid(&mut rx).await;
+		let _reap = Reap(pid);
+		eventually("the escape to start", || alive(pid)).await;
+		assert!(n.origin.cancel(job));
+		let err = h.await.unwrap().unwrap_err();
+		assert!(err.to_string().contains("cancelled"), "{err}");
+		eventually(&format!("{escape} to die"), || !alive(pid)).await;
+	}
+}

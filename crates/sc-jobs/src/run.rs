@@ -84,7 +84,7 @@ impl FrameQ {
 	}
 
 	/// Bytes waiting.
-	#[cfg(test)]
+	#[cfg(all(test, unix))]
 	pub(crate) fn held(&self) -> usize {
 		self.held.load(Ordering::Relaxed)
 	}
@@ -309,7 +309,7 @@ impl Launch<'_> {
 				w.push(text.into());
 				self.command(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir)
 			}
-			None => self.plain(os::shell(Path::new("sh"), text), dir),
+			None => self.plain(os::shell(Path::new("sh"), text), dir, false),
 		}
 	}
 
@@ -318,7 +318,7 @@ impl Launch<'_> {
 		if cfg!(unix) {
 			self.command(&["sh", "-c", text], dir)
 		} else {
-			self.plain(os::shell(Path::new("sh"), text), dir)
+			self.plain(os::shell(Path::new("sh"), text), dir, false)
 		}
 	}
 
@@ -345,20 +345,27 @@ impl Launch<'_> {
 	}
 
 	/// `c` in `dir` with a clean environment (`base_env` and the job's), its output piped, in its own process
-	/// group.
-	fn plain(&self, mut c: std::process::Command, dir: &Path) -> Command {
+	/// group unless `setsid` starts it (which would fork when started as a group leader).
+	fn plain(&self, mut c: std::process::Command, dir: &Path, setsid: bool) -> Command {
 		c.current_dir(dir).env_clear().envs(self.base_env()).envs(self.env);
 		c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-		os::own_group(&mut c);
+		if !setsid {
+			os::own_group(&mut c);
+		}
 		Command::from(c)
 	}
 
-	/// `words` wrapped in `nice`, `ionice` and `taskset` (each when present; Unix only), in its own process group,
-	/// with a clean environment. In a sandbox, the job's variables are set only inside it, and the programs on
-	/// this machine start in `/`, out of the workspace's reach.
+	/// `words` wrapped in `setsid`, `nice`, `ionice` and `taskset` (each when present; Unix only), in a session of
+	/// its own (or else its own process group), with a clean environment. The session lets a kill find what left
+	/// the group (`os::kill_marked`). In a sandbox, the job's variables are set only inside it, and the programs on
+	/// this machine start in `/`, out of the workspace's reach; the sandbox ends everything in it with itself.
 	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
 		let mut all: Vec<String> = Vec::new();
 		let wrap = |p: &str| which(self.path_env, p).filter(|_| cfg!(unix));
+		let setsid = wrap("setsid").filter(|_| self.sandbox.is_none());
+		if let Some(p) = &setsid {
+			all.push(p.to_string_lossy().into_owned());
+		}
 		if let Some(p) = wrap("nice") {
 			all.extend([p.to_string_lossy().into_owned(), "-n".into(), self.nice.to_string()]);
 		}
@@ -373,7 +380,7 @@ impl Launch<'_> {
 				all.extend(words.iter().map(|w| w.to_string()));
 				let mut c = std::process::Command::new(&all[0]);
 				c.args(&all[1..]);
-				self.plain(c, dir)
+				self.plain(c, dir, setsid.is_some())
 			}
 			Some(sb) => {
 				all.extend(sb.wrap(self, words, dir, &self.base_env()));
@@ -409,13 +416,20 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
+/// The variable that marks every process one command started, with a value of its own.
+const RUN_MARK: &str = "SHARED_COMPUTE_RUN";
+
 /// Run one command to its end, streaming its output. The whole process group is killed when the command ends
-/// (so a leftover background child cannot hold the pipes open) or when a kill arrives.
+/// (so a leftover background child cannot hold the pipes open). A kill also ends what left the group: every
+/// process still carrying this command's mark or in its session (`os::kill_marked`). A normal end leaves those, so
+/// a runner's `start` stage may leave a VM running.
 pub(crate) async fn run_cmd(
 	mut cmd: Command,
 	sink: &mut Sink,
 	kill: &mut KillRx,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
+	let mark = sc_proto::MsgId::random().to_string();
+	cmd.env(RUN_MARK, &mark);
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
 	let pid = child.id();
 	let (otx, mut orx) = mpsc::channel(8);
@@ -431,6 +445,13 @@ pub(crate) async fn run_cmd(
 			k = killed(kill) => {
 				stopped = Some(k);
 				kill_group(pid);
+				if let Some(p) = pid {
+					let mark = format!("{RUN_MARK}={mark}");
+					let n = tokio::task::spawn_blocking(move || os::kill_marked(p, &mark)).await.unwrap_or(0);
+					if n > 0 {
+						tracing::info!("killed {n} processes that had left the job's process group");
+					}
+				}
 				break child.wait().await;
 			}
 		}

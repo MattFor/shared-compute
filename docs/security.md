@@ -178,8 +178,10 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   The origin records a kept item only for a job that asked for it, with the executor as holder and the job's own
   folder, never what the executor claims, and never over an item it already knows.
 - Jobs run niced, pinned to their share of CPUs, with a clean environment (the job's own variables plus `PATH`,
-  `HOME`, `LANG`, `TERM`) and a hard time limit. Returned files that would land outside the origin's root are
-  refused; symlinks are recreated, never followed, and targets that are absolute or leave the root are refused.
+  `HOME`, `LANG`, `TERM`) and a hard time limit. A cancel or a timeout ends what a job left running outside its
+  process group too (DESIGN.md, Killing), unless it cleared its environment and started a session of its own (on
+  Linux). Returned files that would land outside the origin's root are refused; symlinks are recreated, never
+  followed, and targets that are absolute or leave the root are refused.
 - `jobs.max_jobs = 0` turns jobs off on a node whatever its peers are allowed.
 - Files sent with a message or by `push` need only `message`: each send is capped at `files.max_mb`, lands in
   `<cache>/received/NODE/ID/` (folders 700, files 600, nothing executable), is hash-checked before an agent sees it,

@@ -303,7 +303,7 @@ impl Executor {
 	}
 
 	/// Bytes of frames waiting for `job`, for tests of the bound.
-	#[cfg(test)]
+	#[cfg(all(test, unix))]
 	pub(crate) fn queued(&self, job: JobId) -> Option<usize> {
 		lock(&self.s.st).jobs.get(&job).map(|e| e.frames.held())
 	}
