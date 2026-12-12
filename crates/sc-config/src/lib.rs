@@ -419,6 +419,8 @@ pub struct LimitsConfig {
 	pub chat_text_kb: u64,
 	/// Unread messages kept from one node; more are dropped until some are read.
 	pub unread_per_node: u64,
+	/// Unread messages kept from all members of one group together; more are dropped until some are read.
+	pub unread_per_group: u64,
 	/// Notices shown for one node per minute.
 	pub notices_per_minute: u64,
 	/// Notify commands running at once; a notice beyond that is dropped.
@@ -432,6 +434,7 @@ impl Default for LimitsConfig {
 			chat_mb_per_hour: 16,
 			chat_text_kb: 64,
 			unread_per_node: 200,
+			unread_per_group: 1000,
 			notices_per_minute: 10,
 			notify_commands: 2,
 		}

@@ -922,6 +922,80 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_has_one_unread_total() {
+	use Permission::Message;
+	let (a, m1, m2) = (Home::new("a"), Home::new("m1"), Home::new("m2"));
+	let member = |h: &Home| PeerConfig {
+		group: Some("team".into()),
+		..h.peer(&[Message], false)
+	};
+	let mut ca = a.config(vec![member(&m1), member(&m2)]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	ca.limits.unread_per_group = 3;
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	// Bare meshes: each member sends a two chats.
+	let mut stores = Vec::new();
+	let mut meshes = Vec::new();
+	for m in [&m1, &m2] {
+		let id = Arc::new(sc_config::load_or_create_identity(&m.paths, m.name).unwrap());
+		let store = Arc::new(sc_store::Store::open(&m.paths).unwrap());
+		let (_info, info_rx) = watch::channel(NodeInfo::default());
+		let (_hb, hb_rx) = watch::channel(Heartbeat::default());
+		let cfg = Arc::new(m.config(vec![a.peer(&[Message], false)]));
+		let (mesh, _rx) = Mesh::start(cfg, m.paths.clone(), id, store.clone(), info_rx, hb_rx);
+		let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
+			.await
+			.unwrap();
+		mesh.attach_dialed(conn, "a".into());
+		until("a member to reach a", async || mesh.reachable("a")).await;
+		for text in ["one", "two"] {
+			let chat = Chat {
+				target: ChatTarget {
+					node: Some("a".into()),
+					..Default::default()
+				},
+				from_session: None,
+				text: format!("{} {text}", m.name),
+				reply_to: None,
+				ts_ms: now_ms(),
+				attachments: vec![],
+			};
+			mesh.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
+				.await
+				.unwrap();
+		}
+		until("a to acknowledge both", async || store.outbox_len() == 0).await;
+		stores.push(store);
+		meshes.push((mesh, _info, _hb));
+	}
+	let ApiResponse::Messages { messages } = a
+		.ask(ApiRequest::Inbox {
+			session: None,
+			ack: false,
+			wait_s: None,
+		})
+		.await
+	else {
+		panic!("no inbox")
+	};
+	let texts: Vec<String> = messages.into_iter().map(|m| m.text).collect();
+	assert_eq!(
+		texts,
+		["m1 one", "m1 two", "m2 one"],
+		"the fourth went over the group's total"
+	);
+	for (m, ..) in &meshes {
+		m.shutdown().await;
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_joins_look_alike_and_count_as_failures() {
 	let (a, c) = (Home::new("a"), Home::new("c"));
 	let mut ca = a.config(vec![c.peer(&[Permission::Message], false)]);

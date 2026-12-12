@@ -60,6 +60,12 @@ const SEAL_MARGIN: usize = 8 << 10;
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
 /// Most introductions read back from disk at start.
 const MAX_SAVED_INTROS: usize = 4096;
+/// Names one group member may introduce here, the first it lists: each costs memory, a chat budget and a link.
+const MAX_INTROS_MEMBER: usize = 32;
+/// Names all members of one group may introduce here together.
+const MAX_INTROS_GROUP: usize = 128;
+/// Names one of the owner's own introducers may introduce here.
+const MAX_INTROS_OWNER: usize = 256;
 /// A LAN address that failed is skipped this long (the configured dial is used meanwhile).
 const LAN_RETRY: Duration = Duration::from_secs(300);
 /// Most mDNS records of nodes that are not config peers kept for matching against introduced group members.
@@ -673,6 +679,9 @@ impl State {
 		let now = now_ms();
 		let mut intro: BTreeMap<String, Intro> = BTreeMap::new();
 		let mut clashes: Vec<(String, String, Option<String>)> = Vec::new();
+		// Introducers whose list was cut at a cap.
+		let mut capped: Vec<(String, Option<String>)> = Vec::new();
+		let mut per_group: BTreeMap<String, usize> = BTreeMap::new();
 		for groups in [false, true] {
 			for (n, old) in &self.introduced {
 				if old.group.is_some() != groups || intro.contains_key(n) || self.cfg.peer(n).is_some() || n == me {
@@ -685,6 +694,9 @@ impl State {
 					old.gone_ms
 				};
 				if gone_ms.is_none_or(|g| now.saturating_sub(g) < self.intro_grace_ms) {
+					if let Some(g) = &old.group {
+						*per_group.entry(g.clone()).or_default() += 1;
+					}
 					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
 				}
 			}
@@ -707,7 +719,11 @@ impl State {
 					let Some(info) = node.info.as_ref().filter(|_| may && known == node.key) else {
 						continue;
 					};
-					for p in &info.peers {
+					let cap = if groups { MAX_INTROS_MEMBER } else { MAX_INTROS_OWNER };
+					if info.peers.len() > cap {
+						capped.push((name.clone(), group.clone()));
+					}
+					for p in info.peers.iter().take(cap) {
 						if p.name == me || !sc_config::is_name(&p.name) {
 							continue;
 						}
@@ -729,6 +745,14 @@ impl State {
 							.or_else(|| intro.get(&p.name).map(|i| (i.key == claim.key, i.group == claim.group)));
 						match held {
 							None => {
+								if let Some(g) = &group {
+									let n = per_group.entry(g.clone()).or_default();
+									if *n >= MAX_INTROS_GROUP {
+										capped.push((name.clone(), group.clone()));
+										continue;
+									}
+									*n += 1;
+								}
 								intro.insert(p.name.clone(), claim);
 								added = true;
 							}
@@ -783,6 +807,16 @@ impl State {
 					group = group.as_deref().unwrap_or_default(),
 					"vouches for {}, a name held here outside its group: ignored",
 					shown(&name)
+				);
+			}
+		}
+		for (by, group) in capped {
+			// No name is empty: this key stands for the cap.
+			if self.intro_warned.insert((by.clone(), String::new())) {
+				warn!(
+					introducer = %by,
+					group = group.as_deref().unwrap_or_default(),
+					"vouches for more names than one introducer or one group may bring here: the rest are ignored"
 				);
 			}
 		}

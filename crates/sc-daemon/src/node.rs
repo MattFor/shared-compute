@@ -540,7 +540,7 @@ impl Node {
 			kind::CHAT => match from_cbor::<Chat>(&body) {
 				Ok(chat) => {
 					self.node_receipt(&from, id, &chat);
-					if self.chat_fits(&from, &chat, body.len()) {
+					if self.chat_fits(&from, group.as_deref(), &chat, body.len()) {
 						self.deliver_chat(&from, id, chat, None)
 					} else {
 						debug!(from = %from, "dropped a chat over the limits")
@@ -624,11 +624,12 @@ impl Node {
 	}
 
 	/// Whether a chat from another node is within `[limits]`: its text length, that node's hourly count and bytes,
-	/// and how many of its messages wait unread here.
-	fn chat_fits(&self, from: &str, chat: &Chat, bytes: usize) -> bool {
+	/// and how many of its messages, and of its group's (`group`), wait unread here.
+	fn chat_fits(&self, from: &str, group: Option<&str>, chat: &Chat, bytes: usize) -> bool {
 		let l = self.cfg().limits.clone();
 		chat.text.len() as u64 <= l.chat_text_kb.saturating_mul(1024)
 			&& (self.store.inbox_unread_from(from) as u64) < l.unread_per_node
+			&& group.is_none_or(|g| (self.store.inbox_unread_in(g) as u64) < l.unread_per_group)
 			&& self.quotas.take(
 				from,
 				"chat",
@@ -722,6 +723,7 @@ impl Node {
 			target: chat.target.clone(),
 			read_by: Vec::new(),
 			arrived_ms: now_ms(),
+			group: self.mesh.group_of(from),
 		};
 		if let Err(e) = self.store.inbox_add(rec) {
 			warn!("could not keep a message: {e:#}");

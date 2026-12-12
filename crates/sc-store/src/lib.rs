@@ -37,6 +37,9 @@ pub struct InboxRecord {
 	pub read_by: Vec<SessionAddr>,
 	/// When it arrived here.
 	pub arrived_ms: u64,
+	/// The sender's group here when it arrived (`None`: this node's own mesh), for the group's unread total.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
 }
 
 /// An envelope this node originated and keeps until the destination acknowledges it.
@@ -319,6 +322,15 @@ impl Store {
 			.inbox
 			.iter()
 			.filter(|r| r.item.from_node == node && r.read_by.is_empty())
+			.count()
+	}
+
+	/// Messages from the members of `group` that no session has read yet, whichever member sent them.
+	pub fn inbox_unread_in(&self, group: &str) -> usize {
+		self.lock()
+			.inbox
+			.iter()
+			.filter(|r| r.group.as_deref() == Some(group) && r.read_by.is_empty())
 			.count()
 	}
 
@@ -695,6 +707,7 @@ mod tests {
 			target,
 			read_by: vec![],
 			arrived_ms: t,
+			group: None,
 		})
 		.unwrap();
 		s.inbox_add(InboxRecord {
@@ -702,8 +715,10 @@ mod tests {
 			target: ChatTarget::default(),
 			read_by: vec![],
 			arrived_ms: t,
+			group: Some("team".into()),
 		})
 		.unwrap();
+		assert_eq!(s.inbox_unread_in("team"), 1);
 		assert_eq!(s.inbox_for(&me, false).len(), 2);
 		assert_eq!(s.inbox_for(&other, false).len(), 1);
 		s.inbox_mark_read(&[to_me.id, all.id], &addr_of(&me)).unwrap();

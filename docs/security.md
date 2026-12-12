@@ -202,7 +202,10 @@ only when it is granted `notify` (its group's `send` and its own); drops by `fil
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
 inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
 `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
-share that group's own limits (see below).
+share that group's own limits (see below), and `limits.unread_per_group` (1000 unread chats from all of them
+together). Each limit per node counts once per name, so the number of names is bounded too: one group member
+introduces at most the first 32 names it lists, all members of a group at most 128 together, and one of the owner's
+own introducers at most 256.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from

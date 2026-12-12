@@ -139,14 +139,15 @@ command = 'Add-Content -LiteralPath "$HOME\notices.log" -Value ($env:SC_TITLE + 
 What each other node may cost this one; traffic over a limit is dropped (the sender's custody still ends: a message
 arrived and was refused, it was not lost).
 
-| key                  | type    | default | meaning                                                                                       |
-|----------------------|---------|---------|-----------------------------------------------------------------------------------------------|
-| `chat_per_hour`      | integer | `600`   | Chat messages accepted from one node per hour.                                                |
-| `chat_mb_per_hour`   | integer | `16`    | Chat bytes accepted from one node per hour, in MB.                                            |
-| `chat_text_kb`       | integer | `64`    | Longest chat text accepted, in KB; `send` refuses longer text here too.                       |
-| `unread_per_node`    | integer | `200`   | Unread messages kept from one node; more are dropped until some are read.                     |
-| `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                        |
-| `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start. |
+| key                  | type    | default | meaning                                                                                            |
+|----------------------|---------|---------|----------------------------------------------------------------------------------------------------|
+| `chat_per_hour`      | integer | `600`   | Chat messages accepted from one node per hour.                                                     |
+| `chat_mb_per_hour`   | integer | `16`    | Chat bytes accepted from one node per hour, in MB.                                                 |
+| `chat_text_kb`       | integer | `64`    | Longest chat text accepted, in KB; `send` refuses longer text here too.                            |
+| `unread_per_node`    | integer | `200`   | Unread messages kept from one node; more are dropped until some are read.                          |
+| `unread_per_group`   | integer | `1000`  | Unread messages kept from all members of one group together; more are dropped until some are read. |
+| `notices_per_minute` | integer | `10`    | Notices shown for one node per minute.                                                             |
+| `notify_commands`    | integer | `2`     | Notify commands running at once; a notice that finds them all busy is dropped. Read at start.      |
 
 `notify.fallback_command` runs for a notice from another node only when that node is a `[[peer]]` whose `send` has
 `notify`.

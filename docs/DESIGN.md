@@ -759,7 +759,10 @@ A group's **members** are its config peers and the nodes they introduced. What a
   `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
-  limits) and Stash.
+  limits) and Stash. Unread chats from all members together stop at `limits.unread_per_group` (1000); each inbox
+  record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
+  nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
+  together; an introducer outside groups at most 256. The rest are ignored, with one warning per introducer.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's
@@ -1071,6 +1074,7 @@ chat_per_hour = 600
 chat_mb_per_hour = 16
 chat_text_kb = 64
 unread_per_node = 200
+unread_per_group = 1000         # all members of one group together
 notices_per_minute = 10
 notify_commands = 2             # at once, for all nodes
 

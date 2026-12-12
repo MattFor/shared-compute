@@ -313,3 +313,38 @@ async fn an_introducer_lends_no_more_than_it_has() {
 	assert_eq!(st.allow_of("z"), [Message, Introduce], "through y, m still lacks jobs");
 	assert!(!st.sandboxed("y") && !st.sandboxed("z"));
 }
+
+/// F5. One group peer vouching for as many names as one NodeInfo holds brings only the first 32 it lists, and all
+/// members of a group together bring at most 128.
+#[tokio::test]
+async fn members_bring_a_bounded_number_of_names() {
+	let io = ident("o");
+	let intro = [Permission::Message, Permission::Introduce];
+	let ms: Vec<Arc<Identity>> = (0..5).map(|i| ident(&format!("m{i}"))).collect();
+	let mut co = grouped(&io, ms.iter().map(|m| peer(m, &intro)).collect(), &["team"]);
+	for p in &mut co.peers {
+		p.group = Some("team".into());
+	}
+	let o = start(&io, co);
+	let mut m0 = Raw::connect(&ms[0], &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	let ids: Vec<Arc<Identity>> = (0..370).map(|i| ident(&format!("n{i:03}"))).collect();
+	m0.send(&vouching(&m0, &ids.iter().collect::<Vec<_>>())).await;
+	heard_list(&o, "m0", 370).await;
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	let held: Vec<String> = o.mesh.st().introduced.keys().cloned().collect();
+	let first: Vec<String> = (0..32).map(|i| format!("n{i:03}")).collect();
+	assert_eq!(held, first, "the first 32 m0 lists");
+
+	let mut raws = vec![m0];
+	for (k, m) in ms.iter().enumerate().skip(1) {
+		let mut r = Raw::connect(m, &o).await;
+		tokio::time::sleep(Duration::from_millis(5)).await;
+		let more: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("x{k}-{i}"))).collect();
+		r.send(&vouching(&r, &more.iter().collect::<Vec<_>>())).await;
+		heard_list(&o, &m.name, 32).await;
+		raws.push(r);
+	}
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert_eq!(o.mesh.st().introduced.len(), 128, "the group's total");
+}
