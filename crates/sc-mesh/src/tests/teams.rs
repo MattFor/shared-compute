@@ -268,3 +268,48 @@ async fn a_record_that_comes_and_goes_is_dialed_once() {
 	}
 	assert_eq!(count.load(Ordering::SeqCst), 1, "dialed again within the skip");
 }
+
+/// F4. An introduced node gets no right its introducer lacks here, and runs sandboxed when its introducer does.
+#[tokio::test]
+async fn an_introducer_lends_no_more_than_it_has() {
+	use Permission::{Introduce, Jobs, Message};
+	let (io, ip, im) = (ident("o"), ident("p"), ident("m"));
+	let mut co = cfg(
+		&io,
+		vec![
+			PeerConfig {
+				sandbox: true,
+				send: vec![Grant::Store],
+				..peer(&ip, &[Message, Introduce, Jobs])
+			},
+			peer(&im, &[Message, Introduce]),
+		],
+	);
+	co.peers[1].group = Some("team".into());
+	co.policy.introduced_allow = vec![Message, Jobs];
+	co.policy.introduced_send = vec![Grant::Jobs, Grant::Store];
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Message, Introduce, Jobs],
+		sandbox: false,
+		introduced_allow: Some(vec![Message, Jobs, Introduce]),
+		..Default::default()
+	}];
+	let o = start(&io, co);
+	let mut st = o.mesh.st();
+	for (n, by, g) in [("x", "p", None), ("y", "m", Some("team")), ("z", "y", Some("team"))] {
+		let i = Intro {
+			key: ident(n).public(),
+			by: by.into(),
+			gone_ms: None,
+			group: g.map(String::from),
+		};
+		st.introduced.insert(n.into(), i);
+	}
+	assert!(st.sandboxed("x"), "p's sandbox reaches what it introduces");
+	assert_eq!(st.allow_of("x"), [Message, Jobs]);
+	assert_eq!(st.send_of("x"), [Grant::Store], "p's send narrows x's");
+	assert_eq!(st.allow_of("y"), [Message, Introduce], "m lacks jobs");
+	assert_eq!(st.allow_of("z"), [Message, Introduce], "through y, m still lacks jobs");
+	assert!(!st.sandboxed("y") && !st.sandboxed("z"));
+}

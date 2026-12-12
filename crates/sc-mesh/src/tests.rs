@@ -1001,7 +1001,12 @@ async fn introductions_give_message_only_rights() {
 async fn introduced_members_get_their_groups_introduced_rights() {
 	use Permission::{Introduce, Jobs, Message, Store, Tunnel};
 	let io = ident("o");
-	let mut co = cfg(&io, vec![]);
+	// x, which introduces them all, may do everything here: only the scopes narrow.
+	let x = PeerConfig {
+		sandbox: false,
+		..peer(&ident("x"), &[Message, Introduce, Jobs, Store, Tunnel])
+	};
+	let mut co = cfg(&io, vec![x]);
 	co.policy.introduced_allow = vec![Message, Store];
 	co.policy.introduced_send = vec![Grant::Store];
 	co.groups = vec![

@@ -4,7 +4,8 @@
 //!
 //! Trust: a and b are introducers. Config peers are a {b}, b {a, c, d}, c {b}, d {b, c}; a learns c and d, c learns
 //! a and d (so it accepts d's link), d learns a, all from b's introductions. `policy.introduced_allow` gives
-//! introduced nodes jobs on a and store on c; b's own entry for d allows jobs and tunnels. Sending is granted too:
+//! introduced nodes jobs on a and store on c, which b's entries there allow too (an introducer lends no more than it
+//! has); b's own entry for d allows jobs and tunnels. Sending is granted too:
 //! d may send jobs and notices to the nodes it learned by introduction (`policy.introduced_send`).
 //!
 //! Every test builds its own mesh; `Mesh`'s `Drop` stops every daemon (a `Shutdown`, then a kill of whatever still
@@ -279,11 +280,11 @@ impl Mesh {
 			a.extend(dial);
 			m.node(on).ok(&a);
 		};
-		add("a", "b", "message,introduce", &["--exec", &link("b")]);
+		add("a", "b", "message,introduce,jobs", &["--exec", &link("b")]);
 		add("b", "a", "message,introduce", &[]);
 		add("b", "c", "message", &["--unix", &sock]);
 		add("b", "d", "message,jobs,tunnel", &[]);
-		add("c", "b", "message,introduce", &[]);
+		add("c", "b", "message,introduce,store", &[]);
 		add("d", "b", "message,introduce", &[]);
 		add("d", "c", "message", &["--exec", &link("c")]);
 		let ls = m.node("d").ok(&["peer", "ls"]).stdout;

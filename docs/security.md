@@ -150,13 +150,13 @@ every node soon.
 
 Each `[[peer]]` entry says what that peer may do on this node. Nothing is implied by what this node may do there.
 
-| permission  | what the peer can do here                                                                                                     |
-|-------------|-------------------------------------------------------------------------------------------------------------------------------|
-| `message`   | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node                       |
-| `jobs`      | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace |
-| `introduce` | make other nodes known here, with `policy.introduced_allow` (or, for a group peer, its group's `introduced_allow`)            |
-| `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                               |
-| `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                            |
+| permission  | what the peer can do here                                                                                                                              |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `message`   | send messages (with attachments), pushed files, notices and gossip, and relay traffic through this node                                                |
+| `jobs`      | run any command as the daemon's user, including through declared runners (VMs, devices); sandboxed, only inside its workspace                          |
+| `introduce` | make other nodes known here, with `policy.introduced_allow` (or, for a group peer, its group's `introduced_allow`), never more than the introducer has |
+| `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                                                        |
+| `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                                                     |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -216,8 +216,9 @@ sending session is dropped unless its agent, id and node are plain and within th
 
 ## Sandboxed jobs
 
-Jobs from group peers and from peers with `sandbox = true` (and any job, with `jobs.sandbox = "always"`) run in
-bubblewrap or podman (`[sandbox]` in `docs/config.md`). The executing node decides: the origin's own flag can only
+Jobs from group peers and from peers with `sandbox = true`, from nodes either of them introduced, and any job with
+`jobs.sandbox = "always"`, run in bubblewrap or podman (`[sandbox]` in `docs/config.md`). The executing node
+decides: the origin's own flag can only
 ask for a sandbox, never skip one, and a node with no working sandbox refuses the job instead of running it
 unsandboxed.
 
@@ -254,14 +255,17 @@ What it does not cover:
   workspace for that origin's next job. Never run a workspace's files on this machine yourself.
 - A `sandbox_ok` runner is trusted to be a sandbox: its stages run on this machine with the job's workspace and
   command (as `{cmd_sh}`), only without the job's variables.
-- `jobs.sandbox = "never"`, or a peer outside any sandboxing group: its jobs run unsandboxed, like a login.
+- A peer without `sandbox = true` outside any sandboxing group, and what it introduces: its jobs run unsandboxed,
+  like a login. With `jobs.sandbox = "never"` every other job is refused.
 - podman: the image is whatever `[sandbox] image` names, pulled by podman here; choose one you trust.
 
 ## Introductions
 
 A node lists its peers (name and key) in its gossip. Those lists are honoured only from peers allowed `introduce`,
 and the nodes they name get `policy.introduced_allow` here (default `["message"]`), or, when a group peer named them,
-that group's `introduced_allow` (narrowed to the group's `allow`). Trust an introducer as much as you trust everyone
+that group's `introduced_allow` (narrowed to the group's `allow`). Either is narrowed again to the introducer's own
+rights and `send` here, up the chain of introducers, and a node introduced by a sandboxed peer runs sandboxed too:
+an introducer cannot lend what it lacks. Trust an introducer as much as you trust everyone
 it might add. Keep `introduced_allow` at `message`, and give `jobs`, `store` or `tunnel` only in explicit `[[peer]]`
 entries, or to a group whose limits bound what all its members together can cost.
 

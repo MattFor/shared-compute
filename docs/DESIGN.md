@@ -319,7 +319,9 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   open tunnels to the `host:port` targets in `tunnel.allow` here.
 - `message`: its envelopes are accepted, relayed and delivered here. `jobs`: it may run jobs here. `introduce`: nodes
   it vouches for (its `NodeInfo.peers` list of name+key) become known here with `policy.introduced_allow`
-  (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), so a new machine joins the whole
+  (default `["message"]`; in a group, that group's `introduced_allow`: see Teams), narrowed to the introducer's own
+  `allow` and `send` up the chain of introducers, and sandboxed when an introducer on that chain is (an introducer
+  lends no more than it has), so a new machine joins the whole
   mesh by being added on one introducer. A node an
   introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
   removing the introducer, or its `introduce`, from the config ends its introductions at once. A claim holds its
@@ -746,8 +748,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
 
 - **Rights**: a config peer has the group's `allow` and `send` (its own lists may only narrow them). An introduced
   member has `introduced_allow` and `introduced_send`: the group's when set, else the `[policy]` ones, in both cases
-  narrowed to the group's `allow` and `send`. So a team shares compute among all its machines only when the owner
-  writes `jobs` in both the group's `allow` and its `introduced_allow`. Introducing others follows the same list
+  narrowed to the group's `allow` and `send`, and to its introducer's (see Trust and policy). So a team shares
+  compute among all its machines only when the owner writes `jobs` in the group's `allow`, its `introduced_allow`,
+  and every introducer's entry. Introducing others follows the same list
   (`introduce` in it). The `*` in `accepts_jobs_from` and `stash_from` that tells introduced nodes they may run jobs
   or stash here goes only to the scopes whose introduced nodes have `jobs` or `store`.
 - **Limits**, checked by the executing or holding node against the origin's group as it sees it

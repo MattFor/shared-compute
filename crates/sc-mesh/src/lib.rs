@@ -447,33 +447,50 @@ impl State {
 			.collect()
 	}
 
-	/// What `name` may do here: its peer entry's `allow` (already narrowed to its group's), or for an introduced
-	/// node what its scope gives introduced nodes ([`introduced_allow`]).
+	/// What `name` may do here, what this node may send it, and whether its jobs run sandboxed: a config peer's
+	/// `allow`, `send` and `sandbox` (with its group's). An introduced node gets what its scope gives introduced
+	/// nodes ([`introduced_allow`], [`introduced_send`]), never more than its introducer has, and sandboxed when that
+	/// one is: up the chain of introducers to a config peer. An introducer cannot lend what it lacks.
+	fn rights(&self, name: &str) -> (Vec<Permission>, Vec<Grant>, bool) {
+		fn narrow<T: Clone + PartialEq>(to: &mut Option<Vec<T>>, by: &[T]) {
+			match to {
+				Some(v) => v.retain(|x| by.contains(x)),
+				None => *to = Some(by.to_vec()),
+			}
+		}
+		let group_sandbox = |g: Option<&str>| g.and_then(|g| self.cfg.group(g)).is_some_and(|g| g.sandbox);
+		let (mut allow, mut send, mut sandbox) = (None, None, false);
+		let mut at = name;
+		// Introductions are acyclic and short; the bound only guards against a bug.
+		for _ in 0..64 {
+			if let Some(p) = self.cfg.peer(at) {
+				narrow(&mut allow, &p.allow);
+				narrow(&mut send, &p.send);
+				sandbox |= p.sandbox || group_sandbox(p.group.as_deref());
+				return (allow.unwrap_or_default(), send.unwrap_or_default(), sandbox);
+			}
+			let Some(i) = self.introduced.get(at) else { break };
+			narrow(&mut allow, &introduced_allow(&self.cfg, i.group.as_deref()));
+			narrow(&mut send, &introduced_send(&self.cfg, i.group.as_deref()));
+			sandbox |= group_sandbox(i.group.as_deref());
+			at = &i.by;
+		}
+		(Vec::new(), Vec::new(), true)
+	}
+
+	/// What `name` may do here ([`State::rights`]).
 	fn allow_of(&self, name: &str) -> Vec<Permission> {
-		match (self.cfg.peer(name), self.introduced.get(name)) {
-			(Some(p), _) => p.allow.clone(),
-			(None, Some(i)) => introduced_allow(&self.cfg, i.group.as_deref()),
-			(None, None) => Vec::new(),
-		}
+		self.rights(name).0
 	}
 
-	/// What this node may send to `name`: its peer entry's `send`, or for an introduced node what its scope gives
-	/// introduced nodes ([`introduced_send`]).
+	/// What this node may send to `name` ([`State::rights`]).
 	fn send_of(&self, name: &str) -> Vec<Grant> {
-		match (self.cfg.peer(name), self.introduced.get(name)) {
-			(Some(p), _) => p.send.clone(),
-			(None, Some(i)) => introduced_send(&self.cfg, i.group.as_deref()),
-			(None, None) => Vec::new(),
-		}
+		self.rights(name).1
 	}
 
-	/// Whether jobs from `name` run sandboxed here (its peer entry or its group says so).
+	/// Whether jobs from `name` run sandboxed here ([`State::rights`]).
 	fn sandboxed(&self, name: &str) -> bool {
-		self.cfg.peer(name).is_some_and(|p| p.sandbox)
-			|| self
-				.scope_of(name)
-				.and_then(|g| self.cfg.group(g))
-				.is_some_and(|g| g.sandbox)
+		self.rights(name).2
 	}
 
 	/// This node's `NodeInfo` as nodes of `scope` see it: only nodes of that scope in `links`, `peers`,
