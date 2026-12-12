@@ -148,7 +148,7 @@ pub fn kill_marked(pid: u32, mark: &str) -> usize {
 			.processes()
 			.values()
 			.filter(|p| p.pid() != me && p.status() != ProcessStatus::Zombie)
-			.filter(|p| p.environ().iter().any(|e| e == mark) || p.session_id() == Some(leader))
+			.filter(|p| p.environ().iter().any(|e| e == mark) || imp::in_session(p, leader))
 			.collect();
 		if hits.is_empty() {
 			break;
