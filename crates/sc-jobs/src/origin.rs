@@ -502,6 +502,8 @@ impl Shared {
 		let mut hashes: Option<HashCache> = None;
 		let mut inc = Incoming::default();
 		let mut sent: HashSet<String> = HashSet::new();
+		// Bytes and entries taken back so far.
+		let mut back = (0u64, 0u64);
 		let mut accepted = false;
 		let grace = Duration::from_secs(self.cfg.jobs.orphan_grace_s);
 		let mut last_seen = Instant::now();
@@ -581,7 +583,12 @@ impl Shared {
 						let verdict = if spec.keep_remote {
 							Err("this job keeps its results there (--keep-remote)".into())
 						} else {
-							artefact_ok(&e, &rules, &globs, was)
+							artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
+								let next = (back.0.saturating_add(e.size), back.1 + 1);
+								within(&self.cfg, next.0, next.1)?;
+								back = next;
+								Ok(asked)
+							})
 						};
 						match verdict {
 							Err(why) => {
@@ -664,7 +671,7 @@ impl Shared {
 					if kept.remove(&ctx.job).is_some() {
 						bail!("{node} kept the results twice: nothing was recorded")
 					}
-					kept.insert(ctx.job, (kept_entry(node, entry, &target)?, rules.clone()));
+					kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
 				}
 				JobMsg::Done => {
 					lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
@@ -838,6 +845,23 @@ fn local_at(root: &Path, rel: &str) -> Result<Option<fs::Metadata>, String> {
 	Ok(fs::symlink_metadata(p.join(last)).ok())
 }
 
+/// Refuses `bytes` and `files` past `jobs.max_download_mb` and `files.max_files` for one job's results.
+fn within(cfg: &Config, bytes: u64, files: u64) -> Result<(), String> {
+	if bytes > cfg.jobs.max_download_mb.saturating_mul(1 << 20) {
+		return Err(format!(
+			"more than jobs.max_download_mb ({} MB) for one job",
+			cfg.jobs.max_download_mb
+		));
+	}
+	if files > cfg.files.max_files {
+		return Err(format!(
+			"more than files.max_files ({}) for one job",
+			cfg.files.max_files
+		));
+	}
+	Ok(())
+}
+
 /// An executor's reason as it may be shown here: no control characters (no terminal escapes), at most 500.
 fn said(reason: &str) -> String {
 	reason.chars().filter(|c| !c.is_control()).take(500).collect()
@@ -845,11 +869,14 @@ fn said(reason: &str) -> String {
 
 /// The record of a job's kept results, from the executor's `Kept` answer. Only the item's id and its size come from
 /// the executor: the holder is the executor itself, the folder is the job's own, and the name is cleaned.
-fn kept_entry(node: &str, claim: StashEntry, folder: &Path) -> Result<StashEntry> {
+fn kept_entry(node: &str, claim: StashEntry, folder: &Path, cfg: &Config) -> Result<StashEntry> {
 	let id: MsgId = claim
 		.id
 		.parse()
 		.map_err(|_| anyhow!("{node} kept the results under a bad item id: nothing was recorded"))?;
+	// `stash get` takes at most what is recorded here, so the claim is bounded before it is.
+	within(cfg, claim.size, claim.files)
+		.map_err(|why| anyhow!("{node} kept {why}: nothing was recorded (that limit set on this node)"))?;
 	let name: String = claim.name.chars().filter(|c| !c.is_control()).take(100).collect();
 	Ok(StashEntry {
 		id: id.to_string(),

@@ -166,10 +166,11 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   matches the job's `outputs`, the origin refuses one the manifest did not list or whose path has a part starting
   with `.` (`.envrc`, `build.rs`, `.cargo/config.toml`, `.venv/bin/activate`), and never sets an executable bit its
   manifest copy lacked. The executor cannot choose who else may change a file: a replaced file keeps its read and
-  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs job without `outputs` brings back only top-level, non-hidden regular files, and
-  on a Windows origin none whose extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the
-  like), since `cmd` runs those from the current folder before `PATH`. Without `return_changed` too
-  (`run --no-inputs --no-return`, `agent`, MCP `run_agent`) it brings back nothing. An agent job's folder on the
+  write bits, a new one gets no group or other write bit. A name with a control character is refused. A no-inputs
+  job without `outputs` brings back only top-level, non-hidden regular files, and on a Windows origin none whose
+  extension Windows runs (`.exe`, `.bat`, `.cmd`, `.ps1`, `.lnk`, `.js` and the like), since `cmd` runs those from
+  the current folder before `PATH`. Without `return_changed` too (`run --no-inputs --no-return`, `agent`, MCP
+  `run_agent`) it brings back nothing. An agent job's folder on the
   origin is a fresh private folder under the cache, removed when the job ends, never the home folder.
 - Results kept on the executor (`--keep-remote`) pass the same rules when `stash get` brings them back, judged
   against the folder as it is then: with the manifest gone, a file `outputs` does not match may only land where a
@@ -197,16 +198,16 @@ A peer allowed only `message` can still send traffic. What it may cost is bounde
 and `notify_commands`, a fallback notice only from a config peer granted `notify`, and any notice from a group peer
 only when it is granted `notify` (its group's `send` and its own); drops by `files.max_mb`,
 `files.max_files`, `stash.min_free_gb` (counting room promised to offers still arriving) and a reserve of free
-inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. Only `NodeInfo`, `Heartbeat`,
+inodes; part-by-part file lists one per node; seen envelope ids 200,000 per origin. What a job brings back, directly
+or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Only `NodeInfo`, `Heartbeat`,
 `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed unicasts. A group's members also
 share that group's own limits (see below).
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
 every string. It keeps at most 64 sessions, each with an agent name of at most 64 bytes and an id of at most 256
-(a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder of
-
-4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
+(a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder
+of 4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
 32 attributes, and a description of 200 characters. OS and architecture keep 32 characters, the host name 255, the
 software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes, and prekeys 4. A chat's
 sending session is dropped unless its agent, id and node are plain and within the same limits.

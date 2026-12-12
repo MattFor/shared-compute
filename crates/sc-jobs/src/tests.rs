@@ -650,11 +650,20 @@ async fn origin_refuses_hostile_artefacts() {
 /// An origin whose only executor, `beta`, answers each `Submit` with `answer(root)`; the job's root is
 /// `<home>/project`.
 fn scripted(home: &Path, answer: impl Fn(&Path) -> Vec<JobMsg> + Send + 'static) -> (Arc<Origin>, PathBuf) {
+	scripted_with(home, cfg("alpha", 0), answer)
+}
+
+/// [`scripted`] with the origin's config `c`.
+fn scripted_with(
+	home: &Path,
+	c: Config,
+	answer: impl Fn(&Path) -> Vec<JobMsg> + Send + 'static,
+) -> (Arc<Origin>, PathBuf) {
 	let root = home.join("project");
 	fs::create_dir_all(&root).unwrap();
 	let (tx, mut rx) = mpsc::channel(64);
 	let origin = Arc::new(Origin::new(
-		Arc::new(cfg("alpha", 0)),
+		Arc::new(c),
 		Paths::from_home(&home.join("a")),
 		tx,
 		Arc::new(|_| true),
@@ -1577,4 +1586,88 @@ async fn a_returned_name_with_control_characters_is_refused() {
 	assert_eq!(skipped(&evs), [bad], "{evs:?}");
 	assert!(!root.join(bad).exists());
 	assert_eq!(read(&root, "fine.txt"), "x");
+}
+
+/// What an executor or holder sends back is bounded by `jobs.max_download_mb` and `files.max_files` (A4 of the
+/// agent-surface review): files past either are skipped, and kept results over either are not recorded.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn results_past_the_download_caps_are_skipped_and_not_recorded() {
+	let tmp = tempfile::tempdir().unwrap();
+	let mut c = cfg("alpha", 0);
+	c.jobs.max_download_mb = 1;
+	c.files.max_files = 3;
+	let (origin, root) = scripted_with(&tmp.path().join("direct"), c.clone(), |_| {
+		let big = FileEntry {
+			size: (1 << 20) + 1,
+			..file("big.bin", b"")
+		};
+		let mut files = vec![big];
+		let mut msgs = vec![JobMsg::Accepted { cached_files: 0 }];
+		for p in ["a", "b", "c", "d"] {
+			files.push(file(p, b"x"));
+		}
+		msgs.push(JobMsg::Artefacts { files });
+		for p in ["a", "b", "c", "d"] {
+			msgs.push(JobMsg::Blob {
+				path: p.into(),
+				offset: 0,
+				data: b"x".to_vec(),
+				last: true,
+			});
+		}
+		msgs.push(JobMsg::Done);
+		msgs
+	});
+	let req = RunRequest {
+		outputs: vec!["*".into()],
+		return_changed: true,
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	let why: Vec<(String, String)> = evs
+		.iter()
+		.filter_map(|e| match e {
+			JobEvent::Skipped { path, reason } => Some((path.clone(), reason.clone())),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(why.len(), 2, "{why:?}");
+	assert!(
+		why[0].0 == "big.bin" && why[0].1.contains("jobs.max_download_mb (1 MB)"),
+		"{why:?}"
+	);
+	assert!(why[1].0 == "d" && why[1].1.contains("files.max_files (3)"), "{why:?}");
+	assert!(["a", "b", "c"].iter().all(|p| root.join(p).exists()) && !root.join("d").exists());
+
+	for (what, size, files) in [("bytes", u64::MAX, 1), ("entries", 1, 4)] {
+		let id = sc_proto::MsgId::random().to_string();
+		let (origin, root) = scripted_with(&tmp.path().join(what), c.clone(), move |_| {
+			vec![
+				JobMsg::Accepted { cached_files: 0 },
+				JobMsg::Kept {
+					entry: StashEntry {
+						id: id.clone(),
+						size,
+						files,
+						..Default::default()
+					},
+				},
+				JobMsg::Done,
+			]
+		});
+		let req = RunRequest {
+			keep_remote: true,
+			return_changed: true,
+			..Default::default()
+		};
+		let (r, _, job) = run_scripted(&origin, &root, req).await;
+		let err = format!("{:#}", r.expect_err(what));
+		assert!(
+			err.contains("more than") && err.contains("nothing was recorded"),
+			"{what}: {err}"
+		);
+		assert!(origin.take_kept(job).is_none(), "{what}");
+	}
 }
