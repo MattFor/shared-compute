@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run by `release` with the new version: the Claude Code plugin manifest carries it too.
+set -eu
+cd "$(dirname "$0")/.."
+sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" .claude-plugin/plugin.json
