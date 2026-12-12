@@ -552,8 +552,9 @@ bound it:
   cleaned by the same code as a message's. Its writer and project stand on one header line without hidden
   characters.
 - Every note from a peer is checked: text of 1 to 2048 bytes, a project key of at most 512 bytes without hidden
-  characters, a node name that passes the name rule, a session address within the `NodeInfo` limits, and a time at
-  most 5 minutes ahead. A project key is only compared, never made into a path.
+  characters, a node name that passes the name rule, a session whose node passes it too and whose agent and id are
+  at most 128 characters, and a time at most 5 minutes ahead. A project key is only compared, never made into a
+  path.
 - What one peer can make a node hold is bounded: `notes.per_peer_hour` notes and removals an hour, `per_project`
   and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10 times per
   peer an hour. Past a cap the oldest note goes, by its claimed time and id, the same on every node.

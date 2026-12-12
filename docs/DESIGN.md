@@ -713,7 +713,8 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   `origin` is a local path or a `file:` URL, gives its top folder's path. Outside git the key is the folder's own
   path. A path inside the home folder is written from it, `~/work/app` (`/` between parts on every OS); one outside
   keeps its absolute path. The daemon computes the key from a folder on this machine (the CLI's, the MCP server's,
-  a hook's session folder); a key from the wire is only ever compared, never made into a path.
+  a hook's session folder); a key from the wire is only ever compared, never made into a path. A folder that is
+  not an absolute path has no project: `NoteAdd` refuses it, `NoteList` and a hook see no project notes.
 - **Store**: `notes.jsonl` in the state folder keeps live notes and removals (sc-store). Live notes are capped per
   project (`notes.per_project`; the whole mesh counts as one project) and in all (`notes.total`). Past a cap the
   oldest note by `(ts_ms, id)` goes, so nodes with the same caps keep the same notes, and a note that would go at
@@ -727,15 +728,17 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   `notes_from` lists the config peers outside groups with `notes`, empty when `[notes] enabled = false`. A node one
   version older has no `notes_from`, so it is never sent kind 11; a group's copy of `NodeInfo` names no own
   machine, so it carries none.
-- **New notes and removals** go at once, without custody, to every such peer that is reachable.
+- **New notes and removals** go at once, without custody, to every such peer that is reachable. A node passes on
+  at once what it took from a peer and did not hold yet, to its other such peers, so a note crosses any chain of
+  them; what a node held already goes no further, so passing on ends.
 - **Catch-up**: when such a peer becomes reachable (`NodeUp`), and after a config reload, a node sends it a
   `Digest` of every id it holds. The peer answers with what the digest lacks: its live notes the sender does not
-  hold, and its removals the sender does not hold as removals, in bodies of at most 256 KiB. It answers at most 10
-  digests per peer an hour. Unless it sent that peer a digest within the last minute, it sends its own too, so one
-  digest syncs both ways. Once a minute a node also sends its digest to each such peer it has sent none since it
-  started: a peer whose `notes_from` came to name it after it came up. A node passes on notes it holds from other
-  nodes, so notes reach every own machine through any chain of such peers. The caps keep a digest under 20,000
-  ids, well inside one frame.
+  hold, and its removals the sender does not hold as removals, in bodies of at most 256 KiB. It answers any digest
+  from a peer it takes notes from, at most 10 per peer an hour: a node sends a digest only to a peer it takes notes
+  from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent that peer a digest
+  within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a node also sends
+  its digest to each such peer it has sent none since it started: a peer whose `notes_from` came to name it after
+  it came up. The caps keep a digest under 20,000 ids, well inside one frame.
 - **Authorship is a claim**: notes are not signed by their writer. A note passed on in a catch-up names its writer
   as the sending peer says; that peer is an own machine the person granted `notes`.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
@@ -754,7 +757,7 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
 - **Not messages**: a note never wakes a session, never enters an inbox, never counts towards a chat limit and
   never gets a receipt.
 - **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room,
-  and the daemon logs each note from a peer it did not keep and why.
+  and the daemon logs how many notes from a peer it did not keep, by reason.
 - **No trust change**: no hook and no MCP tool changes `allow`; the MCP tools read and save notes only.
 
 ### Presence and notices
@@ -1662,6 +1665,7 @@ shared-compute doctor                              config, keys, links, probes, 
   listener limits each address, and leaving a group drops its peers; end to end, a fresh machine joins a four-node
   mesh by `invite`/`join` and sees only its inviter.
 - Notes: in sc-notes, the project key, the caps, removals and the checks on notes from the wire; in sc-daemon, a
-  note reaches every own node, an offline node catches up, a group member, a peer without `notes` and a node too old
-  for kind 11 neither send nor get one, a flood is bounded, and a removal holds everywhere; end to end, a note added
-  on one machine shows in `note ls` on another and once in a starting session's hook output there.
+  note crosses a chain of own nodes, an offline node catches up, nodes granted `notes` while running sync, a group
+  member, a peer without `notes` and a node too old for kind 11 neither send nor get one, a flood is bounded, and a
+  removal holds everywhere; end to end, a note added on one machine shows in `note ls` on another and once in a
+  starting session's hook output there.
