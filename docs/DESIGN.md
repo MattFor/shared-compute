@@ -991,7 +991,9 @@ and is refused with a hint to update both machines.
   in its own log, so nobody learns which names or keys exist. A refused exchange counts as a failed attempt.
   Nothing is saved before `Confirm`. After it the inviter checks the name and key again and saves the peer under one
   lock for all its invites, so two invites never save one name or key: the later join is refused and counts as a
-  failed attempt.
+  failed attempt. That check also reads `config.toml` under its lock, so an entry written there but not loaded yet
+  (`peer add` before its reload) is never overwritten. A `Refused.reason` from the other side is shown as one line
+  without control or bidi characters.
 - A **repeated join** (each side already has the other as a peer, same name and key, in the group the join uses)
   goes through and changes nothing on either side: no entry is rewritten, so rights the owner narrowed since stay
   narrowed, and the dial is not replaced. It takes no use (`Joined.left` does not drop). The joiner uses the group

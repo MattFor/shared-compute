@@ -1098,6 +1098,16 @@ impl Config {
 		edit::upsert_peer(&paths.config_file(), peer)
 	}
 
+	/// Add a peer to `config.toml` unless `refuse`, given the config as it is on disk, names a reason; checked under
+	/// the file's lock, so no other edit comes between. Returns that reason.
+	pub fn add_peer_unless(
+		paths: &Paths,
+		peer: &PeerConfig,
+		refuse: impl FnOnce(&Config) -> Option<String>,
+	) -> Result<Option<String>> {
+		edit::add_peer_unless(&paths.config_file(), peer, refuse)
+	}
+
 	/// Change the key of peer `name` in `config.toml`, keeping the rest of the file as it is. Returns whether the peer
 	/// was there.
 	pub fn set_peer_key(paths: &Paths, name: &str, key: &PublicKey) -> Result<bool> {

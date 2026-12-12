@@ -1081,6 +1081,31 @@ async fn two_invites_never_save_one_name() {
 	ta.await.unwrap().unwrap();
 }
 
+/// R8. The owner adds peer `b` to config.toml (`peer add` writes, then asks for a reload). A joiner named `b` that
+/// confirms before the reload is checked against the file, not the daemon's older config: the owner's entry stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_never_overwrites_a_peer_the_daemon_has_not_loaded_yet() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, _waiting) = invite(&a, "team").await;
+	let own = sc_proto::Identity::generate("b").public();
+	Config::upsert_peer(&a.paths, &PeerConfig::new("b", own.clone())).unwrap();
+	let b = Home::new("b");
+	b.config(vec![]).save(&b.paths).unwrap();
+	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
+	let p = Config::load(&a.paths).unwrap().peer("b").cloned().unwrap();
+	assert_eq!((p.key, p.group), (own, None), "the owner's entry stays");
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_joins_look_alike_and_count_as_failures() {
 	let (a, c) = (Home::new("a"), Home::new("c"));
