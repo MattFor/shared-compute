@@ -211,7 +211,8 @@ back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs
 
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`. `cancel` ends a job at any stage, placing included, with the processes it
-left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on.
+left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
+restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` names them first.
 
 Jobs from machines you do not control (group peers) run sandboxed: in bubblewrap where it works, else podman, they
 see and change only their own workspace, cannot see your processes and have no network unless `[sandbox]` allows

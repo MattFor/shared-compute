@@ -974,6 +974,12 @@ A platform where children die with their parent overrides `daemon.spawn` (for ex
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides.
 
+`daemon --stop` names the jobs the stop cancels, asks the daemon to shut down, and waits until that daemon closes an
+idle API connection it opened first. A job started here loses its results, since nothing is left to take them; its
+executor ends it on `Cancel`, or after `jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client can
+start a new daemon within milliseconds of the old one's socket closing (an agent hook, an MCP server or a peer's
+`link` above all), so the socket alone cannot tell the two apart; `--stop` says when a new one answers already.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different

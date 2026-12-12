@@ -1607,20 +1607,9 @@ fn a_load_mode_node_runs_light_jobs_side_by_side() {
 #[test]
 fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
-	let a = Node {
-		name: "a",
-		home: root.path().join("a"),
-	};
-	std::fs::create_dir(&a.home).unwrap();
-	a.ok(&["init", "--name", "a"]);
-	let p = Paths::from_home(&a.home);
-	let mut c = Config::load(&p).unwrap();
-	c.env.path = std::env::var("PATH").unwrap_or_default();
-	c.jobs.probe_tools.clear();
-	c.presence.source = "none".into();
-	c.save(&p).unwrap();
+	let a = alone(root.path());
 	// The manifest build reads the hash cache first: a FIFO with no writer holds the job in `placing`.
-	let fifo = p.hash_cache();
+	let fifo = Paths::from_home(&a.home).hash_cache();
 	std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
 	assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
 	a.ok(&["daemon", "--detach"]);
@@ -1651,4 +1640,51 @@ fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
 	});
 	// Let the blocked build end, so the daemon can stop.
 	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+}
+
+/// Stopping a daemon cancels its jobs: `daemon --stop` names them first (the deploy of 2026-12-05 cancelled jobs
+/// without a word).
+#[cfg(unix)]
+#[test]
+fn stop_names_the_jobs_it_cancels() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "sleep", "100"]));
+		until("the job to run", || {
+			let v = a.json(&["jobs"]);
+			v.as_array().unwrap().iter().any(|j| j["state"] == "running")
+		});
+		let o = a.sc(&["daemon", "--stop"]);
+		assert_eq!((o.code, o.stdout.as_str()), (Some(0), "stopped\n"), "{}", o.stderr);
+		assert!(
+			o.stderr.contains("stopping cancels job") && o.stderr.contains("from a (a): sleep 100"),
+			"{}",
+			o.stderr
+		);
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	});
+}
+
+/// Node `a` alone under `root`, set up but not started.
+#[cfg(unix)]
+fn alone(root: &Path) -> Node {
+	let a = Node {
+		name: "a",
+		home: root.join("a"),
+	};
+	std::fs::create_dir(&a.home).unwrap();
+	a.ok(&["init", "--name", "a"]);
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.env.path = std::env::var("PATH").unwrap_or_default();
+	c.jobs.probe_tools.clear();
+	c.presence.source = "none".into();
+	c.save(&p).unwrap();
+	a
 }

@@ -895,21 +895,48 @@ fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
 	}
 }
 
-/// Ask the daemon to shut down and wait until its socket stops answering (10 s at most).
+/// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it has closed its API (10 s at most).
 async fn stop_daemon(paths: &Paths) -> Result<()> {
 	let Ok(mut c) = connect(paths, false).await else {
 		println!("not running");
 		return Ok(());
 	};
-	let _ = c.request(&ApiRequest::Shutdown).await;
-	for _ in 0..100 {
-		if sc_transport::local::connect(&paths.socket()).await.is_err() {
-			println!("stopped");
-			return Ok(());
+	// Stopping cancels every job still running from or on this node: say so before it happens.
+	if let Ok(ApiResponse::JobList { jobs }) = c.request(&ApiRequest::Jobs).await {
+		for j in jobs
+			.iter()
+			.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
+		{
+			let on = if j.executor.is_empty() {
+				"not placed yet"
+			} else {
+				&j.executor
+			};
+			let id: String = j.job.chars().take(8).collect();
+			eprintln!(
+				"shared-compute: stopping cancels job {id} from {} ({on}): {}",
+				j.origin, j.command
+			);
 		}
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
-	bail!("the daemon still answers after 10 s; see {}", paths.log().display())
+	// This daemon closes an idle connection only as it stops. A new daemon answers new connections at once: an
+	// agent hook, an MCP server or a peer's `link` starts one when it needs it.
+	let mut idle = sc_transport::local::connect(&paths.socket()).await?;
+	let _ = c.request(&ApiRequest::Shutdown).await;
+	let mut byte = [0u8; 1];
+	let read = tokio::io::AsyncReadExt::read(&mut idle, &mut byte);
+	if tokio::time::timeout(std::time::Duration::from_secs(10), read)
+		.await
+		.is_err()
+	{
+		bail!("the daemon still answers after 10 s; see {}", paths.log().display())
+	}
+	if sc_transport::local::connect(&paths.socket()).await.is_ok() {
+		println!("stopped; a new daemon answers already (an agent hook, an MCP server or a peer's link started it)");
+	} else {
+		println!("stopped");
+	}
+	Ok(())
 }
 
 async fn notify(paths: &Paths, a: NotifyArgs) -> Result<()> {
