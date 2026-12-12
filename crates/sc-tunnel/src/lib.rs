@@ -463,6 +463,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
 	use super::*;
 
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			let mut x = self.0;
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.0 = x;
+			x
+		}
+
+		fn text(&mut self, n: usize) -> String {
+			(0..n)
+				.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
+				.collect()
+		}
+	}
+
+	fn no_panic<T>(f: impl FnOnce() -> T) -> T {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+			.unwrap_or_else(|_| panic!("tunnel frame handler panicked"))
+	}
+
 	async fn wait_for<F: std::future::Future>(f: F) -> F::Output {
 		tokio::time::timeout(Duration::from_secs(10), f)
 			.await
@@ -857,5 +881,69 @@ mod tests {
 			}
 		})
 		.await;
+	}
+
+	#[tokio::test]
+	async fn hostile_tunnel_frames_do_not_panic_or_open_unapproved_targets() {
+		let cfg = Arc::new(Config {
+			name: "node".into(),
+			..Default::default()
+		});
+		let (tx, mut rx) = mpsc::channel(256);
+		let tunnels = Tunnels::new(cfg, tx, Arc::new(|_| false));
+		let mut rng = Rng(0x629a_292a_367c_d507);
+		for _ in 0..96 {
+			let len = (rng.next() % 4096) as usize;
+			let reason = rng.text(len);
+			let frame = TunnelFrame {
+				conn: MsgId([rng.next() as u8; 16]),
+				seq: rng.next() as u32,
+				msg: TunnelMsg::Error { reason },
+			};
+			let bytes = sc_proto::codec::to_cbor(&frame).unwrap();
+			let random_len = (rng.next() % 256) as usize;
+			for input in [
+				rng.text(random_len).into_bytes(),
+				bytes[..bytes.len() / 2].to_vec(),
+				{
+					let mut changed = bytes.clone();
+					let at = rng.next() as usize % changed.len();
+					changed[at] ^= 0x80;
+					changed
+				},
+				[bytes.as_slice(), bytes.as_slice()].concat(),
+			] {
+				if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<TunnelFrame>(&input)) {
+					no_panic(|| tunnels.deliver("peer", frame));
+				}
+			}
+			let frame = TunnelFrame {
+				conn: MsgId([rng.next() as u8; 16]),
+				seq: 0,
+				msg: TunnelMsg::Open { target: rng.text(64) },
+			};
+			let bytes = sc_proto::codec::to_cbor(&frame).unwrap();
+			if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<TunnelFrame>(&bytes)) {
+				no_panic(|| tunnels.deliver("peer", frame));
+			}
+			for msg in [
+				TunnelMsg::Opened,
+				TunnelMsg::Data(rng.text(64).into_bytes()),
+				TunnelMsg::Close,
+			] {
+				let frame = TunnelFrame {
+					conn: MsgId([rng.next() as u8; 16]),
+					seq: 0,
+					msg,
+				};
+				let bytes = sc_proto::codec::to_cbor(&frame).unwrap();
+				if let Ok(frame) = no_panic(|| sc_proto::codec::from_cbor::<TunnelFrame>(&bytes)) {
+					no_panic(|| tunnels.deliver("peer", frame));
+				}
+			}
+		}
+		tokio::task::yield_now().await;
+		while rx.try_recv().is_ok() {}
+		assert!(lock(&tunnels.inner.conns).is_empty());
 	}
 }

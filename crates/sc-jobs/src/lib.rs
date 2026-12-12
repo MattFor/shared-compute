@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 mod admit;
 mod executor;
 pub mod fsx;
+#[cfg(test)]
+mod hostile;
 pub mod manifest;
 mod origin;
 mod place;

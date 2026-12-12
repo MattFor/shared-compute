@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 mod key;
 
+#[cfg(test)]
+mod hostile;
+
 pub use key::project_key;
 
 /// Most notes one hook output shows.
