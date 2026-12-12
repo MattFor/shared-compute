@@ -812,13 +812,11 @@ impl State {
 				}
 			}
 			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away, or moves the
-			// introducer to another scope.
+			// introducer to another scope. One whose introducer is in its grace waits out a grace of its own.
 			loop {
 				let may = |n: &str, g: &Option<String>| match (self.cfg.peer(n), intro.get(n)) {
 					(Some(p), _) => p.may(Permission::Introduce) && p.group == *g,
-					(None, Some(i)) => {
-						i.gone_ms.is_none() && self.introduced_may_introduce(i.group.as_deref()) && i.group == *g
-					}
+					(None, Some(i)) => self.introduced_may_introduce(i.group.as_deref()) && i.group == *g,
 					(None, None) => false,
 				};
 				let lost: Vec<String> = intro

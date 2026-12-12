@@ -446,6 +446,45 @@ async fn a_takeover_counts_against_the_cap() {
 	assert_eq!(st.introduced.values().filter(|i| i.by == "alice").count(), 32);
 }
 
+/// R7. p introduces q, q introduces r. When p stops listing q, q waits out its grace, and so does r: r is not dropped
+/// the moment q enters it, though q in its grace brings no new name. Both go when the grace ends.
+#[tokio::test]
+async fn a_second_hop_keeps_its_grace_while_the_first_waits_out_its_own() {
+	let (io, ip, iq, ir, is) = (ident("o"), ident("p"), ident("q"), ident("r"), ident("s"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = cfg(&io, vec![peer(&ip, &intro)]);
+	co.policy.introduced_allow = intro.to_vec();
+	let o = start(&io, co);
+	let mut p = Raw::connect(&ip, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[&iq])).await;
+	until("o to know p's q", || sponsor(&o, "q").as_deref() == Some("p")).await;
+	let mut q = Raw::connect(&iq, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	q.send(&vouching(&q, &[&ir])).await;
+	until("o to know q's r", || sponsor(&o, "r").as_deref() == Some("q")).await;
+
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	p.send(&vouching(&p, &[])).await;
+	heard_list(&o, "p", 0).await;
+	let graced = |n: &str| o.mesh.st().introduced.get(n).is_some_and(|i| i.gone_ms.is_some());
+	assert!(graced("q"), "q waits out its grace");
+	assert!(
+		graced("r"),
+		"r was dropped with q's grace, or kept as if q still vouched"
+	);
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	q.send(&vouching(&q, &[&ir, &is])).await;
+	heard_list(&o, "q", 2).await;
+	assert!(sponsor(&o, "s").is_none(), "q in its grace brought a new name");
+
+	o.mesh.st().intro_grace_ms = 100;
+	until("q and r to go when the grace ends", || {
+		sponsor(&o, "q").is_none() && sponsor(&o, "r").is_none()
+	})
+	.await;
+}
+
 /// F5. One group peer vouching for as many names as one NodeInfo holds brings only the first 32 it lists, and all
 /// members of a group together bring at most 128.
 #[tokio::test]

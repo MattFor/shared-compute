@@ -332,8 +332,9 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   `allow` and `send` up the chain of introducers, and sandboxed when an introducer on that chain is (an introducer
   lends no more than it has), so a new machine joins the whole
   mesh by being added on one introducer. A node an
-  introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers);
-  removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
+  introducer stops listing stays known for 10 minutes (a restarted introducer may gossip before it knows its peers).
+  An introduced introducer in those 10 minutes brings no new name, and the nodes it introduced wait out their own 10
+  minutes, never longer than it stays known; removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
   whatever the order of names. Only once its introducer stops listing it may another introducer of its scope that
