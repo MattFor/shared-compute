@@ -2658,8 +2658,8 @@ fn a_job_cancelled_while_placing_is_listed_and_recorded_cancelled() {
 
 /// Stopping a daemon cancels its jobs: `daemon --stop` names them first (the deploy of 2026-12-05 cancelled jobs
 /// without a word).
-#[cfg(unix)]
 /// ssh holds a link's input open after the daemon is gone: the link must end with the daemon, so the peer redials.
+#[cfg(unix)]
 #[test]
 fn a_link_process_ends_with_its_daemon_while_its_input_stays_open() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
@@ -2688,6 +2688,7 @@ fn a_link_process_ends_with_its_daemon_while_its_input_stays_open() {
 	assert!(gone, "the link process outlived its daemon by 10 s");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_names_the_jobs_it_cancels() {
 	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
