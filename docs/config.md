@@ -188,6 +188,21 @@ details.
 |------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pressure` | boolean | `true`  | Tell a session, at most every 15 minutes, when this machine is busy or short of memory or disk and placement ranks another node first. `status` shows the same line. |
 
+## `[notes]`
+
+Short facts agents save for a project or the whole mesh, kept on every own machine that takes notes.
+[DESIGN.md](DESIGN.md#notes) has the details. Notes go only between config peers outside groups whose `allow` has
+`notes`, on both ends; that right is the switch for sharing. Live notes past a cap go oldest first.
+
+| key              | type    | default | meaning                                                                                                   |
+|------------------|---------|---------|-----------------------------------------------------------------------------------------------------------|
+| `enabled`        | boolean | `true`  | Keep, share and show notes here. `false`: no note command, tool or hook works, and peers send none here.  |
+| `per_project`    | integer | `100`   | Live notes kept per project; the whole mesh's notes count as one project. At most 10000.                  |
+| `total`          | integer | `1000`  | Live notes kept in all. At most 10000.                                                                    |
+| `tombstones`     | integer | `1000`  | Removals kept, so a removed note does not come back from a machine that was away. At most 10000.          |
+| `tombstone_days` | integer | `90`    | Days a removal is kept. A machine away for longer can bring a removed note back.                          |
+| `per_peer_hour`  | integer | `2000`  | Notes and removals taken from one peer per hour, catch-up included; the rest comes with a later catch-up. |
+
 ## `[daemon]`
 
 | key          | type   | default | meaning                                                                                                                                                                                                                                                                                                                 |
@@ -305,6 +320,10 @@ node's name), `{peer}` (the peer's name) and `{config}` (this node's config fold
 | `introduce` | vouch for other nodes, which become known here with `policy.introduced_allow` |
 | `store`     | stash files here, within `stash.max_gb` and `stash.min_free_gb`               |
 | `tunnel`    | open tunnels to the targets in `tunnel.allow`                                 |
+| `notes`     | send notes and removals here, and get this node's ([`[notes]`](#notes))       |
+
+`notes` is only for a config peer outside groups: the config check refuses it in a group's `allow` and in every
+`introduced_allow`, and `peer add --group` refuses it.
 
 ### Grants
 
@@ -363,7 +382,8 @@ and never put `{cmd}` inside quotes.
 - config also holds `prekeys/` (mode 700): the private halves of this node's encryption prekeys, deleted after 8
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
-  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere).
+  `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
+  `notes.jsonl` (notes and removals).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`; mode 700.
 - Windows has no file modes: the folders take the profile's permissions, which let only this user (and
   administrators) in. `daemon.sock` and `link.sock` are small files naming the daemon's named pipes.

@@ -40,7 +40,7 @@ dial = { ssh = "ssh -o BatchMode=yes alice@laptop.lan shared-compute link --from
 ```
 
 `shared-compute peer add NAME KEY` does the same from the command line. Permissions are `message`, `jobs`,
-`introduce`, `store` and `tunnel`; give an ssh dial its own restricted key ([security.md](security.md)).
+`introduce`, `store`, `tunnel` and `notes`; give an ssh dial its own restricted key ([security.md](security.md)).
 `send` is the other direction, what this machine trusts the peer with: `jobs`, `store` and `notify` (all three
 unless the entry says otherwise; none for introduced machines unless `policy.introduced_send` says so).
 A peer allowed `introduce` vouches for the machines it lists, so a new machine joins the whole mesh by being added on
@@ -175,6 +175,31 @@ arrives: Claude Code through its own background hook, a Codex, Copilot or Antigr
 line once named in `[wake] keys`, any other by a notice. Each session is woken at most once a minute and 20 times an
 hour, and after 50 wakes in a row with no prompt from a person it gets notices only until one. To keep a machine's
 sessions asleep, set `per_hour = 0` under `[wake]` ([config.md](config.md#wake)).
+
+## Shared notes
+
+Agents keep short facts in the mesh's shared memory: notes. A note is for one project, or for the whole mesh, and a
+project's sessions see its newest notes when they start.
+
+```sh
+shared-compute note add "the release build needs --locked"  # for this folder's project
+shared-compute note add --global "every machine keeps UTC"  # for the whole mesh
+shared-compute note ls                                      # this project's notes and the whole mesh's
+shared-compute note find release                            # notes of any project holding every term
+shared-compute note rm 1a2b3c4d
+```
+
+Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Two
+machines exchange notes when each lists the other as a peer outside groups with `notes` in `allow`:
+
+```sh
+shared-compute peer add laptop mldsa87-ed448:... --allow message,introduce,notes   # on desktop, and the same on laptop
+```
+
+Group members and introduced machines never get notes and never send any. The project is the repository's
+`origin` (`github.com/alice/app`), so clones on different machines share their notes. Every machine stores every
+note, so never put a secret in one. MCP clients use `save_note` and `find_notes`. Caps and the off switch:
+[config.md](config.md#notes).
 
 ## Sending files
 
