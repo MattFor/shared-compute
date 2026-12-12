@@ -603,8 +603,11 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   pane the session's own hook (or agent process) named, with the values checked and passed to tmux as arguments,
   and only when, at the moment of typing, the session's last hook event was a stop event, the pane's process is the
   agent or one of its ancestors, the agent holds the pane's terminal in the foreground, no tmux mode is on and the
-  agent's empty-prompt marker is on screen. The text and Enter are separate sends 300 ms apart. Enter goes once,
-  only when the marker is gone and the typed line shows at the bottom of the pane. A dialog (an update offer, a
+  agent's empty-prompt marker is on screen. An agent may draw its prompt just after its stop hook, so while the
+  marker is missing every check runs again every 200 ms for up to 3 s; a hook event of the session ends the wait.
+  The wake task serves one session at a time, so one wait delays others by at most 3 s. The text and Enter are
+  separate sends 300 ms apart. Enter goes once, only when the marker is gone and the typed line shows at the bottom
+  of the pane. A dialog (an update offer, a
   trust question) shows no marker, so keys never answer one. Any failed check sends nothing more and falls back to a
   notice. Each tmux command is killed after 2 s and gets only `PATH`, `HOME` and `TMUX_TMPDIR` from the daemon.
   A Codex session whose hooks run under Codex's app server takes the one Codex terminal UI of this user that holds
@@ -612,8 +615,10 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   environment, which names whichever pane first started it, is never used. None or several such UIs: no keys. A
   session gets no keys once another session of its agent reported the same process later.
   Known limits. A dialog that opens inside the 300 ms, takes the typed text and shows no marker still gets Enter
-  when the line of an earlier wake is in the pane's last lines. On macOS and the BSDs the `ps` and `lsof` calls of
-  the foreground check have no time limit. A hook can fire for a session with no terminal UI of its own in the
+  when the line of an earlier wake is in the pane's last lines. Antigravity, right after a person's Enter, once
+  showed its empty composer and marker before its first hook event; a wake in that moment would type the fixed
+  line into a turn that is starting. On macOS and the BSDs the `ps` and `lsof` calls of the foreground check have
+  no time limit. A hook can fire for a session with no terminal UI of its own in the
   foreground: an editor's, one whose UI quit or was suspended mid-turn, or a thread the turn spawned. The folder
   rule then ties it to the one other terminal UI in its folder, so the line may go to that UI's session. A terminal
   UI that started a new session (`/new`) keeps the older session's keys until the new one's first hook event.
