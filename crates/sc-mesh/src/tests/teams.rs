@@ -112,6 +112,41 @@ async fn custody_stays_with_the_key_it_was_queued_for() {
 	assert_eq!(o.store.outbox_len(), 1);
 }
 
+/// R4. An introducer that moves a name to a key of its own cannot have that key acknowledge, and so release, a
+/// message in custody for the key the name had when it was sent.
+#[tokio::test]
+async fn a_new_key_cannot_ack_away_custody_for_the_old_one() {
+	let (io, i1, iy) = (ident("o"), ident("m1"), ident("y"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let mut co = grouped(&io, vec![peer(&i1, &intro)], &["team"]);
+	co.peers[0].group = Some("team".into());
+	let mut o = start(&io, co);
+	let mut m1 = Raw::connect(&i1, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m1.send(&vouching(&m1, &[&iy])).await;
+	until("o to know m1's y", || o.mesh.st().key_of("y") == Some(&iy.public())).await;
+	let id = o
+		.mesh
+		.send(Dest::Node("y".into()), kind::CHAT, b"for the real y".to_vec(), true)
+		.await
+		.unwrap();
+
+	let fake = ident("y");
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	m1.send(&vouching(&m1, &[&fake])).await;
+	until("o to hold y under m1's new key", || {
+		o.mesh.st().key_of("y") == Some(&fake.public())
+	})
+	.await;
+	let mut y = Raw::connect(&fake, &o).await;
+	y.send(&sealed(&fake, &o, kind::E2E_ACK, &to_cbor(&E2eAck { id }).unwrap()))
+		.await;
+	// Envelopes from one link are taken in order: once this chat is delivered, the ack was handled.
+	y.send(&sealed(&fake, &o, kind::CHAT, b"after the ack")).await;
+	assert_eq!(delivery(&mut o).await.from, "y");
+	assert_eq!(o.store.outbox_len(), 1, "the new key released the old key's custody");
+}
+
 /// Until `o` has taken the newest `NodeInfo` of `by` that lists `n` peers.
 async fn heard_list(o: &T, by: &str, n: usize) {
 	until(&format!("o to hear {by} list {n}"), || {

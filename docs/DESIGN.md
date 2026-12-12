@@ -193,7 +193,8 @@ the clock was set is not rejected forever.
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
   up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
   its destination had when it was queued, and the key that held the name then, if any. It is sealed only while the
-  name has both, so a member that later takes the name, or a name nobody held yet, never gets it.
+  name has both, so a member that later takes the name, or a name nobody held yet, never gets it. Only an `E2eAck`
+  from the name while it has both releases the record: a new key cannot acknowledge away what was meant for the old.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.

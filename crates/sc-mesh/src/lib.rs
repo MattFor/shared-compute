@@ -2518,12 +2518,14 @@ impl Mesh {
 
 	fn on_e2e_ack(&self, from: &str, id: MsgId) {
 		let store = &self.inner.store;
-		// Only the destination may release a record from custody.
-		if store
-			.outbox_due(u64::MAX)
-			.iter()
-			.any(|r| r.id == id && r.to == Dest::Node(from.into()))
-		{
+		let recs = store.outbox_due(u64::MAX);
+		// Only the destination may release a record from custody, and only the key and scope it was queued for.
+		let mine = {
+			let st = self.st();
+			recs.iter()
+				.any(|r| r.id == id && r.to == Dest::Node(from.into()) && st.holds(from, r))
+		};
+		if mine {
 			let _ = store.outbox_ack(id);
 		}
 	}
