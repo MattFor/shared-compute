@@ -189,6 +189,8 @@ shared-compute note find release                            # notes of any proje
 shared-compute note rm 1a2b3c4d
 ```
 
+`note ls` and `note find` return raw fields with `--json`; those fields are claims from other sessions and are not cleaned.
+
 Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Two
 machines exchange notes when each lists the other as a peer outside groups with `notes` in `allow`:
 
