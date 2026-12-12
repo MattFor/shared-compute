@@ -32,18 +32,27 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 	let per_hour = u64::from(cfg.notes.per_peer_hour);
 	let quota = || node.quotas.take(from, "notes", HOUR, (per_hour, u64::MAX), 0);
 	match node.notes.take(&cfg.notes, &b, quota) {
-		Ok(t) if !t.skipped.is_empty() => {
-			info!(from = %from, kept = t.kept, removed = t.removed, "notes not kept: {:?}", t.skipped)
+		Ok(t) => {
+			if t.skipped.is_empty() {
+				debug!(from = %from, kept = t.kept, removed = t.removed, dropped = t.dropped, "notes taken");
+			} else {
+				info!(from = %from, kept = t.kept, removed = t.removed, "notes not kept: {:?}", t.skipped);
+			}
+			// Passed on at once, so a note crosses a chain of peers; each node passes on only what was new to it.
+			if t.fresh != NotesBody::default() {
+				for to in targets(node).into_iter().filter(|t| t != from) {
+					node.send_bg(&to, kind::NOTES, &t.fresh, false);
+				}
+			}
 		}
-		Ok(t) => debug!(from = %from, kept = t.kept, removed = t.removed, dropped = t.dropped, "notes taken"),
 		Err(e) => warn!(from = %from, "notes not stored: {e:#}"),
 	}
-	// Answer only a peer that takes notes from this node, and a bounded number of times.
+	// A node sends a digest only to a peer it takes notes from, so the sender takes the answer, whether or not its
+	// new `NodeInfo` has arrived here yet. Bounded per peer.
 	if let Some(d) = &b.digest
 		&& node
 			.quotas
 			.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
-		&& targets(node).iter().any(|t| t == from)
 	{
 		for a in node.notes.answer(d) {
 			node.send_bg(from, kind::NOTES, &a, false);
@@ -70,12 +79,13 @@ pub(crate) fn sync_all(node: &Node) {
 	}
 }
 
-/// Every minute: a digest to each peer that came to take notes from this node without coming up again (its
-/// `NodeInfo` changed); every hour, and at the start, removals past their keep time go.
+/// Every 5 seconds: a digest to each peer that came to take notes from this node without coming up again (its
+/// `NodeInfo` changed after a reload there); every hour, and at the start, removals past their keep time go.
 pub(crate) async fn housekeeping(node: Arc<Node>) {
-	let mut minute = 0u64;
+	const TICK: Duration = Duration::from_secs(5);
+	let mut tick = 0u64;
 	loop {
-		if minute.is_multiple_of(60) {
+		if tick.is_multiple_of(HOUR.as_secs() / TICK.as_secs()) {
 			let (n, cfg) = (node.clone(), node.cfg());
 			let _ = tokio::task::spawn_blocking(move || n.notes.expire(&cfg.notes)).await;
 		}
@@ -84,8 +94,8 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 				sync(&node, &t, true);
 			}
 		}
-		tokio::time::sleep(Duration::from_secs(60)).await;
-		minute += 1;
+		tokio::time::sleep(TICK).await;
+		tick += 1;
 	}
 }
 
@@ -99,7 +109,11 @@ fn spread(node: &Node, body: &NotesBody) {
 /// `NoteAdd`.
 pub(crate) fn add(node: &Node, text: &str, cwd: Option<&str>, from: Option<SessionAddr>) -> ApiResponse {
 	let cfg = node.cfg();
-	let project = cwd.map(sc_notes::project_of).unwrap_or_default();
+	let project = match cwd.map(|c| (c, sc_notes::project_of(c))) {
+		None => String::new(),
+		Some((_, Some(p))) => p,
+		Some((c, None)) => return error(format!("{c:?} is not an absolute path: give the project's folder")),
+	};
 	match node.notes.add(&cfg.notes, project, text, from) {
 		Ok((note, dropped)) => {
 			spread(
@@ -120,7 +134,7 @@ pub(crate) fn list(node: &Node, cwd: Option<&str>, all: bool, terms: &[String]) 
 	if !node.cfg().notes.enabled {
 		return error("notes are off on this node: set `enabled = true` under [notes] in the config");
 	}
-	let project = cwd.map(sc_notes::project_of);
+	let project = cwd.and_then(sc_notes::project_of);
 	ApiResponse::Notes {
 		notes: node.notes.list(project.as_deref(), all, terms),
 		project: project.unwrap_or_default(),
@@ -154,5 +168,8 @@ pub(crate) fn for_session(node: &Node, s: &SessionInfo) -> Vec<sc_proto::Note> {
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
-	node.notes.for_session(&addr, &sc_notes::project_of(&s.cwd))
+	match sc_notes::project_of(&s.cwd) {
+		Some(p) => node.notes.for_session(&addr, &p),
+		None => Vec::new(),
+	}
 }

@@ -162,27 +162,22 @@ async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
 	panic!("timed out waiting for {what}");
 }
 
-/// a, b and c take notes from each other; a and c link through b only. A note reaches both others, a hook shows it
-/// once, a removal goes everywhere, and c, offline meanwhile, catches up and does not bring the removed note back.
+/// a–b–c in a line: a and c know only b, which takes notes from both. A note reaches both others, passed on by b,
+/// a hook shows it once, a removal goes everywhere, and c, offline meanwhile, catches up and does not bring the
+/// removed note back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notes_reach_every_own_node_and_a_returning_one_catches_up() {
 	let (a, b, c) = (Home::new("a"), Home::new("b"), Home::new("c"));
 	let both = [Message, Notes];
-	a.config(vec![b.peer(&both, true), c.peer(&both, false)])
-		.save(&a.paths)
-		.unwrap();
+	a.config(vec![b.peer(&both, true)]).save(&a.paths).unwrap();
 	b.config(vec![a.peer(&both, false), c.peer(&both, false)])
 		.save(&b.paths)
 		.unwrap();
-	c.config(vec![b.peer(&both, true), a.peer(&both, false)])
-		.save(&c.paths)
-		.unwrap();
+	c.config(vec![b.peer(&both, true)]).save(&c.paths).unwrap();
 	let tb = b.start().await;
 	let (ta, tc) = (a.start().await, c.start().await);
-	for (h, others) in [(&a, ["b", "c"]), (&b, ["a", "c"]), (&c, ["a", "b"])] {
-		for o in others {
-			h.sees(o, Some(h.name)).await;
-		}
+	for (h, o) in [(&a, "b"), (&b, "a"), (&b, "c"), (&c, "b")] {
+		h.sees(o, Some(h.name)).await;
 	}
 	let proj = a.dir.path().join("app");
 	std::fs::create_dir_all(&proj).unwrap();
@@ -233,14 +228,50 @@ async fn notes_reach_every_own_node_and_a_returning_one_catches_up() {
 	})
 	.await;
 	// A newer note from c reaching a and b shows the catch-up is over; the removed note stays gone.
-	c.add("c is back", None, None).await;
+	let back = c.add("c is back", None, None).await;
 	for h in [&a, &b] {
 		until(&format!("{} to get c's note", h.name), async || {
 			h.held().await == ["c is back", "every machine keeps UTC"]
 		})
 		.await;
 	}
+	// A removal on a crosses b to c at once.
+	assert!(matches!(
+		a.ask(ApiRequest::NoteRm {
+			id: back.id.to_string()
+		})
+		.await,
+		ApiResponse::Ok
+	));
+	until("c to drop its note removed on a", async || {
+		c.held().await == ["every machine keeps UTC"]
+	})
+	.await;
 	c.stop(tc).await;
+	a.stop(ta).await;
+	b.stop(tb).await;
+}
+
+/// Two running daemons granted `notes` one after the other, each re-reading its config: the later one gets the
+/// notes the earlier one already held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn granting_notes_on_running_nodes_syncs_what_they_hold() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let cfg = |h: &Home, other: &Home, allow: &[Permission], dial: bool| h.config(vec![other.peer(allow, dial)]);
+	cfg(&a, &b, &[Message], true).save(&a.paths).unwrap();
+	cfg(&b, &a, &[Message], false).save(&b.paths).unwrap();
+	let tb = b.start().await;
+	let ta = a.start().await;
+	a.sees("b", None).await;
+	a.add("kept before the grant", None, None).await;
+	for (h, other, dial) in [(&a, &b, true), (&b, &a, false)] {
+		cfg(h, other, &[Message, Notes], dial).save(&h.paths).unwrap();
+		assert!(matches!(h.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	}
+	until("b to get a's older note", async || {
+		b.held().await == ["kept before the grant"]
+	})
+	.await;
 	a.stop(ta).await;
 	b.stop(tb).await;
 }

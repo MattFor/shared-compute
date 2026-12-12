@@ -47,6 +47,8 @@ pub struct Taken {
 	pub skipped: BTreeMap<&'static str, usize>,
 	/// Older notes that went to make room.
 	pub dropped: usize,
+	/// The notes kept and removals applied, to pass on to this node's other peers.
+	pub fresh: NotesBody,
 }
 
 impl Taken {
@@ -153,9 +155,11 @@ pub fn notes_from(cfg: &Config) -> Vec<String> {
 		.collect()
 }
 
-/// The project key of folder `cwd` on this machine, relative to the home folder when it is in it.
-pub fn project_of(cwd: &str) -> String {
-	project_key(Path::new(cwd), sc_config::home_dir().ok().as_deref())
+/// The project key of folder `cwd` on this machine; `None` unless `cwd` is an absolute path.
+pub fn project_of(cwd: &str) -> Option<String> {
+	let p = Path::new(cwd);
+	p.is_absolute()
+		.then(|| project_key(p, sc_config::home_dir().ok().as_deref()))
 }
 
 impl Notes {
@@ -310,6 +314,7 @@ impl Notes {
 				// Kept from when this node learned it, so a removal dated long ago still holds its full time.
 				self.store.note_put(removal(g.id, now))?;
 				t.removed += 1;
+				t.fresh.gone.push(g.clone());
 			}
 		}
 		let mut new = HashSet::new();
@@ -335,6 +340,7 @@ impl Notes {
 			}
 		}
 		t.kept = new.len();
+		t.fresh.notes = body.notes.iter().filter(|n| new.remove(&n.id)).cloned().collect();
 		Ok(t)
 	}
 
