@@ -713,6 +713,9 @@ impl State {
 					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
 				}
 			}
+			// Introducers first refresh what they still list, whatever the order of names; only then may another of the
+			// scope take over a name its introducer no longer lists, within its own cap.
+			let mut takeover = false;
 			loop {
 				let mut added = false;
 				for (name, node) in &self.nodes {
@@ -778,20 +781,34 @@ impl State {
 							Some((false, false)) => clashes.push((name.clone(), p.name.clone(), group.clone())),
 							// Still listed: by its own introducer, which may change the key, or by another of its scope.
 							Some((same_key, true)) => {
-								if let Some(i) = intro
-									.get_mut(&p.name)
-									.filter(|i| i.gone_ms.is_some() && (same_key || i.by == claim.by))
-								{
-									*i = claim;
-									added = true;
+								let Some(i) = intro.get_mut(&p.name).filter(|i| i.gone_ms.is_some()) else {
+									continue;
+								};
+								if i.by != claim.by {
+									if !(same_key && takeover) {
+										continue;
+									}
+									let mine = per_by.entry(name.clone()).or_default();
+									if *mine >= cap {
+										capped.push((name.clone(), group.clone()));
+										continue;
+									}
+									*mine += 1;
+									if let Some(n) = per_by.get_mut(&i.by) {
+										*n = n.saturating_sub(1);
+									}
 								}
+								*i = claim;
+								added = true;
 							}
 							Some((true, false)) => {}
 						}
 					}
 				}
-				if !added {
-					break;
+				match (added, takeover) {
+					(true, _) => takeover = false,
+					(false, false) => takeover = true,
+					(false, true) => break,
 				}
 			}
 			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away, or moves the

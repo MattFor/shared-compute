@@ -336,7 +336,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
-  whatever the order of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  whatever the order of names. Only once its introducer stops listing it may another introducer of its scope that
+  lists the same key take it over (with that one's rights), and only within that one's cap of names. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
