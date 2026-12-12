@@ -9,6 +9,7 @@ use base64::Engine;
 use sc_config::{CapabilityConfig, Config, GroupConfig, JobsConfig, Paths, PeerConfig, RunnerConfig};
 use sc_proto::api::{JobEvent, NodeStatus, RunRequest};
 use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Load, NodeInfo, Slots, StashEntry, Stream, now_ms};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -433,6 +434,38 @@ fn link(path: &str, target: &str) -> FileEntry {
 		link: Some(target.into()),
 		..Default::default()
 	}
+}
+
+#[test]
+fn unknown_need_paths_do_not_grow_sent_and_repeated_requests_stop() {
+	let entries = [file("known", b"data")];
+	let by_path = HashMap::from([("known", &entries[0])]);
+	let unknown = vec!["not-in-manifest".to_string()];
+	let mut sent = HashSet::new();
+	let mut bad_needs = 0;
+
+	for _ in 0..2 {
+		assert!(
+			crate::origin::requested_files(&unknown, &by_path, &mut sent, &mut bad_needs)
+				.unwrap()
+				.is_none()
+		);
+		assert!(sent.is_empty());
+	}
+	let err = crate::origin::requested_files(&unknown, &by_path, &mut sent, &mut bad_needs).unwrap_err();
+	assert!(err.contains("requested paths outside the manifest 3 times"), "{err}");
+	assert!(sent.is_empty());
+
+	let known = vec!["known".to_string()];
+	assert_eq!(
+		crate::origin::requested_files(&known, &by_path, &mut sent, &mut bad_needs)
+			.unwrap()
+			.unwrap()
+			.len(),
+		1
+	);
+	assert!(crate::origin::requested_files(&known, &by_path, &mut sent, &mut bad_needs).is_err());
+	assert_eq!(sent, HashSet::from(["known".to_string()]));
 }
 
 /// An executor alone, with its outgoing frames collected.

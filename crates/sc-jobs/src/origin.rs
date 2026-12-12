@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, watch};
 pub const WAKE_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(250);
 const MB: f64 = 1024.0 * 1024.0;
+const MAX_BAD_NEEDS: usize = 3;
 
 /// Which nodes a person is using now, asked once for each placement (the daemon answers from their presence).
 pub type InUse = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
@@ -78,6 +79,37 @@ struct Ctx<'a> {
 	events: &'a mpsc::Sender<JobEvent>,
 	/// This node's capabilities (its sandboxes among them), from its own entry in the node list.
 	caps: Vec<Capability>,
+}
+
+pub(super) fn requested_files<'a>(
+	paths: &[String],
+	by_path: &HashMap<&str, &'a FileEntry>,
+	sent: &mut HashSet<String>,
+	bad_needs: &mut usize,
+) -> std::result::Result<Option<Vec<&'a FileEntry>>, String> {
+	if let Some(path) = paths.iter().find(|path| !by_path.contains_key(path.as_str())) {
+		*bad_needs += 1;
+		return if *bad_needs >= MAX_BAD_NEEDS {
+			Err(format!(
+				"job stopped: requested paths outside the manifest {} times (last: {})",
+				MAX_BAD_NEEDS,
+				path.escape_debug()
+			))
+		} else {
+			Ok(None)
+		};
+	}
+	for path in paths {
+		if !sent.insert(path.clone()) {
+			return Err(format!("asked for {} twice: job stopped", path.escape_debug()));
+		}
+	}
+	Ok(paths
+		.iter()
+		.filter_map(|path| by_path.get(path.as_str()).copied())
+		.filter(|entry| entry.link.is_none())
+		.collect::<Vec<_>>()
+		.into())
 }
 
 impl Origin {
@@ -533,6 +565,7 @@ impl Shared {
 		let mut hashes: Option<HashCache> = None;
 		let mut inc = Incoming::default();
 		let mut sent: HashSet<String> = HashSet::new();
+		let mut bad_needs = 0;
 		// Bytes and entries taken back so far.
 		let mut back = (0u64, 0u64);
 		let mut accepted = false;
@@ -567,16 +600,17 @@ impl Shared {
 						pass(events, &mut kill, JobEvent::Queued { ahead }).await?;
 					}
 					JobMsg::Need { paths } => {
-						// Each file goes once per attempt: a repeat would make this node upload without end.
-						if let Some(p) = paths.iter().find(|p| !sent.insert(p.to_string())) {
-							sink.send(JobMsg::Cancel).await;
-							bail!("{node} asked for {} twice: job stopped", p.escape_debug())
-						}
-						let files: Vec<&FileEntry> = paths
-							.iter()
-							.filter_map(|p| by_path.get(p.as_str()).copied())
-							.filter(|e| e.link.is_none())
-							.collect();
+						let files = match requested_files(&paths, &by_path, &mut sent, &mut bad_needs) {
+							Ok(Some(files)) => files,
+							Ok(None) => {
+								sink.send(JobMsg::InputsDone).await;
+								continue;
+							}
+							Err(reason) => {
+								sink.send(JobMsg::Cancel).await;
+								bail!("{node}: {reason}")
+							}
+						};
 						pass(
 							events,
 							&mut kill,
