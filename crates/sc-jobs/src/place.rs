@@ -98,7 +98,8 @@ fn score(
 		c.eligible = false;
 		c.notes.push(why);
 	};
-	if req.dry_run && i.group_jobs_refused == Some(true) {
+	// A run that names this node still goes there: the node answers with the reason and its owner sees the try.
+	if (req.dry_run || req.on.is_none()) && i.group_jobs_refused == Some(true) {
 		exclude(&mut c, crate::GROUP_SANDBOX_REFUSAL.into());
 	}
 	let mut score = 0.0;
@@ -860,8 +861,12 @@ mod tests {
 		);
 
 		where_request.dry_run = false;
+		let candidates = place(&[refusing.clone()], "me", &where_request, 0.0, &|_| false);
+		assert!(!candidates[0].eligible, "a run that names no node skips a node that would refuse");
+
+		where_request.on = Some("refusing".into());
 		let candidates = place(&[refusing], "me", &where_request, 0.0, &|_| false);
-		assert!(candidates[0].eligible, "the remote node returns the detailed refusal");
+		assert!(candidates[0].eligible, "a run that names the node gets its detailed refusal");
 	}
 
 	#[test]
