@@ -613,9 +613,11 @@ machines the operator does not control (group peers); the owner's own machines k
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
   `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
-  which must contain the toolchains the jobs need. The container does not keep the CPUs `taskset` gives its
-  client, and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and then fails every
-  job. Killing the client leaves the container running, so `podman rm --force` follows every end of the job.
+  which must contain the toolchains the jobs need. The container keeps the `nice` value and CPUs of its client
+  (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
+  then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
+  of the job. A kill also takes conmon (it carries the job's mark); the first `rm` then stops the container but
+  cannot remove it, so a failed `rm` runs once more.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
@@ -1683,8 +1685,11 @@ shared-compute doctor                              config, keys, links, probes, 
   `SHARED_COMPUTE_HOME`, linked with `memory` or `exec` transports: messages across a chain, broadcast, origin
   custody while a node is down, introductions, rejected keys, a job with sync and artefacts, capability placement,
   a runner, and a policy rejection.
-- Sandboxed jobs in sc-jobs run in real bubblewrap when a probe finds it working (and say `skipped` otherwise): the
-  workspace and nothing else, no host processes, no network unless allowed, the whole tree killed.
+- Sandboxed jobs in sc-jobs run in real bubblewrap and in real podman when a probe finds each working (and say
+  `skipped` otherwise; podman also needs `docker.io/library/busybox:latest` pulled): the workspace and nothing else
+  (no home folder, node folders, runtime folder, Docker, podman or libvirt socket), no capabilities, no host
+  processes, no network unless allowed (podman: never this machine's loopback), the exit code, the memory cap, the
+  whole tree killed (podman: no container, conmon or mount left). `docs/security.md` names the podman version.
 - Teams: in sc-mesh, a raw group peer hears only the node itself (scoped `NodeInfo` and `Heartbeat`, no relayed
   traffic, no presence touches), cannot pass on outsiders' traffic or take a name the owner's mesh vouches for, and a
   spoofed LAN record falls back to the configured dial; in sc-daemon, daemons over TCP on 127.0.0.1 invite and join
