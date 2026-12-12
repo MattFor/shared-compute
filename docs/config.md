@@ -154,9 +154,9 @@ arrived and was refused, it was not lost).
 ## `[wake]`
 
 How a message wakes an idle agent session on this node: the session starts a turn by itself and sees it. A wake
-spends this machine's agent tokens with nobody watching, so the limits below always apply. Only a message from a
-`[[peer]]` without `group` wakes a session; a message from this node itself or from a node known only by
-introduction never does. [agents.md](agents.md#wake) has the details.
+spends this machine's agent tokens with nobody watching, so the limits below always apply. Only a message from
+another session on this node or from a `[[peer]]` without `group` wakes a session; a session's own message and a
+message from a node known only by introduction never do. [agents.md](agents.md#wake) has the details.
 
 | key           | type    | default | meaning                                                                                                                                            |
 |---------------|---------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------|

@@ -185,13 +185,15 @@ pub(crate) fn may_wake(node: &Node, from: &str) -> bool {
 	let cfg = node.cfg();
 	let peer = cfg.peer(from).map(|p| p.group.is_some());
 	let member = || node.mesh.group_of(from).is_some();
-	wakes(peer, member, cfg.wake.from_groups)
+	wakes(from == node.me, peer, member, cfg.wake.from_groups)
 }
 
-/// The sender rule. `peer`: a config peer, `Some(true)` when it came in through a group; `member`: a member of one
-/// of this node's groups. This node itself and an introduced node are neither, and never wake.
-fn wakes(peer: Option<bool>, member: impl Fn() -> bool, from_groups: bool) -> bool {
+/// The sender rule. `local`: sent on this node, whose local API answers only this user, so as trusted as an own
+/// peer; `peer`: a config peer, `Some(true)` when it came in through a group; `member`: a member of one of this
+/// node's groups. An introduced node is none of these, and never wakes.
+fn wakes(local: bool, peer: Option<bool>, member: impl Fn() -> bool, from_groups: bool) -> bool {
 	match peer {
+		_ if local => true,
 		Some(false) => true,
 		Some(true) => from_groups,
 		None => from_groups && member(),
@@ -207,9 +209,15 @@ fn candidates(node: &Node, key: &Key, handled: &mut HashSet<MsgId>) -> Vec<Inbox
 	}));
 	let unread = node.store.inbox_for(&s, false);
 	handled.retain(|id| unread.iter().any(|m| m.id == *id));
+	// A session's own message (a broad target reaches its sender too) never wakes it.
+	let own = |m: &InboxItem| {
+		m.from_session
+			.as_ref()
+			.is_some_and(|f| f.node == node.me && f.agent == key.0 && f.id == key.1)
+	};
 	unread
 		.into_iter()
-		.filter(|m| !handled.contains(&m.id) && may_wake(node, &m.from_node))
+		.filter(|m| !handled.contains(&m.id) && !own(m) && may_wake(node, &m.from_node))
 		.collect()
 }
 
@@ -602,15 +610,25 @@ mod tests {
 	}
 
 	#[test]
-	fn only_own_peers_wake_and_group_members_only_when_allowed() {
+	fn local_sessions_and_own_peers_wake_and_group_members_only_when_allowed() {
 		let yes = || true;
 		let no = || false;
-		assert!(wakes(Some(false), no, false), "a config peer");
-		assert!(!wakes(Some(true), yes, false), "a peer that joined through a group");
-		assert!(!wakes(None, yes, false), "a group member");
-		assert!(!wakes(None, no, false), "an introduced node, or this node itself");
-		assert!(wakes(Some(true), yes, true) && wakes(None, yes, true), "from_groups");
-		assert!(!wakes(None, no, true), "an introduced node, even with from_groups");
+		assert!(wakes(true, None, no, false), "a session on this node");
+		assert!(wakes(false, Some(false), no, false), "a config peer");
+		assert!(
+			!wakes(false, Some(true), yes, false),
+			"a peer that joined through a group"
+		);
+		assert!(!wakes(false, None, yes, false), "a group member");
+		assert!(!wakes(false, None, no, false), "an introduced node");
+		assert!(
+			wakes(false, Some(true), yes, true) && wakes(false, None, yes, true),
+			"from_groups"
+		);
+		assert!(
+			!wakes(false, None, no, true),
+			"an introduced node, even with from_groups"
+		);
 	}
 
 	#[test]

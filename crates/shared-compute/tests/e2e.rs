@@ -118,11 +118,7 @@ impl Node {
 	/// [`Node::waiter`] under a Claude Code started as `entrypoint` (`cli`: the terminal UI; `sdk-cli`: `claude -p`).
 	#[cfg(target_os = "linux")]
 	fn waiter_from(&self, id: &str, event: &str, redirect: &str, entrypoint: &str) -> Receiver<Out> {
-		let claude = self.path("claude");
-		if !claude.exists() {
-			std::fs::copy("/bin/sh", &claude).unwrap();
-			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
-		}
+		let claude = self.claude();
 		let record = format!(
 			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\"}}' {id} {entrypoint} > .claude/sessions/$$.json",
 			id = q(id),
@@ -145,6 +141,52 @@ impl Node {
 		let (tx, rx) = std::sync::mpsc::channel();
 		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
 		rx
+	}
+
+	/// The stand-in for Claude Code: a copy of `sh` named `claude`, and its session record folder.
+	#[cfg(target_os = "linux")]
+	fn claude(&self) -> PathBuf {
+		let claude = self.path("claude");
+		if !claude.exists() {
+			std::fs::copy("/bin/sh", &claude).unwrap();
+			std::fs::create_dir_all(self.path(".claude/sessions")).unwrap();
+		}
+		claude
+	}
+
+	/// `shared-compute ARGS` run inside session `id`'s stand-in Claude Code, so `send` names that session as sender.
+	#[cfg(target_os = "linux")]
+	fn as_session(&self, id: &str, args: &[&str]) -> Out {
+		let claude = self.claude();
+		let words: Vec<String> = args.iter().map(|a| q(a)).collect();
+		let script = format!(
+			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"cli\"}}' {} > .claude/sessions/$$.json; {} {}; c=$?; exit $c",
+			q(id),
+			q(BIN),
+			words.join(" ")
+		);
+		finish(self.program(&claude, &["-c", &script], false), "", WAIT)
+	}
+
+	/// One node, `tweak` applied to its config, started.
+	#[cfg(target_os = "linux")]
+	fn lone(root: &Path, tweak: impl Fn(&mut Config)) -> Self {
+		let n = Node {
+			name: "a",
+			home: root.join("a"),
+		};
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", "a"]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		tweak(&mut c);
+		c.save(&p).unwrap();
+		n.start();
+		n
 	}
 
 	/// Whether the daemon lists session `id` here.
@@ -1990,4 +2032,66 @@ fn a_busy_node_tells_its_sessions_where_to_run() {
 	a.ok(&peer_b);
 	until("the hint to go", || a.json(&["status"]).get("hint").is_none());
 	assert_eq!(hook("UserPromptSubmit", json!({"session_id": "h3", "cwd": a.home})), "");
+}
+
+/// A session wakes another session on its own node, never itself, and the limit holds two of them that keep
+/// answering each other.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_session_wakes_another_but_never_itself() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = Node::lone(root.path(), |c| c.wake.min_gap_s = 5);
+	let _stops = Stops(&a);
+	let (one, two) = ("local-one", "local-two");
+	let send = |from: &str, to: &str, text: &str| {
+		let o = a.as_session(from, &["send", to, text]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+	};
+	let w1 = a.waiter(one, "Stop", "");
+	let w2 = a.waiter(two, "Stop", "");
+	until("both waiters to register", || a.has_session(one) && a.has_session(two));
+
+	// A message to every Claude Code session here reaches its sender too: it wakes the other one, never the sender.
+	send(one, "claude@a", "ping from one");
+	let o = w2.recv_timeout(WAIT).expect("one's message to wake two");
+	let two_woke = Instant::now();
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("ping from one") && o.stderr.contains("not from your user"),
+		"{}",
+		o.stderr
+	);
+	// At once, as Claude Code does: a session whose process ended and has no waiter is forgotten, wakes and all.
+	let w2 = a.waiter(two, "Stop", "");
+	assert!(
+		w1.recv_timeout(Duration::from_secs(3)).is_err(),
+		"one's own message woke it"
+	);
+
+	// Two answers and wakes one; one's next answer waits out two's gap and says so.
+	send(two, &format!("claude:{one}@a"), "pong from two");
+	let o = w1.recv_timeout(WAIT).expect("two's answer to wake one");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("pong from two") && !o.stderr.contains("ping from one"),
+		"{}",
+		o.stderr
+	);
+	let _w1 = a.waiter(one, "Stop", "");
+	send(one, &format!("claude:{two}@a"), "ping again");
+	let o = w2.recv_timeout(WAIT).expect("the held wake");
+	assert_eq!(o.code, Some(2), "{}", o.stderr);
+	assert!(
+		two_woke.elapsed() >= Duration::from_secs(4),
+		"{:?} {}",
+		two_woke.elapsed(),
+		o.stderr
+	);
+	assert!(
+		o.stderr
+			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s")
+			&& o.stderr.contains("ping again"),
+		"{}",
+		o.stderr
+	);
 }

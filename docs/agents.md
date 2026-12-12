@@ -264,8 +264,9 @@ starts a turn in it. The receiving node decides; nothing new goes over the wire.
   on screen at that moment. Otherwise it sends a notice. Not on Windows.
 - **notice.** A notice by the `active` route, naming the session and the sending node, never the text.
 
-Only a message from one of this node's own `[[peer]]` entries without `group` wakes a session. A group member's
-message wakes only with `[wake] from_groups`, and a node known only by introduction never wakes one. Each session is
+Only a message from another session on this node, or from one of this node's own `[[peer]]` entries without `group`,
+wakes a session. A session's own message never wakes it. A group member's message wakes only with
+`[wake] from_groups`, and a node known only by introduction never wakes one. Each session is
 woken at most once per `min_gap_s` and `per_hour` times an hour; a wake held back waits, and its text starts with a
 line that says so. `[wake]` in [config.md](config.md#wake) holds the switches; how each agent was checked is in
 [HOOKS.md](../crates/sc-agents/HOOKS.md#wake).

@@ -494,10 +494,12 @@ spends this machine's agent tokens, and nobody watches it: the person may be awa
 other would wake each other without end (Claude Code alone does not stop such a loop: 43 wakes in a row were
 measured). So what a wake can do is bounded on the receiving node, which alone decides:
 
-- **Who.** Only a message whose origin is one of this node's `[[peer]]` entries without `group` wakes a session. A
-  group member wakes one only with `[wake] from_groups = true`. A node known only by introduction, and this node
-  itself, never do. Any other message waits in the inbox for the session's next hook event, as before. A message to
-  a broad target (`all`, `@NODE`) reaches, and may wake, every idle session that matches.
+- **Who.** Only a message whose origin is this node or one of its `[[peer]]` entries without `group` wakes a
+  session. A message from this node came through the local API, which answers only this user, so it is at least as
+  trusted as an own peer's. A session's own message never wakes it. A group member wakes one only with
+  `[wake] from_groups = true`. A node known only by introduction never does. Any other message waits in the inbox
+  for the session's next hook event, as before. A message to a broad target (`all`, `@NODE`) reaches, and may wake,
+  every idle session that matches. The limits below stop two sessions, local or not, that keep answering each other.
 - **How often.** Each session is woken at most once per `min_gap_s` (default 60 s) and `per_hour` times (default
   20) in any hour, by any method. A held wake waits, and the first woken text after it opens with a fixed line of
   this node that names the limit and asks the agent to end the exchange. `per_hour = 0` turns wakes off.

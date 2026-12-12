@@ -1237,12 +1237,14 @@ the session is `working` until its next hook event. At most 256 sessions are kep
 gone is dropped, and one with no known process 12 hours after its last hook event. A daemon restart forgets all of
 it, and a session is deaf until its next hook event.
 
-**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is one of this node's
-config peers without `group`. A group member's message (a config peer with `group`, or a node in a group by
-introduction) wakes only with `[wake] from_groups = true`. A node known only by introduction never wakes a session,
-and neither does this node itself (a message from another session here). A message that may not wake stays in the
-inbox for the next hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every
-matching session, so it may wake each of them.
+**Who may wake.** A message wakes a session only when its sender (the origin of the envelope) is this node itself or
+one of its config peers without `group`. A message from this node came through the local API, which answers only
+this user, so another session here is at least as trusted as an own peer. A session never wakes itself: a message
+whose `from_session` is the session (its own broad target reaches it too) never wakes it. A group member's message
+(a config peer with `group`, or a node in a group by introduction) wakes only with `[wake] from_groups = true`. A
+node known only by introduction never wakes a session. A message that may not wake stays in the inbox for the next
+hook event, as before. A message to a broad target (`all`, `@NODE`, `AGENT@NODE`) reaches every matching session,
+so it may wake each of them. The limits below are what stop two sessions that answer each other, local ones too.
 
 **Methods**, tried in this order for an idle session that holds a message that may wake it:
 
