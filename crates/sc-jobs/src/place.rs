@@ -862,11 +862,17 @@ mod tests {
 
 		where_request.dry_run = false;
 		let candidates = place(&[refusing.clone()], "me", &where_request, 0.0, &|_| false);
-		assert!(!candidates[0].eligible, "a run that names no node skips a node that would refuse");
+		assert!(
+			!candidates[0].eligible,
+			"a run that names no node skips a node that would refuse"
+		);
 
 		where_request.on = Some("refusing".into());
 		let candidates = place(&[refusing], "me", &where_request, 0.0, &|_| false);
-		assert!(candidates[0].eligible, "a run that names the node gets its detailed refusal");
+		assert!(
+			candidates[0].eligible,
+			"a run that names the node gets its detailed refusal"
+		);
 	}
 
 	#[test]
