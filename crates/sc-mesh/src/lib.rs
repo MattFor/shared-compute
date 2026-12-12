@@ -2779,8 +2779,20 @@ impl Mesh {
 		if peers_changed {
 			st.recompute_trust(self.me());
 			self.sync_dialers(st);
+			// A node `from` just introduced may have sent its NodeInfo before its key was known here (so it was
+			// dropped): `from` holds it.
+			let scope = st.scope_of(from).map(String::from);
+			let missing: Vec<String> = self
+				.known_names(st)
+				.into_iter()
+				.filter(|n| n != from && st.scope_of(n) == scope.as_deref())
+				.filter(|n| st.nodes.get(n).is_none_or(|x| x.info.is_none()))
+				.collect();
+			for n in missing {
+				self.want(st, link, &n, true, now);
+			}
 		}
-		self.want(st, link, from, now);
+		self.want(st, link, from, false, now);
 		st.recompute(self.me())
 	}
 
@@ -2809,8 +2821,9 @@ impl Mesh {
 	}
 
 	/// Ask link `link`'s peer for `node`'s newest `NodeInfo` when the node's own heartbeat names a newer one than
-	/// this node holds: only a peer that takes beats, at most every [`WANT_EVERY_MS`] for one node.
-	fn want(&self, st: &mut State, link: u64, node: &str, now: u64) {
+	/// this node holds, or (`missing`) when it holds none: only a peer that takes beats, at most every
+	/// [`WANT_EVERY_MS`] for one node.
+	fn want(&self, st: &mut State, link: u64, node: &str, missing: bool, now: u64) {
 		let Some(q) = st
 			.links
 			.get(&link)
@@ -2819,11 +2832,13 @@ impl Mesh {
 		else {
 			return;
 		};
-		let Some(seq) = st.nodes.get(node).and_then(|n| {
-			let held = n.info.as_ref().map(|i| i.seq);
-			n.hb.as_ref().map(|h| h.seq).filter(|s| held.is_none_or(|h| h < *s))
-		}) else {
-			return;
+		let n = st.nodes.get(node);
+		let held = n.and_then(|n| n.info.as_ref()).map(|i| i.seq);
+		let heard = n.and_then(|n| n.hb.as_ref()).map(|h| h.seq);
+		let seq = match (held, heard) {
+			(None, s) if missing => s.unwrap_or(0),
+			(h, Some(s)) if h.is_none_or(|h| h < s) => s,
+			_ => return,
 		};
 		// The same seq again only after the refresh time: a peer whose view of `node` is another scope's never has it.
 		let asked = |&(t, s): &(u64, u64)| {

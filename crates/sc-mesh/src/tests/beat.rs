@@ -486,3 +486,34 @@ async fn new_slots_reach_a_neighbour_at_once() {
 	b.hb.send_replace(hb(0));
 	until("and room 0", || room(&a) == Some(0)).await;
 }
+
+#[tokio::test]
+async fn a_node_info_dropped_before_its_introduction_is_asked_for() {
+	let (ib, ia, ic) = (ident("b"), ident("a"), ident("c"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &intro)], 60, 300));
+	let mut r = Raw::handshake_with(&ia, &b, Twist::None, "a".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	// c's NodeInfo, relayed by a, comes before a's introduction of c: b knows no key for c yet and drops it.
+	let info = |name: &str, id: &Identity, links: &[&str], peers: Vec<PeerRef>| NodeInfo {
+		name: name.into(),
+		key: id.public().as_bytes().to_vec(),
+		links: links.iter().map(|l| l.to_string()).collect(),
+		peers,
+		seq: 3,
+		..Default::default()
+	};
+	let seal = |id: &Identity, i: &NodeInfo| id.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(i).unwrap()).unwrap();
+	r.send(&seal(&ic, &info("c", &ic, &["a"], vec![]))).await;
+	let c = PeerRef {
+		name: "c".into(),
+		key: ic.public().as_bytes().to_vec(),
+	};
+	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], vec![c]))).await;
+	let fs = frames(&mut r, 2000).await;
+	assert!(
+		fs.iter().any(|f| matches!(f, Frame::Want(n) if n == "c")),
+		"b asks a for c's NodeInfo: {fs:?}"
+	);
+}

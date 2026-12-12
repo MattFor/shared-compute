@@ -234,7 +234,9 @@ the clock was set is not rejected forever.
   sends a `Want` for it on the link it came on, at most once in 30 s for each node (and for the same `seq` once in
   10 minutes: a peer that sees that node in another scope never has it). A `NodeInfo` older than 30 minutes, from a
   link-up replay or a `Want` answer, counts only once that node's own heartbeat or beat names its `seq`; until then
-  it is held aside, one for each node. Envelopes older than 7 days are dropped as always.
+  it is held aside, one for each node. Envelopes older than 7 days are dropped as always. A node's `NodeInfo` can
+  arrive before an introduction gives its key, and is then dropped: when a link peer's `NodeInfo` introduces nodes
+  of its scope that this node holds no `NodeInfo` of, it sends a `Want` for each to that peer at once (same limits).
 
   Measured on idle in-process meshes with busy `NodeInfo`s (`idle_traffic_per_link_and_hour`), the most bytes on one
   link in one direction per hour:
