@@ -314,6 +314,14 @@ async fn a_podman_job_over_its_memory_cap_is_killed() {
 /// A 32 MB cap against a shell string doubled to 256 MB: bubblewrap's `prlimit --as` fails the allocation, podman's
 /// cgroup kills the job (137: SIGKILL from the OOM killer).
 async fn over_its_memory_cap_fails(backend: SandboxBackend) {
+	let path = std::env::var("PATH").unwrap();
+	let bound = |p: &str| {
+		crate::run::which(&path, p).is_some_and(|p| SandboxConfig::default().ro_binds.iter().any(|b| p.starts_with(b)))
+	};
+	if backend == BWRAP && !(bound("prlimit") && bound("env")) {
+		eprintln!("skipped: no prlimit and env on a bound path, so bubblewrap jobs run uncapped");
+		return;
+	}
 	let mut beta = cfg("beta", 2);
 	beta.sandbox.mem_mb = 32;
 	let Some(n) = sandboxed(backend, beta).await else {
@@ -403,62 +411,63 @@ async fn a_podman_job_dies_with_its_whole_tree() {
 	dies_with_its_whole_tree(PODMAN).await;
 }
 
+/// A cancel, a timeout and a lost origin each end the whole tree; with podman also the container, its conmon and its
+/// mount.
 async fn dies_with_its_whole_tree(backend: SandboxBackend) {
 	let Some(n) = sandboxed(backend, cfg("beta", 2)).await else {
 		return;
 	};
-	// Sleeps no other test run on this machine starts.
-	let (a, b) = (format!("{}1", std::process::id()), format!("{}2", std::process::id()));
-	let mut req = sandboxed_req(&n, &format!("sleep {a} & wait"));
-	let (h, mut rx) = n.start(req.clone());
-	let job = loop {
-		if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
-			break job;
+	for (i, end) in ["cancelled", "timed out", "orphaned"].into_iter().enumerate() {
+		// A sleep no other test (the other backend's in this process included) starts.
+		let s = format!("{}{}{i}", std::process::id(), u8::from(backend == PODMAN));
+		let mut req = sandboxed_req(&n, &format!("sleep {s} & wait"));
+		if end == "timed out" {
+			req.timeout_s = Some(3);
 		}
-	};
-	eventually("the sandboxed sleep", || !pids_running(&["sleep", &a]).is_empty()).await;
-	let merged = if backend == PODMAN {
-		let m = podman(&[
-			"inspect",
-			"--format",
-			"{{.GraphDriver.Data.MergedDir}}",
-			&format!("sc-{job}"),
-		]);
-		assert!(
-			podman_leftovers(job, &m).contains(&"mount".to_string()),
-			"{m} is not mounted"
-		);
-		m
-	} else {
-		String::new()
-	};
-	assert!(n.origin.cancel(job));
-	let err = h.await.unwrap().unwrap_err();
-	assert!(err.to_string().contains("cancelled"), "{err}");
-	eventually("the cancelled tree to die", || pids_running(&["sleep", &a]).is_empty()).await;
-	if backend == PODMAN {
-		eventually("the cancelled container to go", || {
-			podman_leftovers(job, &merged).is_empty()
+		let (h, mut rx) = n.start(req);
+		let job = loop {
+			if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
+				break job;
+			}
+		};
+		eventually("the sandboxed sleep", || !pids_running(&["sleep", &s]).is_empty()).await;
+		let merged = if backend == PODMAN {
+			let m = podman(&[
+				"inspect",
+				"--format",
+				"{{.GraphDriver.Data.MergedDir}}",
+				&format!("sc-{job}"),
+			]);
+			assert!(
+				podman_leftovers(job, &m).contains(&"mount".to_string()),
+				"{m} is not mounted"
+			);
+			m
+		} else {
+			String::new()
+		};
+		match end {
+			"cancelled" => assert!(n.origin.cancel(job)),
+			"orphaned" => n.beta_sees_alpha.store(false, std::sync::atomic::Ordering::SeqCst),
+			_ => {}
+		}
+		if end == "orphaned" {
+			h.abort();
+		} else {
+			let err = h.await.unwrap().unwrap_err().to_string();
+			assert!(err.contains(end), "{err}");
+		}
+		eventually(&format!("the {end} tree to die"), || {
+			pids_running(&["sleep", &s]).is_empty()
 		})
 		.await;
-	}
-
-	req.shell = Some(format!("sleep {b} & wait"));
-	req.timeout_s = Some(1);
-	let (r, evs) = n.run(req).await;
-	let err = r.unwrap_err().to_string();
-	assert!(err.contains("timed out"), "{err}");
-	eventually("the timed-out tree to die", || pids_running(&["sleep", &b]).is_empty()).await;
-	eventually("the executor to forget the jobs", || n.exec.running().is_empty()).await;
-	if backend == PODMAN {
-		let job = evs
-			.iter()
-			.find_map(|e| match e {
-				JobEvent::Placed { job, .. } => Some(*job),
-				_ => None,
+		eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
+		if backend == PODMAN {
+			eventually(&format!("the {end} container to go"), || {
+				podman_leftovers(job, &merged).is_empty()
 			})
-			.unwrap();
-		eventually("the timed-out container to go", || podman_leftovers(job, "").is_empty()).await;
+			.await;
+		}
 	}
 }
 
@@ -496,6 +505,12 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 	assert_eq!(exit_code(&evs), Some(0), "{out}{}", output(&evs, Stream::Stderr));
 	assert_eq!(lines[..2], [(256u64 << 20).to_string().as_str(), "64"], "{out}");
 	assert!(lines[2].starts_with("100000 "), "one CPU (cpus_per_job): {out}");
+	if crate::run::which(&std::env::var("PATH").unwrap(), "taskset").is_some() {
+		assert!(
+			!lines[3].contains(['-', ',']),
+			"the CPU taskset gives its client: {out}"
+		);
+	}
 	let me = fs::metadata(n.home.path()).unwrap().uid();
 	for f in ["made.txt", "sub", "sub/deep.txt"] {
 		assert_eq!(fs::metadata(n.ws().join(f)).unwrap().uid(), me, "{f} in the workspace");
