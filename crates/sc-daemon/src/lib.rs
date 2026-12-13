@@ -392,10 +392,12 @@ async fn serve(
 	node.beat().await;
 
 	let mut tasks = JoinSet::new();
-	tasks.spawn(pump(mesh.clone(), job_rx, kind::JOB, job_custody));
-	tasks.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false));
-	tasks.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false));
-	tasks.spawn(pump(mesh.clone(), ws_rx, kind::WORKSPACE, |_| false));
+	let (drain, drain_rx) = watch::channel(false);
+	let mut pumps = JoinSet::new();
+	pumps.spawn(pump(mesh.clone(), job_rx, kind::JOB, job_custody, drain_rx.clone()));
+	pumps.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false, drain_rx.clone()));
+	pumps.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false, drain_rx.clone()));
+	pumps.spawn(pump(mesh.clone(), ws_rx, kind::WORKSPACE, |_| false, drain_rx));
 	tasks.spawn(workspace::housekeeping(node.clone()));
 	tasks.spawn(workspace::mirrors(node.clone()));
 	tasks.spawn(notes::housekeeping(node.clone()));
@@ -451,6 +453,12 @@ async fn serve(
 	})
 	.await;
 	node.origin.forget();
+	// What the jobs sent last (a `Cancel`, a `Got`) reaches the links before they close.
+	drain.send_replace(true);
+	let _ = tokio::time::timeout(Duration::from_secs(3), async {
+		while pumps.join_next().await.is_some() {}
+	})
+	.await;
 	mesh.shutdown().await;
 	if let Some(Some(d)) = node.mdns.get() {
 		let _ = d.shutdown();
@@ -511,8 +519,30 @@ fn job_custody(f: &JobFrame) -> bool {
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.
-async fn pump<T: Serialize>(mesh: Mesh, mut rx: mpsc::Receiver<(String, T)>, kind: u16, custody: fn(&T) -> bool) {
-	while let Some((to, f)) = rx.recv().await {
+/// Send what `rx` takes into the mesh. Once `drain` is set it takes nothing new, sends what waits, and ends.
+async fn pump<T: Serialize>(
+	mesh: Mesh,
+	mut rx: mpsc::Receiver<(String, T)>,
+	kind: u16,
+	custody: fn(&T) -> bool,
+	mut drain: watch::Receiver<bool>,
+) {
+	loop {
+		let taken = tokio::select! {
+			biased;
+			f = rx.recv() => Some(f),
+			_ = drain.wait_for(|d| *d) => None,
+		};
+		let next = match taken {
+			Some(f) => f,
+			None => {
+				rx.close();
+				rx.recv().await
+			}
+		};
+		let Some((to, f)) = next else {
+			return;
+		};
 		let c = custody(&f);
 		match to_cbor(&f) {
 			Ok(b) => {

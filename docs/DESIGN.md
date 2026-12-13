@@ -1648,7 +1648,8 @@ client ends, a daemon that listens but has not answered yet counts as started: i
 `daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
 loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
-`jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client may start a new daemon as the old one
+`jobs.orphan_grace_s` when that frame is lost in the shutdown. Before the links close, the daemon waits up to 3 s
+for the frames its jobs sent last (a `Cancel`, a `Got`) to reach them. Any client may start a new daemon as the old one
 stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
 old daemon releases the lock; `--stop` says when a new one answers already.
 
