@@ -71,6 +71,7 @@ pub const KEYS: &[Key] = &[
 	restart("jobs.max_upload_mb", Int(0, 65_536)),
 	restart("jobs.max_download_mb", Int(0, 65_536)),
 	restart("jobs.orphan_grace_s", Int(10, 86_400)),
+	restart("jobs.resume", Bool),
 	restart("jobs.max_runtime_s", Int(60, 604_800)),
 	restart("jobs.weight", Float(0.1, 100.0)),
 	restart("jobs.workspace_max_gb", Int(0, 16_384)),

@@ -3067,7 +3067,8 @@ fn reload_applies_hand_edits_keeps_old_config_on_error_and_starts_no_daemon() {
 #[cfg(unix)]
 #[test]
 fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
-	let m = Mesh::new(|_, _| {});
+	// Opt-in on both nodes.
+	let m = Mesh::new(|_, c| c.jobs.resume = true);
 	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
 	let ws = d.path("ws");
 	std::fs::create_dir(&ws).unwrap();
@@ -3170,11 +3171,10 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 	assert_eq!(t.matches("line2").count(), 1, "{r}");
 	drop(mcp);
 
-	// a stands in for an executor one version older.
+	// a goes back to the default, as an executor one version older is: a restart cancels as before.
+	a.ok(&["config", "set", "jobs.resume", "false"]);
 	a.ok(&["daemon", "--stop"]);
-	let mut c = a.command(&["daemon", "--detach"], false);
-	c.env("SHARED_COMPUTE_TEST_NO_RESUME", "1");
-	let o = finish(c, "", WAIT);
+	let o = finish(a.command(&["daemon", "--detach"], false), "", WAIT);
 	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	resumes("a", false);
 	let o = std::thread::scope(|s| {

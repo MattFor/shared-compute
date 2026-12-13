@@ -2271,6 +2271,6 @@ shared-compute doctor                              config, keys, links, probes, 
 - Restarts: in sc-jobs, a new origin takes a job up in the middle of its output and in the middle of its results
   (output once and in order, the exit code, every file back), an origin that never comes back, a `Resume` from
   another node, and an executor or origin without the feature; end to end, a `run` client goes on through a killed
-  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. A debug build
-  with `SHARED_COMPUTE_TEST_NO_RESUME` set says no `job_resume`: there it stands in for an executor one version
-  older, whose job a restart cancels.
+  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. The tests turn
+  `jobs.resume` on; a node set back to off says no `job_resume` and stands in for an executor one version older,
+  whose job a restart cancels. An executor with the default holds no job, whatever its spec asks.

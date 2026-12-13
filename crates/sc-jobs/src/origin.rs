@@ -723,7 +723,7 @@ impl Shared {
 				)
 			}
 			spec.ts_ms = now_ms();
-			spec.resume = nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
+			spec.resume = self.cfg.jobs.resume && nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
 			match self.attempt(&ctx, &c.node, &spec).await? {
 				Outcome::Done => return Ok(()),
 				Outcome::Rejected(r) => refused.push(format!("{}: {r}", c.node)),

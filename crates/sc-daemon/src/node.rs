@@ -1064,8 +1064,7 @@ pub(crate) fn info_of(
 		notes_from: sc_notes::notes_from(cfg),
 		notes_signed: true,
 		workspace_from: sc_workspace::workspace_from(cfg),
-		// A debug build stands in for an executor one version older in the end-to-end tests.
-		job_resume: !(cfg!(debug_assertions) && std::env::var_os("SHARED_COMPUTE_TEST_NO_RESUME").is_some()),
+		job_resume: cfg.jobs.resume,
 		sessions,
 		..Default::default()
 	}

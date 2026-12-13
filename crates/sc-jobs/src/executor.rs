@@ -329,7 +329,8 @@ impl Executor {
 				}
 				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
-				let log = spec.resume.then(|| Arc::new(Log::new(kill.clone())));
+				// Off here: no job is held, whatever the origin asked.
+				let log = (spec.resume && self.s.cfg.jobs.resume).then(|| Arc::new(Log::new(kill.clone())));
 				let summary = JobSummary {
 					job: job.to_string(),
 					origin: origin.into(),

@@ -2260,8 +2260,14 @@ async fn read_until(c: &mut Client, job: &mut Option<JobId>, mut f: impl FnMut(&
 async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 	use Permission::{Jobs, Message};
 	let (a, b) = (Home::new("a"), Home::new("b"));
-	a.config(vec![b.peer(&[Message, Jobs], false)]).save(&a.paths).unwrap();
-	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
+	// Opt-in on both nodes.
+	let (mut ca, mut cb) = (
+		a.config(vec![b.peer(&[Message, Jobs], false)]),
+		b.config(vec![a.peer(&[Message], true)]),
+	);
+	(ca.jobs.resume, cb.jobs.resume) = (true, true);
+	ca.save(&a.paths).unwrap();
+	cb.save(&b.paths).unwrap();
 	let (ta, tb) = (a.start().await, b.start().await);
 	sees(&b, "a", |i| {
 		i.accepts_jobs_from.iter().any(|x| x == "b") && i.job_resume

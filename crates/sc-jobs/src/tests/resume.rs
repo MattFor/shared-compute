@@ -4,9 +4,20 @@
 use super::*;
 
 /// An executor alone that holds a finished job for `grace_s`, with its outgoing frames collected.
+/// `cfg` with `jobs.resume` on: keeping jobs across a restart is opt-in on both nodes.
+fn rcfg(name: &str, max_jobs: u32) -> Config {
+	let mut c = cfg(name, max_jobs);
+	c.jobs.resume = true;
+	c
+}
+
 fn executor(home: &Path, grace_s: u64) -> (Executor, mpsc::Receiver<(String, JobFrame)>) {
-	let mut c = cfg("beta", 2);
+	let mut c = rcfg("beta", 2);
 	c.jobs.orphan_grace_s = grace_s;
+	executor_with(home, c)
+}
+
+fn executor_with(home: &Path, c: Config) -> (Executor, mpsc::Receiver<(String, JobFrame)>) {
 	let (tx, rx) = mpsc::channel(64);
 	let e = Executor::new(
 		Arc::new(c),
@@ -62,6 +73,24 @@ fn refusal(f: &JobFrame) -> &str {
 
 fn state(e: &Executor) -> Vec<String> {
 	e.running().into_iter().map(|j| j.state).collect()
+}
+
+/// Off by default: an executor holds no job and keeps no frame, whatever the spec says.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executor_with_the_default_holds_nothing() {
+	let home = tempfile::tempdir().unwrap();
+	let mut c = cfg("beta", 2);
+	// A hold would outlast the wait below.
+	c.jobs.orphan_grace_s = 60;
+	let (e, mut rx) = executor_with(home.path(), c);
+	let job = JobId::random();
+	deliver(&e, job, 0, JobMsg::Submit(resumable("echo one")));
+	let sent = until_end(&mut rx).await;
+	assert!(matches!(sent.last().unwrap().1, JobMsg::Done));
+	eventually("the job to be let go without a Got", || e.running().is_empty()).await;
+	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
+	let (_, f) = frame(&mut rx).await;
+	assert_eq!(refusal(&f), crate::not_held(job));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -621,7 +650,7 @@ impl Restarts {
 			Paths::from_home(&home.path().join("alpha")),
 			Paths::from_home(&home.path().join("beta")),
 		);
-		let (mut alpha_cfg, mut beta_cfg) = (cfg("alpha", 0), cfg("beta", 2));
+		let (mut alpha_cfg, mut beta_cfg) = (rcfg("alpha", 0), rcfg("beta", 2));
 		(alpha_cfg.jobs.orphan_grace_s, beta_cfg.jobs.orphan_grace_s) = (alpha_grace, beta_grace);
 		let (btx, mut brx) = mpsc::channel::<(String, JobFrame)>(64);
 		let sees = Arc::new(AtomicBool::new(true));
@@ -1007,7 +1036,7 @@ async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
 	fs::create_dir_all(&root).unwrap();
 	let (tx, mut to_beta) = mpsc::channel(64);
 	let o = Arc::new(Origin::new(
-		Arc::new(cfg("alpha", 0)),
+		Arc::new(rcfg("alpha", 0)),
 		Paths::from_home(&home.path().join("alpha")),
 		tx,
 		Arc::new(|_| true),
@@ -1091,7 +1120,7 @@ fn lone_origin(home: &Path) -> (Arc<Origin>, Paths, mpsc::Receiver<(String, JobF
 	let paths = Paths::from_home(&home.join("alpha"));
 	let (tx, rx) = mpsc::channel(64);
 	let o = Arc::new(Origin::new(
-		Arc::new(cfg("alpha", 0)),
+		Arc::new(rcfg("alpha", 0)),
 		paths.clone(),
 		tx,
 		Arc::new(|_| true),
