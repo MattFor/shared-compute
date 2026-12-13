@@ -30,7 +30,7 @@ pub use executor::{Executor, SUBMIT_MAX_AGE_MS};
 pub use origin::{InUse, KeptRules, Origin, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
-pub use sandbox::cleanup_leftover_containers;
+pub use sandbox::{cleanup_leftover_containers, node_tag};
 
 /// Why a group job is refused when this node never sandboxes jobs.
 pub const GROUP_SANDBOX_REFUSAL: &str = "this job comes from a group member, so this group's jobs must run in a sandbox; the refusing node has [jobs] sandbox = \"never\". Set [jobs] sandbox = \"group\" or this group's sandbox = false there.";

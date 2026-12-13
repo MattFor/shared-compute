@@ -267,7 +267,17 @@ async fn serve(
 	executor.set_caps(caps.clone());
 	let cgroup_kill = tokio::task::spawn_blocking({
 		let p = path_env.clone();
-		move || sc_config::os::probe_cgroup_kill(&p)
+		let tag = sc_jobs::node_tag(&paths.state_dir)[..16].to_string();
+		move || {
+			let mut cg = sc_config::os::probe_cgroup_kill(&p)?;
+			cg.tag = tag;
+			// Scopes outside the daemon's cgroup outlive a crash: kill this node's, never another node's.
+			let n = cg.kill_leftovers();
+			if n > 0 {
+				info!("killed {n} job scopes an earlier daemon left");
+			}
+			Some(cg)
+		}
 	})
 	.await
 	.ok()

@@ -2313,6 +2313,30 @@ async fn cgroup_kills_double_forked_setsid_clean_env_child() {
 	eventually("the scope of a job that ended to go", || !scope.exists()).await;
 }
 
+/// A job never fails because of its scope: when `systemd-run` cannot start one, or the user manager is gone, it runs
+/// without one, and its output and exit are its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_runs_without_its_scope_when_systemd_run_fails() {
+	let path = std::env::var("PATH").unwrap();
+	let tool = |p: &str| sc_config::os::which(p, &path).unwrap();
+	let slice = tempfile::tempdir().unwrap();
+	for bus in [None, Some(slice.path().join("gone"))] {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		n.exec.set_cgroup_kill(Some(sc_config::os::CgroupKill {
+			systemd_run: tool("false"),
+			slice: slice.path().into(),
+			env_prog: tool("env"),
+			bus: bus.clone(),
+			tag: String::new(),
+		}));
+		let (r, evs) = n.run(n.req("echo ran; exit 3")).await;
+		r.unwrap_or_else(|e| panic!("{bus:?}: {e:#}"));
+		assert_eq!(output(&evs, Stream::Stdout), "ran\n", "{bus:?}");
+		assert_eq!(exit_code(&evs), Some(3), "{bus:?}");
+	}
+}
+
 /// The cgroup folder `/proc/PID/cgroup` text names (cgroup v2).
 #[cfg(target_os = "linux")]
 fn scope_dir(cgroup_text: &str) -> PathBuf {

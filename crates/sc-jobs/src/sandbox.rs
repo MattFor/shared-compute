@@ -327,7 +327,7 @@ impl Sandbox {
 }
 
 /// Stable hex tag for a node's state folder, unchanged before and after the folder is created.
-pub(crate) fn node_tag(state_dir: &Path) -> String {
+pub fn node_tag(state_dir: &Path) -> String {
 	let canon = canonical_prefix(state_dir);
 	let hash = Sha256::digest(canon.as_os_str().as_encoded_bytes());
 	hex::encode(&hash[..16])
