@@ -538,7 +538,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
   still keeps the whole folder. `fetch URL` is `run --no-inputs --needs 'tool/curl:version>=7.20.2' -- curl -fL
   --globoff --proto =http,https,ftp --proto-redir =http,https --retry 3 -o NAME URL`
-  with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
+  with `NAME` brought back (or kept remote). Without `--on`, the CLI's `fetch` first asks for a placement with
+  `elsewhere`: when another node can take it, the job carries `elsewhere`; when none can, it runs here and says so
+  in one line. An `agent` job is rooted at a fresh private folder under this node's
   cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
@@ -552,7 +554,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
   local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a
   folder inside it or one above it. `--to` another folder takes new files too, but still no hidden path and no new
-  executable bit unless `outputs` matched. As with every `get`, a different file in the way stays, and the fetched
+  executable bit unless `outputs` matched; the notes then name `--as-sent`. `--to` another folder with `--as-sent`
+  (`StashGet.as_sent`) takes every file as it was sent, hidden paths and executable bits included; the path checks
+  (no `..`, no symlinked folder) still hold, and `--as-sent` into the job's folder is refused. As with every `get`, a different file in the way stays, and the fetched
   copy goes beside it as `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
   `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
   from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
@@ -1247,13 +1251,15 @@ ApiRequest =
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
   Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String>,
-             person: bool, notes: bool }
+             person: bool, notes: bool, reason: Option<String> }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
                                              // and keep their better session data when `whoami` announces it again
                                              // and, on events that show text, ask for the pressure hint for a
                                              // subagent (`hint`, empty: the main thread): Hint { line } or Ok;
                                              // `person`: a prompt a person typed (Wake, Limits); `notes`: answer
-                                             // Registered { hint, notes } with the notes to show (Notes)
+                                             // Registered { hint, notes } with the notes to show (Notes);
+                                             // `reason`: why the hook found no agent process, fixed words, logged
+                                             // at debug as one line of at most 200 characters
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken;
                                              // `at_ms`: when its hook event fired
@@ -1263,7 +1269,7 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
-  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
+  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
@@ -1385,6 +1391,35 @@ these differences (all inside the per-OS modules):
 
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
+
+## Settings on the go
+
+Agents may change bounded tunables of their own node; who is trusted stays with the person.
+
+- `sc-config::settable::KEYS` names every key `config set` changes, with its kind (whole number, number, switch,
+  choice, folder list, name list) and bounds. Each is a count, size, time, rate, a switch of a feature of this node, or
+  a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
+  own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
+- Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
+  wake sessions), and every key that names a node, a command or
+  an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
+  or the file.
+- `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
+  value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
+  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
+  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
+  holds the table and that list together.
+- `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
+  `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
+  A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
+  before and after, and reloads.
+- No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
+  `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
+  node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
+  default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its `[env] path`, and its jobs
+  run without a sandbox. An agent with a shell runs as the person: `config set` is no fence against it.
 
 ## Config (complete example)
 
@@ -1852,7 +1887,7 @@ shared-compute [--json] COMMAND                    --json: JSON instead of text 
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... [--sandbox] |
-                   rm NAME | ls | retry NAME
+                   allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
 shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
@@ -1863,6 +1898,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+shared-compute config get [KEY] | set KEY VALUE | unset KEY
+                                                   this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
@@ -1871,12 +1908,12 @@ shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE,
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
-                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] -- CMD...
+                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
-shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
+shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
-shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
+shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
@@ -1885,8 +1922,12 @@ shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | l
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
-shared-compute push NODE PATH...                  files into NODE's received folder
-shared-compute pull NODE PATH [DEST]              a file or folder from NODE (needs `jobs` there)
+shared-compute push NODE PATH... [--hidden]       files into NODE's received folder
+shared-compute pull NODE PATH [DEST] [--hidden]   a file or folder from NODE (needs `jobs` there)
+                                                   run, fetch, push and pull refuse what the MCP fence refuses (a
+                                                   hidden folder of the home folder, shared-compute's own, or a folder
+                                                   holding one) unless --hidden; a person then types y at a terminal,
+                                                   and without one --hidden is refused
 shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [--icon I] [--cwd DIR]
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:

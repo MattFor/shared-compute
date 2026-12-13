@@ -94,6 +94,10 @@ pub enum ApiRequest {
 		/// Set by a hook whose event can show text: answer `Registered` with the notes to show (DESIGN.md, Notes).
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		notes: bool,
+		/// Why a hook found no agent process or pane, for the daemon's debug log: fixed words, never a prompt, body or
+		/// environment value.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		reason: Option<String>,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -170,6 +174,10 @@ pub enum ApiRequest {
 		/// Delete it from the holder after it arrived intact.
 		#[serde(default)]
 		delete_remote: bool,
+		/// Kept job results into `to`, outside the job's folder: every file as it was sent, hidden paths and
+		/// executable bits included (DESIGN.md, Kept results).
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		as_sent: bool,
 	},
 	/// This node's stashed items.
 	StashList,

@@ -52,7 +52,24 @@ unless the entry says otherwise; none for introduced machines unless `policy.int
 A peer allowed `introduce` vouches for the machines it lists, so a new machine joins the whole mesh by being added on
 one introducer. `shared-compute status`, `nodes` and `doctor` show what is linked and what is not.
 
+`shared-compute peer allow laptop +workspace -jobs` changes what one peer may do here later; it prints the list before
+and after, and reloads the daemon.
+
 Every key: [config.md](config.md). Examples: [examples/](../examples).
+
+## Changing settings
+
+`shared-compute config get` lists the keys an agent may change: caps, intervals, switches of this node's own features,
+and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay) and reloads the daemon; `config unset KEY`
+goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
+rights stay with you ([config.md](config.md#settings-on-the-go)). On another of your machines, run it as a job there:
+
+```sh
+shared-compute run --on desktop --no-inputs --no-return -- shared-compute config set jobs.max_download_mb 4096
+```
+
+This needs `jobs` there, `shared-compute` on that machine's `[env] path`, jobs without a sandbox, and the daemon there
+in its default folders: a job keeps only `HOME`, `LANG`, `TERM` and `PATH`.
 
 ## Working with a team
 
@@ -264,6 +281,10 @@ Pushed and attached files are hash-checked on arrival, kept private to the recei
 `files.keep_days`. A sender needs only `message` there, up to `files.max_mb` per send. `pull` runs as a job on the
 far machine, so it needs `jobs` there.
 
+`run`, `fetch`, `push` and `pull` refuse a hidden folder of the home folder (`~/.ssh`, `~/.config`, ...),
+shared-compute's own folders, and a folder that holds one of them. Add `--hidden` to go on: the command names the
+folder and waits for you to type `y` at a terminal. Without a terminal, `--hidden` is refused.
+
 ## Finding environments
 
 ```sh
@@ -399,7 +420,7 @@ holder has checked every file's hash. Stashed files are encrypted on the way but
 ## Downloads
 
 ```sh
-shared-compute fetch https://example.com/big.iso                 # downloaded elsewhere, brought here
+shared-compute fetch https://example.com/big.iso                 # downloaded elsewhere, brought here (here only when no other machine can)
 shared-compute fetch https://example.com/big.iso --keep-remote   # kept there as a stashed item
 shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 ```
@@ -407,7 +428,7 @@ shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 Results kept remotely come back into the folder the job ran in with `stash get ID`, by the same rules as files a
 job brings back: a new file only when `--out` asked for it (or at the top of a `--no-inputs` job's folder), nothing
 hidden, no new executable bit. `stash get` names each file it left out; `stash get ID --to DIR` puts new files in
-another folder.
+another folder, and `stash get ID --to DIR --as-sent` takes every file there as it was sent.
 
 ## Tunnels
 

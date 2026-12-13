@@ -1237,10 +1237,29 @@ impl Config {
 	pub fn add_listen(paths: &Paths, addr: &str) -> Result<bool> {
 		edit::add_listen(&paths.config_file(), addr)
 	}
+
+	/// Set settable `key` to `text` (`None`: back to its default), keeping the rest of the file; refuses a value out
+	/// of bounds and a file that would not load. Returns whether the file changed.
+	pub fn set_key(paths: &Paths, key: &settable::Key, text: Option<&str>) -> Result<bool> {
+		let value = text.map(|t| key.parse(t)).transpose()?;
+		edit::set_key(&paths.config_file(), key.name, value)
+	}
+
+	/// Add rights `add` to and remove `remove` from the `allow` of peer `name` (`peer allow`), keeping the rest of
+	/// the file. Returns its `allow` before and after.
+	pub fn peer_allow(
+		paths: &Paths,
+		name: &str,
+		add: &[Permission],
+		remove: &[Permission],
+	) -> Result<(Vec<Permission>, Vec<Permission>)> {
+		edit::peer_allow(&paths.config_file(), name, add, remove)
+	}
 }
 
 mod edit;
 mod sandbox;
+pub mod settable;
 pub mod text;
 
 #[cfg(test)]

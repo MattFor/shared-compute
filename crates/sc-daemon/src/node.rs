@@ -892,28 +892,7 @@ impl Node {
 				cfg.name
 			)
 		}
-		let e = &self.engines;
-		let stale: Vec<&str> = [
-			("[jobs]", cfg.jobs != e.jobs),
-			("[stash]", cfg.stash != e.stash),
-			("[tunnel]", cfg.tunnel != e.tunnel),
-			("[files]", cfg.files != e.files),
-			(
-				"[limits] notify_commands",
-				cfg.limits.notify_commands != e.limits.notify_commands,
-			),
-			(
-				"[limits] files_mb_per_node",
-				cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
-			),
-			("[env]", cfg.env != e.env),
-			("[listen]", !same_listen(&cfg.listen, &lock(&self.listen_cfg))),
-			("[discovery]", cfg.discovery != e.discovery),
-			("[[capability]]", cfg.capabilities != e.capabilities),
-		]
-		.into_iter()
-		.filter_map(|(name, changed)| changed.then_some(name))
-		.collect();
+		let stale = stale(&cfg, &self.engines, &lock(&self.listen_cfg));
 		if !stale.is_empty() {
 			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
 		}
@@ -926,6 +905,32 @@ impl Node {
 		info!("config reloaded");
 		Ok(())
 	}
+}
+
+/// The parts of `cfg` that differ from what jobs, stash, tunnels and listeners started with (`e`, `listen`): a
+/// reload cannot apply them. `sc_config::settable` marks its keys from these.
+fn stale(cfg: &Config, e: &Config, listen: &sc_config::ListenConfig) -> Vec<&'static str> {
+	[
+		("[jobs]", cfg.jobs != e.jobs),
+		("[stash]", cfg.stash != e.stash),
+		("[tunnel]", cfg.tunnel != e.tunnel),
+		("[files]", cfg.files != e.files),
+		(
+			"[limits] notify_commands",
+			cfg.limits.notify_commands != e.limits.notify_commands,
+		),
+		(
+			"[limits] files_mb_per_node",
+			cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
+		),
+		("[env]", cfg.env != e.env),
+		("[listen]", !same_listen(&cfg.listen, listen)),
+		("[discovery]", cfg.discovery != e.discovery),
+		("[[capability]]", cfg.capabilities != e.capabilities),
+	]
+	.into_iter()
+	.filter_map(|(name, changed)| changed.then_some(name))
+	.collect()
 }
 
 /// Whether `[listen]` in a re-read config is what the listeners run with: the same limits and the same addresses, in
@@ -1083,6 +1088,24 @@ mod tests {
 		assert!(same_listen(&l(&["0.0.0.0:7811", " 127.0.0.1:7810"], 32), &running));
 		assert!(!same_listen(&l(&["127.0.0.1:7810"], 32), &running));
 		assert!(!same_listen(&l(&["127.0.0.1:7810", "0.0.0.0:7811"], 8), &running));
+	}
+
+	/// `config set` says a key needs a restart exactly when a reload would call it stale.
+	#[test]
+	fn a_setting_needs_a_restart_exactly_when_the_reload_calls_it_stale() {
+		use sc_config::settable::{KEYS, current};
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		sc_config::init(&p, Some("alpha")).unwrap();
+		let base = Config::load(&p).unwrap();
+		for k in KEYS {
+			Config::set_key(&p, k, Some(&k.other(current(&base, k.name).as_ref()))).unwrap();
+			let changed = Config::load(&p).unwrap();
+			assert_ne!(changed, base, "{}", k.name);
+			let stale = stale(&changed, &base, &base.listen);
+			assert_eq!(!stale.is_empty(), k.restart, "{}: {stale:?}", k.name);
+			Config::set_key(&p, k, None).unwrap();
+		}
 	}
 
 	#[test]

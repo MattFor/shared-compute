@@ -12,9 +12,11 @@ mod agents;
 #[cfg(test)]
 mod cli_doc;
 mod cmds;
+mod guard;
 mod jobs;
 mod notes;
 mod out;
+mod settings;
 mod team;
 mod workspace;
 
@@ -80,6 +82,9 @@ enum Cmd {
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
 	Group(GroupCmd),
+	/// This node's settable keys: caps, intervals, switches and folder lists (peers and rights are not among them).
+	#[command(subcommand)]
+	Config(settings::ConfigCmd),
 	/// This node: links, peers that are down and why, jobs, outbox, listeners, open invites.
 	Status,
 	/// Every known node.
@@ -160,6 +165,9 @@ enum Cmd {
 		/// File name (default: the URL's last path segment).
 		#[arg(short = 'o', value_name = "NAME")]
 		output: Option<String>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Send files into NODE's received folder.
 	Push {
@@ -168,6 +176,9 @@ enum Cmd {
 		/// Files or folders.
 		#[arg(required = true)]
 		paths: Vec<PathBuf>,
+		/// Allow sending from a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Copy a file or folder from NODE (a job there: needs the `jobs` permission).
 	Pull {
@@ -177,6 +188,9 @@ enum Cmd {
 		path: String,
 		/// Local folder (default: the current one).
 		dest: Option<PathBuf>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Recent and running jobs.
 	Jobs,
@@ -280,6 +294,14 @@ enum Cmd {
 enum PeerCmd {
 	/// Add or replace a peer.
 	Add(Box<PeerAddArgs>),
+	/// Change what a peer may do here: +RIGHT adds a right, -RIGHT removes one.
+	Allow {
+		/// Peer name.
+		name: String,
+		/// +RIGHT or -RIGHT, with RIGHT one of message, jobs, introduce, store, tunnel, notes, workspace.
+		#[arg(required = true, allow_hyphen_values = true, value_name = "+RIGHT|-RIGHT")]
+		changes: Vec<String>,
+	},
 	/// Remove a peer.
 	Rm {
 		/// Peer name.
@@ -432,6 +454,9 @@ struct RunArgs {
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
+	/// Allow a root in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+	#[arg(long)]
+	hidden: bool,
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
@@ -487,6 +512,10 @@ enum StashCmd {
 		/// Delete it from the holder once it arrived intact.
 		#[arg(long)]
 		delete_remote: bool,
+		/// Kept job results: take every file as it was sent, hidden paths and executable bits included (only with
+		/// --to DIR outside the job's folder).
+		#[arg(long, requires = "to")]
+		as_sent: bool,
 	},
 	/// Items stashed elsewhere.
 	Ls,
@@ -635,6 +664,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			}
 		}
 		Cmd::Group(g) => return team::group(&paths, g, json).await,
+		Cmd::Config(c) => return settings::config(&paths, c, json).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
@@ -656,9 +686,29 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			on,
 			keep_remote,
 			output,
-		} => return jobs::fetch(&paths, &url, on, keep_remote, output).await,
-		Cmd::Push { node, paths: files } => return jobs::push(&paths, node, &files).await,
-		Cmd::Pull { node, path, dest } => return jobs::pull(&paths, node, &path, dest).await,
+			hidden,
+		} => {
+			let name = output.clone().unwrap_or_else(|| sc_mcp::fetch_name(&url));
+			guard::fence(&paths, hidden, [std::env::current_dir()?.join(name)])?;
+			return jobs::fetch(&paths, &url, on, keep_remote, output).await;
+		}
+		Cmd::Push {
+			node,
+			paths: files,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, files.iter().cloned())?;
+			return jobs::push(&paths, node, &files).await;
+		}
+		Cmd::Pull {
+			node,
+			path,
+			dest,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, [guard::pull_landing(dest.as_deref(), &path)?])?;
+			return jobs::pull(&paths, node, &path, dest).await;
+		}
 		Cmd::Jobs => cmds::jobs(&paths, json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
@@ -709,17 +759,21 @@ fn expect_ok(r: ApiResponse) -> Result<()> {
 	}
 }
 
-/// Tell a running daemon to re-read the config; never starts one.
-async fn reload(paths: &Paths) {
-	let msg = match connect(paths, false).await {
+/// Tell a running daemon to re-read the config; never starts one. Whether it did.
+async fn reload(paths: &Paths) -> bool {
+	let (msg, done) = match connect(paths, false).await {
 		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
-			Ok(ApiResponse::Ok) => "the daemon re-read the config".to_string(),
-			Ok(other) => format!("the daemon did not reload: {:#}", unexpected(other)),
-			Err(e) => format!("the daemon did not reload: {e:#}"),
+			Ok(ApiResponse::Ok) => ("the daemon re-read the config".to_string(), true),
+			Ok(other) => (format!("the daemon did not reload: {:#}", unexpected(other)), false),
+			Err(e) => (format!("the daemon did not reload: {e:#}"), false),
 		},
-		Err(_) => "the daemon is not running; it reads the config when it starts".into(),
+		Err(_) => (
+			"the daemon is not running; it reads the config when it starts".into(),
+			false,
+		),
 	};
 	eprintln!("{msg}");
+	done
 }
 
 async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
@@ -779,6 +833,23 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
 			eprintln!("peer {} saved", a.name);
+			reload(paths).await;
+		}
+		PeerCmd::Allow { name, changes } => {
+			let (mut add, mut remove) = (Vec::new(), Vec::new());
+			for c in &changes {
+				match c.split_at_checked(1) {
+					Some(("+", r)) => add.push(parse_permission(r)?),
+					Some(("-", r)) => remove.push(parse_permission(r)?),
+					_ => bail!("{c:?}: write +RIGHT to add a right or -RIGHT to remove one"),
+				}
+			}
+			let (before, after) = Config::peer_allow(paths, &name, &add, &remove)?;
+			let list = |v: &[Permission]| match v {
+				[] => "nothing".to_string(),
+				v => v.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+			};
+			println!("{name} may do here: {} before, {} now", list(&before), list(&after));
 			reload(paths).await;
 		}
 		PeerCmd::Rm { name } => {
@@ -1353,6 +1424,29 @@ mod tests {
 		assert!(
 			matches!(parse(&["group", "leave", "hack"]).cmd, Cmd::Group(GroupCmd::Leave { name }) if name == "hack")
 		);
+	}
+
+	#[test]
+	fn peer_allow_and_config_args() {
+		let Cmd::Peer(PeerCmd::Allow { name, changes }) = parse(&["peer", "allow", "beta", "-jobs", "+store"]).cmd
+		else {
+			panic!("not peer allow")
+		};
+		assert_eq!(
+			(name.as_str(), changes),
+			("beta", vec!["-jobs".to_string(), "+store".into()])
+		);
+		assert!(Cli::try_parse_from(["shared-compute", "peer", "allow", "beta"]).is_err());
+		let Cmd::Config(settings::ConfigCmd::Set { key, value }) =
+			parse(&["config", "set", "workspace.folders", "[\"~/src\"]"]).cmd
+		else {
+			panic!("not config set")
+		};
+		assert_eq!((key.as_str(), value.as_str()), ("workspace.folders", "[\"~/src\"]"));
+		assert!(matches!(
+			parse(&["--json", "config", "get"]).cmd,
+			Cmd::Config(settings::ConfigCmd::Get { key: None })
+		));
 	}
 
 	#[test]

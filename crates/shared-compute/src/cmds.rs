@@ -281,6 +281,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			})
 			.await;
 	} else {

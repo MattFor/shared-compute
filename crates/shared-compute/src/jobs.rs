@@ -18,6 +18,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let root = sc_mcp::find_root(&cwd);
 	if !(a.no_inputs && a.no_return && a.outputs.is_empty() && !a.keep_remote) {
 		refuse_home(&root)?;
+		crate::guard::fence(paths, a.hidden, [root.clone()])?;
 	}
 	let (argv, shell) = split_command(a.cmd);
 	let req = RunRequest {
@@ -262,7 +263,27 @@ pub async fn fetch(
 	name: Option<String>,
 ) -> Result<i32> {
 	let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-	run_job(paths, sc_mcp::fetch_request(url, name, &cwd, on, keep_remote)?).await
+	let mut req = sc_mcp::fetch_request(url, name, &cwd, on, keep_remote)?;
+	if req.on.is_none() {
+		// A download goes to another machine when one can take it; this one only when none can.
+		let mut c = connect(paths, true).await?;
+		let me = sc_mcp::node_name(paths, &mut c).await?;
+		let probe = RunRequest {
+			dry_run: true,
+			elsewhere: true,
+			..req.clone()
+		};
+		match c.request(&ApiRequest::Run(probe)).await? {
+			ApiResponse::Placement { candidates } if candidates.iter().any(|x| x.eligible && x.node != me) => {
+				req.elsewhere = true
+			}
+			ApiResponse::Placement { .. } => out::note(&format!(
+				"no other machine can take this download: it runs here, on {me}"
+			)),
+			other => return Err(unexpected(other)),
+		}
+	}
+	run_job(paths, req).await
 }
 
 pub async fn pull(paths: &Paths, node: String, path: &str, dest: Option<PathBuf>) -> Result<i32> {
@@ -373,9 +394,19 @@ pub async fn stash(paths: &Paths, cmd: StashCmd, json: bool) -> Result<i32> {
 				remove_local,
 			}
 		}
-		StashCmd::Get { id, to, delete_remote } => {
+		StashCmd::Get {
+			id,
+			to,
+			delete_remote,
+			as_sent,
+		} => {
 			let to = to.as_deref().map(absolute).transpose()?;
-			ApiRequest::StashGet { id, to, delete_remote }
+			ApiRequest::StashGet {
+				id,
+				to,
+				delete_remote,
+				as_sent,
+			}
 		}
 	};
 	let mut failed = None;
