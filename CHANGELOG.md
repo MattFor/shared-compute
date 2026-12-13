@@ -11,8 +11,8 @@
   sessions in tmux can be woken by typed keys (`[wake] keys`).
 - `run` sends a command to the machine that meets its needs (`--needs gpu/nvidia`, `vm/windows`,
   `tool/python3:version>=3.12`) and has room for it. Only changed files travel, output streams back, and changed
-  files come back. With `jobs.resume = true` on both machines, a job on another machine goes on when the daemon
-  that asked for it restarts or crashes: `run` connects again, and no output is lost or shown twice.
+  files come back. A job on another machine goes on when the daemon that asked for it restarts or crashes: `run`
+  connects again, and no output is lost or shown twice (`jobs.resume`, on by default).
 - A machine takes jobs by free slots, or by its load (`admit = "load"`): then it starts a job while CPU and memory
   have room. `[[capability]]` declares what a machine offers and how a job starts in it, such as a VM or a
   container; `exclusive = true` allows one job at a time there.
@@ -35,8 +35,9 @@
   confirm at a terminal. A linked git work tree there stays open, so agents can work in one.
 - Teams: `invite` prints a short code, and `join` adds a machine to a group that sees only its own members. Their
   jobs run in a sandbox (bubblewrap or podman), within the group's rights and limits.
-- `cancel` and a time limit end a job with everything it started. On a machine with systemd the job runs in a
-  cgroup of its own, so nothing escapes the kill; `doctor` says whether that is in use.
+- `cancel` and a time limit end a job with everything it started. Where systemd delegates cgroups to the user, each
+  command of a job runs in a cgroup of its own, and the kill ends what it started there; `doctor` says whether that
+  is in use. A daemon that a job starts with `daemon --detach` survives the job on purpose.
 - Notices go to the machine the person is using, or to a fallback command when nobody is there.
 - Hooks, an MCP server and a skill for Claude Code, Codex, Copilot, Cursor, Antigravity and Vibe, and a Claude Code
   plugin. `integrate` merges the hooks and MCP entries into each agent's files, or prints the agent's own command.
