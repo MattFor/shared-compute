@@ -98,7 +98,10 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 			.quotas
 			.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
 	{
-		for a in node.notes.answer(d, peer_signed) {
+		for a in node
+			.notes
+			.answer(d, peer_signed, |w| sc_notes::signs(&node.me, &nodes, w))
+		{
 			send_notes(node, from, peer_signed, &a);
 		}
 		if let Some(mine) = node.notes.digest_for(from, false) {
@@ -177,8 +180,11 @@ pub(crate) fn list(node: &Node, cwd: Option<&str>, all: bool, terms: &[String]) 
 		return error("notes are off on this node: set `enabled = true` under [notes] in the config");
 	}
 	let project = cwd.and_then(sc_notes::project_of);
+	let nodes = node.nodes();
 	ApiResponse::Notes {
-		notes: node.notes.list(project.as_deref(), all, terms),
+		notes: node
+			.notes
+			.list(project.as_deref(), all, terms, |w| sc_notes::signs(&node.me, &nodes, w)),
 		project: project.unwrap_or_default(),
 	}
 }
@@ -204,8 +210,11 @@ pub(crate) fn for_session(node: &Node, s: &SessionInfo) -> Vec<sc_proto::Note> {
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
+	let nodes = node.nodes();
 	match sc_notes::project_of(&s.cwd) {
-		Some(p) => node.notes.for_session(&addr, &p),
+		Some(p) => node
+			.notes
+			.for_session(&addr, &p, |w| sc_notes::signs(&node.me, &nodes, w)),
 		None => Vec::new(),
 	}
 }

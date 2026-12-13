@@ -304,7 +304,7 @@ struct Bare {
 	mesh: Mesh,
 	rx: mpsc::Receiver<MeshEvent>,
 	store: Arc<Store>,
-	_info: watch::Sender<NodeInfo>,
+	info: watch::Sender<NodeInfo>,
 	_hb: watch::Sender<Heartbeat>,
 }
 
@@ -316,7 +316,7 @@ impl Bare {
 	async fn start_with(h: &Home, a: &Home, notes_from: &[&str], notes_signed: bool, introduce: Vec<PeerRef>) -> Self {
 		let id = Arc::new(h.identity());
 		let store = Arc::new(Store::open(&h.paths).unwrap());
-		let (_info, info_rx) = watch::channel(NodeInfo {
+		let (info, info_rx) = watch::channel(NodeInfo {
 			notes_from: notes_from.iter().map(|s| s.to_string()).collect(),
 			notes_signed,
 			peers: introduce,
@@ -334,7 +334,7 @@ impl Bare {
 			mesh,
 			rx,
 			store,
-			_info,
+			info,
 			_hb,
 		}
 	}
@@ -409,7 +409,10 @@ fn raw_note(node: &str, text: &str) -> Note {
 }
 
 fn notes_from(node: &str, texts: &[&str]) -> Vec<u8> {
-	let notes = texts.iter().map(|t| raw_note(node, t)).collect();
+	notes_from_notes(texts.iter().map(|t| raw_note(node, t)).collect())
+}
+
+fn notes_from_notes(notes: Vec<Note>) -> Vec<u8> {
 	to_cbor(&NotesBody {
 		notes,
 		..Default::default()
@@ -765,6 +768,28 @@ async fn older_node_interop_unsigned_notes_and_no_newer_fields_sent() {
 	)
 	.await;
 	assert!(a.held().await.is_empty());
+
+	// `old` upgrades: once its own `NodeInfo` announces `notes_signed`, its note held without a proof no longer
+	// shows, and shows again, signed, once the proof arrives.
+	let kept = raw_note("old", "unsigned, then signed");
+	bold.send(&a, kind::NOTES, notes_from_notes(vec![kept.clone()])).await;
+	assert_eq!(a.held().await, ["unsigned, then signed"]);
+	bold.info.send_modify(|i| i.notes_signed = true);
+	until("a to see old sign its notes", async || {
+		match a.ask(ApiRequest::Nodes).await {
+			ApiResponse::Nodes { nodes } => nodes.iter().any(|n| n.info.name == "old" && n.info.notes_signed),
+			_ => false,
+		}
+	})
+	.await;
+	assert!(a.held().await.is_empty(), "held without a proof, so not shown");
+	bold.send(&a, kind::NOTES, signed_note_body(&old.identity(), kept))
+		.await;
+	let listed = a.notes().await;
+	assert_eq!(
+		(listed.len(), listed[0].text.as_str(), listed[0].signed),
+		(1, "unsigned, then signed", Some(true))
+	);
 
 	bold.mesh.shutdown().await;
 	a.stop(ta).await;

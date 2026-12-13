@@ -262,6 +262,12 @@ pub fn peer_signed(nodes: &[NodeStatus], peer: &str) -> Option<bool> {
 		.map(|n| n.info.notes_signed)
 }
 
+/// Whether `writer` is this node or announces `notes_signed` in its own signed `NodeInfo`: a held note of such a
+/// writer without a proof is neither shown nor passed on.
+pub fn signs(me: &str, nodes: &[NodeStatus], writer: &str) -> bool {
+	writer == me || peer_signed(nodes, writer) == Some(true)
+}
+
 /// Decide whether this node accepts notes and removals naming `writer`, and whether they must carry a valid
 /// signature from `writer`'s key in this node's config peer table.
 pub fn writer_auth(me: &str, my_key: &PublicKey, cfg: &Config, nodes: &[NodeStatus], writer: &str) -> WriterAuth {
@@ -432,24 +438,28 @@ impl Notes {
 		Ok((gone, body))
 	}
 
-	/// Live notes, each with whether a verified proof covers it.
+	/// Live notes this node shows, each with whether a verified proof covers it: one without a proof only while
+	/// `signs` is false for its writer.
 	fn shown<'a>(
 		m: &'a HashMap<MsgId, NoteRecord>,
 		proofs: &'a HashMap<ProofId, NoteProof>,
 		ds: &'a Digests,
+		signs: impl Fn(&str) -> bool + 'a,
 	) -> impl Iterator<Item = (&'a NoteRecord, bool)> {
 		let covered = covered_digests(proofs);
 		m.values()
 			.filter(|r| r.gone_ms.is_none())
 			.map(move |r| (r, record_digest(r, ds).is_some_and(|k| covered.contains(&k))))
+			.filter(move |(r, signed)| *signed || !signs(&r.note.node))
 	}
 
 	/// Live notes, newest first: every one with `all`, else the whole mesh's and `project`'s; only those holding
-	/// every term (case ignored). Each returned note has [`Note::signed`] set from its verified writer proof.
-	pub fn list(&self, project: Option<&str>, all: bool, terms: &[String]) -> Vec<Note> {
+	/// every term (case ignored). Each returned note has [`Note::signed`] set from its verified writer proof; one
+	/// without a proof shows only while `signs` is false for its writer ([`signs`]).
+	pub fn list(&self, project: Option<&str>, all: bool, terms: &[String], signs: impl Fn(&str) -> bool) -> Vec<Note> {
 		let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
 		let mut v: Vec<Note> = self.store.notes_and_proofs_read(|m, proofs, ds| {
-			Self::shown(m, proofs, ds)
+			Self::shown(m, proofs, ds, signs)
 				.filter(|(r, _)| all || r.note.project.is_empty() || Some(r.note.project.as_str()) == project)
 				.filter(|(r, _)| {
 					let hay = format!("{}\n{}", r.note.text, r.note.project).to_lowercase();
@@ -467,13 +477,13 @@ impl Notes {
 
 	/// The notes hook `session` shows now (DESIGN.md, Notes, Sessions): on its first call the newest notes of
 	/// `project`, later those that arrived since its last call; newest first, never its own, within
-	/// [`HOOK_NOTES`] and [`HOOK_BYTES`].
-	pub fn for_session(&self, session: &SessionAddr, project: &str) -> Vec<Note> {
+	/// [`HOOK_NOTES`] and [`HOOK_BYTES`]; as [`Notes::list`] shows them.
+	pub fn for_session(&self, session: &SessionAddr, project: &str, signs: impl Fn(&str) -> bool) -> Vec<Note> {
 		let mut marks = lock(&self.marks);
 		let since = marks.1.get(session).map(|(seq, _)| *seq);
 		let (mut fresh, top) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let top = m.values().map(|r| r.seq).max().unwrap_or(0);
-			let fresh: Vec<Note> = Self::shown(m, proofs, ds)
+			let fresh: Vec<Note> = Self::shown(m, proofs, ds, signs)
 				.filter(|(r, _)| since.is_none_or(|s| r.seq > s))
 				.filter(|(r, _)| r.note.project == project && r.note.session.as_ref() != Some(session))
 				.map(|(r, signed)| Note {
@@ -927,8 +937,9 @@ impl Notes {
 
 	/// What a node whose digest is `d` lacks: live notes it does not hold, removals it does not hold as removals,
 	/// and (when `peer_signed`) signed versions of items `d` holds unsigned; in CBOR-encoded bodies of at most
-	/// [`ANSWER_BYTES`] bytes and [`PROOFS_PER_BODY`] proofs.
-	pub fn answer(&self, d: &Digest, peer_signed: bool) -> Vec<NotesBody> {
+	/// [`ANSWER_BYTES`] bytes and [`PROOFS_PER_BODY`] proofs. A note or removal without a proof goes only while
+	/// `signs` is false for its writer ([`signs`]).
+	pub fn answer(&self, d: &Digest, peer_signed: bool, signs: impl Fn(&str) -> bool) -> Vec<NotesBody> {
 		let held: HashSet<&MsgId> = d.notes.iter().chain(&d.gone).collect();
 		let gone: HashSet<&MsgId> = d.gone.iter().collect();
 		let need_note_proof: HashSet<&MsgId> = if peer_signed {
@@ -959,7 +970,7 @@ impl Notes {
 						}
 						let want = !gone.contains(&r.note.id)
 							|| (peer_signed && pid.is_some() && need_gone_proof.contains(&r.note.id));
-						if !want {
+						if !want || (pid.is_none() && signs(&r.note.node)) {
 							continue;
 						}
 						let mut g = r.gone();
@@ -971,7 +982,7 @@ impl Notes {
 					None => {
 						let want = !held.contains(&r.note.id)
 							|| (peer_signed && pid.is_some() && need_note_proof.contains(&r.note.id));
-						if !want {
+						if !want || (pid.is_none() && signs(&r.note.node)) {
 							continue;
 						}
 						let mut n = r.note.clone();

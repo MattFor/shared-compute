@@ -75,6 +75,11 @@ fn auth_map(peers: &[(&Identity, bool)]) -> impl Fn(&str) -> WriterAuth + use<> 
 	}
 }
 
+/// No writer signs: every held note shows.
+fn none(_: &str) -> bool {
+	false
+}
+
 fn ids(v: &[Note]) -> Vec<u8> {
 	v.iter().map(|n| n.id.0[0]).collect()
 }
@@ -184,7 +189,7 @@ fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
 		.unwrap();
 	assert_eq!((t.kept, t.dropped), (2, 0));
 	assert_eq!(t.skipped.values().sum::<usize>(), 1, "the oldest went at once: {t:?}");
-	assert_eq!(ids(&n.list(None, true, &[])), [3, 2]);
+	assert_eq!(ids(&n.list(None, true, &[], none)), [3, 2]);
 	// A note older than all a full project keeps is not taken, again and again.
 	let t = n
 		.take(
@@ -197,7 +202,7 @@ fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
 		)
 		.unwrap();
 	assert_eq!((t.kept, t.dropped), (0, 0));
-	assert_eq!(ids(&n.list(None, true, &[])), [3, 2]);
+	assert_eq!(ids(&n.list(None, true, &[], none)), [3, 2]);
 	// The total pushes out the oldest of any project.
 	n.take(
 		&cfg,
@@ -208,7 +213,7 @@ fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
 		|| true,
 	)
 	.unwrap();
-	assert_eq!(ids(&n.list(None, true, &[])), [5, 4, 3]);
+	assert_eq!(ids(&n.list(None, true, &[], none)), [5, 4, 3]);
 	// A local note that pushes one out says which, and carries a valid proof.
 	let (mine, dropped, spread) = n.add(&cfg, "q".into(), "  new fact\n", None).unwrap();
 	assert_eq!(
@@ -240,7 +245,7 @@ fn a_removal_beats_its_note_and_is_kept_for_a_bounded_time() {
 	let (gone, body) = n.remove(&cfg, &MsgId([1; 16]).to_string()[..6]).unwrap();
 	assert_eq!((gone.id, gone.node.as_str()), (MsgId([1; 16]), "a"));
 	assert_eq!(body.proofs.len(), 1);
-	assert!(n.list(None, true, &[]).is_empty());
+	assert!(n.list(None, true, &[], none).is_empty());
 	let t = n
 		.take(
 			&cfg,
@@ -342,7 +347,7 @@ fn hostile_notes_and_floods_are_refused() {
 			0
 		);
 	}
-	assert!(n.list(None, true, &[]).is_empty());
+	assert!(n.list(None, true, &[], none).is_empty());
 	// The allowance is asked once per note and removal.
 	let mut left = 3;
 	let flood: Vec<Note> = (10..20).map(|i| note(i, "b", "p", u64::from(i))).collect();
@@ -394,14 +399,14 @@ fn a_digest_and_its_answers_sync_two_nodes_both_ways() {
 	assert_eq!(gone.id, MsgId([1; 16]));
 	for (from_name, from, to) in [("a", &a, &b), ("b", &b, &a)] {
 		let d = to.digest().digest.unwrap();
-		for body in from.answer(&d, true) {
+		for body in from.answer(&d, true, none) {
 			to.take(&cfg, from_name, &body, &auth, || true, || true).unwrap();
 		}
 	}
-	assert_eq!(ids(&a.list(None, true, &[])), [3, 2]);
-	assert_eq!(ids(&b.list(None, true, &[])), [3, 2]);
+	assert_eq!(ids(&a.list(None, true, &[], none)), [3, 2]);
+	assert_eq!(ids(&b.list(None, true, &[], none)), [3, 2]);
 	assert!(
-		a.answer(&b.digest().digest.unwrap(), true).is_empty(),
+		a.answer(&b.digest().digest.unwrap(), true, none).is_empty(),
 		"nothing left to send"
 	);
 	assert!(a.digest_for("b", false).is_some() && a.digest_for("b", false).is_none());
@@ -441,7 +446,7 @@ fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
 			.kept,
 		100
 	);
-	let answer = n.answer(&Digest::default(), true);
+	let answer = n.answer(&Digest::default(), true, none);
 	assert!(answer.len() > 1, "maximal notes require multiple bodies");
 	for body in answer {
 		assert!(body.proofs.len() <= PROOFS_PER_BODY);
@@ -486,8 +491,12 @@ fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 		|| true,
 	)
 	.unwrap();
-	assert_eq!(ids(&n.for_session(&me, "p")), [5, 4], "newest first, within 4 KiB");
-	assert!(n.for_session(&me, "p").is_empty(), "shown once");
+	assert_eq!(
+		ids(&n.for_session(&me, "p", none)),
+		[5, 4],
+		"newest first, within 4 KiB"
+	);
+	assert!(n.for_session(&me, "p", none).is_empty(), "shown once");
 	let mut mine_later = note(9, "b", "p", 9);
 	mine_later.session = Some(me.clone());
 	n.take(
@@ -500,7 +509,7 @@ fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 	)
 	.unwrap();
 	assert_eq!(
-		ids(&n.for_session(&me, "p")),
+		ids(&n.for_session(&me, "p", none)),
 		[7],
 		"a later arrival shows at the next call, old or not; its own never"
 	);
@@ -509,16 +518,16 @@ fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
 		..me.clone()
 	};
 	assert_eq!(
-		ids(&n.for_session(&other, "p")),
+		ids(&n.for_session(&other, "p", none)),
 		[9, 5],
 		"another session starts with the newest"
 	);
 	assert_eq!(
-		ids(&n.list(Some("p"), false, &[])),
+		ids(&n.list(Some("p"), false, &[], none)),
 		[9, 5, 4, 3, 2, 1, 7],
 		"by date, newest first"
 	);
-	assert_eq!(ids(&n.list(None, true, &["FACT".into(), "8".into()])), [8]);
+	assert_eq!(ids(&n.list(None, true, &["FACT".into(), "8".into()], none)), [8]);
 }
 
 #[test]
@@ -709,7 +718,7 @@ fn forged_writer_altered_text_and_forged_removal_are_refused() {
 		)
 		.unwrap();
 	assert_eq!(t.removed, 0);
-	assert_eq!(receiver.list(None, true, &[]).len(), 1, "note stays live");
+	assert_eq!(receiver.list(None, true, &[], none).len(), 1, "note stays live");
 
 	// 5. Empty-node legacy removal from a signing peer `b` is also refused.
 	let t = receiver
@@ -730,7 +739,7 @@ fn forged_writer_altered_text_and_forged_removal_are_refused() {
 		)
 		.unwrap();
 	assert_eq!(t.removed, 0);
-	assert_eq!(receiver.list(None, true, &[]).len(), 1);
+	assert_eq!(receiver.list(None, true, &[], none).len(), 1);
 
 	// 6. Unknown / introduced writer is refused even with a self-consistent signature.
 	let unknown = Identity::generate("stranger");
@@ -746,6 +755,43 @@ fn forged_writer_altered_text_and_forged_removal_are_refused() {
 		.unwrap();
 	assert_eq!(t.kept, 0);
 	assert_eq!(t.skipped.get("writer is not an own notes peer"), Some(&2));
+}
+
+/// A note held without a proof shows and goes on only while its writer does not sign.
+#[test]
+fn a_held_unsigned_note_of_a_writer_that_signs_is_neither_shown_nor_passed_on() {
+	let (_d, _id, store, n) = make_node("a");
+	let mut unsigned = note(1, "old", "p", 10);
+	unsigned.session = Some(SessionAddr {
+		node: "old".into(),
+		agent: "claude".into(),
+		id: "s".into(),
+	});
+	store
+		.note_put(NoteRecord {
+			note: unsigned,
+			gone_ms: None,
+			seq: 0,
+		})
+		.unwrap();
+	let me = SessionAddr {
+		node: "a".into(),
+		agent: "claude".into(),
+		id: "here".into(),
+	};
+	let signs = |w: &str| w == "old";
+	assert!(n.list(None, true, &[], signs).is_empty());
+	assert!(n.for_session(&me, "p", signs).is_empty());
+	for peer_signed in [true, false] {
+		assert!(n.answer(&Digest::default(), peer_signed, signs).is_empty());
+	}
+	assert_eq!(n.list(None, true, &[], none)[0].signed, Some(false));
+	let fresh = SessionAddr {
+		id: "fresh".into(),
+		..me
+	};
+	assert_eq!(ids(&n.for_session(&fresh, "p", none)), [1]);
+	assert_eq!(n.answer(&Digest::default(), true, none)[0].notes.len(), 1);
 }
 
 #[test]
@@ -779,7 +825,7 @@ fn unsigned_notes_from_older_writer_show_unsigned_and_upgrade_after_resign() {
 		)
 		.unwrap();
 	assert_eq!(t.kept, 1);
-	let listed = b.list(None, true, &[]);
+	let listed = b.list(None, true, &[], none);
 	assert_eq!(listed.len(), 1);
 	assert_eq!(listed[0].signed, Some(false), "shown as not signed");
 
@@ -811,11 +857,11 @@ fn unsigned_notes_from_older_writer_show_unsigned_and_upgrade_after_resign() {
 	let auth_new = auth_map(&[(&id_a, true), (&id_b, true)]);
 	let d = b.digest().digest.unwrap();
 	assert_eq!(d.unsigned, [old_note.id]);
-	let answers = a.answer(&d, true);
+	let answers = a.answer(&d, true, none);
 	assert_eq!(answers.len(), 1);
 	let t = b.take(&cfg, "a", &answers[0], &auth_new, || true, || true).unwrap();
 	assert_eq!((t.kept, t.upgraded), (0, 1));
-	assert_eq!(b.list(None, true, &[])[0].signed, Some(true));
+	assert_eq!(b.list(None, true, &[], none)[0].signed, Some(true));
 	assert!(b.digest().digest.unwrap().unsigned.is_empty());
 }
 
@@ -845,10 +891,10 @@ fn coalescing_keeps_proofs_small_and_third_node_passes_surviving_subset() {
 		b.remove(&cfg, &n.id.to_string()).unwrap();
 	}
 	let d = c.digest().digest.unwrap();
-	for body in b.answer(&d, true) {
+	for body in b.answer(&d, true, none) {
 		c.take(&cfg, "b", &body, &auth, || true, || true).unwrap();
 	}
-	let held = c.list(None, true, &[]);
+	let held = c.list(None, true, &[], none);
 	assert_eq!(held.len(), 15);
 	assert!(held.iter().all(|n| n.node == "a" && n.signed == Some(true)));
 }
@@ -1028,7 +1074,7 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 	let batch_proofs = store_a.notes_and_proofs_read(|_, p, _| p.len());
 	assert_eq!(batch_proofs, 4, "2000 items / 512 digests = 4 proofs");
 
-	let answers = a.answer(&Digest::default(), true);
+	let answers = a.answer(&Digest::default(), true, none);
 	let batch_wire_bytes: usize = answers
 		.iter()
 		.map(|body| {
@@ -1057,7 +1103,7 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 	}
 	let batch_verify_ms = t1.elapsed().as_millis();
 	assert_eq!(verifications, 4);
-	assert_eq!(b.list(None, true, &[]).len(), 1000);
+	assert_eq!(b.list(None, true, &[], none).len(), 1000);
 	assert_eq!(b.digest().digest.unwrap().gone.len(), 1000);
 
 	// Naive 1-signature-per-item comparison (exact encoding of 1 composite sig per note + 1 per removal).

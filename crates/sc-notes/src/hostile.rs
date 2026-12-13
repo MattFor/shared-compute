@@ -118,7 +118,7 @@ fn note_checks_digests_and_answers_handle_hostile_values() {
 		};
 		let _ = no_panic(|| notes.take(&cfg, "peer", &body, auth, || true, || true));
 		let digest = body.digest.unwrap();
-		for answer in no_panic(|| notes.answer(&digest, true)) {
+		for answer in no_panic(|| notes.answer(&digest, true, |_| false)) {
 			assert!(
 				answer
 					.notes
