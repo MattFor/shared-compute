@@ -431,6 +431,7 @@ NodeInfo {
   group_jobs_refused: Option<bool>,    // this group needs a sandbox, but `jobs.sandbox = "never"`
   auto_place: bool,
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
+  notes_signed: bool,                  // this node signs every note and removal it writes (see Notes)
   workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
   job_resume: bool,                    // keeps and resends job frames for an origin that restarts (Jobs, Restarts)
   features: Vec<String>,               // "beat": it takes link beats (see Routing); set by the mesh
@@ -770,21 +771,26 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     stage, the exit, a file brought back) may show twice.
   - **Not taken up**: a job still placing (no record yet); a job whose executor takes the parts of its manifest, or
     has some of its inputs already (it ends the job at once: the origin restarted while it sent the job's manifest
-    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again); a job
+    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again, unless
+    `after` covers that `Need`); a job
     run on the origin itself and every job a node runs for others (they end with their daemon); a job on an
     executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
     started may have only its placeholder).
   - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
     plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
     more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
-    at most about 240,000 chunks of up to 256 KiB (a small file is one chunk). A kill (a cancel, the time limit, the
-    orphan kill) also stops the results while they go out. A job kept after its end holds its slot, so at most
-    `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An origin that never comes back: the orphan kill
-    at `jobs.orphan_grace_s`, as before. An executor sends a job's frames again at most 16 times without progress;
-    one more `Resume` ends the job. Progress is a `Got` that frees a frame, or a `Resume` whose `after` is past
-    every one before; both need frames the origin took, so a link that drops often does not end a long job. A
-    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
-    whether the job is another node's or none.
+    at most about 130,000 to 160,000 small files (each counts about 416 bytes plus twice its path: its entry in
+    `Artefacts` and its one chunk), or about 240,000 chunks of 256 KiB (60 GiB). A cancel, the orphan kill, the cap and
+    a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
+    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
+    origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
+    a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each. A replay
+    stops while the link to the origin is down. Over a job's life its replays send at most 4 GiB plus twice the
+    bytes of the frames the origin acknowledged with `Got`, each frame as it goes out (a result chunk with its data);
+    the frame past that ends the job with an `Error`. An honest origin acknowledges what a replay brings, so a link
+    that drops often does not end a long job. Results are acknowledged only at the end: the 4 GiB holds the results
+    of a job at the default `max_download_mb` twice. A `Resume` for a job it does not hold for that origin gets
+    `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
@@ -921,10 +927,12 @@ a project's sessions see its notes without asking. A note is information another
 instruction, and every own machine stores it, so no secret belongs in one.
 
 ```text
-NotesBody { notes: Vec<Note>, gone: Vec<NoteGone>, digest: Option<Digest> }     (kind 11)
+NotesBody { notes: Vec<Note>, gone: Vec<NoteGone>, digest: Option<Digest>, proofs: Vec<NoteProof> } (kind 11)
 Note      { id: [u8;16], project: String, text: String, node: String, session: Option<SessionAddr>, ts_ms: u64 }
-NoteGone  { id: [u8;16], ts_ms: u64 }                       // a removal
-Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the sender holds, live and removed
+NoteGone  { id: [u8;16], ts_ms: u64, node: String }                 // a removal (node empty from an older node)
+NoteProof { node: String, digests: bytes, sig: bytes }              // 1..=512 sorted 32-byte SHA3-256 digests + sig
+Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
+            unsigned: Vec<[u8;16]>, unsigned_gone: Vec<[u8;16]> }   // every id held, and which lack a writer proof
 ```
 
 - **Scope**: `project` is a project key, or empty for the whole mesh. `text` is 1 to 2048 bytes
@@ -945,13 +953,16 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   as a path. A relative folder has no project: `NoteAdd` refuses it, and `NoteList` and hooks see no project notes.
 - **Hidden characters in keys**: Control characters, line separators, bidi controls and default-ignorable code
   points in a host or path are written as `\u{...}`. Literal backslashes are doubled.
-- **Store**: `notes.jsonl` in the state folder keeps live notes and removals (sc-store). Live notes are capped per
-  project (`notes.per_project`; the whole mesh counts as one project) and in all (`notes.total`). Past a cap the
-  oldest note by `(ts_ms, id)` goes, so nodes with the same caps keep the same notes, and a note that would go at
-  once is not kept: a note one node dropped and another sends back is dropped again and never pushes out a newer
-  one. A removal is kept `notes.tombstone_days` (90), at most `notes.tombstones` of them, the oldest going first.
-  A removal beats a note: a note whose id was removed is never kept again, also when the removal came first. A node
-  offline for longer than a removal is kept can bring the note back.
+- **Store**: `notes.jsonl` in the state folder keeps live notes, removals and verified writer proofs (sc-store).
+  Live notes are capped per project (`notes.per_project`; the whole mesh counts as one project) and in all
+  (`notes.total`). Past a cap the oldest note by `(ts_ms, id)` goes, so nodes with the same caps keep the same notes,
+  and a note that would go at once is not kept: a note one node dropped and another sends back is dropped again and
+  never pushes out a newer one. A removal is kept `notes.tombstone_days` (90), at most `notes.tombstones` of them,
+  the oldest going first. It keeps the remover's name and time, so its proof still holds when another node passes
+  it on. A removal beats a note: a note whose id was removed is never kept again, also when the removal came first.
+  A node offline for longer than a removal is kept can bring the note back. Proofs that no held note or removal
+  needs are forgotten. The store hashes each record once, when it is written or loaded, so a body from a peer costs
+  no pass of hashing over every note.
 - **Who exchanges notes**: a node takes notes and removals only from a config peer outside groups whose `allow`
   has `notes`. The daemon checks the peer entry of the envelope's origin, as for every right. It sends them only to
   such a peer, and only while that peer's `NodeInfo.notes_from` names this node: so `notes` is needed on both ends.
@@ -962,32 +973,103 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]> }       // every id the send
   at once what it took from a peer and did not hold yet, to its other such peers, so a note crosses any chain of
   them; what a node held already goes no further, so passing on ends.
 - **Catch-up**: when such a peer becomes reachable (`NodeUp`), and after a config reload, a node sends it a
-  `Digest` of every id it holds. The peer answers with what the digest lacks: its live notes the sender does not
-  hold, and its removals the sender does not hold as removals, in CBOR-encoded bodies of at most 256 KiB. It answers any digest
-  from a peer it takes notes from, at most 10 per peer an hour: a node sends a digest only to a peer it takes notes
-  from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent that peer a digest
-  within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a node also sends
-  its digest to each such peer it has sent none since it started: a peer whose `notes_from` came to name it after
-  it came up. The caps keep a digest under 20,000 ids, well inside one frame.
-- **Authorship is a claim**: notes are not signed by their writer. A note passed on in a catch-up names its writer
-  as the sending peer says; that peer is an own machine the person granted `notes`.
+  `Digest` of every id it holds (and, to a peer that announces `notes_signed`, which ids it holds without a proof).
+  The peer answers with what the digest lacks: its live notes the sender does not
+  hold, its removals the sender does not hold as removals, and signed replacements for items the sender holds
+  unsigned, in CBOR-encoded bodies of at most 256 KiB and at most 64 proofs. It answers any digest from a peer it
+  takes notes from once that peer's `NodeInfo` is known, at most 10 per peer an hour: a node sends a digest only to
+  a peer it takes notes from, so the sender takes the answer even before its new `NodeInfo` arrived. A digest that
+  comes before its sender's `NodeInfo` is held, the newest one per peer, and answered within 5 seconds after that
+  `NodeInfo` arrives. Unless it sent that peer a digest within the last minute, it sends its own too, so one digest
+  syncs both ways. Every 5 seconds a node also sends its digest to each such peer it has sent none since it started:
+  a peer whose `notes_from` came to name it after it came up. The caps keep a digest under 20,000 ids, well inside
+  one frame.
+- **Proof of the writer**: every note and removal is vouched for by a `NoteProof` signed by its writer's composite
+  identity key (`NOTE_PROOF_CONTEXT || node || count || digests`). Each 32-byte digest is the domain-separated
+  SHA3-256 of every field that matters: for a note (`shared-compute note v1`) its `id`, `project`, `text`, `node`,
+  `session` and `ts_ms`; for a removal (`shared-compute note-gone v1`) its `id`, `node` and `ts_ms`. A proof holds
+  1 to 512 sorted, unique digests (at most ~21 KiB). Writing one note or removal signs a 1-digest proof for
+  immediate sending; once a writer holds 8 unsealed proofs of its own (or sparse ones with under 64 surviving
+  items), it merges them into proofs of up to 512 digests and sends the coalesced proof so peers drop the old ones.
+  At start, a node signs the notes and removals it wrote before it signed, once, in batches of up to 512, and they
+  reach other machines through catch-up. A removal it kept from then has no remover's name; the node takes it as
+  its own, dated when it arrived, and signs it too. Any notes peer may remove any note, and a node that checks
+  proofs takes no unnamed removal, so this is how an older removal still spreads. Because a proof commits to
+  digests rather than full texts, a third machine can still pass on surviving notes after others in the same batch
+  were removed or evicted. A receiver checks each
+  note's and removal's proof against the writer's key in its own config peer table (this node itself, or a config
+  peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item; writers known only by
+  introduction or absent from the peer table are refused. Anything whose signature is missing or invalid is dropped
+  and counted, never shown.
+- **Size of the proofs**: a full store at the default caps, 1000 notes of 2 KiB and 1000 removals, needs 4 proofs.
+  They add about 111 KB (5%) to the 2.4 MB store on disk, and 277 KB (13%) to the 2.2 MB of a whole catch-up: a
+  proof goes in every body that carries one of its items. A proof per note and removal would add 12.8 MB on disk and
+  9.6 MB on the wire (5.3 and 4.3 times the notes themselves), and 2000 signatures to check.
+- **A node one version older**: `NodeInfo.notes_signed` announces signed notes in the writer's own signed
+  `NodeInfo`, so a relay cannot make up that a new node is old; it can only replay an older `NodeInfo` (see
+  **Limits of the proof**). When sending to a peer whose `NodeInfo.notes_signed` is
+  false, a node strips `proofs`, `NoteGone.node`, `Note.signed`, `Digest.unsigned` and `Digest.unsigned_gone` (and
+  drops bodies that become empty), so an older node never sees a field or body it cannot read. A note or removal
+  naming an own `notes` peer whose signed `NodeInfo` is known and has `notes_signed = false` is accepted unsigned
+  (unless an attached proof for it fails verification) and shown with `"signed": false` in `note ls --json`. A note
+  or removal naming this node, a writer announcing `notes_signed = true`, or a writer whose signed `NodeInfo` has
+  not been seen must carry a valid proof, or it is refused. A note held without a proof shows, and goes on in
+  catch-up, only while its writer is not this node and its signed `NodeInfo` does not announce `notes_signed`. When
+  the writer starts signing, its notes stop showing until their proofs arrive by catch-up. A note the writer does
+  not hold, such as one forged under its name earlier, stays hidden; it shows again only after this node restarts,
+  until the writer's `NodeInfo` arrives. A note a new node wrote and an older node passed on arrives without its
+  proof and is refused. The writer's `NodeInfo` does cross the older node, so a new node that reaches the writer
+  only through an older one hides the writer's earlier notes too, until the older node is updated.
+- **Limits of the proof**: a relay that holds a writer's older signed `NodeInfo` (`notes_signed = false`) can make
+  a node take it again, by the mesh's rules for `NodeInfo`:
+  - after the node restarts: a `NodeInfo` under 30 minutes old (the time gossip lives), or an older one together
+    with a signed heartbeat of the writer that names its `seq` and is still live (at most 16 minutes old for a
+    writer reached through relays, 6 minutes for a neighbour);
+  - while the node runs and sees the writer offline and not linked (no sign of life for `mesh.offline_s`): a
+    `NodeInfo` this node never took, at most `offline_s` + 2 × 5 minutes + 5 minutes of clock skew old, so 16
+    minutes at the default `offline_s` of 60 seconds.
+
+  Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name; they stop
+  showing once it does. Both cases need a relay that is an own `notes` peer, and both close within 16 to 30 minutes
+  after the writer last ran a build that did not sign. At start a node signs every note in its store that names
+  it, so a note forged under its name before it signed becomes its own.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
   line with no hidden character (`sc_config::text::is_hidden`), a `node` that passes `is_name`, a session whose
   node passes it too and whose agent and id are at most 128 characters, and a `ts_ms` at most 5 minutes ahead of
-  this node's clock. A removal's `ts_ms` meets the same clock rule. Anything else is dropped. At most
-  `notes.per_peer_hour` notes and removals from one peer count per hour, catch-up included; the rest is dropped and
-  comes with the next catch-up. The defaults let a whole store through in one hour.
+  this node's clock. A removal's `ts_ms` meets the same clock rule and its `node` (when set) passes `is_name`.
+  Anything else is dropped. At most `notes.per_peer_hour` notes and removals from one peer count per hour, catch-up
+  included; the rest is dropped and comes with the next catch-up. Every piece of work a body causes is paid for
+  first, from one of two allowances per peer:
+  - each note and removal spends one of `notes.per_peer_hour` before it is hashed; the first refusal ends the rest
+    of the body, which is counted at once;
+  - each proof spends one of 128 a minute (`PROOFS_PER_MINUTE`) when it is malformed, not held here, a second
+    copy, or held but covers no note or removal of the body; that unit also pays for its composite signature check.
+    Before the unit is asked, a proof costs a check of its writer's name, a scan of its digest list, its hash and
+    one lookup of whether it is held: the passes over the store come only after. A held proof that covers an item
+    of the body is free. A proof that names a writer this node does not take notes from is free and refused after
+    the name check and a lookup in the peer table, since a peer in a partial mesh passes such proofs on in good
+    faith. At most 64 proofs of a body are looked at (`PROOFS_PER_BODY`).
+
+  A paid proof is checked only when it covers a note or removal of the body, or a held one without a proof, or
+  merges two or more held proofs and covers more held records than each of them. Of the checked proofs, only those
+  the choice of proofs keeps are written. A body that spent nothing costs no pass over the store. One that spent
+  costs one pass, and three when it writes a note or a removal or checks a proof. So in an hour a peer can make
+  this node do at most 3 × (`per_peer_hour` + 60 × 128) passes. The defaults let a whole store through in one
+  catch-up. The proofs a node keeps are chosen in one pass, so a writer that signs each note on its own costs
+  linear time.
 - **Sessions**: a hook whose event shows text sets `Register.notes` and gets `Registered { hint, notes }`. The
   first such call for a session (its start, or its first event after the daemon started) gets the project's newest
   notes; later calls get the project's notes that arrived since the session's last call. Both are newest first, at
   most 10 notes and 4 KiB of text (at least one note). A session is never shown a note it wrote. The daemon keeps,
   for each session, the arrival number of the newest note it was shown, for at most 1024 sessions, the least
   recently used going first. A daemon restart forgets them, so each session sees its project's newest notes once
-  more. Notes of the whole mesh show only in `note ls`, `note find` and `find_notes`.
+  more. A held note that was hidden (its writer signs and its proof had not come) gets a new arrival number when its
+  proof arrives, with the note or alone, so each session's hook shows it once more. Notes of the whole mesh show
+  only in `note ls`, `note find` and `find_notes`.
 - **Not messages**: a note never wakes a session, never enters an inbox, never counts towards a chat limit and
   never gets a receipt.
-- **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room,
-  and the daemon logs how many notes from a peer it did not keep, by reason.
+- **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room
+  (except a hidden one), and the daemon logs how many notes from a peer it did not keep, by reason.
 - **No trust change**: no hook and no MCP tool changes `allow`; the MCP tools read and save notes only.
 
 ### Workspaces
@@ -1558,6 +1640,10 @@ version older does not know `Restart`: `--restart` then stops it as `--stop` doe
 Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of itself without the mark, in a session of
 its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.
 
+`daemon --reload` sends `Reload` to the running daemon without stopping jobs, and starts none when none is running.
+If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
+previous config. `config get` shows which keys need `--restart`.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -2063,8 +2149,8 @@ They are the only text a waiter prints besides the wrapped messages.
 
 **Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
 registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after a week, so it
-ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md); longer waits are
-being measured by the orchestrator. A session whose waiter ended and that fires no new stop event gets `notice`:
+ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md). A session whose
+waiter ended and that fires no new stop event gets `notice`:
 the model is never woken only to start a new waiter.
 
 **Daemon restart.** A waiter whose connection to the daemon breaks (a restart, a deploy) never starts the daemon.
@@ -2139,7 +2225,7 @@ shared-compute presence [--active]                 every node's presence and whe
 shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
-shared-compute daemon [--foreground | --detach | --stop | --restart] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute daemon [--foreground | --detach | --stop | --restart | --reload] | link --from NAME | mcp | hook AGENT EVENT
                                                    (`--detached`, hidden: the child `--detach` starts)
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
@@ -2165,11 +2251,15 @@ shared-compute doctor                              config, keys, links, probes, 
   (group rights both ways), a wrong code saves nothing, three close the invite, a taken name is refused, the
   listener limits each address, and leaving a group drops its peers; end to end, a fresh machine joins a four-node
   mesh by `invite`/`join` and sees only its inviter.
-- Notes: in sc-notes, the project key, the caps, removals and the checks on notes from the wire; in sc-daemon, a
-  note crosses a chain of own nodes, an offline node catches up, nodes granted `notes` while running sync, a group
-  member, a peer without `notes` and a node too old for kind 11 neither send nor get one, a flood is bounded, and a
-  removal holds everywhere; end to end, a note added on one machine shows in `note ls` on another and once in a
-  starting session's hook output there.
+- Notes: in sc-notes, the project key, the caps, removals, writer proofs, coalescing, startup re-signing, signature
+  verification bounds and the checks on notes from the wire; in sc-daemon, a note crosses a chain of own nodes even
+  while its writer is offline, an offline node catches up, nodes granted `notes` while running sync, a group
+  member, a peer without `notes`, a writer known only by introduction and a node too old for kind 11 neither send
+  nor get one, forged writers, altered texts, forged removals and unsigned notes claiming a signing node are
+  refused, an older node never receives a newer field and its unsigned notes show `"signed": false`, pre-existing
+  notes are signed once at start and catch up, floods and signature checks are bounded, a full set at the caps
+  syncs within the bounds, and a removal holds everywhere; end to end, a note added on one machine shows in
+  `note ls` (`"signed": true` in `--json`) on another and once in a starting session's hook output there.
 - Workspaces: in sc-workspace, every row of the engine as a table over three manifests, the caps, the root rule,
   conflict names and the bin; end to end, two real nodes with their own `HOME`: status, a pass, each conflict row,
   a delete into the bin, an edit during a pass, a kill during a transfer and its resume, a mirror that carries an

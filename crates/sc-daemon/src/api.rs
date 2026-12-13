@@ -839,7 +839,6 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 	if send(w, &ApiResponse::Note { message }).await.is_err() {
 		node.origin.cancel(job);
 	}
-	node.origin.shown(job, 0);
 	let seen = Seen {
 		job: Some(job),
 		placed: s.executor,

@@ -1,5 +1,17 @@
-#!/bin/sh
-# Run by `release` with the new version: the Claude Code plugin manifest carries it too.
-set -eu
+#!/usr/bin/env bash
+# Run by `release` with the new version: bumps the Cargo workspace, Cargo.lock and the Claude Code plugin manifest.
+set -euo pipefail
+v=${1:?usage: bump-version X.Y.Z}
 cd "$(dirname "$0")/.."
-sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" .claude-plugin/plugin.json
+
+sed -i '/^\[workspace\.package\]/,/^\[/ s/^version *= *"[^"]*"/version = "'"$v"'"/' Cargo.toml
+sed -i 's/"version": "[^"]*"/"version": "'"$v"'"/' .claude-plugin/plugin.json
+
+# Update only workspace crates in Cargo.lock (external crates keep their versions).
+if [ -f Cargo.lock ]; then
+    for manifest in crates/*/Cargo.toml; do
+        name=$(sed -n '/^\[package\]/,/^\[/ s/^name *= *"\(.*\)"/\1/p' "$manifest")
+        [ -n "$name" ] || continue
+        sed -zi "s/\(\nname = \"$name\"\nversion = \"\)[^\"]*/\1$v/" Cargo.lock
+    done
+fi

@@ -274,6 +274,10 @@ enum Cmd {
 		/// Stop the running daemon as --stop does, then start a new one in the background (after an update).
 		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop"])]
 		restart: bool,
+		/// Tell the running daemon to re-read config.toml without stopping running jobs; on an error it keeps its
+		/// previous config (`config get` shows which keys need `--restart`).
+		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop", "restart"])]
+		reload: bool,
 	},
 	/// Bridge stdin/stdout to the local daemon as a mesh link (the far end of a dial command).
 	Link {
@@ -772,6 +776,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 				sc_daemon::run(paths, true).await?
 			}
 		}
+		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
@@ -1501,6 +1506,16 @@ mod tests {
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--foreground", "--detach"]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--stop"]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--detach"]).is_err());
+		assert!(matches!(
+			parse(&["daemon", "--reload"]).cmd,
+			Cmd::Daemon { reload: true, .. }
+		));
+		for other in ["--foreground", "--detach", "--stop", "--restart"] {
+			assert!(
+				Cli::try_parse_from(["shared-compute", "daemon", "--reload", other]).is_err(),
+				"--reload must conflict with {other}"
+			);
+		}
 		let Cmd::Presence { active } = parse(&["presence", "--active"]).cmd else {
 			panic!()
 		};

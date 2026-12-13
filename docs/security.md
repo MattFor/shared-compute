@@ -664,11 +664,39 @@ bound it:
   never put secrets in them.
 - The key holds the origin's host and path. It removes the scheme, user, password, port, query, fragment, trailing
   `/` and `.git`, and lowercases the host. A token in the URL path stays in the key and travels with notes.
-- What one peer can make a node hold is bounded: `notes.per_peer_hour` notes and removals an hour, `per_project`
-  and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10 times per
-  peer an hour. Past a cap the oldest note goes, by its claimed time and id, the same on every node.
-- The writer named on a note passed on by another machine is that machine's claim: notes are not signed by their
-  writer. Only own machines granted `notes` can make such a claim.
+- What one peer can make a node hold or check is bounded: `notes.per_peer_hour` notes and removals an hour,
+  `per_project` and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10
+  times per peer an hour; one that comes before its sender's `NodeInfo` is held, one per peer, and answered once
+  that `NodeInfo` arrives. Past a cap the oldest note goes, by its claimed time and id, the same on every node.
+- What one peer can make a node do is paid for before it is done. Each note and removal spends one of
+  `notes.per_peer_hour` before it is hashed, and the first refusal ends the body. Each proof spends one of 128 a
+  minute when it is malformed, not held, a second copy, or held but of no use to the body; that unit also pays its
+  signature check. Unpaid, a proof costs at most a name check, a scan of its digests, one hash and one lookup of
+  whether it is held. A held proof that covers an item of the body is free, and so is a proof of a writer this
+  node does not take notes from, refused after a lookup in the peer table. At most 64 proofs of a body are looked
+  at. A body that spent nothing costs no pass over the store, one that spent costs one, and three when it writes or
+  verifies. This bounds a peer to 3 × (`per_peer_hour` + 60 × 128) passes an hour, on the daemon's one delivery
+  loop. Only a proof the choice of proofs keeps is written, so a proof sent again and again does not grow the store.
+- Every note and removal carries a writer proof (`NoteProof`, up to 512 sorted SHA3-256 digests under one composite
+  identity signature). A node checks the proof against the writer's key in its own config peer table (this node, or
+  an own config peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item. Writers
+  known only by introduction or absent from the peer table are refused, and anything whose signature fails is
+  dropped and counted. A writer announces signing in its own signed `NodeInfo.notes_signed`, so a relay cannot make
+  up that a new node is old (it can replay an older `NodeInfo`, see below); unsigned notes and removals are accepted
+  only when this node holds the writer's signed
+  `NodeInfo` with `notes_signed = false`, and show `"signed": false` in `note ls --json`. Pre-existing notes written
+  here before signing are signed once at start and catch up automatically. Removals kept from then without a
+  remover's name become this node's own, signed at start.
+- A note held without a proof stops showing, and is not passed on, once its writer announces `notes_signed`. It
+  shows again when its proof arrives. A note forged under a writer's name before the writer signed stays hidden,
+  except after this node restarts and until the writer's `NodeInfo` arrives.
+- Limits: at start a node signs every held note that names it, so a note forged under its name before it signed
+  becomes its own. A relay that is an own `notes` peer and holds a writer's older signed `NodeInfo` can make a node
+  take it again. After the node restarts, that works for a `NodeInfo` under 30 minutes old, or an older one with a
+  live heartbeat of the writer that names it. While the node runs, it works when the node sees the writer offline
+  and not linked, for a `NodeInfo` it never took that is at most 16 minutes old (`mesh.offline_s` + 15 minutes).
+  That node then takes unsigned notes under the writer's name until the writer's newer `NodeInfo` arrives, and
+  hides them from then on. DESIGN.md, Notes, gives the exact rules.
 - Every own machine taking notes stores each note in its state folder. A secret in a note is a secret on every one
   of them; the skill and the MCP tool descriptions say so.
 - No hook and no MCP tool changes `allow`. `save_note` and `find_notes` only save and read notes, and the MCP path

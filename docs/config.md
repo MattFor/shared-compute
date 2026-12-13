@@ -4,6 +4,10 @@ Each node reads `config.toml` from its config folder (see [Files](#files)). `sha
 the node's name; every other key below is optional and takes its default when left out. Unknown keys are ignored,
 so check spelling against this page. Commented examples: [`examples/`](../examples).
 
+After editing `config.toml` by hand, run `shared-compute daemon --reload` to apply changes without stopping running
+jobs. If the file fails to load or changes `name`, the daemon prints the error and keeps its previous config. Keys read
+only at start (`shared-compute config get` shows which) still need `shared-compute daemon --restart`.
+
 ## Top level
 
 | key    | type   | default                                                     | meaning                                                     |
@@ -43,7 +47,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `max_upload_mb`       | integer         | `2048`    | Most data sent per job, in MB; a bigger upload is refused.                                                                                                                                                                                                                                                                                                                        |
 | `max_download_mb`     | integer         | `2048`    | Most data one job brings back here, in MB, with at most `files.max_files` entries; files past either are skipped, and kept results (`--keep-remote`) over either are not recorded.                                                                                                                                                                                                |
 | `orphan_grace_s`      | integer         | `60`      | Kill a job whose origin has been unreachable this many seconds. The same time bounds a restart of the origin (DESIGN.md, Jobs, Restarts): how long an ended job keeps its slot here (from its end; no `max_runtime_s` covers it), how long a new daemon keeps a taken-up job for its client, and how long `run` and the MCP server wait for a new daemon.                         |
-| `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job, in seconds.                                                                                                                                                                                                                                                                                                                                              |
+| `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job's command, in seconds; the return of its results does not count.                                                                                                                                                                                                                                                                                          |
 | `min_mem_mb`          | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped. With `admit = "load"` it is also the least memory kept free from jobs.                                                                                                                                                          |
 | `max_load`            | float           | `0.0`     | Refuse a new job while the 1-minute load average here is above this; `0` never refuses. Windows has no load average, and Android hides it (proot-distro shows a fixed value), so there only `min_mem_mb` applies. With `admit = "load"` the CPUs busy over the last seconds stand in where there is no load average.                                                              |
 | `weight`              | float           | `1.0`     | Relative per-CPU speed advertised to placement.                                                                                                                                                                                                                                                                                                                                   |
@@ -428,7 +432,8 @@ node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME
 `[env] path`, and its jobs run without a sandbox.
 
 VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
-Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`.
+Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`. After editing
+`config.toml` by hand, run `shared-compute daemon --reload` (on an error the running daemon keeps its previous config).
 
 - `jobs.admit`: slots, load
 - `jobs.max_jobs`: 0 to 1024; after a restart

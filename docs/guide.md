@@ -21,7 +21,8 @@ node's identity and config, and prints its join line. `--name NAME` names the no
 
 Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
 Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
-static. Releases also include a `SHA256SUMS` file. On Linux or macOS, extract the binary and install it with
+static. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive: it holds one folder with
+the same name. Install the binary from that folder with
 `mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
 `shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
 
@@ -64,7 +65,10 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 `shared-compute config get` lists the keys an agent may change: caps, intervals, switches of this node's own features,
 and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay) and reloads the daemon; `config unset KEY`
 goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
-rights stay with you ([config.md](config.md#settings-on-the-go)). On another of your machines, run it as a job there:
+rights stay with you ([config.md](config.md#settings-on-the-go)). After editing `config.toml` by hand, run
+`shared-compute daemon --reload` to apply the file without stopping running jobs. If the file fails to load or changes
+the node name, the daemon prints the error and keeps its previous config. `config get` shows which keys need
+`shared-compute daemon --restart`. On another of your machines, run `config set` as a job there:
 
 ```sh
 shared-compute run --on desktop --no-inputs --no-return -- shared-compute config set jobs.max_download_mb 4096
@@ -125,7 +129,7 @@ Every `[[group]]` key: [config.md](config.md).
 
 A group's **members** are its peers and the machines they introduce. What they may do on your machine is its
 `[[group]]` table in `config.toml` (every key: [config.md](config.md#group)). `group set` writes these keys and
-reloads the daemon; after editing by hand, restart it (`shared-compute daemon --restart`). Each machine decides for
+reloads the daemon; after editing by hand, run `shared-compute daemon --reload`. Each machine decides for
 itself: the others write their own tables.
 
 Chat only (the defaults):
@@ -221,10 +225,16 @@ shared-compute note find release                            # notes of any proje
 shared-compute note rm 1a2b3c4d
 ```
 
-`note ls` and `note find` return raw fields with `--json`; those fields are claims from other sessions and are not cleaned.
+`note ls` and `note find` return raw fields with `--json`, including `"signed"` (`true` when the writer's signature
+verified, `false` for an unsigned note from an older node); those fields are claims from other sessions and are not
+cleaned.
 
-Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Two
-machines exchange notes when each lists the other as a peer outside groups with `notes` in `allow`:
+Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Each
+note and removal is signed automatically by its writing machine's identity key and checked against each receiver's
+peer table before it is stored or passed on. When a machine updates to a version that signs, its older notes stop
+showing elsewhere until their signatures arrive, usually within seconds. A machine on an older version does not
+pass signatures on, so update every machine that takes notes. Two machines exchange notes when each lists the
+other as a peer outside groups with `notes` in `allow`:
 
 ```sh
 shared-compute peer add laptop mldsa87-ed448:... --allow message,introduce,notes   # on desktop, and the same on laptop
@@ -329,8 +339,9 @@ kill keeps the jobs it started on another node of this version: a waiting `run` 
 daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice. `--restart` names the jobs it
 still cancels: those still placing, those run here, those it runs for others, and those on a node too old to keep
 them. A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
-a job, its executor holds the job's results until the end: a job that returns more than about 240,000
-files or 256 KiB chunks stops with an error that names the 64 MiB cap.
+a job, its executor holds the job's results until the end: a job that returns more than about 130,000 small files,
+or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
+without stopping jobs, run `shared-compute daemon --reload`.
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
@@ -361,7 +372,7 @@ one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While
 stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
 to another machine. Waiting jobs start in the order they came, but none holds the others back for more than ten
 minutes. A job for a VM runner or a GPU of the machine takes
-that device's one slot instead, so a full machine still runs it. A config reload switches `admit`.
+that device's one slot instead, so a full machine still runs it. `shared-compute daemon --reload` switches `admit`.
 
 `max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
 delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of

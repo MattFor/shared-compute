@@ -105,23 +105,110 @@ async fn an_executor_sends_a_jobs_frames_again_and_holds_it_until_they_are_in() 
 	drop(home);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_is_sent_again_at_most_sixteen_times() {
-	let home = tempfile::tempdir().unwrap();
-	let (e, mut rx) = executor(home.path(), 60);
+/// A `Log` of 200 frames of 1 KiB that may send `free` bytes again beyond twice what was acknowledged.
+async fn small_log(
+	free: u64,
+) -> (
+	Arc<crate::resume::Log>,
+	crate::FrameTx,
+	mpsc::Receiver<(String, JobFrame)>,
+	JobId,
+	u64,
+) {
+	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
+	let log = Arc::new(crate::resume::Log::with_free(kill, free));
+	let (tx, mut rx) = mpsc::channel(1000);
 	let job = JobId::random();
-	deliver(&e, job, 0, JobMsg::Submit(resumable("true")));
-	let n = until_end(&mut rx).await.len();
-	for _ in 0..crate::resume::MAX_REPLAYS {
-		deliver(&e, job, 0, JobMsg::Resume { after: 0 });
-		for _ in 0..n {
-			assert_ne!(frame(&mut rx).await.1.seq, 0);
-		}
+	let out = JobMsg::Output {
+		stream: Stream::Stdout,
+		data: vec![b'x'; 1000],
+	};
+	for _ in 0..200 {
+		log.send(&tx, "alpha", job, out.clone()).await;
 	}
-	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
-	let (_, f) = frame(&mut rx).await;
-	assert!(refusal(&f).contains("taken up more than 16 times"), "{}", refusal(&f));
-	eventually("the job to end", || e.running().is_empty()).await;
+	while rx.try_recv().is_ok() {}
+	(log, tx, rx, job, crate::run::weight(&out) as u64)
+}
+
+/// An origin that asks for every frame again, with a `Got` for each or none, gets at most the free bytes plus twice
+/// what it acknowledged sent again; then the job ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn replays_send_at_most_the_free_bytes_and_twice_what_was_acknowledged() {
+	for with_got in [false, true] {
+		let (log, tx, mut rx, job, w) = small_log(50_000).await;
+		let (mut sent, mut acked, mut refused) = (0, 0, false);
+		for k in 0..200 {
+			if with_got {
+				log.got(k);
+				acked = u64::from(k) * w;
+			}
+			assert!(log.resume(k), "no replay runs");
+			while let Some(after) = log.next_resume() {
+				refused |= log.replay(&tx, "alpha", job, after, &|_: &str| true).await.is_err();
+			}
+			while let Ok((_, f)) = rx.try_recv() {
+				sent += crate::run::weight(&f.msg) as u64;
+			}
+			assert!(
+				sent <= 50_000 + 2 * acked,
+				"{sent} bytes sent again, {acked} acknowledged"
+			);
+			if refused {
+				break;
+			}
+		}
+		assert!(refused, "the job ends");
+	}
+}
+
+/// A burst of `Resume`s costs a field each: one replay runs, for the latest; one that comes while a replay runs
+/// stops it after the frame it sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_resumes_runs_one_replay() {
+	let (log, tx, mut rx, job, _) = small_log(1 << 30).await;
+	assert_eq!((0..1000).filter(|_| log.resume(0)).count(), 1);
+	assert!(!log.resume(150));
+	let mut replays = 0;
+	while let Some(after) = log.next_resume() {
+		replays += 1;
+		log.replay(&tx, "alpha", job, after, &|_: &str| true).await.unwrap();
+	}
+	assert_eq!(replays, 1);
+	let seqs: Vec<u32> = std::iter::from_fn(|| rx.try_recv().ok().map(|f| f.1.seq)).collect();
+	assert_eq!(seqs, (151..=200).collect::<Vec<_>>());
+
+	// A queue of one frame holds the replay up after its first.
+	let (one, mut out) = mpsc::channel(1);
+	assert!(log.resume(0));
+	let l = log.clone();
+	let run = tokio::spawn(async move {
+		while let Some(after) = l.next_resume() {
+			l.replay(&one, "alpha", job, after, &|_: &str| true).await.unwrap();
+		}
+	});
+	eventually("the first frame to go out", || out.len() == 1).await;
+	assert!(!log.resume(190));
+	let mut seqs = Vec::new();
+	while let Some((_, f)) = out.recv().await {
+		seqs.push(f.seq);
+	}
+	run.await.unwrap();
+	assert_eq!(seqs[0], 1);
+	assert!(
+		seqs.len() <= 12 && seqs.ends_with(&(191..=200).collect::<Vec<_>>()),
+		"{seqs:?}"
+	);
+}
+
+/// A replay does not send into a link that is down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_stops_while_the_link_is_down() {
+	let (log, tx, mut rx, job, _) = small_log(50_000).await;
+	assert!(log.resume(0));
+	assert_eq!(log.next_resume(), Some(0));
+	log.replay(&tx, "alpha", job, 0, &|_: &str| false).await.unwrap();
+	assert!(rx.try_recv().is_err(), "nothing sent");
+	assert_eq!(log.next_resume(), None);
 }
 
 /// Ask `e` for `job`'s frames after `after` and take them, up to its last, `n`.
@@ -132,10 +219,10 @@ async fn replayed(e: &Executor, rx: &mut mpsc::Receiver<(String, JobFrame)>, job
 	}
 }
 
-/// Only `Resume`s without progress count: a job whose link drops again and again goes on while the origin takes
-/// frames in between, in its results (no `Got` comes there before the end) as in its output.
+/// A job whose link drops again and again goes on while the origin takes frames in between, in its results (no `Got`
+/// comes there before the end) as in its output.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_replays_without_progress_count() {
+async fn a_link_that_drops_often_does_not_end_a_job() {
 	let home = tempfile::tempdir().unwrap();
 	let (e, mut rx) = executor(home.path(), 60);
 	let job = JobId::random();
@@ -158,19 +245,6 @@ async fn only_replays_without_progress_count() {
 		replayed(&e, &mut rx, job, got, n).await;
 	}
 	assert_eq!(state(&e), ["held"]);
-	// Without progress: sixteen, then the job ends.
-	deliver(&e, job, 0, JobMsg::Got { seq: 40 });
-	for _ in 0..crate::resume::MAX_REPLAYS {
-		replayed(&e, &mut rx, job, 40, n).await;
-	}
-	deliver(&e, job, 0, JobMsg::Resume { after: 40 });
-	let (_, f) = frame(&mut rx).await;
-	assert!(
-		refusal(&f).contains("more than 16 times without progress"),
-		"{}",
-		refusal(&f)
-	);
-	eventually("the job to end", || e.running().is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -312,6 +386,20 @@ async fn a_resume_before_any_input_takes_the_job_up() {
 	assert_eq!(out, b"xy");
 }
 
+/// A `Resume` past the `Need` while no input is in: no replay sends that `Need` again, so the job ends at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_past_the_need_ends_the_job_at_once() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let need = needing(&e, &mut rx, job).await.last().unwrap().0;
+	deliver(&e, job, 1, JobMsg::Resume { after: need });
+	match until_end(&mut rx).await.last().unwrap() {
+		(_, JobMsg::Error { reason }) => assert!(reason.contains("restarted while it sent"), "{reason}"),
+		(_, m) => panic!("{}", crate::job_msg_name(m)),
+	}
+}
+
 /// The parts of a manifest are the old daemon's frames: a job still taking them fails at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_while_the_job_takes_its_manifest_ends_it_at_once() {
@@ -381,7 +469,7 @@ async fn a_log_past_the_cap_keeps_nothing_more() {
 	tokio::time::timeout(Duration::from_secs(5), log.released())
 		.await
 		.expect("frames kept past the cap");
-	let why = log.replay(&tx, "alpha", job, 0).await.unwrap_err();
+	let why = log.replay(&tx, "alpha", job, 0, &|_: &str| true).await.unwrap_err();
 	assert!(why.contains("no frames past 64 MiB"), "{why}");
 }
 
@@ -406,6 +494,38 @@ async fn a_kill_stops_the_results() {
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
+}
+
+/// The time limit is for the command: one that ends in time returns all its results, however long that takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_return_outlives_the_time_limit() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let s = JobSpec {
+		timeout_s: Some(3),
+		// As from an origin one version older.
+		resume: false,
+		..resumable("head -c 33554432 /dev/zero > big")
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	eventually("the results to fill the queue", || rx.len() == rx.max_capacity()).await;
+	// Past the limit while the results wait to go out.
+	tokio::time::sleep(Duration::from_secs(4)).await;
+	let sent = until_end(&mut rx).await;
+	assert!(
+		matches!(sent.last().unwrap().1, JobMsg::Done),
+		"{}",
+		crate::job_msg_name(&sent.last().unwrap().1)
+	);
+	let bytes: usize = sent
+		.iter()
+		.map(|(_, m)| match m {
+			JobMsg::Blob { data, .. } => data.len(),
+			_ => 0,
+		})
+		.sum();
+	assert_eq!(bytes, 32 << 20);
 }
 
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
@@ -464,7 +584,7 @@ async fn the_end_of_the_hold_stops_a_waiting_replay() {
 	}
 	let (l, t) = (log.clone(), tx.clone());
 	log.spawn(async move {
-		let _ = l.replay(&t, "alpha", job, 0).await;
+		let _ = l.replay(&t, "alpha", job, 0, &|_: &str| true).await;
 	});
 	eventually("the replay to wait on the full queue", || rx.len() == 1).await;
 	assert_eq!(Arc::strong_count(&log), 3, "the log, its results and the replay");
@@ -608,7 +728,6 @@ impl Restarts {
 			o.running().iter().map(|j| j.state.as_str()).collect::<Vec<_>>(),
 			["resuming"]
 		);
-		o.shown(job, 0);
 		let (tx, rx) = mpsc::channel(4);
 		(tokio::spawn(o.attach(job, tx).unwrap()), rx)
 	}
@@ -791,6 +910,33 @@ async fn a_restart_before_the_client_has_the_end_hands_it_over_again() {
 	second.ended(job, true).await;
 	assert_eq!(net.records(), 0);
 	eventually("beta to let the job go", || net.exec.running().is_empty()).await;
+}
+
+/// Output that waited for a client is acknowledged only once a client wrote it out, however much of it the new
+/// daemon passed on: a second restart would lose what it acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_taken_up_is_acknowledged_only_once_a_client_has_it() {
+	let net = Restarts::new(30, 30, true);
+	// 8 MiB, past the 4 MiB after which an origin acknowledges at once.
+	let (job, run, mut rx) = net.start(net.req("echo started; head -c 8388608 /dev/zero; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	let before = net.acked(job);
+	let second = net.restart();
+	second.take_up();
+	// As the daemon reads a socket: room for 256 events nobody has read yet.
+	let (tx, mut events) = mpsc::channel(256);
+	let run = tokio::spawn(second.attach(job, tx).unwrap());
+	eventually("the output to be passed on", || events.len() >= 128).await;
+	assert_eq!(net.acked(job), before, "nothing the client did not write out");
+	second.cancel(job);
+	while events.recv().await.is_some() {}
+	let _ = run.await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

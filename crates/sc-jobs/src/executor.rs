@@ -345,18 +345,28 @@ impl Executor {
 					if e.open {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
 					}
-					let (l, tx, origin, kill) = (log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
-					log.spawn(async move {
-						if let Err(why) = l.replay(&tx, &origin, job, after).await {
-							tracing::info!("job {job:?} from {origin} not taken up: {why}");
-							refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
-							set_kill(&kill, Kill::Cancel);
-						}
-					});
+					if log.resume(after) {
+						let (l, tx, origin, kill) =
+							(log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
+						let reach = self.s.reachable.clone();
+						log.spawn(async move {
+							while let Some(after) = l.next_resume() {
+								if let Err(why) = l.replay(&tx, &origin, job, after, &*reach).await {
+									tracing::info!("job {job:?} from {origin} not taken up: {why}");
+									refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
+									set_kill(&kill, Kill::Cancel);
+									return;
+								}
+							}
+						});
+					}
 				}
 				(_, JobMsg::Resume { .. }) => {
-					let (tx, origin) = (self.s.tx.clone(), origin.to_string());
-					tokio::spawn(async move { refuse(&tx, &origin, job, crate::not_held(job)).await });
+					// No task for each: a burst of these costs nothing but the refusals the queue takes.
+					let msg = JobMsg::Error {
+						reason: crate::not_held(job),
+					};
+					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
 				(Some(e), msg) => {
 					if e.open && !e.frames.push(frame_seq, msg) {
@@ -1471,8 +1481,7 @@ async fn run_job<'a>(
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
 	let limit = time_limit(&s.cfg, &spec, group);
-	let timer = run::kill_after(kill_tx, limit);
-	let _timer = AbortOnDrop(timer);
+	let timer = AbortOnDrop(run::kill_after(kill_tx, limit));
 	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
 	if !load {
 		exclusive_guards = or_kill(&mut kill, lock_exclusive(s, &locks)).await?;
@@ -1561,6 +1570,8 @@ async fn run_job<'a>(
 	}
 	drop(exclusive_guards);
 	r?;
+	// The limit is for the command: its results come back however long that takes.
+	drop(timer);
 
 	s.set_state(job, "returning");
 	let (files, mut hashes) = {
@@ -1732,8 +1743,10 @@ async fn sync_in(
 		}
 	}
 	let rounds = batches.len();
+	let mut first_need = None;
 	for paths in batches {
 		sink.send(JobMsg::Need { paths }).await;
+		first_need = first_need.or_else(|| sink.log().map(|l| l.last()));
 	}
 	let (mut done, mut some) = (0, false);
 	while done < rounds {
@@ -1759,8 +1772,9 @@ async fn sync_in(
 				}
 			}
 			JobMsg::InputsDone => (done, some) = (done + 1, true),
-			// Before any input the new daemon answers the `Need` sent again; after some, it would send them twice.
-			JobMsg::Resume { .. } if some => {
+			// Before any input the new daemon answers the `Need` sent again. After some it would send them twice, and
+			// a `Need` it says it took is not sent again: both nodes would wait.
+			JobMsg::Resume { after } if some || first_need.is_some_and(|n| after >= n) => {
 				return Err(fail(
 					"the origin's daemon restarted while it sent this job's files: run the job again",
 				));

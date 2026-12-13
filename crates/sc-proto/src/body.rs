@@ -51,6 +51,8 @@ pub struct NodeInfo {
 	pub stash_used_mb: u64,
 	/// Config peers outside groups this node takes notes from (DESIGN.md, Notes); empty from an older node.
 	pub notes_from: Vec<String>,
+	/// Whether this node signs every note and removal it writes (DESIGN.md, Notes); false on an older node.
+	pub notes_signed: bool,
 	/// Config peers outside groups this node serves workspaces to (DESIGN.md, Workspaces); empty from an older node.
 	pub workspace_from: Vec<String>,
 	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it

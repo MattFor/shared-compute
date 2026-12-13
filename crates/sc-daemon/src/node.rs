@@ -103,26 +103,42 @@ struct Window {
 	start: Instant,
 	count: u64,
 	bytes: u64,
+	/// Events refused since the last one counted, across windows.
+	refused: u64,
 }
 
 impl Quotas {
 	/// Count one event of `bytes` from `node` against `what`, which allows `max.0` events and `max.1` bytes per
 	/// `every`; false (nothing counted) when it would go over.
 	pub fn take(&self, node: &str, what: &'static str, every: Duration, max: (u64, u64), bytes: u64) -> bool {
+		self.take_noting(node, what, every, max, bytes).is_some()
+	}
+
+	/// [`Quotas::take`] that, when it counts, also gives how many events it refused since the last one it counted.
+	pub fn take_noting(
+		&self,
+		node: &str,
+		what: &'static str,
+		every: Duration,
+		max: (u64, u64),
+		bytes: u64,
+	) -> Option<u64> {
 		let mut m = lock(&self.0);
 		let w = m.entry((node.to_string(), what)).or_insert(Window {
 			start: Instant::now(),
 			count: 0,
 			bytes: 0,
+			refused: 0,
 		});
 		if w.start.elapsed() >= every {
 			(w.start, w.count, w.bytes) = (Instant::now(), 0, 0);
 		}
 		if w.count >= max.0 || w.bytes.saturating_add(bytes) > max.1 {
-			return false;
+			w.refused = w.refused.saturating_add(1);
+			return None;
 		}
 		(w.count, w.bytes) = (w.count + 1, w.bytes + bytes);
-		true
+		Some(std::mem::take(&mut w.refused))
 	}
 }
 
@@ -1046,6 +1062,7 @@ pub(crate) fn info_of(
 		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
 		stash_used_mb,
 		notes_from: sc_notes::notes_from(cfg),
+		notes_signed: true,
 		workspace_from: sc_workspace::workspace_from(cfg),
 		// A debug build stands in for an executor one version older in the end-to-end tests.
 		job_resume: !(cfg!(debug_assertions) && std::env::var_os("SHARED_COMPUTE_TEST_NO_RESUME").is_some()),
@@ -1213,6 +1230,14 @@ mod tests {
 			q.take("x", "chat", Duration::ZERO, (2, 100), 0),
 			"a new window starts afresh"
 		);
+		let line = |every| q.take_noting("x", "log", every, (1, u64::MAX), 0);
+		assert_eq!((line(hour), line(hour), line(hour)), (Some(0), None, None));
+		assert_eq!(
+			line(Duration::ZERO),
+			Some(2),
+			"the next line counted says how many were not"
+		);
+		assert_eq!(line(Duration::ZERO), Some(0));
 	}
 
 	#[test]

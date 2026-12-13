@@ -298,6 +298,12 @@ async fn serve(
 	);
 	let (info_tx, info_rx) = watch::channel(info);
 	let (hb_tx, hb_rx) = watch::channel(hb);
+	let notes = sc_notes::Notes::new(identity.clone(), store.clone());
+	match notes.sign_own() {
+		Ok(0) => {}
+		Ok(n) => info!(count = n, "signed existing notes"),
+		Err(e) => warn!("signing existing notes failed: {e:#}"),
+	}
 	let (mesh, mut events) = Mesh::start(
 		cfg.clone(),
 		paths.clone(),
@@ -312,7 +318,6 @@ async fn serve(
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let no_desktop = desktop.is_empty();
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
-	let notes = sc_notes::Notes::new(&cfg.name, store.clone());
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let node = Arc::new(Node {

@@ -36,13 +36,13 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
       - name: Shellcheck
-        run: shellcheck scripts/* packaging/runit/run packaging/termux/*
+        run: shellcheck scripts/* packaging/runit/run packaging/termux/* .github/bump-version
 
       - name: Shfmt
         run: |
           curl -fsSL -o "$RUNNER_TEMP/shfmt" https://github.com/mvdan/sh/releases/download/v3.14.0/shfmt_v3.14.0_linux_amd64
           chmod +x "$RUNNER_TEMP/shfmt"
-          "$RUNNER_TEMP/shfmt" -d -i 4 -ci -bn scripts/* packaging/runit/run packaging/termux/*
+          "$RUNNER_TEMP/shfmt" -d -i 4 -ci -bn scripts/* packaging/runit/run packaging/termux/* .github/bump-version
 
   test:
     name: Tests (${{ matrix.rust }})

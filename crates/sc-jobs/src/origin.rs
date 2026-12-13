@@ -357,6 +357,8 @@ impl Origin {
 				.take()
 				.with_context(|| format!("job {} has a client already", job.short()))?;
 			e.summary.state = "running".into();
+			// Before the job goes on: nothing is acknowledged that this client did not write out.
+			e.shown.store(0, Ordering::Relaxed);
 			(w, e.shown.clone())
 		};
 		let s = self.s.clone();
