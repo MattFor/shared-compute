@@ -634,6 +634,37 @@ fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
 	}
 }
 
+/// `fetch` without `--on` leaves this machine out while another can take the download, and says so when none can.
+#[test]
+fn fetch_runs_here_only_when_no_other_machine_can() {
+	let cand = |node: &str, eligible| sc_proto::api::Candidate {
+		node: node.into(),
+		eligible,
+		..Default::default()
+	};
+	for (others, elsewhere) in [(true, true), (false, false)] {
+		let f = fake("", move |req| match req {
+			ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement {
+				candidates: vec![cand("alpha", false), cand("beta", others)],
+			}],
+			_ => vec![ApiResponse::Error {
+				message: "stop here".into(),
+			}],
+		});
+		let o = sc(f.path(), &["fetch", "https://example.com/big.iso"], "", &[]);
+		let runs: Vec<_> = f
+			.seen()
+			.into_iter()
+			.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
+			.collect();
+		assert_eq!(runs.len(), 2, "{}", text(&o.stderr));
+		assert!(runs[0].dry_run && runs[0].elsewhere && !runs[1].dry_run);
+		assert_eq!(runs[1].elsewhere, elsewhere);
+		let said = text(&o.stderr).contains("no other machine can take this download: it runs here, on alpha");
+		assert_eq!(said, !elsewhere, "{}", text(&o.stderr));
+	}
+}
+
 /// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
 #[test]
 fn a_hook_says_why_it_found_no_agent_process() {

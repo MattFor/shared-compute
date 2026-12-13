@@ -406,7 +406,7 @@ holder has checked every file's hash. Stashed files are encrypted on the way but
 ## Downloads
 
 ```sh
-shared-compute fetch https://example.com/big.iso                 # downloaded elsewhere, brought here
+shared-compute fetch https://example.com/big.iso                 # downloaded elsewhere, brought here (here only when no other machine can)
 shared-compute fetch https://example.com/big.iso --keep-remote   # kept there as a stashed item
 shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 ```

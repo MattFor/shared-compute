@@ -533,7 +533,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
   still keeps the whole folder. `fetch URL` is `run --no-inputs --needs 'tool/curl:version>=7.20.2' -- curl -fL
   --globoff --proto =http,https,ftp --proto-redir =http,https --retry 3 -o NAME URL`
-  with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
+  with `NAME` brought back (or kept remote). Without `--on`, the CLI's `fetch` first asks for a placement with
+  `elsewhere`: when another node can take it, the job carries `elsewhere`; when none can, it runs here and says so
+  in one line. An `agent` job is rooted at a fresh private folder under this node's
   cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
