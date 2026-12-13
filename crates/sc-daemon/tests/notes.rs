@@ -819,7 +819,7 @@ async fn preexisting_notes_are_signed_once_at_start_and_reach_peers_by_catchup()
 	// A second start of `a` must not re-sign already signed notes.
 	let proofs_after_first = Store::open(&a.paths)
 		.unwrap()
-		.notes_and_proofs_read(|_, p| p.keys().copied().collect::<Vec<_>>());
+		.notes_and_proofs_read(|_, p, _| p.keys().copied().collect::<Vec<_>>());
 	assert_eq!(
 		proofs_after_first.len(),
 		1,
@@ -829,7 +829,7 @@ async fn preexisting_notes_are_signed_once_at_start_and_reach_peers_by_catchup()
 	a.stop(ta2).await;
 	let proofs_after_second = Store::open(&a.paths)
 		.unwrap()
-		.notes_and_proofs_read(|_, p| p.keys().copied().collect::<Vec<_>>());
+		.notes_and_proofs_read(|_, p, _| p.keys().copied().collect::<Vec<_>>());
 	assert_eq!(
 		proofs_after_second, proofs_after_first,
 		"signed once, unchanged on restart"
@@ -955,7 +955,7 @@ async fn full_set_at_caps_syncs_within_time_and_size_bounds() {
 	b.stop(tb).await;
 
 	let sb = Store::open(&b.paths).unwrap();
-	let (live, gone, proofs) = sb.notes_and_proofs_read(|m, p| {
+	let (live, gone, proofs) = sb.notes_and_proofs_read(|m, p, _| {
 		let live = m.values().filter(|r| r.gone_ms.is_none()).count();
 		let gone = m.values().filter(|r| r.gone_ms.is_some()).count();
 		(live, gone, p.len())

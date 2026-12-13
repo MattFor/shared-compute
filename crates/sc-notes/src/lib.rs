@@ -106,7 +106,7 @@ pub struct Notes {
 	digests: Mutex<HashMap<String, Instant>>,
 }
 
-/// A removal as kept here: `note.node` and `note.ts_ms` preserve the remover's signed claim; `gone_ms` is when this
+/// A removal as kept here: `note.node` and `note.ts_ms` keep the remover's signed claim; `gone_ms` is when this
 /// node learned it (for local expiry).
 fn removal(g: &NoteGone, learned_ms: u64) -> NoteRecord {
 	NoteRecord {
@@ -124,26 +124,12 @@ fn removal(g: &NoteGone, learned_ms: u64) -> NoteRecord {
 	}
 }
 
-/// The wire [`NoteGone`] for a stored removal record (preserving the remover's original clock and name).
-fn gone_of(r: &NoteRecord) -> NoteGone {
-	NoteGone {
-		id: r.note.id,
-		ts_ms: if r.note.ts_ms > 0 || !r.note.node.is_empty() {
-			r.note.ts_ms
-		} else {
-			r.gone_ms.unwrap_or(0)
-		},
-		node: r.note.node.clone(),
-	}
-}
+/// Each held record's [`NoteRecord::digest`], as the store indexes it.
+type Digests = HashMap<MsgId, [u8; 32]>;
 
-/// The writer name and canonical 32-byte digest of a stored record; `None` for a pre-upgrade unattributed removal.
-fn record_digest(r: &NoteRecord) -> Option<(&str, [u8; 32])> {
-	match r.gone_ms {
-		None => Some((r.note.node.as_str(), note_digest(&r.note))),
-		Some(_) if r.note.node.is_empty() => None,
-		Some(_) => Some((r.note.node.as_str(), gone_digest(&gone_of(r)))),
-	}
+/// The writer and digest of a held record; `None` for a removal without a remover's name (from an older node).
+fn record_digest<'a>(r: &'a NoteRecord, ds: &Digests) -> Option<(&'a str, [u8; 32])> {
+	ds.get(&r.note.id).map(|d| (r.note.node.as_str(), *d))
 }
 
 /// Newest first: `(ts_ms, id)` descending.
@@ -169,49 +155,41 @@ fn covered_digests(proofs: &HashMap<ProofId, NoteProof>) -> HashSet<(&str, [u8; 
 /// Chosen proof per `(writer, digest)`.
 type ProofChoice = HashMap<(String, [u8; 32]), ProofId>;
 
-/// Greedy set-cover picking a minimal set of stored proofs covering every held record that has a proof: returns the
-/// chosen proof per `(writer, digest)` and how many held records chose each kept proof.
+/// A small set of stored proofs covering every held record that has one: proofs taken in order of how many held
+/// records they cover (then size, then id), each kept only if it covers one not yet covered. One pass, so a writer
+/// that sends a proof per note costs linear time, not quadratic. Returns the chosen proof per `(writer, digest)`
+/// and how many held records chose each kept proof.
 fn best_proofs(
 	notes: &HashMap<MsgId, NoteRecord>,
 	proofs: &HashMap<ProofId, NoteProof>,
+	ds: &Digests,
 ) -> (ProofChoice, HashMap<ProofId, usize>) {
-	let mut by_node: HashMap<&str, HashSet<[u8; 32]>> = HashMap::new();
-	for r in notes.values() {
-		if let Some((node, d)) = record_digest(r) {
-			by_node.entry(node).or_default().insert(d);
-		}
-	}
-	let mut proofs_by_node: HashMap<&str, Vec<(&ProofId, &NoteProof)>> = HashMap::new();
-	for (pid, p) in proofs {
-		if by_node.contains_key(p.node.as_str()) {
-			proofs_by_node.entry(p.node.as_str()).or_default().push((pid, p));
-		}
-	}
-	let mut chosen: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+	let held: HashSet<(&str, [u8; 32])> = notes.values().filter_map(|r| record_digest(r, ds)).collect();
+	let mut ranked: Vec<(usize, usize, ProofId, &NoteProof)> = proofs
+		.iter()
+		.filter_map(|(pid, p)| {
+			let hits = p
+				.iter_digests()
+				.filter(|d| held.contains(&(p.node.as_str(), *d)))
+				.count();
+			(hits > 0).then_some((hits, p.digest_count(), *pid, p))
+		})
+		.collect();
+	ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+	let mut chosen: ProofChoice = HashMap::new();
 	let mut counts: HashMap<ProofId, usize> = HashMap::new();
-	for (node, mut uncovered) in by_node {
-		let Some(mut candidates) = proofs_by_node.remove(node) else {
-			continue;
-		};
-		while !uncovered.is_empty() && !candidates.is_empty() {
-			let best = candidates
-				.iter()
-				.enumerate()
-				.filter_map(|(i, (pid, p))| {
-					let hits = p.iter_digests().filter(|d| uncovered.contains(d)).count();
-					(hits > 0).then_some((i, hits, p.digest_count(), **pid))
-				})
-				.max_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)).then(b.3.cmp(&a.3)));
-			let Some((idx, hits, _, pid)) = best else {
-				break;
-			};
-			let (_, p) = candidates.swap_remove(idx);
-			for d in p.iter_digests() {
-				if uncovered.remove(&d) {
-					chosen.insert((node.to_string(), d), pid);
-				}
+	for (_, _, pid, p) in ranked {
+		let mut n = 0;
+		for d in p.iter_digests() {
+			if held.contains(&(p.node.as_str(), d)) {
+				chosen.entry((p.node.clone(), d)).or_insert_with(|| {
+					n += 1;
+					pid
+				});
 			}
-			counts.insert(pid, hits);
+		}
+		if n > 0 {
+			counts.insert(pid, n);
 		}
 	}
 	(chosen, counts)
@@ -339,10 +317,10 @@ impl Notes {
 	pub fn sign_own(&self) -> Result<usize> {
 		let _w = lock(&self.write);
 		let me = &self.identity.name;
-		let mut unsigned: Vec<[u8; 32]> = self.store.notes_and_proofs_read(|m, proofs| {
+		let mut unsigned: Vec<[u8; 32]> = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let covered = covered_digests(proofs);
 			m.values()
-				.filter_map(record_digest)
+				.filter_map(|r| record_digest(r, ds))
 				.filter(|(node, d)| *node == me.as_str() && !covered.contains(&(*node, *d)))
 				.map(|(_, d)| d)
 				.collect()
@@ -443,24 +421,32 @@ impl Notes {
 		Ok((gone, body))
 	}
 
+	/// Live notes, each with whether a verified proof covers it.
+	fn shown<'a>(
+		m: &'a HashMap<MsgId, NoteRecord>,
+		proofs: &'a HashMap<ProofId, NoteProof>,
+		ds: &'a Digests,
+	) -> impl Iterator<Item = (&'a NoteRecord, bool)> {
+		let covered = covered_digests(proofs);
+		m.values()
+			.filter(|r| r.gone_ms.is_none())
+			.map(move |r| (r, record_digest(r, ds).is_some_and(|k| covered.contains(&k))))
+	}
+
 	/// Live notes, newest first: every one with `all`, else the whole mesh's and `project`'s; only those holding
 	/// every term (case ignored). Each returned note has [`Note::signed`] set from its verified writer proof.
 	pub fn list(&self, project: Option<&str>, all: bool, terms: &[String]) -> Vec<Note> {
 		let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-		let mut v: Vec<Note> = self.store.notes_and_proofs_read(|m, proofs| {
-			let covered = covered_digests(proofs);
-			m.values()
-				.filter(|r| r.gone_ms.is_none())
-				.map(|r| &r.note)
-				.filter(|n| all || n.project.is_empty() || Some(n.project.as_str()) == project)
-				.filter(|n| {
-					let hay = format!("{}\n{}", n.text, n.project).to_lowercase();
+		let mut v: Vec<Note> = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			Self::shown(m, proofs, ds)
+				.filter(|(r, _)| all || r.note.project.is_empty() || Some(r.note.project.as_str()) == project)
+				.filter(|(r, _)| {
+					let hay = format!("{}\n{}", r.note.text, r.note.project).to_lowercase();
 					terms.iter().all(|t| hay.contains(t.as_str()))
 				})
-				.map(|n| {
-					let mut out = n.clone();
-					out.signed = Some(covered.contains(&(n.node.as_str(), note_digest(n))));
-					out
+				.map(|(r, signed)| Note {
+					signed: Some(signed),
+					..r.note.clone()
 				})
 				.collect()
 		});
@@ -474,17 +460,14 @@ impl Notes {
 	pub fn for_session(&self, session: &SessionAddr, project: &str) -> Vec<Note> {
 		let mut marks = lock(&self.marks);
 		let since = marks.1.get(session).map(|(seq, _)| *seq);
-		let (mut fresh, top) = self.store.notes_and_proofs_read(|m, proofs| {
-			let covered = covered_digests(proofs);
+		let (mut fresh, top) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let top = m.values().map(|r| r.seq).max().unwrap_or(0);
-			let fresh: Vec<Note> = m
-				.values()
-				.filter(|r| r.gone_ms.is_none() && since.is_none_or(|s| r.seq > s))
-				.filter(|r| r.note.project == project && r.note.session.as_ref() != Some(session))
-				.map(|r| {
-					let mut out = r.note.clone();
-					out.signed = Some(covered.contains(&(r.note.node.as_str(), note_digest(&r.note))));
-					out
+			let fresh: Vec<Note> = Self::shown(m, proofs, ds)
+				.filter(|(r, _)| since.is_none_or(|s| r.seq > s))
+				.filter(|(r, _)| r.note.project == project && r.note.session.as_ref() != Some(session))
+				.map(|(r, signed)| Note {
+					signed: Some(signed),
+					..r.note.clone()
 				})
 				.collect();
 			(fresh, top)
@@ -527,14 +510,18 @@ impl Notes {
 	) -> Result<Taken> {
 		let now = now_ms();
 		let mut t = Taken::default();
+		// A digest alone changes nothing here: no pass over the store for it.
+		if body.notes.is_empty() && body.gone.is_empty() && body.proofs.is_empty() {
+			return Ok(t);
+		}
 		let _w = lock(&self.write);
 
 		// Snapshot existing store coverage for relevance checks and proof lookups.
-		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs| {
-			let (choice, _) = best_proofs(m, proofs);
+		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let (choice, _) = best_proofs(m, proofs, ds);
 			let mut unsigned: HashSet<(String, [u8; 32])> = HashSet::new();
 			for r in m.values() {
-				if let Some((node, d)) = record_digest(r)
+				if let Some((node, d)) = record_digest(r, ds)
 					&& !choice.contains_key(&(node.to_string(), d))
 				{
 					unsigned.insert((node.to_string(), d));
@@ -690,10 +677,10 @@ impl Notes {
 				ts_ms: g.ts_ms,
 				node: writer.to_string(),
 			};
-			let state = self.store.notes_read(|m| {
+			let state = self.store.notes_and_proofs_read(|m, _, ds| {
 				m.get(&g.id).map(|r| {
 					let signed =
-						record_digest(r).is_some_and(|(w, d)| existing_choice.contains_key(&(w.to_string(), d)));
+						record_digest(r, ds).is_some_and(|(w, d)| existing_choice.contains_key(&(w.to_string(), d)));
 					(r.gone_ms, r.seq, signed)
 				})
 			});
@@ -756,10 +743,10 @@ impl Notes {
 			if !seen_notes.insert(n.id) {
 				continue;
 			}
-			let state = self.store.notes_read(|m| {
+			let state = self.store.notes_and_proofs_read(|m, _, ds| {
 				m.get(&n.id).map(|r| {
-					let signed =
-						record_digest(r).is_some_and(|(w, dig)| existing_choice.contains_key(&(w.to_string(), dig)));
+					let signed = record_digest(r, ds)
+						.is_some_and(|(w, dig)| existing_choice.contains_key(&(w.to_string(), dig)));
 					(r.gone_ms.is_some(), r.seq, signed)
 				})
 			});
@@ -796,9 +783,9 @@ impl Notes {
 		}
 
 		// Store verified proofs that match at least one surviving record, then drop superseded/unused ones.
-		let surviving: HashSet<(String, [u8; 32])> = self.store.notes_read(|m| {
+		let surviving: HashSet<(String, [u8; 32])> = self.store.notes_and_proofs_read(|m, _, ds| {
 			m.values()
-				.filter_map(record_digest)
+				.filter_map(|r| record_digest(r, ds))
 				.map(|(w, d)| (w.to_string(), d))
 				.collect()
 		});
@@ -863,7 +850,7 @@ impl Notes {
 				}
 			}
 		}
-		self.store.notes_and_proofs_read(|_, proofs| {
+		self.store.notes_and_proofs_read(|_, proofs, _| {
 			for pid in ordered_pids {
 				if let Some(p) = proofs.get(&pid) {
 					t.fresh.proofs.push(p.clone());
@@ -875,11 +862,11 @@ impl Notes {
 
 	/// A body with this node's digest (including which held items lack a writer proof).
 	pub fn digest(&self) -> NotesBody {
-		let digest = self.store.notes_and_proofs_read(|m, proofs| {
+		let digest = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let covered = covered_digests(proofs);
 			let mut d = Digest::default();
 			for r in m.values() {
-				let signed = record_digest(r).is_some_and(|(node, dig)| covered.contains(&(node, dig)));
+				let signed = record_digest(r, ds).is_some_and(|k| covered.contains(&k));
 				match r.gone_ms {
 					Some(_) => {
 						d.gone.push(r.note.id);
@@ -949,29 +936,28 @@ impl Notes {
 			Gone(NoteGone),
 		}
 
-		self.store.notes_and_proofs_read(|m, proofs| {
-			let (chosen, _) = best_proofs(m, proofs);
+		self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let (chosen, _) = best_proofs(m, proofs, ds);
 			let mut items: Vec<(Option<ProofId>, Item)> = Vec::new();
 			for r in m.values() {
+				let pid = record_digest(r, ds).and_then(|(w, dig)| chosen.get(&(w.to_string(), dig)).copied());
 				match r.gone_ms {
 					Some(_) => {
 						if peer_signed && r.note.node.is_empty() {
 							continue;
 						}
-						let pid = record_digest(r).and_then(|(w, dig)| chosen.get(&(w.to_string(), dig)).copied());
 						let want = !gone.contains(&r.note.id)
 							|| (peer_signed && pid.is_some() && need_gone_proof.contains(&r.note.id));
 						if !want {
 							continue;
 						}
-						let mut g = gone_of(r);
+						let mut g = r.gone();
 						if !peer_signed {
 							g.node.clear();
 						}
 						items.push((peer_signed.then_some(pid).flatten(), Item::Gone(g)));
 					}
 					None => {
-						let pid = chosen.get(&(r.note.node.clone(), note_digest(&r.note))).copied();
 						let want = !held.contains(&r.note.id)
 							|| (peer_signed && pid.is_some() && need_note_proof.contains(&r.note.id));
 						if !want {
@@ -1071,8 +1057,8 @@ impl Notes {
 	/// Sign one new local item, coalescing this node's unsealed/sparse proofs once there are [`COALESCE_AT`] of them.
 	fn sign_new_item(&self, new_digest: [u8; 32]) -> Result<Vec<NoteProof>> {
 		let me = &self.identity.name;
-		let (small_pids, unsealed_digests) = self.store.notes_and_proofs_read(|m, proofs| {
-			let (chosen, counts) = best_proofs(m, proofs);
+		let (small_pids, unsealed_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let (chosen, counts) = best_proofs(m, proofs, ds);
 			let sealed: HashSet<ProofId> = proofs
 				.iter()
 				.filter(|(pid, p)| {
@@ -1090,7 +1076,7 @@ impl Notes {
 			let mut digests: Vec<[u8; 32]> = Vec::new();
 			if small_pids.len() + 1 >= COALESCE_AT {
 				for r in m.values() {
-					if let Some((node, d)) = record_digest(r)
+					if let Some((node, d)) = record_digest(r, ds)
 						&& node == me.as_str()
 					{
 						let in_sealed = chosen
@@ -1132,8 +1118,8 @@ impl Notes {
 
 	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids.
 	fn gc_proofs(&self) -> Result<Vec<ProofId>> {
-		let unused: Vec<ProofId> = self.store.notes_and_proofs_read(|m, proofs| {
-			let (_, active) = best_proofs(m, proofs);
+		let unused: Vec<ProofId> = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let (_, active) = best_proofs(m, proofs, ds);
 			proofs
 				.keys()
 				.filter(|pid| !active.contains_key(*pid))
@@ -1151,17 +1137,18 @@ impl Notes {
 	/// went (with [`Note::signed`] set).
 	fn tidy_notes(&self, cfg: &NotesConfig, now: u64) -> Result<Vec<Note>> {
 		let cutoff = now.saturating_sub(cfg.tombstone_days.saturating_mul(DAY_MS));
-		let (drop, forget) = self.store.notes_and_proofs_read(|m, proofs| {
+		let (drop, forget) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let covered = covered_digests(proofs);
-			let mut live: Vec<&Note> = m.values().filter(|r| r.gone_ms.is_none()).map(|r| &r.note).collect();
-			live.sort_by(|a, b| newest_first(a, b));
+			let mut live: Vec<&NoteRecord> = m.values().filter(|r| r.gone_ms.is_none()).collect();
+			live.sort_by(|a, b| newest_first(&a.note, &b.note));
 			let (mut per, mut kept, mut drop) = (HashMap::<&str, usize>::new(), 0, Vec::new());
-			for n in live {
-				let c = per.entry(n.project.as_str()).or_default();
+			for r in live {
+				let c = per.entry(r.note.project.as_str()).or_default();
 				if *c >= cap(cfg.per_project) || kept >= cap(cfg.total) {
-					let mut out = n.clone();
-					out.signed = Some(covered.contains(&(n.node.as_str(), note_digest(n))));
-					drop.push(out);
+					drop.push(Note {
+						signed: Some(record_digest(r, ds).is_some_and(|k| covered.contains(&k))),
+						..r.note.clone()
+					});
 				} else {
 					*c += 1;
 					kept += 1;

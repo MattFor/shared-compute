@@ -834,8 +834,8 @@ fn coalescing_keeps_proofs_small_and_third_node_passes_surviving_subset() {
 		added.push(n);
 		b.take(&cfg, "a", &body, &auth, || true, || true).unwrap();
 	}
-	let proofs_a = store_a.notes_and_proofs_read(|_, p| p.len());
-	let proofs_b = store_b.notes_and_proofs_read(|_, p| p.len());
+	let proofs_a = store_a.notes_and_proofs_read(|_, p, _| p.len());
+	let proofs_b = store_b.notes_and_proofs_read(|_, p, _| p.len());
 	assert!(proofs_a < COALESCE_AT, "coalesced on writer: {proofs_a}");
 	assert!(proofs_b < COALESCE_AT, "coalesced on peer too: {proofs_b}");
 
@@ -1025,7 +1025,7 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 	assert_eq!(signed_count, 2000);
 	store_a.compact(7).unwrap();
 	let batch_disk_bytes = std::fs::metadata(_da.path().join("state/notes.jsonl")).unwrap().len();
-	let batch_proofs = store_a.notes_and_proofs_read(|_, p| p.len());
+	let batch_proofs = store_a.notes_and_proofs_read(|_, p, _| p.len());
 	assert_eq!(batch_proofs, 4, "2000 items / 512 digests = 4 proofs");
 
 	let answers = a.answer(&Digest::default(), true);
