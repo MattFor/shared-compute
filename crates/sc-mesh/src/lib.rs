@@ -2564,20 +2564,19 @@ impl Mesh {
 		// Beats this link's peer may still send now, and when that was counted: see `BEATS_PER_S`.
 		let mut beats = (BEAT_BURST, tokio::time::Instant::now());
 		// A failed write mostly means the peer closed: what it sent before, its last frames, still waits to be read.
+		// The wait lives in the branch, as a read cut off mid-frame would lose the stream's place.
 		let mut drain: Option<tokio::time::Instant> = None;
 		let end = loop {
+			let closing = async {
+				let r = closed_reason(&mut closed).await;
+				if r == WRITE_FAILED {
+					tokio::time::sleep_until(*drain.get_or_insert_with(|| tokio::time::Instant::now() + LINGER)).await;
+				}
+				r
+			};
 			let f = tokio::select! {
 				f = link::read_sized(&mut reader, &noise, &mut received) => f,
-				r = closed_reason(&mut closed), if drain.is_none() => {
-					if r == WRITE_FAILED {
-						drain = Some(tokio::time::Instant::now() + LINGER);
-						continue;
-					}
-					break End::Closed(r)
-				}
-				() = tokio::time::sleep_until(drain.unwrap_or_else(tokio::time::Instant::now)), if drain.is_some() => {
-					break End::Closed(WRITE_FAILED.into())
-				}
+				r = closing => break End::Closed(r),
 				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
 			};
 			last_rx.store(now_ms(), Ordering::Relaxed);
@@ -2654,7 +2653,7 @@ impl Mesh {
 		// what this end sent last, its `Close` with it.
 		let linger = async {
 			let _ = (&mut writer_task).await;
-			while let Ok(Some(_)) = link::read_sized(&mut reader, &noise, &mut received).await {}
+			let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
 		};
 		if tokio::time::timeout(LINGER, linger).await.is_err() {
 			writer_task.abort();
