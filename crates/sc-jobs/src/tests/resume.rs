@@ -689,7 +689,7 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_output() {
 	let second = net.origin();
 	while c.next(&second, job, &mut rx).await {}
 	run.await.unwrap().unwrap();
-	second.ended(job).await;
+	second.ended(job, true).await;
 	let want: String = (1..=200).map(|i| format!("line{i}\n")).collect();
 	assert_eq!(c.out, want, "every line once, in order");
 	assert_eq!(c.code, Some(0));
@@ -733,7 +733,7 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_results() {
 	let second = net.origin();
 	while c.next(&second, job, &mut rx).await {}
 	run.await.unwrap().unwrap();
-	second.ended(job).await;
+	second.ended(job, true).await;
 	assert_eq!(c.code, Some(3), "the exit came again: nothing past it was acknowledged");
 	assert_eq!(c.files.len(), 100, "{:?}", c.failed);
 	let ws = net
@@ -787,7 +787,7 @@ async fn a_restart_before_the_client_has_the_end_hands_it_over_again() {
 	assert_eq!(c.code, Some(4), "{:?}", c.failed);
 	assert!(c.files.contains("r.txt"), "the result came back again: {:?}", c.files);
 	assert_eq!(net.records(), 2, "until this client has the end");
-	second.ended(job).await;
+	second.ended(job, true).await;
 	assert_eq!(net.records(), 0);
 	eventually("beta to let the job go", || net.exec.running().is_empty()).await;
 }
@@ -917,7 +917,15 @@ async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
 		}
 	}
 	assert_eq!(text, "bcd");
-	o.ended(job).await;
+	// An end its client did not get during a restart stays for the next daemon.
+	o.hand_over();
+	o.ended(job, false).await;
+	let rec = Paths::from_home(&home.path().join("alpha"))
+		.running_jobs()
+		.join(format!("{job}.cbor"));
+	assert!(rec.exists(), "the record stays");
+	o.ended(job, true).await;
+	assert!(!rec.exists());
 	let mut sent = Vec::new();
 	while let Ok((_, f)) = to_beta.try_recv() {
 		sent.push(match f.msg {

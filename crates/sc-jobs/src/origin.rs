@@ -429,9 +429,13 @@ impl Origin {
 		}
 	}
 
-	/// `job`'s client has its end and its kept results are recorded: the record goes, then its executor may let it
-	/// go. Until then a new daemon would take the end up again (DESIGN.md, Jobs, Restarts).
-	pub async fn ended(&self, job: JobId) {
+	/// `job`'s kept results are recorded and its client has its end (`delivered`) or is gone: the record goes, then
+	/// its executor may let it go. Until then a new daemon would take the end up again (DESIGN.md, Jobs, Restarts).
+	pub async fn ended(&self, job: JobId, delivered: bool) {
+		// A client cut off by a `Restart` comes back to the next daemon, which gives it the end again.
+		if !delivered && self.s.handover.load(Ordering::SeqCst) {
+			return;
+		}
 		let Some((node, seq)) = lock(&self.s.ends).remove(&job) else {
 			return;
 		};

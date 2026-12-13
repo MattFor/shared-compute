@@ -945,7 +945,7 @@ async fn follow(
 		sent = send(w, &ApiResponse::End).await;
 	}
 	// The client has the end (or is gone) and the kept results are recorded: the executor may let the job go.
-	node.origin.ended(job).await;
+	node.origin.ended(job, sent.is_ok()).await;
 	sent
 }
 
