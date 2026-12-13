@@ -501,9 +501,9 @@ async fn members_bring_a_bounded_number_of_names() {
 	let o = start(&io, co);
 	let mut m0 = Raw::connect(&ms[0], &o).await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
-	let ids: Vec<Arc<Identity>> = (0..370).map(|i| ident(&format!("n{i:03}"))).collect();
+	let ids: Vec<Arc<Identity>> = (0..340).map(|i| ident(&format!("n{i:03}"))).collect();
 	m0.send(&vouching(&m0, &ids.iter().collect::<Vec<_>>())).await;
-	heard_list(&o, "m0", 370).await;
+	heard_list(&o, "m0", 340).await;
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	let held: Vec<String> = o.mesh.st().introduced.keys().cloned().collect();
 	let first: Vec<String> = (0..32).map(|i| format!("n{i:03}")).collect();
@@ -609,18 +609,21 @@ async fn a_kicked_key_stays_out_of_its_group() {
 	);
 }
 
-/// A node info over 64 KiB is refused where it arrives, one under it is taken, and the node tells the owner.
+/// A small cap for the two tests below: the real one is a whole frame.
+const CAP: usize = 64 * 1024;
+
+/// A node info over the cap is refused where it arrives, one under it is taken, and the node tells the owner.
 #[tokio::test]
 async fn a_node_info_over_the_cap_is_refused_on_arrival() {
 	let (io, iz, ia) = (ident("o"), ident("zoe"), ident("alice"));
 	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
-	o.mesh.st().max_node_info = MAX_NODE_INFO;
+	o.mesh.st().max_node_info = CAP;
 	let mut zoe = Raw::connect(&iz, &o).await;
 	let ids: Vec<Arc<Identity>> = (0..40).map(|i| ident(&format!("n{i}"))).collect();
 	let refs: Vec<&Arc<Identity>> = ids.iter().collect();
 	let big = vouching(&zoe, &refs);
 	assert!(
-		decode(&big).unwrap().body.len() > MAX_NODE_INFO,
+		decode(&big).unwrap().body.len() > CAP,
 		"the test info is not over the cap"
 	);
 	tokio::time::sleep(Duration::from_millis(5)).await;
@@ -644,9 +647,9 @@ async fn an_own_node_info_over_the_cap_loses_sessions_first() {
 	let mut info = vouch(&[&ident("a")]);
 	info.sessions = (0..1000).map(session).collect();
 	let o = start(&ident("o"), cfg(&ident("o"), vec![]));
-	o.mesh.st().max_node_info = MAX_NODE_INFO;
+	o.mesh.st().max_node_info = CAP;
 	let v = o.mesh.st().scoped_info(&info, None);
-	assert!(to_cbor(&info).unwrap().len() > MAX_NODE_INFO);
-	assert!(to_cbor(&v).unwrap().len() <= MAX_NODE_INFO);
+	assert!(to_cbor(&info).unwrap().len() > CAP);
+	assert!(to_cbor(&v).unwrap().len() <= CAP);
 	assert!(!v.sessions.is_empty() && v.sessions.len() < 1000 && v.peers.len() == info.peers.len());
 }

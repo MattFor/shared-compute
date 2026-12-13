@@ -59,7 +59,6 @@ fn start_in(id: &Arc<Identity>, cfg: Config, home: &Path, dir: Option<tempfile::
 	let (hb, hb_rx) = watch::channel(Heartbeat::default());
 	let (mesh, rx) = Mesh::start(Arc::new(cfg), paths, id.clone(), store.clone(), local_rx, hb_rx);
 	// Tests list far more names than 64 KiB of keys hold; the cap has its own tests.
-	mesh.st().max_node_info = usize::MAX;
 	T {
 		mesh,
 		rx,

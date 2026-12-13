@@ -37,8 +37,9 @@ const HANDSHAKE: Duration = Duration::from_secs(20);
 /// The same for a connection from a listener open to the network: nobody known holds it yet.
 const PENDING_HANDSHAKE: Duration = Duration::from_secs(10);
 const INFO_EVERY: Duration = Duration::from_secs(600);
-/// Most bytes (CBOR) of a `NodeInfo` this node takes or sends; a larger one costs every node memory and gossip.
-const MAX_NODE_INFO: usize = 64 * 1024;
+/// Most bytes (CBOR) of a `NodeInfo` this node takes or sends: what one frame carries. An honest node at the
+/// introduction caps (256 names, about 2.7 KB each) needs about 710 KB, so a lower cap would refuse it.
+const MAX_NODE_INFO: usize = sc_proto::FRAME_ROOM;
 /// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
 const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
