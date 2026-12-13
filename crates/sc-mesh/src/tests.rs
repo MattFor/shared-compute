@@ -316,6 +316,84 @@ impl Raw {
 		})
 	}
 
+	/// Noise `XXpsk3` as the responder, dialed by `from` (`initiator = true` on `from`), advertising `features`.
+	async fn accept_with(id: &Arc<Identity>, from: &T, features: &[&str]) -> Self {
+		let (mine, theirs) = memory_pair("raw-accept");
+		from.mesh.attach_dialed(theirs, id.name.clone());
+		let Conn {
+			mut reader,
+			writer: mut w,
+			..
+		} = mine;
+		let params: snow::params::NoiseParams = NOISE_PARAMS.parse().unwrap();
+		let keys = snow::Builder::new(params.clone()).generate_keypair().unwrap();
+		let b = snow::Builder::new(params).prologue(NOISE_PROLOGUE).unwrap();
+		let mut hs = b.local_private_key(&keys.private).unwrap().build_responder().unwrap();
+		let (mut buf, mut out) = (vec![0u8; link::NOISE_MSG], vec![0u8; link::NOISE_MSG]);
+		let mut magic = [0u8; 4];
+		reader.read_exact(&mut magic).await.unwrap();
+		assert_eq!(magic, link::LINK_MAGIC);
+		let msg = link::read_hs(&mut reader).await.unwrap();
+		let n = hs.read_message(&msg, &mut buf).unwrap();
+		let (kem, ss) = pq::link_encaps(&buf[..n]).unwrap();
+		hs.set_psk(3, &ss).unwrap();
+		let h = hs.get_handshake_hash().to_vec();
+		let hello = Hello {
+			proto: PROTO,
+			name: id.name.clone(),
+			key: id.public().as_bytes().to_vec(),
+			nonce: [0; 32],
+			features: features.iter().map(|f| f.to_string()).collect(),
+			software: "test".into(),
+		};
+		let sig = id.sign(&noise_bind_message(&keys.public, &h, &kem));
+		let lh = LinkHello {
+			hello,
+			sig,
+			kem: kem.to_vec(),
+			migration: id.migration(),
+		};
+		let n = hs.write_message(&to_cbor(&lh).unwrap(), &mut out).unwrap();
+		link::write_hs(&mut w, &out[..n]).await.unwrap();
+		let msg = link::read_hs(&mut reader).await.unwrap();
+		let _ = hs.read_message(&msg, &mut buf).unwrap();
+		let noise = Arc::new(hs.into_stateless_transport_mode().unwrap());
+		let mut sent = 0;
+		let wire = link::seal_frame(&noise, &mut sent, &to_cbor(&Frame::Ping(0)).unwrap()).unwrap();
+		w.write_all(&wire).await.unwrap();
+		w.flush().await.unwrap();
+		let (tx, rx) = mpsc::unbounded_channel();
+		let (ftx, frames) = mpsc::unbounded_channel();
+		let n2 = noise.clone();
+		let mut received = 0;
+		tokio::spawn(async move {
+			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
+				match f {
+					Frame::Envelope(e) => {
+						if let Ok(s) = decode(&e) {
+							let _ = tx.send((s, e));
+						}
+					}
+					f => {
+						let _ = ftx.send(f);
+					}
+				}
+			}
+		});
+		let secret = pq::random().unwrap();
+		let mut r = Self {
+			id: id.clone(),
+			w,
+			noise,
+			sent,
+			rx,
+			frames,
+			secret,
+		};
+		r.announce(&[&from.name()]).await;
+		r
+	}
+
 	async fn frame(&mut self, f: &Frame) {
 		let wire = link::seal_frame(&self.noise, &mut self.sent, &to_cbor(f).unwrap()).unwrap();
 		self.w.write_all(&wire).await.unwrap();

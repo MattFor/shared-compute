@@ -1207,3 +1207,76 @@ async fn a_beat_with_excess_or_hidden_links_is_cleaned_and_capped() {
 	assert_eq!(stored.len(), tidy::MAX_NAMES, "beat links must be capped at MAX_NAMES");
 	assert_eq!(stored[0], "a", "hidden, empty and over-long link names must be dropped");
 }
+
+#[tokio::test]
+async fn a_new_node_dialing_an_old_peer_sends_no_beats_or_wants() {
+	let (ia, ir, io) = (ident("a"), ident("r"), ident("o"));
+	let mut a = start(
+		&ia,
+		quick(
+			&ia,
+			vec![peer(&ir, &[Permission::Message]), peer(&io, &[Permission::Message])],
+			1,
+			60,
+		),
+	);
+	// a dials r (initiator = true on a); r advertises empty features (an older node).
+	let mut r = Raw::accept_with(&ir, &a, &[]).await;
+	until("a hears r", || node(&a, "r").is_some()).await;
+	// r sends a signed Heartbeat naming a newer NodeInfo seq so a's want() is exercised against an old peer.
+	let hb = env_at(
+		&ir,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&Heartbeat {
+			seq: 99,
+			links: vec!["a".into()],
+			..Default::default()
+		})
+		.unwrap(),
+		now_ms(),
+		DEFAULT_TTL,
+	);
+	r.send(&hb).await;
+	until("a takes r's heartbeat", || {
+		a.mesh
+			.st()
+			.nodes
+			.get("r")
+			.is_some_and(|n| n.hb.as_ref().is_some_and(|h| h.seq == 99))
+	})
+	.await;
+	let fs = frames(&mut r, 2500).await;
+	assert!(
+		fs.iter().all(|f| matches!(f, Frame::Ping(_) | Frame::Pong(_))),
+		"new node dialing old peer must send no Beat or Want frames: {fs:?}"
+	);
+	let hbs = heard(&mut r, 0).await;
+	let n = hbs
+		.iter()
+		.filter(|s| s.from == "a" && s.kind == kind::HEARTBEAT)
+		.count();
+	assert!(n >= 2, "new node sends signed heartbeats to dialed old peer: {n}");
+
+	// Also verify new dials old() (a -> o) and exchanges chat both ways without beats.
+	let mut o = old(&io, quick(&io, vec![peer(&ia, &[Permission::Message])], 1, 60));
+	link(&a, &o);
+	until("a and o ready", || a.ready("o") && o.ready("a")).await;
+	let to_o = a.mesh.links().0.into_iter().find(|l| l.peer == "o").unwrap();
+	assert!(
+		!to_o.sent.contains_key("beat"),
+		"no beat when new dials old: {:?}",
+		to_o.sent
+	);
+	a.mesh
+		.send(Dest::Node("o".into()), kind::CHAT, b"new dialed old".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut o).await.body, b"new dialed old");
+	o.mesh
+		.send(Dest::Node("a".into()), kind::CHAT, b"old answered new".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut a).await.body, b"old answered new");
+}

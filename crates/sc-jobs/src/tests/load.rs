@@ -695,3 +695,66 @@ async fn a_sandboxed_job_gets_no_device_bypass_in_load_mode() {
 		);
 	}
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_the_head_waiting_job_unblocks_the_next_waiter() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let _clock = fake_clock(&n);
+	// 10 GB total (1024 MB floor), 4000 MB avail -> 2976 MB free; one young 1024 MB job leaves 1952 MB
+	// (< 2500 MB wide, >= 1024 MB narrow2).
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (stop1, stop2) = (n.home.path().join("stop1"), n.home.path().join("stop2"));
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("narrow1 running", || in_state(n.exec.running(), "running") == 1).await;
+	let wide = n.start(RunRequest {
+		queue_s: Some(30),
+		mem_mb: Some(2_500),
+		no_inputs: true,
+		..n.req(&format!(
+			": wide; while [ ! -e '{}' ]; do sleep 0.1; done",
+			stop2.display()
+		))
+	});
+	eventually("wide queued at head", || in_state(n.exec.running(), "queued") == 1).await;
+	assert_eq!(n.exec.slots().room, 0);
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..n.req("echo unblocked")
+	});
+	eventually("narrow2 queued behind wide", || {
+		in_state(n.exec.running(), "queued") == 2
+	})
+	.await;
+	// Cancel wide while narrow1 still runs: Turn::drop removes wide from st.queue and wakes narrow2 at once.
+	let wide_id = n
+		.exec
+		.running()
+		.into_iter()
+		.find(|j| j.command.starts_with(": wide"))
+		.unwrap()
+		.job
+		.parse::<sc_proto::JobId>()
+		.unwrap();
+	assert!(n.exec.cancel(wide_id));
+	let (res, evs) = tokio::time::timeout(Duration::from_secs(3), async {
+		let r = narrow2.0.await.unwrap();
+		let mut evs = Vec::new();
+		let mut rx = narrow2.1;
+		while let Some(e) = rx.recv().await {
+			evs.push(e);
+		}
+		(r, evs)
+	})
+	.await
+	.expect("cancelling the head waiting job must unblock narrow2 at once");
+	res.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "unblocked\n");
+	assert!(n.exec.slots().room > 0);
+	fs::write(&stop1, "").unwrap();
+	narrow1.0.await.unwrap().unwrap();
+	let _ = wide.0.await;
+}

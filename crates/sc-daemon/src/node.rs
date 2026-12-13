@@ -1128,6 +1128,28 @@ mod tests {
 	}
 
 	#[test]
+	fn reload_stale_ignores_jobs_admit_and_flags_other_jobs_fields() {
+		let base = Config::default();
+		let mut admit_only = base.clone();
+		admit_only.jobs.admit = sc_config::Admit::Load;
+		assert!(
+			stale(&admit_only, &base, &base.listen).is_empty(),
+			"changing only jobs.admit must not report [jobs] stale"
+		);
+		assert!(
+			stale(&base, &admit_only, &base.listen).is_empty(),
+			"switching back to slots must not report [jobs] stale"
+		);
+		let mut other_jobs = admit_only;
+		other_jobs.jobs.max_jobs = Some(7);
+		assert_eq!(
+			stale(&other_jobs, &base, &base.listen),
+			vec!["[jobs]"],
+			"changing another [jobs] field must report [jobs] stale"
+		);
+	}
+
+	#[test]
 	fn peer_addresses() {
 		let p = |addrs: Vec<String>, dial: Option<DialSpec>| PeerConfig {
 			dial,
