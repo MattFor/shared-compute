@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "sc-agents"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "jiff",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "sc-caps"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "sc-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "sc-config",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "sc-config"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "sc-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "sc-jobs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "sc-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "sc-mesh"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.10.1",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "sc-notes"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "sc-config",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "sc-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "sc-stash"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "sc-config",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "sc-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "sc-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "sc-tunnel"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "sc-config",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "sc-workspace"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "shared-compute"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64",
