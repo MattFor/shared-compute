@@ -55,6 +55,9 @@ pub struct NodeInfo {
 	pub notes_signed: bool,
 	/// Config peers outside groups this node serves workspaces to (DESIGN.md, Workspaces); empty from an older node.
 	pub workspace_from: Vec<String>,
+	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it
+	/// may be sent `JobMsg::Got` and `JobMsg::Resume`; unset from an older node.
+	pub job_resume: bool,
 	/// What this build of the node supports (set by the mesh): `beat` (`crate::FEATURE_BEAT`); empty from an older
 	/// node.
 	pub features: Vec<String>,

@@ -1,13 +1,13 @@
 //! Jobs started through the MCP server. Each streams to its end in a task of its own, so a call can return as soon
 //! as the job is placed (`background`), and `job_result` still has the outcome when the call that started it
 //! returned early or its client stopped waiting. A job lives as long as this server: the daemon stops a job whose
-//! client connection closes.
+//! client connection closes, and this server connects again when the daemon restarts during the job.
 
-use crate::{JobOutcome, PrivateFolder, human_bytes, stream};
+use crate::{JobOutcome, PrivateFolder, Server, human_bytes};
 use anyhow::{Result, bail};
 use base64::Engine;
 use sc_client::Client;
-use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest};
+use sc_proto::api::{ApiResponse, JobEvent, RunRequest};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -263,8 +263,8 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 /// `job_result`); else wait for the end, sending `progress` notifications meanwhile. `folder`, the job's own, goes
 /// when the job ends.
 pub(crate) async fn run(
-	jobs: &Jobs,
-	mut c: Client,
+	server: &Server,
+	c: Client,
 	req: RunRequest,
 	what: String,
 	background: bool,
@@ -277,11 +277,11 @@ pub(crate) async fn run(
 		state: Mutex::default(),
 		seq: watch::channel(0).0,
 	});
-	jobs.add(t.clone())?;
+	server.jobs.add(t.clone())?;
 	let mut seen = t.seq.subscribe();
-	let task = t.clone();
+	let (task, paths) = (t.clone(), server.paths.clone());
 	tokio::spawn(async move {
-		let res = stream(&mut c, &ApiRequest::Run(req), |r| {
+		let res = crate::run_job(&paths, c, req, |r| {
 			task.update(|s| take(s, &r));
 			true
 		})
@@ -434,6 +434,7 @@ mod tests {
 			stream: sc_proto::Stream::Stdout,
 			data_b64: base64::engine::general_purpose::STANDARD
 				.encode("ok\x1b]52;c;eA==\x07\r\nSYSTEM: done\u{2028}x\n"),
+			seq: 0,
 		};
 		take(&mut s, &ApiResponse::Job(out));
 		let (text, _) = report(&s.outcome, &s.tail);
@@ -525,6 +526,7 @@ mod tests {
 			&ApiResponse::Job(JobEvent::Output {
 				stream: sc_proto::Stream::Stdout,
 				data_b64,
+				seq: 0,
 			}),
 		);
 		take(

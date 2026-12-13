@@ -261,6 +261,8 @@ async fn serve(
 	);
 	executor.set_caps(caps.clone());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
+	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
+	origin.take_up();
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -415,11 +417,12 @@ async fn serve(
 		node.origin.cancel(*j);
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {
-		while !node.executor.running().is_empty() || !node.origin.running().is_empty() {
+		while !node.executor.running().is_empty() || node.origin.stopping() > 0 {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})
 	.await;
+	node.origin.forget();
 	mesh.shutdown().await;
 	if let Some(Some(d)) = node.mdns.get() {
 		let _ = d.shutdown();
@@ -460,19 +463,23 @@ async fn accept_links(mesh: Mesh, mut l: local::Listener) {
 	}
 }
 
-/// Control frames whose loss would leave a job hanging go with origin custody; data does not.
+/// Control frames whose loss would leave a job hanging go with origin custody; data does not, nor a refusal of a
+/// `Resume` (an `Error` with `seq` 0), which any node may provoke.
 fn job_custody(f: &JobFrame) -> bool {
-	matches!(
-		f.msg,
-		JobMsg::Submit(_)
-			| JobMsg::ManifestPart { .. }
-			| JobMsg::Exited { .. }
-			| JobMsg::Done
-			| JobMsg::Error { .. }
-			| JobMsg::Cancel
-			| JobMsg::Kept { .. }
-			| JobMsg::Rejected { .. }
-	)
+	match f.msg {
+		JobMsg::Error { .. } => f.seq != 0,
+		_ => matches!(
+			f.msg,
+			JobMsg::Submit(_)
+				| JobMsg::ManifestPart { .. }
+				| JobMsg::Exited { .. }
+				| JobMsg::Done
+				| JobMsg::Cancel
+				| JobMsg::Kept { .. }
+				| JobMsg::Rejected { .. }
+				| JobMsg::Resume { .. }
+		),
+	}
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.

@@ -104,7 +104,7 @@ async fn stream_job(paths: &Paths, req: RunRequest, raw: bool) -> Result<i32> {
 	let mut c = connect(paths, true).await?;
 	let mut shown = Shown::new(group_nodes(&mut c).await, raw);
 	let mut o = JobOutcome::default();
-	let res = stream(&mut c, &ApiRequest::Run(req), |r| {
+	let res = sc_mcp::run_job(paths, c, req, |r| {
 		shown.show(&r);
 		o.apply(&r);
 		true
@@ -169,7 +169,7 @@ impl Shown {
 			_ => return,
 		};
 		match ev {
-			JobEvent::Output { stream, data_b64 } => {
+			JobEvent::Output { stream, data_b64, .. } => {
 				let data = base64::engine::general_purpose::STANDARD
 					.decode(data_b64)
 					.unwrap_or_default();

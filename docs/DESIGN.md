@@ -433,6 +433,7 @@ NodeInfo {
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
   notes_signed: bool,                  // this node signs every note and removal it writes (see Notes)
   workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
+  job_resume: bool,                    // keeps and resends job frames for an origin that restarts (Jobs, Restarts)
   features: Vec<String>,               // "beat": it takes link beats (see Routing); set by the mesh
   sessions: Vec<SessionInfo>,
   prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
@@ -475,6 +476,8 @@ JobMsg =
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
   Done | Cancel | Error { reason }
+  Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
+  Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
 JobSpec {
   argv: Vec<String>,              // run directly; or
   shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
@@ -489,6 +492,7 @@ JobSpec {
   no_inputs: bool, keep_remote: bool, queue_s: Option<u64>,
   ts_ms: u64,                     // when the origin made it (freshness)
   sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
+  resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
 }
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
@@ -708,6 +712,77 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
   (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
   the link can reach the bound too, after 64 MiB of backlog.
+- **Restarts**: a job survives a restart of the daemon that asked for it (an update, a crash and auto-start) when
+  its executor says `NodeInfo.job_resume`. The origin then sets `JobSpec.resume`, and both sides keep what a new
+  daemon needs to take the job up again:
+  - **Record**: before the `Submit` the origin writes `<state>/running/<job>.cbor` (mode 600, by rename): the
+    executor, root, cwd, workspace key, `outputs`, `return_changed`, `no_inputs`, `keep_remote`, the command as
+    `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
+    the job" still hold). The command is the label, or the first 80 characters of `shell` or `argv`, as
+    `jobs.jsonl` keeps it, so a job taken up is listed and recorded as before. Never the whole `argv` or `shell`,
+    nor `env` or output. `<job>.got` beside it holds the last `seq` the origin acknowledged. A stop (`--stop`,
+    `Shutdown` or a signal) deletes both. So does the end of the job, once its client has the end or is gone
+    (during a `Restart` an end no client got stays for the next daemon). So does a `Rejected` or `Error` from the
+    executor, during a `Restart` too (it no longer holds the job; one placed on the next node, or here, is then one
+    a restart cancels). Only `Restart`, a crash or a kill leave them.
+  - **Order**: the executor numbers its frames of a job in `JobFrame.seq` from 1. The origin takes them only in that
+    order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
+    once until it takes more. A frame with `seq` 0 (a refusal) always passes.
+  - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
+    frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
+    origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
+    processes are dead: the end of the hold (and any other end of the job) first stops every replay, waits out a
+    read in progress, and keeps nothing more. The origin sends `Got { seq }` at most once a second or every 4 MiB of
+    output, after it wrote `<job>.got`: up to the last `Output` its client has read (the last frame it took while
+    every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
+    the end. So a new daemon always gets the exit and the whole of the results again. The `Got` that covers `Done`
+    goes only once the client has the end and a kept item is recorded, after the record is deleted: a daemon that
+    goes before that leaves the record, the executor still holds the job, and the next daemon hands the end over
+    again. Once the job has all its inputs, the executor sends a `Need` again as asking for nothing, so a new daemon
+    sends no input twice (the files may have changed since, the job's own results among them).
+  - **The end**: the executor keeps a job that ended, with its slot, workspace lock and scratch folder, until `Got`
+    covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
+    `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
+    cancelled, rejected, failed or killed as an orphan is not kept.
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
+    that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
+    without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
+    with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
+    `jobs` right, then sends every frame after `after` again, in order and with its `seq`, before any new frame. The
+    new daemon handles them as the old one did: it answers a `Need`, takes the exit code and writes the results
+    again; a file that already has the returned hash or link target counts as brought back.
+  - **Clients**: a client takes the job up with `Attach { job }` within `jobs.orphan_grace_s` of the start; else the
+    daemon cancels the job, as when a client goes. `Attach` answers a `Note` at once, so a quiet job's client knows
+    the daemon is back. One client takes a job up: a second `Attach` gets an `Error` at once and changes nothing. `run` and the MCP server do it by themselves: when the daemon goes during a job and leaves
+    its record (a restart or a crash; a stop deletes it), they connect again (starting a daemon where they may) for
+    up to `jobs.orphan_grace_s`, then fail with `the daemon did not come back within N s`. The wait is one per
+    outage: it ends at the first answer to `Attach`. An `Error` answer is final. Without a record a client fails at
+    once, as before. `Output` events carry their `seq`, so a client drops what it printed already; another event (a
+    stage, the exit, a file brought back) may show twice.
+  - **Not taken up**: a job still placing (no record yet); a job whose executor takes the parts of its manifest, or
+    has some of its inputs already (it ends the job at once: the origin restarted while it sent the job's manifest
+    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again, unless
+    `after` covers that `Need`); a job
+    run on the origin itself and every job a node runs for others (they end with their daemon); a job on an
+    executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
+    started may have only its placeholder).
+  - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
+    plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
+    more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
+    at most about 130,000 to 160,000 small files (each counts about 416 bytes plus twice its path: its entry in
+    `Artefacts` and its one chunk), or about 240,000 chunks of 256 KiB (60 GiB). A cancel, the orphan kill, the cap and
+    a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
+    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
+    origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
+    a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each. A replay
+    stops while the link to the origin is down. Over a job's life its replays send at most 4 GiB plus twice the
+    bytes of the frames the origin acknowledged with `Got`, each frame as it goes out (a result chunk with its data);
+    the frame past that ends the job with an `Error`. An honest origin acknowledges what a replay brings, so a link
+    that drops often does not end a long job. Results are acknowledged only at the end: the 4 GiB holds the results
+    of a job at the default `max_download_mb` twice. A `Resume` for a job it does not hold for that origin gets
+    `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
+  - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
+    nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
 ### Sandbox
 
@@ -1404,9 +1479,9 @@ would need `unsafe` Win32 calls, so the default one stays, which lets another lo
 pipe for reading only: such a client can send no challenge and gets nothing. Newline-delimited
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
 
-- `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
-  (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result.
-  `Run` may send a `Note` while it waits for a workspace pass;
+- `Run`, `Attach`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their
+  result (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no
+  result. `Run` may send a `Note` while it waits for a workspace pass;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
 - `AttachLink` answers `Ok`, then the socket is a raw mesh link.
 
@@ -1442,6 +1517,8 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
+  Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
+                                             // streams them; Error when no job waits for a client here
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
@@ -1466,6 +1543,8 @@ ApiRequest =
   WorkspaceUnmirror { cwd, node }            // remove a mirror (CLI only): Ok
   Mirrors                                    // Mirrors { mirrors }, each with its last pass
   Shutdown
+  Restart                                    // stop, keeping the jobs a new daemon can take up: JobList { jobs },
+                                             // the jobs the stop cancels (`daemon --restart`)
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
@@ -1484,7 +1563,7 @@ StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_o
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
-         | Output { stream, data_b64 } | Exited { code, signal, ms } | Artefact { path, size }
+         | Output { stream, data_b64, seq } | Exited { code, signal, ms } | Artefact { path, size }
          | Skipped { path, reason } | Kept { entry } | Failed { reason }
 InboxItem { id, from_node, from_session, text, ts_ms, reply_to, read, attachments }
 ```
@@ -1500,7 +1579,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
-  `workspace/` (the base of each project and peer).
+  `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
+  Restarts).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -1528,9 +1608,13 @@ loses its results, since nothing is left to take them; its executor ends it on `
 stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
 old daemon releases the lock; `--stop` says when a new one answers already.
 
-`daemon --restart` is the form for an update: it stops the daemon exactly as `--stop` does (it names the jobs the
-stop cancels and waits for the same idle connection), then starts a new one as `--detach` does, or leaves the one a
-client started meanwhile.
+`daemon --restart` is the form for an update: it sends `Restart`, which stops the daemon like `Shutdown` but keeps
+the jobs this node asked for that a new daemon can take up (Jobs, Restarts). It names the jobs it cancels (run on
+this node, run here for others, or on an executor without `job_resume`), waits for the same idle connection as
+`--stop`, then starts a new daemon as `--detach` does, or leaves the one a client started meanwhile. Their clients
+wait and go on. A daemon that dies (a crash, a kill) keeps the same jobs: the next start, by hand or by a client,
+takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does. A daemon one
+version older does not know `Restart`: `--restart` then stops it as `--stop` does, naming the jobs it cancels.
 
 `daemon --reload` sends `Reload` to the running daemon without stopping jobs, and starts none when none is running.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
@@ -2156,3 +2240,9 @@ shared-compute doctor                              config, keys, links, probes, 
   a delete into the bin, an edit during a pass, a kill during a transfer and its resume, a mirror that carries an
   edit within one interval, the refusals (no right, `sandbox`, a group peer, another project at the same path, a
   hidden folder) and the hook line.
+- Restarts: in sc-jobs, a new origin takes a job up in the middle of its output and in the middle of its results
+  (output once and in order, the exit code, every file back), an origin that never comes back, a `Resume` from
+  another node, and an executor or origin without the feature; end to end, a `run` client goes on through a killed
+  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. A debug build
+  with `SHARED_COMPUTE_TEST_NO_RESUME` set says no `job_resume`: there it stands in for an executor one version
+  older, whose job a restart cancels.

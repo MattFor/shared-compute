@@ -319,6 +319,14 @@ pub enum ApiRequest {
 	Mirrors,
 	/// Stop the daemon.
 	Shutdown,
+	/// Stop the daemon but keep the jobs this node asked for that a new daemon can take up; answers `JobList` with
+	/// the jobs the stop cancels.
+	Restart,
+	/// The events of a job a new daemon took up, streamed as `Run` streams them.
+	Attach {
+		/// Job.
+		job: JobId,
+	},
 }
 
 /// An answer from the local daemon.
@@ -891,6 +899,9 @@ pub enum JobEvent {
 		stream: Stream,
 		/// Bytes, base64.
 		data_b64: String,
+		/// The executor's `JobFrame.seq`, so a client that connects again drops what it printed already (0: none).
+		#[serde(default)]
+		seq: u32,
 	},
 	/// Ended.
 	Exited {

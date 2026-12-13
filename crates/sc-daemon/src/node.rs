@@ -751,6 +751,24 @@ impl Node {
 			}
 			return;
 		}
+		// Taking a job up again needs the right to run it still; the answer is the one for a job not held.
+		if matches!(f.msg, JobMsg::Resume { .. }) && !may_run {
+			info!(from = %from, "refused to take a job up: no jobs permission");
+			let msg = JobMsg::Error {
+				reason: sc_jobs::not_held(f.job),
+			};
+			self.send_bg(
+				from,
+				kind::JOB,
+				&JobFrame {
+					job: f.job,
+					seq: 0,
+					msg,
+				},
+				false,
+			);
+			return;
+		}
 		// Each side ignores jobs it does not know.
 		self.executor.deliver(from, f.clone());
 		self.origin.deliver(from, f);
@@ -1045,6 +1063,8 @@ pub(crate) fn info_of(
 		notes_from: sc_notes::notes_from(cfg),
 		notes_signed: true,
 		workspace_from: sc_workspace::workspace_from(cfg),
+		// A debug build stands in for an executor one version older in the end-to-end tests.
+		job_resume: !(cfg!(debug_assertions) && std::env::var_os("SHARED_COMPUTE_TEST_NO_RESUME").is_some()),
 		sessions,
 		..Default::default()
 	}

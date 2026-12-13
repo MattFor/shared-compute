@@ -744,9 +744,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon { restart: true, .. } => {
-			stop_daemon(&paths).await?;
-			// Returns at once when a client already started a new one.
-			sc_daemon::run(paths, true).await?
+			// A client may have started the new daemon already: then a second would only rotate its log and exit.
+			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {
+				sc_daemon::run(paths, true).await?
+			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
@@ -1017,11 +1018,32 @@ fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
 
 /// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it closes its API.
 async fn stop_daemon(paths: &Paths) -> Result<()> {
-	let _ = stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await?;
+	let _ = stop_daemon_with_wait(paths, std::time::Duration::from_secs(10), false).await?;
 	Ok(())
 }
 
-async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<bool> {
+/// Each job a stop cancels, one line each on stderr.
+fn say_cancelled(jobs: &[sc_proto::api::JobSummary], doing: &str) {
+	for j in jobs
+		.iter()
+		.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
+	{
+		let on = if j.executor.is_empty() {
+			"not placed yet"
+		} else {
+			&j.executor
+		};
+		let id: String = j.job.chars().take(8).collect();
+		eprintln!(
+			"shared-compute: {doing} cancels job {id} from {} ({on}): {}",
+			j.origin, j.command
+		);
+	}
+}
+
+/// `--stop`, or with `restart` the stop that leaves the jobs a new daemon can take up (a daemon too old for that is
+/// stopped as `--stop` does).
+async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart: bool) -> Result<bool> {
 	let deadline = tokio::time::Instant::now() + wait;
 	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
 		Ok(Ok(c)) => c,
@@ -1035,26 +1057,8 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Resu
 			paths.log().display()
 		),
 	};
-	// Stopping cancels every job still running from or on this node: say so before it happens.
-	let response =
-		stop_before_deadline(deadline, c.request(&ApiRequest::Jobs), "the jobs request", wait, paths).await?;
-	if let ApiResponse::JobList { jobs } = response {
-		for j in jobs
-			.iter()
-			.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
-		{
-			let on = if j.executor.is_empty() {
-				"not placed yet"
-			} else {
-				&j.executor
-			};
-			let id: String = j.job.chars().take(8).collect();
-			eprintln!(
-				"shared-compute: stopping cancels job {id} from {} ({on}): {}",
-				j.origin, j.command
-			);
-		}
-	}
+	// Asked first: the stop cancels these, a restart some of them.
+	let listed = stop_before_deadline(deadline, c.request(&ApiRequest::Jobs), "the jobs request", wait, paths).await?;
 	// This daemon closes an idle connection only as it stops. A new daemon answers new connections at once: an
 	// agent hook, an MCP server or a peer's `link` starts one when it needs it.
 	let mut idle = stop_before_deadline(
@@ -1065,14 +1069,40 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Resu
 		paths,
 	)
 	.await?;
-	stop_before_deadline(
-		deadline,
-		c.request(&ApiRequest::Shutdown),
-		"the shutdown request",
-		wait,
-		paths,
-	)
-	.await?;
+	let mut stop = true;
+	if restart {
+		match stop_before_deadline(
+			deadline,
+			c.request(&ApiRequest::Restart),
+			"the restart request",
+			wait,
+			paths,
+		)
+		.await?
+		{
+			ApiResponse::JobList { jobs } => {
+				say_cancelled(&jobs, "restarting");
+				stop = false;
+			}
+			_ => eprintln!(
+				"shared-compute: this daemon is too old to keep its jobs across a restart: stopping it as --stop does"
+			),
+		}
+	}
+	if stop {
+		// Stopping cancels every job still running from or on this node: say so before it happens.
+		if let ApiResponse::JobList { jobs } = listed {
+			say_cancelled(&jobs, "stopping");
+		}
+		stop_before_deadline(
+			deadline,
+			c.request(&ApiRequest::Shutdown),
+			"the shutdown request",
+			wait,
+			paths,
+		)
+		.await?;
+	}
 	let mut byte = [0u8; 1];
 	let read = tokio::io::AsyncReadExt::read(&mut idle, &mut byte);
 	if tokio::time::timeout_at(deadline, read).await.is_err() {
@@ -1164,6 +1194,51 @@ mod tests {
 
 	#[cfg(unix)]
 	#[tokio::test]
+	async fn restart_stops_a_daemon_too_old_for_restart_as_stop_does() {
+		use std::io::{BufRead, Write};
+		let home = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(home.path());
+		paths.ensure().unwrap();
+		let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+		// An older daemon: it cannot read `Restart`, and closes the idle connection once it is told to shut down.
+		let server = std::thread::spawn(move || {
+			let (first, _) = listener.accept().unwrap();
+			let mut idle = None;
+			let mut asked = Vec::new();
+			let mut w = first.try_clone().unwrap();
+			for line in std::io::BufReader::new(first).lines() {
+				let line = line.unwrap();
+				let answer = match serde_json::from_str::<ApiRequest>(&line) {
+					Ok(ApiRequest::Jobs) => r#"{"type":"job_list","jobs":[]}"#,
+					Ok(ApiRequest::Shutdown) => r#"{"type":"ok"}"#,
+					_ => r#"{"type":"error","message":"bad request: unknown variant"}"#,
+				};
+				asked.push(line);
+				writeln!(w, "{answer}").unwrap();
+				// The client opens its idle connection once it has the job list.
+				if idle.is_none() {
+					idle = Some(listener.accept().unwrap());
+				}
+				if answer.contains("ok") {
+					break;
+				}
+			}
+			drop(idle);
+			asked
+		});
+		stop_daemon_with_wait(&paths, std::time::Duration::from_secs(5), true)
+			.await
+			.unwrap();
+		let asked = server.join().unwrap();
+		assert_eq!(asked.len(), 3, "{asked:?}");
+		assert!(
+			asked[0].contains("jobs") && asked[1].contains("restart") && asked[2].contains("shutdown"),
+			"{asked:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
 	async fn daemon_stop_reports_a_socket_that_never_answers() {
 		let home = tempfile::tempdir().unwrap();
 		let paths = Paths::from_home(home.path());
@@ -1177,7 +1252,7 @@ mod tests {
 
 		let result = tokio::time::timeout(
 			std::time::Duration::from_secs(1),
-			stop_daemon_with_wait(&paths, std::time::Duration::from_millis(100)),
+			stop_daemon_with_wait(&paths, std::time::Duration::from_millis(100), false),
 		)
 		.await;
 		tx.send(()).unwrap();
@@ -1227,7 +1302,7 @@ mod tests {
 
 		let answering = tokio::time::timeout(
 			std::time::Duration::from_secs(3),
-			stop_daemon_with_wait(&paths, std::time::Duration::from_secs(2)),
+			stop_daemon_with_wait(&paths, std::time::Duration::from_secs(2), false),
 		)
 		.await
 		.expect("stop finishes inside its bound")

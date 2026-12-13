@@ -149,6 +149,7 @@ fn output(stream: Stream, s: &str) -> ApiResponse {
 	ApiResponse::Job(JobEvent::Output {
 		stream,
 		data_b64: base64::engine::general_purpose::STANDARD.encode(s),
+		seq: 0,
 	})
 }
 
@@ -513,6 +514,131 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	assert!(pull.no_inputs && Path::new(&pull.cwd).ends_with("got") && pull.root == pull.cwd);
 	agent_job_asks_for_nothing(&runs[6], f.path());
 	assert_eq!(runs.len(), 7, "refused commands send nothing");
+}
+
+/// `run` against a daemon that streams job 5's first two lines, then goes away. With `record` it left the job's
+/// record, as a restart or a crash does; with `back` a new daemon answers `Attach`: line two again, line three and
+/// exit code 3. Returns the client's output and every request the daemons got.
+fn daemon_goes(config: &str, record: bool, back: bool) -> (Output, Vec<ApiRequest>) {
+	let home = home(config);
+	let job = sc_proto::JobId([5; 16]);
+	if record {
+		std::fs::create_dir_all(home.path().join("state/running")).unwrap();
+		std::fs::write(home.path().join(format!("state/running/{job}.cbor")), b"").unwrap();
+	}
+	let sock = home.path().join("state/daemon.sock");
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let log = seen.clone();
+	let (ready, bound) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		rt.block_on(async move {
+			let line = |seq: u32, s: &str| {
+				ApiResponse::Job(JobEvent::Output {
+					stream: Stream::Stdout,
+					data_b64: base64::engine::general_purpose::STANDARD.encode(s),
+					seq,
+				})
+			};
+			let mut l = sc_transport::local::Listener::bind(&sock).unwrap();
+			ready.send(()).unwrap();
+			while let Ok(s) = l.accept().await {
+				let (r, mut w) = sc_transport::local::split(s);
+				let mut lines = BufReader::new(r).lines();
+				let mut gone = false;
+				while let Ok(Some(text)) = lines.next_line().await {
+					let req: ApiRequest = serde_json::from_str(&text).unwrap();
+					let answers = match &req {
+						ApiRequest::Nodes => vec![ApiResponse::Nodes { nodes: vec![] }],
+						ApiRequest::Run(_) => {
+							gone = true;
+							let placed = JobEvent::Placed {
+								job,
+								node: "beta".into(),
+								score: 1.0,
+								runner: None,
+							};
+							vec![ApiResponse::Job(placed), line(1, "one\n"), line(2, "two\n")]
+						}
+						ApiRequest::Attach { job: j } if *j == job => vec![
+							ApiResponse::Note {
+								message: "job taken up again".into(),
+							},
+							line(2, "two\n"),
+							line(3, "three\n"),
+							ApiResponse::Job(JobEvent::Exited {
+								code: Some(3),
+								signal: None,
+								ms: 5,
+							}),
+							ApiResponse::End,
+						],
+						_ => vec![ApiResponse::Error {
+							message: "unexpected".into(),
+						}],
+					};
+					log.lock().unwrap().push(req);
+					for a in answers {
+						let mut out = serde_json::to_vec(&a).unwrap();
+						out.push(b'\n');
+						w.write_all(&out).await.unwrap();
+					}
+					if gone {
+						break;
+					}
+				}
+				if gone && !back {
+					drop(l);
+					let _ = std::fs::remove_file(&sock);
+					return;
+				}
+			}
+		});
+	});
+	bound.recv().unwrap();
+	let proj = home.path().join("proj");
+	std::fs::create_dir(&proj).unwrap();
+	let o = sc_in(home.path(), &proj, &["run", "--", "echo", "hi"], "", &[]);
+	let seen = seen.lock().unwrap().clone();
+	(o, seen)
+}
+
+#[test]
+fn run_goes_on_through_a_daemon_restart_and_waits_a_bounded_time() {
+	let attached = |seen: &[ApiRequest]| seen.iter().any(|r| matches!(r, ApiRequest::Attach { .. }));
+	let (o, seen) = daemon_goes("", true, true);
+	let err = text(&o.stderr);
+	assert_eq!(text(&o.stdout), "one\ntwo\nthree\n", "line two shows once: {err}");
+	assert_eq!(o.status.code(), Some(3), "{err}");
+	assert!(
+		err.contains("waiting up to 60 s") && err.contains("taken up again"),
+		"{err}"
+	);
+	assert!(attached(&seen), "{seen:?}");
+
+	// No record (a stop, a job run here, an executor without job_resume): the job ends as before, at once.
+	let (o, seen) = daemon_goes("", false, true);
+	let err = text(&o.stderr);
+	assert_eq!(text(&o.stdout), "one\ntwo\n");
+	assert_eq!(o.status.code(), Some(125), "{err}");
+	assert!(
+		err.contains("closed the connection") && !err.contains("waiting"),
+		"{err}"
+	);
+	assert!(!attached(&seen), "{seen:?}");
+
+	let started = std::time::Instant::now();
+	let (o, _) = daemon_goes("[jobs]\norphan_grace_s = 1\n", true, false);
+	let err = text(&o.stderr);
+	assert_eq!(o.status.code(), Some(125), "{err}");
+	assert!(
+		err.contains("waiting up to 1 s") && err.contains("did not come back within 1 s"),
+		"{err}"
+	);
+	assert!(started.elapsed() < std::time::Duration::from_secs(20), "bounded");
 }
 
 /// An agent job (`agent`, MCP `run_agent`) brings nothing back, and its folder is a fresh private one under the
