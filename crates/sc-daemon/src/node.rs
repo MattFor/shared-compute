@@ -226,6 +226,10 @@ impl Node {
 		let hints = self.path_hints();
 		let mut nodes = self.mesh.nodes();
 		for n in nodes.iter_mut().filter(|n| n.info.name != self.me) {
+			let intro = n.introduced_by.is_some();
+			let (jobs, store) = (n.send.iter().any(|s| s == "jobs"), n.send.iter().any(|s| s == "store"));
+			resolve_star(&mut n.info.accepts_jobs_from, &self.me, intro && jobs);
+			resolve_star(&mut n.info.stash_from, &self.me, intro && store);
 			if let Some(h) = hints.get(&n.info.name) {
 				let p = n.path.get_or_insert_with(PathInfo::default);
 				(p.kind, p.via, p.metered) = (h.kind.clone(), h.via.clone(), h.metered);
@@ -407,6 +411,8 @@ impl Node {
 		};
 		hb.presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
 		let metered = hb.net.metered;
+		// The sample took time: publish the slots of now, so a slow beat never undoes a newer one.
+		hb.slots = self.executor.slots();
 		self.heartbeat.send_replace(hb);
 		metered
 	}
@@ -427,6 +433,8 @@ impl Node {
 	/// notices use).
 	pub async fn meter_loop(self: Arc<Self>) {
 		let mut meter = sc_caps::Meter::new();
+		// Heartbeats this loop may still send at once, refilled one per `gossip_s`: see below.
+		let mut kicks = (2.0_f64, Instant::now());
 		loop {
 			let Ok((m, back)) = tokio::task::spawn_blocking(move || {
 				let r = meter.read();
@@ -447,6 +455,16 @@ impl Node {
 				mem_avail_mb: m.mem_avail_mb,
 				in_use,
 			});
+			// A load-mode node that fills up or gets room again tells its links at once (the mesh beats new slots),
+			// not at the next heartbeat; with the bucket, beats at most double whatever the readings do.
+			let full = |s: &Slots| s.auto && (s.room == 0 || s.busy >= s.max);
+			let g = self.cfg().mesh.gossip_s.max(1) as f64;
+			kicks = ((kicks.0 + kicks.1.elapsed().as_secs_f64() / g).min(2.0), Instant::now());
+			let (cur, prev) = (self.executor.slots(), self.heartbeat.borrow().slots.clone());
+			if (full(&cur) != full(&prev) || cur.auto != prev.auto) && kicks.0 >= 1.0 {
+				kicks.0 -= 1.0;
+				self.beat().await;
+			}
 			tokio::time::sleep(METER_EVERY).await;
 		}
 	}
@@ -896,7 +914,7 @@ impl Node {
 	}
 
 	/// Re-read the config: the mesh (peers, policy), probes, presence and what `NodeInfo` advertises follow it.
-	/// Jobs, stash and tunnels keep the config they started with until the daemon restarts.
+	/// Jobs (but `jobs.admit`), stash and tunnels keep the config they started with until the daemon restarts.
 	pub fn reload(&self) -> Result<()> {
 		let cfg = Config::load(&self.paths)?;
 		if cfg.name != self.me {
@@ -906,28 +924,9 @@ impl Node {
 				cfg.name
 			)
 		}
-		let e = &self.engines;
-		let stale: Vec<&str> = [
-			("[jobs]", cfg.jobs != e.jobs),
-			("[stash]", cfg.stash != e.stash),
-			("[tunnel]", cfg.tunnel != e.tunnel),
-			("[files]", cfg.files != e.files),
-			(
-				"[limits] notify_commands",
-				cfg.limits.notify_commands != e.limits.notify_commands,
-			),
-			(
-				"[limits] files_mb_per_node",
-				cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
-			),
-			("[env]", cfg.env != e.env),
-			("[listen]", !same_listen(&cfg.listen, &lock(&self.listen_cfg))),
-			("[discovery]", cfg.discovery != e.discovery),
-			("[[capability]]", cfg.capabilities != e.capabilities),
-		]
-		.into_iter()
-		.filter_map(|(name, changed)| changed.then_some(name))
-		.collect();
+		// `jobs.admit` switches here; the rest of `[jobs]` is the executor's startup config.
+		self.executor.set_admit(cfg.jobs.admit);
+		let stale = stale(&cfg, &self.engines, &lock(&self.listen_cfg));
 		if !stale.is_empty() {
 			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
 		}
@@ -942,6 +941,37 @@ impl Node {
 	}
 }
 
+/// The parts of `cfg` that differ from what jobs, stash, tunnels and listeners started with (`e`, `listen`): a
+/// reload cannot apply them. `sc_config::settable` marks its keys from these.
+fn stale(cfg: &Config, e: &Config, listen: &sc_config::ListenConfig) -> Vec<&'static str> {
+	// `jobs.admit` switches on a reload.
+	let jobs = sc_config::JobsConfig {
+		admit: e.jobs.admit,
+		..cfg.jobs.clone()
+	};
+	[
+		("[jobs]", jobs != e.jobs),
+		("[stash]", cfg.stash != e.stash),
+		("[tunnel]", cfg.tunnel != e.tunnel),
+		("[files]", cfg.files != e.files),
+		(
+			"[limits] notify_commands",
+			cfg.limits.notify_commands != e.limits.notify_commands,
+		),
+		(
+			"[limits] files_mb_per_node",
+			cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
+		),
+		("[env]", cfg.env != e.env),
+		("[listen]", !same_listen(&cfg.listen, listen)),
+		("[discovery]", cfg.discovery != e.discovery),
+		("[[capability]]", cfg.capabilities != e.capabilities),
+	]
+	.into_iter()
+	.filter_map(|(name, changed)| changed.then_some(name))
+	.collect()
+}
+
 /// Whether `[listen]` in a re-read config is what the listeners run with: the same limits and the same addresses, in
 /// any order.
 fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig) -> bool {
@@ -954,6 +984,17 @@ fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig)
 	cfg.handshakes_per_minute == running.handshakes_per_minute
 		&& cfg.max_pending == running.max_pending
 		&& set(cfg) == set(running)
+}
+
+/// A node's `*` ("every introduced node it allows") means this node only when it knows that node through an
+/// introduction and may send it the work; then it becomes this node's name, else it goes.
+fn resolve_star(list: &mut Vec<String>, me: &str, applies: bool) {
+	let had = list.iter().any(|n| n == "*");
+	// Every `*`: the list is the other node's claim and may repeat it.
+	list.retain(|n| n != "*");
+	if had && applies && !list.iter().any(|n| n == me) {
+		list.push(me.into());
+	}
 }
 
 /// A `NodeInfo` from the config (`engines`: what jobs and stash started with) and what the node knows now.
@@ -1089,6 +1130,46 @@ mod tests {
 		assert!(!same_listen(&l(&["127.0.0.1:7810", "0.0.0.0:7811"], 8), &running));
 	}
 
+	/// `config set` says a key needs a restart exactly when a reload would call it stale.
+	#[test]
+	fn a_setting_needs_a_restart_exactly_when_the_reload_calls_it_stale() {
+		use sc_config::settable::{KEYS, current};
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		sc_config::init(&p, Some("alpha")).unwrap();
+		let base = Config::load(&p).unwrap();
+		for k in KEYS {
+			Config::set_key(&p, k, Some(&k.other(current(&base, k.name).as_ref()))).unwrap();
+			let changed = Config::load(&p).unwrap();
+			assert_ne!(changed, base, "{}", k.name);
+			let stale = stale(&changed, &base, &base.listen);
+			assert_eq!(!stale.is_empty(), k.restart, "{}: {stale:?}", k.name);
+			Config::set_key(&p, k, None).unwrap();
+		}
+	}
+
+	#[test]
+	fn reload_stale_ignores_jobs_admit_and_flags_other_jobs_fields() {
+		let base = Config::default();
+		let mut admit_only = base.clone();
+		admit_only.jobs.admit = sc_config::Admit::Load;
+		assert!(
+			stale(&admit_only, &base, &base.listen).is_empty(),
+			"changing only jobs.admit must not report [jobs] stale"
+		);
+		assert!(
+			stale(&base, &admit_only, &base.listen).is_empty(),
+			"switching back to slots must not report [jobs] stale"
+		);
+		let mut other_jobs = admit_only;
+		other_jobs.jobs.max_jobs = Some(7);
+		assert_eq!(
+			stale(&other_jobs, &base, &base.listen),
+			vec!["[jobs]"],
+			"changing another [jobs] field must report [jobs] stale"
+		);
+	}
+
 	#[test]
 	fn peer_addresses() {
 		let p = |addrs: Vec<String>, dial: Option<DialSpec>| PeerConfig {
@@ -1153,6 +1234,29 @@ mod tests {
 			..Default::default()
 		}];
 		assert_eq!(star(&cfg), (true, false), "store is not in the group's allow");
+	}
+
+	#[test]
+	fn a_star_shows_only_what_this_node_may_do() {
+		let star = |applies| {
+			let mut l = vec!["x".to_string(), "*".to_string()];
+			resolve_star(&mut l, "me", applies);
+			l
+		};
+		assert_eq!(
+			star(true),
+			["x", "me"],
+			"introduced and may send: this node is accepted"
+		);
+		assert_eq!(star(false), ["x"], "a config peer is named or not, never covered by *");
+		let mut named = vec!["me".to_string(), "*".to_string()];
+		resolve_star(&mut named, "me", true);
+		assert_eq!(named, ["me"]);
+		for applies in [true, false] {
+			let mut twice = vec!["*".to_string(), "*".to_string()];
+			resolve_star(&mut twice, "me", applies);
+			assert_eq!(twice.concat(), if applies { "me" } else { "" }, "no * stays");
+		}
 	}
 
 	#[test]

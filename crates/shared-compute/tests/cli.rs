@@ -635,6 +635,112 @@ fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
 	}
 }
 
+/// `fetch` without `--on` leaves this machine out while another can take the download, and says so when none can.
+#[test]
+fn fetch_runs_here_only_when_no_other_machine_can() {
+	let cand = |node: &str, eligible| sc_proto::api::Candidate {
+		node: node.into(),
+		eligible,
+		..Default::default()
+	};
+	for (others, elsewhere) in [(true, true), (false, false)] {
+		let f = fake("", move |req| match req {
+			ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement {
+				candidates: vec![cand("alpha", false), cand("beta", others)],
+			}],
+			_ => vec![ApiResponse::Error {
+				message: "stop here".into(),
+			}],
+		});
+		let o = sc(f.path(), &["fetch", "https://example.com/big.iso"], "", &[]);
+		let runs: Vec<_> = f
+			.seen()
+			.into_iter()
+			.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
+			.collect();
+		assert_eq!(runs.len(), 2, "{}", text(&o.stderr));
+		assert!(runs[0].dry_run && runs[0].elsewhere && !runs[1].dry_run);
+		assert_eq!(runs[1].elsewhere, elsewhere);
+		let said = text(&o.stderr).contains("no other machine can take this download: it runs here, on alpha");
+		assert_eq!(said, !elsewhere, "{}", text(&o.stderr));
+	}
+}
+
+/// `run`, `fetch`, `push` and `pull` refuse what the MCP fence refuses unless `--hidden`, which needs a terminal.
+#[test]
+fn hidden_folders_need_hidden_and_a_terminal() {
+	let f = fake("", |_| {
+		vec![ApiResponse::Error {
+			message: "stop here".into(),
+		}]
+	});
+	let home = f.path();
+	let ssh = home.join(".ssh");
+	std::fs::create_dir_all(&ssh).unwrap();
+	std::fs::write(ssh.join("id"), "key").unwrap();
+	let key = ssh.join("id").to_string_lossy().into_owned();
+	let cases: [(&Path, Vec<&str>); 4] = [
+		(home, vec!["push", "beta", &key]),
+		(
+			home,
+			vec!["fetch", "https://example.com/x", "-o", ".bashrc", "--on", "beta"],
+		),
+		(home, vec!["pull", "beta", "/srv/x", ".ssh"]),
+		(&ssh, vec!["run", "--on", "beta", "--", "ls"]),
+	];
+	for (dir, args) in cases {
+		let o = sc_in(home, dir, &args, "", &[]);
+		assert!(
+			text(&o.stderr).contains("add --hidden"),
+			"{args:?}: {}",
+			text(&o.stderr)
+		);
+		let mut with = args.clone();
+		with.insert(1, "--hidden");
+		let o = sc_in(home, dir, &with, "y\n", &[]);
+		assert!(
+			!o.status.success() && text(&o.stderr).contains("confirm at a terminal"),
+			"{with:?}: {}",
+			text(&o.stderr)
+		);
+	}
+	assert!(f.seen().is_empty(), "nothing reached the daemon: {:?}", f.seen());
+	// A plain file in the home folder stays open.
+	std::fs::write(home.join("notes.txt"), "x").unwrap();
+	let o = sc(home, &["push", "beta", "notes.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	// A linked git work tree in a hidden folder stays open: an agent without a terminal works in one.
+	let tree = home.join(".cache/wt/app");
+	std::fs::create_dir_all(&tree).unwrap();
+	std::fs::write(tree.join(".git"), "gitdir: /x/.git/worktrees/app\n").unwrap();
+	std::fs::write(tree.join("a.txt"), "x").unwrap();
+	let o = sc_in(home, &tree, &["push", "beta", "a.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	let o = sc_in(home, &tree, &["run", "--on", "beta", "--", "ls"], "", &[]);
+	assert!(!text(&o.stderr).contains("add --hidden"), "{}", text(&o.stderr));
+}
+
+/// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
+#[test]
+fn a_hook_says_why_it_found_no_agent_process() {
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let input = json!({"session_id": "sess-r", "cwd": "/w", "prompt": "secret"});
+	let o = sc(f.path(), &["hook", "vibe", "pre_agent"], &input.to_string(), &[]);
+	assert!(o.status.success());
+	let seen = f.seen();
+	let Some(ApiRequest::Register { session, reason, .. }) =
+		seen.iter().find(|r| matches!(r, ApiRequest::Register { .. }))
+	else {
+		panic!("{seen:?}")
+	};
+	// Run under Vibe, the hook finds that process and gives no reason.
+	match (session.pid, reason) {
+		(None, Some(r)) => assert_eq!(r, "no vibe process above the hook"),
+		(Some(_), None) => {}
+		other => panic!("{other:?}"),
+	}
+}
+
 #[test]
 fn hook_delivers_messages_and_never_fails() {
 	let f = fake("", |req| match req {
@@ -2080,6 +2186,17 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
 		"{err}"
 	);
+	assert!(err.contains("finds this node on the local network"), "{err}");
+	let o = sc(f.path(), &["invite", "--no-mdns"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(
+		!err.contains("local network") && err.contains("--at HOST:PORT"),
+		"{err}"
+	);
+	assert!(matches!(
+		f.seen().last(),
+		Some(ApiRequest::Invite { no_mdns: true, .. })
+	));
 	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert_eq!(text(&o.stdout), "");
@@ -2322,11 +2439,21 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 				nodes: vec![n("alpha", None), n("b", Some("hack")), x],
 			}]
 		}
-		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
-			listen: vec!["127.0.0.1:7810".into()],
-			invites: 2,
-			..Default::default()
-		})],
+		_ => {
+			let count = |bytes| sc_proto::api::LinkCount { bytes, frames: 3 };
+			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+				listen: vec!["127.0.0.1:7810".into()],
+				invites: 2,
+				links: vec![sc_proto::api::LinkStatus {
+					peer: "b".into(),
+					direction: "dialed".into(),
+					sent: [("beat".to_string(), count(2048)), ("chat".to_string(), count(1024))].into(),
+					received: [("heartbeat".to_string(), count(512))].into(),
+					..Default::default()
+				}],
+				..Default::default()
+			})]
+		}
 	});
 	let o = sc(f.path(), &["nodes"], "", &[]);
 	let out = text(&o.stdout);
@@ -2362,4 +2489,13 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 		out.lines().any(|l| l.starts_with("invites") && l.ends_with("2 open")),
 		"{out}"
 	);
+	assert!(
+		out.lines()
+			.any(|l| l.starts_with("links") && l.contains("b (dialed, -, 3.0K sent, 512B received)")),
+		"one total each way per link: {out}"
+	);
+	let o = sc(f.path(), &["--json", "status"], "", &[]);
+	let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+	assert_eq!(v["links"][0]["sent"]["beat"]["bytes"], 2048, "{v}");
+	assert_eq!(v["links"][0]["received"]["heartbeat"]["frames"], 3, "{v}");
 }

@@ -25,7 +25,7 @@ cd shared-compute
 scripts/install --autostart systemd   # or desktop, runit
 ```
 
-`scripts/install` needs Rust 1.89 or newer. It puts `shared-compute` in `~/.local/bin` and prints this machine's join line, with the KEY the other machines need. On macOS and Windows, run `cargo install --locked --path crates/shared-compute`, then `shared-compute init`. The [guide](docs/guide.md) has the requirements, the removal steps and the autostart setup for macOS and Windows.
+`scripts/install` needs Rust 1.89 or newer; without Rust, take a binary from the [releases](https://github.com/MattFor/shared-compute/releases/latest) ([guide](docs/guide.md#install)). It puts `shared-compute` in `~/.local/bin` and prints this machine's join line, with the KEY the other machines need. On macOS and Windows, run `cargo install --locked --path crates/shared-compute`, then `shared-compute init`. The [guide](docs/guide.md) has the requirements, the removal steps and the autostart setup for macOS and Windows.
 
 ## Usage
 
@@ -47,8 +47,6 @@ The [guide](docs/guide.md) covers teams, jobs, files and removal. Reference: [co
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-<!-- TODO(user): ## Disclosure, in your own words, if you choose to add one. -->
 
 ## License
 

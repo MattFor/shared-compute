@@ -58,6 +58,7 @@ fn start_in(id: &Arc<Identity>, cfg: Config, home: &Path, dir: Option<tempfile::
 	let (local, local_rx) = watch::channel(NodeInfo::default());
 	let (hb, hb_rx) = watch::channel(Heartbeat::default());
 	let (mesh, rx) = Mesh::start(Arc::new(cfg), paths, id.clone(), store.clone(), local_rx, hb_rx);
+	// Tests list far more names than 64 KiB of keys hold; the cap has its own tests.
 	T {
 		mesh,
 		rx,
@@ -175,6 +176,8 @@ struct Raw {
 	noise: Arc<StatelessTransportState>,
 	sent: u64,
 	rx: mpsc::UnboundedReceiver<(Signed, Envelope)>,
+	/// Every frame it receives that is not an envelope.
+	frames: mpsc::UnboundedReceiver<Frame>,
 	/// Private half of the prekey it announces, so the mesh can seal acks to it.
 	secret: [u8; pq::KEM_SK_LEN],
 }
@@ -208,6 +211,25 @@ impl Raw {
 
 	/// A handshake whose transport claims `claimed` (empty: none, as a TCP listener's).
 	async fn handshake_as(id: &Arc<Identity>, to: &T, twist: Twist, claimed: String) -> Result<Self, String> {
+		Self::handshake_with(id, to, twist, claimed, &[]).await
+	}
+
+	/// [`Raw::connect`] for a peer whose `Hello` advertises `features`.
+	async fn connect_with(id: &Arc<Identity>, to: &T, features: &[&str]) -> Self {
+		let mut r = Self::handshake_with(id, to, Twist::None, id.name.clone(), features)
+			.await
+			.unwrap();
+		r.announce(&[&to.name()]).await;
+		r
+	}
+
+	async fn handshake_with(
+		id: &Arc<Identity>,
+		to: &T,
+		twist: Twist,
+		claimed: String,
+		features: &[&str],
+	) -> Result<Self, String> {
 		let (mine, theirs) = memory_pair("raw");
 		to.mesh.accept(theirs, claimed);
 		let Conn {
@@ -247,7 +269,7 @@ impl Raw {
 			name: id.name.clone(),
 			key: key.as_bytes().to_vec(),
 			nonce: [0; 32],
-			features: vec![],
+			features: features.iter().map(|f| f.to_string()).collect(),
 			software: "test".into(),
 		};
 		let sig = id.sign(&noise_bind_message(&keys.public, &h, &theirs.kem));
@@ -266,13 +288,19 @@ impl Raw {
 			other => return Err(format!("{other:?}")),
 		}
 		let (tx, rx) = mpsc::unbounded_channel();
+		let (ftx, frames) = mpsc::unbounded_channel();
 		let n2 = noise.clone();
 		tokio::spawn(async move {
 			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
-				if let Frame::Envelope(e) = f
-					&& let Ok(s) = decode(&e)
-				{
-					let _ = tx.send((s, e));
+				match f {
+					Frame::Envelope(e) => {
+						if let Ok(s) = decode(&e) {
+							let _ = tx.send((s, e));
+						}
+					}
+					f => {
+						let _ = ftx.send(f);
+					}
 				}
 			}
 		});
@@ -283,8 +311,87 @@ impl Raw {
 			noise,
 			sent: 0,
 			rx,
+			frames,
 			secret,
 		})
+	}
+
+	/// Noise `XXpsk3` as the responder, dialed by `from` (`initiator = true` on `from`), advertising `features`.
+	async fn accept_with(id: &Arc<Identity>, from: &T, features: &[&str]) -> Self {
+		let (mine, theirs) = memory_pair("raw-accept");
+		from.mesh.attach_dialed(theirs, id.name.clone());
+		let Conn {
+			mut reader,
+			writer: mut w,
+			..
+		} = mine;
+		let params: snow::params::NoiseParams = NOISE_PARAMS.parse().unwrap();
+		let keys = snow::Builder::new(params.clone()).generate_keypair().unwrap();
+		let b = snow::Builder::new(params).prologue(NOISE_PROLOGUE).unwrap();
+		let mut hs = b.local_private_key(&keys.private).unwrap().build_responder().unwrap();
+		let (mut buf, mut out) = (vec![0u8; link::NOISE_MSG], vec![0u8; link::NOISE_MSG]);
+		let mut magic = [0u8; 4];
+		reader.read_exact(&mut magic).await.unwrap();
+		assert_eq!(magic, link::LINK_MAGIC);
+		let msg = link::read_hs(&mut reader).await.unwrap();
+		let n = hs.read_message(&msg, &mut buf).unwrap();
+		let (kem, ss) = pq::link_encaps(&buf[..n]).unwrap();
+		hs.set_psk(3, &ss).unwrap();
+		let h = hs.get_handshake_hash().to_vec();
+		let hello = Hello {
+			proto: PROTO,
+			name: id.name.clone(),
+			key: id.public().as_bytes().to_vec(),
+			nonce: [0; 32],
+			features: features.iter().map(|f| f.to_string()).collect(),
+			software: "test".into(),
+		};
+		let sig = id.sign(&noise_bind_message(&keys.public, &h, &kem));
+		let lh = LinkHello {
+			hello,
+			sig,
+			kem: kem.to_vec(),
+			migration: id.migration(),
+		};
+		let n = hs.write_message(&to_cbor(&lh).unwrap(), &mut out).unwrap();
+		link::write_hs(&mut w, &out[..n]).await.unwrap();
+		let msg = link::read_hs(&mut reader).await.unwrap();
+		let _ = hs.read_message(&msg, &mut buf).unwrap();
+		let noise = Arc::new(hs.into_stateless_transport_mode().unwrap());
+		let mut sent = 0;
+		let wire = link::seal_frame(&noise, &mut sent, &to_cbor(&Frame::Ping(0)).unwrap()).unwrap();
+		w.write_all(&wire).await.unwrap();
+		w.flush().await.unwrap();
+		let (tx, rx) = mpsc::unbounded_channel();
+		let (ftx, frames) = mpsc::unbounded_channel();
+		let n2 = noise.clone();
+		let mut received = 0;
+		tokio::spawn(async move {
+			while let Ok(Some(f)) = link::read_sealed(&mut reader, &n2, &mut received).await {
+				match f {
+					Frame::Envelope(e) => {
+						if let Ok(s) = decode(&e) {
+							let _ = tx.send((s, e));
+						}
+					}
+					f => {
+						let _ = ftx.send(f);
+					}
+				}
+			}
+		});
+		let secret = pq::random().unwrap();
+		let mut r = Self {
+			id: id.clone(),
+			w,
+			noise,
+			sent,
+			rx,
+			frames,
+			secret,
+		};
+		r.announce(&[&from.name()]).await;
+		r
 	}
 
 	async fn frame(&mut self, f: &Frame) {
@@ -1486,18 +1593,19 @@ async fn only_gossip_chat_and_presence_travel_as_broadcasts() {
 fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
 	let q = Queue::new();
 	let f = |n| encode(&Frame::Ping(n)).unwrap();
+	let t = Tally::Other;
 	for i in 0..QUEUE_FRAMES as u64 {
-		q.try_push(f(i), Class::Gossip).unwrap();
+		q.try_push(f(i), Class::Gossip, t).unwrap();
 	}
-	q.try_push(f(1000), Class::Control).unwrap();
+	q.try_push(f(1000), Class::Control, t).unwrap();
 	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "control is never dropped");
-	assert!(q.try_push(f(1001), Class::Bulk).unwrap().is_some(), "bulk waits");
-	q.try_push(f(1002), Class::Gossip).unwrap();
+	assert!(q.try_push(f(1001), Class::Bulk, t).unwrap().is_some(), "bulk waits");
+	q.try_push(f(1002), Class::Gossip, t).unwrap();
 	assert_eq!(q.lock().items.len(), QUEUE_FRAMES + 1, "the oldest gossip made room");
-	assert_eq!(q.lock().items.front().map(|(b, _)| b.clone()), Some(f(1)));
-	assert_eq!(q.lock().items.back().map(|(b, _)| b.clone()), Some(f(1002)));
+	assert_eq!(q.lock().items.front().map(|(b, _, _)| b.clone()), Some(f(1)));
+	assert_eq!(q.lock().items.back().map(|(b, _, _)| b.clone()), Some(f(1002)));
 	q.close("x");
-	assert!(q.try_push(f(1003), Class::Control).is_err());
+	assert!(q.try_push(f(1003), Class::Control, t).is_err());
 }
 
 #[test]
@@ -2349,4 +2457,6 @@ async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
 	);
 }
 
+mod beat;
+mod idle;
 mod teams;

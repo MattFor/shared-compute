@@ -56,6 +56,9 @@ pub struct NodeInfo {
 	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it
 	/// may be sent `JobMsg::Got` and `JobMsg::Resume`; unset from an older node.
 	pub job_resume: bool,
+	/// What this build of the node supports (set by the mesh): `beat` (`crate::FEATURE_BEAT`); empty from an older
+	/// node.
+	pub features: Vec<String>,
 	/// Live agent sessions here.
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).

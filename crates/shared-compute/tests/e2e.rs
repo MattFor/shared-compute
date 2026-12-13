@@ -2657,6 +2657,7 @@ fn broad_messages_reach_current_sessions_but_not_sessions_started_after_grace() 
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			};
 			assert!(matches!(
 				c.request(&request).await.unwrap(),
@@ -2981,6 +2982,114 @@ fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
 	a.ok(&["status"]);
 }
 
+/// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
+#[cfg(unix)]
+fn hold_dying_daemon(paths: &Paths) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+	let lock = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(paths.lock())
+		.unwrap();
+	lock.try_lock().unwrap();
+	let _ = std::fs::remove_file(paths.socket());
+	let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let thread = std::thread::spawn(move || {
+		let mut conns = Vec::new();
+		while rx.try_recv().is_err() {
+			match listener.accept() {
+				Ok((s, _)) => conns.push(s),
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+					std::thread::sleep(Duration::from_millis(20));
+				}
+				Err(_) => break,
+			}
+		}
+		drop(conns);
+		drop(listener);
+		drop(lock);
+	});
+	(tx, thread)
+}
+
+/// A dying daemon holds the lock and still accepts on the socket without answering: `daemon --detach` and
+/// `daemon --foreground` wait for it to let go instead of saying "already running", while a healthy daemon makes a
+/// second `daemon` say so at once.
+#[cfg(unix)]
+#[test]
+fn daemon_start_waits_for_a_dying_daemon_and_skips_a_running_one() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	let _stops = Stops(&a);
+	let paths = Paths::from_home(&a.home);
+	paths.ensure().unwrap();
+
+	// 1. `daemon --detach` waits past a dying stand-in, then starts and answers `status`.
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut detach = a.command(&["daemon", "--detach"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = detach.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --detach returned while the dying stand-in still held the lock and socket"
+	);
+	let out = detach.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --detach failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	a.ok(&["status"]);
+
+	// 2. A healthy running daemon still makes a second `daemon` say "the daemon is already running" at once.
+	let started = Instant::now();
+	let o = a.sc(&["daemon"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("the daemon is already running"),
+		"stderr: {}",
+		o.stderr
+	);
+	assert!(
+		started.elapsed() < Duration::from_secs(3),
+		"second daemon waited {:?}",
+		started.elapsed()
+	);
+	a.ok(&["status"]);
+
+	// 3. `daemon --foreground` also waits past a dying stand-in and starts once it lets go.
+	a.ok(&["daemon", "--stop"]);
+	until("the stopped daemon to release its lock", || {
+		std::fs::File::open(paths.lock()).map_or(true, |f| f.try_lock().is_ok())
+	});
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut fg = a.command(&["daemon", "--foreground"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = fg.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --foreground took a dying daemon for a running one"
+	);
+	until("the foreground daemon to answer status", || {
+		a.sc(&["status"]).code == Some(0)
+	});
+	a.ok(&["daemon", "--stop"]);
+	let out = fg.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --foreground failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!stderr.contains("the daemon is already running"), "stderr: {stderr}");
+}
+
 /// Node `a` alone under `root`, set up but not started.
 #[cfg(unix)]
 fn alone(root: &Path) -> Node {
@@ -3234,3 +3343,86 @@ fn wakes_in_a_row_end_until_a_person_prompts() {
 
 #[path = "e2e/workspace.rs"]
 mod workspace;
+
+/// A load-mode node's room reaches a direct neighbour over the link beat as soon as it changes, not at the next
+/// heartbeat (here a minute away), and changes the neighbour's `where` line. The load comes from a test file.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
+	let root = scratch();
+	let (a, b) = (
+		Node {
+			name: "a",
+			home: root.path().join("a"),
+		},
+		Node {
+			name: "b",
+			home: root.path().join("b"),
+		},
+	);
+	let mut keys = BTreeMap::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		(c.mesh.gossip_s, c.mesh.offline_s) = (60, 300);
+		if n.name == "b" {
+			(c.jobs.admit, c.jobs.max_jobs, c.jobs.cpus_per_job) = (sc_config::Admit::Load, None, 1);
+		}
+		c.save(&p).unwrap();
+		let line = n.ok(&["join-line"]).stdout;
+		keys.insert(n.name, line.split_whitespace().nth(4).unwrap().to_string());
+	}
+	let link = link_command(&b);
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&keys["b"],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link,
+	]);
+	b.ok(&["peer", "add", "a", &keys["a"], "--allow", "message,jobs"]);
+	let _stops = (Stops(&a), Stops(&b));
+	let load = b.path("load");
+	let full = "cpus=4 busy=4 load1=4 mem_total_mb=64000 mem_avail_mb=60000";
+	std::fs::write(&load, full).unwrap();
+	for n in [&b, &a] {
+		let mut d = n.command(&["daemon", "--detach"], false);
+		d.env(sc_caps::TEST_LOAD_ENV, &load);
+		let o = finish(d, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	}
+	let notes = || -> String {
+		let v = a.json(&["where", "os"]);
+		let c = v.as_array().unwrap().iter().find(|c| c["node"] == "b").cloned();
+		c.map(|c| c["notes"].to_string()).unwrap_or_default()
+	};
+	until("a to see b full", || notes().contains("full now"));
+	std::fs::write(&load, full.replace("busy=4 load1=4", "busy=0 load1=0")).unwrap();
+	let t = Instant::now();
+	until("a to see room on b", || notes().contains("room for 3 more jobs"));
+	assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+	let v = a.json(&["status"]);
+	let l = v["links"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|l| l["peer"] == "b")
+		.unwrap();
+	assert!(l["received"]["beat"]["frames"].as_u64() > Some(1), "{l}");
+	assert!(
+		l["received"]["heartbeat"].is_null(),
+		"beats, not signed heartbeats: {l}"
+	);
+}
+
+#[cfg(unix)]
+#[path = "e2e/settings.rs"]
+mod settings;

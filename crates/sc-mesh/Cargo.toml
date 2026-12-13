@@ -30,6 +30,8 @@ serde_bytes.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 ed25519-dalek.workspace = true
+# A paused clock for the idle traffic budgets.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

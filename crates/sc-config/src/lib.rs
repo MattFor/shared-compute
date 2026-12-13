@@ -249,6 +249,8 @@ pub struct PolicyConfig {
 	pub introduced_allow: Vec<Permission>,
 	/// What this node may send to nodes introduced by an introducer (none by default).
 	pub introduced_send: Vec<Grant>,
+	/// Most KiB of a node's own description (`NodeInfo`) this node takes or sends, 16 to 960 (one frame).
+	pub node_info_kb: u32,
 }
 
 impl Default for PolicyConfig {
@@ -256,6 +258,7 @@ impl Default for PolicyConfig {
 		Self {
 			introduced_allow: vec![Permission::Message],
 			introduced_send: Vec::new(),
+			node_info_kb: 960,
 		}
 	}
 }
@@ -607,6 +610,9 @@ pub struct WorkspaceConfig {
 	pub bin_mb: u64,
 	/// Conflicts one pass resolves; the rest wait for the next pass.
 	pub conflicts_max: u32,
+	/// Folders (`~/x` or absolute) a project folder must be in to take part in a workspace; `["~"]` is every
+	/// folder of the home folder that is not hidden. Empty: none is shared.
+	pub folders: Vec<String>,
 }
 
 impl Default for WorkspaceConfig {
@@ -620,17 +626,29 @@ impl Default for WorkspaceConfig {
 			bin_days: 14,
 			bin_mb: 4096,
 			conflicts_max: 100,
+			folders: Vec::new(),
 		}
 	}
 }
 
 /// `[discovery]`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoveryConfig {
 	/// Advertise the TCP listener on the local network (mDNS, name and key fingerprint only) and dial peers found
 	/// there directly, before their configured `dial`.
 	pub mdns: bool,
+	/// Advertise an open invite on the local network, so `join` finds it without `--at`.
+	pub invite_mdns: bool,
+}
+
+impl Default for DiscoveryConfig {
+	fn default() -> Self {
+		Self {
+			mdns: false,
+			invite_mdns: true,
+		}
+	}
 }
 
 /// `[[group]]`: peers that see only each other and this node, with shared default rights.
@@ -1219,10 +1237,29 @@ impl Config {
 	pub fn add_listen(paths: &Paths, addr: &str) -> Result<bool> {
 		edit::add_listen(&paths.config_file(), addr)
 	}
+
+	/// Set settable `key` to `text` (`None`: back to its default), keeping the rest of the file; refuses a value out
+	/// of bounds and a file that would not load. Returns whether the file changed.
+	pub fn set_key(paths: &Paths, key: &settable::Key, text: Option<&str>) -> Result<bool> {
+		let value = text.map(|t| key.parse(t)).transpose()?;
+		edit::set_key(&paths.config_file(), key.name, value)
+	}
+
+	/// Add rights `add` to and remove `remove` from the `allow` of peer `name` (`peer allow`), keeping the rest of
+	/// the file. Returns its `allow` before and after.
+	pub fn peer_allow(
+		paths: &Paths,
+		name: &str,
+		add: &[Permission],
+		remove: &[Permission],
+	) -> Result<(Vec<Permission>, Vec<Permission>)> {
+		edit::peer_allow(&paths.config_file(), name, add, remove)
+	}
 }
 
 mod edit;
 mod sandbox;
+pub mod settable;
 pub mod text;
 
 #[cfg(test)]
@@ -1320,6 +1357,18 @@ pub fn init(paths: &Paths, name: Option<&str>) -> Result<(Config, Identity)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn invite_mdns_is_on_unless_the_config_turns_it_off() {
+		let d = |t: &str| {
+			toml::from_str::<Config>(&format!("name = \"a\"\n{t}"))
+				.unwrap()
+				.discovery
+		};
+		assert!(d("").invite_mdns && d("[discovery]\nmdns = true").invite_mdns);
+		assert!(!d("[discovery]\ninvite_mdns = false").invite_mdns);
+		assert!(!d("").mdns);
+	}
 
 	#[test]
 	fn init_load_roundtrip() {

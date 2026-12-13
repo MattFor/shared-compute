@@ -570,8 +570,8 @@ fn close(node: &Node, slot: u16, why: Option<String>) {
 }
 
 /// Open an invite into `group` (made with the defaults when missing) for `uses` machines. Returns its slot, code
-/// and events.
-pub(crate) fn open(node: &Node, group: &str, uses: u32) -> Result<(u16, String, Events)> {
+/// and events. It goes on the local network only when `advertise` and `[discovery] invite_mdns` both say so.
+pub(crate) fn open(node: &Node, group: &str, uses: u32, advertise: bool) -> Result<(u16, String, Events)> {
 	if !(1..=MAX_USES).contains(&uses) {
 		bail!("an invite admits 1 to {MAX_USES} machines, not {uses}")
 	}
@@ -606,8 +606,9 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32) -> Result<(u16, String, 
 		bail!("too many open invites")
 	}
 	let code = invite::new_code(slot)?;
-	let mdns = node
-		.mdns()
+	let mdns = (advertise && node.cfg().discovery.invite_mdns)
+		.then(|| node.mdns())
+		.flatten()
 		.and_then(|d| crate::mdns::advertise_invite(d, &node.me, slot, port));
 	let (tx, rx) = mpsc::channel(uses as usize + 8);
 	all.insert(

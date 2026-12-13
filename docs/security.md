@@ -108,6 +108,20 @@ beat introduced ones; and an origin's custody resends alternate between the shor
 relays, while destinations acknowledge back over the link a message came in on. A relay can still delay traffic that
 has no other path, but not hold it for the whole custody time when another path exists.
 
+A link beat (DESIGN.md, Routing) is not signed: the link's handshake authenticates it, so it is taken only as the
+link peer's own heartbeat, with the gate an envelope from that peer passes (its key still known, `message`). It names
+no node, is never relayed, and its `links` count only as the peer's half of a link, as in its signed gossip. A beat
+is sent only on a link whose peer advertised `beat` in its handshake, and carries the link scope's view (a group gets
+no presence, no interface name, only its own links), as a signed heartbeat to that scope does.
+
+A node heard only through relays stays online up to 10 minutes longer than a direct neighbour (it heartbeats every
+5 minutes). A relay that drops its link to it removes the route, and with it the longer window. A relay that keeps
+listing a dead link keeps a dead node online and reachable for at most `offline_s` plus those 10 minutes, and traffic
+to it waits in custody as for any lost path. Seen gossip ids are rejected in memory, and a gossip's sign-of-life time
+is bounded by its own timestamp plus 5 minutes (clock skew), so a relay cannot replay an old heartbeat to revive a
+dead node and one that withholds its last heartbeat adds at most 5 minutes. A node whose clock is more than
+5 minutes plus `mesh.offline_s` slow therefore counts as offline everywhere, including on a direct link.
+
 ## Encryption
 
 Every key exchange and signature pairs a post-quantum algorithm with a classical curve. Traffic recorded today stays
@@ -158,7 +172,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 | `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                                                        |
 | `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                                                     |
 | `notes`     | send notes and removals here, and get this node's (see [Notes](#notes)); only for config peers outside groups                                          |
-| `workspace` | read and write every file a pass covers in any eligible folder under this node's home folder (see [Workspaces](#workspaces))                           |
+| `workspace` | read and write every file a pass covers in any folder of `workspace.folders` (see [Workspaces](#workspaces))                                           |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -225,14 +239,39 @@ bounded too: one group member introduces at most the first 32 names it lists, al
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
 
+A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most two beats a second from
+a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is answered
+with at most 256 KiB of `NodeInfo` (and, for one older than 30 minutes, its live heartbeat) per link and minute, only
+with the signed envelope it already holds of a node in the asker's scope, never the asker's own, and with silence
+otherwise; past the budget, a request costs no encoding. This node asks a link for one node's `NodeInfo` at most once
+in 30 s (the same `seq` once in 10 minutes), and keeps at most one held-aside `NodeInfo` for each node. A link peer
+whose `NodeInfo` introduces nodes this node holds no `NodeInfo` of gets one `Want` for each, within the same limits
+and the introduction limits below.
+
+In load mode an unsandboxed job that names a runner or a GPU of this node skips the CPU room: a trusted peer allowed
+`jobs` can use that to start a job on that device while CPUs are full. A sandboxed job gets no device bypass and
+passes the usual CPU, memory, queue and in-use checks. Every job (sandboxed or not) takes its locks in one rank
+order, so jobs cannot deadlock each other: its group slot, a slot (slots mode), all needed `exclusive` locks in one
+sorted pass (in load mode also its runner and GPU locks), room (load mode), then its workspace lock. In load mode a
+busy lock refuses a non-queued job at once, and a
+queued job holds neither `jobs.max_jobs` nor young memory (and sends no `Accepted`) while waiting; `jobs.max_jobs`,
+`jobs.max_load`, the
+memory floor, CPU pinning and a group's `max_jobs` still apply. A node that must not take unsandboxed device jobs
+while busy sets `jobs.max_load`. Waiting load-mode jobs start in arrival order, so a queued job holds later ones
+back, for at most 10 minutes from its arrival and only while jobs are running here (a waiter that still does not fit
+with no jobs running stops blocking others). One whose memory ask (at least 1 GiB for a plain job) is above the
+total memory less the floor is refused at once. A group's waiting jobs hold its `max_jobs` slots.
+
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
 every string. It keeps at most 64 sessions, each with an agent name of at most 64 bytes and an id of at most 256
 (a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder
 of 4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
 32 attributes, and a description of 200 characters. OS and architecture keep 32 characters, the host name 255, the
-software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes, and prekeys 4. A chat's
-sending session is dropped unless its agent, id and node are plain and within the same limits.
+software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes (in `Heartbeat` and `Beat`
+`links` too, along with uplink 32, interface 64 and presence focus 256), features 32 plain names of
+at most 64 bytes, and prekeys 4. A chat's sending session is dropped unless its agent, id and node are plain and within
+the same limits.
 
 ## Sandboxed jobs
 
@@ -464,6 +503,12 @@ drops an envelope whose `ttl` is over 16 (origins send 8).
 ## Replay window
 
 - An envelope older than 7 days, or more than 5 minutes in the future, is dropped.
+- A `Heartbeat` or beat older than 30 minutes, or too old to count as online after 5 minutes of clock skew, is
+  dropped, and seen gossip ids are rejected in memory (including `NodeInfo` ids after a clock rollback). A node
+  whose clock is more than 5 minutes plus `mesh.offline_s` slow counts as offline everywhere, even on a direct link.
+  A `NodeInfo` older than 30 minutes is taken only when the node's own fresh heartbeat or beat names its `seq`, so a
+  stored copy can still reach a new neighbour, but a replayed old one cannot bring back what the node no longer
+  says. Only gossip under 30 minutes old counts as a sign of life.
 - Every envelope id seen is kept on disk for 8 days, longer than that window, so nothing can be replayed after a
   restart. `seen.jsonl` is fsynced every 64 new ids and at least every second, so a power cut forgets at most the
   last second of ids; an origin that sends more than 200,000 envelopes in 8 days loses replay protection for its
@@ -627,11 +672,18 @@ bound it:
 ## Workspaces
 
 A workspace pass reads and writes a folder on two own machines (DESIGN.md, Workspaces). Granting `workspace` to
-a peer lets it read and write eligible folders under this node's home folder.
+a peer lets it read and write the folders in `workspace.folders` (default: none) and nothing else.
+
+The folder list is the fence that holds for every caller: the CLI, the MCP tools, hooks and jobs all reach it, because
+the daemon checks each request against the live config, on the side that starts a pass and on the side that serves it.
+The path is resolved first, so a symlink cannot lead out of the list. Hidden folders and shared-compute's own folders
+stay refused whatever the list says. An agent with a shell runs as the person and can do what the person can: it can
+edit the config and the files itself. The list limits what another machine may read and replace, not what a local
+process may do.
 
 What a peer with the right can do here, by plain passes it opens:
 
-- Read every file a pass covers in any eligible folder under the home folder. The peer names the path and supplies
+- Read every file a pass covers in any listed folder. The peer names the path and supplies
   its project key. The receiver checks the key against the folder, but this does not prove the peer holds it.
   Outside git, the key is the path; for a repository, it comes from `origin`. No session or person is needed here.
 - Write, replace or remove any of those files: source, build scripts, `.envrc`, `Makefile`, editor and CI config,
