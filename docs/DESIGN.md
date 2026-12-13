@@ -730,7 +730,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     read in progress, and keeps nothing more. The origin sends `Got { seq }` at most once a second or every 4 MiB of
     output, after it wrote `<job>.got`: up to the last `Output` its client has read (the last frame it took while
     every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
-    the end. So a new daemon always gets the exit and the whole of the results again.
+    the end. So a new daemon always gets the exit and the whole of the results again. The `Got` that covers `Done`
+    goes only once the client has the end and a kept item is recorded, after the record is deleted: a daemon that
+    goes before that leaves the record, the executor still holds the job, and the next daemon hands the end over
+    again. Once the job has all its inputs, the executor sends a `Need` again as asking for nothing, so a new daemon
+    sends no input twice (the files may have changed since, the job's own results among them).
   - **The end**: the executor keeps a job that ended, with its slot, workspace lock and scratch folder, until `Got`
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
     `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job

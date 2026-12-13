@@ -3057,7 +3057,7 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 			o.stderr
 		);
 		assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "done\n", "{how}");
-		assert_eq!(count(), 0, "{how}: no record after the end");
+		until(&format!("{how}: no record after the end"), || count() == 0);
 	}
 
 	resumes("b", true);

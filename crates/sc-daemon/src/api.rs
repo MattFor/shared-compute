@@ -909,6 +909,7 @@ async fn follow(
 		return send(w, &ApiResponse::End).await;
 	};
 	let mut unrecorded = false;
+	let mut sent = Ok(());
 	if let Some((entry, rules)) = node.origin.take_kept(job) {
 		let ev = match node.stash.record(entry.clone(), rules) {
 			Ok(()) => JobEvent::Kept { entry },
@@ -919,7 +920,7 @@ async fn follow(
 				}
 			}
 		};
-		send(w, &ApiResponse::Job(ev)).await?;
+		sent = send(w, &ApiResponse::Job(ev)).await;
 	}
 	let state = match &result {
 		Ok(Ok(())) if !unrecorded => "exited",
@@ -939,7 +940,12 @@ async fn follow(
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {
 		tracing::warn!("could not record job {}: {e:#}", job.short());
 	}
-	send(w, &ApiResponse::End).await
+	if sent.is_ok() {
+		sent = send(w, &ApiResponse::End).await;
+	}
+	// The client has the end (or is gone) and the kept results are recorded: the executor may let the job go.
+	node.origin.ended(job).await;
+	sent
 }
 
 fn begin_job(node: &Node, job: JobId, req: &RunRequest) -> bool {

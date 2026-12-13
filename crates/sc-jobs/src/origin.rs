@@ -54,6 +54,8 @@ struct Shared {
 	in_use: Mutex<Option<InUse>>,
 	/// The daemon stops for a `Restart`: jobs with a record are left for the next one.
 	handover: AtomicBool,
+	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
+	ends: Mutex<HashMap<JobId, (String, u32)>>,
 }
 
 struct Entry {
@@ -238,6 +240,7 @@ impl Origin {
 				kept: Mutex::new(HashMap::new()),
 				in_use: Mutex::new(None),
 				handover: AtomicBool::new(false),
+				ends: Mutex::new(HashMap::new()),
 			}),
 		}
 	}
@@ -388,11 +391,24 @@ impl Origin {
 		lock(&self.s.jobs).values().filter(|e| !(keep && e.resumable)).count()
 	}
 
-	/// A stop that is not a `Restart`: no record is left for the next daemon.
+	/// A stop that is not a `Restart`: no record is left for the next daemon, and no executor holds a job for it.
 	pub fn forget(&self) {
 		if !self.s.handover.load(Ordering::SeqCst) {
 			resume::remove_all(&self.s.paths);
+			for (job, (node, seq)) in lock(&self.s.ends).drain() {
+				let _ = self.s.tx.try_send((node, got(job, seq)));
+			}
 		}
+	}
+
+	/// `job`'s client has its end and its kept results are recorded: the record goes, then its executor may let it
+	/// go. Until then a new daemon would take the end up again (DESIGN.md, Jobs, Restarts).
+	pub async fn ended(&self, job: JobId) {
+		let Some((node, seq)) = lock(&self.s.ends).remove(&job) else {
+			return;
+		};
+		resume::remove(&self.s.paths, job);
+		let _ = self.s.tx.send((node, got(job, seq))).await;
 	}
 
 	/// `run --dry-run`: every node ranked for `req` exactly as a run would rank them, the excluded ones with why.
@@ -497,7 +513,9 @@ impl Shared {
 	/// jobs over (the mesh going down) keeps the record for the next daemon.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
 		lock(&self.jobs).remove(&job);
-		if r.is_ok() || !self.handover.load(Ordering::SeqCst) {
+		// A job that took `Done` keeps its record until its client has the end (`Origin::ended`).
+		let ending = r.is_ok() && lock(&self.ends).contains_key(&job);
+		if !ending && (r.is_ok() || !self.handover.load(Ordering::SeqCst)) {
 			resume::remove(&self.paths, job);
 		}
 		if let Err(e) = &r {
@@ -1060,8 +1078,9 @@ impl Shared {
 						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
 					}
 					JobMsg::Done => {
+						// Its `Got` waits until the client has the end: the executor holds the job until then.
 						if let Some(a) = &acks {
-							sink.send(JobMsg::Got { seq: a.taken }).await;
+							lock(&self.ends).insert(ctx.job, (node.to_string(), a.taken));
 						}
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 						return Ok(Outcome::Done);
@@ -1278,6 +1297,15 @@ fn within(cfg: &Config, bytes: u64, files: u64) -> Result<(), String> {
 }
 
 /// An executor's reason as it may be shown here: no control characters (no terminal escapes), at most 500.
+/// The `Got` that lets an executor forget `job` up to `seq`.
+fn got(job: JobId, seq: u32) -> JobFrame {
+	JobFrame {
+		job,
+		seq: 0,
+		msg: JobMsg::Got { seq },
+	}
+}
+
 fn said(reason: &str) -> String {
 	reason.chars().filter(|c| !c.is_control()).take(500).collect()
 }

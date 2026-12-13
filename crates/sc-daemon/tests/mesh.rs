@@ -2321,7 +2321,10 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 		"only what b had not acknowledged: {events:?}"
 	);
 	assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "done\n");
-	assert!(records(&b).is_empty(), "{:?}", records(&b));
+	until("the record to go once the client has the end", async || {
+		records(&b).is_empty()
+	})
+	.await;
 	let late = b.stream(ApiRequest::Attach { job }).await;
 	assert!(format!("{late:?}").contains("waits for a client"), "{late:?}");
 

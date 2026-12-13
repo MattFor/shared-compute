@@ -623,6 +623,7 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_output() {
 	let second = net.origin();
 	while c.next(&second, job, &mut rx).await {}
 	run.await.unwrap().unwrap();
+	second.ended(job).await;
 	let want: String = (1..=200).map(|i| format!("line{i}\n")).collect();
 	assert_eq!(c.out, want, "every line once, in order");
 	assert_eq!(c.code, Some(0));
@@ -667,6 +668,7 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_results() {
 	let second = net.origin();
 	while c.next(&second, job, &mut rx).await {}
 	run.await.unwrap().unwrap();
+	second.ended(job).await;
 	assert_eq!(c.code, Some(3), "the exit came again: nothing past it was acknowledged");
 	assert_eq!(c.files.len(), 100, "{:?}", c.failed);
 	let ws = net
@@ -689,6 +691,40 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_results() {
 		.collect();
 	assert_eq!(left.len(), 100, "no temporary file left: {left:?}");
 	assert_eq!(net.records(), 0);
+}
+
+/// The record goes and the executor lets the job go only once the client has the end: a daemon that goes before
+/// that leaves both, and the next one hands the end over again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_client_has_the_end_hands_it_over_again() {
+	let net = Restarts::new(30, 30, true);
+	write(&net.root, "r.txt", "before\n");
+	let (job, run, mut rx) = net.start(net.req("echo done > r.txt; exit 4"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.next(&first, job, &mut rx).await {}
+	run.await.unwrap().unwrap();
+	assert_eq!(c.code, Some(4), "{:?}", c.failed);
+	assert_eq!(read(&net.root, "r.txt"), "done\n");
+	// The daemon goes before its client has the end.
+	assert_eq!(net.records(), 2, "the record stays");
+	eventually("beta to hold the job", || {
+		net.exec.running().iter().map(|j| j.state.clone()).collect::<Vec<_>>() == ["held"]
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert_eq!(net.exec.running().len(), 1, "no Got yet");
+	let mut c = Client::default();
+	let (run, mut rx) = net.take_up(job);
+	let second = net.origin();
+	while c.next(&second, job, &mut rx).await {}
+	run.await.unwrap().unwrap();
+	assert_eq!(c.code, Some(4), "{:?}", c.failed);
+	assert!(c.files.contains("r.txt"), "the result came back again: {:?}", c.files);
+	assert_eq!(net.records(), 2, "until this client has the end");
+	second.ended(job).await;
+	assert_eq!(net.records(), 0);
+	eventually("beta to let the job go", || net.exec.running().is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -816,6 +852,7 @@ async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
 		}
 	}
 	assert_eq!(text, "bcd");
+	o.ended(job).await;
 	let mut sent = Vec::new();
 	while let Ok((_, f)) = to_beta.try_recv() {
 		sent.push(match f.msg {
