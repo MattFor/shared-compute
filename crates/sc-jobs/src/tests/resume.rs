@@ -408,6 +408,38 @@ async fn a_kill_stops_the_results() {
 	eventually("the job to end", || e.running().is_empty()).await;
 }
 
+/// The time limit is for the command: one that ends in time returns all its results, however long that takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_return_outlives_the_time_limit() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let s = JobSpec {
+		timeout_s: Some(3),
+		// As from an origin one version older.
+		resume: false,
+		..resumable("head -c 33554432 /dev/zero > big")
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	eventually("the results to fill the queue", || rx.len() == rx.max_capacity()).await;
+	// Past the limit while the results wait to go out.
+	tokio::time::sleep(Duration::from_secs(4)).await;
+	let sent = until_end(&mut rx).await;
+	assert!(
+		matches!(sent.last().unwrap().1, JobMsg::Done),
+		"{}",
+		crate::job_msg_name(&sent.last().unwrap().1)
+	);
+	let bytes: usize = sent
+		.iter()
+		.map(|(_, m)| match m {
+			JobMsg::Blob { data, .. } => data.len(),
+			_ => 0,
+		})
+		.sum();
+	assert_eq!(bytes, 32 << 20);
+}
+
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
 /// folder of the results for a link out of it, and no byte from outside goes to the origin.
 #[cfg(unix)]

@@ -1457,8 +1457,7 @@ async fn run_job<'a>(
 		}
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
-	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group));
-	let _timer = AbortOnDrop(timer);
+	let timer = AbortOnDrop(run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group)));
 	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
 	if !load {
 		exclusive_guards = or_kill(&mut kill, lock_exclusive(s, &locks)).await?;
@@ -1541,6 +1540,8 @@ async fn run_job<'a>(
 	}
 	drop(exclusive_guards);
 	r?;
+	// The limit is for the command: its results come back however long that takes.
+	drop(timer);
 
 	s.set_state(job, "returning");
 	let (files, mut hashes) = {
