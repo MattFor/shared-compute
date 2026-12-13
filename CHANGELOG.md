@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A job on another machine now stops when the daemon that asked for it stops. Before, a job placed just before the
+  stop could miss its cancel and run on until `jobs.orphan_grace_s` (60 s by default) ended it.
+
 ## [1.0.0] - 18:01 CET 13-12-2026
 
 ### Added
