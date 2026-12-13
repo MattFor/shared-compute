@@ -161,6 +161,8 @@ struct Inner {
 	lan: Mutex<Lan>,
 	/// The store compaction and outbox task: [`Mesh::shutdown`] waits for it, so no rewrite outlives the mesh.
 	housekeeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
+	/// One clone per link past its handshake, held until its last bytes are out: [`Mesh::shutdown`] waits for them.
+	live_links: Arc<()>,
 }
 
 /// Addresses of peers found on the local network (mDNS), tried before their configured dial.
@@ -1496,6 +1498,7 @@ impl Mesh {
 				hints: Mutex::default(),
 				lan: Mutex::default(),
 				housekeeping: Mutex::default(),
+				live_links: Arc::default(),
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
@@ -1925,8 +1928,9 @@ impl Mesh {
 		for q in qs {
 			q.close("shutdown");
 		}
-		let _ = tokio::time::timeout(Duration::from_secs(3), async {
-			while !self.st().links.is_empty() {
+		// A link leaves the map before its last bytes are out: wait for the link tasks themselves.
+		let _ = tokio::time::timeout(Duration::from_secs(5), async {
+			while !self.st().links.is_empty() || Arc::strong_count(&self.inner.live_links) > 1 {
 				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
 		})
@@ -2541,6 +2545,7 @@ impl Mesh {
 			return End::Closed("duplicate".into());
 		};
 		info!(peer = %peer, link = %label, "link up");
+		let _live = self.inner.live_links.clone();
 		let mut writer_task = tokio::spawn(write_loop(queue.clone(), writer, noise.clone(), sent, stats.clone()));
 		self.inner.links_changed.notify_one();
 		self.emit(events).await;
@@ -2640,7 +2645,11 @@ impl Mesh {
 				info!(peer = %peer, "link down: {r}")
 			}
 		}
-		drop(child);
+		// The writer only filled the transport's stdin: killing it now would lose what it has not passed on yet,
+		// such as the last frames of a stop. It ends by itself once stdin is closed.
+		if let Some(mut c) = child {
+			let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+		}
 		end
 	}
 
