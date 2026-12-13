@@ -3188,8 +3188,9 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 	let o = finish(a.command(&["daemon", "--detach"], false), "", WAIT);
 	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	resumes("a", false);
+	// Longer than the test waits: only a `Cancel` that arrives ends these jobs in time.
 	let o = std::thread::scope(|s| {
-		let client = s.spawn(|| run("a", "echo started; sleep 30"));
+		let client = s.spawn(|| run("a", "echo started; sleep 300"));
 		until("the job to run on a", || running(a));
 		let o = d.sc(&["daemon", "--restart"]);
 		assert!(
@@ -3205,7 +3206,7 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 
 	resumes("b", true);
 	let o = std::thread::scope(|s| {
-		let client = s.spawn(|| run("b", "echo started; sleep 30"));
+		let client = s.spawn(|| run("b", "echo started; sleep 300"));
 		until("the job's record", || count() == 2);
 		d.ok(&["daemon", "--stop"]);
 		client.join().unwrap()
