@@ -1767,7 +1767,12 @@ impl Drop for Unblock {
 #[cfg(unix)]
 fn unblock(p: PathBuf) {
 	let (tx, rx) = std::sync::mpsc::channel();
-	std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(p).is_ok()));
+	std::thread::spawn(move || {
+		let f = fs::OpenOptions::new().write(true).open(p);
+		let _ = tx.send(f.is_ok());
+		// macOS puts a reader back to sleep when the writer is gone before its open returns.
+		std::thread::sleep(Duration::from_millis(500));
+	});
 	let _ = rx.recv_timeout(Duration::from_secs(5));
 }
 
