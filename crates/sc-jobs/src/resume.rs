@@ -283,7 +283,8 @@ fn read_at(p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
 	Ok(data)
 }
 
-/// What the origin keeps on disk of a job a new daemon may take up: never `argv`, `shell`, `env` or output.
+/// What the origin keeps on disk of a job a new daemon may take up: never the whole `argv` or `shell` (`command` is
+/// what `jobs` lists, as `jobs.jsonl` keeps it), nor `env` or output.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Record {

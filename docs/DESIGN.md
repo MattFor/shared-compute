@@ -717,8 +717,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **Record**: before the `Submit` the origin writes `<state>/running/<job>.cbor` (mode 600, by rename): the
     executor, root, cwd, workspace key, `outputs`, `return_changed`, `no_inputs`, `keep_remote`, the command as
     `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
-    the job" still hold). Never `argv`, `shell`, `env` or output. `<job>.got` beside it holds the last `seq` the
-    origin acknowledged. A stop (`--stop`, `Shutdown` or a signal) deletes both; so does the end of the job, once
+    the job" still hold). The command is the label, or the first 80 characters of `shell` or `argv`, as
+    `jobs.jsonl` keeps it, so a job taken up is listed and recorded as before. Never the whole `argv` or `shell`,
+    nor `env` or output. `<job>.got` beside it holds the last `seq` the origin acknowledged. A stop (`--stop`, `Shutdown` or a signal) deletes both; so does the end of the job, once
     its client has the end, and a `Rejected` or `Error` from the executor, during a `Restart` too (it no longer holds
     the job; one placed on the next node, or here, is then one a restart cancels). Only `Restart`, a crash or a kill
     leave them.
