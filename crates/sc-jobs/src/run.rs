@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -417,7 +417,8 @@ impl Launch<'_> {
 		let cg = cg.filter(|_| self.sandbox.is_none_or(Sandbox::uses_mark));
 		let mut all: Vec<String> = Vec::new();
 		let scope_dir = if let Some(cg) = cg {
-			let unit = format!("{}{}", os::JOB_SCOPE_PREFIX, sc_proto::MsgId::random());
+			let unit = cg.unit();
+			let sh = which(self.path_env, "sh").unwrap_or_else(|| "/bin/sh".into());
 			all.extend([
 				cg.systemd_run.to_string_lossy().into_owned(),
 				"--user".into(),
@@ -426,6 +427,11 @@ impl Launch<'_> {
 				"--collect".into(),
 				format!("--unit={unit}"),
 				"--".into(),
+				// Proof the scope started: without it, `run_scoped` runs the command again unwrapped.
+				sh.to_string_lossy().into_owned(),
+				"-c".into(),
+				r#": >"$0" && exec "$@""#.into(),
+				started_token(&cg.scope_dir(&unit)).to_string_lossy().into_owned(),
 			]);
 			if self.sandbox.is_none() {
 				// systemd-run needs the daemon's D-Bus variables; `env` strips them (or restores the job's) after exec.
@@ -656,12 +662,12 @@ pub(crate) async fn execute_with(
 		})
 		.await;
 		let t = Instant::now();
-		let (cmd, scope) = match j.shell {
+		let build = |cg| match j.shell {
 			Some(s) => j.launch.shell_in_cgroup(s, &cwd, cg),
 			None => j.launch.command_in_cgroup(&words, &cwd, cg),
 		};
 		let marked = j.launch.sandbox.is_none_or(Sandbox::uses_mark);
-		let r = run_cmd(cmd, sink, kill, marked, scope).await;
+		let r = run_scoped(build, cg, sink, kill, marked).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
 		}
@@ -771,9 +777,46 @@ impl Stage<'_> {
 		})
 		.await;
 		let text = fill(template, self.vars);
-		let (cmd, scope) = self.j.launch.config_shell_in_cgroup(&text, self.j.root, self.cg);
-		run_cmd(cmd, sink, kill, true, scope).await
+		let build = |cg| self.j.launch.config_shell_in_cgroup(&text, self.j.root, cg);
+		run_scoped(build, self.cg, sink, kill, true).await
 	}
+}
+
+/// Where a job scope's wrapper notes that the scope started.
+fn started_token(scope: &Path) -> PathBuf {
+	let name = scope.file_name().unwrap_or_default().to_string_lossy();
+	std::env::temp_dir().join(format!("{name}.started"))
+}
+
+/// Set once a job ran without its scope, so the log says so once.
+static UNSCOPED: AtomicBool = AtomicBool::new(false);
+
+/// [`run_cmd`] for a command `build` puts in a job scope. When the user manager is gone, or `systemd-run` never
+/// reached the command, the command runs (again) without a scope, with the process group kill and the mark sweep:
+/// a job never fails because of its scope.
+async fn run_scoped<'c>(
+	build: impl Fn(Option<&'c os::CgroupKill>) -> (Command, Option<PathBuf>),
+	cg: Option<&'c os::CgroupKill>,
+	sink: &mut Sink,
+	kill: &mut KillRx,
+	marked: bool,
+) -> Result<(Option<i32>, Option<i32>), Stop> {
+	let alive = cg.filter(|c| c.alive());
+	let (cmd, scope) = build(alive);
+	if let Some(scope) = scope {
+		let token = started_token(&scope);
+		let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
+		let started = std::fs::remove_file(&token).is_ok();
+		if started || r.is_err() {
+			return r;
+		}
+	} else if alive.is_some() || cg.is_none() {
+		return run_cmd(cmd, sink, kill, marked, None).await;
+	}
+	if !UNSCOPED.swap(true, Ordering::Relaxed) {
+		tracing::warn!("systemd-run could not start a job scope: jobs run without cgroup kills until it can");
+	}
+	run_cmd(build(None).0, sink, kill, marked, None).await
 }
 
 /// Whether a capability's probe says it is up (exit 0 within 30 s).
@@ -820,6 +863,8 @@ mod tests {
 			systemd_run: PathBuf::from("/usr/bin/systemd-run"),
 			slice: PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice"),
 			env_prog: PathBuf::from("/usr/bin/env"),
+			bus: None,
+			tag: String::new(),
 		};
 		let env = BTreeMap::from([(
 			"DBUS_SESSION_BUS_ADDRESS".to_string(),

@@ -239,10 +239,15 @@ pub fn probe_cgroup_kill(path_env: &str) -> Option<super::CgroupKill> {
 	if !slice.is_dir() {
 		return None;
 	}
+	let bus = std::env::var_os("XDG_RUNTIME_DIR")
+		.map(|d| Path::new(&d).join("systemd/private"))
+		.filter(|p| p.exists());
 	Some(super::CgroupKill {
 		systemd_run,
 		slice,
 		env_prog: super::which("env", path_env)?,
+		bus,
+		tag: String::new(),
 	})
 }
 
