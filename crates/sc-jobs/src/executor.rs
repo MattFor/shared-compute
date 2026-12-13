@@ -451,19 +451,15 @@ impl Shared {
 		if group_sandbox && self.cfg.jobs.sandbox == SandboxMode::Never {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
-		sandbox::mode(
-			&self.cfg,
-			&self.path_env,
-			caps,
-			spec.sandbox || group_sandbox,
-			runner_for(&self.cfg, &needs),
-		)?;
+		let runner = runner_for(&self.cfg, &needs);
+		let mode = sandbox::mode(&self.cfg, &self.path_env, caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
-		let sandboxed = self.cfg.jobs.sandbox.applies(spec.sandbox || group_sandbox);
-		let device = self.device(caps, &needs, sandboxed);
-		let need_mem = if device.is_some() {
+		let sandboxed = !matches!(mode, Mode::Plain);
+		let own = !sandboxed && self.device(caps, &needs).is_some();
+		let locks = self.exclusive_locks(caps, &needs);
+		let need_mem = if own {
 			spec.mem_mb.unwrap_or(0)
 		} else {
 			spec.mem_mb.unwrap_or(0).max(admit::JOB_MEM_MB)
@@ -498,14 +494,10 @@ impl Shared {
 				return Err(group_full(g));
 			}
 			if load {
-				if let Some(dev) = &device {
-					if self.device_busy(dev) {
-						return Err(format!("{dev} is busy"));
-					}
-					self.room_for(self.width(group), spec.mem_mb, true)?;
-				} else {
-					self.room_for(self.width(group), spec.mem_mb, false)?;
+				if let Some(busy) = self.busy_lock(&locks) {
+					return Err(format!("{busy} is busy"));
 				}
+				self.room_for(self.width(group), spec.mem_mb, own)?;
 			} else if self.slots.available_permits() == 0 {
 				return Err("no free slot".into());
 			}
@@ -526,22 +518,50 @@ impl Shared {
 		self.load.load(Ordering::SeqCst)
 	}
 
-	/// The device a job with `needs` runs on here, admitted in load mode by its own slot (see
-	/// [`crate::place::own_device`]): from this node's capabilities, else its declared runners. A sandboxed job gets
-	/// no device bypass.
-	fn device(&self, caps: Option<&[Capability]>, needs: &[Requirement], sandboxed: bool) -> Option<String> {
-		if sandboxed {
-			return None;
-		}
+	/// The device a job with `needs` runs on here (see [`crate::place::own_device`]): from this node's capabilities,
+	/// else its declared runners. Whether the job skips load-mode CPU room is decided separately (`own`).
+	fn device(&self, caps: Option<&[Capability]>, needs: &[Requirement]) -> Option<String> {
 		match caps {
 			Some(caps) => own_device(caps, needs).map(|c| c.id.clone()),
 			None => runner_for(&self.cfg, needs).map(|c| c.id.clone()),
 		}
 	}
 
-	/// Whether device `id`'s exclusive lock is held by a running job.
-	fn device_busy(&self, id: &str) -> bool {
-		lock(&self.st).exclusive.get(id).is_some_and(|m| m.try_lock().is_err())
+	/// Sorted, deduplicated capability ids locked exclusively for a job with `needs` in both admission modes,
+	/// sandboxed or not: every declared `exclusive = true` capability it matches, the runner it runs through, its
+	/// own device and any matching `gpu/...` capability.
+	fn exclusive_locks(&self, caps: Option<&[Capability]>, needs: &[Requirement]) -> Vec<String> {
+		let mut ids: Vec<String> = self
+			.cfg
+			.capabilities
+			.iter()
+			.filter(|c| c.exclusive && needs.iter().any(|r| r.matches_id(&declared(c))))
+			.map(|c| c.id.clone())
+			.collect();
+		if let Some(r) = runner_for(&self.cfg, needs) {
+			ids.push(r.id.clone());
+		}
+		if let Some(d) = self.device(caps, needs) {
+			ids.push(d);
+		}
+		if let Some(caps) = caps {
+			for c in caps {
+				if c.id.starts_with("gpu/") && needs.iter().any(|r| r.matches(c)) {
+					ids.push(c.id.clone());
+				}
+			}
+		}
+		ids.sort_unstable();
+		ids.dedup();
+		ids
+	}
+
+	/// The first lock in `ids` currently held by another job, if any.
+	fn busy_lock<'a>(&self, ids: &'a [String]) -> Option<&'a str> {
+		let st = lock(&self.st);
+		ids.iter()
+			.find(|id| st.exclusive.get(id.as_str()).is_some_and(|m| m.try_lock().is_err()))
+			.map(String::as_str)
 	}
 
 	/// `jobs.min_mem_mb` and `jobs.max_load` against this machine: in load mode its newest reading, while fresh.
@@ -1143,55 +1163,116 @@ impl Drop for Scratch {
 	}
 }
 
-/// A job slot (or, in load mode, room for `width` CPUs, or for a job on a device of its own, `device`, its device
-/// lock taken before room so waiting device jobs hold neither `max_jobs` nor young memory), and before it one of its
-/// group's slots: at once, or all within the job's `queue_s`.
-#[allow(clippy::too_many_arguments)]
+/// Admission and lock inputs for one job: whether it skips load-mode CPU room (`own`) and which exclusive locks it
+/// takes (`locks`) are kept separate so sandboxed jobs still serialize on runners and GPUs without bypassing room.
+struct SlotNeed<'a> {
+	width: u32,
+	load: bool,
+	own: bool,
+	locks: &'a [String],
+}
+
+/// Try to take every exclusive lock in `ids` (already sorted and deduplicated) without waiting.
+/// Drops any locks already taken if a later one is busy, returning that lock's id.
+fn try_exclusive(s: &Shared, ids: &[String]) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, String> {
+	let mutexes: Vec<(&str, Arc<tokio::sync::Mutex<()>>)> = {
+		let mut st = lock(&s.st);
+		ids.iter()
+			.map(|id| (id.as_str(), named_lock(&mut st.exclusive, id.clone())))
+			.collect()
+	};
+	let mut held = Vec::with_capacity(mutexes.len());
+	for (id, m) in mutexes {
+		match m.try_lock_owned() {
+			Ok(g) => held.push(g),
+			Err(_) => return Err(id.to_string()),
+		}
+	}
+	Ok(held)
+}
+
+/// Wait for every exclusive lock in `ids` (already sorted and deduplicated) in canonical order.
+async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+	let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
+		let mut st = lock(&s.st);
+		ids.iter().map(|id| named_lock(&mut st.exclusive, id.clone())).collect()
+	};
+	let mut held = Vec::with_capacity(mutexes.len());
+	for m in mutexes {
+		held.push(m.lock_owned().await);
+	}
+	held
+}
+
+/// Acquire a job's group slot, all exclusive/runner/device locks and node slot in one fixed lock order.
+///
+/// Lock order for every job (both admission modes, sandboxed or not, with or without `queue_s`, across `jobs.admit`
+/// reloads):
+///   1. `GroupSlot` (group `max_jobs`)
+///   2. `exclusive[id]` (every matching `exclusive = true` capability, runner and GPU, in one sorted pass)
+///   3. `NodeSlot` (`slots` semaphore in slots mode; `RoomSlot` in load mode)
+///   4. `ws_lock` (workspace folder, taken in `run_job` after `acquire_slot`)
+///
+/// No path takes a later lock and then waits for an earlier one. In load mode a job waiting on an exclusive lock
+/// holds no `RoomSlot` (neither `max_jobs` nor memory) and its run-time timer has not started; without `queue_s` a
+/// busy lock refuses at once. In slots mode a second job for a busy exclusive capability or runner still waits for
+/// it (when a slot is free at arrival) before taking its slot.
 async fn acquire_slot<'a>(
 	s: &'a Shared,
 	job: JobId,
 	spec: &JobSpec,
 	group: Option<&GroupConfig>,
-	width: u32,
-	load: bool,
-	device: Option<&str>,
+	need: SlotNeed<'_>,
 	kill: &mut KillRx,
 	sink: &mut Sink,
 ) -> Result<
 	(
 		Option<GroupSlot<'a>>,
+		Vec<tokio::sync::OwnedMutexGuard<()>>,
 		NodeSlot<'a>,
-		Option<tokio::sync::OwnedMutexGuard<()>>,
 	),
 	End,
 > {
-	let own = device.is_some();
 	// `None`: the group is full; `Some(None)`: the job has no group.
 	let gs: Option<Option<GroupSlot<'a>>> = match group {
 		Some(g) => s.take_group_slot(g).map(Some),
 		None => Some(None),
 	};
 	let mut why = None;
+	let mut busy_exclusive = false;
 	if gs.is_some() {
-		if let Some(dev) = device {
-			let l = named_lock(&mut lock(&s.st).exclusive, dev.to_string());
-			match l.try_lock_owned() {
-				Ok(dg) => match s.try_node_slot(load, width, spec.mem_mb, true) {
-					Ok(n) => return Ok((gs.flatten(), n, Some(dg))),
-					Err(w) => why = Some(w),
-				},
-				Err(_) => why = Some(format!("{dev} is busy")),
-			}
-		} else {
-			match s.try_node_slot(load, width, spec.mem_mb, false) {
-				Ok(n) => return Ok((gs.flatten(), n, None)),
-				Err(w) => why = Some(w),
+		match try_exclusive(s, need.locks) {
+			Ok(ex) => match s.try_node_slot(need.load, need.width, spec.mem_mb, need.own) {
+				Ok(n) => return Ok((gs.flatten(), ex, n)),
+				Err(w) => {
+					drop(ex);
+					why = Some(w);
+				}
+			},
+			Err(id) => {
+				busy_exclusive = true;
+				why = Some(format!("{id} is busy"));
 			}
 		}
 	}
 	let Some(q) = spec.queue_s else {
+		// Slots mode: a second job for a busy exclusive capability or runner waits for it (in the same lock order).
+		if !need.load && gs.is_some() && busy_exclusive && s.slots.available_permits() > 0 {
+			let limit = time_limit(&s.cfg, spec, group);
+			let wait = async {
+				let ex = lock_exclusive(s, need.locks).await;
+				s.node_slot(false, need.width, spec.mem_mb, false)
+					.await
+					.map(|n| (gs.flatten(), ex, n))
+			};
+			return match or_kill(kill, tokio::time::timeout(Duration::from_secs(limit), wait)).await? {
+				Ok(x) => x,
+				Err(_) => Err(End::Stop(Stop::Kill(Kill::Timeout))),
+			};
+		}
 		return Err(End::Rejected(match (group, &gs) {
 			(Some(g), None) => group_full(g),
+			_ if !need.load && busy_exclusive => "no free slot".into(),
 			_ => why.unwrap_or_else(|| "no free slot".into()),
 		}));
 	};
@@ -1204,30 +1285,26 @@ async fn acquire_slot<'a>(
 			(None, Some(g)) => Some(group_slot(s, g).await),
 			(None, None) => None,
 		};
-		// Wait for the device before taking room, so queued device jobs count neither toward max_jobs nor young memory.
-		let dg = match device {
-			Some(dev) => {
-				let l = named_lock(&mut lock(&s.st).exclusive, dev.to_string());
-				Some(l.lock_owned().await)
-			}
-			None => None,
-		};
-		s.node_slot(load, width, spec.mem_mb, own).await.map(|n| (gs, n, dg))
+		let ex = lock_exclusive(s, need.locks).await;
+		s.node_slot(need.load, need.width, spec.mem_mb, need.own)
+			.await
+			.map(|n| (gs, ex, n))
 	};
 	let r = or_kill(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
 	match r? {
 		Ok(x) => x,
-		Err(_) => Err(End::Rejected(match group {
-			Some(g) if s.group_full(g) => format!("{} within {q} s", group_full(g)),
-			_ if device.is_some_and(|d| s.device_busy(d)) => {
-				format!("{} is busy (waited {q} s)", device.unwrap_or_default())
-			}
-			_ if load => match s.room_for(width, spec.mem_mb, own) {
+		Err(_) => Err(End::Rejected(if let Some(g) = group.filter(|g| s.group_full(g)) {
+			format!("{} within {q} s", group_full(g))
+		} else if let Some(id) = s.busy_lock(need.locks) {
+			format!("{id} is busy (waited {q} s)")
+		} else if need.load {
+			match s.room_for(need.width, spec.mem_mb, need.own) {
 				Err(why) => format!("{why} (waited {q} s)"),
 				Ok(()) => format!("no room within {q} s"),
-			},
-			_ => format!("no free slot within {q} s"),
+			}
+		} else {
+			format!("no free slot within {q} s")
 		})),
 	}
 }
@@ -1275,18 +1352,21 @@ async fn run_job(
 		runner,
 	)
 	.map_err(End::Rejected)?;
-	// Load mode: an unsandboxed job on a runner or GPU here takes that device's one slot, not measured room.
 	let load = s.load();
 	let sandboxed = !matches!(mode, Mode::Plain);
-	let device = load.then(|| s.device(caps.as_deref(), &needs, sandboxed)).flatten();
-	let (_group_slot, node_slot, device_guard) = acquire_slot(
+	let own = load && !sandboxed && s.device(caps.as_deref(), &needs).is_some();
+	let locks = s.exclusive_locks(caps.as_deref(), &needs);
+	let (_group_slot, exclusive_guards, node_slot) = acquire_slot(
 		s,
 		job,
 		&spec,
 		group,
-		s.width(group),
-		load,
-		device.as_deref(),
+		SlotNeed {
+			width: s.width(group),
+			load,
+			own,
+			locks: &locks,
+		},
 		&mut kill,
 		sink,
 	)
@@ -1343,22 +1423,6 @@ async fn run_job(
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
 	}
 
-	let mut exclusive: Vec<&str> = s
-		.cfg
-		.capabilities
-		.iter()
-		.filter(|c| {
-			c.exclusive && Some(c.id.as_str()) != device.as_deref() && needs.iter().any(|r| r.matches_id(&declared(c)))
-		})
-		.map(|c| c.id.as_str())
-		.collect();
-	exclusive.sort_unstable();
-	exclusive.dedup();
-	let mut held = Vec::new();
-	for id in exclusive {
-		let l = named_lock(&mut lock(&s.st).exclusive, id.to_string());
-		held.push(or_kill(&mut kill, l.lock_owned()).await?);
-	}
 	s.mark_started(job);
 	s.set_state(job, "running");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
@@ -1401,8 +1465,7 @@ async fn run_job(
 		u.busy -= 1;
 		u.last = Some(Instant::now());
 	}
-	drop(held);
-	drop(device_guard);
+	drop(exclusive_guards);
 	r?;
 
 	s.set_state(job, "returning");

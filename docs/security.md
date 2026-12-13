@@ -249,14 +249,15 @@ and the introduction limits below.
 
 In load mode an unsandboxed job that names a runner or a GPU of this node skips the CPU room: a trusted peer allowed
 `jobs` can use that to start a job on that device while CPUs are full. A sandboxed job gets no device bypass and
-passes the usual CPU, memory, queue and in-use checks. A device job takes its device's lock before taking room (one
-per device at a time; a busy device refuses a non-queued job, and a queued one holds neither `jobs.max_jobs` nor
-young memory while waiting), within `jobs.max_jobs`, `jobs.max_load` and the memory floor, pinned to `cpus_per_job`
-CPUs, and a group's own `max_jobs` still applies. A node that must not take such jobs while busy sets
-`jobs.max_load`. Waiting load-mode jobs start in arrival order, so a queued job holds later ones back, for at most
-10 minutes from its arrival and only while jobs are running here (a waiter that still does not fit with no jobs
-running stops blocking others). One whose memory ask (at least 1 GiB for a plain job) is above the total memory less
-the floor is refused at once. A group's waiting jobs hold its `max_jobs` slots.
+passes the usual CPU, memory, queue and in-use checks. Every job (both admission modes, sandboxed or not) takes its
+group slot, then all needed `exclusive`, runner and GPU locks in one sorted pass, then its node slot or room, then
+its workspace lock. In load mode a busy lock refuses a non-queued job at once, and a queued job holds neither
+`jobs.max_jobs` nor young memory (and sends no `Accepted`) while waiting; `jobs.max_jobs`, `jobs.max_load`, the
+memory floor, CPU pinning and a group's `max_jobs` still apply. A node that must not take unsandboxed device jobs
+while busy sets `jobs.max_load`. Waiting load-mode jobs start in arrival order, so a queued job holds later ones
+back, for at most 10 minutes from its arrival and only while jobs are running here (a waiter that still does not fit
+with no jobs running stops blocking others). One whose memory ask (at least 1 GiB for a plain job) is above the
+total memory less the floor is refused at once. A group's waiting jobs hold its `max_jobs` slots.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from

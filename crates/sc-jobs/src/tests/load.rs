@@ -758,3 +758,605 @@ async fn cancelling_the_head_waiting_job_unblocks_the_next_waiter() {
 	narrow1.0.await.unwrap().unwrap();
 	let _ = wide.0.await;
 }
+
+/// Like `Net`, with a per-job gate that pauses `Blob`/`InputsDone` frames after `Need` (so a test can hold a job
+/// inside `sync_in`) and records which jobs received `Accepted` or `Need`.
+struct GatedNet {
+	home: tempfile::TempDir,
+	root: PathBuf,
+	origin: Arc<Origin>,
+	exec: Arc<Executor>,
+	nodes: Vec<NodeStatus>,
+	/// `(held_job, buffered_frames)` under one lock so `release_inputs` neither orphans nor reorders frames.
+	gate: Arc<Mutex<(Option<JobId>, Vec<JobFrame>)>>,
+	needed: Arc<Mutex<HashSet<JobId>>>,
+	accepted: Arc<Mutex<HashSet<JobId>>>,
+}
+
+fn gated_net(alpha: Config, beta: Config) -> GatedNet {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (ap, bp) = (
+		Paths::from_home(&home.path().join("alpha")),
+		Paths::from_home(&home.path().join("beta")),
+	);
+	let (atx, mut arx) = mpsc::channel::<(String, JobFrame)>(64);
+	let (btx, mut brx) = mpsc::channel::<(String, JobFrame)>(64);
+	let caps: Vec<sc_proto::Capability> = beta.capabilities.iter().map(declared).collect();
+	let nodes = vec![
+		status("alpha", 0, vec![]),
+		status("beta", beta.jobs.ceiling(4), caps.clone()),
+	];
+	let path = std::env::var("PATH").unwrap();
+	let exec = Arc::new(Executor::new(Arc::new(beta), bp, path, Arc::new(|_| true), btx));
+	exec.set_caps(caps);
+	let origin = Arc::new(Origin::new(Arc::new(alpha), ap, atx, Arc::new(|_| true)));
+	let gate: Arc<Mutex<(Option<JobId>, Vec<JobFrame>)>> = Arc::default();
+	let needed: Arc<Mutex<HashSet<JobId>>> = Arc::default();
+	let accepted: Arc<Mutex<HashSet<JobId>>> = Arc::default();
+	let (e2, g2) = (exec.clone(), gate.clone());
+	tokio::spawn(async move {
+		while let Some((_, f)) = arx.recv().await {
+			let mut g = g2.lock().unwrap();
+			if matches!(f.msg, JobMsg::Blob { .. } | JobMsg::InputsDone) && g.0 == Some(f.job) {
+				g.1.push(f);
+			} else {
+				e2.deliver("alpha", f);
+			}
+		}
+	});
+	let (o2, n2, a2) = (origin.clone(), needed.clone(), accepted.clone());
+	tokio::spawn(async move {
+		while let Some((_, f)) = brx.recv().await {
+			match &f.msg {
+				JobMsg::Need { .. } => {
+					n2.lock().unwrap().insert(f.job);
+				}
+				JobMsg::Accepted { .. } => {
+					a2.lock().unwrap().insert(f.job);
+				}
+				_ => {}
+			}
+			o2.deliver("beta", f);
+		}
+	});
+	GatedNet {
+		home,
+		root,
+		origin,
+		exec,
+		nodes,
+		gate,
+		needed,
+		accepted,
+	}
+}
+
+impl GatedNet {
+	fn req(&self, shell: &str) -> RunRequest {
+		RunRequest {
+			root: self.root.to_string_lossy().into(),
+			cwd: self.root.to_string_lossy().into(),
+			shell: Some(shell.into()),
+			return_changed: true,
+			..Default::default()
+		}
+	}
+
+	fn start_id(
+		&self,
+		id: JobId,
+		req: RunRequest,
+	) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<JobEvent>) {
+		let (tx, rx) = mpsc::channel(1024);
+		let (o, nodes) = (self.origin.clone(), self.nodes.clone());
+		(tokio::spawn(async move { o.run(id, req, nodes, tx).await }), rx)
+	}
+
+	fn hold_inputs(&self, id: JobId) {
+		self.gate.lock().unwrap().0 = Some(id);
+	}
+
+	fn release_inputs(&self) {
+		let mut g = self.gate.lock().unwrap();
+		g.0 = None;
+		for f in g.1.drain(..) {
+			self.exec.deliver("alpha", f);
+		}
+	}
+
+	fn saw_need(&self, id: JobId) -> bool {
+		self.needed.lock().unwrap().contains(&id)
+	}
+
+	fn saw_accepted(&self, id: JobId) -> bool {
+		self.accepted.lock().unwrap().contains(&id)
+	}
+}
+
+fn vm_cap(id: &str, exclusive: bool, sandbox_ok: bool) -> sc_config::CapabilityConfig {
+	sc_config::CapabilityConfig {
+		id: id.into(),
+		exclusive,
+		sandbox_ok,
+		runner: Some(sc_config::RunnerConfig {
+			run: "cd {workdir}/{cwd} && sh -c {cmd_sh}".into(),
+			..Default::default()
+		}),
+		..Default::default()
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlock_room_slot_vs_exclusive_vm_in_load_mode() {
+	let mut beta = load_cfg("beta", Some(1));
+	beta.capabilities.push(vm_cap("vm/test", true, true));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	g.exec.set_reading(idle(4));
+	write(&g.root, "a.txt", "hi\n");
+
+	let j1 = JobId::random();
+	let j2 = JobId::random();
+	g.hold_inputs(j1);
+	let (h1, mut rx1) = g.start_id(
+		j1,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			sandbox: true,
+			..g.req("echo one")
+		},
+	);
+	eventually("sandboxed job 1 to enter sync_in", || g.saw_need(j1)).await;
+
+	let (h2, mut rx2) = g.start_id(
+		j2,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			queue_s: Some(30),
+			no_inputs: true,
+			..g.req("echo two")
+		},
+	);
+	let evs2 = until_queued(&mut rx2).await;
+	g.release_inputs();
+
+	let (r1, evs1, r2, evs2) = tokio::time::timeout(Duration::from_secs(4), async {
+		let evs1 = rest(&mut rx1, Vec::new()).await;
+		let r1 = h1.await.unwrap();
+		let evs2 = rest(&mut rx2, evs2).await;
+		let r2 = h2.await.unwrap();
+		(r1, evs1, r2, evs2)
+	})
+	.await
+	.expect("RoomSlot vs exclusive[vm] deadlocked");
+	r1.unwrap();
+	r2.unwrap();
+	assert_eq!(output(&evs1, Stream::Stdout), "one\n");
+	assert_eq!(output(&evs2, Stream::Stdout), "two\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlock_ws_lock_vs_exclusive_vm_in_load_mode() {
+	let mut beta = load_cfg("beta", Some(4));
+	beta.capabilities.push(vm_cap("vm/test", true, true));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	g.exec.set_reading(idle(4));
+	write(&g.root, "a.txt", "hi\n");
+
+	// Idle load-mode node, no queue_s, same origin and workspace.
+	let j1 = JobId::random();
+	let j2 = JobId::random();
+	g.hold_inputs(j1);
+	let (h1, mut rx1) = g.start_id(
+		j1,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			sandbox: true,
+			..g.req("echo one")
+		},
+	);
+	eventually("sandboxed job 1 in sync_in", || g.saw_need(j1)).await;
+
+	let (h2, _rx2) = g.start_id(
+		j2,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			..g.req("echo two")
+		},
+	);
+	eventually("job 2 to be refused or reach syncing", || {
+		h2.is_finished() || in_state(g.exec.running(), "syncing") == 2
+	})
+	.await;
+	if !h2.is_finished() {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	g.release_inputs();
+
+	let (r1, evs1, r2) = tokio::time::timeout(Duration::from_secs(4), async {
+		let evs1 = rest(&mut rx1, Vec::new()).await;
+		let r1 = h1.await.unwrap();
+		let r2 = h2.await.unwrap();
+		(r1, evs1, r2)
+	})
+	.await
+	.expect("ws_lock vs exclusive[vm] deadlocked");
+	r1.unwrap();
+	assert_eq!(output(&evs1, Stream::Stdout), "one\n");
+	let e2 = format!("{:#}", r2.unwrap_err());
+	assert!(e2.contains("vm/test is busy"), "{e2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlock_admit_reload_slots_to_load_ws_lock_vs_exclusive() {
+	let mut beta = cfg("beta", 2);
+	beta.capabilities.push(vm_cap("vm/test", true, true));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	g.exec.set_reading(idle(4));
+	write(&g.root, "a.txt", "hi2\n");
+
+	// Pre-reload slots-mode job vs post-reload load-mode job on the same workspace.
+	let j3 = JobId::random();
+	let j4 = JobId::random();
+	g.hold_inputs(j3);
+	let (h3, mut rx3) = g.start_id(
+		j3,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			..g.req("echo slots")
+		},
+	);
+	eventually("slots-mode job 3 in sync_in", || g.saw_need(j3)).await;
+	g.exec.set_admit(Admit::Load);
+
+	let (h4, mut rx4) = g.start_id(
+		j4,
+		RunRequest {
+			needs: vec!["vm/test".into()],
+			queue_s: Some(10),
+			..g.req("echo load")
+		},
+	);
+	eventually("load-mode job 4 to queue or reach syncing", || {
+		in_state(g.exec.running(), "queued") == 1 || in_state(g.exec.running(), "syncing") == 2
+	})
+	.await;
+	if in_state(g.exec.running(), "syncing") == 2 {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	g.release_inputs();
+
+	let (r3, evs3, r4, evs4) = tokio::time::timeout(Duration::from_secs(4), async {
+		let evs3 = rest(&mut rx3, Vec::new()).await;
+		let r3 = h3.await.unwrap();
+		let evs4 = rest(&mut rx4, Vec::new()).await;
+		let r4 = h4.await.unwrap();
+		(r3, evs3, r4, evs4)
+	})
+	.await
+	.expect("reload Slots -> Load deadlocked on ws_lock vs exclusive[vm]");
+	r3.unwrap();
+	r4.unwrap();
+	assert_eq!(output(&evs3, Stream::Stdout), "slots\n");
+	assert_eq!(output(&evs4, Stream::Stdout), "load\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlock_canonical_exclusive_order_sandboxed_vs_unsandboxed() {
+	let mut beta = load_cfg("beta", Some(4));
+	beta.capabilities.push(sc_config::CapabilityConfig {
+		id: "device/a".into(),
+		exclusive: true,
+		..Default::default()
+	});
+	beta.capabilities.push(vm_cap("vm/z", true, true));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	g.exec.set_reading(idle(4));
+	write(&g.root, "a.txt", "hi\n");
+
+	let j1 = JobId::random();
+	let j2 = JobId::random();
+	g.hold_inputs(j1);
+	let (h1, mut rx1) = g.start_id(
+		j1,
+		RunRequest {
+			needs: vec!["device/a".into(), "vm/z".into()],
+			..g.req("echo j1")
+		},
+	);
+	eventually("unsandboxed job 1 in sync_in", || g.saw_need(j1)).await;
+
+	let (h2, mut rx2) = g.start_id(
+		j2,
+		RunRequest {
+			needs: vec!["device/a".into(), "vm/z".into()],
+			sandbox: true,
+			queue_s: Some(10),
+			no_inputs: true,
+			..g.req("echo j2")
+		},
+	);
+	eventually("sandboxed job 2 queued or waiting on exclusive", || {
+		in_state(g.exec.running(), "queued") == 1 || in_state(g.exec.running(), "syncing") == 2
+	})
+	.await;
+	if in_state(g.exec.running(), "syncing") == 2 {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	g.release_inputs();
+
+	let (r1, evs1, r2, evs2) = tokio::time::timeout(Duration::from_secs(4), async {
+		let evs1 = rest(&mut rx1, Vec::new()).await;
+		let r1 = h1.await.unwrap();
+		let evs2 = rest(&mut rx2, Vec::new()).await;
+		let r2 = h2.await.unwrap();
+		(r1, evs1, r2, evs2)
+	})
+	.await
+	.expect("exclusive lock order deadlocked between unsandboxed and sandboxed jobs");
+	r1.unwrap();
+	r2.unwrap();
+	assert_eq!(output(&evs1, Stream::Stdout), "j1\n");
+	assert_eq!(output(&evs2, Stream::Stdout), "j2\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlock_canonical_exclusive_order_swapped_runners() {
+	let mut beta = load_cfg("beta", Some(4));
+	beta.capabilities.push(vm_cap("vm/a/1", true, false));
+	beta.capabilities.push(vm_cap("vm/b/1", true, false));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	g.exec.set_reading(idle(4));
+	write(&g.root, "a.txt", "hi2\n");
+
+	let j3 = JobId::random();
+	let j4 = JobId::random();
+	g.hold_inputs(j3);
+	let (h3, mut rx3) = g.start_id(
+		j3,
+		RunRequest {
+			needs: vec!["vm/a".into(), "vm/b/1".into()],
+			..g.req("echo j3")
+		},
+	);
+	eventually("job 3 in sync_in", || g.saw_need(j3)).await;
+
+	let (h4, mut rx4) = g.start_id(
+		j4,
+		RunRequest {
+			needs: vec!["vm/a/1".into(), "vm/b".into()],
+			queue_s: Some(10),
+			no_inputs: true,
+			..g.req("echo j4")
+		},
+	);
+	eventually("job 4 queued or waiting on exclusive", || {
+		in_state(g.exec.running(), "queued") == 1 || in_state(g.exec.running(), "syncing") == 2
+	})
+	.await;
+	if in_state(g.exec.running(), "syncing") == 2 {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	g.release_inputs();
+
+	let (r3, evs3, r4, evs4) = tokio::time::timeout(Duration::from_secs(4), async {
+		let evs3 = rest(&mut rx3, Vec::new()).await;
+		let r3 = h3.await.unwrap();
+		let evs4 = rest(&mut rx4, Vec::new()).await;
+		let r4 = h4.await.unwrap();
+		(r3, evs3, r4, evs4)
+	})
+	.await
+	.expect("swapped runner need specificity deadlocked");
+	r3.unwrap();
+	r4.unwrap();
+	assert_eq!(output(&evs3, Stream::Stdout), "j3\n");
+	assert_eq!(output(&evs4, Stream::Stdout), "j4\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sandboxed_jobs_on_non_exclusive_sandbox_ok_runner_never_overlap() {
+	let mut beta = load_cfg("beta", Some(4));
+	beta.capabilities.push(vm_cap("vm/sandboxed", false, true));
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	n.exec.set_reading(idle(4));
+
+	let lockdir = n.home.path().join("vm-lock");
+	let started = n.home.path().join("started");
+	let stop = n.home.path().join("stop");
+	let first_cmd = format!(
+		"mkdir '{0}' || exit 9; : > '{1}'; while [ ! -e '{2}' ]; do sleep 0.05; done; rmdir '{0}'",
+		lockdir.display(),
+		started.display(),
+		stop.display()
+	);
+	let (h1, mut rx1) = n.start(RunRequest {
+		needs: vec!["vm/sandboxed".into()],
+		sandbox: true,
+		no_inputs: true,
+		..n.req(&first_cmd)
+	});
+	eventually("first sandboxed job inside runner", || started.exists()).await;
+
+	// Load mode without queue_s: refused at once instead of overlapping.
+	let (r2, evs2) = n
+		.run(RunRequest {
+			needs: vec!["vm/sandboxed".into()],
+			sandbox: true,
+			no_inputs: true,
+			..n.req(&format!("mkdir '{0}' || exit 9; rmdir '{0}'", lockdir.display()))
+		})
+		.await;
+	let e2 = format!(
+		"{:#}",
+		r2.expect_err(&format!("second sandboxed job overlapped: {evs2:?}"))
+	);
+	assert!(e2.contains("vm/sandboxed is busy"), "{e2}");
+
+	// Load mode with queue_s: queues and runs only after job 1 releases the runner.
+	let (h3, mut rx3) = n.start(RunRequest {
+		needs: vec!["vm/sandboxed".into()],
+		sandbox: true,
+		queue_s: Some(10),
+		no_inputs: true,
+		..n.req(&format!(
+			"mkdir '{0}' || exit 9; rmdir '{0}'; echo second",
+			lockdir.display()
+		))
+	});
+	let evs3 = until_queued(&mut rx3).await;
+	assert_eq!(in_state(n.exec.running(), "running"), 1, "{:?}", n.exec.running());
+	fs::write(&stop, "").unwrap();
+	let evs1 = rest(&mut rx1, Vec::new()).await;
+	h1.await.unwrap().unwrap();
+	assert_eq!(exit_code(&evs1), Some(0), "{evs1:?}");
+	let evs3 = rest(&mut rx3, evs3).await;
+	h3.await.unwrap().unwrap();
+	assert_eq!(exit_code(&evs3), Some(0), "{evs3:?}");
+	assert_eq!(output(&evs3, Stream::Stdout), "second\n");
+
+	// Fixed-slot mode without queue_s: two sandboxed jobs on the runner still never overlap.
+	n.exec.set_admit(Admit::Slots);
+	let script = format!("mkdir '{0}' || exit 9; sleep 0.25; rmdir '{0}'", lockdir.display());
+	let a = n.start(RunRequest {
+		needs: vec!["vm/sandboxed".into()],
+		sandbox: true,
+		no_inputs: true,
+		..n.req(&script)
+	});
+	let b = n.start(RunRequest {
+		needs: vec!["vm/sandboxed".into()],
+		sandbox: true,
+		no_inputs: true,
+		..n.req(&script)
+	});
+	for (h, mut rx) in [a, b] {
+		let evs = rest(&mut rx, Vec::new()).await;
+		h.await.unwrap().unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+		assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_waiting_for_a_busy_exclusive_runner_holds_no_room_and_sends_no_accepted() {
+	let mut beta = load_cfg("beta", Some(2));
+	beta.jobs.cpus_per_job = 1;
+	beta.capabilities.push(vm_cap("vm/sandboxed", true, true));
+	let g = gated_net(cfg("alpha", 0), beta);
+	let base = Instant::now();
+	g.exec.set_clock(Arc::new(move || base));
+	// 10 GB total (1024 MB floor), 4000 MB avail -> 2976 MB free.
+	// Job 1 takes 1000 MB -> 1976 MB left (>= 1024 MB for a plain job).
+	// Queued sandboxed Job 3 asks 2500 MB -> pinning young memory while waiting would block the plain job.
+	g.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (stop1, stop3) = (g.home.path().join("stop1"), g.home.path().join("stop3"));
+	let blocking_req = |stop: &Path| RunRequest {
+		no_inputs: true,
+		..g.req(&format!("while [ ! -e '{}' ]; do sleep 0.05; done", stop.display()))
+	};
+	let j1 = JobId::random();
+	let (h1, _rx1) = g.start_id(
+		j1,
+		RunRequest {
+			needs: vec!["vm/sandboxed".into()],
+			mem_mb: Some(1_000),
+			..blocking_req(&stop1)
+		},
+	);
+	eventually("job 1 running on vm", || in_state(g.exec.running(), "running") == 1).await;
+
+	// Without queue_s: refused at once, never Accepted.
+	let j2 = JobId::random();
+	let (h2, _rx2) = g.start_id(
+		j2,
+		RunRequest {
+			needs: vec!["vm/sandboxed".into()],
+			sandbox: true,
+			no_inputs: true,
+			..g.req("echo nope")
+		},
+	);
+	let r2 = tokio::time::timeout(Duration::from_secs(2), h2)
+		.await
+		.expect("non-queued sandboxed job on busy exclusive runner hung")
+		.unwrap();
+	let e2 = format!("{:#}", r2.expect_err("non-queued sandboxed job must be refused"));
+	assert!(e2.contains("vm/sandboxed is busy"), "{e2}");
+	assert!(!g.saw_accepted(j2), "refused job must send no Accepted");
+
+	// With queue_s: waits without holding max_jobs, memory or starting its run-time timer, and sends no Accepted.
+	let j3 = JobId::random();
+	let (h3, mut rx3) = g.start_id(
+		j3,
+		RunRequest {
+			needs: vec!["vm/sandboxed".into()],
+			sandbox: true,
+			queue_s: Some(30),
+			mem_mb: Some(2_500),
+			timeout_s: Some(1),
+			..blocking_req(&stop3)
+		},
+	);
+	let _ = tokio::time::timeout(Duration::from_secs(2), until_queued(&mut rx3))
+		.await
+		.expect("sandboxed job 3 never queued");
+	assert!(!g.saw_accepted(j3), "waiting sandboxed job must send no Accepted");
+	assert_eq!(
+		g.exec.slots().busy,
+		1,
+		"waiting sandboxed job must not count toward max_jobs"
+	);
+	assert!(
+		g.exec.slots().room > 0,
+		"waiting sandboxed job must not zero room while waiting on runner"
+	);
+
+	// Plain job still fits (proves job 3 holds neither max_jobs nor 2500 MB young memory).
+	let jp = JobId::random();
+	let (hp, mut rxp) = g.start_id(
+		jp,
+		RunRequest {
+			no_inputs: true,
+			..g.req("echo plain")
+		},
+	);
+	let evsp = tokio::time::timeout(Duration::from_secs(3), rest(&mut rxp, Vec::new()))
+		.await
+		.expect("plain job blocked while sandboxed job waited on runner");
+	hp.await.unwrap().expect("plain job must fit");
+	assert_eq!(output(&evsp, Stream::Stdout), "plain\n");
+
+	// Wait past job 3's 1 s timeout_s while it still waits for the runner: its run time has not started yet.
+	tokio::time::sleep(Duration::from_millis(1200)).await;
+	assert!(!g.saw_accepted(j3), "still waiting: must not have sent Accepted");
+	assert!(
+		!h3.is_finished(),
+		"run-time timer must not fire while waiting on runner"
+	);
+
+	fs::write(&stop1, "").unwrap();
+	h1.await.unwrap().unwrap();
+	eventually("job 3 running after job 1", || {
+		in_state(g.exec.running(), "running") == 1
+	})
+	.await;
+	assert!(g.saw_accepted(j3), "job 3 sends Accepted once it starts");
+	fs::write(&stop3, "").unwrap();
+	h3.await.unwrap().unwrap();
+}
