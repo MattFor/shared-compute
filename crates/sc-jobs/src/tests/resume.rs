@@ -863,3 +863,78 @@ async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
 	}
 	assert_eq!(sent, ["Resume 1", "Got 6"]);
 }
+
+/// An origin alone, its frames collected, and a no-inputs request for a job in `home`.
+fn lone_origin(home: &Path) -> (Arc<Origin>, Paths, mpsc::Receiver<(String, JobFrame)>, RunRequest) {
+	let root = home.join("project");
+	fs::create_dir_all(&root).unwrap();
+	let paths = Paths::from_home(&home.join("alpha"));
+	let (tx, rx) = mpsc::channel(64);
+	let o = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		paths.clone(),
+		tx,
+		Arc::new(|_| true),
+	));
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		cwd: root.to_string_lossy().into(),
+		shell: Some("x".into()),
+		no_inputs: true,
+		..Default::default()
+	};
+	(o, paths, rx, req)
+}
+
+/// A node with `job_resume` that refuses the job keeps no record behind: the job goes on elsewhere as one a restart
+/// cancels.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_leaves_no_record_behind() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, paths, mut out, req) = lone_origin(home.path());
+	let mut beta = status("beta", 1, vec![]);
+	beta.info.job_resume = true;
+	let nodes = vec![status("alpha", 0, vec![]), beta, status("gamma", 1, vec![])];
+	let job = JobId::random();
+	let o2 = o.clone();
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	let record = paths.running_jobs().join(format!("{job}.cbor"));
+	let (to, f) = out.recv().await.unwrap();
+	assert!(
+		to == "beta" && matches!(f.msg, JobMsg::Submit(ref s) if s.resume),
+		"{to}"
+	);
+	assert!(record.exists());
+	let msg = JobMsg::Rejected { reason: "busy".into() };
+	o.deliver("beta", JobFrame { job, seq: 1, msg });
+	let (to, f) = out.recv().await.unwrap();
+	assert!(
+		to == "gamma" && matches!(f.msg, JobMsg::Submit(ref s) if !s.resume),
+		"{to}"
+	);
+	assert!(!record.exists(), "no record of beta's try");
+	assert_eq!(o.hand_over().len(), 1, "a restart cancels it");
+	let msg = JobMsg::Error { reason: "over".into() };
+	o.deliver("gamma", JobFrame { job, seq: 1, msg });
+	assert!(run.await.unwrap().is_err());
+}
+
+/// An executor that ends a job while its origin hands its jobs over leaves nothing for the next daemon to take up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_fails_during_a_restart_keeps_no_record() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, paths, mut out, req) = lone_origin(home.path());
+	let mut beta = status("beta", 1, vec![]);
+	beta.info.job_resume = true;
+	let job = JobId::random();
+	let o2 = o.clone();
+	let nodes = vec![status("alpha", 0, vec![]), beta];
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	out.recv().await.unwrap();
+	assert_eq!(fs::read_dir(paths.running_jobs()).unwrap().count(), 2);
+	assert!(o.hand_over().is_empty(), "kept for the next daemon");
+	let msg = JobMsg::Error { reason: "over".into() };
+	o.deliver("beta", JobFrame { job, seq: 1, msg });
+	assert!(run.await.unwrap().is_err());
+	assert_eq!(fs::read_dir(paths.running_jobs()).unwrap().count(), 0);
+}

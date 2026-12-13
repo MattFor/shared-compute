@@ -719,7 +719,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
     the job" still hold). Never `argv`, `shell`, `env` or output. `<job>.got` beside it holds the last `seq` the
     origin acknowledged. A stop (`--stop`, `Shutdown` or a signal) deletes both; so does the end of the job, once
-    its client has the end. Only `Restart`, a crash or a kill leave them.
+    its client has the end, and a `Rejected` or `Error` from the executor, during a `Restart` too (it no longer holds
+    the job; one placed on the next node, or here, is then one a restart cancels). Only `Restart`, a crash or a kill
+    leave them.
   - **Order**: the executor numbers its frames of a job in `JobFrame.seq` from 1. The origin takes them only in that
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
     once until it takes more. A frame with `seq` 0 (a refusal) always passes.

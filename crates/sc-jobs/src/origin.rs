@@ -509,6 +509,12 @@ impl Shared {
 		}
 	}
 
+	/// The executor no longer holds `job` (it refused or ended it): its record goes, and a restart cancels it.
+	fn unheld(&self, job: JobId) {
+		resume::remove(&self.paths, job);
+		self.update(job, |e| e.resumable = false);
+	}
+
 	/// A job's end: its entry and record go, and a failure reaches its reader. A failure while the daemon hands its
 	/// jobs over (the mesh going down) keeps the record for the next daemon.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
@@ -906,7 +912,13 @@ impl Shared {
 					a.take(seq, &msg);
 				}
 				match msg {
-					JobMsg::Rejected { reason } if !accepted => return Ok(Outcome::Rejected(said(&reason))),
+					JobMsg::Rejected { reason } if !accepted => {
+						// The next node may run it here or without a record.
+						if acks.is_some() {
+							self.unheld(ctx.job);
+						}
+						return Ok(Outcome::Rejected(said(&reason)));
+					}
 					JobMsg::Accepted { .. } => {
 						accepted = true;
 						self.update(ctx.job, |e| e.summary.state = "syncing".into());
@@ -1085,7 +1097,13 @@ impl Shared {
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 						return Ok(Outcome::Done);
 					}
-					JobMsg::Error { reason } => bail!("{node}: {}", said(&reason)),
+					JobMsg::Error { reason } => {
+						// Over there too, even while this daemon hands its jobs over.
+						if acks.is_some() {
+							self.unheld(ctx.job);
+						}
+						bail!("{node}: {}", said(&reason))
+					}
 					other => tracing::debug!("ignoring {} for job {:?}", crate::job_msg_name(&other), ctx.job),
 				}
 			}
