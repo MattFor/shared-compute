@@ -675,10 +675,15 @@ impl Stash {
 		rec.entry.local_removed = false;
 		self.upsert(rec.clone())?;
 		if delete_remote && !left.is_empty() {
+			let then = match as_sent {
+				true => String::new(),
+				false => format!(
+					": 'stash get {} --to DIR --as-sent', with DIR outside the job's folder, takes them as sent",
+					item.short()
+				),
+			};
 			left.push(format!(
-				"the item stays on {holder}, since files were left out: 'stash get {} --to DIR --as-sent', with DIR \
-				 outside the job's folder, takes them as sent",
-				item.short()
+				"the item stays on {holder}, since files were left out or changed{then}"
 			));
 		} else if delete_remote {
 			self.delete_remote(&holder, item).await?;
