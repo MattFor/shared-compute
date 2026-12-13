@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A relay whose write to a closing machine fails no longer drops a message it was halfway through reading.
+
 ## [1.0.3] - 23:38 CET 13-12-2026
 
 ### Fixed
