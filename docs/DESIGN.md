@@ -1455,6 +1455,10 @@ old daemon releases the lock; `--stop` says when a new one answers already.
 stop cancels and waits for the same idle connection), then starts a new one as `--detach` does, or leaves the one a
 client started meanwhile.
 
+`daemon --reload` sends `Reload` to the running daemon without stopping jobs, and starts none when none is running.
+If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
+previous config. `config get` shows which keys need `--restart`.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -2036,7 +2040,7 @@ shared-compute presence [--active]                 every node's presence and whe
 shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
-shared-compute daemon [--foreground | --detach | --stop | --restart] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute daemon [--foreground | --detach | --stop | --restart | --reload] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
