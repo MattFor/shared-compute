@@ -575,6 +575,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				id,
 				to,
 				delete_remote: false,
+				as_sent: false,
 			};
 			return transfer(&mut c, &req).await;
 		}

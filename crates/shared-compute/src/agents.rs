@@ -67,7 +67,7 @@ pub fn hook(agent: &str, event: &str) -> ! {
 async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<String> {
 	let mut session = a.hook_session(event, input)?;
 	session.hooks = true;
-	let (pid, pane) = sc_agents::hook_agent(a, &session.cwd);
+	let (pid, pane, reason) = sc_agents::hook_agent(a, &session.cwd);
 	session.pid = pid;
 	let paths = Paths::resolve().ok()?;
 	let cfg = Config::load(&paths).ok();
@@ -86,6 +86,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			// One bit, never the prompt.
 			person: prompt && sc_agents::person_prompt(input),
 			notes: shows,
+			reason,
 		})
 		.await
 		.ok()?

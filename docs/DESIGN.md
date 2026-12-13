@@ -397,14 +397,19 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   minutes, never longer than it stays known; removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
-  whatever the order of names: the name keeps its key and scope. Only once its introducer stops listing it may
-  another introducer of its scope that lists the same key become its sponsor, within that one's cap of names; the
-  node then has that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  whatever the order of names: the name keeps its key and scope. Another introducer of its scope that lists the same key
+  becomes its sponsor only after those 10 minutes, as for a new name, within that one's cap of names; the node then has
+  that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
+- A `NodeInfo` is at most `policy.node_info_kb` encoded (960 KiB, what one frame carries; 16 to 960). A node refuses a larger one where it arrives,
+  before it stores or relays it, and logs the sender once. A node cuts its own session list first when it would be
+  over, and logs that. A peer entry costs about 2.7 KB (its key) and a prekey about 6.4 KB, so a node at the cap of
+  256 introduced names needs about 710 KB.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
-  skip nodes that would refuse.
+  skip nodes that would refuse. `nodes`, `caps`, `where` and the MCP views show a received `*` only as this node's own
+  name, when it knows that node through an introduction and may send it the work; otherwise they drop it.
 - A node with `jobs.max_jobs = 0` never runs jobs (for small or fragile machines). `jobs.auto_place = false` means it
   runs jobs only when targeted explicitly (`--on NAME`).
 - A peer with `group = "NAME"` has its group's `allow` and `send`; its own lists may only narrow them. What a group
@@ -608,7 +613,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
   still keeps the whole folder. `fetch URL` is `run --no-inputs --needs 'tool/curl:version>=7.20.2' -- curl -fL
   --globoff --proto =http,https,ftp --proto-redir =http,https --retry 3 -o NAME URL`
-  with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
+  with `NAME` brought back (or kept remote). Without `--on`, the CLI's `fetch` first asks for a placement with
+  `elsewhere`: when another node can take it, the job carries `elsewhere`; when none can, it runs here and says so
+  in one line. An `agent` job is rooted at a fresh private folder under this node's
   cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
@@ -622,7 +629,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
   local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a
   folder inside it or one above it. `--to` another folder takes new files too, but still no hidden path and no new
-  executable bit unless `outputs` matched. As with every `get`, a different file in the way stays, and the fetched
+  executable bit unless `outputs` matched; the notes then name `--as-sent`. `--to` another folder with `--as-sent`
+  (`StashGet.as_sent`) takes every file as it was sent, hidden paths and executable bits included; the path checks
+  (no `..`, no symlinked folder) still hold, and `--as-sent` into the job's folder is refused. As with every `get`, a different file in the way stays, and the fetched
   copy goes beside it as `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
   `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
   from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
@@ -897,7 +906,12 @@ Have { hash, link }                         what a path holds: content hash, or 
 
 - **Project and folder**: the project key is the one Notes use. The **root** is the git work tree's top folder,
   else the folder itself. It must lie inside the home folder, below a folder that is not hidden (`~/work/app`, never
-  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. `path`
+  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. It must
+  also lie inside a folder of `workspace.folders` (empty: none; `["~"]`: every folder that is not hidden). Both nodes
+  check this on the real path, for each request, from the live config: on the side that starts a pass (CLI, hint,
+  mirror tick) and on the side that serves it. A mirror whose folder left the list fails its passes and says so in
+  `workspace ls`; a reload applies a change with no restart. The list is the fence for every caller: an agent with a
+  shell runs as the person and can do what the person can, so the MCP and hook fences are not the only line. `path`
   is the root as `~/rel` (or `--at`). The far node checks the supplied key against the folder's computed key.
   This does not prove the peer holds that project: a peer with `workspace` can name any eligible folder and supply
   its key. Outside git, the key is the path itself; for a repository, it comes from `origin`.
@@ -1172,10 +1186,11 @@ restart only when they differ.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
+need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
 32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
@@ -1311,13 +1326,15 @@ ApiRequest =
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
   Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String>,
-             person: bool, notes: bool }
+             person: bool, notes: bool, reason: Option<String> }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
                                              // and keep their better session data when `whoami` announces it again
                                              // and, on events that show text, ask for the pressure hint for a
                                              // subagent (`hint`, empty: the main thread): Hint { line } or Ok;
                                              // `person`: a prompt a person typed (Wake, Limits); `notes`: answer
-                                             // Registered { hint, notes } with the notes to show (Notes)
+                                             // Registered { hint, notes } with the notes to show (Notes);
+                                             // `reason`: why the hook found no agent process, fixed words, logged
+                                             // at debug as one line of at most 200 characters
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken;
                                              // `at_ms`: when its hook event fired
@@ -1327,7 +1344,7 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
-  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
+  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
@@ -1410,6 +1427,10 @@ loses its results, since nothing is left to take them; its executor ends it on `
 stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
 old daemon releases the lock; `--stop` says when a new one answers already.
 
+`daemon --restart` is the form for an update: it stops the daemon exactly as `--stop` does (it names the jobs the
+stop cancels and waits for the same idle connection), then starts a new one as `--detach` does, or leaves the one a
+client started meanwhile.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -1445,6 +1466,35 @@ these differences (all inside the per-OS modules):
 
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
+
+## Settings on the go
+
+Agents may change bounded tunables of their own node; who is trusted stays with the person.
+
+- `sc-config::settable::KEYS` names every key `config set` changes, with its kind (whole number, number, switch,
+  choice, folder list, name list) and bounds. Each is a count, size, time, rate, a switch of a feature of this node, or
+  a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
+  own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
+- Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
+  wake sessions), and every key that names a node, a command or
+  an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
+  or the file.
+- `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
+  value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
+  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
+  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
+  holds the table and that list together.
+- `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
+  `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
+  A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
+  before and after, and reloads.
+- No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
+  `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
+  node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
+  default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its `[env] path`, and its jobs
+  run without a sandbox. An agent with a shell runs as the person: `config set` is no fence against it.
 
 ## Config (complete example)
 
@@ -1555,6 +1605,7 @@ max_total_mb = 4096             # a bigger folder is refused
 bin_days = 14                   # removed and replaced files are kept this long
 bin_mb = 4096                   # and at most this much of them
 conflicts_max = 100             # conflicts one pass resolves; more wait for the next
+folders = []                    # folders (~/x or absolute) that take part in workspaces; ["~"]: all not hidden
 
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none
@@ -1563,6 +1614,7 @@ max_pending = 32                # unauthenticated connections at once
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
+invite_mdns = true              # advertise an open invite on the LAN (invite --no-mdns: not this one)
 
 [[group]]
 name = "hack"
@@ -1910,10 +1962,10 @@ shared-compute [--json] COMMAND                    --json: JSON instead of text 
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... [--sandbox] |
-                   rm NAME | ls | retry NAME
+                   allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER
@@ -1921,6 +1973,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+shared-compute config get [KEY] | set KEY VALUE | unset KEY
+                                                   this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
@@ -1929,12 +1983,12 @@ shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE,
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
-                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] -- CMD...
+                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
-shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
+shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
-shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
+shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
@@ -1943,8 +1997,14 @@ shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | l
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
-shared-compute push NODE PATH...                  files into NODE's received folder
-shared-compute pull NODE PATH [DEST]              a file or folder from NODE (needs `jobs` there)
+shared-compute push NODE PATH... [--hidden]       files into NODE's received folder
+shared-compute pull NODE PATH [DEST] [--hidden]   a file or folder from NODE (needs `jobs` there)
+                                                   run, fetch, push and pull refuse what the MCP fence refuses (a
+                                                   hidden folder of the home folder, shared-compute's own, or a folder
+                                                   holding one) unless --hidden; a person then types y at a terminal,
+                                                   and without one --hidden is refused. A linked git work tree in a
+                                                   hidden folder (its .git is a file) is open to these four, not to
+                                                   MCP tools, unless it is or holds a closed folder
 shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [--icon I] [--cwd DIR]
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:
@@ -1952,7 +2012,7 @@ shared-compute presence [--active]                 every node's presence and whe
 shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
-shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute daemon [--foreground | --detach | --stop | --restart] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP

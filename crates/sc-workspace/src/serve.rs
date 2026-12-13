@@ -93,6 +93,7 @@ impl Workspaces {
 		}
 		let home = self.home()?;
 		let real = root::far(path, key, &home, &root::own_dirs(&self.paths, cfg))?;
+		root::listed(&real, &home, &cfg.workspace.folders, &self.me)?;
 		// The peer holds its folder for a pass, so an older pass of its on this folder is dead there (it restarted).
 		lock(&self.served).retain(|_, s| s.peer != from || s.root != real);
 		let hold = self.hold(&real)?;

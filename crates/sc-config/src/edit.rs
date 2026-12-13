@@ -1,7 +1,7 @@
-//! Comment-preserving edits of `config.toml` (peers, groups and listeners). The CLI and the daemon both edit it, so
-//! each read-change-write holds an exclusive lock on `config.toml.lock` (`locked`).
+//! Comment-preserving edits of `config.toml` (peers, groups, listeners, settings). The CLI and the daemon both edit
+//! it, so each read-change-write holds an exclusive lock on `config.toml.lock` (`locked`).
 
-use crate::{GroupConfig, GroupEdit, PeerConfig};
+use crate::{GroupConfig, GroupEdit, PeerConfig, Permission};
 use anyhow::{Context, Result, bail};
 use sc_proto::PublicKey;
 use std::path::Path;
@@ -385,6 +385,103 @@ fn add_listen_unlocked(f: &Path, addr: &str) -> Result<bool> {
 	Ok(true)
 }
 
+/// Write `doc` to `f` only when its text loads as a config.
+fn write_loading(f: &Path, doc: &DocumentMut) -> Result<()> {
+	crate::Config::parse(&doc.to_string())
+		.context("config.toml would not load after this change; nothing was written")?;
+	write(f, doc)
+}
+
+pub(crate) fn set_key(f: &Path, key: &str, v: Option<toml_edit::Value>) -> Result<bool> {
+	let (section, name) = key.split_once('.').context("a key is SECTION.KEY")?;
+	locked(f, || {
+		let mut doc = read(f)?;
+		let before = doc.to_string();
+		match v {
+			Some(v) => {
+				let t = doc
+					.entry(section)
+					.or_insert(toml_edit::table())
+					.as_table_like_mut()
+					.with_context(|| format!("`{section}` in config.toml is not a table"))?;
+				match t.get_mut(name) {
+					// The old value's spacing and trailing comment stay.
+					Some(Item::Value(old)) => {
+						let decor = old.decor().clone();
+						*old = v;
+						*old.decor_mut() = decor;
+					}
+					_ => drop(t.insert(name, Item::Value(v))),
+				}
+			}
+			None => {
+				if let Some(t) = doc.get_mut(section).and_then(Item::as_table_like_mut) {
+					t.remove(name);
+				}
+			}
+		}
+		if doc.to_string() == before {
+			return Ok(false);
+		}
+		write_loading(f, &doc)?;
+		Ok(true)
+	})
+}
+
+pub(crate) fn peer_allow(
+	f: &Path,
+	name: &str,
+	add: &[Permission],
+	remove: &[Permission],
+) -> Result<(Vec<Permission>, Vec<Permission>)> {
+	locked(f, || {
+		let cfg = load(f)?;
+		let p = cfg
+			.peer(name)
+			.with_context(|| format!("no peer {name}: `shared-compute peer ls` lists them"))?;
+		let mut allow: Vec<Permission> = p.allow.iter().filter(|r| !remove.contains(r)).copied().collect();
+		for r in add {
+			if !allow.contains(r) {
+				allow.push(*r);
+			}
+		}
+		let group = p.group.as_deref().and_then(|g| cfg.group(g));
+		if let Some(g) = group {
+			if let Some(r) = add.iter().find(|r| crate::OWN_ONLY.contains(r)) {
+				bail!(
+					"`{r}` is only for own peers outside groups, and {name} is in group {}",
+					g.name
+				)
+			}
+			if let Some(r) = add.iter().find(|r| !g.allow.contains(r)) {
+				bail!(
+					"group {0} does not allow `{r}`, and a peer only narrows its group: `shared-compute group set {0} \
+					 --allow ...` widens the group",
+					g.name
+				)
+			}
+		}
+		if p.sandbox && allow.contains(&Permission::Workspace) {
+			bail!("`workspace` is refused for a sandboxed peer: it writes this node's project folders");
+		}
+		let mut doc = read(f)?;
+		let t = doc
+			.get_mut("peer")
+			.and_then(Item::as_array_of_tables_mut)
+			.and_then(|a| a.iter_mut().find(|t| named(t, name)))
+			.with_context(|| format!("[[peer]] {name} is not a table in config.toml"))?;
+		// A group peer with the group's rights keeps no list of its own, so it follows the group; any other peer
+		// keeps one, even empty (a missing `allow` means `message`).
+		if group.is_some_and(|g| g.allow.len() == allow.len() && allow.iter().all(|r| g.allow.contains(r))) {
+			t.remove("allow");
+		} else {
+			t["allow"] = list(&allow);
+		}
+		write_loading(f, &doc)?;
+		Ok((p.allow.clone(), allow))
+	})
+}
+
 pub(crate) fn remove_group(f: &Path, name: &str) -> Result<Option<Vec<String>>> {
 	locked(f, || remove_group_unlocked(f, name))
 }
@@ -702,6 +799,84 @@ mod tests {
 		// F9: its key stays out of that group only.
 		assert!(c.group("hack").unwrap().denies(&guest.key));
 		assert!(!c.group("other").unwrap().denies(&guest.key));
+	}
+
+	#[test]
+	fn peer_allow_changes_one_list_and_keeps_the_rules() {
+		let d = tempfile::tempdir().unwrap();
+		let p = Paths::from_home(d.path());
+		init(&p, Some("alpha")).unwrap();
+		Config::create_group(
+			&p,
+			&GroupConfig {
+				name: "team".into(),
+				..Default::default()
+			},
+		)
+		.unwrap();
+		let key = |n: &str| Identity::generate(n).public();
+		let home = PeerConfig {
+			allow: vec![Permission::Message, Permission::Jobs],
+			..PeerConfig::new("home", key("home"))
+		};
+		Config::upsert_peer(&p, &home).unwrap();
+		Config::upsert_peer(
+			&p,
+			&PeerConfig {
+				sandbox: true,
+				..PeerConfig::new("phone", key("phone"))
+			},
+		)
+		.unwrap();
+		Config::upsert_peer(
+			&p,
+			&PeerConfig {
+				group: Some("team".into()),
+				allow: vec![Permission::Message, Permission::Introduce],
+				send: vec![],
+				..PeerConfig::new("guest", key("guest"))
+			},
+		)
+		.unwrap();
+		let f = p.config_file();
+		std::fs::write(&f, format!("# keep me\n{}", std::fs::read_to_string(&f).unwrap())).unwrap();
+		let allow = |n: &str| Config::load(&p).unwrap().peer(n).unwrap().allow.clone();
+		use Permission::*;
+
+		let (before, after) = Config::peer_allow(&p, "home", &[Store, Workspace], &[Jobs]).unwrap();
+		assert_eq!(
+			(before, after.clone()),
+			(vec![Message, Jobs], vec![Message, Store, Workspace])
+		);
+		assert_eq!(allow("home"), after);
+		Config::peer_allow(&p, "home", &[], &[Message, Store, Workspace]).unwrap();
+		assert_eq!(
+			allow("home"),
+			[],
+			"an empty list stays empty, not the default `message`"
+		);
+
+		for (name, add, why) in [
+			("guest", Notes, "only for own peers"),
+			("guest", Jobs, "group set team"),
+			("phone", Workspace, "sandboxed"),
+			("nobody", Jobs, "no peer nobody"),
+		] {
+			let e = Config::peer_allow(&p, name, &[add], &[]).unwrap_err();
+			assert!(format!("{e:#}").contains(why), "{name} +{add}: {e:#}");
+		}
+		assert_eq!(allow("guest"), [Message, Introduce], "a refusal writes nothing");
+
+		Config::peer_allow(&p, "guest", &[], &[Introduce]).unwrap();
+		assert_eq!(allow("guest"), [Message]);
+		Config::peer_allow(&p, "guest", &[Introduce], &[]).unwrap();
+		let text = std::fs::read_to_string(&f).unwrap();
+		let entry = text.split("[[").find(|t| t.contains("name = \"guest\"")).unwrap();
+		assert!(
+			!entry.contains("allow"),
+			"back at the group's rights, it follows the group: {entry}"
+		);
+		assert!(text.starts_with("# keep me\n"));
 	}
 
 	#[test]

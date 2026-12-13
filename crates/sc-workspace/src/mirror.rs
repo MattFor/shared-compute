@@ -149,7 +149,7 @@ impl Workspaces {
 	}
 
 	/// One pass of mirror `m`; `None` when it waits (a job or another pass holds its folder).
-	async fn mirror_pass(&self, cfg: &Config, m: &MirrorInfo) -> Option<WsReport> {
+	pub(crate) async fn mirror_pass(&self, cfg: &Config, m: &MirrorInfo) -> Option<WsReport> {
 		let folder = match self.folder(cfg, &m.root) {
 			Ok(f) if f.key == m.project => f,
 			Ok(f) => return Some(self.failed(m, format!("{} now holds another project ({})", m.root, f.key))),

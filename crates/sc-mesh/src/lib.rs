@@ -523,6 +523,12 @@ fn load_intros(p: &std::path::Path, cfg: &Config, me: &str) -> BTreeMap<String, 
 }
 
 impl State {
+	/// Most bytes (CBOR) of a `NodeInfo` this node takes or sends (`policy.node_info_kb`), never over one frame:
+	/// an honest node at the introduction caps (256 names, about 2.7 KB each) needs about 710 KB.
+	fn max_node_info(&self) -> usize {
+		(self.cfg.policy.node_info_kb.clamp(16, 960) as usize) << 10
+	}
+
 	/// The name a config peer or an introduced node holds `key` under.
 	fn name_of_key(&self, key: &PublicKey) -> Option<&str> {
 		self.cfg.peer_by_key(key).map(|p| p.name.as_str()).or_else(|| {
@@ -642,6 +648,25 @@ impl State {
 		v.workspace_from.retain(mine);
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
+		}
+		// Sessions go first: they are the part that grows without a person's choice.
+		let size = |v: &NodeInfo| to_cbor(v).map_or(0, |b| b.len());
+		let (all, mut len) = (v.sessions.len(), size(&v));
+		let max = self.max_node_info();
+		while len > max && !v.sessions.is_empty() {
+			v.sessions.truncate(v.sessions.len() / 2);
+			len = size(&v);
+		}
+		if v.sessions.len() < all {
+			warn!(
+				"node info over {max} bytes: sent {} of {all} sessions{}",
+				v.sessions.len(),
+				if len > max {
+					", and it is still over (peers or caps)"
+				} else {
+					""
+				}
+			);
 		}
 		v
 	}
@@ -893,9 +918,7 @@ impl State {
 					intro.insert(n.clone(), Intro { gone_ms, ..old.clone() });
 				}
 			}
-			// Introducers first refresh what they still list, whatever the order of names; only then may another of the
-			// scope take over a name its introducer no longer lists, within its own cap.
-			let mut takeover = false;
+			// A name an introducer stopped listing waits out its grace before another introducer takes it.
 			loop {
 				let mut added = false;
 				for (name, node) in &self.nodes {
@@ -960,24 +983,13 @@ impl State {
 							}
 							Some((false, false)) => clashes.push((name.clone(), p.name.clone(), group.clone())),
 							// Still listed: by its own introducer, which may change the key, or by another of its scope.
-							Some((same_key, true)) => {
-								let Some(i) = intro.get_mut(&p.name).filter(|i| i.gone_ms.is_some()) else {
+							Some((_, true)) => {
+								let Some(i) = intro
+									.get_mut(&p.name)
+									.filter(|i| i.gone_ms.is_some() && i.by == claim.by)
+								else {
 									continue;
 								};
-								if i.by != claim.by {
-									if !(same_key && takeover) {
-										continue;
-									}
-									let mine = per_by.entry(name.clone()).or_default();
-									if *mine >= cap {
-										capped.push((name.clone(), group.clone()));
-										continue;
-									}
-									*mine += 1;
-									if let Some(n) = per_by.get_mut(&i.by) {
-										*n = n.saturating_sub(1);
-									}
-								}
 								*i = claim;
 								added = true;
 							}
@@ -985,10 +997,8 @@ impl State {
 						}
 					}
 				}
-				match (added, takeover) {
-					(true, _) => takeover = false,
-					(false, false) => takeover = true,
-					(false, true) => break,
+				if !added {
+					break;
 				}
 			}
 			// A claim ends at once when the config takes its introducer, or that one's `introduce`, away, or moves the
@@ -2764,6 +2774,16 @@ impl Mesh {
 	fn on_gossip(&self, link: u64, s: &Signed, env: &Envelope, key: PublicKey) -> Option<Vec<MeshEvent>> {
 		let now = now_ms();
 		let mut st = self.st();
+		// Before it is stored or relayed. The sender is signed in, so one line per node says it.
+		if s.kind == kind::NODE_INFO && s.body.len() > st.max_node_info() {
+			if st.intro_warned.len() >= 4096 {
+				st.intro_warned.clear();
+			}
+			if st.intro_warned.insert((s.from.clone(), "node info".into())) {
+				warn!(from = %shown(&s.from), size = s.body.len(), "refused a node info over {} bytes", st.max_node_info());
+			}
+			return None;
+		}
 		// A node that was gone may come back with a clock behind its last words.
 		let back = st.nodes.get(&s.from).is_none_or(|n| !st.online(&s.from, n, now));
 		// Only fresh gossip is a sign of life, and only fresh gossip rolls a returning node back.

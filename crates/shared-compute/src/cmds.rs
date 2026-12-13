@@ -291,6 +291,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			})
 			.await;
 	} else {
@@ -465,6 +466,9 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "config", format!("{e:#}; run `shared-compute init`")),
 	}
 	if let Ok(c) = &cfg {
+		let f = &c.workspace.folders;
+		let shared = if f.is_empty() { "none".to_string() } else { f.join(", ") };
+		println!("{:<5} {:<10} {shared}", "-", "workspaces");
 		for g in &c.groups {
 			let fields = crate::team::widened_config(g);
 			if !fields.is_empty() {
