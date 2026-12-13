@@ -807,7 +807,7 @@ async fn run_scoped<'c>(
 		let token = started_token(&scope);
 		let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
 		let started = std::fs::remove_file(&token).is_ok();
-		if started || r.is_err() {
+		if started || matches!(r, Err(Stop::Kill(_))) {
 			return r;
 		}
 	} else if alive.is_some() || cg.is_none() {

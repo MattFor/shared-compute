@@ -2493,6 +2493,44 @@ async fn a_job_runs_without_its_scope_when_systemd_run_fails() {
 	}
 }
 
+/// A job whose scope started runs once, and leaves no proof file behind; a `systemd-run` that is gone does not fail
+/// it either. The stand-in `systemd-run` runs what follows `--`, as a started scope does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scoped_job_runs_once() {
+	use std::os::unix::fs::PermissionsExt;
+	let path = std::env::var("PATH").unwrap();
+	let dir = tempfile::tempdir().unwrap();
+	let fake = dir.path().join("systemd-run");
+	std::fs::write(
+		&fake,
+		"#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+	)
+	.unwrap();
+	std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let tag = sc_proto::MsgId::random().short();
+	for prog in [fake, dir.path().join("gone")] {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		n.exec.set_cgroup_kill(Some(sc_config::os::CgroupKill {
+			systemd_run: prog.clone(),
+			slice: dir.path().into(),
+			env_prog: sc_config::os::which("env", &path).unwrap(),
+			bus: None,
+			tag: tag.clone(),
+		}));
+		let (r, evs) = n.run(n.req("echo ran; exit 3")).await;
+		r.unwrap_or_else(|e| panic!("{prog:?}: {e:#}"));
+		assert_eq!(output(&evs, Stream::Stdout), "ran\n", "{prog:?}");
+		assert_eq!(exit_code(&evs), Some(3), "{prog:?}");
+	}
+	let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+		.unwrap()
+		.flatten()
+		.filter(|e| e.file_name().to_string_lossy().contains(&tag))
+		.collect();
+	assert!(left.is_empty(), "{left:?}");
+}
+
 /// The cgroup folder `/proc/PID/cgroup` text names (cgroup v2).
 #[cfg(target_os = "linux")]
 fn scope_dir(cgroup_text: &str) -> PathBuf {

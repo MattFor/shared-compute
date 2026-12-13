@@ -173,8 +173,11 @@ impl CgroupKill {
 		let Ok(dir) = std::fs::read_dir(&self.slice) else {
 			return 0;
 		};
+		// A daemon a job restarted without escaping its scope sits in it: never kill that one.
+		let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
 		dir.flatten()
 			.filter(|e| self.own_scope(&e.file_name().to_string_lossy()))
+			.filter(|e| !me.lines().any(|l| Path::new(l).ends_with(e.file_name())))
 			.filter(|e| kill_cgroup(&e.path()))
 			.count()
 	}
