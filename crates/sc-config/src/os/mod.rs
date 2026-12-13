@@ -184,7 +184,11 @@ impl CgroupKill {
 	pub fn kill_leftovers(&self) -> usize {
 		for e in std::fs::read_dir(self.token_dir()).into_iter().flatten().flatten() {
 			let name = e.file_name();
-			if name.to_str().and_then(|n| n.strip_suffix(".started")).is_some_and(|n| self.own_scope(n)) {
+			if name
+				.to_str()
+				.and_then(|n| n.strip_suffix(".started"))
+				.is_some_and(|n| self.own_scope(n))
+			{
 				let _ = std::fs::remove_file(e.path());
 			}
 		}
