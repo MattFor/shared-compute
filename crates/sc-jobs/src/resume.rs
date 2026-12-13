@@ -1,10 +1,16 @@
-//! Restarts (DESIGN.md, Jobs, Restarts): the frames an executor keeps until the origin has them.
+//! Restarts (DESIGN.md, Jobs, Restarts): the frames an executor keeps until the origin has them, and the origin's
+//! record of a job a new daemon takes up.
 
 use crate::run::{FRAME_BYTES, Kill, KillTx, set_kill, weight};
 use crate::{FrameTx, fsx, lock};
-use sc_proto::{JobFrame, JobId, JobMsg};
+use anyhow::{Context, Result};
+use sc_config::Paths;
+use sc_proto::codec::{from_cbor, to_cbor};
+use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokio::sync::watch;
@@ -193,4 +199,107 @@ fn read_at(p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
 	let mut data = vec![0; len];
 	f.read_exact(&mut data)?;
 	Ok(data)
+}
+
+/// What the origin keeps on disk of a job a new daemon may take up: never `argv`, `shell`, `env` or output.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Record {
+	pub executor: String,
+	pub root: String,
+	/// Absolute: where a no-inputs job's results land.
+	pub cwd: String,
+	pub workspace: String,
+	/// As `jobs` lists it.
+	pub command: String,
+	pub started_ms: u64,
+	pub outputs: Vec<String>,
+	pub return_changed: bool,
+	pub no_inputs: bool,
+	pub keep_remote: bool,
+	/// As submitted: the Artefacts rules and "changed here during the job" judge against it.
+	pub manifest: Vec<FileEntry>,
+}
+
+impl Record {
+	/// The spec the results are judged by: no command, no environment.
+	pub(crate) fn spec(&self) -> JobSpec {
+		JobSpec {
+			workspace: self.workspace.clone(),
+			manifest: self.manifest.clone(),
+			outputs: self.outputs.clone(),
+			return_changed: self.return_changed,
+			no_inputs: self.no_inputs,
+			keep_remote: self.keep_remote,
+			resume: true,
+			..Default::default()
+		}
+	}
+}
+
+/// `<state>/running/`: the records.
+fn dir(paths: &Paths) -> PathBuf {
+	paths.state_dir.join("running")
+}
+
+fn file(paths: &Paths, job: JobId, ext: &str) -> PathBuf {
+	dir(paths).join(format!("{job}.{ext}"))
+}
+
+/// Write `bytes` to `p` by rename, mode 600, in a folder only this user reads.
+fn put(p: &Path, bytes: &[u8]) -> Result<()> {
+	let d = p.parent().context("no folder")?;
+	fsx::private_dir(d)?;
+	let mut tmp = tempfile::NamedTempFile::new_in(d)?;
+	tmp.write_all(bytes)?;
+	tmp.persist(p)?;
+	Ok(())
+}
+
+/// Keep `rec` for `job`, acknowledged up to nothing yet.
+pub(crate) fn save(paths: &Paths, job: JobId, rec: &Record) -> Result<()> {
+	acked(paths, job, 0)?;
+	put(&file(paths, job, "cbor"), &to_cbor(rec)?)
+}
+
+/// The origin acknowledged up to `seq`.
+pub(crate) fn acked(paths: &Paths, job: JobId, seq: u32) -> Result<()> {
+	put(&file(paths, job, "got"), seq.to_string().as_bytes())
+}
+
+/// Forget `job`'s record.
+pub(crate) fn remove(paths: &Paths, job: JobId) {
+	for ext in ["cbor", "got"] {
+		let _ = fs::remove_file(file(paths, job, ext));
+	}
+}
+
+/// Every record, with what it acknowledged; one that does not read is removed.
+pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
+	let mut out = Vec::new();
+	for e in fs::read_dir(dir(paths)).into_iter().flatten().flatten() {
+		let name = e.file_name().to_string_lossy().into_owned();
+		let Some(job) = name.strip_suffix(".cbor").and_then(|j| j.parse::<JobId>().ok()) else {
+			continue;
+		};
+		let rec = fs::read(e.path()).ok().and_then(|b| from_cbor::<Record>(&b).ok());
+		let got = fs::read_to_string(file(paths, job, "got"))
+			.ok()
+			.and_then(|s| s.trim().parse::<u32>().ok());
+		match (rec, got) {
+			(Some(r), Some(g)) if sc_config::is_name(&r.executor) && Path::new(&r.root).is_absolute() => {
+				out.push((job, r, g))
+			}
+			_ => {
+				tracing::warn!("removed an unreadable record of job {}", job.short());
+				remove(paths, job);
+			}
+		}
+	}
+	out
+}
+
+/// Remove every record: a stop that is not a `Restart`.
+pub(crate) fn remove_all(paths: &Paths) {
+	let _ = fs::remove_dir_all(dir(paths));
 }

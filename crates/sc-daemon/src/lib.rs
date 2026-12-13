@@ -240,6 +240,8 @@ async fn serve(
 	);
 	executor.set_caps(caps.clone());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
+	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
+	origin.take_up();
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -394,6 +396,7 @@ async fn serve(
 		}
 	})
 	.await;
+	node.origin.forget();
 	mesh.shutdown().await;
 	if let Some(Some(d)) = node.mdns.get() {
 		let _ = d.shutdown();

@@ -233,3 +233,423 @@ async fn unacknowledged_frames_past_the_cap_stop_the_job() {
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
 }
+
+/// Longer than the origin waits between two `Got`s.
+const GOT_DUE: Duration = Duration::from_millis(1500);
+
+/// alpha's origins, which come and go as its daemons do, and beta, an executor that may say `job_resume`.
+struct Restarts {
+	_home: tempfile::TempDir,
+	root: PathBuf,
+	alpha: Paths,
+	alpha_cfg: Config,
+	beta: Paths,
+	exec: Arc<Executor>,
+	current: Arc<Mutex<Arc<Origin>>>,
+	sees: Arc<AtomicBool>,
+	nodes: Vec<NodeStatus>,
+	/// `Got`s and `Resume`s alpha sent.
+	asks: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Restarts {
+	fn new(alpha_grace: u64, beta_grace: u64, job_resume: bool) -> Self {
+		let home = tempfile::tempdir().unwrap();
+		let root = home.path().join("project");
+		fs::create_dir_all(&root).unwrap();
+		let (alpha, beta) = (
+			Paths::from_home(&home.path().join("alpha")),
+			Paths::from_home(&home.path().join("beta")),
+		);
+		let (mut alpha_cfg, mut beta_cfg) = (cfg("alpha", 0), cfg("beta", 2));
+		(alpha_cfg.jobs.orphan_grace_s, beta_cfg.jobs.orphan_grace_s) = (alpha_grace, beta_grace);
+		let (btx, mut brx) = mpsc::channel::<(String, JobFrame)>(64);
+		let sees = Arc::new(AtomicBool::new(true));
+		let s2 = sees.clone();
+		let exec = Arc::new(Executor::new(
+			Arc::new(beta_cfg),
+			beta.clone(),
+			std::env::var("PATH").unwrap(),
+			Arc::new(move |_| s2.load(Ordering::SeqCst)),
+			btx,
+		));
+		let mut b = status("beta", 2, vec![]);
+		b.info.job_resume = job_resume;
+		let placeholder = Arc::new(Origin::new(
+			Arc::new(alpha_cfg.clone()),
+			alpha.clone(),
+			mpsc::channel(1).0,
+			Arc::new(|_: &str| true),
+		));
+		let current = Arc::new(Mutex::new(placeholder));
+		let c2 = current.clone();
+		tokio::spawn(async move {
+			while let Some((to, f)) = brx.recv().await {
+				assert_eq!(to, "alpha");
+				let o = c2.lock().unwrap().clone();
+				o.deliver("beta", f);
+			}
+		});
+		let r = Self {
+			_home: home,
+			root,
+			alpha,
+			alpha_cfg,
+			beta,
+			exec,
+			current,
+			sees,
+			nodes: vec![status("alpha", 0, vec![]), b],
+			asks: Arc::default(),
+		};
+		r.restart();
+		r
+	}
+
+	/// A new origin on alpha's folders, as a new daemon would start; beta's frames go to it from now on.
+	fn restart(&self) -> Arc<Origin> {
+		let (atx, mut arx) = mpsc::channel::<(String, JobFrame)>(64);
+		let o = Arc::new(Origin::new(
+			Arc::new(self.alpha_cfg.clone()),
+			self.alpha.clone(),
+			atx,
+			Arc::new(|_: &str| true),
+		));
+		*self.current.lock().unwrap() = o.clone();
+		let (e, asks) = (self.exec.clone(), self.asks.clone());
+		tokio::spawn(async move {
+			while let Some((to, f)) = arx.recv().await {
+				assert_eq!(to, "beta");
+				if let JobMsg::Got { .. } | JobMsg::Resume { .. } = f.msg {
+					asks.lock().unwrap().push(crate::job_msg_name(&f.msg));
+				}
+				e.deliver("alpha", f);
+			}
+		});
+		o
+	}
+
+	fn origin(&self) -> Arc<Origin> {
+		self.current.lock().unwrap().clone()
+	}
+
+	fn req(&self, shell: &str) -> RunRequest {
+		RunRequest {
+			root: self.root.to_string_lossy().into(),
+			cwd: self.root.to_string_lossy().into(),
+			shell: Some(shell.into()),
+			return_changed: true,
+			..Default::default()
+		}
+	}
+
+	/// Start `req` as the daemon does: its reader reports what it wrote out.
+	fn start(
+		&self,
+		req: RunRequest,
+	) -> (
+		JobId,
+		tokio::task::JoinHandle<anyhow::Result<()>>,
+		mpsc::Receiver<JobEvent>,
+	) {
+		let (o, nodes, job) = (self.origin(), self.nodes.clone(), JobId::random());
+		o.begin(job, &req);
+		o.shown(job, 0);
+		// Room for events nobody read yet, as a socket has.
+		let (tx, rx) = mpsc::channel(64);
+		(job, tokio::spawn(async move { o.run(job, req, nodes, tx).await }), rx)
+	}
+
+	/// A new daemon takes `job` up and a client attaches, as `run` does when it connects again.
+	fn take_up(&self, job: JobId) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<JobEvent>) {
+		let o = self.restart();
+		o.take_up();
+		assert_eq!(
+			o.running().iter().map(|j| j.state.as_str()).collect::<Vec<_>>(),
+			["resuming"]
+		);
+		o.shown(job, 0);
+		let (tx, rx) = mpsc::channel(4);
+		(tokio::spawn(async move { o.attach(job, tx).await }), rx)
+	}
+
+	fn records(&self) -> usize {
+		fs::read_dir(self.alpha.state_dir.join("running")).map_or(0, |d| d.count())
+	}
+
+	fn acked(&self, job: JobId) -> u32 {
+		fs::read_to_string(self.alpha.state_dir.join("running").join(format!("{job}.got")))
+			.ok()
+			.and_then(|s| s.parse().ok())
+			.unwrap_or(0)
+	}
+}
+
+/// What a client keeps of a job's events: `Output` once each, by `seq`, as `run` prints it.
+#[derive(Default)]
+struct Client {
+	seen: u32,
+	out: String,
+	code: Option<i32>,
+	files: HashSet<String>,
+	failed: Option<String>,
+}
+
+impl Client {
+	/// Take the next event; `false` once there are no more. It reports what it wrote out, as the daemon does.
+	async fn next(&mut self, o: &Origin, job: JobId, rx: &mut mpsc::Receiver<JobEvent>) -> bool {
+		let Some(e) = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+			.await
+			.expect("events stopped")
+		else {
+			return false;
+		};
+		match e {
+			JobEvent::Output { data_b64, seq, .. } if seq > self.seen => {
+				self.out.push_str(
+					&String::from_utf8(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap()).unwrap(),
+				);
+				self.seen = seq;
+				o.shown(job, seq);
+			}
+			JobEvent::Exited { code, .. } => self.code = code,
+			JobEvent::Artefact { path, .. } => {
+				self.files.insert(path);
+			}
+			JobEvent::Failed { reason } => self.failed = Some(reason),
+			_ => {}
+		}
+		true
+	}
+
+	fn lines(&self) -> usize {
+		self.out.lines().count()
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_output() {
+	let net = Restarts::new(30, 30, true);
+	write(&net.root, "a.txt", "before\n");
+	let shell = "for i in $(seq 1 200); do echo line$i; sleep 0.03; done; echo after > a.txt";
+	let (job, run, mut rx) = net.start(net.req(shell));
+	let first = net.origin();
+	let mut c = Client::default();
+	// Past a written-down `Got`, so the new daemon asks only for what came after.
+	while c.lines() < 50 || net.acked(job) == 0 {
+		assert!(c.next(&first, job, &mut rx).await, "{:?}", c.failed);
+	}
+	// The client stops reading: lines pass on that it never wrote out, and a `Got` must not cover them.
+	tokio::time::sleep(GOT_DUE).await;
+	assert!(net.acked(job) <= c.seen, "acknowledged past what the client wrote out");
+	run.abort();
+	let _ = run.await;
+	drop(rx);
+	assert_eq!(net.records(), 2, "the record and what it acknowledged");
+	let (run, mut rx) = net.take_up(job);
+	let second = net.origin();
+	while c.next(&second, job, &mut rx).await {}
+	run.await.unwrap().unwrap();
+	let want: String = (1..=200).map(|i| format!("line{i}\n")).collect();
+	assert_eq!(c.out, want, "every line once, in order");
+	assert_eq!(c.code, Some(0));
+	assert_eq!(read(&net.root, "a.txt"), "after\n", "the result came back");
+	assert_eq!(net.records(), 0, "no record after the end");
+	assert!(second.running().is_empty());
+	eventually("beta to let the job go", || net.exec.running().is_empty()).await;
+	let asks = net.asks.lock().unwrap().clone();
+	assert!(asks.contains(&"Got") && asks.contains(&"Resume"), "{asks:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_results() {
+	let net = Restarts::new(30, 30, true);
+	// Files the manifest has: the old daemon's results make them differ from it, which is no change made here.
+	for i in 1..=100 {
+		write(&net.root, &format!("out/f{i}"), "old\n");
+	}
+	let shell = "for i in $(seq 1 100); do head -c 300000 /dev/urandom > out/f$i; done; exit 3";
+	let req = RunRequest {
+		outputs: vec!["out/*".into()],
+		..net.req(shell)
+	};
+	let (job, run, mut rx) = net.start(req);
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.files.is_empty() {
+		assert!(c.next(&first, job, &mut rx).await, "{:?}", c.failed);
+	}
+	assert_eq!(c.code, Some(3));
+	// A `Got` is due as the origin goes on: it must not pass the exit, or a new daemon would never see it.
+	tokio::time::sleep(GOT_DUE).await;
+	assert!(c.next(&first, job, &mut rx).await);
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert!(net.acked(job) > 0, "a Got was written down");
+	run.abort();
+	let _ = run.await;
+	drop(rx);
+	// The new daemon brings every file back, those the old one placed included.
+	(c.code, c.files) = (None, HashSet::new());
+	let (run, mut rx) = net.take_up(job);
+	let second = net.origin();
+	while c.next(&second, job, &mut rx).await {}
+	run.await.unwrap().unwrap();
+	assert_eq!(c.code, Some(3), "the exit came again: nothing past it was acknowledged");
+	assert_eq!(c.files.len(), 100, "{:?}", c.failed);
+	let ws = net
+		.beta
+		.workspaces()
+		.join("alpha")
+		.join(workspace_key("alpha", &net.root));
+	for i in 1..=100 {
+		let p = format!("out/f{i}");
+		assert_eq!(
+			fs::read(net.root.join(&p)).unwrap(),
+			fs::read(ws.join(&p)).unwrap(),
+			"{p}"
+		);
+	}
+	let left: Vec<_> = fs::read_dir(net.root.join("out"))
+		.unwrap()
+		.flatten()
+		.map(|e| e.file_name())
+		.collect();
+	assert_eq!(left.len(), 100, "no temporary file left: {left:?}");
+	assert_eq!(net.records(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_origin_never_comes_back_ends_and_a_late_one_is_refused() {
+	let net = Restarts::new(30, 1, true);
+	let (job, run, mut rx) = net.start(net.req("echo started; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	net.sees.store(false, Ordering::SeqCst);
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	eventually("the orphan kill", || net.exec.running().is_empty()).await;
+	net.sees.store(true, Ordering::SeqCst);
+	let (run, mut rx) = net.take_up(job);
+	let second = net.origin();
+	while c.next(&second, job, &mut rx).await {}
+	let e = run.await.unwrap().unwrap_err();
+	assert!(format!("{e:#}").contains("not held"), "{e:#}");
+	assert_eq!(net.records(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_taken_up_without_a_client_is_cancelled_after_the_grace() {
+	let net = Restarts::new(1, 30, true);
+	let (job, run, mut rx) = net.start(net.req("echo started; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	let second = net.restart();
+	second.take_up();
+	assert_eq!(second.running().len(), 1);
+	eventually("the job to be given up", || second.running().is_empty()).await;
+	assert_eq!(net.records(), 0);
+	eventually("beta to cancel it", || net.exec.running().is_empty()).await;
+	assert!(second.attach(job, mpsc::channel(1).0).await.is_err());
+}
+
+/// An executor one version older says no `job_resume`: no record, no `Got`, no `Resume`; the job runs as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_on_an_executor_without_the_feature_keeps_no_record() {
+	let net = Restarts::new(30, 30, false);
+	let (job, run, mut rx) = net.start(net.req("echo one; sleep 1.5; echo two"));
+	let first = net.origin();
+	let mut c = Client::default();
+	let mut records = 0;
+	while c.next(&first, job, &mut rx).await {
+		records = records.max(net.records());
+	}
+	run.await.unwrap().unwrap();
+	assert_eq!((c.out.as_str(), c.code, records), ("one\ntwo\n", Some(0), 0));
+	assert!(net.asks.lock().unwrap().is_empty());
+}
+
+/// A job with a record takes its executor's frames in order only: a repeat goes, a gap asks once for the frames
+/// after the last one taken, and what fills it is taken in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let (tx, mut to_beta) = mpsc::channel(64);
+	let o = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.path().join("alpha")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let mut b = status("beta", 2, vec![]);
+	b.info.job_resume = true;
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		cwd: root.to_string_lossy().into(),
+		shell: Some("x".into()),
+		no_inputs: true,
+		..Default::default()
+	};
+	let (job, (etx, mut events)) = (JobId::random(), mpsc::channel(64));
+	let (o2, nodes) = (o.clone(), vec![status("alpha", 0, vec![]), b]);
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, etx).await });
+	match to_beta.recv().await.unwrap().1.msg {
+		JobMsg::Submit(s) => assert!(s.resume, "the executor says job_resume"),
+		m => panic!("{}", crate::job_msg_name(&m)),
+	}
+	let out = |s: &str| JobMsg::Output {
+		stream: Stream::Stdout,
+		data: s.as_bytes().to_vec(),
+	};
+	let order = [
+		(1, JobMsg::Accepted { cached_files: 0 }),
+		(3, out("c")),
+		(4, out("d")),
+		(2, out("b")),
+		(2, out("b")),
+		(3, out("c")),
+		(4, out("d")),
+		(3, out("c")),
+		(
+			5,
+			JobMsg::Exited {
+				code: Some(0),
+				signal: None,
+				ms: 1,
+			},
+		),
+		(6, JobMsg::Done),
+	];
+	for (seq, msg) in order {
+		o.deliver("beta", JobFrame { job, seq, msg });
+	}
+	run.await.unwrap().unwrap();
+	let mut text = String::new();
+	while let Ok(e) = events.try_recv() {
+		if let JobEvent::Output { data_b64, .. } = e {
+			text.push_str(
+				&String::from_utf8(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap()).unwrap(),
+			);
+		}
+	}
+	assert_eq!(text, "bcd");
+	let mut sent = Vec::new();
+	while let Ok((_, f)) = to_beta.try_recv() {
+		sent.push(match f.msg {
+			JobMsg::Resume { after } => format!("Resume {after}"),
+			JobMsg::Got { seq } => format!("Got {seq}"),
+			m => crate::job_msg_name(&m).to_string(),
+		});
+	}
+	assert_eq!(sent, ["Resume 1", "Got 6"]);
+}
