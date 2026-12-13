@@ -1236,13 +1236,15 @@ ApiRequest =
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
   Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String>,
-             person: bool, notes: bool }
+             person: bool, notes: bool, reason: Option<String> }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
                                              // and keep their better session data when `whoami` announces it again
                                              // and, on events that show text, ask for the pressure hint for a
                                              // subagent (`hint`, empty: the main thread): Hint { line } or Ok;
                                              // `person`: a prompt a person typed (Wake, Limits); `notes`: answer
-                                             // Registered { hint, notes } with the notes to show (Notes)
+                                             // Registered { hint, notes } with the notes to show (Notes);
+                                             // `reason`: why the hook found no agent process, fixed words, logged
+                                             // at debug as one line of at most 200 characters
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken;
                                              // `at_ms`: when its hook event fired

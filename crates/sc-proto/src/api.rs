@@ -94,6 +94,10 @@ pub enum ApiRequest {
 		/// Set by a hook whose event can show text: answer `Registered` with the notes to show (DESIGN.md, Notes).
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		notes: bool,
+		/// Why a hook found no agent process or pane, for the daemon's debug log: fixed words, never a prompt, body or
+		/// environment value.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		reason: Option<String>,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.

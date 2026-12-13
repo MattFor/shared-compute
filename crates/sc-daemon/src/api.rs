@@ -154,7 +154,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			hint,
 			person,
 			notes,
+			reason,
 		} => {
+			if let Some(r) = reason {
+				tracing::debug!(agent = %session.agent, "hook found no agent process: {}", sc_config::text::one_line(&r, 200));
+			}
 			let existing = node
 				.sessions()
 				.into_iter()

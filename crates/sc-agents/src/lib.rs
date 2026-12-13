@@ -286,20 +286,23 @@ fn process_pane(procs: &dyn Procs, pid: u32) -> Option<Pane> {
 /// The agent process a hook of `a` runs under and its tmux pane: [`agent_pid`] and [`tmux_pane`]. When that process
 /// runs sessions for other clients ([`AgentAdapter::hosts_clients`]), the hook's environment is the server's, from
 /// whichever pane first started it. Then both come from the session's terminal UI, found by the session's folder `cwd`
-/// ([`terminal_ui`]), the pane from that UI's own environment; none found, or several: neither.
-pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>) {
+/// ([`terminal_ui`]), the pane from that UI's own environment; none found, or several: neither. The third value says
+/// why no process was found, in fixed words.
+pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>, Option<String>) {
 	let pid = agent_pid(a);
 	if !pid.and_then(process).is_some_and(|p| a.hosts_clients(&p)) {
-		return (pid, tmux_pane(pid));
+		let why = pid.is_none().then(|| format!("no {} process above the hook", a.name()));
+		return (pid, tmux_pane(pid), why);
 	}
 	// A table that knows no terminals finds no UI: spare the hook the scan.
 	if !procs::TERMINALS {
-		return (None, None);
+		let why = "this system's process table shows no terminals, so the session's terminal is unknown";
+		return (None, None, Some(why.into()));
 	}
 	let procs = procs::all();
 	match terminal_ui(a, &*procs, Path::new(cwd)) {
-		Ok(ui) => (Some(ui), process_pane(&*procs, ui)),
-		Err(_) => (None, None),
+		Ok(ui) => (Some(ui), process_pane(&*procs, ui), None),
+		Err(e) => (None, None, Some(e.to_string())),
 	}
 }
 

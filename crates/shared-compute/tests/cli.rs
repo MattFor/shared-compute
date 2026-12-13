@@ -634,6 +634,27 @@ fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
 	}
 }
 
+/// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
+#[test]
+fn a_hook_says_why_it_found_no_agent_process() {
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let input = json!({"session_id": "sess-r", "cwd": "/w", "prompt": "secret"});
+	let o = sc(f.path(), &["hook", "vibe", "pre_agent"], &input.to_string(), &[]);
+	assert!(o.status.success());
+	let seen = f.seen();
+	let Some(ApiRequest::Register { session, reason, .. }) =
+		seen.iter().find(|r| matches!(r, ApiRequest::Register { .. }))
+	else {
+		panic!("{seen:?}")
+	};
+	// Run under Vibe, the hook finds that process and gives no reason.
+	match (session.pid, reason) {
+		(None, Some(r)) => assert_eq!(r, "no vibe process above the hook"),
+		(Some(_), None) => {}
+		other => panic!("{other:?}"),
+	}
+}
+
 #[test]
 fn hook_delivers_messages_and_never_fails() {
 	let f = fake("", |req| match req {

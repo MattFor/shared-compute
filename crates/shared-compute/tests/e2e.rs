@@ -2565,6 +2565,7 @@ fn broad_messages_reach_current_sessions_but_not_sessions_started_after_grace() 
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			};
 			assert!(matches!(
 				c.request(&request).await.unwrap(),
