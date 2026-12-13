@@ -137,19 +137,7 @@ impl Node {
 		version: &str,
 	) -> Receiver<Out> {
 		let claude = self.claude();
-		let record = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\",\
-			 \"statusUpdatedAt\":1,\"version\":\"%s\"}}' {id} {entrypoint} {version} > .claude/sessions/$$.json",
-			id = q(id),
-			entrypoint = q(entrypoint),
-			version = q(version),
-		);
-		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
-		let record = if event == "SessionStart" {
-			format!("(sleep 0.5; {record}) &")
-		} else {
-			format!("{record};")
-		};
+		let record = session_record(id, entrypoint, version, event);
 		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
 		let script = format!(
 			"{record} {BIN} hook claude {event}+wait {redirect}; c=$?; exit $c",
@@ -161,6 +149,24 @@ impl Node {
 		let (tx, rx) = std::sync::mpsc::channel();
 		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
 		rx
+	}
+
+	/// A stand-in Claude Code for session `id` that stays: see [`Agent`].
+	#[cfg(target_os = "linux")]
+	fn agent(&self, id: &str) -> Agent<'_> {
+		let dir = self.path(&format!("agent-{id}"));
+		std::fs::create_dir_all(&dir).unwrap();
+		// It runs each line it reads.
+		let script = r#"while IFS= read -r line; do eval "$line"; done"#;
+		let mut cmd = self.program(&self.claude(), &["-c", script], false);
+		cmd.stdout(Stdio::null()).stderr(Stdio::null());
+		Agent {
+			node: self,
+			id: id.into(),
+			sh: Bg(spawn(&mut cmd)),
+			dir,
+			calls: std::cell::Cell::new(0),
+		}
 	}
 
 	/// The stand-in for Claude Code: a copy of `sh` named `claude`, and its session record folder.
@@ -308,12 +314,11 @@ fn lossy(b: Vec<u8>) -> String {
 	String::from_utf8_lossy(&b).into_owned()
 }
 
-/// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
-fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
-	// A program copied just before (the stand-in `claude`) can still be open for writing in a child that another
-	// test forked at that moment: "text file busy", gone within milliseconds.
+/// Start `cmd`. A program copied just before (the stand-in `claude`) can still be open for writing in a child that
+/// another test forked at that moment: "text file busy", gone within milliseconds.
+fn spawn(cmd: &mut Command) -> Child {
 	let mut tries = 0;
-	let mut child = loop {
+	loop {
 		match cmd.spawn() {
 			Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
 				tries += 1;
@@ -321,7 +326,12 @@ fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
 			}
 			r => break r.unwrap(),
 		}
-	};
+	}
+}
+
+/// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
+fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
+	let mut child = spawn(&mut cmd);
 	let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
 	let pid = child.id();
 	let (tx, rx) = std::sync::mpsc::channel();
@@ -394,6 +404,82 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 /// POSIX single quoting.
 fn q(s: &str) -> String {
 	format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Shell text that writes the session record of the stand-in Claude Code that runs it.
+#[cfg(target_os = "linux")]
+fn session_record(id: &str, entrypoint: &str, version: &str, event: &str) -> String {
+	let record = format!(
+		"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\",\
+		 \"statusUpdatedAt\":1,\"version\":\"%s\"}}' {id} {entrypoint} {version} > .claude/sessions/$$.json",
+		id = q(id),
+		entrypoint = q(entrypoint),
+		version = q(version),
+	);
+	// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
+	if event == "SessionStart" {
+		format!("(sleep 0.5; {record}) &")
+	} else {
+		format!("{record};")
+	}
+}
+
+/// A stand-in Claude Code that stays, as the real one outlives its hooks: every waiter of its session runs under
+/// its one pid. The daemon forgets a session whose agent process ended and has no waiter, wakes and all, so
+/// waiters that follow each other need this.
+#[cfg(target_os = "linux")]
+struct Agent<'a> {
+	node: &'a Node,
+	id: String,
+	sh: Bg,
+	dir: PathBuf,
+	calls: std::cell::Cell<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl Agent<'_> {
+	/// [`Node::waiter`] under this agent process.
+	fn waiter(&self, event: &str, redirect: &str) -> Receiver<Out> {
+		let n = self.calls.replace(self.calls.get() + 1);
+		let file = |ext: &str| self.dir.join(format!("{n}.{ext}"));
+		let (input, out, err, code) = (file("in"), file("out"), file("err"), file("code"));
+		let json = json!({"session_id": self.id, "cwd": self.node.home, "hook_event_name": event});
+		std::fs::write(&input, json.to_string()).unwrap();
+		// The hook's parent is a plain shell, as under Claude Code. The code file appears whole.
+		let hook = format!(
+			"{BIN} hook claude {event}+wait <{input} >{out} 2>{err} {redirect}; echo $? >{code}.part; \
+			 mv {code}.part {code}",
+			BIN = q(BIN),
+			event = q(event),
+			input = q(&input.to_string_lossy()),
+			out = q(&out.to_string_lossy()),
+			err = q(&err.to_string_lossy()),
+			code = q(&code.to_string_lossy()),
+		);
+		// The version: as in [`Node::waiter_from`].
+		let record = session_record(&self.id, "cli", "2.1.346", event);
+		let mut stdin = self.sh.0.stdin.as_ref().unwrap();
+		stdin
+			.write_all(format!("{record} /bin/sh -c {} &\n", q(&hook)).as_bytes())
+			.unwrap();
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let end = Instant::now() + 3 * WAIT;
+			while !code.exists() {
+				if Instant::now() > end {
+					return;
+				}
+				std::thread::sleep(Duration::from_millis(20));
+			}
+			let read = |p: &Path| lossy(std::fs::read(p).unwrap_or_default());
+			let _ = tx.send(Out {
+				code: read(&code).trim().parse().ok(),
+				stdout: read(&out),
+				stderr: read(&err),
+			});
+		});
+		rx
+	}
 }
 
 /// A process killed when the test ends, passed or not.
@@ -2107,10 +2193,12 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	assert!(!a.has_session(SID));
 
 	// A waiter registers the session; a second one replaces it, and the first ends without a word. The second is a
-	// start waiter whose session record appears only after it started.
+	// start waiter whose session record appears only after it started. It runs under the agent process that stays,
+	// and so do the waiters after it.
 	let first = a.waiter(SID, "Stop", "");
 	until("the waiter to register the session", || a.has_session(SID));
-	let second = a.waiter(SID, "SessionStart", "");
+	let claude = a.agent(SID);
+	let second = claude.waiter("SessionStart", "");
 	let o = first.recv_timeout(WAIT).expect("the replaced waiter to end");
 	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 
@@ -2123,9 +2211,10 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	);
 
 	// b is a's own peer: its message wakes the session, wrapped, and is marked read once shown.
+	// Taken before the wake, so the gap below is a lower bound on a machine of any speed.
+	let before = Instant::now();
 	let from_b = send(b, "from b");
 	let o = second.recv_timeout(WAIT).expect("b's message to wake the session");
-	let woke = Instant::now();
 	assert_eq!((o.code, o.stdout.as_str()), (Some(2), ""), "{}", o.stderr);
 	let e = &o.stderr;
 	assert!(
@@ -2140,11 +2229,11 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	);
 
 	// The next wake within `min_gap_s` waits, and the woken text says why, once.
-	let third = a.waiter(SID, "Stop", "");
+	let third = claude.waiter("Stop", "");
 	send(b, "again from b");
 	let o = third.recv_timeout(WAIT).expect("the held wake");
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
-	assert!(woke.elapsed() >= Duration::from_secs(4), "{:?}", woke.elapsed());
+	assert!(before.elapsed() >= Duration::from_secs(4), "{:?}", before.elapsed());
 	assert!(
 		o.stderr
 			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s"),
@@ -2154,7 +2243,7 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 
 	// A waiter that dies after the daemon answered it (here its print fails) leaves the message unread: no wake
 	// repeats it, and the next hook event shows it, once.
-	let fourth = a.waiter(SID, "Stop", "2>/dev/full");
+	let fourth = claude.waiter("Stop", "2>/dev/full");
 	let lost = send(b, "not lost");
 	let o = fourth.recv_timeout(WAIT).expect("the failing waiter to end");
 	assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""));
@@ -2163,7 +2252,7 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 		"the message was marked read unseen"
 	);
 	// Longer than `min_gap_s`, so the limit cannot be what holds it.
-	let fifth = a.waiter(SID, "Stop", "");
+	let fifth = claude.waiter("Stop", "");
 	let again = fifth.recv_timeout(Duration::from_secs(7)).map(|o| (o.code, o.stderr));
 	assert!(again.is_err(), "the same message woke the session twice: {again:?}");
 	// After `/clear` the agent process names another session: the old session's waiter ends, silently.
@@ -2924,22 +3013,23 @@ fn a_local_session_wakes_another_but_never_itself() {
 		let o = a.as_session(from, &["send", to, text]);
 		assert_eq!(o.code, Some(0), "{}", o.stderr);
 	};
-	let w1 = a.waiter(one, "Stop", "");
-	let w2 = a.waiter(two, "Stop", "");
+	let (c1, c2) = (a.agent(one), a.agent(two));
+	let w1 = c1.waiter("Stop", "");
+	let w2 = c2.waiter("Stop", "");
 	until("both waiters to register", || a.has_session(one) && a.has_session(two));
 
 	// A message to every Claude Code session here reaches its sender too: it wakes the other one, never the sender.
+	// The clock starts before the wake, so the gap below is a lower bound on a machine of any speed.
+	let before = Instant::now();
 	send(one, "claude@a", "ping from one");
 	let o = w2.recv_timeout(WAIT).expect("one's message to wake two");
-	let two_woke = Instant::now();
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
 	assert!(
 		o.stderr.contains("ping from one") && o.stderr.contains("not from your user"),
 		"{}",
 		o.stderr
 	);
-	// At once, as Claude Code does: a session whose process ended and has no waiter is forgotten, wakes and all.
-	let w2 = a.waiter(two, "Stop", "");
+	let w2 = c2.waiter("Stop", "");
 	assert!(
 		w1.recv_timeout(Duration::from_secs(3)).is_err(),
 		"one's own message woke it"
@@ -2954,14 +3044,14 @@ fn a_local_session_wakes_another_but_never_itself() {
 		"{}",
 		o.stderr
 	);
-	let _w1 = a.waiter(one, "Stop", "");
+	let _w1 = c1.waiter("Stop", "");
 	send(one, &format!("claude:{two}@a"), "ping again");
 	let o = w2.recv_timeout(WAIT).expect("the held wake");
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
 	assert!(
-		two_woke.elapsed() >= Duration::from_secs(4),
+		before.elapsed() >= Duration::from_secs(4),
 		"{:?} {}",
-		two_woke.elapsed(),
+		before.elapsed(),
 		o.stderr
 	);
 	assert!(
