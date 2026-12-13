@@ -309,6 +309,10 @@ impl Origin {
 	/// frames again and waits, listed `resuming`, for a client ([`Origin::attach`]); without one within
 	/// `jobs.orphan_grace_s` it is cancelled. Call once at start.
 	pub fn take_up(&self) {
+		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
+		if !self.s.cfg.jobs.resume {
+			return resume::remove_all(&self.s.paths);
+		}
 		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
 		for (job, rec, acked) in resume::load(&self.s.paths) {
 			let (ftx, frx) = run::frame_queue();
