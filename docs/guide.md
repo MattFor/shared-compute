@@ -50,7 +50,9 @@ dial = { ssh = "ssh -o BatchMode=yes alice@laptop.lan shared-compute link --from
 `send` is the other direction, what this machine trusts the peer with: `jobs`, `store` and `notify` (all three
 unless the entry says otherwise; none for introduced machines unless `policy.introduced_send` says so).
 A peer allowed `introduce` vouches for the machines it lists, so a new machine joins the whole mesh by being added on
-one introducer. `shared-compute status`, `nodes` and `doctor` show what is linked and what is not.
+one introducer. `shared-compute status`, `nodes` and `doctor` show what is linked and what is not. Keep clocks
+within 5 minutes of each other: a machine whose clock is more than 5 minutes plus `mesh.offline_s` slow shows as
+offline everywhere, even on a direct link.
 
 `shared-compute peer allow laptop +workspace -jobs` changes what one peer may do here later; it prints the list before
 and after, and reloads the daemon.

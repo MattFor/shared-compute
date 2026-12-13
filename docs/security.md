@@ -119,7 +119,8 @@ A node heard only through relays stays online up to 10 minutes longer than a dir
 listing a dead link keeps a dead node online and reachable for at most `offline_s` plus those 10 minutes, and traffic
 to it waits in custody as for any lost path. Seen gossip ids are rejected in memory, and a gossip's sign-of-life time
 is bounded by its own timestamp plus 5 minutes (clock skew), so a relay cannot replay an old heartbeat to revive a
-dead node and one that withholds its last heartbeat adds at most 5 minutes.
+dead node and one that withholds its last heartbeat adds at most 5 minutes. A node whose clock is more than
+5 minutes plus `mesh.offline_s` slow therefore counts as offline everywhere, including on a direct link.
 
 ## Encryption
 
@@ -240,7 +241,7 @@ and listing new ones gains nothing.
 
 A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most two beats a second from
 a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is answered
-with at most 256 KiB of `NodeInfo` (and, for one older than 30 minutes, its fresh heartbeat) per link and minute, only
+with at most 256 KiB of `NodeInfo` (and, for one older than 30 minutes, its live heartbeat) per link and minute, only
 with the signed envelope it already holds of a node in the asker's scope, never the asker's own, and with silence
 otherwise; past the budget, a request costs no encoding. This node asks a link for one node's `NodeInfo` at most once
 in 30 s (the same `seq` once in 10 minutes), and keeps at most one held-aside `NodeInfo` for each node. A link peer
@@ -501,9 +502,11 @@ drops an envelope whose `ttl` is over 16 (origins send 8).
 
 - An envelope older than 7 days, or more than 5 minutes in the future, is dropped.
 - A `Heartbeat` or beat older than 30 minutes, or too old to count as online after 5 minutes of clock skew, is
-  dropped, and seen gossip ids are rejected in memory. A `NodeInfo` older than 30 minutes is taken only when the
-  node's own fresh heartbeat or beat names its `seq`, so a stored copy can still reach a new neighbour, but a replayed
-  old one cannot bring back what the node no longer says. Only gossip under 30 minutes old counts as a sign of life.
+  dropped, and seen gossip ids are rejected in memory (including `NodeInfo` ids after a clock rollback). A node
+  whose clock is more than 5 minutes plus `mesh.offline_s` slow counts as offline everywhere, even on a direct link.
+  A `NodeInfo` older than 30 minutes is taken only when the node's own fresh heartbeat or beat names its `seq`, so a
+  stored copy can still reach a new neighbour, but a replayed old one cannot bring back what the node no longer
+  says. Only gossip under 30 minutes old counts as a sign of life.
 - Every envelope id seen is kept on disk for 8 days, longer than that window, so nothing can be replayed after a
   restart. `seen.jsonl` is fsynced every 64 new ids and at least every second, so a power cut forgets at most the
   last second of ids; an origin that sends more than 200,000 envelopes in 8 days loses replay protection for its
