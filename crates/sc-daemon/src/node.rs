@@ -411,6 +411,8 @@ impl Node {
 		};
 		hb.presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
 		let metered = hb.net.metered;
+		// The sample took time: publish the slots of now, so a slow beat never undoes a newer one.
+		hb.slots = self.executor.slots();
 		self.heartbeat.send_replace(hb);
 		metered
 	}
