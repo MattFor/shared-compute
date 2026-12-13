@@ -292,7 +292,9 @@ What it does not cover:
   command (as `{cmd_sh}`), only without the job's variables.
 - A peer without `sandbox = true` outside any sandboxing group, and what it introduces: its jobs run unsandboxed,
   like a login. With `jobs.sandbox = "never"` every other job is refused.
-- podman: the image is whatever `[sandbox] image` names, pulled by podman here; choose one you trust.
+- podman: the image is whatever `[sandbox] image` names, pulled beforehand by the operator (`podman run` uses
+  `--pull=never` and the probe offers `sandbox/podman` only when the image is already present locally); choose one
+  you trust.
 
 The two backends side by side:
 
@@ -309,7 +311,7 @@ The two backends side by side:
 | Processes and threads | `prlimit --nproc`                                                     | `--pids-limit`                                                                                              |
 | CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` and `taskset` carry over, plus `--cpus`                                                              |
 | End                   | the pid namespace with `--die-with-parent`, also when the daemon dies | `podman rm --force` after every end: no container, conmon or mount stays; a job outlives a daemon that dies |
-| Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session                                     |
+| Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session, `[sandbox] image` pulled locally   |
 
 Both backends run in the sc-jobs sandbox tests (`docs/DESIGN.md`, Testing). bubblewrap runs there on every Linux
 machine that has it. podman ran there rootless: podman 5.4.2 with crun 1.21, conmon 2.1.12 and pasta (passt

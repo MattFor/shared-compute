@@ -28,27 +28,33 @@ fn sandbox_cfg(backend: SandboxBackend) -> SandboxConfig {
 
 /// The sandboxes of `backend` that work here, as the daemon would advertise them; `None` (the test skips) without.
 async fn probed(backend: SandboxBackend) -> Option<Vec<Capability>> {
+	probed_with(sandbox_cfg(backend)).await
+}
+
+/// [`probed`] with a chosen `[sandbox]` config.
+async fn probed_with(cfg: SandboxConfig) -> Option<Vec<Capability>> {
 	let path = std::env::var("PATH").unwrap();
-	let caps = sc_caps::sandbox_caps(sandbox_cfg(backend), path.clone()).await;
+	let backend = cfg.backend;
+	let image = cfg.image.clone();
+	let caps = sc_caps::sandbox_caps(cfg, path.clone()).await;
 	let (id, name) = if backend == PODMAN {
 		("sandbox/podman", "podman")
 	} else {
 		("sandbox/bwrap", "bubblewrap")
 	};
 	if !caps.iter().any(|c| c.id == id) {
-		eprintln!("skipped: {name} does not work here");
-		return None;
-	}
-	if backend == PODMAN {
-		let podman = crate::run::which(&path, "podman")?;
-		let here = std::process::Command::new(podman)
-			.args(["image", "exists", PODMAN_IMAGE])
-			.status()
-			.is_ok_and(|s| s.success());
-		if !here {
-			eprintln!("skipped: podman image {PODMAN_IMAGE} is not here, and a test never pulls one");
+		if backend == PODMAN
+			&& let Some(podman) = crate::run::which(&path, "podman")
+			&& !std::process::Command::new(podman)
+				.args(["image", "exists", "--", &image])
+				.status()
+				.is_ok_and(|s| s.success())
+		{
+			eprintln!("skipped: podman image {image} is not here, and a test never pulls one");
 			return None;
 		}
+		eprintln!("skipped: {name} does not work here");
+		return None;
 	}
 	Some(caps)
 }
@@ -517,6 +523,46 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 	}
 	assert_eq!(fs::metadata(n.ws()).unwrap().uid(), me, "the workspace itself");
 	assert_eq!(read(&n.root, "sub/deep.txt"), "deep\n", "brought back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_fails_with_a_missing_image_and_never_pulls() {
+	let Some(caps) = probed(PODMAN).await else { return };
+	let missing = "localhost/sc-missing-image-test:never";
+	// The probe itself does not offer podman when [sandbox] image is not pulled locally.
+	let path = std::env::var("PATH").unwrap();
+	let missing_cfg = SandboxConfig {
+		backend: PODMAN,
+		image: missing.into(),
+		..Default::default()
+	};
+	assert!(
+		!sc_caps::sandbox_caps(missing_cfg.clone(), path)
+			.await
+			.iter()
+			.any(|c| c.id == "sandbox/podman"),
+		"probe must not advertise podman without its image"
+	);
+	// If the image vanished after the last probe, the job still never pulls and fails with one clear line.
+	let mut beta = cfg("beta", 2);
+	beta.sandbox = missing_cfg;
+	let mut n = net_at(home_outside_tmp(), cfg("alpha", 0), beta, Arc::new(|_: &str| true));
+	n.nodes[1].info.caps.extend(caps.clone());
+	n.exec.set_caps(caps);
+	let (r, _evs) = n.run(sandboxed_req(&n, "echo should-not-run")).await;
+	let err = format!("{:#}", r.expect_err("missing image must fail"));
+	assert!(!err.contains('\n'), "one line: {err:?}");
+	assert!(
+		err.contains(missing) && err.contains("podman pull") && err.contains("beta"),
+		"{err}"
+	);
+	assert!(
+		!std::process::Command::new("podman")
+			.args(["image", "exists", "--", missing])
+			.status()
+			.is_ok_and(|s| s.success()),
+		"must never pull"
+	);
 }
 
 #[tokio::test(flavor = "multi_thread")]

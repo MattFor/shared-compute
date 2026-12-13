@@ -526,6 +526,9 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		None => j.argv.iter().map(String::as_str).collect(),
 	};
 	let Some((cap, r)) = j.runner.and_then(|c| Some((c, c.runner.as_ref()?))) else {
+		if let Some(sb) = j.launch.sandbox {
+			sb.prepare().await.map_err(Stop::Fail)?;
+		}
 		sink.send(JobMsg::Started {
 			runner: None,
 			stage: None,
@@ -541,6 +544,11 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 			sb.cleanup().await;
 		}
 		let (code, signal) = r?;
+		if code == Some(125)
+			&& let Some(sb) = j.launch.sandbox
+		{
+			sb.prepare().await.map_err(Stop::Fail)?;
+		}
 		sink.send(JobMsg::Exited {
 			code,
 			signal,

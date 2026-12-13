@@ -677,7 +677,11 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 			bin.path(),
 			"podman",
 			&format!(
-				"[ \"$1 $2 $3\" = 'info --format json' ] && while read -r l; do echo \"$l\"; done < '{}'",
+				"case \"$1 $2\" in \
+				 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
+				 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'docker.io/library/debian:stable-slim' ] ;; \
+				 *) exit 1 ;; \
+				 esac",
 				json.display()
 			),
 		);
@@ -687,5 +691,33 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 		};
 		let caps = sandbox_caps(cfg, bin.path().to_string_lossy().into()).await;
 		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "{info}");
+	}
+
+	// Missing or empty image: podman runs with --pull=never, so a node without the image does not offer it.
+	let good = format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupManager":"systemd","cgroupControllers":{all}}}}}"#);
+	let bin = tempfile::tempdir().unwrap();
+	let json = bin.path().join("info.json");
+	std::fs::write(&json, format!("{good}\n")).unwrap();
+	fake_tool(
+		bin.path(),
+		"podman",
+		&format!(
+			"case \"$1 $2\" in \
+			 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
+			 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'present:1' ] ;; \
+			 *) exit 1 ;; \
+			 esac",
+			json.display()
+		),
+	);
+	let path = bin.path().to_string_lossy().to_string();
+	for (image, want) in [("present:1", true), ("missing:1", false), ("", false)] {
+		let cfg = sc_config::SandboxConfig {
+			backend: sc_config::SandboxBackend::Podman,
+			image: image.into(),
+			..Default::default()
+		};
+		let caps = sandbox_caps(cfg, path.clone()).await;
+		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "image={image:?}");
 	}
 }

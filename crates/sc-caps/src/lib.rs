@@ -653,7 +653,8 @@ fn parse_ollama_list(text: &str) -> Vec<Capability> {
 
 /// `sandbox/bwrap` and `sandbox/podman` for the sandboxes that work here and `[sandbox] backend` allows: bwrap must
 /// start a throwaway sandbox (user namespaces may be off), podman must be able to hold a job to its limits
-/// ([`podman_limits`]). Executors run sandboxed jobs only with a backend listed here.
+/// ([`podman_limits`]) and already hold `[sandbox] image` locally (podman runs with `--pull=never`). Executors run
+/// sandboxed jobs only with a backend listed here.
 pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Vec<Capability> {
 	use sc_config::SandboxBackend as B;
 	let mut caps = Vec::new();
@@ -684,12 +685,21 @@ pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Ve
 		&& let Some(o) = run(&p, &["info", "--format", "json"], Some(&path_env), &[]).await
 		&& o.ok
 		&& podman_limits(&o.stdout)
+		&& podman_has_image(&p, &cfg.image, &path_env).await
 	{
 		let mut c = cap("sandbox/podman", "podman sandbox for jobs");
 		c.attrs.insert("image".into(), cfg.image);
 		caps.push(c);
 	}
 	caps
+}
+
+/// Whether `[sandbox] image` is already pulled in podman's local storage (`--pull=never` never fetches it).
+async fn podman_has_image(prog: &Path, image: &str, path_env: &str) -> bool {
+	!image.is_empty()
+		&& run(prog, &["image", "exists", "--", image], Some(path_env), &[])
+			.await
+			.is_some_and(|o| o.ok)
 }
 
 /// Whether podman can hold a job to `--memory`, `--pids-limit` and `--cpus`: cgroup v2 with the `memory`, `pids` and

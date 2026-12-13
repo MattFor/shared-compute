@@ -101,6 +101,7 @@ pub(crate) struct Sandbox {
 	cfg: SandboxConfig,
 	root: PathBuf,
 	name: String,
+	node: String,
 }
 
 impl Sandbox {
@@ -111,7 +112,14 @@ impl Sandbox {
 			cfg: cfg.clone(),
 			root: root.to_path_buf(),
 			name: format!("sc-{job}"),
+			node: "this node".into(),
 		}
+	}
+
+	/// Name this executing node in error messages (such as a missing podman image).
+	pub fn with_node(mut self, node: &str) -> Self {
+		self.node = node.into();
+		self
 	}
 
 	/// The words that run `words` in `dir` inside the sandbox, with `base` (the daemon's share of the environment)
@@ -179,6 +187,7 @@ impl Sandbox {
 					&s(prog),
 					"run",
 					"--rm",
+					"--pull=never",
 					"--name",
 					&self.name,
 					"--cap-drop",
@@ -216,11 +225,44 @@ impl Sandbox {
 				{
 					w.extend(["--env".into(), format!("{k}={v}")]);
 				}
+				w.push("--".into());
 				w.push(self.cfg.image.clone());
 				w.extend(words.iter().map(|x| x.to_string()));
 				w
 			}
 		}
+	}
+
+	/// Check what must exist before the sandboxed command starts: for podman, `[sandbox] image` must already be
+	/// pulled locally (`--pull=never` never fetches it). Returns one line naming the image when missing.
+	pub async fn prepare(&self) -> Result<(), String> {
+		let Backend::Podman(prog) = &self.backend else {
+			return Ok(());
+		};
+		if self.cfg.image.is_empty() {
+			return Err(format!(
+				"no [sandbox] image is set on {}: set one and run 'podman pull <image>' there",
+				self.node
+			));
+		}
+		let mut c = tokio::process::Command::new(prog);
+		c.args(["image", "exists", "--", &self.cfg.image])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.kill_on_drop(true);
+		let Ok(mut child) = c.spawn() else {
+			return Ok(());
+		};
+		if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(10), child.wait()).await
+			&& !status.success()
+		{
+			return Err(format!(
+				"podman image {} is not here: run 'podman pull {}' on {}",
+				self.cfg.image, self.cfg.image, self.node
+			));
+		}
+		Ok(())
 	}
 
 	/// Remove what outlives a killed command: a podman container keeps running when its client dies. The kill also
@@ -376,6 +418,7 @@ mod tests {
 		];
 		let args = sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws/sub"), &base);
 		for seq in [
+			&["--pull=never"][..],
 			&["--network", "none"][..],
 			&["--memory", "512m"],
 			&["--pids-limit", "100"],
@@ -394,7 +437,7 @@ mod tests {
 			!args.iter().any(|a| a == "--cpuset-cpus"),
 			"fails without the cpuset controller"
 		);
-		assert!(args.ends_with(&[cfg.image.clone(), "make".into()]));
+		assert!(args.ends_with(&["--".into(), cfg.image.clone(), "make".into()]));
 		let open = Sandbox::new(
 			Backend::Podman("/usr/bin/podman".into()),
 			&SandboxConfig { network: true, ..cfg },

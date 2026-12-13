@@ -620,7 +620,9 @@ machines the operator does not control (group peers); the owner's own machines k
   A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
   `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
   `podman info --format json` reports `host.cgroupVersion` `v2`, `host.cgroupManager` `systemd` and `memory`, `pids`
-  and `cpu` among `host.cgroupControllers` (the controllers delegated to this user). On cgroup v1 rootless podman
+  and `cpu` among `host.cgroupControllers` (the controllers delegated to this user), and `podman image exists`
+  confirms `[sandbox] image` is already pulled locally (podman runs with `--pull=never`, so a node without the image
+  does not offer `sandbox/podman`). On cgroup v1 rootless podman
   ignores the limits below; without a controller it drops that limit or fails each job; without a systemd user
   session (no user D-Bus) it falls back to `cgroupfs` and ignores all three. podman does not count there.
   Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
@@ -631,11 +633,12 @@ machines the operator does not control (group peers); the owner's own machines k
   else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
   The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
-- **podman**: `podman run --rm --name sc-JOB` with the workspace as a volume at its own path, `--network none`
+- **podman**: `podman run --rm --pull=never --name sc-JOB` with the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
   `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
-  which must contain the toolchains the jobs need. The container keeps the `nice` value and CPUs of its client
+  which must already be pulled locally and contain the toolchains the jobs need (if the image is missing at run time,
+  the job fails with one line naming the image and asking to pull it on that node). The container keeps the `nice` value and CPUs of its client
   (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
   then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
   of the job. A kill also takes conmon (it carries the job's mark); the first `rm` then stops the container but
