@@ -2856,6 +2856,39 @@ fn stop_names_the_jobs_it_cancels() {
 	});
 }
 
+/// `daemon --restart` stops the daemon as `--stop` does, naming the jobs that cancels, and leaves a new one running.
+#[cfg(unix)]
+#[test]
+fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let old = procs(&a.home);
+	assert!(!old.is_empty(), "no daemon started");
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "sleep", "100"]));
+		until("the job to run", || {
+			let v = a.json(&["jobs"]);
+			v.as_array().unwrap().iter().any(|j| j["state"] == "running")
+		});
+		let o = a.sc(&["daemon", "--restart"]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		assert!(o.stdout.starts_with("stopped"), "{}", o.stdout);
+		assert!(o.stderr.contains("from a (a): sleep 100"), "{}", o.stderr);
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	});
+	// Before any other command, which could start a daemon itself. The old one may take a moment to exit.
+	until("the old daemon to exit", || {
+		procs(&a.home).iter().all(|p| !old.contains(p))
+	});
+	assert!(!procs(&a.home).is_empty(), "no new daemon");
+	a.ok(&["status"]);
+}
+
 /// Node `a` alone under `root`, set up but not started.
 #[cfg(unix)]
 fn alone(root: &Path) -> Node {
