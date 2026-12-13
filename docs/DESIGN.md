@@ -709,8 +709,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it can write its `cgroup.kill` (cgroup v2 delegated to the user's systemd manager), each command of a job that is
   not in podman starts through `systemd-run --user --scope --collect` in a scope of its own (`sc-job-<tag>-<random>`,
   the tag from the state folder's hash, as the podman label); the bus variables reach only `systemd-run`. When the
-  bus socket the probe found is gone, or the command never started in its scope (a mark file the scope's shell
-  writes is missing), the command runs, or runs again, without a scope; the log says so once. Scopes live outside
+  bus socket the probe found is gone, or the command never started in its scope (the scope's shell wrote nothing to
+  a file the daemon holds open), the command runs, or runs again, without a scope; the log says so once. When
+  `systemd-run` fails for another reason than a missing bus, its error text is in the job's stderr before that
+  run. Scopes live outside
   the daemon's cgroup and outlive a crash, so each start writes `cgroup.kill` of this node's leftover scopes, never
   another node's nor its own. That also ends what a finished job left running on purpose (a runner's VM, a server).
   A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
