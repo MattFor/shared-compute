@@ -1932,11 +1932,15 @@ shared-compute doctor                              config, keys, links, probes, 
   (group rights both ways), a wrong code saves nothing, three close the invite, a taken name is refused, the
   listener limits each address, and leaving a group drops its peers; end to end, a fresh machine joins a four-node
   mesh by `invite`/`join` and sees only its inviter.
-- Notes: in sc-notes, the project key, the caps, removals and the checks on notes from the wire; in sc-daemon, a
-  note crosses a chain of own nodes, an offline node catches up, nodes granted `notes` while running sync, a group
-  member, a peer without `notes` and a node too old for kind 11 neither send nor get one, a flood is bounded, and a
-  removal holds everywhere; end to end, a note added on one machine shows in `note ls` on another and once in a
-  starting session's hook output there.
+- Notes: in sc-notes, the project key, the caps, removals, writer proofs, coalescing, startup re-signing, signature
+  verification bounds and the checks on notes from the wire; in sc-daemon, a note crosses a chain of own nodes even
+  while its writer is offline, an offline node catches up, nodes granted `notes` while running sync, a group
+  member, a peer without `notes`, a writer known only by introduction and a node too old for kind 11 neither send
+  nor get one, forged writers, altered texts, forged removals and unsigned notes claiming a signing node are
+  refused, an older node never receives a newer field and its unsigned notes show `"signed": false`, pre-existing
+  notes are signed once at start and catch up, floods and signature checks are bounded, a full set at the caps
+  syncs within the bounds, and a removal holds everywhere; end to end, a note added on one machine shows in
+  `note ls` (`"signed": true` in `--json`) on another and once in a starting session's hook output there.
 - Workspaces: in sc-workspace, every row of the engine as a table over three manifests, the caps, the root rule,
   conflict names and the bin; end to end, two real nodes with their own `HOME`: status, a pass, each conflict row,
   a delete into the bin, an edit during a pass, a kill during a transfer and its resume, a mirror that carries an

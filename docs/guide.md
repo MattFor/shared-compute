@@ -196,10 +196,14 @@ shared-compute note find release                            # notes of any proje
 shared-compute note rm 1a2b3c4d
 ```
 
-`note ls` and `note find` return raw fields with `--json`; those fields are claims from other sessions and are not cleaned.
+`note ls` and `note find` return raw fields with `--json`, including `"signed"` (`true` when the writer's signature
+verified, `false` for an unsigned note from an older node); those fields are claims from other sessions and are not
+cleaned.
 
-Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Two
-machines exchange notes when each lists the other as a peer outside groups with `notes` in `allow`:
+Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Each
+note and removal is signed automatically by its writing machine's identity key and checked against each receiver's
+peer table before it is stored or passed on. Two machines exchange notes when each lists the other as a peer outside
+groups with `notes` in `allow`:
 
 ```sh
 shared-compute peer add laptop mldsa87-ed448:... --allow message,introduce,notes   # on desktop, and the same on laptop

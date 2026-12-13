@@ -613,11 +613,20 @@ bound it:
   never put secrets in them.
 - The key holds the origin's host and path. It removes the scheme, user, password, port, query, fragment, trailing
   `/` and `.git`, and lowercases the host. A token in the URL path stays in the key and travels with notes.
-- What one peer can make a node hold is bounded: `notes.per_peer_hour` notes and removals an hour, `per_project`
-  and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10 times per
-  peer an hour. Past a cap the oldest note goes, by its claimed time and id, the same on every node.
-- The writer named on a note passed on by another machine is that machine's claim: notes are not signed by their
-  writer. Only own machines granted `notes` can make such a claim.
+- What one peer can make a node hold or check is bounded: `notes.per_peer_hour` notes and removals an hour,
+  `per_project` and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10
+  times per peer an hour. At most 64 writer proofs are inspected and checked per body and at most 128 composite
+  signature verifications per peer a minute; proofs already held are reused without re-verifying, and irrelevant
+  proofs are skipped before verifying. Past a cap the oldest note goes, by its claimed time and id, the same on
+  every node.
+- Every note and removal carries a writer proof (`NoteProof`, up to 512 sorted SHA3-256 digests under one composite
+  identity signature). A node checks the proof against the writer's key in its own config peer table (this node, or
+  an own config peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item. Writers
+  known only by introduction or absent from the peer table are refused, and anything whose signature fails is
+  dropped and counted. A writer announces signing in its own signed `NodeInfo.notes_signed`, so a relay cannot claim
+  a new node is old; unsigned notes and removals are accepted only when this node holds the writer's signed
+  `NodeInfo` with `notes_signed = false`, and show `"signed": false` in `note ls --json`. Pre-existing notes written
+  here before signing are signed once at start and catch up automatically.
 - Every own machine taking notes stores each note in its state folder. A secret in a note is a secret on every one
   of them; the skill and the MCP tool descriptions say so.
 - No hook and no MCP tool changes `allow`. `save_note` and `find_notes` only save and read notes, and the MCP path
