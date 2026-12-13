@@ -351,20 +351,45 @@ pub(crate) fn remove(paths: &Paths, job: JobId) {
 	}
 }
 
-/// Every record, with what it acknowledged; one that does not read is removed.
+/// Most bytes of one record: a manifest as big as an executor takes by default (`jobs.pending_manifest_mb`) fits.
+const MAX_RECORD: u64 = 256 << 20;
+/// Most records a start takes up; more are removed.
+const MAX_RECORDS: usize = 1024;
+
+/// Every record, with what it acknowledged. One that does not read, is too big or past [`MAX_RECORDS`] is removed,
+/// and so is what a crash left: a `.got` without its record, a file half written.
 pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 	let mut out = Vec::new();
 	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
+		let orphan = name
+			.strip_suffix(".got")
+			.and_then(|j| j.parse::<JobId>().ok())
+			.is_some_and(|j| !file(paths, j, "cbor").exists());
+		if orphan || name.starts_with(".tmp") {
+			let _ = fs::remove_file(e.path());
+			continue;
+		}
 		let Some(job) = name.strip_suffix(".cbor").and_then(|j| j.parse::<JobId>().ok()) else {
 			continue;
 		};
-		let rec = fs::read(e.path()).ok().and_then(|b| from_cbor::<Record>(&b).ok());
-		let got = fs::read_to_string(file(paths, job, "got"))
-			.ok()
-			.and_then(|s| s.trim().parse::<u32>().ok());
+		if out.len() >= MAX_RECORDS {
+			tracing::warn!("more than {MAX_RECORDS} job records: removed job {}'s", job.short());
+			remove(paths, job);
+			continue;
+		}
+		let rec = read(&e.path(), MAX_RECORD).and_then(|b| from_cbor::<Record>(&b).ok());
+		let got = read(&file(paths, job, "got"), 16)
+			.and_then(|b| String::from_utf8(b).ok())
+			.and_then(|s| s.trim().parse::<u32>().ok())
+			// The frame after it has a number too.
+			.filter(|g| g.checked_add(1).is_some());
 		match (rec, got) {
-			(Some(r), Some(g)) if sc_config::is_name(&r.executor) && Path::new(&r.root).is_absolute() => {
+			(Some(r), Some(g))
+				if sc_config::is_name(&r.executor)
+					&& Path::new(&r.root).is_absolute()
+					&& Path::new(&r.cwd).is_absolute() =>
+			{
 				out.push((job, r, g))
 			}
 			_ => {
@@ -374,6 +399,13 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 		}
 	}
 	out
+}
+
+/// The bytes of `p`, if it holds at most `max`.
+fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
+	let mut b = Vec::new();
+	fs::File::open(p).ok()?.take(max + 1).read_to_end(&mut b).ok()?;
+	(b.len() as u64 <= max).then_some(b)
 }
 
 /// Remove every record: a stop that is not a `Restart`.

@@ -938,3 +938,33 @@ async fn a_job_that_fails_during_a_restart_keeps_no_record() {
 	assert!(run.await.unwrap().is_err());
 	assert_eq!(fs::read_dir(paths.running_jobs()).unwrap().count(), 0);
 }
+
+/// A start takes up only records that read whole, and removes what a crash or damage left.
+#[test]
+fn a_start_removes_damaged_records() {
+	let home = tempfile::tempdir().unwrap();
+	let paths = Paths::from_home(home.path());
+	let abs = home.path().to_string_lossy().into_owned();
+	let rec = |cwd: &str| crate::resume::Record {
+		executor: "beta".into(),
+		root: abs.clone(),
+		cwd: cwd.into(),
+		..Default::default()
+	};
+	let (good, max, relative, orphan) = (JobId::random(), JobId::random(), JobId::random(), JobId::random());
+	crate::resume::save(&paths, good, &rec(&abs)).unwrap();
+	crate::resume::save(&paths, max, &rec(&abs)).unwrap();
+	crate::resume::acked(&paths, max, u32::MAX).unwrap();
+	crate::resume::save(&paths, relative, &rec("project")).unwrap();
+	crate::resume::acked(&paths, orphan, 3).unwrap();
+	fs::write(paths.running_jobs().join(".tmpAbCdEf"), b"half").unwrap();
+	let loaded: Vec<JobId> = crate::resume::load(&paths).into_iter().map(|l| l.0).collect();
+	assert_eq!(loaded, [good]);
+	let mut left: Vec<String> = fs::read_dir(paths.running_jobs())
+		.unwrap()
+		.flatten()
+		.map(|e| e.file_name().to_string_lossy().into_owned())
+		.collect();
+	left.sort();
+	assert_eq!(left, [format!("{good}.cbor"), format!("{good}.got")]);
+}
