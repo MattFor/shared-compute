@@ -1371,6 +1371,32 @@ these differences (all inside the per-OS modules):
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
 
+## Settings on the go
+
+Agents may change bounded tunables of their own node; who is trusted stays with the person.
+
+- `sc-config::settable::KEYS` names every key `config set` changes, with its kind (whole number, number, switch,
+  choice, folder list, name list) and bounds. Each is a count, size, time, rate, a switch of a feature of this node, or
+  a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
+  own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
+- Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, and every key that names a node, a command or
+  an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
+  or the file.
+- `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
+  value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
+  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
+  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
+  holds the table and that list together.
+- `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
+  `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
+  A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
+  before and after, and reloads.
+- No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
+  `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
+  node's config. An agent with a shell runs as the person: `config set` is no fence against it.
+
 ## Config (complete example)
 
 ```toml
@@ -1835,7 +1861,7 @@ shared-compute [--json] COMMAND                    --json: JSON instead of text 
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... [--sandbox] |
-                   rm NAME | ls | retry NAME
+                   allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
 shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
@@ -1846,6 +1872,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+shared-compute config get [KEY] | set KEY VALUE | unset KEY
+                                                   this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami

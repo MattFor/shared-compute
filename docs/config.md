@@ -405,6 +405,83 @@ as one word for POSIX `sh -c`). Stages run through `sh -c` (on Windows `cmd /D /
 shell text from the job's origin: pass the command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool)
 and never put `{cmd}` inside quotes.
 
+## Settings on the go
+
+`shared-compute config set KEY VALUE` changes one of the keys below in this node's `config.toml`, and
+`config unset KEY` puts it back to its default. Both keep comments, refuse a value outside the bounds or a file that
+would not load, and reload a running daemon. `config get [KEY]` shows each key's value, default, bounds and whether a
+reload applies it. Any other key is refused, with the command that changes it: `peer`, `group`, `invite`, or the file.
+
+Agents may change these keys on their own node: each one is a count, size, time, rate, a switch of a feature of this
+node, or a folder list. Peers, groups, listeners, rights, commands and addresses stay with the person. A value that
+turns a protection off is outside the bounds; `jobs.cpus_per_job`, `jobs.min_mem_mb`, `jobs.max_load` and
+`files.keep_days` still take `0`, with the meaning given above. On another own machine, run it as a job there:
+`shared-compute run --on NODE --no-inputs --no-return -- shared-compute config set KEY VALUE` (this needs `jobs` on that
+node, and edits its config, not this one's).
+
+VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
+Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --stop`, and the next
+command starts it again.
+
+- `jobs.admit`: slots, load; after a restart
+- `jobs.max_jobs`: 0 to 1024; after a restart
+- `jobs.pending_per_origin`: 0 to 1024; after a restart
+- `jobs.pending_jobs`: 0 to 4096; after a restart
+- `jobs.pending_manifest_mb`: 0 to 4096; after a restart
+- `jobs.cpus_per_job`: 0 to 1024; after a restart
+- `jobs.nice`: 0 to 19; after a restart
+- `jobs.auto_place`: true or false; after a restart
+- `jobs.max_upload_mb`: 0 to 65536; after a restart
+- `jobs.max_download_mb`: 0 to 65536; after a restart
+- `jobs.orphan_grace_s`: 10 to 86400; after a restart
+- `jobs.max_runtime_s`: 60 to 604800; after a restart
+- `jobs.weight`: 0.1 to 100; after a restart
+- `jobs.workspace_max_gb`: 0 to 16384; after a restart
+- `jobs.min_mem_mb`: 0 to 1048576; after a restart
+- `jobs.max_load`: 0 to 4096; after a restart
+- `limits.chat_per_hour`: 0 to 100000
+- `limits.chat_mb_per_hour`: 0 to 1024
+- `limits.chat_text_kb`: 1 to 1024
+- `limits.unread_per_node`: 0 to 100000
+- `limits.unread_per_group`: 0 to 100000
+- `limits.files_mb_per_node`: 0 to 65536; after a restart
+- `limits.notices_per_minute`: 0 to 600
+- `limits.notify_commands`: 1 to 16; after a restart
+- `files.max_mb`: 0 to 65536; after a restart
+- `files.max_files`: 0 to 1000000; after a restart
+- `files.keep_days`: 0 to 3650; after a restart
+- `stash.max_gb`: 0 to 65536; after a restart
+- `stash.min_free_gb`: 1 to 65536; after a restart
+- `notes.enabled`: true or false
+- `notes.per_project`: 0 to 10000
+- `notes.total`: 0 to 10000
+- `notes.tombstones`: 0 to 10000
+- `notes.tombstone_days`: 1 to 3650
+- `notes.per_peer_hour`: 0 to 100000
+- `workspace.hint`: true or false
+- `workspace.folders`: a list of folders: ~, ~/... or absolute, none hidden
+- `workspace.interval_s`: 10 to 86400
+- `workspace.max_file_mb`: 0 to 65536
+- `workspace.max_files`: 0 to 1000000
+- `workspace.max_total_mb`: 0 to 1048576
+- `workspace.bin_days`: 1 to 365
+- `workspace.bin_mb`: 0 to 1048576
+- `workspace.conflicts_max`: 0 to 10000
+- `wake.native`: true or false
+- `wake.keys`: a list of names: letters, digits, - _ .
+- `wake.notice`: true or false
+- `wake.min_gap_s`: 10 to 3600
+- `wake.per_hour`: 0 to 120
+- `wake.unattended`: 1 to 1000
+- `hints.pressure`: true or false
+- `notify.on_agent_finish`: true or false
+- `presence.source`: x11, ioreg, command, none
+- `presence.active_s`: 10 to 86400
+- `presence.remote_clients`: a list of names: letters, digits, - _ .
+- `presence.priority`: -100 to 100
+- `network.metered`: "", auto, yes, no
+- `network.cellular_ifaces`: a list of names: letters, digits, - _ .
+
 ## Files
 
 | variable                                              | effect                                                                                                                                                                                                                 |

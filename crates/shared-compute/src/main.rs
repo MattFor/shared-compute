@@ -15,6 +15,7 @@ mod cmds;
 mod jobs;
 mod notes;
 mod out;
+mod settings;
 mod team;
 mod workspace;
 
@@ -77,6 +78,9 @@ enum Cmd {
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
 	Group(GroupCmd),
+	/// This node's settable keys: caps, intervals, switches and folder lists (peers and rights are not among them).
+	#[command(subcommand)]
+	Config(settings::ConfigCmd),
 	/// This node: links, peers that are down and why, jobs, outbox, listeners, open invites.
 	Status,
 	/// Every known node.
@@ -274,6 +278,14 @@ enum Cmd {
 enum PeerCmd {
 	/// Add or replace a peer.
 	Add(Box<PeerAddArgs>),
+	/// Change what a peer may do here: +RIGHT adds a right, -RIGHT removes one.
+	Allow {
+		/// Peer name.
+		name: String,
+		/// +RIGHT or -RIGHT, with RIGHT one of message, jobs, introduce, store, tunnel, notes, workspace.
+		#[arg(required = true, allow_hyphen_values = true, value_name = "+RIGHT|-RIGHT")]
+		changes: Vec<String>,
+	},
 	/// Remove a peer.
 	Rm {
 		/// Peer name.
@@ -628,6 +640,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			}
 		}
 		Cmd::Group(g) => return team::group(&paths, g, json).await,
+		Cmd::Config(c) => return settings::config(&paths, c, json).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
@@ -697,17 +710,21 @@ fn expect_ok(r: ApiResponse) -> Result<()> {
 	}
 }
 
-/// Tell a running daemon to re-read the config; never starts one.
-async fn reload(paths: &Paths) {
-	let msg = match connect(paths, false).await {
+/// Tell a running daemon to re-read the config; never starts one. Whether it did.
+async fn reload(paths: &Paths) -> bool {
+	let (msg, done) = match connect(paths, false).await {
 		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
-			Ok(ApiResponse::Ok) => "the daemon re-read the config".to_string(),
-			Ok(other) => format!("the daemon did not reload: {:#}", unexpected(other)),
-			Err(e) => format!("the daemon did not reload: {e:#}"),
+			Ok(ApiResponse::Ok) => ("the daemon re-read the config".to_string(), true),
+			Ok(other) => (format!("the daemon did not reload: {:#}", unexpected(other)), false),
+			Err(e) => (format!("the daemon did not reload: {e:#}"), false),
 		},
-		Err(_) => "the daemon is not running; it reads the config when it starts".into(),
+		Err(_) => (
+			"the daemon is not running; it reads the config when it starts".into(),
+			false,
+		),
 	};
 	eprintln!("{msg}");
+	done
 }
 
 async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
@@ -767,6 +784,23 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
 			eprintln!("peer {} saved", a.name);
+			reload(paths).await;
+		}
+		PeerCmd::Allow { name, changes } => {
+			let (mut add, mut remove) = (Vec::new(), Vec::new());
+			for c in &changes {
+				match c.split_at_checked(1) {
+					Some(("+", r)) => add.push(parse_permission(r)?),
+					Some(("-", r)) => remove.push(parse_permission(r)?),
+					_ => bail!("{c:?}: write +RIGHT to add a right or -RIGHT to remove one"),
+				}
+			}
+			let (before, after) = Config::peer_allow(paths, &name, &add, &remove)?;
+			let list = |v: &[Permission]| match v {
+				[] => "nothing".to_string(),
+				v => v.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+			};
+			println!("{name} may do here: {} before, {} now", list(&before), list(&after));
 			reload(paths).await;
 		}
 		PeerCmd::Rm { name } => {
@@ -1336,6 +1370,29 @@ mod tests {
 		assert!(
 			matches!(parse(&["group", "leave", "hack"]).cmd, Cmd::Group(GroupCmd::Leave { name }) if name == "hack")
 		);
+	}
+
+	#[test]
+	fn peer_allow_and_config_args() {
+		let Cmd::Peer(PeerCmd::Allow { name, changes }) = parse(&["peer", "allow", "beta", "-jobs", "+store"]).cmd
+		else {
+			panic!("not peer allow")
+		};
+		assert_eq!(
+			(name.as_str(), changes),
+			("beta", vec!["-jobs".to_string(), "+store".into()])
+		);
+		assert!(Cli::try_parse_from(["shared-compute", "peer", "allow", "beta"]).is_err());
+		let Cmd::Config(settings::ConfigCmd::Set { key, value }) =
+			parse(&["config", "set", "workspace.folders", "[\"~/src\"]"]).cmd
+		else {
+			panic!("not config set")
+		};
+		assert_eq!((key.as_str(), value.as_str()), ("workspace.folders", "[\"~/src\"]"));
+		assert!(matches!(
+			parse(&["--json", "config", "get"]).cmd,
+			Cmd::Config(settings::ConfigCmd::Get { key: None })
+		));
 	}
 
 	#[test]

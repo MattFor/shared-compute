@@ -46,7 +46,21 @@ unless the entry says otherwise; none for introduced machines unless `policy.int
 A peer allowed `introduce` vouches for the machines it lists, so a new machine joins the whole mesh by being added on
 one introducer. `shared-compute status`, `nodes` and `doctor` show what is linked and what is not.
 
+`shared-compute peer allow laptop +workspace -jobs` changes what one peer may do here later; it prints the list before
+and after, and reloads the daemon.
+
 Every key: [config.md](config.md). Examples: [examples/](../examples).
+
+## Changing settings
+
+`shared-compute config get` lists the keys an agent may change: caps, intervals, switches of this node's own features,
+and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay) and reloads the daemon; `config unset KEY`
+goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
+rights stay with you ([config.md](config.md#settings-on-the-go)). On another of your machines, run it as a job there:
+
+```sh
+shared-compute run --on desktop --no-inputs --no-return -- shared-compute config set jobs.max_download_mb 4096
+```
 
 ## Working with a team
 

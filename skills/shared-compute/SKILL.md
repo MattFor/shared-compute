@@ -13,9 +13,13 @@ shared-compute nodes       # every node, online or not, last seen
 shared-compute caps        # what each node offers
 ```
 
-If the command is missing, the mesh is not set up here: say so and work locally. Never edit its config, peers or
+If the command is missing, the mesh is not set up here: say so and work locally. Never edit its config file, peers or
 permissions yourself; they are the user's. Add `--json` to any read command for JSON. Through MCP, call
 `mesh_status` first.
+
+When a limit of this node stands in the way of the user's task (a download cap, a job count, a folder list), you may
+change it with `shared-compute config set KEY VALUE` (`config get` lists the keys and bounds). Change only what the
+task needs, and tell the user the key, the old and the new value. It refuses every other key: never work around that.
 
 `shared-compute doctor` shows which agents have the hooks and the MCP server. `shared-compute integrate --write
 AGENT` adds them; run it only when the user asks.
