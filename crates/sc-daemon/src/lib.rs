@@ -275,8 +275,9 @@ async fn serve(
 	if cgroup_kill.is_some() {
 		info!("cgroup v2 kills in use for jobs");
 	}
-	executor.set_cgroup_kill(cgroup_kill);
+	executor.set_cgroup_kill(cgroup_kill.clone());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
+	origin.set_cgroup_kill(cgroup_kill);
 	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
 	origin.take_up();
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));

@@ -634,11 +634,7 @@ fn describe(code: Option<i32>, signal: Option<i32>) -> String {
 
 /// Run the job: directly, or through its runner's stages (`start` when the probe says the environment is down,
 /// `sync_in`, `run`, `sync_out`). Sends `Started` for each step, `Output`, and `Exited` for the command.
-pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> Result<(), Stop> {
-	execute_with(j, sink, kill, None).await
-}
-
-/// [`execute`], optionally isolating each non-podman command in its own cgroup v2 scope (`cg`).
+/// With `cg`, each command that is not in podman runs in a cgroup v2 scope of its own.
 pub(crate) async fn execute_with(
 	j: &Job<'_>,
 	sink: &mut Sink,

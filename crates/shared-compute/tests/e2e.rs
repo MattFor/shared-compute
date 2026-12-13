@@ -279,12 +279,19 @@ impl Node {
 	/// [`Node::start`] with this test's user bus, so the daemon uses cgroup kills where they are delegated.
 	#[cfg(unix)]
 	fn start_with_bus(&self) {
+		self.start_with_bus_and(&[]);
+	}
+
+	/// [`Node::start_with_bus`] with the variables `extra` too.
+	#[cfg(unix)]
+	fn start_with_bus_and(&self, extra: &[(&str, String)]) {
 		let mut c = self.command(&["daemon", "--detach"], false);
 		for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
 			if let Some(v) = std::env::var_os(k) {
 				c.env(k, v);
 			}
 		}
+		c.envs(extra.iter().map(|(k, v)| (k, v)));
 		let o = finish(c, "", WAIT);
 		assert_eq!(o.code, Some(0), "{}: {}{}", self.name, o.stdout, o.stderr);
 		until(&format!("{} to answer", self.name), || {
@@ -3699,6 +3706,127 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 		now.len() == 1 && now != old
 	});
 	assert!(out.code.is_some(), "{}\n{}", out.stdout, out.stderr);
+}
+
+/// Kills a process left by a failed test.
+#[cfg(target_os = "linux")]
+struct Reap(u32);
+
+#[cfg(target_os = "linux")]
+impl Drop for Reap {
+	fn drop(&mut self) {
+		kill(self.0);
+	}
+}
+
+/// A job this node runs itself goes through a cgroup of its own too: a grandchild that left its session and cleared
+/// its environment dies at the time limit. It runs only where cgroup kills are delegated.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_run_here_dies_with_its_cgroup() {
+	let root = scratch();
+	let a = Node::lone(root.path(), |_| {});
+	let _stops = Stops(&a);
+	a.ok(&["daemon", "--stop"]);
+	a.start_with_bus();
+	if !a.ok(&["doctor"]).stdout.contains("cgroup v2 kills in use") {
+		eprintln!("skipped: cgroup kills are not delegated here");
+		return;
+	}
+	let pidfile = root.path().join("grandchild");
+	let script = root.path().join("dfork.py");
+	let py = format!(
+		"import os, shutil\nsleep = shutil.which('sleep')\nif os.fork(): os._exit(0)\nos.setsid()\n\
+		 if os.fork(): os._exit(0)\nopen({:?}, 'w').write(str(os.getpid()))\nfd = os.open('/dev/null', os.O_RDWR)\n\
+		 for d in (0, 1, 2): os.dup2(fd, d)\nos.execve(sleep, ['sleep', '300'], {{}})\n",
+		pidfile.display().to_string()
+	);
+	std::fs::write(&script, py).unwrap();
+	let cmd = format!("python3 {} && sleep 300", q(&script.display().to_string()));
+	let out = a.sc(&["run", "--no-inputs", "--no-return", "--timeout", "3", "--", &cmd]);
+	assert_ne!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+	let pid: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+	let _reap = Reap(pid);
+	until("the grandchild to die", || !sc_config::os::pid_alive(pid));
+}
+
+/// A podman job this node runs itself carries the node's label and its own time limit, as one run for others does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
+	let root = scratch();
+	let a = Node::lone(root.path(), |c| {
+		c.sandbox.backend = sc_config::SandboxBackend::Podman;
+		c.sandbox.image = "docker.io/library/busybox:latest".into();
+		c.jobs.sandbox = sc_config::SandboxMode::Always;
+	});
+	let _stops = Stops(&a);
+	a.ok(&["daemon", "--stop"]);
+	// The node's HOME is its own folder: podman keeps its images under the real one.
+	let data = std::env::var("XDG_DATA_HOME")
+		.unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
+	a.start_with_bus_and(&[("XDG_DATA_HOME", data)]);
+	let podman = |args: &[&str]| {
+		Command::new("podman")
+			.args(args)
+			.output()
+			.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+			.unwrap_or_default()
+	};
+	let mut run = a
+		.command(
+			&["run", "--no-inputs", "--no-return", "--timeout", "40", "--", "sleep 30"],
+			false,
+		)
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let end = Instant::now() + WAIT;
+	let name = loop {
+		if run.try_wait().unwrap().is_some() {
+			let mut err = String::new();
+			run.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+			assert!(err.contains("sandbox"), "{err}");
+			eprintln!("skipped: podman does not work here");
+			return;
+		}
+		let n = podman(&[
+			"ps",
+			"--filter",
+			"label=shared-compute.node",
+			"--filter",
+			"name=^sc-",
+			"--format",
+			"{{.Names}}",
+		]);
+		if !n.is_empty() {
+			break n;
+		}
+		assert!(Instant::now() < end, "no container with the node label");
+		std::thread::sleep(Duration::from_millis(100));
+	};
+	let seen = podman(&[
+		"inspect",
+		"--format",
+		"{{.Config.Timeout}} {{index .Config.Labels \"shared-compute.node\"}}",
+		&name,
+	]);
+	let _ = run.kill();
+	let _ = run.wait();
+	until("the container to go", || {
+		podman(&[
+			"ps",
+			"-a",
+			"--filter",
+			&format!("name=^{name}$"),
+			"--format",
+			"{{.Names}}",
+		])
+		.is_empty()
+	});
+	let (timeout, label) = seen.split_once(' ').unwrap_or_default();
+	assert!(timeout == "40" && label.len() == 32, "{seen}");
 }
 
 /// `doctor` says whether cgroup kills are in use: never without the user bus, as the probe finds them with it.

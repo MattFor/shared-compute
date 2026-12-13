@@ -56,6 +56,8 @@ struct Shared {
 	handover: AtomicBool,
 	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
 	ends: Mutex<HashMap<JobId, (String, u32)>>,
+	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
+	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
 
 struct Entry {
@@ -241,8 +243,14 @@ impl Origin {
 				in_use: Mutex::new(None),
 				handover: AtomicBool::new(false),
 				ends: Mutex::new(HashMap::new()),
+				cgroup_kill: Mutex::new(None),
 			}),
 		}
+	}
+
+	/// The cgroup kill setup probed at daemon start, for jobs this node runs itself.
+	pub fn set_cgroup_kill(&self, cg: Option<os::CgroupKill>) {
+		*lock(&self.s.cgroup_kill) = cg;
 	}
 
 	/// How placement learns which nodes a person is using (until this is called, none).
@@ -730,8 +738,16 @@ impl Shared {
 		let runner = runner_for(&self.cfg, &needs);
 		let mode =
 			sandbox::mode(&self.cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
+		let limit = spec
+			.timeout_s
+			.map_or(self.cfg.jobs.max_runtime_s, |t| t.min(self.cfg.jobs.max_runtime_s));
 		let sb = match &mode {
-			Mode::Sandbox(b) => Some(Sandbox::new(b.clone(), &self.cfg.sandbox, root, ctx.job)),
+			Mode::Sandbox(b) => Some(
+				Sandbox::new(b.clone(), &self.cfg.sandbox, root, ctx.job)
+					.with_node(&self.cfg.name)
+					.with_state_dir(&self.paths.state_dir)
+					.with_timeout(limit),
+			),
 			_ => None,
 		};
 		let no_env = BTreeMap::new();
@@ -767,15 +783,13 @@ impl Shared {
 			.get(&ctx.job)
 			.map(|e| e.kill.clone())
 			.context("job vanished")?;
-		let limit = spec
-			.timeout_s
-			.map_or(self.cfg.jobs.max_runtime_s, |t| t.min(self.cfg.jobs.max_runtime_s));
 		let timer = run::kill_after(&kill_tx, limit);
 		let mut sink = Sink::Local {
 			tx: ctx.events.clone(),
 			node: me,
 		};
-		let r = run::execute(&j, &mut sink, &mut kill).await;
+		let cg = lock(&self.cgroup_kill).clone();
+		let r = run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await;
 		timer.abort();
 		match r {
 			Ok(()) => Ok(()),
