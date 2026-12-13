@@ -1387,7 +1387,8 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
 - Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
   `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
-  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, and every key that names a node, a command or
+  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
+  wake sessions), and every key that names a node, a command or
   an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
   or the file.
 - `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
@@ -1401,7 +1402,9 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   before and after, and reloads.
 - No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
   `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
-  node's config. An agent with a shell runs as the person: `config set` is no fence against it.
+  node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
+  default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its `[env] path`, and its jobs
+  run without a sandbox. An agent with a shell runs as the person: `config set` is no fence against it.
 
 ## Config (complete example)
 

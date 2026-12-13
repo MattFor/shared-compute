@@ -417,7 +417,9 @@ node, or a folder list. Peers, groups, listeners, rights, commands and addresses
 turns a protection off is outside the bounds; `jobs.cpus_per_job`, `jobs.min_mem_mb`, `jobs.max_load` and
 `files.keep_days` still take `0`, with the meaning given above. On another own machine, run it as a job there:
 `shared-compute run --on NODE --no-inputs --no-return -- shared-compute config set KEY VALUE` (this needs `jobs` on that
-node, and edits its config, not this one's).
+node, and edits its config, not this one's). A job keeps only `HOME`, `LANG`, `TERM` and `PATH`: this works when that
+node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its
+`[env] path`, and its jobs run without a sandbox.
 
 VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
 Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --stop`, and the next
@@ -467,8 +469,6 @@ command starts it again.
 - `workspace.bin_days`: 1 to 365
 - `workspace.bin_mb`: 0 to 1048576
 - `workspace.conflicts_max`: 0 to 10000
-- `wake.native`: true or false
-- `wake.keys`: a list of names: letters, digits, - _ .
 - `wake.notice`: true or false
 - `wake.min_gap_s`: 10 to 3600
 - `wake.per_hour`: 0 to 120

@@ -62,6 +62,9 @@ rights stay with you ([config.md](config.md#settings-on-the-go)). On another of 
 shared-compute run --on desktop --no-inputs --no-return -- shared-compute config set jobs.max_download_mb 4096
 ```
 
+This needs `jobs` there, `shared-compute` on that machine's `[env] path`, jobs without a sandbox, and the daemon there
+in its default folders: a job keeps only `HOME`, `LANG`, `TERM` and `PATH`.
+
 ## Working with a team
 
 Other people's machines (a hackathon, a study group) join a group of their own. They see only that group and the
