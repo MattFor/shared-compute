@@ -214,6 +214,7 @@ async fn serve(
 	let listen_cfg = cfg.listen.clone();
 	let mdns_on = cfg.discovery.mdns;
 	let path_env = sc_caps::resolve_path(&cfg).await;
+	let _ = sc_jobs::cleanup_leftover_containers(&paths, &path_env).await;
 	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
 		.await
 		.unwrap_or_default();

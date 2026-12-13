@@ -680,6 +680,7 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 				"case \"$1 $2\" in \
 				 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
 				 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'docker.io/library/debian:stable-slim' ] ;; \
+				 'run --help') echo '      --timeout uint   Maximum length of time' ;; \
 				 *) exit 1 ;; \
 				 esac",
 				json.display()
@@ -705,6 +706,7 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 			"case \"$1 $2\" in \
 			 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
 			 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'present:1' ] ;; \
+			 'run --help') echo '      --timeout uint   Maximum length of time' ;; \
 			 *) exit 1 ;; \
 			 esac",
 			json.display()
@@ -719,5 +721,37 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 		};
 		let caps = sandbox_caps(cfg, path.clone()).await;
 		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "image={image:?}");
+	}
+
+	// Missing --timeout in `podman run --help`: only `--stop-timeout` does not count.
+	for (help, want) in [
+		("      --timeout uint   Maximum length of time", true),
+		("      --stop-timeout uint   Timeout before SIGKILL", false),
+		("      --health-timeout string   Health timeout", false),
+		("", false),
+	] {
+		let bin = tempfile::tempdir().unwrap();
+		let json = bin.path().join("info.json");
+		std::fs::write(&json, format!("{good}\n")).unwrap();
+		fake_tool(
+			bin.path(),
+			"podman",
+			&format!(
+				"case \"$1 $2\" in \
+				 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
+				 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'present:1' ] ;; \
+				 'run --help') echo '{help}' ;; \
+				 *) exit 1 ;; \
+				 esac",
+				json.display()
+			),
+		);
+		let cfg = sc_config::SandboxConfig {
+			backend: sc_config::SandboxBackend::Podman,
+			image: "present:1".into(),
+			..Default::default()
+		};
+		let caps = sandbox_caps(cfg, bin.path().to_string_lossy().into()).await;
+		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "help={help:?}");
 	}
 }

@@ -1116,7 +1116,8 @@ async fn run_job(
 		}
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
-	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group));
+	let limit = time_limit(&s.cfg, &spec, group);
+	let timer = run::kill_after(kill_tx, limit);
 	let _timer = AbortOnDrop(timer);
 	s.set_state(job, "syncing");
 
@@ -1167,7 +1168,12 @@ async fn run_job(
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
 	let no_env = BTreeMap::new();
 	let sb = match &mode {
-		Mode::Sandbox(b) => Some(Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job).with_node(&s.cfg.name)),
+		Mode::Sandbox(b) => Some(
+			Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job)
+				.with_node(&s.cfg.name)
+				.with_state_dir(&s.paths.state_dir)
+				.with_timeout(limit),
+		),
 		_ => None,
 	};
 	let j = Job {

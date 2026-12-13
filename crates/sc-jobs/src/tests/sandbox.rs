@@ -630,6 +630,140 @@ async fn a_podman_job_writes_the_workspace_with_a_non_root_image() {
 	assert_eq!(read(&n.root, "sub/nested.txt"), "deep\n");
 }
 
+/// Removes a podman container when dropped, so a failed test never leaks one.
+struct RemoveContainer(String);
+
+impl Drop for RemoveContainer {
+	fn drop(&mut self) {
+		let _ = std::process::Command::new("podman")
+			.args(["rm", "--force", "--ignore", "--time", "0", &self.0])
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.status();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_container_stops_at_its_timeout_even_if_its_client_dies() {
+	if probed(PODMAN).await.is_none() {
+		return;
+	}
+	let path = std::env::var("PATH").unwrap();
+	let prog = crate::run::which(&path, "podman").unwrap();
+	let home = home_outside_tmp();
+	let ws = home.path().join("ws");
+	fs::create_dir_all(&ws).unwrap();
+	let job = JobId::random();
+	let name = format!("sc-{job}");
+	let _rm = RemoveContainer(name.clone());
+	let sb = crate::sandbox::Sandbox::new(crate::sandbox::Backend::Podman(prog), &sandbox_cfg(PODMAN), &ws, job)
+		.with_timeout(2);
+	let env = std::collections::BTreeMap::new();
+	let launch = crate::run::Launch {
+		path_env: &path,
+		nice: 10,
+		cpus: None,
+		jobs: 1,
+		env: &env,
+		sandbox: Some(&sb),
+		shell: Default::default(),
+	};
+	let mut child = launch.command(&["sleep", "60"], &ws).spawn().unwrap();
+	let pid = child.id().unwrap();
+	eventually("the container to start", || {
+		!podman(&["ps", "--filter", &format!("name=^{name}$"), "--format", "{{.Names}}"]).is_empty()
+	})
+	.await;
+	// Simulate daemon death (kill -9 on the podman client): conmon enforces --timeout on its own.
+	sc_config::os::kill_tree(pid);
+	let _ = child.wait().await;
+	let start = Instant::now();
+	while !podman_leftovers(job, "").is_empty() {
+		assert!(
+			start.elapsed() < Duration::from_secs(10),
+			"container {name} outlived its 2 s --timeout: {:?}",
+			podman_leftovers(job, "")
+		);
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_cleanup_removes_only_this_nodes_leftover_containers() {
+	if probed(PODMAN).await.is_none() {
+		return;
+	}
+	let path = std::env::var("PATH").unwrap();
+	let prog = crate::run::which(&path, "podman").unwrap();
+	let home_a = home_outside_tmp();
+	let home_b = home_outside_tmp();
+	let paths_a = Paths::from_home(home_a.path());
+	let paths_b = Paths::from_home(home_b.path());
+	paths_a.ensure().unwrap();
+	paths_b.ensure().unwrap();
+	let ws_a = home_a.path().join("ws");
+	let ws_b = home_b.path().join("ws");
+	fs::create_dir_all(&ws_a).unwrap();
+	fs::create_dir_all(&ws_b).unwrap();
+
+	let (job_a, job_b) = (JobId::random(), JobId::random());
+	let (name_a, name_b) = (format!("sc-{job_a}"), format!("sc-{job_b}"));
+	let _rm_a = RemoveContainer(name_a.clone());
+	let _rm_b = RemoveContainer(name_b.clone());
+
+	let sb_a = crate::sandbox::Sandbox::new(
+		crate::sandbox::Backend::Podman(prog.clone()),
+		&sandbox_cfg(PODMAN),
+		&ws_a,
+		job_a,
+	)
+	.with_node("beta")
+	.with_state_dir(&paths_a.state_dir)
+	.with_timeout(60);
+	let sb_b = crate::sandbox::Sandbox::new(
+		crate::sandbox::Backend::Podman(prog),
+		&sandbox_cfg(PODMAN),
+		&ws_b,
+		job_b,
+	)
+	.with_node("beta")
+	.with_state_dir(&paths_b.state_dir)
+	.with_timeout(60);
+
+	let env = std::collections::BTreeMap::new();
+	let make_launch = |sb| crate::run::Launch {
+		path_env: &path,
+		nice: 10,
+		cpus: None,
+		jobs: 1,
+		env: &env,
+		sandbox: Some(sb),
+		shell: Default::default(),
+	};
+	let mut child_a = make_launch(&sb_a).command(&["sleep", "60"], &ws_a).spawn().unwrap();
+	let mut child_b = make_launch(&sb_b).command(&["sleep", "60"], &ws_b).spawn().unwrap();
+	let (pid_a, pid_b) = (child_a.id().unwrap(), child_b.id().unwrap());
+	let running =
+		|name: &str| !podman(&["ps", "--filter", &format!("name=^{name}$"), "--format", "{{.Names}}"]).is_empty();
+	eventually("both containers to start", || running(&name_a) && running(&name_b)).await;
+
+	// Kill node A's client (simulating a daemon crash); its container keeps running.
+	sc_config::os::kill_tree(pid_a);
+	let _ = child_a.wait().await;
+	assert!(running(&name_a), "container A should outlive its client until cleanup");
+
+	// Node A restarts: startup cleanup removes A's container and leaves B's running.
+	assert_eq!(crate::cleanup_leftover_containers(&paths_a, &path).await, 1);
+	eventually("node A's container to go", || podman_leftovers(job_a, "").is_empty()).await;
+	assert!(running(&name_b), "node B's container must stay running");
+
+	// Clean up node B the same way.
+	sc_config::os::kill_tree(pid_b);
+	let _ = child_b.wait().await;
+	assert_eq!(crate::cleanup_leftover_containers(&paths_b, &path).await, 1);
+	eventually("node B's container to go", || podman_leftovers(job_b, "").is_empty()).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	let home = tempfile::tempdir().unwrap();

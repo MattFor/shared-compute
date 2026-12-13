@@ -620,9 +620,9 @@ machines the operator does not control (group peers); the owner's own machines k
   A backend counts only when this node's probes found it working: `sandbox/bwrap` when a throwaway
   `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
   `podman info --format json` reports `host.cgroupVersion` `v2`, `host.cgroupManager` `systemd` and `memory`, `pids`
-  and `cpu` among `host.cgroupControllers` (the controllers delegated to this user), and `podman image exists`
-  confirms `[sandbox] image` is already pulled locally (podman runs with `--pull=never`, so a node without the image
-  does not offer `sandbox/podman`). On cgroup v1 rootless podman
+  and `cpu` among `host.cgroupControllers` (the controllers delegated to this user), `podman image exists` confirms
+  `[sandbox] image` is already pulled locally (podman runs with `--pull=never`, so a node without the image does not
+  offer `sandbox/podman`), and `podman run --help` confirms `--timeout` is supported. On cgroup v1 rootless podman
   ignores the limits below; without a controller it drops that limit or fails each job; without a systemd user
   session (no user D-Bus) it falls back to `cgroupfs` and ignores all three. podman does not count there.
   Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
@@ -633,7 +633,9 @@ machines the operator does not control (group peers); the owner's own machines k
   else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
   The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
-- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with the workspace as a volume at its own path, `--network none`
+- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with `--timeout` set to the job's runtime limit
+  (its `timeout_s`, else `jobs.max_runtime_s`, lowered by any group limit), `--label shared-compute.node=<hash of this
+  node's state folder>`, the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
   `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
@@ -644,7 +646,9 @@ machines the operator does not control (group peers); the owner's own machines k
   (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
   then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
   of the job. A kill also takes conmon (it carries the job's mark); the first `rm` then stops the container but
-  cannot remove it, so a failed `rm` runs once more.
+  cannot remove it, so a failed `rm` runs once more. At daemon start (after taking `daemon.lock`), leftover containers
+  carrying this node's label are removed with `podman rm --force`, never touching containers of other nodes run by the
+  same user.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
@@ -663,8 +667,8 @@ machines the operator does not control (group peers); the owner's own machines k
   stages run in `cmd`, while `{cmd_sh}` is quoted for a POSIX shell), and advertises no `sandbox_ok`.
 - **Killing**: the job's process group as always; in bubblewrap the pid namespace and `--die-with-parent` take every
   process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
-  bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, since only the daemon removes
-  its container.
+  bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, bounded by the container's own
+  `--timeout` and removed at the next daemon start if still present.
 
 ### Stash
 

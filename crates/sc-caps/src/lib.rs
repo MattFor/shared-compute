@@ -685,11 +685,16 @@ pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Ve
 		&& let Some(o) = run(&p, &["info", "--format", "json"], Some(&path_env), &[]).await
 		&& o.ok
 		&& podman_limits(&o.stdout)
-		&& podman_has_image(&p, &cfg.image, &path_env).await
 	{
-		let mut c = cap("sandbox/podman", "podman sandbox for jobs");
-		c.attrs.insert("image".into(), cfg.image);
-		caps.push(c);
+		let (has_image, has_timeout) = tokio::join!(
+			podman_has_image(&p, &cfg.image, &path_env),
+			podman_has_timeout(&p, &path_env),
+		);
+		if has_image && has_timeout {
+			let mut c = cap("sandbox/podman", "podman sandbox for jobs");
+			c.attrs.insert("image".into(), cfg.image);
+			caps.push(c);
+		}
 	}
 	caps
 }
@@ -700,6 +705,18 @@ async fn podman_has_image(prog: &Path, image: &str, path_env: &str) -> bool {
 		&& run(prog, &["image", "exists", "--", image], Some(path_env), &[])
 			.await
 			.is_some_and(|o| o.ok)
+}
+
+/// Whether this podman build accepts `podman run --timeout` (container-side runtime ceiling).
+async fn podman_has_timeout(prog: &Path, path_env: &str) -> bool {
+	run(prog, &["run", "--help"], Some(path_env), &[])
+		.await
+		.is_some_and(|o| {
+			o.ok && o
+				.stdout
+				.split_whitespace()
+				.any(|w| w == "--timeout" || w.starts_with("--timeout="))
+		})
 }
 
 /// Whether podman can hold a job to `--memory`, `--pids-limit` and `--cpus`: cgroup v2 with the `memory`, `pids` and

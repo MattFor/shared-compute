@@ -2,11 +2,16 @@
 //! job's own command, so it sees and changes nothing here but its workspace.
 
 use crate::run::{Launch, which};
-use sc_config::{CapabilityConfig, Config, SandboxBackend, SandboxConfig, expand_home};
+use sc_config::{CapabilityConfig, Config, Paths, SandboxBackend, SandboxConfig, expand_home, os};
 use sc_proto::{CapState, Capability, JobId};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+
+/// Label identifying which node (by its state folder) started a podman container, so startup cleanup removes only
+/// this node's own leftovers even when one user runs several nodes.
+const NODE_LABEL: &str = "shared-compute.node";
 
 /// How a job runs here.
 #[derive(Debug)]
@@ -102,6 +107,8 @@ pub(crate) struct Sandbox {
 	root: PathBuf,
 	name: String,
 	node: String,
+	node_tag: Option<String>,
+	timeout_s: Option<u64>,
 }
 
 impl Sandbox {
@@ -113,12 +120,26 @@ impl Sandbox {
 			root: root.to_path_buf(),
 			name: format!("sc-{job}"),
 			node: "this node".into(),
+			node_tag: None,
+			timeout_s: None,
 		}
 	}
 
 	/// Name this executing node in error messages (such as a missing podman image).
 	pub fn with_node(mut self, node: &str) -> Self {
 		self.node = node.into();
+		self
+	}
+
+	/// Tag podman containers with this node's state folder so startup cleanup removes only this node's leftovers.
+	pub fn with_state_dir(mut self, state_dir: &Path) -> Self {
+		self.node_tag = Some(node_tag(state_dir));
+		self
+	}
+
+	/// Give a podman container its own runtime ceiling (`podman run --timeout`), so it stops even if the daemon dies.
+	pub fn with_timeout(mut self, secs: u64) -> Self {
+		self.timeout_s = Some(secs);
 		self
 	}
 
@@ -217,6 +238,14 @@ impl Sandbox {
 				if self.cfg.pids > 0 {
 					w.extend(["--pids-limit".into(), self.cfg.pids.to_string()]);
 				}
+				if let Some(secs) = self.timeout_s {
+					// `--timeout 0` disables podman's timeout; clamp to [1, u32::MAX].
+					let clamped = secs.clamp(1, u32::MAX as u64);
+					w.extend(["--timeout".into(), clamped.to_string()]);
+				}
+				if let Some(tag) = &self.node_tag {
+					w.extend(["--label".into(), format!("{NODE_LABEL}={tag}")]);
+				}
 				// No --cpuset-cpus: rootless podman seldom has the cpuset controller, and then fails every job.
 				// PATH and HOME come from the image.
 				for (k, v) in base
@@ -284,6 +313,96 @@ impl Sandbox {
 				Ok(Ok(s)) if !s.success() => continue,
 				_ => return,
 			}
+		}
+	}
+}
+
+/// Stable hex tag for a node's state folder, unchanged before and after the folder is created.
+pub(crate) fn node_tag(state_dir: &Path) -> String {
+	let canon = canonical_prefix(state_dir);
+	let hash = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+	hex::encode(&hash[..16])
+}
+
+/// Canonicalize the deepest existing ancestor of `p` and re-attach the remaining path components.
+fn canonical_prefix(p: &Path) -> PathBuf {
+	let mut tail = Vec::new();
+	let mut cur = p;
+	loop {
+		if let Ok(c) = os::canonical(cur) {
+			return tail.into_iter().rev().fold(c, |acc, part| acc.join(part));
+		}
+		match (cur.parent(), cur.file_name()) {
+			(Some(parent), Some(name)) => {
+				tail.push(name.to_os_string());
+				cur = parent;
+			}
+			_ => return p.to_path_buf(),
+		}
+	}
+}
+
+/// Remove podman containers an earlier daemon of this node left behind (matched by its state-folder label, never
+/// touching containers of other nodes run by the same user). Called once at daemon start, after holding the lock.
+/// Returns how many containers were removed.
+pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize {
+	if cfg!(any(target_os = "macos", windows)) {
+		return 0;
+	}
+	let Some(prog) = which(path_env, "podman") else {
+		return 0;
+	};
+	let tag = node_tag(&paths.state_dir);
+	let filter = format!("label={NODE_LABEL}={tag}");
+	let mut ps = tokio::process::Command::new(&prog);
+	ps.args(["ps", "-a", "--external", "--filter", &filter, "--format", "{{.ID}}"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true);
+	let Ok(out) = tokio::time::timeout(Duration::from_secs(10), ps.output()).await else {
+		tracing::warn!("timed out listing leftover podman containers");
+		return 0;
+	};
+	let Ok(out) = out else { return 0 };
+	if !out.status.success() {
+		return 0;
+	}
+	let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+		.lines()
+		.map(str::trim)
+		.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+		.map(String::from)
+		.collect();
+	if ids.is_empty() {
+		return 0;
+	}
+	let mut rm = tokio::process::Command::new(&prog);
+	rm.args(["rm", "--force", "--ignore", "--time", "0"])
+		.args(&ids)
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.kill_on_drop(true);
+	match tokio::time::timeout(Duration::from_secs(60), rm.status()).await {
+		Ok(Ok(s)) if s.success() => {
+			tracing::info!(
+				"removed {} leftover podman container(s) from an earlier daemon",
+				ids.len()
+			);
+			ids.len()
+		}
+		Ok(Ok(s)) => {
+			tracing::warn!("failed to remove leftover podman containers (exit {:?})", s.code());
+			0
+		}
+		Ok(Err(e)) => {
+			tracing::warn!("running podman rm for leftover containers: {e}");
+			0
+		}
+		Err(_) => {
+			tracing::warn!("timed out removing leftover podman containers");
+			0
 		}
 	}
 }
@@ -411,7 +530,9 @@ mod tests {
 			&cfg,
 			Path::new("/w/ws"),
 			JobId([0; 16]),
-		);
+		)
+		.with_state_dir(Path::new("/w/state-a"))
+		.with_timeout(600);
 		let env = BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
 		let base = [
 			("PATH", "/x".to_string()),
@@ -419,12 +540,16 @@ mod tests {
 			("LANG", "C".to_string()),
 		];
 		let args = sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws/sub"), &base);
+		let tag = node_tag(Path::new("/w/state-a"));
+		let label = format!("{NODE_LABEL}={tag}");
 		for seq in [
 			&["--pull=never"][..],
 			&["--user", "0"],
 			&["--network", "none"],
 			&["--memory", "512m"],
 			&["--pids-limit", "100"],
+			&["--timeout", "600"],
+			&["--label", label.as_str()],
 			&["--cpus", "2"],
 			&["--volume", "/w/ws:/w/ws"],
 			&["--workdir", "/w/ws/sub"],
@@ -435,6 +560,18 @@ mod tests {
 		] {
 			assert!(has(&args, seq), "{seq:?} in {args:?}");
 		}
+		assert_ne!(tag, node_tag(Path::new("/w/state-b")));
+		let zero = Sandbox::new(
+			Backend::Podman("/usr/bin/podman".into()),
+			&cfg,
+			Path::new("/w/ws"),
+			JobId([0; 16]),
+		)
+		.with_timeout(0);
+		assert!(has(
+			&zero.wrap(&launch(&env, &zero), &["make"], Path::new("/w/ws"), &base),
+			&["--timeout", "1"]
+		));
 		assert!(!args.iter().any(|a| a.starts_with("PATH=") || a.starts_with("HOME=")));
 		assert!(
 			!args.iter().any(|a| a == "--cpuset-cpus"),

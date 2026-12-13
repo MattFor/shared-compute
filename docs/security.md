@@ -274,8 +274,9 @@ What it does not cover:
   default); `/tmp` is on disk, in the container's own layer. The workspace can fill the disk
   (`jobs.workspace_max_gb` is enforced after the job). CPU is bounded by `nice`, `ionice` and `taskset`; a podman
   container keeps its client's `nice` value and CPUs and adds `--cpus`, a CPU time quota.
-- The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job runs on to its own end,
-  without its time limit, because nothing removes its container.
+- The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job outlives a daemon that
+  dies, but only up to its own `--timeout` (the job's timeout or `jobs.max_runtime_s`), and the next daemon start for
+  that node removes any container it left behind (matched by a label unique to that node's state folder).
 - podman without a systemd user session: rootless podman then falls back to `cgroupfs` and ignores the memory, pid
   and CPU limits without an error, even with `--cgroup-manager=systemd`. The probe counts podman as a sandbox only
   when `podman info` reports cgroup v2, the `memory`, `pids` and `cpu` controllers delegated and the `systemd`
@@ -298,20 +299,20 @@ What it does not cover:
 
 The two backends side by side:
 
-| What                  | bubblewrap                                                            | podman (rootless)                                                                                           |
-|-----------------------|-----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
-| Files                 | `ro_binds` read-only, the workspace read-write                        | the image's files, the workspace read-write                                                                 |
-| `/tmp`                | its own tmpfs, in memory, outside the memory cap                      | its own, on disk in the container's layer                                                                   |
-| User                  | the daemon's user in a user namespace                                 | `--user 0` (root inside, the daemon's user outside, even for non-root images)                               |
-| Privileges            | no capabilities, `no_new_privs`                                       | `--cap-drop all`, `no-new-privileges`                                                                       |
-| Processes             | own pid namespace                                                     | own pid namespace                                                                                           |
-| Network off           | own network namespace, loopback only                                  | `--network none`, loopback only                                                                             |
-| Network on            | this machine's network, its loopback included                         | pasta: the internet, the LAN, this machine's non-loopback services                                          |
-| Memory                | each process's address space (`prlimit --as`)                         | the container's total, plus as much in swap; over it the job is killed (exit 137)                           |
-| Processes and threads | `prlimit --nproc`                                                     | `--pids-limit`                                                                                              |
-| CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` and `taskset` carry over, plus `--cpus`                                                              |
-| End                   | the pid namespace with `--die-with-parent`, also when the daemon dies | `podman rm --force` after every end: no container, conmon or mount stays; a job outlives a daemon that dies |
-| Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session, `[sandbox] image` pulled locally   |
+| What                  | bubblewrap                                                            | podman (rootless)                                                                                                      |
+|-----------------------|-----------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------|
+| Files                 | `ro_binds` read-only, the workspace read-write                        | the image's files, the workspace read-write                                                                            |
+| `/tmp`                | its own tmpfs, in memory, outside the memory cap                      | its own, on disk in the container's layer                                                                              |
+| User                  | the daemon's user in a user namespace                                 | `--user 0` (root inside, the daemon's user outside, even for non-root images)                                          |
+| Privileges            | no capabilities, `no_new_privs`                                       | `--cap-drop all`, `no-new-privileges`                                                                                  |
+| Processes             | own pid namespace                                                     | own pid namespace                                                                                                      |
+| Network off           | own network namespace, loopback only                                  | `--network none`, loopback only                                                                                        |
+| Network on            | this machine's network, its loopback included                         | pasta: the internet, the LAN, this machine's non-loopback services                                                     |
+| Memory                | each process's address space (`prlimit --as`)                         | the container's total, plus as much in swap; over it the job is killed (exit 137)                                      |
+| Processes and threads | `prlimit --nproc`                                                     | `--pids-limit`                                                                                                         |
+| CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` and `taskset` carry over, plus `--cpus`                                                                         |
+| End                   | the pid namespace with `--die-with-parent`, also when the daemon dies | `podman rm --force` after every end; on daemon death, `--timeout` stops it and the next start removes leftovers        |
+| Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session, `[sandbox] image` pulled locally, `--timeout` |
 
 Both backends run in the sc-jobs sandbox tests (`docs/DESIGN.md`, Testing). bubblewrap runs there on every Linux
 machine that has it. podman ran there rootless: podman 5.4.2 with crun 1.21, conmon 2.1.12 and pasta (passt
