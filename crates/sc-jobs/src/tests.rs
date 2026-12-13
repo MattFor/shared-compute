@@ -2367,6 +2367,23 @@ async fn a_scoped_job_runs_once() {
 		assert_eq!(output(&evs, Stream::Stdout), "ran\n", "{prog:?}");
 		assert_eq!(exit_code(&evs), Some(3), "{prog:?}");
 	}
+	// A job that deletes its start token still ran: it never runs again, whatever its exit.
+	for code in [0, 3] {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		n.exec.set_cgroup_kill(Some(sc_config::os::CgroupKill {
+			systemd_run: dir.path().join("systemd-run"),
+			slice: dir.path().into(),
+			env_prog: sc_config::os::which("env", &path).unwrap(),
+			bus: None,
+			tag: tag.clone(),
+		}));
+		let tmp = std::env::temp_dir();
+		let job = format!("rm -f '{}'/sc-job-{tag}-*; echo ran; exit {code}", tmp.display());
+		let (r, evs) = n.run(n.req(&job)).await;
+		r.unwrap_or_else(|e| panic!("{code}: {e:#}"));
+		assert_eq!(output(&evs, Stream::Stdout), "ran\n", "exit {code}");
+		assert_eq!(exit_code(&evs), Some(code), "exit {code}");
+	}
 	let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
 		.unwrap()
 		.flatten()

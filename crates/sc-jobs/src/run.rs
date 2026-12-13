@@ -430,8 +430,8 @@ impl Launch<'_> {
 				// Proof the scope started: without it, `run_scoped` runs the command again unwrapped.
 				sh.to_string_lossy().into_owned(),
 				"-c".into(),
-				r#": >"$0" && exec "$@""#.into(),
-				started_token(&cg.scope_dir(&unit)).to_string_lossy().into_owned(),
+				r#"[ -f "$0" ] && echo >>"$0" && exec "$@""#.into(),
+				started_token(cg, &cg.scope_dir(&unit)).to_string_lossy().into_owned(),
 			]);
 			if self.sandbox.is_none() {
 				// systemd-run needs the daemon's D-Bus variables; `env` strips them (or restores the job's) after exec.
@@ -782,10 +782,13 @@ impl Stage<'_> {
 	}
 }
 
-/// Where a job scope's wrapper notes that the scope started.
-fn started_token(scope: &Path) -> PathBuf {
+/// Where a job scope's wrapper notes that the scope started: the runtime folder, which jobs do not clean up, or
+/// the temp folder without one.
+fn started_token(cg: &os::CgroupKill, scope: &Path) -> PathBuf {
 	let name = scope.file_name().unwrap_or_default().to_string_lossy();
-	std::env::temp_dir().join(format!("{name}.started"))
+	let dir = cg.bus.as_ref().and_then(|b| b.parent()?.parent());
+	dir.map_or_else(std::env::temp_dir, Path::to_path_buf)
+		.join(format!("{name}.started"))
 }
 
 /// Set once a job ran without its scope, so the log says so once.
@@ -803,12 +806,21 @@ async fn run_scoped<'c>(
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let alive = cg.filter(|c| c.alive());
 	let (cmd, scope) = build(alive);
-	if let Some(scope) = scope {
-		let token = started_token(&scope);
-		let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
-		let started = std::fs::remove_file(&token).is_ok();
-		if started || matches!(r, Err(Stop::Kill(_))) {
-			return r;
+	if let (Some(scope), Some(c)) = (scope, alive) {
+		let token = started_token(c, &scope);
+		// The daemon's own handle sees the wrapper's write even when the job deletes the path.
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.append(true)
+			.create_new(true)
+			.open(&token);
+		if let Ok(file) = file {
+			let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
+			let started = file.metadata().ok().is_none_or(|m| m.len() > 0);
+			let _ = std::fs::remove_file(&token);
+			if started || matches!(r, Err(Stop::Kill(_))) {
+				return r;
+			}
 		}
 	} else if alive.is_some() || cg.is_none() {
 		return run_cmd(cmd, sink, kill, marked, None).await;
