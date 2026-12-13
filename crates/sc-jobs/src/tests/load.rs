@@ -239,18 +239,24 @@ async fn a_full_node_still_runs_a_job_only_its_runner_runs_one_at_a_time() {
 		in_state(n.exec.running(), "running") == 1
 	})
 	.await;
-	// The runner's one slot is taken: the next waits for it, whatever the room.
-	let second = n.start(RunRequest {
+	// The runner's one slot is taken: without queue_s the next is refused at once; with queue_s it waits for it.
+	let (refused, _) = n
+		.run(RunRequest {
+			needs: vec!["env/fake".into()],
+			..n.req("echo refused")
+		})
+		.await;
+	assert!(format!("{:#}", refused.unwrap_err()).contains("env/fake is busy"));
+	let (second_h, mut second_rx) = n.start(RunRequest {
 		needs: vec!["env/fake".into()],
+		queue_s: Some(30),
 		..blocking(&n, &stop)
 	});
-	eventually("the second to be admitted", || n.exec.running().len() == 2).await;
-	tokio::time::sleep(Duration::from_millis(500)).await;
+	let _ = until_queued(&mut second_rx).await;
 	assert_eq!(in_state(n.exec.running(), "running"), 1, "{:?}", n.exec.running());
 	fs::write(&stop, "").unwrap();
-	for (h, _rx) in [first, second] {
-		h.await.unwrap().unwrap();
-	}
+	first.0.await.unwrap().unwrap();
+	second_h.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -467,4 +473,225 @@ async fn a_waiting_job_at_the_head_reports_zero_room_and_refuses_plain_check_bef
 	narrow.0.await.unwrap().unwrap();
 	fs::write(&stop2, "").unwrap();
 	wide.0.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfit_job_never_holds_the_queue() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let _clock = fake_clock(&n);
+	// Tiny machine: 1500 MB total - 1024 MB floor = 476 MB < 1024 MB default plain ask.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(1_500),
+		mem_avail_mb: Some(1_400),
+		..idle(4)
+	});
+	let (r, _) = n
+		.run(RunRequest {
+			queue_s: Some(30),
+			..n.req("true")
+		})
+		.await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(
+		e.contains("the most a job gets here is 476 MB"),
+		"plain job with default 1024 MB ask must be refused on tiny machine: {e}"
+	);
+
+	// 10 GB total (1024 MB floor -> most = 8976 MB), OS leaves 7000 MB avail (5976 MB free): an 8500 MB ask
+	// passes mem_for_jobs() yet cannot fit even with zero jobs running.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(7_000),
+		..idle(4)
+	});
+	let (stop1, stop2) = (n.home.path().join("stop1"), n.home.path().join("stop2"));
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("narrow1 running", || in_state(n.exec.running(), "running") == 1).await;
+	// Bypass origin placement's mem_avail check? Origin's NodeInfo has 8000 MB avail; 7500 MB passes placement
+	// and mem_for_jobs (8976 MB), yet exceeds free_mem (5976 MB) even when idle.
+	let impossible = n.start(RunRequest {
+		queue_s: Some(30),
+		mem_mb: Some(7_500),
+		..blocking(&n, &stop2)
+	});
+	eventually("impossible queued", || in_state(n.exec.running(), "queued") == 1).await;
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..n.req("echo passed")
+	});
+	eventually("narrow2 queued behind impossible", || {
+		in_state(n.exec.running(), "queued") == 2
+	})
+	.await;
+	// Once narrow1 ends, impossible still cannot fit with zero running jobs, so it must drop its hold at once.
+	fs::write(&stop1, "").unwrap();
+	narrow1.0.await.unwrap().unwrap();
+	let res = tokio::time::timeout(Duration::from_secs(3), narrow2.0)
+		.await
+		.expect("narrow2 must not be starved for 10 minutes by an unfit head job")
+		.unwrap();
+	res.unwrap();
+	assert!(n.exec.slots().room > 0, "unfit waiter must not keep room pinned at 0");
+	// A fresh unfit waiter submitted on an idle node must not block plain jobs either.
+	let (r, evs) = n.run(n.req("echo plain")).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "plain\n");
+	// Cancel the impossible waiter so the test finishes at once.
+	for j in n.exec.running() {
+		if let Ok(id) = j.job.parse::<sc_proto::JobId>() {
+			n.exec.cancel(id);
+		}
+	}
+	let _ = impossible.0.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_device_job_holds_neither_max_jobs_nor_young_memory_while_waiting() {
+	let mut beta = load_cfg("beta", Some(2));
+	beta.jobs.cpus_per_job = 1;
+	let mut n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	let gpu_cap = sc_proto::Capability {
+		id: "gpu/nvidia/rtx-4090".into(),
+		state: sc_proto::CapState::Ready,
+		..Default::default()
+	};
+	n.exec.set_caps(vec![gpu_cap.clone()]);
+	// Make alpha's placement see beta's probed GPU capability too.
+	n.nodes[1].info.caps.push(gpu_cap);
+	// 10 GB total (1024 MB floor), 4000 MB avail -> 2976 MB free.
+	// GPU job 1 takes 1000 MB -> 1976 MB left (>= 1024 MB for a plain job).
+	// Queued GPU job 3 asks 2500 MB -> if charged as young memory while waiting, free_mem would be -524 MB.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (stop1, stop3) = (n.home.path().join("stop1"), n.home.path().join("stop3"));
+	let gpu1 = n.start(RunRequest {
+		needs: vec!["gpu/nvidia".into()],
+		mem_mb: Some(1_000),
+		..blocking(&n, &stop1)
+	});
+	eventually("gpu1 running", || in_state(n.exec.running(), "running") == 1).await;
+
+	// A second GPU job without queue_s is refused at once so multi-GPU placement can fall back.
+	let (r2, _) = n
+		.run(RunRequest {
+			needs: vec!["gpu/nvidia".into()],
+			..n.req("echo second")
+		})
+		.await;
+	let e2 = format!("{:#}", r2.unwrap_err());
+	assert!(e2.contains("gpu/nvidia/rtx-4090 is busy"), "{e2}");
+
+	// A queued GPU job waits for the GPU without taking max_jobs or pinning young memory.
+	let (gpu3_h, mut gpu3_rx) = n.start(RunRequest {
+		needs: vec!["gpu/nvidia".into()],
+		queue_s: Some(30),
+		mem_mb: Some(2_500),
+		..blocking(&n, &stop3)
+	});
+	let _ = until_queued(&mut gpu3_rx).await;
+	assert_eq!(
+		n.exec.slots().busy,
+		1,
+		"queued GPU job must not fill max_jobs while waiting for its device"
+	);
+	let (plain, evs) = n.run(n.req("echo plain")).await;
+	plain.expect("plain CPU job must fit while GPU job 3 waits for the busy GPU");
+	assert_eq!(output(&evs, Stream::Stdout), "plain\n");
+
+	// Finish gpu1: gpu3 gets the GPU and completes.
+	fs::write(&stop1, "").unwrap();
+	gpu1.0.await.unwrap().unwrap();
+	eventually("gpu3 running after gpu1", || in_state(n.exec.running(), "running") == 1).await;
+	fs::write(&stop3, "").unwrap();
+	gpu3_h.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_job_gets_no_device_bypass_in_load_mode() {
+	let mut beta = load_cfg("beta", None);
+	beta.capabilities.push(sc_config::CapabilityConfig {
+		id: "vm/sandboxed".into(),
+		sandbox_ok: true,
+		runner: Some(sc_config::RunnerConfig {
+			run: "cd {workdir}/{cwd} && sh -c {cmd_sh}".into(),
+			..Default::default()
+		}),
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	let caps = vec![
+		sc_proto::Capability {
+			id: "gpu/nvidia/rtx-4090".into(),
+			state: sc_proto::CapState::Ready,
+			..Default::default()
+		},
+		sc_proto::Capability {
+			id: "vm/sandboxed".into(),
+			runner: true,
+			state: sc_proto::CapState::Ready,
+			..Default::default()
+		},
+		sc_proto::Capability {
+			id: "sandbox/bwrap".into(),
+			state: sc_proto::CapState::Ready,
+			..Default::default()
+		},
+	];
+	n.exec.set_caps(caps.clone());
+	n.exec.set_reading(Reading {
+		busy: Some(3.9),
+		..idle(4)
+	});
+	let gpu_plain = JobSpec {
+		needs: vec!["gpu/nvidia".into()],
+		..spec(vec![])
+	};
+	let vm_plain = JobSpec {
+		needs: vec!["vm/sandboxed".into()],
+		..spec(vec![])
+	};
+	assert!(
+		n.exec.check("alpha", &gpu_plain, &caps).is_ok(),
+		"unsandboxed GPU job still uses device bypass"
+	);
+	assert!(
+		n.exec.check("alpha", &vm_plain, &caps).is_ok(),
+		"unsandboxed runner job still uses device bypass"
+	);
+	let g = team(|g| g.sandbox = true);
+	// Sandboxed runner (needs no bwrap binary on host) and sandboxed GPU job both must fail room_for ("no room now").
+	for (label, s, grp) in [
+		(
+			"spec.sandbox vm",
+			JobSpec {
+				sandbox: true,
+				..vm_plain.clone()
+			},
+			None,
+		),
+		("group.sandbox vm", vm_plain, Some(&g)),
+		(
+			"spec.sandbox gpu",
+			JobSpec {
+				sandbox: true,
+				..gpu_plain.clone()
+			},
+			None,
+		),
+		("group.sandbox gpu", gpu_plain, Some(&g)),
+	] {
+		let err = n
+			.exec
+			.check_group("alpha", &s, &caps, grp)
+			.expect_err(&format!("{label} must not bypass full node"));
+		assert!(
+			err.contains("no room now") || (label.contains("gpu") && err.contains("no working sandbox")),
+			"{label}: {err}"
+		);
+	}
 }

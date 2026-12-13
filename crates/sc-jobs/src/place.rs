@@ -104,7 +104,10 @@ fn score(
 	}
 	let mut score = 0.0;
 	// A job a runner or GPU there runs is admitted by that device's own slot, not by the node's measured room.
-	let device = needs.ok().and_then(|n| own_device(&i.caps, n)).map(|c| c.id.clone());
+	// A sandboxed job gets no device bypass.
+	let device = (!req.sandbox)
+		.then(|| needs.ok().and_then(|n| own_device(&i.caps, n)).map(|c| c.id.clone()))
+		.flatten();
 	match needs {
 		Err(e) => exclude(&mut c, format!("bad requirement: {e}")),
 		Ok(needs) => {
@@ -712,6 +715,32 @@ mod tests {
 		}
 		n.info.slots.busy = 16;
 		assert!(!one(&n, &req(&["gpu/nvidia"])).eligible, "the job ceiling still binds");
+	}
+
+	#[test]
+	fn a_sandboxed_job_gets_no_device_bypass_in_placement() {
+		let mut n = node(
+			"gpu-box",
+			16,
+			vec![
+				cap("gpu/nvidia/rtx-4090", false, CapState::Ready),
+				cap("sandbox/bwrap", false, CapState::Ready),
+			],
+		);
+		n.info.slots = Slots {
+			max: 16,
+			busy: 3,
+			cpus_per_job: 1,
+			auto: true,
+			room: 0,
+		};
+		let r = RunRequest {
+			sandbox: true,
+			..req(&["gpu/nvidia"])
+		};
+		let c = place(&[n], "me", &r, 0.0, &|_| false).remove(0);
+		assert!(!c.eligible, "sandboxed job must not bypass full node via GPU: {c:?}");
+		assert!(c.notes.iter().any(|x| x == "full now"), "{c:?}");
 	}
 
 	#[test]

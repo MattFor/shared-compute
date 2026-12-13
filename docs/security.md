@@ -247,13 +247,16 @@ in 30 s (the same `seq` once in 10 minutes), and keeps at most one held-aside `N
 whose `NodeInfo` introduces nodes this node holds no `NodeInfo` of gets one `Want` for each, within the same limits
 and the introduction limits below.
 
-In load mode a job that names a runner or a GPU of this node skips the CPU room: a peer allowed `jobs` can use that
-to start a CPU-heavy job on a full node. It gets one such job per device at a time, within `jobs.max_jobs`,
-`jobs.max_load` and the memory floor, pinned to `cpus_per_job` CPUs, and a group's own `max_jobs` still applies. A
-node that must not take such jobs while busy sets `jobs.max_load`. Waiting load-mode jobs start in arrival order,
-so a queued job holds later ones back, but for at most 10 minutes from its arrival, whatever its `queue_s`. One that
-could never fit (its `mem_mb` above the total memory less the floor) is refused at once. A group's waiting jobs hold
-its `max_jobs` slots.
+In load mode an unsandboxed job that names a runner or a GPU of this node skips the CPU room: a trusted peer allowed
+`jobs` can use that to start a job on that device while CPUs are full. A sandboxed job gets no device bypass and
+passes the usual CPU, memory, queue and in-use checks. A device job takes its device's lock before taking room (one
+per device at a time; a busy device refuses a non-queued job, and a queued one holds neither `jobs.max_jobs` nor
+young memory while waiting), within `jobs.max_jobs`, `jobs.max_load` and the memory floor, pinned to `cpus_per_job`
+CPUs, and a group's own `max_jobs` still applies. A node that must not take such jobs while busy sets
+`jobs.max_load`. Waiting load-mode jobs start in arrival order, so a queued job holds later ones back, for at most
+10 minutes from its arrival and only while jobs are running here (a waiter that still does not fit with no jobs
+running stops blocking others). One whose memory ask (at least 1 GiB for a plain job) is above the total memory less
+the floor is refused at once. A group's waiting jobs hold its `max_jobs` slots.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
