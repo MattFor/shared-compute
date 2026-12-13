@@ -78,7 +78,8 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 					kept = t.kept,
 					removed = t.removed,
 					upgraded = t.upgraded,
-					skipped = t.skipped.len(),
+					skipped = t.skipped.values().sum::<usize>(),
+					why = ?t.skipped,
 					"notes not kept"
 				);
 			}
