@@ -150,7 +150,37 @@ fn fail(e: impl std::fmt::Display) -> End {
 	End::Stop(Stop::Fail(e.to_string()))
 }
 
+/// This node's exclusive locks, shared with the jobs [`crate::Origin`] runs here for its own asker.
+#[derive(Clone)]
+pub struct LocalLocks(Arc<Shared>);
+
+/// Held exclusive locks; dropping them frees the capabilities.
+pub(crate) type Guards = Vec<tokio::sync::OwnedMutexGuard<()>>;
+
+impl LocalLocks {
+	/// The locks a job with `needs` takes here: the same table as for a job from another node.
+	pub(crate) fn ids(&self, needs: &[Requirement]) -> Vec<String> {
+		let caps = lock(&self.0.caps).clone();
+		self.0.exclusive_locks(caps.as_deref(), needs, self.0.load())
+	}
+
+	/// Take `ids` at once, or name the busy one.
+	pub(crate) fn try_take(&self, ids: &[String]) -> Result<Guards, String> {
+		try_exclusive(&self.0, ids)
+	}
+
+	/// Wait for `ids`, in canonical order. It holds no slot, so rank 3 of [`acquire_slot`] is its only lock.
+	pub(crate) async fn take(&self, ids: &[String]) -> Guards {
+		lock_exclusive(&self.0, ids).await
+	}
+}
+
 impl Executor {
+	/// The handle [`crate::Origin::set_locks`] takes, so a job run here waits for what a job from elsewhere holds.
+	pub fn local_locks(&self) -> LocalLocks {
+		LocalLocks(self.s.clone())
+	}
+
 	/// One per daemon.
 	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: FrameTx) -> Self {
 		let load = cfg.jobs.admit == Admit::Load;

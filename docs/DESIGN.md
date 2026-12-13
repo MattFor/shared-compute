@@ -606,7 +606,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `max_jobs` slot, (2) a slot (slots mode only), (3) every exclusive lock it needs in one sorted pass (all matching
   `exclusive = true` capabilities, and in load mode its runner and any matching `gpu/...` capability), (4) room
   (load mode only), (5) its workspace lock. No job waits for a lock of a lower rank than one it holds. So no wait
-  can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it.
+  can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it. A job that runs
+  here for this node's own asker takes no slot, but it takes the same exclusive locks, from the same table and in the
+  same order, as a job from another node. It waits for them until cancel, its time limit or shutdown, and holds
+  them until its processes have ended.
 
   Only an unsandboxed job that runs on a **device of its own** here (the runner it goes through, `best_runner`,
   else a `gpu/...` capability it needs) skips the CPU room and the plain queue (`own`) and is charged no CPUs; the
