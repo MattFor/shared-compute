@@ -143,6 +143,13 @@ impl Sandbox {
 		self
 	}
 
+	/// Whether commands in this sandbox carry [`os::RUN_MARK`] and get swept by [`os::kill_marked`].
+	/// Podman spawns `conmon` (and shares `catatonit -P`), which inherit the client's environment; killing
+	/// `conmon` breaks `podman rm`, so podman runs without the mark and [`Sandbox::cleanup`] removes the container.
+	pub fn uses_mark(&self) -> bool {
+		!matches!(self.backend, Backend::Podman(_))
+	}
+
 	/// The words that run `words` in `dir` inside the sandbox, with `base` (the daemon's share of the environment)
 	/// and then the job's own variables set inside it, never on the host.
 	pub fn wrap(&self, l: &Launch<'_>, words: &[&str], dir: &Path, base: &[(&str, String)]) -> Vec<String> {
@@ -278,6 +285,7 @@ impl Sandbox {
 		}
 		let mut c = tokio::process::Command::new(prog);
 		c.args(["image", "exists", "--", &self.cfg.image])
+			.env_remove(os::RUN_MARK)
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
 			.stderr(Stdio::null())
@@ -296,24 +304,20 @@ impl Sandbox {
 		Ok(())
 	}
 
-	/// Remove what outlives a killed command: a podman container keeps running when its client dies. The kill also
-	/// takes conmon, which carries the job's mark; the first `rm` then stops the container but fails to remove it
-	/// (podman 5.4: "conmon exited prematurely"), and a second one removes it.
+	/// Remove what outlives a killed command: a podman container keeps running when its client dies. Because podman
+	/// runs without [`os::RUN_MARK`], `conmon` stays alive across the kill and one `podman rm --force` removes the
+	/// container, its monitor and its mount cleanly.
 	pub async fn cleanup(&self) {
 		let Backend::Podman(prog) = &self.backend else { return };
-		for _ in 0..2 {
-			let mut c = tokio::process::Command::new(prog);
-			c.args(["rm", "--force", "--ignore", "--time", "0", &self.name])
-				.stdin(Stdio::null())
-				.stdout(Stdio::null())
-				.stderr(Stdio::null())
-				.kill_on_drop(true);
-			let Ok(mut child) = c.spawn() else { return };
-			match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
-				Ok(Ok(s)) if !s.success() => continue,
-				_ => return,
-			}
-		}
+		let mut c = tokio::process::Command::new(prog);
+		c.args(["rm", "--force", "--ignore", "--time", "0", &self.name])
+			.env_remove(os::RUN_MARK)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.kill_on_drop(true);
+		let Ok(mut child) = c.spawn() else { return };
+		let _ = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
 	}
 }
 
@@ -356,6 +360,7 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 	let filter = format!("label={NODE_LABEL}={tag}");
 	let mut ps = tokio::process::Command::new(&prog);
 	ps.args(["ps", "-a", "--external", "--filter", &filter, "--format", "{{.ID}}"])
+		.env_remove(os::RUN_MARK)
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
@@ -380,6 +385,7 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 	let mut rm = tokio::process::Command::new(&prog);
 	rm.args(["rm", "--force", "--ignore", "--time", "0"])
 		.args(&ids)
+		.env_remove(os::RUN_MARK)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
@@ -476,6 +482,7 @@ mod tests {
 			JobId::random(),
 		);
 		let env = BTreeMap::from([("LD_PRELOAD".to_string(), "./evil.so".to_string())]);
+		assert!(sb.uses_mark(), "bwrap keeps the run mark");
 		let cmd = launch(&env, &sb).command(&["sh", "-c", "true"], &root.join("sub"));
 		let std = cmd.as_std();
 		assert_eq!(
@@ -539,6 +546,19 @@ mod tests {
 			("HOME", "/h".to_string()),
 			("LANG", "C".to_string()),
 		];
+		assert!(!sb.uses_mark(), "podman must not carry the run mark into conmon");
+		let cmd = launch(&env, &sb).command(&["make"], Path::new("/w/ws/sub"));
+		let removed: Vec<_> = cmd
+			.as_std()
+			.get_envs()
+			.filter(|(_, v)| v.is_none())
+			.map(|(k, _)| k.to_string_lossy().into_owned())
+			.collect();
+		assert!(
+			removed.iter().any(|k| k == os::RUN_MARK),
+			"podman command must strip {}: {removed:?}",
+			os::RUN_MARK
+		);
 		let args = sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws/sub"), &base);
 		let tag = node_tag(Path::new("/w/state-a"));
 		let label = format!("{NODE_LABEL}={tag}");

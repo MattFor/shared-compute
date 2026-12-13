@@ -645,10 +645,10 @@ machines the operator does not control (group peers); the owner's own machines k
   write the workspace. The container keeps the `nice` value and CPUs of its client
   (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
   then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
-  of the job. A kill also takes conmon (it carries the job's mark); the first `rm` then stops the container but
-  cannot remove it, so a failed `rm` runs once more. At daemon start (after taking `daemon.lock`), leftover containers
-  carrying this node's label are removed with `podman rm --force`, never touching containers of other nodes run by the
-  same user.
+  of the job. Podman runs without `SHARED_COMPUTE_RUN` (and without the mark sweep), so `conmon` and the shared pause
+  process survive a kill and one `podman rm --force` removes the container, its monitor and its mount cleanly. At
+  daemon start (after taking `daemon.lock`), leftover containers carrying this node's label are removed with
+  `podman rm --force`, never touching containers of other nodes run by the same user.
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:

@@ -129,6 +129,9 @@ pub fn rel_string(rel: &Path) -> Option<String> {
 	Some(parts?.join("/"))
 }
 
+/// The environment variable that marks every process one job command started, with a value of its own.
+pub const RUN_MARK: &str = "SHARED_COMPUTE_RUN";
+
 /// Kill what a command `pid` started and [`kill_tree`] cannot reach: every process whose environment holds `mark`
 /// (one `KEY=VALUE` entry) or whose session `pid` leads (Unix; a command started through `setsid`). Not found: a
 /// process that started a session of its own and cleared or overwrote its initial environment. Sweeps again while

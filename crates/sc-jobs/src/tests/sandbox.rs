@@ -438,12 +438,26 @@ async fn dies_with_its_whole_tree(backend: SandboxBackend) {
 		};
 		eventually("the sandboxed sleep", || !pids_running(&["sleep", &s]).is_empty()).await;
 		let merged = if backend == PODMAN {
-			let m = podman(&[
-				"inspect",
-				"--format",
-				"{{.GraphDriver.Data.MergedDir}}",
-				&format!("sc-{job}"),
-			]);
+			let name = format!("sc-{job}");
+			// Neither the podman client nor conmon may carry SHARED_COMPUTE_RUN (killing conmon breaks podman rm).
+			let needle = format!("{}=", sc_config::os::RUN_MARK);
+			let mut monitors = 0;
+			for e in fs::read_dir("/proc").unwrap().flatten() {
+				if fs::read(e.path().join("cmdline")).is_ok_and(|c| c.windows(name.len()).any(|w| w == name.as_bytes()))
+				{
+					monitors += 1;
+					if let Ok(env) = fs::read(e.path().join("environ")) {
+						assert!(
+							!env.split(|&b| b == 0).any(|entry| entry.starts_with(needle.as_bytes())),
+							"process {:?} for {name} carries {}",
+							e.file_name(),
+							sc_config::os::RUN_MARK
+						);
+					}
+				}
+			}
+			assert!(monitors > 0, "expected conmon for {name}");
+			let m = podman(&["inspect", "--format", "{{.GraphDriver.Data.MergedDir}}", &name]);
 			assert!(
 				podman_leftovers(job, &m).contains(&"mount".to_string()),
 				"{m} is not mounted"

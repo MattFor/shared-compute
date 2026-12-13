@@ -386,6 +386,9 @@ impl Launch<'_> {
 				all.extend(sb.wrap(self, words, dir, &self.base_env()));
 				let mut c = std::process::Command::new(&all[0]);
 				c.args(&all[1..]).current_dir("/").env("PATH", self.path_env);
+				if !sb.uses_mark() {
+					c.env_remove(os::RUN_MARK);
+				}
 				c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 				os::own_group(&mut c);
 				Command::from(c)
@@ -416,20 +419,22 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
-/// The variable that marks every process one command started, with a value of its own.
-const RUN_MARK: &str = "SHARED_COMPUTE_RUN";
-
 /// Run one command to its end, streaming its output. The whole process group is killed when the command ends
-/// (so a leftover background child cannot hold the pipes open). A kill also ends what left the group: every
-/// process still carrying this command's mark or in its session (`os::kill_marked`). A normal end leaves those, so
-/// a runner's `start` stage may leave a VM running.
+/// (so a leftover background child cannot hold the pipes open). With `marked`, the command starts with
+/// [`os::RUN_MARK`] and a kill also ends what left the group: every process still carrying this command's mark or
+/// in its session (`os::kill_marked`). A normal end leaves those, so a runner's `start` stage may leave a VM
+/// running. Podman jobs pass `marked = false`, so `conmon` keeps running until `Sandbox::cleanup` removes the
+/// container.
 pub(crate) async fn run_cmd(
 	mut cmd: Command,
 	sink: &mut Sink,
 	kill: &mut KillRx,
+	marked: bool,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
-	let mark = sc_proto::MsgId::random().to_string();
-	cmd.env(RUN_MARK, &mark);
+	let mark = marked.then(|| sc_proto::MsgId::random().to_string());
+	if let Some(m) = &mark {
+		cmd.env(os::RUN_MARK, m);
+	}
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
 	let pid = child.id();
 	let (otx, mut orx) = mpsc::channel(8);
@@ -445,8 +450,8 @@ pub(crate) async fn run_cmd(
 			k = killed(kill) => {
 				stopped = Some(k);
 				kill_group(pid);
-				if let Some(p) = pid {
-					let mark = format!("{RUN_MARK}={mark}");
+				if let (Some(p), Some(m)) = (pid, mark.as_deref()) {
+					let mark = format!("{}={m}", os::RUN_MARK);
 					let n = tokio::task::spawn_blocking(move || os::kill_marked(p, &mark)).await.unwrap_or(0);
 					if n > 0 {
 						tracing::info!("killed {n} processes that had left the job's process group");
@@ -539,7 +544,8 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 			Some(s) => j.launch.shell(s, &cwd),
 			None => j.launch.command(&words, &cwd),
 		};
-		let r = run_cmd(cmd, sink, kill).await;
+		let marked = j.launch.sandbox.is_none_or(Sandbox::uses_mark);
+		let r = run_cmd(cmd, sink, kill, marked).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
 		}
@@ -647,7 +653,7 @@ impl Stage<'_> {
 		})
 		.await;
 		let text = fill(template, self.vars);
-		run_cmd(self.j.launch.config_shell(&text, self.j.root), sink, kill).await
+		run_cmd(self.j.launch.config_shell(&text, self.j.root), sink, kill, true).await
 	}
 }
 
