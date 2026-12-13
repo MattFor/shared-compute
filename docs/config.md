@@ -14,23 +14,24 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 
 | key           | type    | default  | meaning                                                                                                                                                                                                                  |
 |---------------|---------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `gossip_s`    | integer | `15`     | Heartbeat interval, in seconds.                                                                                                                                                                                          |
-| `offline_s`   | integer | `60`     | A node is offline after this many seconds without news.                                                                                                                                                                  |
+| `gossip_s`    | integer | `15`     | Heartbeat interval, in seconds; twice that on a metered uplink, but at least twice in each `offline_s`.                                                                                                                  |
+| `offline_s`   | integer | `60`     | A node is offline after this many seconds without news; one reached only through relays gets 10 minutes more (DESIGN.md, Routing).                                                                                       |
 | `outbox_days` | integer | `7`      | Undelivered messages are dropped after this many days.                                                                                                                                                                   |
 | `compression` | string  | `"auto"` | End-to-end compression of what this node sends: `auto` (per body, from the path: `lz4` on fast links, brotli on slow, far, metered or relayed ones, nothing for small or incompressible bodies), `off`, `lz4`, `brotli`. |
 
 ## `[policy]`
 
-| key                | type                                | default       | meaning                                                       |
-|--------------------|-------------------------------------|---------------|---------------------------------------------------------------|
-| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here.           |
-| `introduced_send`  | list of [grants](#grants)           | `[]`          | What this node may send to nodes introduced by an introducer. |
+| key                | type                                | default       | meaning                                                                                                                                                     |
+|--------------------|-------------------------------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here.                                                                                                         |
+| `introduced_send`  | list of [grants](#grants)           | `[]`          | What this node may send to nodes introduced by an introducer.                                                                                               |
+| `node_info_kb`     | integer                             | `960`         | Most KiB of a node's description this node takes or sends, 16 to 960. One introduced name costs about 2.7 KiB: `64` refuses a node with more than about 15. |
 
 ## `[jobs]`
 
 | key                   | type            | default   | meaning                                                                                                                                                                                                                                                                                                                                                                           |
 |-----------------------|-----------------|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `admit`               | string          | `"slots"` | How this node decides it can start one more job: `slots` (at most `max_jobs` at once, each on CPUs of its own) or `load` (as many as its measured CPU and memory room allows, within `max_jobs`; see [How many jobs a machine takes](guide.md#how-many-jobs-a-machine-takes)). An unknown value is a config error.                                                                |
+| `admit`               | string          | `"slots"` | How this node decides it can start one more job: `slots` (at most `max_jobs` at once, each on CPUs of its own) or `load` (as many as its measured CPU and memory room allows, within `max_jobs`; see [How many jobs a machine takes](guide.md#how-many-jobs-a-machine-takes)). An unknown value is a config error. A reload switches it; the rest of `[jobs]` needs a restart.    |
 | `max_jobs`            | integer         | unset     | Most jobs at once here; `0` never runs jobs. Unset: `2` with `admit = "slots"`, the CPU count with `admit = "load"`. A config written by an older `init` holds `max_jobs = 2`: with `admit = "load"`, delete that line or raise it.                                                                                                                                               |
 | `pending_per_origin`  | integer         | `32`      | Most jobs from one origin gathering their manifest or waiting to start. `0` refuses every submission.                                                                                                                                                                                                                                                                             |
 | `pending_jobs`        | integer         | `64`      | Most jobs from all origins gathering their manifest or waiting to start. `0` refuses every submission.                                                                                                                                                                                                                                                                            |
@@ -41,7 +42,7 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 | `workdir`             | string          | `""`      | Workspace root; empty means `<cache>/ws`. A leading `~/` or `$HOME/` is expanded.                                                                                                                                                                                                                                                                                                 |
 | `max_upload_mb`       | integer         | `2048`    | Most data sent per job, in MB; a bigger upload is refused.                                                                                                                                                                                                                                                                                                                        |
 | `max_download_mb`     | integer         | `2048`    | Most data one job brings back here, in MB, with at most `files.max_files` entries; files past either are skipped, and kept results (`--keep-remote`) over either are not recorded.                                                                                                                                                                                                |
-| `orphan_grace_s`      | integer         | `60`      | Kill a job whose origin has been unreachable this many seconds.                                                                                                                                                                                                                                                                                                                   |
+| `orphan_grace_s`      | integer         | `60`      | Kill a job whose origin has been unreachable this many seconds. The same time bounds a restart of the origin (DESIGN.md, Jobs, Restarts): how long an ended job keeps its slot here (from its end; no `max_runtime_s` covers it), how long a new daemon keeps a taken-up job for its client, and how long `run` and the MCP server wait for a new daemon.                         |
 | `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job, in seconds.                                                                                                                                                                                                                                                                                                                                              |
 | `min_mem_mb`          | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped. With `admit = "load"` it is also the least memory kept free from jobs.                                                                                                                                                          |
 | `max_load`            | float           | `0.0`     | Refuse a new job while the 1-minute load average here is above this; `0` never refuses. Windows has no load average, and Android hides it (proot-distro shows a fixed value), so there only `min_mem_mb` applies. With `admit = "load"` the CPUs busy over the last seconds stand in where there is no load average.                                                              |
@@ -230,6 +231,12 @@ each other's `allow`.
 | `bin_days`      | integer | `14`    | Days a removed file, or one a one-way pass replaced, stays in `workspace-bin/` in the cache folder.       |
 | `bin_mb`        | integer | `4096`  | Most the bin holds; a change whose file would not fit is skipped and listed, never deleted.               |
 | `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
+| `folders`       | list    | `[]`    | Folders a project must be in, on both sides. Empty: none. `["~"]`: every folder not hidden. See below.    |
+
+`folders` holds `~/x` or absolute paths. A node takes part in a status, a pass or a mirror only for a project
+folder inside one of them; hidden folders and shared-compute's own folders stay refused. Set it with
+`shared-compute config set workspace.folders '["~/projects"]'`. A reload applies it: passes open on a folder that
+left the list end, and a mirror of it stops (`workspace unmirror` still removes it).
 
 ## `[daemon]`
 
@@ -261,11 +268,10 @@ interfaces that are up, never `0.0.0.0`. To close a listener, remove it from `tc
 
 ## `[discovery]`
 
-| key    | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
-|--------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
-
-Open invites are advertised on the local network while they last, whatever `mdns` says, so `join` can find them.
+| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
+|---------------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
+| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                                         |
 
 ## `[[group]]`
 
@@ -404,6 +410,83 @@ a job in any other folder is refused), `{cmd}` (the command as one string, unquo
 as one word for POSIX `sh -c`). Stages run through `sh -c` (on Windows `cmd /D /S /C`, like `probe`), so `{cmd}` is
 shell text from the job's origin: pass the command as `{cmd_sh}` (`sh -c {cmd_sh}`, or one argument to your own tool)
 and never put `{cmd}` inside quotes.
+
+## Settings on the go
+
+`shared-compute config set KEY VALUE` changes one of the keys below in this node's `config.toml`, and
+`config unset KEY` puts it back to its default. Both keep comments, refuse a value outside the bounds or a file that
+would not load, and reload a running daemon. `config get [KEY]` shows each key's value, default, bounds and whether a
+reload applies it. Any other key is refused, with the command that changes it: `peer`, `group`, `invite`, or the file.
+
+Agents may change these keys on their own node: each one is a count, size, time, rate, a switch of a feature of this
+node, or a folder list. Peers, groups, listeners, rights, commands and addresses stay with the person. A value that
+turns a protection off is outside the bounds; `jobs.cpus_per_job`, `jobs.min_mem_mb`, `jobs.max_load` and
+`files.keep_days` still take `0`, with the meaning given above. On another own machine, run it as a job there:
+`shared-compute run --on NODE --no-inputs --no-return -- shared-compute config set KEY VALUE` (this needs `jobs` on that
+node, and edits its config, not this one's). A job keeps only `HOME`, `LANG`, `TERM` and `PATH`: this works when that
+node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its
+`[env] path`, and its jobs run without a sandbox.
+
+VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
+Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`.
+
+- `jobs.admit`: slots, load
+- `jobs.max_jobs`: 0 to 1024; after a restart
+- `jobs.pending_per_origin`: 0 to 1024; after a restart
+- `jobs.pending_jobs`: 0 to 4096; after a restart
+- `jobs.pending_manifest_mb`: 0 to 4096; after a restart
+- `jobs.cpus_per_job`: 0 to 1024; after a restart
+- `jobs.nice`: 0 to 19; after a restart
+- `jobs.auto_place`: true or false; after a restart
+- `jobs.max_upload_mb`: 0 to 65536; after a restart
+- `jobs.max_download_mb`: 0 to 65536; after a restart
+- `jobs.orphan_grace_s`: 10 to 86400; after a restart
+- `jobs.max_runtime_s`: 60 to 604800; after a restart
+- `jobs.weight`: 0.1 to 100; after a restart
+- `jobs.workspace_max_gb`: 0 to 16384; after a restart
+- `jobs.min_mem_mb`: 0 to 1048576; after a restart
+- `jobs.max_load`: 0 to 4096; after a restart
+- `limits.chat_per_hour`: 0 to 100000
+- `limits.chat_mb_per_hour`: 0 to 1024
+- `limits.chat_text_kb`: 1 to 1024
+- `limits.unread_per_node`: 0 to 100000
+- `limits.unread_per_group`: 0 to 100000
+- `limits.files_mb_per_node`: 0 to 65536; after a restart
+- `limits.notices_per_minute`: 0 to 600
+- `limits.notify_commands`: 1 to 16; after a restart
+- `files.max_mb`: 0 to 65536; after a restart
+- `files.max_files`: 0 to 1000000; after a restart
+- `files.keep_days`: 0 to 3650; after a restart
+- `stash.max_gb`: 0 to 65536; after a restart
+- `stash.min_free_gb`: 1 to 65536; after a restart
+- `notes.enabled`: true or false
+- `notes.per_project`: 0 to 10000
+- `notes.total`: 0 to 10000
+- `notes.tombstones`: 0 to 10000
+- `notes.tombstone_days`: 1 to 3650
+- `notes.per_peer_hour`: 0 to 100000
+- `workspace.hint`: true or false
+- `workspace.folders`: a list of folders: ~, ~/... or absolute, none hidden
+- `workspace.interval_s`: 10 to 86400
+- `workspace.max_file_mb`: 0 to 65536
+- `workspace.max_files`: 0 to 1000000
+- `workspace.max_total_mb`: 0 to 1048576
+- `workspace.bin_days`: 1 to 365
+- `workspace.bin_mb`: 0 to 1048576
+- `workspace.conflicts_max`: 0 to 10000
+- `wake.notice`: true or false
+- `wake.min_gap_s`: 10 to 3600
+- `wake.per_hour`: 0 to 120
+- `wake.unattended`: 1 to 1000
+- `hints.pressure`: true or false
+- `notify.on_agent_finish`: true or false
+- `presence.source`: x11, ioreg, command, none
+- `presence.active_s`: 10 to 86400
+- `presence.remote_clients`: a list of names: letters, digits, - _ .
+- `presence.priority`: -100 to 100
+- `network.metered`: "", auto, yes, no
+- `network.cellular_ifaces`: a list of names: letters, digits, - _ .
+- `policy.node_info_kb`: 16 to 960
 
 ## Files
 

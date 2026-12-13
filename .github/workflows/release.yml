@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE: shared-compute-${{ github.ref_name }}-${{ matrix.target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Add Rust target
+        if: runner.os != 'Windows'
+        run: rustup target add "$TARGET"
+
+      - name: Add Rust target
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: rustup target add "$env:TARGET"
+
+      - name: Build
+        if: runner.os != 'Windows'
+        run: cargo build --locked --release --target "$TARGET" -p shared-compute
+
+      - name: Build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --locked --release --target "$env:TARGET" -p shared-compute
+
+      - name: Archive
+        if: runner.os != 'Windows'
+        run: |
+          # Staged outside dist: only archives go up.
+          mkdir -p dist "$RUNNER_TEMP/$PACKAGE"
+          cp "target/$TARGET/release/shared-compute" LICENSE README.md "$RUNNER_TEMP/$PACKAGE/"
+          tar -czf "dist/$PACKAGE.tar.gz" -C "$RUNNER_TEMP" "$PACKAGE"
+
+      - name: Archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive `
+            -Path "target/$env:TARGET/release/shared-compute.exe", LICENSE, README.md `
+            -DestinationPath "dist/$env:PACKAGE.zip"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: GitHub release
+    needs: [ci, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the tag against the version
+        run: |
+          tag_version=${GITHUB_REF_NAME#v}
+          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          [ "$tag_version" = "$cargo_version" ] || {
+            echo "::error file=Cargo.toml::Cargo.toml says $cargo_version, the tag says $GITHUB_REF_NAME"
+            exit 1
+          }
+
+      - name: Release notes from the changelog
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="## [$version]" 'index($0, v) == 1 {p = 1; next} /^## \[/ {p = 0} p' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || {
+            echo "::error file=CHANGELOG.md::nothing under ## [$version]"
+            exit 1
+          }
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          body_path: notes.md
+          files: dist/*
+          prerelease: ${{ contains(github.ref_name, '-') }}

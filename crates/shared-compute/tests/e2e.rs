@@ -137,19 +137,7 @@ impl Node {
 		version: &str,
 	) -> Receiver<Out> {
 		let claude = self.claude();
-		let record = format!(
-			"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\",\
-			 \"statusUpdatedAt\":1,\"version\":\"%s\"}}' {id} {entrypoint} {version} > .claude/sessions/$$.json",
-			id = q(id),
-			entrypoint = q(entrypoint),
-			version = q(version),
-		);
-		// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
-		let record = if event == "SessionStart" {
-			format!("(sleep 0.5; {record}) &")
-		} else {
-			format!("{record};")
-		};
+		let record = session_record(id, entrypoint, version, event);
 		// The trailing `exit` keeps `sh` from replacing itself with the waiter.
 		let script = format!(
 			"{record} {BIN} hook claude {event}+wait {redirect}; c=$?; exit $c",
@@ -161,6 +149,24 @@ impl Node {
 		let (tx, rx) = std::sync::mpsc::channel();
 		std::thread::spawn(move || tx.send(finish(cmd, &input, 3 * WAIT)));
 		rx
+	}
+
+	/// A stand-in Claude Code for session `id` that stays: see [`Agent`].
+	#[cfg(target_os = "linux")]
+	fn agent(&self, id: &str) -> Agent<'_> {
+		let dir = self.path(&format!("agent-{id}"));
+		std::fs::create_dir_all(&dir).unwrap();
+		// It runs each line it reads.
+		let script = r#"while IFS= read -r line; do eval "$line"; done"#;
+		let mut cmd = self.program(&self.claude(), &["-c", script], false);
+		cmd.stdout(Stdio::null()).stderr(Stdio::null());
+		Agent {
+			node: self,
+			id: id.into(),
+			sh: Bg(spawn(&mut cmd)),
+			dir,
+			calls: std::cell::Cell::new(0),
+		}
 	}
 
 	/// The stand-in for Claude Code: a copy of `sh` named `claude`, and its session record folder.
@@ -295,7 +301,12 @@ impl Node {
 		for p in procs(&self.home) {
 			kill(p);
 		}
-		until(&format!("{} to die", self.name), || procs(&self.home).is_empty());
+		// A killed process leaves the process list before its files close. A daemon started in between finds the
+		// lock held and the socket open, takes the dying one for a running daemon and ends.
+		let lock = Paths::from_home(&self.home).lock();
+		until(&format!("{} to die", self.name), || {
+			procs(&self.home).is_empty() && std::fs::File::open(&lock).map_or(true, |f| f.try_lock().is_ok())
+		});
 	}
 }
 
@@ -303,12 +314,11 @@ fn lossy(b: Vec<u8>) -> String {
 	String::from_utf8_lossy(&b).into_owned()
 }
 
-/// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
-fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
-	// A program copied just before (the stand-in `claude`) can still be open for writing in a child that another
-	// test forked at that moment: "text file busy", gone within milliseconds.
+/// Start `cmd`. A program copied just before (the stand-in `claude`) can still be open for writing in a child that
+/// another test forked at that moment: "text file busy", gone within milliseconds.
+fn spawn(cmd: &mut Command) -> Child {
 	let mut tries = 0;
-	let mut child = loop {
+	loop {
 		match cmd.spawn() {
 			Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
 				tries += 1;
@@ -316,7 +326,12 @@ fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
 			}
 			r => break r.unwrap(),
 		}
-	};
+	}
+}
+
+/// Run `cmd` to the end with `stdin`, killed and failed after `limit`.
+fn finish(mut cmd: Command, stdin: &str, limit: Duration) -> Out {
+	let mut child = spawn(&mut cmd);
 	let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
 	let pid = child.id();
 	let (tx, rx) = std::sync::mpsc::channel();
@@ -389,6 +404,82 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 /// POSIX single quoting.
 fn q(s: &str) -> String {
 	format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Shell text that writes the session record of the stand-in Claude Code that runs it.
+#[cfg(target_os = "linux")]
+fn session_record(id: &str, entrypoint: &str, version: &str, event: &str) -> String {
+	let record = format!(
+		"printf '{{\"sessionId\":\"%s\",\"entrypoint\":\"%s\",\"kind\":\"interactive\",\"status\":\"busy\",\
+		 \"statusUpdatedAt\":1,\"version\":\"%s\"}}' {id} {entrypoint} {version} > .claude/sessions/$$.json",
+		id = q(id),
+		entrypoint = q(entrypoint),
+		version = q(version),
+	);
+	// Claude Code may write its record after its start hooks began (measured): a start waiter waits for it.
+	if event == "SessionStart" {
+		format!("(sleep 0.5; {record}) &")
+	} else {
+		format!("{record};")
+	}
+}
+
+/// A stand-in Claude Code that stays, as the real one outlives its hooks: every waiter of its session runs under
+/// its one pid. The daemon forgets a session whose agent process ended and has no waiter, wakes and all, so
+/// waiters that follow each other need this.
+#[cfg(target_os = "linux")]
+struct Agent<'a> {
+	node: &'a Node,
+	id: String,
+	sh: Bg,
+	dir: PathBuf,
+	calls: std::cell::Cell<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl Agent<'_> {
+	/// [`Node::waiter`] under this agent process.
+	fn waiter(&self, event: &str, redirect: &str) -> Receiver<Out> {
+		let n = self.calls.replace(self.calls.get() + 1);
+		let file = |ext: &str| self.dir.join(format!("{n}.{ext}"));
+		let (input, out, err, code) = (file("in"), file("out"), file("err"), file("code"));
+		let json = json!({"session_id": self.id, "cwd": self.node.home, "hook_event_name": event});
+		std::fs::write(&input, json.to_string()).unwrap();
+		// The hook's parent is a plain shell, as under Claude Code. The code file appears whole.
+		let hook = format!(
+			"{BIN} hook claude {event}+wait <{input} >{out} 2>{err} {redirect}; echo $? >{code}.part; \
+			 mv {code}.part {code}",
+			BIN = q(BIN),
+			event = q(event),
+			input = q(&input.to_string_lossy()),
+			out = q(&out.to_string_lossy()),
+			err = q(&err.to_string_lossy()),
+			code = q(&code.to_string_lossy()),
+		);
+		// The version: as in [`Node::waiter_from`].
+		let record = session_record(&self.id, "cli", "2.1.346", event);
+		let mut stdin = self.sh.0.stdin.as_ref().unwrap();
+		stdin
+			.write_all(format!("{record} /bin/sh -c {} &\n", q(&hook)).as_bytes())
+			.unwrap();
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let end = Instant::now() + 3 * WAIT;
+			while !code.exists() {
+				if Instant::now() > end {
+					return;
+				}
+				std::thread::sleep(Duration::from_millis(20));
+			}
+			let read = |p: &Path| lossy(std::fs::read(p).unwrap_or_default());
+			let _ = tx.send(Out {
+				code: read(&code).trim().parse().ok(),
+				stdout: read(&out),
+				stderr: read(&err),
+			});
+		});
+		rx
+	}
 }
 
 /// A process killed when the test ends, passed or not.
@@ -2102,10 +2193,12 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	assert!(!a.has_session(SID));
 
 	// A waiter registers the session; a second one replaces it, and the first ends without a word. The second is a
-	// start waiter whose session record appears only after it started.
+	// start waiter whose session record appears only after it started. It runs under the agent process that stays,
+	// and so do the waiters after it.
 	let first = a.waiter(SID, "Stop", "");
 	until("the waiter to register the session", || a.has_session(SID));
-	let second = a.waiter(SID, "SessionStart", "");
+	let claude = a.agent(SID);
+	let second = claude.waiter("SessionStart", "");
 	let o = first.recv_timeout(WAIT).expect("the replaced waiter to end");
 	assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 
@@ -2118,9 +2211,10 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	);
 
 	// b is a's own peer: its message wakes the session, wrapped, and is marked read once shown.
+	// Taken before the wake, so the gap below is a lower bound on a machine of any speed.
+	let before = Instant::now();
 	let from_b = send(b, "from b");
 	let o = second.recv_timeout(WAIT).expect("b's message to wake the session");
-	let woke = Instant::now();
 	assert_eq!((o.code, o.stdout.as_str()), (Some(2), ""), "{}", o.stderr);
 	let e = &o.stderr;
 	assert!(
@@ -2135,11 +2229,11 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	);
 
 	// The next wake within `min_gap_s` waits, and the woken text says why, once.
-	let third = a.waiter(SID, "Stop", "");
+	let third = claude.waiter("Stop", "");
 	send(b, "again from b");
 	let o = third.recv_timeout(WAIT).expect("the held wake");
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
-	assert!(woke.elapsed() >= Duration::from_secs(4), "{:?}", woke.elapsed());
+	assert!(before.elapsed() >= Duration::from_secs(4), "{:?}", before.elapsed());
 	assert!(
 		o.stderr
 			.starts_with("[shared-compute] wake limit: a session here is woken at most once per 5 s"),
@@ -2149,7 +2243,7 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 
 	// A waiter that dies after the daemon answered it (here its print fails) leaves the message unread: no wake
 	// repeats it, and the next hook event shows it, once.
-	let fourth = a.waiter(SID, "Stop", "2>/dev/full");
+	let fourth = claude.waiter("Stop", "2>/dev/full");
 	let lost = send(b, "not lost");
 	let o = fourth.recv_timeout(WAIT).expect("the failing waiter to end");
 	assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""));
@@ -2158,11 +2252,9 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 		"the message was marked read unseen"
 	);
 	// Longer than `min_gap_s`, so the limit cannot be what holds it.
-	let fifth = a.waiter(SID, "Stop", "");
-	assert!(
-		fifth.recv_timeout(Duration::from_secs(7)).is_err(),
-		"the same message woke the session twice"
-	);
+	let fifth = claude.waiter("Stop", "");
+	let again = fifth.recv_timeout(Duration::from_secs(7)).map(|o| (o.code, o.stderr));
+	assert!(again.is_err(), "the same message woke the session twice: {again:?}");
 	// After `/clear` the agent process names another session: the old session's waiter ends, silently.
 	for e in std::fs::read_dir(a.path(".claude/sessions")).unwrap() {
 		std::fs::write(e.unwrap().path(), r#"{"sessionId":"after-clear"}"#).unwrap();
@@ -2565,6 +2657,7 @@ fn broad_messages_reach_current_sessions_but_not_sessions_started_after_grace() 
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			};
 			assert!(matches!(
 				c.request(&request).await.unwrap(),
@@ -2856,6 +2949,294 @@ fn stop_names_the_jobs_it_cancels() {
 	});
 }
 
+/// `daemon --restart` stops the daemon as `--stop` does, naming the jobs that cancels, and leaves a new one running.
+#[cfg(unix)]
+#[test]
+fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let old = procs(&a.home);
+	assert!(!old.is_empty(), "no daemon started");
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	std::thread::scope(|s| {
+		let run = s.spawn(|| a.sc_in(&ws, &["run", "--", "sleep", "100"]));
+		until("the job to run", || {
+			let v = a.json(&["jobs"]);
+			v.as_array().unwrap().iter().any(|j| j["state"] == "running")
+		});
+		let o = a.sc(&["daemon", "--restart"]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		assert!(o.stdout.starts_with("stopped"), "{}", o.stdout);
+		assert!(o.stderr.contains("from a (a): sleep 100"), "{}", o.stderr);
+		let o = run.join().unwrap();
+		assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	});
+	// Before any other command, which could start a daemon itself. The old one may take a moment to exit.
+	until("the old daemon to exit", || {
+		procs(&a.home).iter().all(|p| !old.contains(p))
+	});
+	assert!(!procs(&a.home).is_empty(), "no new daemon");
+	a.ok(&["status"]);
+}
+
+/// A `run` client goes on through a killed daemon (it starts the next one itself) and through `daemon --restart` of
+/// the node that asked for the job: the output once and in order, the exit code and the file come back. So does a
+/// background job of the MCP server. A restart still cancels a job on an executor without `job_resume`, and
+/// `daemon --stop` cancels as before, with no daemon started after it.
+#[cfg(unix)]
+#[test]
+fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
+	let m = Mesh::new(|_, _| {});
+	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
+	let ws = d.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let records = Paths::from_home(&d.home).running_jobs();
+	let count = || std::fs::read_dir(&records).map_or(0, |r| r.count());
+	let acked = || {
+		std::fs::read_dir(&records).is_ok_and(|r| {
+			r.flatten().any(|e| {
+				e.path().extension().is_some_and(|x| x == "got")
+					&& std::fs::read_to_string(e.path()).is_ok_and(|s| s.trim() != "0")
+			})
+		})
+	};
+	// As a person's would, the client may start a daemon.
+	let run = |on: &str, shell: &str| {
+		let mut c = d.command(&["run", "--on", on, "--out", "out.txt", "--", "sh", "-c", shell], true);
+		c.current_dir(&ws);
+		finish(c, "", 4 * WAIT)
+	};
+	let running = |n: &Node| {
+		n.json(&["jobs"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|j| j["state"] == "running")
+	};
+	// A job placed before the executor's NodeInfo reached a new daemon goes without a record.
+	let resumes = |on: &str, yes: bool| {
+		until(&format!("d to see whether {on} says job_resume"), || {
+			let v = d.json(&["nodes"]);
+			v.as_array()
+				.unwrap()
+				.iter()
+				.any(|n| n["info"]["name"] == on && n["online"] == true && n["info"]["job_resume"] == yes)
+		})
+	};
+	// The job goes on only once the outage is over, however slow the machine.
+	let gate = d.path("go");
+	let script = format!(
+		"for i in 1 2 3; do echo line$i; done; while [ ! -e '{}' ]; do sleep 0.1; done; \
+		 for i in 4 5 6; do echo line$i; done; echo done > out.txt; exit 5",
+		gate.display()
+	);
+	let script = script.as_str();
+	let want: String = (1..=6).map(|i| format!("line{i}\n")).collect();
+	for how in ["kill", "restart"] {
+		let _ = std::fs::remove_file(ws.join("out.txt"));
+		let _ = std::fs::remove_file(&gate);
+		resumes("b", true);
+		let daemons = procs(&d.home);
+		let o = std::thread::scope(|s| {
+			let client = s.spawn(|| run("b", script));
+			until("d to acknowledge some output", acked);
+			if how == "kill" {
+				// Not the client: it starts the next daemon.
+				daemons.into_iter().for_each(kill);
+			} else {
+				let o = d.sc(&["daemon", "--restart"]);
+				assert_eq!(o.code, Some(0), "{}", o.stderr);
+				assert!(!o.stderr.contains("cancels"), "{}", o.stderr);
+			}
+			std::fs::write(&gate, "").unwrap();
+			client.join().unwrap()
+		});
+		assert_eq!(
+			(o.stdout.as_str(), o.code),
+			(want.as_str(), Some(5)),
+			"{how}: {}",
+			o.stderr
+		);
+		assert!(
+			o.stderr.contains("waiting up to") && o.stderr.contains("taken up again"),
+			"{how}: {}",
+			o.stderr
+		);
+		assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "done\n", "{how}");
+		until(&format!("{how}: no record after the end"), || count() == 0);
+	}
+
+	resumes("b", true);
+	let _ = std::fs::remove_file(&gate);
+	let mut mcp = Mcp::new(d);
+	let init =
+		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}});
+	mcp.call(1, "initialize", init);
+	mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+	let args = json!({"command": script, "cwd": ws, "on": "b", "background": true});
+	let r = mcp.call(2, "tools/call", json!({"name": "run_job", "arguments": args}));
+	let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	let id = t.split("with job \"").nth(1).and_then(|s| s.split('"').next());
+	let id = id.unwrap_or_else(|| panic!("{r}")).to_string();
+	until("d to acknowledge some output", acked);
+	let o = d.sc(&["daemon", "--restart"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	std::fs::write(&gate, "").unwrap();
+	let args = json!({"job": id, "wait_s": 60});
+	let r = mcp.call(3, "tools/call", json!({"name": "job_result", "arguments": args}));
+	let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	assert!(t.contains("exit code 5") && t.contains(want.trim_end()), "{r}");
+	assert_eq!(t.matches("line2").count(), 1, "{r}");
+	drop(mcp);
+
+	// a stands in for an executor one version older.
+	a.ok(&["daemon", "--stop"]);
+	let mut c = a.command(&["daemon", "--detach"], false);
+	c.env("SHARED_COMPUTE_TEST_NO_RESUME", "1");
+	let o = finish(c, "", WAIT);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	resumes("a", false);
+	let o = std::thread::scope(|s| {
+		let client = s.spawn(|| run("a", "echo started; sleep 30"));
+		until("the job to run on a", || running(a));
+		let o = d.sc(&["daemon", "--restart"]);
+		assert!(
+			o.code == Some(0) && o.stderr.contains("restarting cancels job") && o.stderr.contains("(a)"),
+			"{}",
+			o.stderr
+		);
+		client.join().unwrap()
+	});
+	assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	assert!(!o.stderr.contains("waiting up to") && count() == 0, "{}", o.stderr);
+	until("a to end the job", || !running(a));
+
+	resumes("b", true);
+	let o = std::thread::scope(|s| {
+		let client = s.spawn(|| run("b", "echo started; sleep 30"));
+		until("the job's record", || count() == 2);
+		d.ok(&["daemon", "--stop"]);
+		client.join().unwrap()
+	});
+	assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	assert!(!o.stderr.contains("waiting up to") && count() == 0, "{}", o.stderr);
+	until("d's daemon to exit, and no client to start one", || {
+		procs(&d.home).is_empty()
+	});
+	until("b to end the job", || !running(b));
+}
+
+/// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
+#[cfg(unix)]
+fn hold_dying_daemon(paths: &Paths) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+	let lock = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(paths.lock())
+		.unwrap();
+	lock.try_lock().unwrap();
+	let _ = std::fs::remove_file(paths.socket());
+	let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let thread = std::thread::spawn(move || {
+		let mut conns = Vec::new();
+		while rx.try_recv().is_err() {
+			match listener.accept() {
+				Ok((s, _)) => conns.push(s),
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+					std::thread::sleep(Duration::from_millis(20));
+				}
+				Err(_) => break,
+			}
+		}
+		drop(conns);
+		drop(listener);
+		drop(lock);
+	});
+	(tx, thread)
+}
+
+/// A dying daemon holds the lock and still accepts on the socket without answering: `daemon --detach` and
+/// `daemon --foreground` wait for it to let go instead of saying "already running", while a healthy daemon makes a
+/// second `daemon` say so at once.
+#[cfg(unix)]
+#[test]
+fn daemon_start_waits_for_a_dying_daemon_and_skips_a_running_one() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	let _stops = Stops(&a);
+	let paths = Paths::from_home(&a.home);
+	paths.ensure().unwrap();
+
+	// 1. `daemon --detach` waits past a dying stand-in, then starts and answers `status`.
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut detach = a.command(&["daemon", "--detach"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = detach.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --detach returned while the dying stand-in still held the lock and socket"
+	);
+	let out = detach.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --detach failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	a.ok(&["status"]);
+
+	// 2. A healthy running daemon still makes a second `daemon` say "the daemon is already running" at once.
+	let started = Instant::now();
+	let o = a.sc(&["daemon"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("the daemon is already running"),
+		"stderr: {}",
+		o.stderr
+	);
+	assert!(
+		started.elapsed() < Duration::from_secs(3),
+		"second daemon waited {:?}",
+		started.elapsed()
+	);
+	a.ok(&["status"]);
+
+	// 3. `daemon --foreground` also waits past a dying stand-in and starts once it lets go.
+	a.ok(&["daemon", "--stop"]);
+	until("the stopped daemon to release its lock", || {
+		std::fs::File::open(paths.lock()).map_or(true, |f| f.try_lock().is_ok())
+	});
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut fg = a.command(&["daemon", "--foreground"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = fg.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --foreground took a dying daemon for a running one"
+	);
+	until("the foreground daemon to answer status", || {
+		a.sc(&["status"]).code == Some(0)
+	});
+	a.ok(&["daemon", "--stop"]);
+	let out = fg.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --foreground failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!stderr.contains("the daemon is already running"), "stderr: {stderr}");
+}
+
 /// Node `a` alone under `root`, set up but not started.
 #[cfg(unix)]
 fn alone(root: &Path) -> Node {
@@ -2887,22 +3268,23 @@ fn a_local_session_wakes_another_but_never_itself() {
 		let o = a.as_session(from, &["send", to, text]);
 		assert_eq!(o.code, Some(0), "{}", o.stderr);
 	};
-	let w1 = a.waiter(one, "Stop", "");
-	let w2 = a.waiter(two, "Stop", "");
+	let (c1, c2) = (a.agent(one), a.agent(two));
+	let w1 = c1.waiter("Stop", "");
+	let w2 = c2.waiter("Stop", "");
 	until("both waiters to register", || a.has_session(one) && a.has_session(two));
 
 	// A message to every Claude Code session here reaches its sender too: it wakes the other one, never the sender.
+	// The clock starts before the wake, so the gap below is a lower bound on a machine of any speed.
+	let before = Instant::now();
 	send(one, "claude@a", "ping from one");
 	let o = w2.recv_timeout(WAIT).expect("one's message to wake two");
-	let two_woke = Instant::now();
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
 	assert!(
 		o.stderr.contains("ping from one") && o.stderr.contains("not from your user"),
 		"{}",
 		o.stderr
 	);
-	// At once, as Claude Code does: a session whose process ended and has no waiter is forgotten, wakes and all.
-	let w2 = a.waiter(two, "Stop", "");
+	let w2 = c2.waiter("Stop", "");
 	assert!(
 		w1.recv_timeout(Duration::from_secs(3)).is_err(),
 		"one's own message woke it"
@@ -2917,14 +3299,14 @@ fn a_local_session_wakes_another_but_never_itself() {
 		"{}",
 		o.stderr
 	);
-	let _w1 = a.waiter(one, "Stop", "");
+	let _w1 = c1.waiter("Stop", "");
 	send(one, &format!("claude:{two}@a"), "ping again");
 	let o = w2.recv_timeout(WAIT).expect("the held wake");
 	assert_eq!(o.code, Some(2), "{}", o.stderr);
 	assert!(
-		two_woke.elapsed() >= Duration::from_secs(4),
+		before.elapsed() >= Duration::from_secs(4),
 		"{:?} {}",
-		two_woke.elapsed(),
+		before.elapsed(),
 		o.stderr
 	);
 	assert!(
@@ -3226,3 +3608,86 @@ fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
 
 #[path = "e2e/workspace.rs"]
 mod workspace;
+
+/// A load-mode node's room reaches a direct neighbour over the link beat as soon as it changes, not at the next
+/// heartbeat (here a minute away), and changes the neighbour's `where` line. The load comes from a test file.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
+	let root = scratch();
+	let (a, b) = (
+		Node {
+			name: "a",
+			home: root.path().join("a"),
+		},
+		Node {
+			name: "b",
+			home: root.path().join("b"),
+		},
+	);
+	let mut keys = BTreeMap::new();
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = std::env::var("PATH").unwrap_or_default();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		(c.mesh.gossip_s, c.mesh.offline_s) = (60, 300);
+		if n.name == "b" {
+			(c.jobs.admit, c.jobs.max_jobs, c.jobs.cpus_per_job) = (sc_config::Admit::Load, None, 1);
+		}
+		c.save(&p).unwrap();
+		let line = n.ok(&["join-line"]).stdout;
+		keys.insert(n.name, line.split_whitespace().nth(4).unwrap().to_string());
+	}
+	let link = link_command(&b);
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&keys["b"],
+		"--allow",
+		"message,jobs",
+		"--exec",
+		&link,
+	]);
+	b.ok(&["peer", "add", "a", &keys["a"], "--allow", "message,jobs"]);
+	let _stops = (Stops(&a), Stops(&b));
+	let load = b.path("load");
+	let full = "cpus=4 busy=4 load1=4 mem_total_mb=64000 mem_avail_mb=60000";
+	std::fs::write(&load, full).unwrap();
+	for n in [&b, &a] {
+		let mut d = n.command(&["daemon", "--detach"], false);
+		d.env(sc_caps::TEST_LOAD_ENV, &load);
+		let o = finish(d, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	}
+	let notes = || -> String {
+		let v = a.json(&["where", "os"]);
+		let c = v.as_array().unwrap().iter().find(|c| c["node"] == "b").cloned();
+		c.map(|c| c["notes"].to_string()).unwrap_or_default()
+	};
+	until("a to see b full", || notes().contains("full now"));
+	std::fs::write(&load, full.replace("busy=4 load1=4", "busy=0 load1=0")).unwrap();
+	let t = Instant::now();
+	until("a to see room on b", || notes().contains("room for 3 more jobs"));
+	assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+	let v = a.json(&["status"]);
+	let l = v["links"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|l| l["peer"] == "b")
+		.unwrap();
+	assert!(l["received"]["beat"]["frames"].as_u64() > Some(1), "{l}");
+	assert!(
+		l["received"]["heartbeat"].is_null(),
+		"beats, not signed heartbeats: {l}"
+	);
+}
+
+#[cfg(unix)]
+#[path = "e2e/settings.rs"]
+mod settings;

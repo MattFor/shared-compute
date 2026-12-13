@@ -105,12 +105,25 @@ dialer reports a version error and retries with backoff, so the link comes up on
 never falls back to 2. On a `[listen]` TCP port a connection may instead open with `SCJ1`: that is a join (see Teams).
 
 ```text
-Frame = Envelope | Ack | Ping | Pong | Close        (Hello and Auth were protocol 1 and are never sent)
+Frame = Envelope | Ack | Ping | Pong | Close | Beat | Want   (Hello and Auth were protocol 1 and are never sent)
 LinkHello { hello: Hello, sig: bytes, kem: bytes, migration: bytes }   each side's identity message payload
 Hello { proto: u16, name, key: bytes, nonce (unused), features: Vec<String>, software: String }
+Beat { ts_ms: u64, hb: Heartbeat }
+Want(String)
 ```
 
 - `Envelope`: below. `Ack { id }`: hop-level receipt (the next hop has it). `Close { reason }`.
+- `Hello.features`: what this end of the link takes. `beat` is the only one: the node takes `Beat` and `Want`
+  frames. A node sends either frame only on a link whose peer listed `beat`; a node one version older lists nothing
+  and would drop the link on a frame it cannot read. The handshake authenticates `Hello`, so the list holds for the
+  link's lifetime.
+- `Beat`: the sender's own heartbeat, unsigned (see Routing). The link authenticates it, so it speaks only for the
+  link's peer: it has no name in it, is never relayed, and its `links` count for routing only as the peer's own.
+  `ts_ms` is the sender's clock, so beats and its signed gossip order on one clock.
+- `Want(name)`: "send me the newest `NodeInfo` you hold of this node". The answer is that signed envelope with default
+  ttl (so a relay passes a newer copy on), plus the fresh heartbeat (or beat for this node) that vouches for it when
+  the `NodeInfo` is older than 30 minutes, only when the node is in the asker's scope (as the link-up replay below);
+  otherwise nothing.
 - `Hello.key`: the 2649-byte composite identity key.
 - `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v2" || noise static key ||
   handshake hash || ML-KEM ciphertext`, binding this handshake's Noise key and KEM exchange to the node.
@@ -153,21 +166,21 @@ Dest = Node(String) | Broadcast
   `PresenceTouch` may: any other kind arriving as a broadcast is dropped at the first hop, before it takes a seen id
   or is flooded. Known kinds:
 
-| kind   | body                                                                                                                                                                          | to                                                |
-|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------|
-| 1      | `NodeInfo`                                                                                                                                                                    | Broadcast, when it changes (and every 10 minutes) |
-| 6      | `Heartbeat { seq, load, slots, links, presence, net }`                                                                                                                        | Broadcast, every 15 s (30 s on a metered uplink)  |
-| 7      | `StashFrame`                                                                                                                                                                  | Node                                              |
-| 8      | `TunnelFrame`                                                                                                                                                                 | Node                                              |
-| 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)                  |
-| 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                         |
-| 11     | `NotesBody`                                                                                                                                                                   | Node (own peers that take notes, see Notes)       |
-| 12     | `WorkspaceFrame`                                                                                                                                                              | Node (own peers that serve workspaces)            |
-| 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                                 |
-| 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                                 |
-| 4      | `JobFrame`                                                                                                                                                                    | Node                                              |
-| 5      | `E2eAck { id }`                                                                                                                                                               | Node (the origin of `id`)                         |
-| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end                                                                                            | Node                                              |
+| kind   | body                                                                                                                                                                          | to                                          |
+|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
+| 1      | `NodeInfo`                                                                                                                                                                    | Broadcast, when it changes (see Routing)    |
+| 6      | `Heartbeat { seq, load, slots, links, presence, net }`                                                                                                                        | Broadcast, as needed (see Routing)          |
+| 7      | `StashFrame`                                                                                                                                                                  | Node                                        |
+| 8      | `TunnelFrame`                                                                                                                                                                 | Node                                        |
+| 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)            |
+| 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                   |
+| 11     | `NotesBody`                                                                                                                                                                   | Node (own peers that take notes, see Notes) |
+| 12     | `WorkspaceFrame`                                                                                                                                                              | Node (own peers that serve workspaces)      |
+| 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                           |
+| 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                           |
+| 4      | `JobFrame`                                                                                                                                                                    | Node                                        |
+| 5      | `E2eAck { id }`                                                                                                                                                               | Node (the origin of `id`)                   |
+| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end                                                                                            | Node                                        |
 
 Relays verify the signature and that `from`/`key` is a known node before forwarding; they drop expired (`ts_ms`
 older than 7 days or more than 5 minutes in the future), duplicate (seen-id cache), zero-ttl envelopes and those with
@@ -187,12 +200,19 @@ the clock was set is not rejected forever.
   for every node and routes unicast envelopes along the shortest path (BFS). A link between two other nodes counts
   only when both list it in their own signed gossip, so no node can claim links it lacks to become everyone's next
   hop. Among equally short paths, the one with fewer introduced (not configured) relays wins, then the first hop's
-  name. A node is **online** when a `NodeInfo` or `Heartbeat` from it is younger than `mesh.offline_s` (60 s).
+  name. A beat counts here as its sender's own heartbeat.
+- A node is **online** when this node heard from it (a `NodeInfo`, `Heartbeat` or beat) within `mesh.offline_s`
+  (60 s). A node this one routes to but has no link to gets 10 minutes more, since it heartbeats every 5 minutes
+  (below). A dead node does not keep that: its neighbours drop their links to it (at most 45 s of silence), their
+  next beat or heartbeat stops listing it, and with no route left the 60 s rule applies. A direct neighbour always
+  gets the 60 s rule. Gossip older than 30 minutes is never a sign of life.
 - A relay may still drop what it should forward: every other custody resend takes the best path around the usual
   path's relays when there is one, and a destination sends its `E2eAck` back over the link the envelope came in on.
 - Broadcast envelopes are flooded to every link except the one they came in on, deduplicated by id. A relay also
-  skips a `Heartbeat`'s origin and the links that heartbeat lists: they had it from the origin. With a 4.7 KB
-  signature on each copy, four nodes that all link to each other send each heartbeat 3 times, not 9.
+  skips the origin of a `Heartbeat` or `NodeInfo` and the links the origin lists: the origin sends each scope's copy
+  to every link of that scope. With a 4.7 KB signature on each copy, four nodes that all link to each other send
+  each heartbeat 3 times, not 9. A neighbour that lost a `NodeInfo` gets it back on request or by the refresh
+  (below).
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
   up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
@@ -202,11 +222,46 @@ the clock was set is not rejected forever.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
-- Gossip cost: a full `NodeInfo` (capabilities, sessions) travels only when it changes; the 15 s `Heartbeat` carries
-  only load, slots and links. A session's `last_seen_ms` or `cwd` alone is not a change: a new `cwd` travels with the next change or the 10-minute refresh. A new link first gets the
-  `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a `NodeInfo` from a node it
-  does not know yet). The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists
-  its peers.
+- Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
+  changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
+  has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
+  that on a metered uplink, but at least twice in each `offline_s`) a node sends its heartbeat, per scope:
+  - **A scope whose nodes all take beats** (each link's peer listed `beat`, each routed node's `NodeInfo.features`
+    says `beat`): a `Beat` of about 350 bytes on each link of the scope. The signed heartbeat (5.2 KB) goes only
+    while the scope has nodes this node routes to but has no link to: every 5 minutes, and at once when such a node
+    appears or when what notices and placement go by changes (a person becomes active or stops being active here
+    by `presence.active_s`, the rest of the presence but its ages and focused window, the uplink). On those ticks
+    it replaces the beats. The `NodeInfo` goes again once a day. So a far node's idle time and load are up to 5
+    minutes old.
+  - **Any other scope** (a link or a routed node takes no beats, or its `NodeInfo` has not come yet): the signed
+    heartbeat every interval and the `NodeInfo` again every 10 minutes, as before beats. A scope that comes to hold
+    a node known to take none gets this node's `NodeInfo` at once.
+
+  A heartbeat or beat names its sender's `NodeInfo.seq` for that scope. A node that holds an older one (or none)
+  sends a `Want` for it on the link it came on, at most once in 30 s per link and node (and for the same `seq` once in
+  10 minutes: a peer that sees that node in another scope never has it). A `NodeInfo` older than 30 minutes, from a
+  link-up replay or a `Want` answer, counts only once that node's own heartbeat or beat names its `seq`; until then
+  it is held aside, one for each node. Envelopes older than 7 days are dropped as always. A node's `NodeInfo` can
+  arrive before an introduction gives its key, and is then dropped: when a link peer's `NodeInfo` introduces nodes
+  of its scope that this node holds no `NodeInfo` of, it sends a `Want` for each to that peer at once (same limits).
+
+  Measured on idle in-process meshes with busy `NodeInfo`s (`idle_traffic_per_link_and_hour`), the most bytes on one
+  link in one direction per hour:
+
+  | mesh                          | before beats | with beats |
+  |-------------------------------|--------------|------------|
+  | 4 nodes, all linked           | 1.75 MB      | 94 KB      |
+  | 2 hubs and 2 leaves           | 3.00 MB      | 157 KB     |
+  | a hub and 6 leaves of a group | 8.34 MB      | 412 KB     |
+
+  The 5-minute far heartbeat is the trade-off: a faster one costs 5.2 KB for each far node on each link, a slower
+  one leaves a far node that hangs without dropping its links online for longer.
+
+- A new link first gets this node's own `NodeInfo` and, when its peer takes beats, a beat at once so the peer takes
+  that `NodeInfo` as current and knows who this node introduces. Then, in introduction order, it gets each other
+  online node's `NodeInfo` together with its newest signed heartbeat while that heartbeat is still live on the
+  receiver (within the far-node window and 30 minutes), which vouches for a `NodeInfo` older than 30 minutes. The
+  daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists its peers.
 
 ## Encryption
 
@@ -345,14 +400,19 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   minutes, never longer than it stays known; removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
-  whatever the order of names: the name keeps its key and scope. Only once its introducer stops listing it may
-  another introducer of its scope that lists the same key become its sponsor, within that one's cap of names; the
-  node then has that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  whatever the order of names: the name keeps its key and scope. Another introducer of its scope that lists the same key
+  becomes its sponsor only after those 10 minutes, as for a new name, within that one's cap of names; the node then has
+  that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
+- A `NodeInfo` is at most `policy.node_info_kb` encoded (960 KiB, what one frame carries; 16 to 960). A node refuses a larger one where it arrives,
+  before it stores or relays it, and logs the sender once. A node cuts its own session list first when it would be
+  over, and logs that. A peer entry costs about 2.7 KB (its key) and a prekey about 6.4 KB, so a node at the cap of
+  256 introduced names needs about 710 KB.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
-  skip nodes that would refuse.
+  skip nodes that would refuse. `nodes`, `caps`, `where` and the MCP views show a received `*` only as this node's own
+  name, when it knows that node through an introduction and may send it the work; otherwise they drop it.
 - A node with `jobs.max_jobs = 0` never runs jobs (for small or fragile machines). `jobs.auto_place = false` means it
   runs jobs only when targeted explicitly (`--on NAME`).
 - A peer with `group = "NAME"` has its group's `allow` and `send`; its own lists may only narrow them. What a group
@@ -372,6 +432,8 @@ NodeInfo {
   auto_place: bool,
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
   workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
+  job_resume: bool,                    // keeps and resends job frames for an origin that restarts (Jobs, Restarts)
+  features: Vec<String>,               // "beat": it takes link beats (see Routing); set by the mesh
   sessions: Vec<SessionInfo>,
   prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
   migration: bytes,                    // see Encryption, Migration from protocol 2
@@ -413,6 +475,8 @@ JobMsg =
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
   Done | Cancel | Error { reason }
+  Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
+  Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
 JobSpec {
   argv: Vec<String>,              // run directly; or
   shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
@@ -427,6 +491,7 @@ JobSpec {
   no_inputs: bool, keep_remote: bool, queue_s: Option<u64>,
   ts_ms: u64,                     // when the origin made it (freshness)
   sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
+  resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
 }
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
@@ -477,7 +542,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   shell text, for `argv` jobs the words joined with spaces), `{cmd_sh}` (the command quoted as one word for POSIX
   `sh -c`). `{cmd_sh}` is the safe form: `{cmd}` is unquoted shell text and must never sit inside quotes of a
   template. A job whose needs match a runner capability runs through that runner; if several
-  match, the most specific id wins. `exclusive = true` allows one job at a time on that capability. Stages run
+  match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
+  every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
@@ -521,10 +587,47 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   reserve (the lowest-numbered CPUs); sets may overlap. A node is **in use** while its own presence shows a person
   active within `presence.active_s` (the test notice routing uses): new jobs then start only inside the smaller
   room, and running jobs go on. A waiting job looks again when a job ends, when a reading arrives and every 5 s.
+  Room goes to waiting jobs in arrival order: a job takes it only when no job waits before it, and one that arrives
+  while others wait is refused (before gathering its manifest) or queues behind them. While a waiting job holds the
+  queue, `Slots.room` is 0, so plain placement looks elsewhere and the node beats that at once (device jobs still
+  pass). A waiting job holds later ones back for at most 10 minutes
+  from its arrival: a wide job gets the room narrow ones free, and a job that does not fit by then (or one sent to
+  stall others) stops blocking. (Slots mode keeps arrival order through its semaphore.)
+  A job whose memory ask (at least 1 GiB for a plain job) is above the total memory less the floor could never start,
+  so it is refused even with `queue_s`. A queued job that still does not fit once no job is running here stops holding
+  later jobs back, so an unfit job cannot starve the queue.
   With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
   node's own reading, except that a `PresenceTouch` from a node it sends notices to counts towards "in use", as for
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
   names it.
+
+  Every job, sandboxed or not, with or without `queue_s`, takes its locks in one rank order: (1) its group's
+  `max_jobs` slot, (2) a slot (slots mode only), (3) every exclusive lock it needs in one sorted pass (all matching
+  `exclusive = true` capabilities, and in load mode its runner and any matching `gpu/...` capability), (4) room
+  (load mode only), (5) its workspace lock. No job waits for a lock of a lower rank than one it holds. So no wait
+  can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it.
+
+  Only an unsandboxed job that runs on a **device of its own** here (the runner it goes through, `best_runner`,
+  else a `gpu/...` capability it needs) skips the CPU room and the plain queue (`own`) and is charged no CPUs; the
+  ceiling, `jobs.max_load` and the memory floor (with its own `mem_mb`) still bind it. A sandboxed job gets no
+  device bypass and is admitted by measured room like any plain job, while still taking its runner, GPU and
+  `exclusive` locks in the same order. Placement shows a full node as eligible with `DEVICE takes it by its own
+  slot` only for unsandboxed device jobs. In load mode, a job waiting for a busy runner, GPU or `exclusive`
+  capability holds no room (neither `jobs.max_jobs` nor young memory), sends no `Accepted`, and its run-time timer
+  has not started; without `queue_s` a busy lock refuses at once so placement tries another node. In slots mode, a
+  second job for a busy `exclusive = true` capability waits for it with its slot held and its time limit running
+  (so a full node refuses the next job, and placement tries another node), then syncs its inputs; a runner or GPU
+  without `exclusive = true` takes jobs side by side there. A job admitted in slots mode before a reload to load
+  mode holds no runner or GPU lock, so one load-mode job can run beside it on that device until it ends.
+
+  A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
+  waiting keeps the mode it began in, and the new mode's ceiling does not count it.
+
+  A load-mode node that fills up or gets room again sends a heartbeat at once instead of at the next interval: at
+  most two at once, then one per `mesh.gossip_s`, so its beats at most double. New `slots` in a heartbeat start a
+  heartbeat round in the mesh at once and put the next round an interval later. A direct neighbour thus sees the
+  room within about one reading (2 s), and its `where` line changes. `NodeInfo` carries the load and slots of the
+  newest heartbeat, so a `NodeInfo` never undoes a beat.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -533,7 +636,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   (`run --no-inputs --no-return`, `agent`), the executor sends nothing and the origin takes nothing; `keep_remote`
   still keeps the whole folder. `fetch URL` is `run --no-inputs --needs 'tool/curl:version>=7.20.2' -- curl -fL
   --globoff --proto =http,https,ftp --proto-redir =http,https --retry 3 -o NAME URL`
-  with `NAME` brought back (or kept remote). An `agent` job is rooted at a fresh private folder under this node's
+  with `NAME` brought back (or kept remote). Without `--on`, the CLI's `fetch` first asks for a placement with
+  `elsewhere`: when another node can take it, the job carries `elsewhere`; when none can, it runs here and says so
+  in one line. An `agent` job is rooted at a fresh private folder under this node's
   cache (`<cache>/agent-jobs/<id>`, mode 700, removed when the job ends), never at the home folder.
 - **Kept results**: with `keep_remote`, the executor turns the job's artefacts into a stashed item held for the
   origin (`Kept { entry }`) and sends no `Artefacts`; the origin skips any it gets. The origin fails the job,
@@ -547,7 +652,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
   local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a
   folder inside it or one above it. `--to` another folder takes new files too, but still no hidden path and no new
-  executable bit unless `outputs` matched. As with every `get`, a different file in the way stays, and the fetched
+  executable bit unless `outputs` matched; the notes then name `--as-sent`. `--to` another folder with `--as-sent`
+  (`StashGet.as_sent`) takes every file as it was sent, hidden paths and executable bits included; the path checks
+  (no `..`, no symlinked folder) still hold, and `--as-sent` into the job's folder is refused. As with every `get`, a different file in the way stays, and the fetched
   copy goes beside it as `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
   `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
   from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
@@ -605,6 +712,72 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
   (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
   the link can reach the bound too, after 64 MiB of backlog.
+- **Restarts**: a job survives a restart of the daemon that asked for it (an update, a crash and auto-start) when
+  its executor says `NodeInfo.job_resume`. The origin then sets `JobSpec.resume`, and both sides keep what a new
+  daemon needs to take the job up again:
+  - **Record**: before the `Submit` the origin writes `<state>/running/<job>.cbor` (mode 600, by rename): the
+    executor, root, cwd, workspace key, `outputs`, `return_changed`, `no_inputs`, `keep_remote`, the command as
+    `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
+    the job" still hold). The command is the label, or the first 80 characters of `shell` or `argv`, as
+    `jobs.jsonl` keeps it, so a job taken up is listed and recorded as before. Never the whole `argv` or `shell`,
+    nor `env` or output. `<job>.got` beside it holds the last `seq` the origin acknowledged. A stop (`--stop`,
+    `Shutdown` or a signal) deletes both. So does the end of the job, once its client has the end or is gone
+    (during a `Restart` an end no client got stays for the next daemon). So does a `Rejected` or `Error` from the
+    executor, during a `Restart` too (it no longer holds the job; one placed on the next node, or here, is then one
+    a restart cancels). Only `Restart`, a crash or a kill leave them.
+  - **Order**: the executor numbers its frames of a job in `JobFrame.seq` from 1. The origin takes them only in that
+    order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
+    once until it takes more. A frame with `seq` 0 (a refusal) always passes.
+  - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
+    frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
+    origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
+    processes are dead: the end of the hold (and any other end of the job) first stops every replay, waits out a
+    read in progress, and keeps nothing more. The origin sends `Got { seq }` at most once a second or every 4 MiB of
+    output, after it wrote `<job>.got`: up to the last `Output` its client has read (the last frame it took while
+    every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
+    the end. So a new daemon always gets the exit and the whole of the results again. The `Got` that covers `Done`
+    goes only once the client has the end and a kept item is recorded, after the record is deleted: a daemon that
+    goes before that leaves the record, the executor still holds the job, and the next daemon hands the end over
+    again. Once the job has all its inputs, the executor sends a `Need` again as asking for nothing, so a new daemon
+    sends no input twice (the files may have changed since, the job's own results among them).
+  - **The end**: the executor keeps a job that ended, with its slot, workspace lock and scratch folder, until `Got`
+    covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
+    `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
+    cancelled, rejected, failed or killed as an orphan is not kept.
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
+    that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
+    without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
+    with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
+    `jobs` right, then sends every frame after `after` again, in order and with its `seq`, before any new frame. The
+    new daemon handles them as the old one did: it answers a `Need`, takes the exit code and writes the results
+    again; a file that already has the returned hash or link target counts as brought back.
+  - **Clients**: a client takes the job up with `Attach { job }` within `jobs.orphan_grace_s` of the start; else the
+    daemon cancels the job, as when a client goes. `Attach` answers a `Note` at once, so a quiet job's client knows
+    the daemon is back. One client takes a job up: a second `Attach` gets an `Error` at once and changes nothing. `run` and the MCP server do it by themselves: when the daemon goes during a job and leaves
+    its record (a restart or a crash; a stop deletes it), they connect again (starting a daemon where they may) for
+    up to `jobs.orphan_grace_s`, then fail with `the daemon did not come back within N s`. The wait is one per
+    outage: it ends at the first answer to `Attach`. An `Error` answer is final. Without a record a client fails at
+    once, as before. `Output` events carry their `seq`, so a client drops what it printed already; another event (a
+    stage, the exit, a file brought back) may show twice.
+  - **Not taken up**: a job still placing (no record yet); a job whose executor takes the parts of its manifest, or
+    has some of its inputs already (it ends the job at once: the origin restarted while it sent the job's manifest
+    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again); a job
+    run on the origin itself and every job a node runs for others (they end with their daemon); a job on an
+    executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
+    started may have only its placeholder).
+  - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
+    plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
+    more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
+    at most about 240,000 chunks of up to 256 KiB (a small file is one chunk). A kill (a cancel, the time limit, the
+    orphan kill) also stops the results while they go out. A job kept after its end holds its slot, so at most
+    `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An origin that never comes back: the orphan kill
+    at `jobs.orphan_grace_s`, as before. An executor sends a job's frames again at most 16 times without progress;
+    one more `Resume` ends the job. Progress is a `Got` that frees a frame, or a `Resume` whose `after` is past
+    every one before; both need frames the origin took, so a link that drops often does not end a long job. A
+    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
+    whether the job is another node's or none.
+  - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
+    nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
 ### Sandbox
 
@@ -832,7 +1005,14 @@ Have { hash, link }                         what a path holds: content hash, or 
 
 - **Project and folder**: the project key is the one Notes use. The **root** is the git work tree's top folder,
   else the folder itself. It must lie inside the home folder, below a folder that is not hidden (`~/work/app`, never
-  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. `path`
+  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. It must
+  also lie inside a folder of `workspace.folders` (empty: none; `["~"]`: every folder that is not hidden). Both nodes
+  check this on the real path, for each request, from the live config: on the side that starts a pass (CLI, hint,
+  mirror tick) and on the side that serves it, there for each frame of an open pass too: a folder taken off the list
+  ends the passes open on it. A mirror whose folder left the list fails its passes and says so in `workspace ls`,
+  and `workspace unmirror` still removes it; a reload applies a change with no restart. An entry is `~`, `~/a/b`
+  with plain parts, or an absolute path; any other entry shares nothing. The list is the fence for every caller: an agent with a
+  shell runs as the person and can do what the person can, so the MCP and hook fences are not the only line. `path`
   is the root as `~/rel` (or `--at`). The far node checks the supplied key against the folder's computed key.
   This does not prove the peer holds that project: a peer with `workspace` can name any eligible folder and supply
   its key. Outside git, the key is the path itself; for a repository, it comes from `origin`.
@@ -1107,10 +1287,11 @@ restart only when they differ.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
+need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
 32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
@@ -1226,9 +1407,9 @@ would need `unsafe` Win32 calls, so the default one stays, which lets another lo
 pipe for reading only: such a client can send no challenge and gets nothing. Newline-delimited
 JSON: the client writes one `ApiRequest` per line; the daemon answers with one `ApiResponse` line, except:
 
-- `Run`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their result
-  (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no result.
-  `Run` may send a `Note` while it waits for a workspace pass;
+- `Run`, `Attach`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their
+  result (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no
+  result. `Run` may send a `Note` while it waits for a workspace pass;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
 - `AttachLink` answers `Ok`, then the socket is a raw mesh link.
 
@@ -1246,13 +1427,15 @@ ApiRequest =
   Send { target: ChatTarget, text, from_session, reply_to, attachments: Vec<path> } | Push { node, paths }
   Inbox { session: Option<SessionAddr>, ack: bool, wait_s: Option<u64> }
   Register { session: SessionInfo, activity: Option<Activity>, pane: Option<Pane>, hint: Option<String>,
-             person: bool, notes: bool }
+             person: bool, notes: bool, reason: Option<String> }
                                              // hooks and `whoami` announce a session; hooks add its activity (Wake)
                                              // and keep their better session data when `whoami` announces it again
                                              // and, on events that show text, ask for the pressure hint for a
                                              // subagent (`hint`, empty: the main thread): Hint { line } or Ok;
                                              // `person`: a prompt a person typed (Wake, Limits); `notes`: answer
-                                             // Registered { hint, notes } with the notes to show (Notes)
+                                             // Registered { hint, notes } with the notes to show (Notes);
+                                             // `reason`: why the hook found no agent process, fixed words, logged
+                                             // at debug as one line of at most 200 characters
   Waiter { session: SessionInfo, activity: Activity, pane: Option<Pane>, wait_s, at_ms }
                                              // a native waiter (Agents, Wake): Woken, or End when it is not woken;
                                              // `at_ms`: when its hook event fired
@@ -1262,7 +1445,9 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
-  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
+  Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
+                                             // streams them; Error when no job waits for a client here
+  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
@@ -1286,6 +1471,8 @@ ApiRequest =
   WorkspaceUnmirror { cwd, node }            // remove a mirror (CLI only): Ok
   Mirrors                                    // Mirrors { mirrors }, each with its last pass
   Shutdown
+  Restart                                    // stop, keeping the jobs a new daemon can take up: JobList { jobs },
+                                             // the jobs the stop cancels (`daemon --restart`)
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
@@ -1304,7 +1491,7 @@ StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_o
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
-         | Output { stream, data_b64 } | Exited { code, signal, ms } | Artefact { path, size }
+         | Output { stream, data_b64, seq } | Exited { code, signal, ms } | Artefact { path, size }
          | Skipped { path, reason } | Kept { entry } | Failed { reason }
 InboxItem { id, from_node, from_session, text, ts_ms, reply_to, read, attachments }
 ```
@@ -1320,7 +1507,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
-  `workspace/` (the base of each project and peer).
+  `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
+  Restarts).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -1336,7 +1524,10 @@ A platform where children die with their parent overrides `daemon.spawn` (for ex
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
-and log paths if the wait expires; a held lock alone does not mean a daemon answers.
+and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
+replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
+clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
+client ends, a daemon that listens but has not answered yet counts as started: it starts slowly on a loaded machine.
 
 `daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
@@ -1344,6 +1535,14 @@ loses its results, since nothing is left to take them; its executor ends it on `
 `jobs.orphan_grace_s` when that frame is lost in the shutdown. Any client may start a new daemon as the old one
 stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
 old daemon releases the lock; `--stop` says when a new one answers already.
+
+`daemon --restart` is the form for an update: it sends `Restart`, which stops the daemon like `Shutdown` but keeps
+the jobs this node asked for that a new daemon can take up (Jobs, Restarts). It names the jobs it cancels (run on
+this node, run here for others, or on an executor without `job_resume`), waits for the same idle connection as
+`--stop`, then starts a new daemon as `--detach` does, or leaves the one a client started meanwhile. Their clients
+wait and go on. A daemon that dies (a crash, a kill) keeps the same jobs: the next start, by hand or by a client,
+takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does. A daemon one
+version older does not know `Restart`: `--restart` then stops it as `--stop` does, naming the jobs it cancels.
 
 ### PATH
 
@@ -1380,6 +1579,35 @@ these differences (all inside the per-OS modules):
 
 Podman sandboxes on macOS and Windows (where podman runs a Linux VM) and a Windows idle source are left for later:
 both need more than the safe APIs and commands used here.
+
+## Settings on the go
+
+Agents may change bounded tunables of their own node; who is trusted stays with the person.
+
+- `sc-config::settable::KEYS` names every key `config set` changes, with its kind (whole number, number, switch,
+  choice, folder list, name list) and bounds. Each is a count, size, time, rate, a switch of a feature of this node, or
+  a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
+  own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
+- Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
+  wake sessions), and every key that names a node, a command or
+  an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
+  or the file.
+- `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
+  value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
+  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
+  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
+  holds the table and that list together.
+- `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
+  `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
+  A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
+  before and after, and reloads.
+- No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
+  `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
+  node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
+  default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its `[env] path`, and its jobs
+  run without a sandbox. An agent with a shell runs as the person: `config set` is no fence against it.
 
 ## Config (complete example)
 
@@ -1490,6 +1718,7 @@ max_total_mb = 4096             # a bigger folder is refused
 bin_days = 14                   # removed and replaced files are kept this long
 bin_mb = 4096                   # and at most this much of them
 conflicts_max = 100             # conflicts one pass resolves; more wait for the next
+folders = []                    # folders (~/x or absolute) that take part in workspaces; ["~"]: all not hidden
 
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none
@@ -1498,6 +1727,7 @@ max_pending = 32                # unauthenticated connections at once
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
+invite_mdns = true              # advertise an open invite on the LAN (invite --no-mdns: not this one)
 
 [[group]]
 name = "hack"
@@ -1845,10 +2075,10 @@ shared-compute [--json] COMMAND                    --json: JSON instead of text 
 shared-compute init [--name NAME]                  identity + config; prints this node's join line
 shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,notes] [--send jobs,store,notify|none]
                    [--group NAME] [--ssh CMD | --exec CMD | --tcp ADDR | --unix PATH] [--wake CMD] [--addr IP]... [--sandbox] |
-                   rm NAME | ls | retry NAME
+                   allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER
@@ -1856,6 +2086,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+shared-compute config get [KEY] | set KEY VALUE | unset KEY
+                                                   this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
@@ -1864,12 +2096,12 @@ shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE,
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
-                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] -- CMD...
+                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
-shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
+shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
-shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
+shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
@@ -1878,8 +2110,14 @@ shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | l
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
-shared-compute push NODE PATH...                  files into NODE's received folder
-shared-compute pull NODE PATH [DEST]              a file or folder from NODE (needs `jobs` there)
+shared-compute push NODE PATH... [--hidden]       files into NODE's received folder
+shared-compute pull NODE PATH [DEST] [--hidden]   a file or folder from NODE (needs `jobs` there)
+                                                   run, fetch, push and pull refuse what the MCP fence refuses (a
+                                                   hidden folder of the home folder, shared-compute's own, or a folder
+                                                   holding one) unless --hidden; a person then types y at a terminal,
+                                                   and without one --hidden is refused. A linked git work tree in a
+                                                   hidden folder (its .git is a file) is open to these four, not to
+                                                   MCP tools, unless it is or holds a closed folder
 shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [--icon I] [--cwd DIR]
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:
@@ -1887,7 +2125,7 @@ shared-compute presence [--active]                 every node's presence and whe
 shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
-shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute daemon [--foreground | --detach | --stop | --restart] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
@@ -1922,3 +2160,9 @@ shared-compute doctor                              config, keys, links, probes, 
   a delete into the bin, an edit during a pass, a kill during a transfer and its resume, a mirror that carries an
   edit within one interval, the refusals (no right, `sandbox`, a group peer, another project at the same path, a
   hidden folder) and the hook line.
+- Restarts: in sc-jobs, a new origin takes a job up in the middle of its output and in the middle of its results
+  (output once and in order, the exit code, every file back), an origin that never comes back, a `Resume` from
+  another node, and an executor or origin without the feature; end to end, a `run` client goes on through a killed
+  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. A debug build
+  with `SHARED_COMPUTE_TEST_NO_RESUME` set says no `job_resume`: there it stands in for an executor one version
+  older, whose job a restart cancels.

@@ -102,6 +102,18 @@ pub enum JobMsg {
 		/// What and where (`sync_in: exit 1`, `no space left`, ...).
 		reason: String,
 	},
+	/// origin -> executor: every frame up to `seq` reached the job's reader, so the executor may forget them. Sent
+	/// only to an executor whose `NodeInfo.job_resume` is set, for a job with `JobSpec.resume`.
+	Got {
+		/// The executor's `JobFrame.seq`.
+		seq: u32,
+	},
+	/// origin -> executor: a new daemon takes the job up; send every frame after `after` again, in order. Sent only
+	/// as `Got` is.
+	Resume {
+		/// The last `JobFrame.seq` the origin has.
+		after: u32,
+	},
 }
 
 /// Output stream.
@@ -158,6 +170,9 @@ pub struct JobSpec {
 	/// own `jobs.sandbox = "always"`.
 	#[serde(default)]
 	pub sandbox: bool,
+	/// The origin acknowledges this job's frames (`Got`) and may take it up again after a restart (`Resume`): the
+	/// executor keeps its frames until then. An older origin leaves it unset.
+	pub resume: bool,
 }
 
 /// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.
@@ -198,4 +213,36 @@ pub struct FileEntry {
 	pub mode: u32,
 	/// Symlink target, for a symlink.
 	pub link: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::api::JobEvent;
+	use crate::codec::{from_cbor, to_cbor};
+
+	/// A node one version older sends no `job_resume`, `resume` or Output `seq`: each reads as off.
+	#[test]
+	fn an_older_nodes_info_spec_and_output_take_up_nothing() {
+		#[derive(Serialize)]
+		struct Old {
+			name: String,
+		}
+		let i: crate::NodeInfo = from_cbor(&to_cbor(&Old { name: "a".into() }).unwrap()).unwrap();
+		assert!(!i.job_resume, "an older node is never sent Got or Resume");
+		#[derive(Serialize)]
+		struct OldSpec {
+			argv: Vec<String>,
+		}
+		let s: JobSpec = from_cbor(
+			&to_cbor(&OldSpec {
+				argv: vec!["true".into()],
+			})
+			.unwrap(),
+		)
+		.unwrap();
+		assert!(!s.resume, "an older origin's job keeps nothing");
+		let e: JobEvent = serde_json::from_str(r#"{"event":"output","stream":"stdout","data_b64":""}"#).unwrap();
+		assert!(matches!(e, JobEvent::Output { seq: 0, .. }), "{e:?}");
+	}
 }

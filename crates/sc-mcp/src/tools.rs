@@ -480,7 +480,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			req.group = known_group(&mut c, args).await?;
 			elsewhere(paths, &mut c, &mut req, false).await?;
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
-			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
+			return jobs::run(server, c, req, what, background, progress, None).await;
 		}
 		"run_agent" => {
 			let prompt = s(args, "prompt").ok_or_else(|| anyhow!("give a prompt"))?;
@@ -504,7 +504,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				..Default::default()
 			};
 			elsewhere(paths, &mut c, &mut req, true).await?;
-			return jobs::run(&server.jobs, c, req, what, background, progress, Some(folder)).await;
+			return jobs::run(server, c, req, what, background, progress, Some(folder)).await;
 		}
 		"fetch_url" => {
 			const CLI: &str = "shared-compute fetch URL --name NAME, run in that folder";
@@ -521,7 +521,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			elsewhere(paths, &mut c, &mut req, false).await?;
 			make(&fence, &to, &mut req, CLI)?;
 			let what = format!("fetch {}", req.outputs.first().map_or("", String::as_str));
-			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
+			return jobs::run(server, c, req, what, background, progress, None).await;
 		}
 		"pull_path" => {
 			const CLI: &str = "shared-compute pull NODE PATH DEST";
@@ -534,7 +534,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			elsewhere(paths, &mut c, &mut req, false).await?;
 			make(&fence, &to, &mut req, CLI)?;
 			let what = format!("pull {} from {node}", short(&path, 60));
-			return jobs::run(&server.jobs, c, req, what, background, progress, None).await;
+			return jobs::run(server, c, req, what, background, progress, None).await;
 		}
 		"push_files" => {
 			let node = node(args, "node")?;
@@ -575,6 +575,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				id,
 				to,
 				delete_remote: false,
+				as_sent: false,
 			};
 			return transfer(&mut c, &req).await;
 		}

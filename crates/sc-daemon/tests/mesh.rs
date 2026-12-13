@@ -255,6 +255,7 @@ async fn three_nodes_end_to_end() {
 			hint: None,
 			person: false,
 			notes: false,
+			reason: None,
 		})
 		.await,
 		ApiResponse::Ok
@@ -394,6 +395,7 @@ async fn three_nodes_end_to_end() {
 			id: kept.id.clone(),
 			to: None,
 			delete_remote: true,
+			as_sent: false,
 		})
 		.await;
 	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
@@ -434,6 +436,7 @@ async fn three_nodes_end_to_end() {
 			id: entries[0].id.clone(),
 			to: None,
 			delete_remote: true,
+			as_sent: false,
 		})
 		.await;
 	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
@@ -567,6 +570,33 @@ async fn three_nodes_end_to_end() {
 	.await
 	.expect("a refused the job");
 	assert!(reason.contains("may not run jobs"), "{reason}");
+	// Nor can it take a job up: the answer is the one for a job not held, outside the job's numbered frames.
+	let frame = JobFrame {
+		job,
+		seq: 1,
+		msg: JobMsg::Resume { after: 0 },
+	};
+	dm.send(Dest::Node("a".into()), kind::JOB, to_cbor(&frame).unwrap(), true)
+		.await
+		.unwrap();
+	let reason = tokio::time::timeout(WAIT, async {
+		loop {
+			if let Some(MeshEvent::Delivery(dl)) = drx.recv().await
+				&& dl.kind == kind::JOB
+				&& let Ok(JobFrame {
+					job: j,
+					seq: 0,
+					msg: JobMsg::Error { reason },
+				}) = from_cbor(&dl.body)
+				&& j == job
+			{
+				return reason;
+			}
+		}
+	})
+	.await
+	.expect("a refused to take the job up");
+	assert_eq!(reason, sc_jobs::not_held(job));
 
 	// A peer allowed only `message` cannot fill a's inbox: a text over the limit and unread messages beyond it go.
 	for text in ["x".repeat(2000), "one".into(), "two".into(), "three".into()] {
@@ -652,6 +682,7 @@ async fn invite_for(h: &Home, group: &str, uses: u32) -> (String, Client) {
 		group: group.into(),
 		ttl_s: 120,
 		uses,
+		no_mdns: false,
 	};
 	c.start(&req).await.unwrap();
 	match c.next().await.unwrap() {
@@ -736,6 +767,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		hint: None,
 		person: false,
 		notes: false,
+		reason: None,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1293,6 +1325,7 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 			group: "team".into(),
 			ttl_s: 60,
 			uses: 33,
+			no_mdns: false,
 		})
 		.await;
 	assert!(
@@ -1441,6 +1474,7 @@ async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
 			group: "team".into(),
 			ttl_s: 60,
 			uses: 1,
+			no_mdns: false,
 		})
 		.await;
 	assert!(
@@ -1531,6 +1565,92 @@ async fn start_reports_a_lock_held_without_a_listening_daemon() {
 		.await
 		.expect("a locked startup ends within its bound")
 		.unwrap();
+	drop(held);
+	let error = result.unwrap_err().to_string();
+	assert!(error.contains("daemon lock is held but no daemon answers"), "{error}");
+	assert!(error.contains("daemon.log"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_waits_past_a_dying_daemon_holding_lock_and_silent_socket() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+	let mut silent = sc_transport::local::Listener::bind(&a.paths.socket()).unwrap();
+	let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+	let stand_in = tokio::spawn(async move {
+		let mut conns = Vec::new();
+		loop {
+			tokio::select! {
+				r = silent.accept() => match r {
+					Ok(s) => conns.push(s),
+					Err(_) => break,
+				},
+				_ = &mut stop_rx => break,
+			}
+		}
+		drop(conns);
+		drop(silent);
+	});
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	tokio::time::sleep(Duration::from_millis(700)).await;
+	let gave_up = task.is_finished();
+	let _ = stop_tx.send(());
+	stand_in.await.unwrap();
+	drop(held);
+	assert!(!gave_up, "the start took a dying daemon for a running one");
+
+	until("a to answer after the dying stand-in lets go", async || {
+		Client::probe(&a.paths, Duration::from_secs(1)).await.is_ok()
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_reports_a_held_lock_with_a_silent_socket() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+	let mut silent = sc_transport::local::Listener::bind(&a.paths.socket()).unwrap();
+	let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+	let stand_in = tokio::spawn(async move {
+		let mut conns = Vec::new();
+		loop {
+			tokio::select! {
+				r = silent.accept() => match r {
+					Ok(s) => conns.push(s),
+					Err(_) => break,
+				},
+				_ = &mut stop_rx => break,
+			}
+		}
+		drop(conns);
+		drop(silent);
+	});
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	let wait = if cfg!(windows) { 16 } else { 8 };
+	let result = tokio::time::timeout(Duration::from_secs(wait), task)
+		.await
+		.expect("a locked startup with a silent socket ends within its bound")
+		.unwrap();
+	let _ = stop_tx.send(());
+	stand_in.await.unwrap();
 	drop(held);
 	let error = result.unwrap_err().to_string();
 	assert!(error.contains("daemon lock is held but no daemon answers"), "{error}");
@@ -1735,6 +1855,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");
@@ -2032,10 +2153,15 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 	let store = Arc::new(sc_store::Store::open(&d.paths).unwrap());
 	let dc = d.config(vec![a.peer(&[Permission::Message], false)]);
 	let (dm, _drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store, info_rx, hb_rx);
+	until("d signed its initial NodeInfo", async || dm.nodes()[0].info.seq > 0).await;
+	let pre = dm.nodes()[0].info.seq;
 	let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
 		.await
 		.unwrap();
 	dm.attach_dialed(conn, "a".into());
+	// Link-up sends d's Beat (links = ["a"]) right after its pre-link NodeInfo; wait for links_changed to sign the post-link one.
+	until("d signed its post-link NodeInfo", async || dm.nodes()[0].info.seq > pre).await;
+	let first = dm.nodes()[0].info.seq;
 	// d's NodeInfo as a holds it: (seq, room).
 	let seen = async || match a.ask(ApiRequest::Nodes).await {
 		ApiResponse::Nodes { nodes } => nodes
@@ -2044,8 +2170,10 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 			.map(|n| (n.info.seq, n.info.slots.room)),
 		_ => None,
 	};
-	until("a to see d linked", async || seen().await.is_some()).await;
-	let (first, _) = seen().await.unwrap();
+	until("a to see d's post-link NodeInfo", async || {
+		seen().await.is_some_and(|(seq, _)| seq == first)
+	})
+	.await;
 	for room in 1..=3 {
 		info_tx.send_replace(info(room));
 		hb_tx.send_replace(beat(room));
@@ -2098,4 +2226,174 @@ async fn a_message_read_by_a_hook_is_not_acked_again_by_a_waiter() {
 	};
 	assert!(matches!(a.ask(ack).await, ApiResponse::Messages { messages } if messages.is_empty()));
 	let _ = a.ask(ApiRequest::Shutdown).await;
+}
+
+/// The files of `h`'s job records (DESIGN.md, Jobs, Restarts).
+fn records(h: &Home) -> Vec<String> {
+	std::fs::read_dir(h.paths.state_dir.join("running"))
+		.map(|d| {
+			d.flatten()
+				.map(|e| e.file_name().to_string_lossy().into_owned())
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+/// Read `c`'s job stream until `f` says enough; returns the job's id once placed.
+async fn read_until(c: &mut Client, job: &mut Option<JobId>, mut f: impl FnMut(&JobEvent) -> bool) {
+	loop {
+		match tokio::time::timeout(WAIT, c.next()).await.unwrap().unwrap() {
+			Some(ApiResponse::Job(e)) => {
+				if let JobEvent::Placed { job: j, .. } = &e {
+					*job = Some(*j);
+				}
+				if f(&e) {
+					return;
+				}
+			}
+			other => panic!("{other:?}"),
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
+	use Permission::{Jobs, Message};
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	a.config(vec![b.peer(&[Message, Jobs], false)]).save(&a.paths).unwrap();
+	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
+	let (ta, tb) = (a.start().await, b.start().await);
+	sees(&b, "a", |i| {
+		i.accepts_jobs_from.iter().any(|x| x == "b") && i.job_resume
+	})
+	.await;
+	let ws = b.path("ws");
+	std::fs::create_dir_all(&ws).unwrap();
+	let run = |shell: &str| {
+		ApiRequest::Run(RunRequest {
+			root: ws.display().to_string(),
+			cwd: ws.display().to_string(),
+			shell: Some(shell.into()),
+			on: Some("a".into()),
+			no_inputs: true,
+			outputs: vec!["out.txt".into()],
+			..Default::default()
+		})
+	};
+	// The job goes on only once the restart is over, so b never acknowledges its second line.
+	let gate = b.path("go");
+	let shell = format!(
+		"echo one; while [ ! -e '{}' ]; do sleep 0.1; done; echo two; echo done > out.txt; exit 4",
+		gate.display()
+	);
+	let mut c = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
+	c.start(&run(&shell)).await.unwrap();
+	let mut job = None;
+	read_until(&mut c, &mut job, |e| matches!(e, JobEvent::Output { .. })).await;
+	let job = job.unwrap();
+	let got = b.paths.state_dir.join("running").join(format!("{job}.got"));
+	until("b to acknowledge the first line", async || {
+		std::fs::read_to_string(&got).is_ok_and(|s| s.trim() != "0")
+	})
+	.await;
+
+	let ApiResponse::JobList { jobs } = b.ask(ApiRequest::Restart).await else {
+		panic!("Restart answers the jobs it cancels")
+	};
+	assert!(jobs.iter().all(|j| j.job != job.to_string()), "{jobs:?}");
+	tb.await.unwrap().unwrap();
+	let r = tokio::time::timeout(WAIT, c.next()).await.unwrap();
+	assert!(r.is_err(), "the client sees the daemon go: {r:?}");
+	assert_eq!(records(&b).len(), 2, "the record and what it acknowledged");
+
+	let tb = b.start().await;
+	let ApiResponse::JobList { jobs } = b.ask(ApiRequest::Jobs).await else {
+		panic!()
+	};
+	assert!(
+		jobs.iter().any(|j| j.job == job.to_string() && j.state == "resuming"),
+		"{jobs:?}"
+	);
+	std::fs::write(&gate, "").unwrap();
+	let mut first = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
+	first.start(&ApiRequest::Attach { job }).await.unwrap();
+	let mut events = Vec::new();
+	while let Some(r) = tokio::time::timeout(WAIT, first.next()).await.unwrap().unwrap() {
+		let note = matches!(r, ApiResponse::Note { .. });
+		events.push(r);
+		if note {
+			break;
+		}
+	}
+	assert!(
+		matches!(events.first(), Some(ApiResponse::Note { message }) if message.contains("taken up again")),
+		"a client hears at once that the job is back: {events:?}"
+	);
+	// A second client gets an error at once and changes nothing: the first still gets the whole job.
+	let second = b.stream(ApiRequest::Attach { job }).await;
+	assert!(
+		matches!(second.as_slice(), [ApiResponse::Error { message }] if message.contains("has a client already")),
+		"{second:?}"
+	);
+	while let Some(r) = tokio::time::timeout(WAIT, first.next()).await.unwrap().unwrap() {
+		events.push(r);
+	}
+	assert_eq!(
+		ran(&events),
+		("two\n".into(), Some(4)),
+		"only what b had not acknowledged: {events:?}"
+	);
+	assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "done\n");
+	until("the record to go once the client has the end", async || {
+		records(&b).is_empty()
+	})
+	.await;
+	let late = b.stream(ApiRequest::Attach { job }).await;
+	assert!(format!("{late:?}").contains("waits for a client"), "{late:?}");
+
+	// A stop cancels: no record stays, and the executor ends the job.
+	let mut c = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
+	c.start(&run("echo one; sleep 30")).await.unwrap();
+	let mut job = None;
+	read_until(&mut c, &mut job, |e| matches!(e, JobEvent::Output { .. })).await;
+	assert_eq!(records(&b).len(), 2);
+	b.ask(ApiRequest::Shutdown).await;
+	tb.await.unwrap().unwrap();
+	assert!(records(&b).is_empty(), "{:?}", records(&b));
+	until("a to end the job", async || {
+		matches!(a.ask(ApiRequest::Jobs).await, ApiResponse::JobList { jobs } if jobs.iter().all(|j| j.state != "running"))
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// A config reload switches `jobs.admit`, each mode with its own job ceiling; the heartbeat shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_switches_admission_both_ways() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let own = async |a: &Home| nodes(a).await.remove(0).info.slots;
+	let set = async |admit| {
+		let mut c = Config::load(&a.paths).unwrap();
+		c.jobs.admit = admit;
+		c.save(&a.paths).unwrap();
+		assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	};
+	until("slots mode first", async || {
+		let s = own(&a).await;
+		!s.auto && s.max == 2
+	})
+	.await;
+	set(sc_config::Admit::Load).await;
+	until("load mode after a reload", async || own(&a).await.auto).await;
+	set(sc_config::Admit::Slots).await;
+	until("slots mode again, with its own ceiling", async || {
+		let s = own(&a).await;
+		!s.auto && s.max == 2
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
 }

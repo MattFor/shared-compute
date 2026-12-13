@@ -26,6 +26,7 @@ fn pair_with(root: &Path, a_allows: &str, b_allows: &str, tweak: impl Fn(&str, &
 		c.jobs.probe_tools.clear();
 		c.presence.source = "none".into();
 		c.hints.pressure = false;
+		c.workspace.folders = vec!["~".into()];
 		tweak(n.name, &mut c);
 		c.save(&p).unwrap();
 		let line = n.ok(&["join-line"]).stdout;
@@ -240,7 +241,9 @@ fn a_workspace_pass_is_refused_without_the_right_both_ways_and_for_other_folders
 	put(&pb, "f", "b");
 	let o = a.sc_in(&pa, &["workspace", "sync", "b"]);
 	assert!(
-		o.code != Some(0) && o.stderr.contains("b does not share workspaces with a"),
+		o.code != Some(0)
+			&& o.stderr
+				.contains("b does not share workspaces with a: on b run: shared-compute peer allow a +workspace"),
 		"{}",
 		o.stderr
 	);
@@ -458,4 +461,93 @@ fn a_mirror_carries_edits_while_both_are_online_until_it_is_removed() {
 	put(&pa, "h", "later");
 	std::thread::sleep(Duration::from_secs(3));
 	assert_eq!(text(&pb, "h"), None);
+}
+
+/// Sets node `n`'s shared folders and has its daemon re-read the config, with no restart.
+fn share(n: &Node, other: &str, key: &str, folders: &[&str]) {
+	let p = Paths::from_home(&n.home);
+	let mut c = Config::load(&p).unwrap();
+	c.workspace.folders = folders.iter().map(|f| f.to_string()).collect();
+	c.save(&p).unwrap();
+	n.ok(&["peer", "add", other, key, "--allow", "message,workspace"]);
+}
+
+#[test]
+fn only_folders_in_the_list_take_part_and_a_reload_applies_a_change() {
+	let root = scratch();
+	let (a, b) = pair_with(root.path(), "message,workspace", "message,workspace", |name, c| {
+		c.workspace.interval_s = 1;
+		// a shares nothing at first; b shares only ~/other.
+		c.workspace.folders = if name == "a" { vec![] } else { vec!["~/other".into()] };
+	});
+	let _stop = Stopping(vec![&a, &b]);
+	b.start();
+	a.start();
+	sees(&a, "b", true);
+	let key = |n: &Node| {
+		n.ok(&["join-line"])
+			.stdout
+			.split_whitespace()
+			.nth(4)
+			.unwrap()
+			.to_string()
+	};
+	let (ka, kb) = (key(&a), key(&b));
+	let (pa, pb) = (a.path("work/app"), b.path("work/app"));
+	put(&pa, "f", "a");
+	put(&pb, "f", "b");
+
+	// The starting side refuses, and says which command to run.
+	let o = a.sc_in(&pa, &["workspace", "status", "b"]);
+	assert!(
+		o.code != Some(0)
+			&& o.stderr.contains("workspace folders (none)")
+			&& o.stderr.contains("shared-compute config set workspace.folders"),
+		"{}",
+		o.stderr
+	);
+	assert!(a.ok(&["doctor"]).stdout.contains("workspaces"), "doctor shows the list");
+	assert!(a.ok(&["workspace", "ls"]).stderr.contains("shared folders: none"));
+
+	// The serving side refuses, and a shows its text as one line.
+	share(&a, "b", &kb, &["~"]);
+	let o = a.sc_in(&pa, &["workspace", "status", "b"]);
+	assert!(
+		o.stdout
+			.contains("~/work/app is not in this node's workspace folders (~/other)"),
+		"{}{}",
+		o.stdout,
+		o.stderr
+	);
+	assert_eq!(text(&pb, "f").as_deref(), Some("b"));
+	assert!(a.ok(&["workspace", "ls"]).stderr.contains("shared folders: ~"));
+
+	// A hidden folder stays refused, whatever the list says.
+	share(&b, "a", &ka, &["~"]);
+	put(&a.path(".hidden/app"), "f", "a");
+	let o = a.sc_in(&a.path(".hidden/app"), &["workspace", "status", "b"]);
+	assert!(o.code != Some(0) && o.stderr.contains("hidden folder"), "{}", o.stderr);
+
+	// A mirror runs, then stops when its folder leaves the list on either side, and runs again when it is back.
+	let o = a.sc_in(&pa, &["workspace", "mirror", "b"]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	put(&pa, "g", "one");
+	until("b to get g", || text(&pb, "g").as_deref() == Some("one"));
+	let mut kept = "one".to_string();
+	for (n, other, key, who) in [(&b, "a", &ka, "b"), (&a, "b", &kb, "a")] {
+		share(n, other, key, &["~/other"]);
+		until(&format!("the mirror to stop after {who} dropped it"), || {
+			a.ok(&["workspace", "ls"])
+				.stdout
+				.contains("workspace folders (~/other)")
+		});
+		put(&pa, "g", format!("changed after {who}"));
+		std::thread::sleep(Duration::from_secs(3));
+		assert_eq!(text(&pb, "g"), Some(kept), "nothing moves after {who} dropped it");
+		kept = format!("changed after {who}");
+		share(n, other, key, &["~"]);
+		until(&format!("the mirror to run again after {who} added it"), || {
+			text(&pb, "g").as_deref() == Some(&kept)
+		});
+	}
 }

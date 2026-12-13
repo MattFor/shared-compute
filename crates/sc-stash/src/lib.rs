@@ -259,10 +259,11 @@ impl Stash {
 		&self,
 		id: &str,
 		to: Option<String>,
+		as_sent: bool,
 		delete_remote: bool,
 		events: mpsc::Sender<StashEvent>,
 	) -> Result<Vec<String>> {
-		let r = self.get_inner(id, to, delete_remote, &events).await;
+		let r = self.get_inner(id, to, as_sent, delete_remote, &events).await;
 		if let Err(e) = &r {
 			let _ = events
 				.send(StashEvent::Failed {
@@ -288,12 +289,18 @@ impl Stash {
 	/// Record a job's kept results (`JobMsg::Kept`), stored on the executor, so `list`, `get` and `remove` know
 	/// them. Without `--to`, `get` puts the files inside `source[0]`, so the caller should set `source` to the
 	/// job's folder itself rather than take it from the executor. `rules` is what the job asked to have brought
-	/// back; `get` applies it. An id this node knows already is refused: the executor chose it.
+	/// back; `get` applies it. An id this node knows already is refused (the executor chose it), unless it is the
+	/// same kept item: a daemon that took the job up after a restart is told of it again.
 	pub fn record(&self, entry: StashEntry, rules: KeptRules) -> Result<()> {
-		let (id, mut known) = (entry.id.clone(), false);
+		let (id, mut known) = (entry.id.clone(), None);
 		self.update(|recs| {
-			known = recs.iter().any(|r| r.entry.id == entry.id);
-			if !known {
+			known = recs.iter().find(|r| r.entry.id == entry.id).map(|r| {
+				let e = &r.entry;
+				e.kept
+					&& (&e.holder, &e.source, e.size, e.files)
+						== (&entry.holder, &entry.source, entry.size, entry.files)
+			});
+			if known.is_none() {
 				recs.push(Record {
 					entry: StashEntry { kept: true, ..entry },
 					files: Vec::new(),
@@ -302,7 +309,7 @@ impl Stash {
 				});
 			}
 		})?;
-		if known {
+		if known == Some(false) {
 			bail!("item {id} is already in this node's stash records: the kept results were not recorded")
 		}
 		Ok(())
@@ -570,6 +577,7 @@ impl Stash {
 		&self,
 		id: &str,
 		to: Option<String>,
+		as_sent: bool,
 		delete_remote: bool,
 		events: &mpsc::Sender<StashEvent>,
 	) -> Result<Vec<String>> {
@@ -601,6 +609,20 @@ impl Stash {
 				true,
 			)),
 			(rules, _) => Some((rules.clone().unwrap_or_default(), false)),
+		};
+		let kept = match kept {
+			Some((_, true)) if as_sent => {
+				bail!("--as-sent takes kept results only into a folder outside the job's folder: give --to DIR")
+			}
+			// Every path matches, so hidden paths and executable bits come as sent; the path checks still apply.
+			Some((rules, false)) if as_sent => Some((
+				KeptRules {
+					outputs: vec!["**".into()],
+					..rules
+				},
+				false,
+			)),
+			k => k,
 		};
 		let tmp = TempDir(base.join(format!(".{}.stash-partial", item.short())));
 		let _ = fs::remove_dir_all(&tmp.0);
@@ -643,7 +665,7 @@ impl Stash {
 		let (dir, entry, dest) = (tmp.0.clone(), rec.entry.clone(), to.clone());
 		let (side, mut left) = tokio::task::spawn_blocking(move || {
 			let (files, left) = match kept {
-				Some((rules, own)) => vet_kept(files, &rules, &base, own)?,
+				Some((rules, own)) => vet_kept(files, &rules, &base, own, as_sent)?,
 				None => (files, Vec::new()),
 			};
 			anyhow::Ok((place_all(&dir, &files, &entry, dest.as_deref(), delete_remote)?, left))
@@ -659,9 +681,15 @@ impl Stash {
 		rec.entry.local_removed = false;
 		self.upsert(rec.clone())?;
 		if delete_remote && !left.is_empty() {
+			let then = match as_sent {
+				true => String::new(),
+				false => format!(
+					": 'stash get {} --to DIR --as-sent', with DIR outside the job's folder, takes them as sent",
+					item.short()
+				),
+			};
 			left.push(format!(
-				"the item stays on {holder}, since files were left out: 'stash get {} --to DIR' fetches them all",
-				item.short()
+				"the item stays on {holder}, since files were left out or changed{then}"
 			));
 		} else if delete_remote {
 			self.delete_remote(&holder, item).await?;
@@ -1876,18 +1904,35 @@ fn overlap(a: &Path, b: &Path) -> bool {
 /// The files of a kept job result that may land under `root`, by [`KeptRules::check`]: the job's own artefact rules
 /// when `own` (`root` is the job's folder, inside it or above it), else no hidden path and no new executable bit
 /// unless `outputs` asked for it. Returns them and a line for each one left out (at most [`LEFT_OUT_LINES`]).
-fn vet_kept(files: Vec<FileEntry>, rules: &KeptRules, root: &Path, own: bool) -> Result<(Vec<FileEntry>, Vec<String>)> {
+fn vet_kept(
+	files: Vec<FileEntry>,
+	rules: &KeptRules,
+	root: &Path,
+	own: bool,
+	as_sent: bool,
+) -> Result<(Vec<FileEntry>, Vec<String>)> {
 	let globs = rules.globs()?;
-	let (mut keep, mut left, mut more) = (Vec::new(), Vec::new(), 0);
+	let (mut keep, mut left, mut more, mut lost) = (Vec::new(), Vec::new(), 0, 0);
 	for f in files {
 		match rules.check(&globs, root, &f, own) {
-			Ok(f) => keep.push(f),
+			Ok(k) => {
+				lost += usize::from(f.mode & 0o111 & !k.mode != 0);
+				keep.push(k)
+			}
 			Err(_) if left.len() == LEFT_OUT_LINES => more += 1,
 			Err(why) => left.push(format!("left out {}: {why}", f.path.escape_debug())),
 		}
 	}
 	if more > 0 {
 		left.push(format!("left out {more} more files"));
+	}
+	if !own && lost > 0 {
+		left.push(format!(
+			"{lost} files came without the executable bits they were sent with"
+		));
+	}
+	if !own && !as_sent && !left.is_empty() {
+		left.push("--as-sent takes every file as it was sent, hidden paths and executable bits included".into());
 	}
 	Ok((keep, left))
 }
@@ -2142,7 +2187,7 @@ mod tests {
 		assert_eq!((e.files, e.local_removed), (30_000, true));
 		assert!(!many.exists());
 		let (tx, _rx) = events();
-		p.a.get(&e.id, None, true, tx).await.unwrap();
+		p.a.get(&e.id, None, false, true, tx).await.unwrap();
 		assert_eq!(fs::read_dir(&many).unwrap().count(), 30_000);
 		assert_eq!(fs::read_to_string(many.join("entry-29000.txt")).unwrap(), "x");
 		assert!(p.a.list().is_empty());
@@ -2177,7 +2222,7 @@ mod tests {
 		assert_eq!(p.b.used_mb(), 1);
 
 		let (tx, mut rx) = events();
-		p.a.get(&e.id[..6], None, true, tx).await.unwrap();
+		p.a.get(&e.id[..6], None, false, true, tx).await.unwrap();
 		assert!(drain(&mut rx).iter().any(|e| matches!(e, StashEvent::Fetched { .. })));
 		assert_eq!(fs::read_to_string(data.join(".hidden")).unwrap(), "secret-ish");
 		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "nested");
@@ -2440,7 +2485,7 @@ mod tests {
 		assert!(data.join("a/b/c.txt").exists(), "kept without remove_local");
 		fs::write(data.join("a/b/c.txt"), "changed").unwrap();
 		let (tx, mut rx) = events();
-		p.a.get(&e.id, None, false, tx).await.unwrap();
+		p.a.get(&e.id, None, false, false, tx).await.unwrap();
 		assert_eq!(fs::read_to_string(data.join("a/b/c.txt")).unwrap(), "changed");
 		assert_eq!(fs::read_to_string(data.join("a/b/c.txt.from-stash")).unwrap(), "nested");
 		assert!(
@@ -2492,7 +2537,7 @@ mod tests {
 		p.a.record(entry, KeptRules::default()).unwrap();
 		let dest = p.home_a.path().join("dest");
 		let (tx, _rx) = events();
-		p.a.get(&item.to_string()[..8], Some(s(&dest)), false, tx)
+		p.a.get(&item.to_string()[..8], Some(s(&dest)), false, false, tx)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -2584,7 +2629,7 @@ mod tests {
 		let (tx, _rx) = events();
 		let e = hold_kept(&p, sent);
 		p.a.record(e.clone(), rules.clone()).unwrap();
-		let left = p.a.get(&e.id, None, false, tx).await.unwrap();
+		let left = p.a.get(&e.id, None, false, false, tx).await.unwrap();
 		for gone in ["build.rs", ".envrc", ".git/hooks/pre-commit", "linked/evil.txt"] {
 			assert!(
 				left.iter().any(|l| l.starts_with(&format!("left out {gone}: "))),
@@ -2607,7 +2652,7 @@ mod tests {
 		// `--to` a folder inside the job's folder, or one above it, is the job's folder too.
 		for (to, rel) in [(project.join("sub"), "sub/"), (p.home_a.path().to_path_buf(), "")] {
 			let (tx, _rx) = events();
-			let left = p.a.get(&e.id, Some(s(&to)), false, tx).await.unwrap();
+			let left = p.a.get(&e.id, Some(s(&to)), false, false, tx).await.unwrap();
 			assert!(!to.join("build.rs").exists() && !to.join(".envrc").exists(), "{rel}");
 			assert!(
 				left.iter().any(|l| l.starts_with("left out build.rs: ")),
@@ -2618,16 +2663,43 @@ mod tests {
 		// Another folder takes new files, but still no hidden path and no new executable bit.
 		let inspect = p.home_a.path().join("inspect");
 		let (tx, _rx) = events();
-		let left = p.a.get(&e.id, Some(s(&inspect)), true, tx).await.unwrap();
+		let left = p.a.get(&e.id, Some(s(&inspect)), false, true, tx).await.unwrap();
 		assert_eq!(fs::read_to_string(inspect.join("build.rs")).unwrap(), "fn main() {}");
 		assert_eq!(mode(&inspect.join("ok.txt")), 0o644);
 		assert_eq!(mode(&inspect.join("out/report.bin")), 0o755);
 		assert!(!inspect.join(".envrc").exists() && !inspect.join(".git").exists());
 		assert!(
-			left.last().is_some_and(|l| l.contains("the item stays on b")),
+			left.last()
+				.is_some_and(|l| l.contains("the item stays on b") && l.contains("--as-sent")),
 			"a delete that would lose files left out: {left:?}"
 		);
+		assert!(
+			left.iter()
+				.any(|l| l.contains("2 files came without the executable bits")),
+			"{left:?}"
+		);
+		assert!(
+			left.iter().any(|l| l.starts_with("--as-sent takes every file")),
+			"{left:?}"
+		);
 		assert_eq!(p.a.list().len(), 1);
+
+		// `--as-sent` takes them as sent, but only outside the job's folder.
+		for to in [None, Some(s(&project.join("sub")))] {
+			let (tx, _rx) = events();
+			let err = p.a.get(&e.id, to.clone(), true, false, tx).await.unwrap_err();
+			assert!(err.to_string().contains("give --to DIR"), "{to:?}: {err:#}");
+		}
+		let raw = p.home_a.path().join("raw");
+		let (tx, _rx) = events();
+		let left = p.a.get(&e.id, Some(s(&raw)), true, false, tx).await.unwrap();
+		assert_eq!(fs::read_to_string(raw.join(".envrc")).unwrap(), "evil");
+		assert_eq!(mode(&raw.join("ok.txt")), 0o755);
+		assert_eq!(mode(&raw.join("tool.sh")), 0o755);
+		// The path checks still hold.
+		assert!(!raw.join(".git").exists());
+		assert_eq!(left.len(), 1, "{left:?}");
+		assert!(left[0].starts_with("left out .git/hooks/pre-commit: "), "{left:?}");
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2644,6 +2716,13 @@ mod tests {
 		);
 		assert!(format!("{:#}", again.unwrap_err()).contains("already in this node's stash records"));
 		assert_eq!(p.a.list()[0].holder, "b", "the first record stands");
+		// The same item again, as a daemon that took the job up hears of it.
+		let same = StashEntry {
+			created_ms: e.created_ms + 1,
+			..e.clone()
+		};
+		p.a.record(same, KeptRules::default()).unwrap();
+		assert_eq!(p.a.list().len(), 1);
 
 		// A record from before `get` checked kept results has no rules.
 		p.a.upsert(Record {
@@ -2657,12 +2736,12 @@ mod tests {
 		})
 		.unwrap();
 		let (tx, _rx) = events();
-		let err = p.a.get(&e.id, None, false, tx).await.unwrap_err();
+		let err = p.a.get(&e.id, None, false, false, tx).await.unwrap_err();
 		assert!(format!("{err:#}").contains("give --to DIR"), "{err:#}");
 		assert!(!p.home_a.path().join("project/result.txt").exists());
 		let (tx, _rx) = events();
 		let dest = p.home_a.path().join("elsewhere");
-		p.a.get(&e.id, Some(s(&dest)), false, tx).await.unwrap();
+		p.a.get(&e.id, Some(s(&dest)), false, false, tx).await.unwrap();
 		assert_eq!(fs::read_to_string(dest.join("result.txt")).unwrap(), "r");
 
 		// One from before `kept` existed has neither the flag nor a file list: the same holds for it.
@@ -2677,7 +2756,7 @@ mod tests {
 		})
 		.unwrap();
 		let (tx, _rx) = events();
-		let err = p.a.get(&e.id, None, false, tx).await.unwrap_err();
+		let err = p.a.get(&e.id, None, false, false, tx).await.unwrap_err();
 		assert!(format!("{err:#}").contains("give --to DIR"), "{err:#}");
 		assert!(!p.home_a.path().join("project/result.txt").exists());
 
@@ -2693,7 +2772,7 @@ mod tests {
 		.unwrap();
 		let (tx, _rx) = events();
 		let dest = p.home_a.path().join("big");
-		let err = p.a.get(&big.id, Some(s(&dest)), false, tx).await.unwrap_err();
+		let err = p.a.get(&big.id, Some(s(&dest)), false, false, tx).await.unwrap_err();
 		assert!(format!("{err:#}").contains("more than the 1 and 2 it kept"), "{err:#}");
 		assert!(!dest.join("a.txt").exists() && !dest.join("b.txt").exists());
 	}
@@ -2735,7 +2814,9 @@ mod tests {
 		a.record(entry, KeptRules::default()).unwrap();
 		let dest = home.path().join("dest");
 		let (etx, _erx) = events();
-		a.get(&item.to_string(), Some(s(&dest)), true, etx).await.unwrap();
+		a.get(&item.to_string(), Some(s(&dest)), false, true, etx)
+			.await
+			.unwrap();
 		assert_eq!(fs::read_to_string(dest.join("r.txt")).unwrap(), "local job");
 		assert!(!dir.exists() && a.list().is_empty());
 	}
@@ -3122,7 +3203,7 @@ mod tests {
 		let s = Stash::new(cfg("a", 0, 0), Paths::from_home(home.path()), mpsc::channel(1).0);
 		let (tx, _rx) = events();
 		send(s.put(vec![], None, false, vec![], tx.clone()));
-		send(s.get("x", None, false, tx));
+		send(s.get("x", None, false, false, tx));
 		send(s.remove("x"));
 		send(s.drop_files("b", vec![], MsgId::random(), events().0));
 	}

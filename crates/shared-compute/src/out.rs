@@ -84,6 +84,21 @@ pub fn mb(v: u64) -> String {
 	}
 }
 
+/// Bytes for people: `812B`, `4.2K`, `1.3M`, `2.1G`.
+pub fn bytes(v: u64) -> String {
+	let (mut x, mut unit) = (v as f64, None);
+	for u in ["K", "M", "G", "T"] {
+		if x < 1024.0 {
+			break;
+		}
+		(x, unit) = (x / 1024.0, Some(u));
+	}
+	match unit {
+		None => format!("{v}B"),
+		Some(u) => format!("{x:.1}{u}"),
+	}
+}
+
 /// A progress or status line on stderr, dimmed when stderr is a terminal.
 pub fn note(msg: &str) {
 	if std::io::stderr().is_terminal() {
@@ -136,6 +151,10 @@ mod tests {
 			("5s".into(), "2m".into(), "2h".into(), "2d".into())
 		);
 		assert_eq!((mb(512), mb(2048)), ("512M".into(), "2.0G".into()));
+		assert_eq!(
+			(bytes(812), bytes(4300), bytes(3 << 20), bytes(5 << 30)),
+			("812B".into(), "4.2K".into(), "3.0M".into(), "5.0G".into())
+		);
 		assert_eq!(target(&ChatTarget::default()), "all");
 		let t = ChatTarget {
 			node: Some("b".into()),

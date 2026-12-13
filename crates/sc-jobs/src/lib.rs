@@ -19,6 +19,7 @@ mod hostile;
 pub mod manifest;
 mod origin;
 mod place;
+mod resume;
 mod run;
 mod sandbox;
 #[cfg(test)]
@@ -52,7 +53,18 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Done => "Done",
 		JobMsg::Cancel => "Cancel",
 		JobMsg::Error { .. } => "Error",
+		JobMsg::Got { .. } => "Got",
+		JobMsg::Resume { .. } => "Resume",
 	}
+}
+
+/// What an executor answers a `Resume` for a job it does not hold for the asking node: the same whether the job is
+/// another node's, ended, or never ran here, so the answer says nothing about other nodes' jobs.
+pub fn not_held(job: sc_proto::JobId) -> String {
+	format!(
+		"job {} is not held for you here: it ended, or never ran here; run it again",
+		job.short()
+	)
 }
 
 /// Outgoing job frames: `(destination node, frame)`.

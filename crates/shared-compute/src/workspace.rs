@@ -72,7 +72,7 @@ pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i
 			}
 			return Ok(0);
 		}
-		WorkspaceCmd::Ls => return ls(&mut c, json).await,
+		WorkspaceCmd::Ls => return ls(paths, &mut c, json).await,
 	};
 	let reports = match c.request(&req).await? {
 		ApiResponse::Workspace { reports } => reports,
@@ -94,7 +94,9 @@ pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i
 	if json {
 		out::json(&reports)?;
 	} else if reports.is_empty() {
-		eprintln!("no online node shares workspaces with this one (peer add NODE ... --allow ...,workspace, on both)");
+		eprintln!(
+			"no online node shares workspaces with this one: on each, run shared-compute peer allow OTHER +workspace"
+		);
 	}
 	for r in &reports {
 		if !json {
@@ -106,7 +108,7 @@ pub async fn workspace(paths: &Paths, cmd: WorkspaceCmd, json: bool) -> Result<i
 	))
 }
 
-async fn ls(c: &mut sc_client::Client, json: bool) -> Result<i32> {
+async fn ls(paths: &Paths, c: &mut sc_client::Client, json: bool) -> Result<i32> {
 	let mirrors = match c.request(&ApiRequest::Mirrors).await? {
 		ApiResponse::Mirrors { mirrors } => mirrors,
 		other => return Err(unexpected(other)),
@@ -114,6 +116,14 @@ async fn ls(c: &mut sc_client::Client, json: bool) -> Result<i32> {
 	if json {
 		out::json(&mirrors)?;
 		return Ok(0);
+	}
+	let folders = sc_config::Config::load(paths)
+		.map(|c| c.workspace.folders)
+		.unwrap_or_default();
+	if folders.is_empty() {
+		eprintln!("shared folders: none (shared-compute config set workspace.folders '[\"~/projects\"]')");
+	} else {
+		eprintln!("shared folders: {}", folders.join(", "));
 	}
 	if mirrors.is_empty() {
 		eprintln!("no mirrors (workspace mirror NODE, in a project folder)");

@@ -149,6 +149,7 @@ fn output(stream: Stream, s: &str) -> ApiResponse {
 	ApiResponse::Job(JobEvent::Output {
 		stream,
 		data_b64: base64::engine::general_purpose::STANDARD.encode(s),
+		seq: 0,
 	})
 }
 
@@ -515,6 +516,131 @@ fn run_streams_output_and_exits_with_the_job_code() {
 	assert_eq!(runs.len(), 7, "refused commands send nothing");
 }
 
+/// `run` against a daemon that streams job 5's first two lines, then goes away. With `record` it left the job's
+/// record, as a restart or a crash does; with `back` a new daemon answers `Attach`: line two again, line three and
+/// exit code 3. Returns the client's output and every request the daemons got.
+fn daemon_goes(config: &str, record: bool, back: bool) -> (Output, Vec<ApiRequest>) {
+	let home = home(config);
+	let job = sc_proto::JobId([5; 16]);
+	if record {
+		std::fs::create_dir_all(home.path().join("state/running")).unwrap();
+		std::fs::write(home.path().join(format!("state/running/{job}.cbor")), b"").unwrap();
+	}
+	let sock = home.path().join("state/daemon.sock");
+	let seen = Arc::new(Mutex::new(Vec::new()));
+	let log = seen.clone();
+	let (ready, bound) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		rt.block_on(async move {
+			let line = |seq: u32, s: &str| {
+				ApiResponse::Job(JobEvent::Output {
+					stream: Stream::Stdout,
+					data_b64: base64::engine::general_purpose::STANDARD.encode(s),
+					seq,
+				})
+			};
+			let mut l = sc_transport::local::Listener::bind(&sock).unwrap();
+			ready.send(()).unwrap();
+			while let Ok(s) = l.accept().await {
+				let (r, mut w) = sc_transport::local::split(s);
+				let mut lines = BufReader::new(r).lines();
+				let mut gone = false;
+				while let Ok(Some(text)) = lines.next_line().await {
+					let req: ApiRequest = serde_json::from_str(&text).unwrap();
+					let answers = match &req {
+						ApiRequest::Nodes => vec![ApiResponse::Nodes { nodes: vec![] }],
+						ApiRequest::Run(_) => {
+							gone = true;
+							let placed = JobEvent::Placed {
+								job,
+								node: "beta".into(),
+								score: 1.0,
+								runner: None,
+							};
+							vec![ApiResponse::Job(placed), line(1, "one\n"), line(2, "two\n")]
+						}
+						ApiRequest::Attach { job: j } if *j == job => vec![
+							ApiResponse::Note {
+								message: "job taken up again".into(),
+							},
+							line(2, "two\n"),
+							line(3, "three\n"),
+							ApiResponse::Job(JobEvent::Exited {
+								code: Some(3),
+								signal: None,
+								ms: 5,
+							}),
+							ApiResponse::End,
+						],
+						_ => vec![ApiResponse::Error {
+							message: "unexpected".into(),
+						}],
+					};
+					log.lock().unwrap().push(req);
+					for a in answers {
+						let mut out = serde_json::to_vec(&a).unwrap();
+						out.push(b'\n');
+						w.write_all(&out).await.unwrap();
+					}
+					if gone {
+						break;
+					}
+				}
+				if gone && !back {
+					drop(l);
+					let _ = std::fs::remove_file(&sock);
+					return;
+				}
+			}
+		});
+	});
+	bound.recv().unwrap();
+	let proj = home.path().join("proj");
+	std::fs::create_dir(&proj).unwrap();
+	let o = sc_in(home.path(), &proj, &["run", "--", "echo", "hi"], "", &[]);
+	let seen = seen.lock().unwrap().clone();
+	(o, seen)
+}
+
+#[test]
+fn run_goes_on_through_a_daemon_restart_and_waits_a_bounded_time() {
+	let attached = |seen: &[ApiRequest]| seen.iter().any(|r| matches!(r, ApiRequest::Attach { .. }));
+	let (o, seen) = daemon_goes("", true, true);
+	let err = text(&o.stderr);
+	assert_eq!(text(&o.stdout), "one\ntwo\nthree\n", "line two shows once: {err}");
+	assert_eq!(o.status.code(), Some(3), "{err}");
+	assert!(
+		err.contains("waiting up to 60 s") && err.contains("taken up again"),
+		"{err}"
+	);
+	assert!(attached(&seen), "{seen:?}");
+
+	// No record (a stop, a job run here, an executor without job_resume): the job ends as before, at once.
+	let (o, seen) = daemon_goes("", false, true);
+	let err = text(&o.stderr);
+	assert_eq!(text(&o.stdout), "one\ntwo\n");
+	assert_eq!(o.status.code(), Some(125), "{err}");
+	assert!(
+		err.contains("closed the connection") && !err.contains("waiting"),
+		"{err}"
+	);
+	assert!(!attached(&seen), "{seen:?}");
+
+	let started = std::time::Instant::now();
+	let (o, _) = daemon_goes("[jobs]\norphan_grace_s = 1\n", true, false);
+	let err = text(&o.stderr);
+	assert_eq!(o.status.code(), Some(125), "{err}");
+	assert!(
+		err.contains("waiting up to 1 s") && err.contains("did not come back within 1 s"),
+		"{err}"
+	);
+	assert!(started.elapsed() < std::time::Duration::from_secs(20), "bounded");
+}
+
 /// An agent job (`agent`, MCP `run_agent`) brings nothing back, and its folder is a fresh private one under the
 /// cache, gone once the job ended: never the home folder (`home`).
 fn agent_job_asks_for_nothing(r: &RunReq, home: &Path) {
@@ -631,6 +757,112 @@ fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
 			"{prompt}: {req:?}"
 		);
 		assert!(!serde_json::to_string(req).unwrap().contains("fix the build"));
+	}
+}
+
+/// `fetch` without `--on` leaves this machine out while another can take the download, and says so when none can.
+#[test]
+fn fetch_runs_here_only_when_no_other_machine_can() {
+	let cand = |node: &str, eligible| sc_proto::api::Candidate {
+		node: node.into(),
+		eligible,
+		..Default::default()
+	};
+	for (others, elsewhere) in [(true, true), (false, false)] {
+		let f = fake("", move |req| match req {
+			ApiRequest::Run(r) if r.dry_run => vec![ApiResponse::Placement {
+				candidates: vec![cand("alpha", false), cand("beta", others)],
+			}],
+			_ => vec![ApiResponse::Error {
+				message: "stop here".into(),
+			}],
+		});
+		let o = sc(f.path(), &["fetch", "https://example.com/big.iso"], "", &[]);
+		let runs: Vec<_> = f
+			.seen()
+			.into_iter()
+			.filter_map(|r| if let ApiRequest::Run(r) = r { Some(r) } else { None })
+			.collect();
+		assert_eq!(runs.len(), 2, "{}", text(&o.stderr));
+		assert!(runs[0].dry_run && runs[0].elsewhere && !runs[1].dry_run);
+		assert_eq!(runs[1].elsewhere, elsewhere);
+		let said = text(&o.stderr).contains("no other machine can take this download: it runs here, on alpha");
+		assert_eq!(said, !elsewhere, "{}", text(&o.stderr));
+	}
+}
+
+/// `run`, `fetch`, `push` and `pull` refuse what the MCP fence refuses unless `--hidden`, which needs a terminal.
+#[test]
+fn hidden_folders_need_hidden_and_a_terminal() {
+	let f = fake("", |_| {
+		vec![ApiResponse::Error {
+			message: "stop here".into(),
+		}]
+	});
+	let home = f.path();
+	let ssh = home.join(".ssh");
+	std::fs::create_dir_all(&ssh).unwrap();
+	std::fs::write(ssh.join("id"), "key").unwrap();
+	let key = ssh.join("id").to_string_lossy().into_owned();
+	let cases: [(&Path, Vec<&str>); 4] = [
+		(home, vec!["push", "beta", &key]),
+		(
+			home,
+			vec!["fetch", "https://example.com/x", "-o", ".bashrc", "--on", "beta"],
+		),
+		(home, vec!["pull", "beta", "/srv/x", ".ssh"]),
+		(&ssh, vec!["run", "--on", "beta", "--", "ls"]),
+	];
+	for (dir, args) in cases {
+		let o = sc_in(home, dir, &args, "", &[]);
+		assert!(
+			text(&o.stderr).contains("add --hidden"),
+			"{args:?}: {}",
+			text(&o.stderr)
+		);
+		let mut with = args.clone();
+		with.insert(1, "--hidden");
+		let o = sc_in(home, dir, &with, "y\n", &[]);
+		assert!(
+			!o.status.success() && text(&o.stderr).contains("confirm at a terminal"),
+			"{with:?}: {}",
+			text(&o.stderr)
+		);
+	}
+	assert!(f.seen().is_empty(), "nothing reached the daemon: {:?}", f.seen());
+	// A plain file in the home folder stays open.
+	std::fs::write(home.join("notes.txt"), "x").unwrap();
+	let o = sc(home, &["push", "beta", "notes.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	// A linked git work tree in a hidden folder stays open: an agent without a terminal works in one.
+	let tree = home.join(".cache/wt/app");
+	std::fs::create_dir_all(&tree).unwrap();
+	std::fs::write(tree.join(".git"), "gitdir: /x/.git/worktrees/app\n").unwrap();
+	std::fs::write(tree.join("a.txt"), "x").unwrap();
+	let o = sc_in(home, &tree, &["push", "beta", "a.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	let o = sc_in(home, &tree, &["run", "--on", "beta", "--", "ls"], "", &[]);
+	assert!(!text(&o.stderr).contains("add --hidden"), "{}", text(&o.stderr));
+}
+
+/// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
+#[test]
+fn a_hook_says_why_it_found_no_agent_process() {
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let input = json!({"session_id": "sess-r", "cwd": "/w", "prompt": "secret"});
+	let o = sc(f.path(), &["hook", "vibe", "pre_agent"], &input.to_string(), &[]);
+	assert!(o.status.success());
+	let seen = f.seen();
+	let Some(ApiRequest::Register { session, reason, .. }) =
+		seen.iter().find(|r| matches!(r, ApiRequest::Register { .. }))
+	else {
+		panic!("{seen:?}")
+	};
+	// Run under Vibe, the hook finds that process and gives no reason.
+	match (session.pid, reason) {
+		(None, Some(r)) => assert_eq!(r, "no vibe process above the hook"),
+		(Some(_), None) => {}
+		other => panic!("{other:?}"),
 	}
 }
 
@@ -2079,6 +2311,17 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
 		"{err}"
 	);
+	assert!(err.contains("finds this node on the local network"), "{err}");
+	let o = sc(f.path(), &["invite", "--no-mdns"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(
+		!err.contains("local network") && err.contains("--at HOST:PORT"),
+		"{err}"
+	);
+	assert!(matches!(
+		f.seen().last(),
+		Some(ApiRequest::Invite { no_mdns: true, .. })
+	));
 	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert_eq!(text(&o.stdout), "");
@@ -2321,11 +2564,21 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 				nodes: vec![n("alpha", None), n("b", Some("hack")), x],
 			}]
 		}
-		_ => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
-			listen: vec!["127.0.0.1:7810".into()],
-			invites: 2,
-			..Default::default()
-		})],
+		_ => {
+			let count = |bytes| sc_proto::api::LinkCount { bytes, frames: 3 };
+			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+				listen: vec!["127.0.0.1:7810".into()],
+				invites: 2,
+				links: vec![sc_proto::api::LinkStatus {
+					peer: "b".into(),
+					direction: "dialed".into(),
+					sent: [("beat".to_string(), count(2048)), ("chat".to_string(), count(1024))].into(),
+					received: [("heartbeat".to_string(), count(512))].into(),
+					..Default::default()
+				}],
+				..Default::default()
+			})]
+		}
 	});
 	let o = sc(f.path(), &["nodes"], "", &[]);
 	let out = text(&o.stdout);
@@ -2361,4 +2614,13 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 		out.lines().any(|l| l.starts_with("invites") && l.ends_with("2 open")),
 		"{out}"
 	);
+	assert!(
+		out.lines()
+			.any(|l| l.starts_with("links") && l.contains("b (dialed, -, 3.0K sent, 512B received)")),
+		"one total each way per link: {out}"
+	);
+	let o = sc(f.path(), &["--json", "status"], "", &[]);
+	let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+	assert_eq!(v["links"][0]["sent"]["beat"]["bytes"], 2048, "{v}");
+	assert_eq!(v["links"][0]["received"]["heartbeat"]["frames"], 3, "{v}");
 }

@@ -56,7 +56,7 @@ const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
 const DETACH_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
 const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 4 });
-const SOCKET_PROBE_WAIT: Duration = Duration::from_millis(500);
+const SOCKET_PROBE_WAIT: Duration = sc_client::PROBE_WAIT;
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
 /// output to the log and return at once in the parent.
@@ -86,14 +86,17 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 						paths.log().display()
 					);
 				}
-				let answers =
-					tokio::time::timeout(SOCKET_PROBE_WAIT.min(remaining), local::connect(&paths.socket())).await;
-				if answers.is_ok_and(|r| r.is_ok()) {
+				if sc_client::Client::probe(&paths, SOCKET_PROBE_WAIT.min(remaining))
+					.await
+					.is_ok()
+				{
 					eprintln!("shared-compute: the daemon is already running");
 					return Ok(());
 				}
 				let remaining = deadline.saturating_duration_since(Instant::now());
-				tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+				if !remaining.is_zero() {
+					tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+				}
 			}
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
@@ -189,11 +192,29 @@ async fn spawn_detached(paths: &Paths) -> Result<()> {
 	}
 	sc_config::os::spawn_detached_session(&mut cmd).context("starting the daemon")?;
 	let deadline = Instant::now() + DETACH_WAIT;
-	while Instant::now() < deadline {
-		if local::connect(&paths.socket()).await.is_ok() {
+	loop {
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		if sc_client::Client::probe(paths, SOCKET_PROBE_WAIT.min(remaining))
+			.await
+			.is_ok()
+		{
 			return Ok(());
 		}
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+	}
+	// It listens but has not answered yet: a slow start (a loaded machine), not a failed one.
+	if tokio::time::timeout(SOCKET_PROBE_WAIT, local::connect(&paths.socket()))
+		.await
+		.is_ok_and(|r| r.is_ok())
+	{
+		return Ok(());
 	}
 	bail!(
 		"the daemon did not answer within {} s; see {}",
@@ -243,6 +264,8 @@ async fn serve(
 	);
 	executor.set_caps(caps.clone());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
+	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
+	origin.take_up();
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -392,11 +415,12 @@ async fn serve(
 		node.origin.cancel(*j);
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {
-		while !node.executor.running().is_empty() || !node.origin.running().is_empty() {
+		while !node.executor.running().is_empty() || node.origin.stopping() > 0 {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})
 	.await;
+	node.origin.forget();
 	mesh.shutdown().await;
 	if let Some(Some(d)) = node.mdns.get() {
 		let _ = d.shutdown();
@@ -437,19 +461,23 @@ async fn accept_links(mesh: Mesh, mut l: local::Listener) {
 	}
 }
 
-/// Control frames whose loss would leave a job hanging go with origin custody; data does not.
+/// Control frames whose loss would leave a job hanging go with origin custody; data does not, nor a refusal of a
+/// `Resume` (an `Error` with `seq` 0), which any node may provoke.
 fn job_custody(f: &JobFrame) -> bool {
-	matches!(
-		f.msg,
-		JobMsg::Submit(_)
-			| JobMsg::ManifestPart { .. }
-			| JobMsg::Exited { .. }
-			| JobMsg::Done
-			| JobMsg::Error { .. }
-			| JobMsg::Cancel
-			| JobMsg::Kept { .. }
-			| JobMsg::Rejected { .. }
-	)
+	match f.msg {
+		JobMsg::Error { .. } => f.seq != 0,
+		_ => matches!(
+			f.msg,
+			JobMsg::Submit(_)
+				| JobMsg::ManifestPart { .. }
+				| JobMsg::Exited { .. }
+				| JobMsg::Done
+				| JobMsg::Cancel
+				| JobMsg::Kept { .. }
+				| JobMsg::Rejected { .. }
+				| JobMsg::Resume { .. }
+		),
+	}
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.

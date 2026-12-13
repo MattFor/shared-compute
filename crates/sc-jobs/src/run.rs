@@ -34,7 +34,7 @@ pub(crate) enum Kill {
 pub(crate) const FRAME_BYTES: usize = 64 << 20;
 
 /// What a frame holds here, about: its payload plus a fixed cost, so that many small frames count too.
-fn weight(m: &JobMsg) -> usize {
+pub(crate) fn weight(m: &JobMsg) -> usize {
 	let entries = |f: &[sc_proto::FileEntry]| -> usize {
 		f.iter()
 			.map(|e| 128 + e.path.len() + e.hash.len() + e.link.as_ref().map_or(0, String::len))
@@ -52,13 +52,13 @@ fn weight(m: &JobMsg) -> usize {
 
 /// The sending half of a job's frame queue: [`FrameQ::push`] refuses a frame past [`FRAME_BYTES`].
 pub(crate) struct FrameQ {
-	tx: mpsc::UnboundedSender<(usize, JobMsg)>,
+	tx: mpsc::UnboundedSender<(usize, u32, JobMsg)>,
 	held: Arc<AtomicUsize>,
 }
 
 /// The receiving half of a job's frame queue.
 pub(crate) struct FrameRx {
-	rx: mpsc::UnboundedReceiver<(usize, JobMsg)>,
+	rx: mpsc::UnboundedReceiver<(usize, u32, JobMsg)>,
 	held: Arc<AtomicUsize>,
 }
 
@@ -70,14 +70,14 @@ pub(crate) fn frame_queue() -> (FrameQ, FrameRx) {
 }
 
 impl FrameQ {
-	/// Queue `m`; `false`, with nothing queued, when it would pass [`FRAME_BYTES`].
-	pub(crate) fn push(&self, m: JobMsg) -> bool {
+	/// Queue `m`, the far side's frame `seq`; `false`, with nothing queued, when it would pass [`FRAME_BYTES`].
+	pub(crate) fn push(&self, seq: u32, m: JobMsg) -> bool {
 		let w = weight(&m);
 		if self.held.fetch_add(w, Ordering::Relaxed) + w > FRAME_BYTES {
 			self.held.fetch_sub(w, Ordering::Relaxed);
 			return false;
 		}
-		if self.tx.send((w, m)).is_err() {
+		if self.tx.send((w, seq, m)).is_err() {
 			self.held.fetch_sub(w, Ordering::Relaxed);
 		}
 		true
@@ -93,14 +93,19 @@ impl FrameQ {
 impl FrameRx {
 	/// The next frame, `None` once every sender is gone.
 	pub(crate) async fn recv(&mut self) -> Option<JobMsg> {
-		let (w, m) = self.rx.recv().await?;
+		self.recv_seq().await.map(|(_, m)| m)
+	}
+
+	/// The next frame with its `seq`, `None` once every sender is gone.
+	pub(crate) async fn recv_seq(&mut self) -> Option<(u32, JobMsg)> {
+		let (w, seq, m) = self.rx.recv().await?;
 		self.held.fetch_sub(w, Ordering::Relaxed);
-		Some(m)
+		Some((seq, m))
 	}
 
 	/// Drop every frame waiting now.
 	pub(crate) fn clear(&mut self) {
-		while let Ok((w, _)) = self.rx.try_recv() {
+		while let Ok((w, ..)) = self.rx.try_recv() {
 			self.held.fetch_sub(w, Ordering::Relaxed);
 		}
 	}
@@ -167,6 +172,8 @@ pub(crate) enum Sink {
 		dest: String,
 		job: JobId,
 		seq: u32,
+		/// Kept for an origin that may take the job up again; it numbers the frames then.
+		log: Option<Arc<crate::resume::Log>>,
 	},
 	Local {
 		tx: mpsc::Sender<JobEvent>,
@@ -176,17 +183,38 @@ pub(crate) enum Sink {
 
 impl Sink {
 	pub fn remote(tx: FrameTx, dest: &str, job: JobId) -> Self {
+		Self::logged(tx, dest, job, None)
+	}
+
+	/// [`Sink::remote`], every frame kept in `log` until the origin has it.
+	pub fn logged(tx: FrameTx, dest: &str, job: JobId, log: Option<Arc<crate::resume::Log>>) -> Self {
 		Sink::Remote {
 			tx,
 			dest: dest.into(),
 			job,
 			seq: 0,
+			log,
+		}
+	}
+
+	/// Its log, if it keeps one.
+	pub fn log(&self) -> Option<&Arc<crate::resume::Log>> {
+		match self {
+			Sink::Remote { log, .. } => log.as_ref(),
+			Sink::Local { .. } => None,
 		}
 	}
 
 	pub async fn send(&mut self, msg: JobMsg) {
 		match self {
-			Sink::Remote { tx, dest, job, seq } => {
+			Sink::Remote {
+				tx,
+				dest,
+				job,
+				log: Some(log),
+				..
+			} => log.send(tx, dest, *job, msg).await,
+			Sink::Remote { tx, dest, job, seq, .. } => {
 				*seq += 1;
 				let _ = tx
 					.send((
@@ -200,7 +228,7 @@ impl Sink {
 					.await;
 			}
 			Sink::Local { tx, node } => {
-				if let Some(ev) = to_event(node, msg) {
+				if let Some(ev) = to_event(node, 0, msg) {
 					let _ = tx.send(ev).await;
 				}
 			}
@@ -208,8 +236,8 @@ impl Sink {
 	}
 }
 
-/// The client's view of an executor message about the command, if it has one.
-pub(crate) fn to_event(node: &str, msg: JobMsg) -> Option<JobEvent> {
+/// The client's view of an executor message about the command (the executor's frame `seq`), if it has one.
+pub(crate) fn to_event(node: &str, seq: u32, msg: JobMsg) -> Option<JobEvent> {
 	match msg {
 		JobMsg::Started { stage, .. } => Some(JobEvent::Started {
 			node: node.into(),
@@ -218,6 +246,7 @@ pub(crate) fn to_event(node: &str, msg: JobMsg) -> Option<JobEvent> {
 		JobMsg::Output { stream, data } => Some(JobEvent::Output {
 			stream,
 			data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+			seq,
 		}),
 		JobMsg::Exited { code, signal, ms } => Some(JobEvent::Exited { code, signal, ms }),
 		_ => None,
