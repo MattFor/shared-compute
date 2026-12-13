@@ -725,9 +725,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
   (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
   the link can reach the bound too, after 64 MiB of backlog.
-- **Restarts**: a job survives a restart of the daemon that asked for it (an update, a crash and auto-start) when
-  its executor says `NodeInfo.job_resume`. The origin then sets `JobSpec.resume`, and both sides keep what a new
-  daemon needs to take the job up again:
+- **Restarts**: opt-in on both nodes with `jobs.resume = true`, off by default. With it, a job survives a restart
+  of the daemon that asked for it (an update, a crash and auto-start) when its executor says `NodeInfo.job_resume`
+  (a node says so only with the key on). The origin then sets `JobSpec.resume` (only with the key on), and both
+  sides keep what a new daemon needs to take the job up again. With the key off a node writes no record, a restart
+  cancels and names its jobs as before, and as an executor it keeps no frames and holds no job, whatever the spec
+  says, and answers `Resume` as for a job it does not hold:
   - **Record**: before the `Submit` the origin writes `<state>/running/<job>.cbor` (mode 600, by rename): the
     executor, root, cwd, workspace key, `outputs`, `return_changed`, `no_inputs`, `keep_remote`, the command as
     `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
@@ -796,6 +799,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
+  - **Known limits**:
+    - A link that drops in the middle of a replay can leave the asking side waiting until the job is cancelled: it
+      asks once for each gap.
+    - The replay budget is coarse: a peer with the `jobs` right can make the executor send far more than it
+      acknowledged. Turn the key on only between machines you own.
+    - A newer `Resume` that replaces a running replay can make a frame arrive twice or out of order.
 
 ### Sandbox
 
