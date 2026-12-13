@@ -2792,12 +2792,16 @@ impl Mesh {
 					return None;
 				}
 				tidy::node_info(&mut info);
-				// A stored copy replayed or sent on request: current only while the node's own heartbeat says so.
-				if !fresh && node.hb.as_ref().is_none_or(|h| h.seq != info.seq) {
-					node.pending = Some((info, env.clone(), s.ts_ms));
+				// A stored copy replayed or sent on request: current only while a fresh heartbeat of the node says so.
+				let vouched = node.hb_ts.saturating_add(GOSSIP_MAX_AGE_MS) >= now
+					&& node.hb.as_ref().is_some_and(|h| h.seq == info.seq);
+				if !fresh && !vouched {
+					if node.pending.as_ref().is_none_or(|p| s.ts_ms > p.2) {
+						node.pending = Some((info, env.clone(), s.ts_ms));
+					}
 					return None;
 				}
-				node.take_info(info, env.clone(), s.ts_ms, back, &key, now)
+				node.take_info(info, env.clone(), s.ts_ms, back && fresh, &key, now)
 			}
 			kind::HEARTBEAT => {
 				let hb: Heartbeat = from_cbor(&s.body).ok()?;

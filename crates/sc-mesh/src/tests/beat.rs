@@ -747,3 +747,162 @@ async fn returning_far_node_gets_a_signed_heartbeat_at_once() {
 		}
 	);
 }
+
+#[tokio::test]
+async fn a_stale_heartbeat_never_vouches_for_a_stale_node_info() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 60, 60));
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let two_days_ago = now_ms() - 2 * 24 * 3600 * 1000;
+	{
+		let mut st = a.mesh.st();
+		let mut n = Node::new(ir.public());
+		n.hb = Some(Heartbeat {
+			seq: 5,
+			links: vec!["a".into()],
+			..Default::default()
+		});
+		n.hb_ts = two_days_ago;
+		n.last_seen_ms = two_days_ago;
+		st.nodes.insert("r".into(), n);
+	}
+	let info = NodeInfo {
+		name: "r".into(),
+		key: ir.public().as_bytes().to_vec(),
+		links: vec!["a".into()],
+		seq: 5,
+		hostname: "stale-host".into(),
+		..Default::default()
+	};
+	let e = env_at(
+		&ir,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&info).unwrap(),
+		two_days_ago,
+		1,
+	);
+	r.send(&e).await;
+	until("frame processed", || {
+		a.mesh
+			.st()
+			.nodes
+			.get("r")
+			.is_some_and(|n| n.pending.is_some() || n.info.is_some())
+	})
+	.await;
+	assert!(
+		a.mesh.st().nodes["r"].info.is_none(),
+		"2-day-old heartbeat must not vouch for a 2-day-old NodeInfo"
+	);
+}
+
+#[tokio::test]
+async fn a_stale_node_info_never_rolls_back_newer_links() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 60, 2));
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let now = now_ms();
+	let ten_s_ago = now - 10_000;
+	let two_h_ago = now - 2 * 3600 * 1000;
+	{
+		// r is offline (10 s > offline_s = 2 s, so back = true), yet its heartbeat is still fresh (< 30 min).
+		let mut st = a.mesh.st();
+		let mut n = Node::new(ir.public());
+		n.hb = Some(Heartbeat {
+			seq: 5,
+			links: vec!["new-link".into()],
+			..Default::default()
+		});
+		n.hb_ts = ten_s_ago;
+		n.links = vec!["new-link".into()];
+		n.links_ts = ten_s_ago;
+		n.last_seen_ms = ten_s_ago;
+		st.nodes.insert("r".into(), n);
+	}
+	let info = NodeInfo {
+		name: "r".into(),
+		key: ir.public().as_bytes().to_vec(),
+		links: vec!["old-link".into()],
+		seq: 5,
+		hostname: "vouched".into(),
+		..Default::default()
+	};
+	let e = env_at(
+		&ir,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&info).unwrap(),
+		two_h_ago,
+		1,
+	);
+	r.send(&e).await;
+	until("vouched stale NodeInfo is taken", || {
+		node(&a, "r").is_some_and(|n| n.hostname == "vouched")
+	})
+	.await;
+	assert_eq!(
+		a.mesh.st().nodes["r"].links,
+		vec!["new-link".to_string()],
+		"stale NodeInfo must not roll links back to an older timestamp"
+	);
+}
+
+#[tokio::test]
+async fn pending_node_info_keeps_the_newer_one() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 60, 60));
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let now = now_ms();
+	let info = |seq, host: &str, ts| {
+		let i = NodeInfo {
+			name: "r".into(),
+			key: ir.public().as_bytes().to_vec(),
+			links: vec!["a".into()],
+			seq,
+			hostname: host.into(),
+			..Default::default()
+		};
+		env_at(
+			&ir,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::NODE_INFO,
+			&to_cbor(&i).unwrap(),
+			ts,
+			1,
+		)
+	};
+	r.send(&info(10, "newer", now - 2 * 3600 * 1000)).await;
+	r.send(&info(9, "older", now - 5 * 24 * 3600 * 1000)).await;
+	r.frame(&Frame::Beat(Beat {
+		ts_ms: now,
+		hb: Heartbeat {
+			seq: 10,
+			links: vec!["a".into()],
+			..Default::default()
+		},
+	}))
+	.await;
+	until("beat arrives", || {
+		a.mesh
+			.st()
+			.nodes
+			.get("r")
+			.is_some_and(|n| n.hb.as_ref().is_some_and(|h| h.seq == 10))
+	})
+	.await;
+	assert_eq!(
+		node(&a, "r").unwrap().hostname,
+		"newer",
+		"older stale NodeInfo must not overwrite newer pending NodeInfo"
+	);
+}
