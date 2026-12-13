@@ -167,9 +167,27 @@ impl CgroupKill {
 		self.bus.as_ref().is_none_or(|b| b.exists())
 	}
 
-	/// Kill every process in this node's job scopes that an earlier daemon left (never another node's); returns how
-	/// many scopes it killed.
+	/// Where a job scope's wrapper notes that `scope` started: the runtime folder, which jobs do not clean up, or
+	/// the temp folder without one.
+	pub fn started_token(&self, scope: &Path) -> PathBuf {
+		let name = scope.file_name().unwrap_or_default().to_string_lossy();
+		self.token_dir().join(format!("{name}.started"))
+	}
+
+	fn token_dir(&self) -> PathBuf {
+		let dir = self.bus.as_ref().and_then(|b| b.parent()?.parent());
+		dir.map_or_else(std::env::temp_dir, Path::to_path_buf)
+	}
+
+	/// Kill every process in this node's job scopes that an earlier daemon left (never another node's), and remove
+	/// the start tokens it left; returns how many scopes it killed. Call before any job runs.
 	pub fn kill_leftovers(&self) -> usize {
+		for e in std::fs::read_dir(self.token_dir()).into_iter().flatten().flatten() {
+			let name = e.file_name();
+			if name.to_str().and_then(|n| n.strip_suffix(".started")).is_some_and(|n| self.own_scope(n)) {
+				let _ = std::fs::remove_file(e.path());
+			}
+		}
 		let Ok(dir) = std::fs::read_dir(&self.slice) else {
 			return 0;
 		};
@@ -252,6 +270,28 @@ mod tests {
 		}
 		assert!(!cg("").own_scope("sc-job--ff.scope"), "no tag sweeps nothing");
 		assert_eq!(cg("").kill_leftovers(), 0);
+	}
+
+	/// A start removes the start tokens of this node's scopes that a crash or a cancelled job left, never another's.
+	#[test]
+	fn a_start_removes_this_nodes_leftover_start_tokens() {
+		let run = tempfile::tempdir().unwrap();
+		let cg = |tag: &str| CgroupKill {
+			systemd_run: "/x/systemd-run".into(),
+			slice: run.path().join("no-slice"),
+			env_prog: "/x/env".into(),
+			bus: Some(run.path().join("systemd/private")),
+			tag: tag.into(),
+		};
+		let (mine, other) = (cg("0123abcd4567"), cg("0123abcd4568"));
+		let scope = |c: &CgroupKill| c.scope_dir(&c.unit());
+		let (a, b) = (mine.started_token(&scope(&mine)), other.started_token(&scope(&other)));
+		assert_eq!(a.parent(), Some(run.path()));
+		for t in [&a, &b] {
+			std::fs::write(t, "").unwrap();
+		}
+		assert_eq!(mine.kill_leftovers(), 0);
+		assert!(!a.exists() && b.exists());
 	}
 
 	#[test]

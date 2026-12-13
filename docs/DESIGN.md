@@ -714,7 +714,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `systemd-run` fails for another reason than a missing bus, its error text is in the job's stderr before that
   run. Scopes live outside
   the daemon's cgroup and outlive a crash, so each start writes `cgroup.kill` of this node's leftover scopes, never
-  another node's nor its own. That also ends what a finished job left running on purpose (a runner's VM, a server).
+  another node's nor its own, and removes this node's start tokens (in the runtime folder) that a crash left. That also ends what a finished job left running on purpose (a runner's VM, a server).
   A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
   escapes above too, and still runs the group kill and the sweep. The scope goes with its last process, whatever
   holds the job after. Without delegation nothing changes; `doctor` says which way is in use. systemd-run, not file

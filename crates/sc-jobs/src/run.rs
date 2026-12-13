@@ -431,7 +431,7 @@ impl Launch<'_> {
 				sh.to_string_lossy().into_owned(),
 				"-c".into(),
 				r#"[ -f "$0" ] && echo >>"$0" && exec "$@""#.into(),
-				started_token(cg, &cg.scope_dir(&unit)).to_string_lossy().into_owned(),
+				cg.started_token(&cg.scope_dir(&unit)).to_string_lossy().into_owned(),
 			]);
 			if self.sandbox.is_none() {
 				// systemd-run needs the daemon's D-Bus variables; `env` strips them (or restores the job's) after exec.
@@ -782,13 +782,13 @@ impl Stage<'_> {
 	}
 }
 
-/// Where a job scope's wrapper notes that the scope started: the runtime folder, which jobs do not clean up, or
-/// the temp folder without one.
-fn started_token(cg: &os::CgroupKill, scope: &Path) -> PathBuf {
-	let name = scope.file_name().unwrap_or_default().to_string_lossy();
-	let dir = cg.bus.as_ref().and_then(|b| b.parent()?.parent());
-	dir.map_or_else(std::env::temp_dir, Path::to_path_buf)
-		.join(format!("{name}.started"))
+/// A start token, removed however its command's run ends: a cancelled job task too.
+struct Token(PathBuf);
+
+impl Drop for Token {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+	}
 }
 
 /// Set once a job ran without its scope, so the log says so once.
@@ -807,7 +807,7 @@ async fn run_scoped<'c>(
 	let alive = cg.filter(|c| c.alive());
 	let (cmd, scope) = build(alive);
 	if let (Some(scope), Some(c)) = (scope, alive) {
-		let token = started_token(c, &scope);
+		let token = c.started_token(&scope);
 		// The daemon's own handle sees the wrapper's write even when the job deletes the path.
 		let file = std::fs::OpenOptions::new()
 			.read(true)
@@ -815,9 +815,9 @@ async fn run_scoped<'c>(
 			.create_new(true)
 			.open(&token);
 		if let Ok(file) = file {
+			let _token = Token(token);
 			let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
 			let started = file.metadata().ok().is_none_or(|m| m.len() > 0);
-			let _ = std::fs::remove_file(&token);
 			if started || matches!(r, Err(Stop::Kill(_))) {
 				return r;
 			}
