@@ -116,8 +116,10 @@ no presence, no interface name, only its own links), as a signed heartbeat to th
 
 A node heard only through relays stays online up to 10 minutes longer than a direct neighbour (it heartbeats every
 5 minutes). A relay that drops its link to it removes the route, and with it the longer window. A relay that keeps
-listing a dead link keeps a dead node looking reachable for at most those 10 minutes, and traffic to it waits in
-custody as for any lost path.
+listing a dead link keeps a dead node online and reachable for at most `offline_s` plus those 10 minutes, and traffic
+to it waits in custody as for any lost path. Seen gossip ids are rejected in memory, and a gossip's sign-of-life time
+is bounded by its own timestamp plus 5 minutes (clock skew), so a relay cannot replay an old heartbeat to revive a
+dead node and one that withholds its last heartbeat adds at most 5 minutes.
 
 ## Encryption
 
@@ -491,7 +493,8 @@ drops an envelope whose `ttl` is over 16 (origins send 8).
 ## Replay window
 
 - An envelope older than 7 days, or more than 5 minutes in the future, is dropped.
-- A `Heartbeat` or beat older than 30 minutes is dropped. A `NodeInfo` older than 30 minutes is taken only when the
+- A `Heartbeat` or beat older than 30 minutes, or too old to count as online after 5 minutes of clock skew, is
+  dropped, and seen gossip ids are rejected in memory. A `NodeInfo` older than 30 minutes is taken only when the
   node's own fresh heartbeat or beat names its `seq`, so a stored copy can still reach a new neighbour, but a replayed
   old one cannot bring back what the node no longer says. Only gossip under 30 minutes old counts as a sign of life.
 - Every envelope id seen is kept on disk for 8 days, longer than that window, so nothing can be replayed after a

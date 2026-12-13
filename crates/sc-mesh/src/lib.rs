@@ -57,6 +57,8 @@ const BEATS_PER_S: f64 = 2.0;
 const BEAT_BURST: f64 = 4.0;
 /// Most `NodeInfo` bytes one link's peer gets per minute in answer to its requests.
 const WANT_BYTES: usize = 256 << 10;
+/// Most gossip envelope ids remembered in memory per node to stop replays of seen gossip when a node returns.
+const MAX_SEEN_GOSSIP: usize = 256;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 /// The longest wait before a redial. A peer that restarts a few times in a row is back within this time.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -281,6 +283,8 @@ struct Node {
 	last_seen_ms: u64,
 	/// Prekeys from `info` whose signatures verified.
 	prekeys: Vec<PreKey>,
+	/// Ids of gossip envelopes already taken from this node (in memory): stops replays after it goes offline.
+	seen_gossip: VecDeque<MsgId>,
 }
 
 impl Node {
@@ -299,7 +303,15 @@ impl Node {
 			links_ts: 0,
 			last_seen_ms: 0,
 			prekeys: Vec::new(),
+			seen_gossip: VecDeque::new(),
 		}
+	}
+
+	fn note_gossip(&mut self, id: MsgId) {
+		if self.seen_gossip.len() >= MAX_SEEN_GOSSIP {
+			self.seen_gossip.pop_front();
+		}
+		self.seen_gossip.push_back(id);
 	}
 
 	/// Keep `info` (signed at `ts` by `key`'s holder); returns whether its introductions changed.
@@ -703,11 +715,16 @@ impl State {
 		self.heard(n, now, self.link_to(name).is_none() && self.routes.contains_key(name))
 	}
 
-	/// [`State::online`] for a node that is routed but not linked (`far`), or not.
-	fn heard(&self, n: &Node, now: u64, far: bool) -> bool {
-		let age = now.saturating_sub(n.last_seen_ms);
+	/// Whether a sign-of-life time `seen_ms` counts as online at `now` (with the longer window when `far`).
+	fn heard_at(&self, seen_ms: u64, now: u64, far: bool) -> bool {
+		let age = now.saturating_sub(seen_ms);
 		let far_ms = 2 * FAR_BEAT.as_millis() as u64;
 		age < self.offline_ms() || (far && age < self.offline_ms() + far_ms)
+	}
+
+	/// [`State::online`] for a node that is routed but not linked (`far`), or not.
+	fn heard(&self, n: &Node, now: u64, far: bool) -> bool {
+		self.heard_at(n.last_seen_ms, now, far)
 	}
 
 	/// Nodes of `scope` this node has a route to but no link: they hear it only through relays.
@@ -822,6 +839,7 @@ impl State {
 						|| self.key_of(y).is_none()
 						|| self.scope_of(y) != self.scope_of(x)
 						|| !self.lists(y, x)
+						|| !self.nodes.get(y).is_some_and(|n| self.heard(n, now, true))
 					{
 						continue;
 					}
@@ -2781,13 +2799,19 @@ impl Mesh {
 		}
 		// A node that was gone may come back with a clock behind its last words.
 		let back = st.nodes.get(&s.from).is_none_or(|n| !st.online(&s.from, n, now));
-		// Only fresh gossip is a sign of life, and only fresh gossip rolls a returning node back.
+		// Only fresh gossip is a sign of life, bounded by its own timestamp plus clock skew so a delayed copy
+		// cannot extend a dead node's online window past the skew allowance.
 		let fresh = s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now;
+		let seen = now.min(s.ts_ms.saturating_add(MAX_SKEW_MS));
+		let live = fresh && st.heard_at(seen, now, st.link_to(&s.from).is_none());
 		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node::new(key.clone()));
+		let replay = node.seen_gossip.contains(&s.id);
 		let peers_changed = match s.kind {
 			kind::NODE_INFO => {
 				let mut info: NodeInfo = from_cbor(&s.body).ok()?;
-				let newer = s.ts_ms > node.info_ts || (back && fresh);
+				// An already-seen NodeInfo never abuses `back` to revive a dead node, though a lost copy can return.
+				let rollback = back && live && !replay;
+				let newer = s.ts_ms > node.info_ts || rollback;
 				if info.name != s.from || info.key[..] != *key.as_bytes() || !newer {
 					return None;
 				}
@@ -2801,11 +2825,11 @@ impl Mesh {
 					}
 					return None;
 				}
-				node.take_info(info, env.clone(), s.ts_ms, back && fresh, &key, now)
+				node.take_info(info, env.clone(), s.ts_ms, rollback, &key, now)
 			}
 			kind::HEARTBEAT => {
 				let hb: Heartbeat = from_cbor(&s.body).ok()?;
-				if s.ts_ms <= node.signed_hb_ts && !back {
+				if replay || !live || (s.ts_ms <= node.signed_hb_ts && !back) {
 					return None;
 				}
 				(node.signed_hb_ts, node.hb_env) = (s.ts_ms, Some(env.clone()));
@@ -2813,8 +2837,11 @@ impl Mesh {
 			}
 			_ => return None,
 		};
-		if fresh {
-			node.last_seen_ms = now;
+		if !replay {
+			node.note_gossip(s.id);
+			if fresh {
+				node.last_seen_ms = node.last_seen_ms.max(seen);
+			}
 		}
 		Some(self.took(&mut st, link, &s.from, peers_changed, now))
 	}
@@ -2856,12 +2883,14 @@ impl Mesh {
 			return Vec::new();
 		}
 		let back = st.nodes.get(&peer).is_none_or(|n| !st.online(&peer, n, now));
+		let seen = now.min(b.ts_ms.saturating_add(MAX_SKEW_MS));
+		let live = st.heard_at(seen, now, false);
 		let node = st.nodes.entry(peer.clone()).or_insert_with(|| Node::new(key.clone()));
-		if b.ts_ms <= node.hb_ts && !back {
+		if !live || (b.ts_ms <= node.hb_ts && !back) {
 			return Vec::new();
 		}
 		let peers_changed = node.take_hb(b.hb, b.ts_ms, back, &key, now);
-		node.last_seen_ms = now;
+		node.last_seen_ms = node.last_seen_ms.max(seen);
 		self.took(&mut st, link, &peer, peers_changed, now)
 	}
 

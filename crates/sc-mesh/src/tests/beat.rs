@@ -906,3 +906,137 @@ async fn pending_node_info_keeps_the_newer_one() {
 		"older stale NodeInfo must not overwrite newer pending NodeInfo"
 	);
 }
+
+#[tokio::test]
+async fn a_replayed_or_withheld_heartbeat_cannot_keep_a_dead_far_node_online() {
+	let (ia, ir, id) = (ident("a"), ident("r"), ident("d"));
+	let a = start(
+		&ia,
+		quick(
+			&ia,
+			vec![peer(&ir, &[Permission::Message]), peer(&id, &[Permission::Message])],
+			60,
+			2,
+		),
+	);
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let now = now_ms();
+	let r_beat = |ts, links: &[&str]| {
+		Frame::Beat(Beat {
+			ts_ms: ts,
+			hb: Heartbeat {
+				seq: 1,
+				links: links.iter().map(|s| (*s).into()).collect(),
+				..Default::default()
+			},
+		})
+	};
+	r.frame(&r_beat(now, &["a", "d"])).await;
+	let d_info = NodeInfo {
+		name: "d".into(),
+		key: id.public().as_bytes().to_vec(),
+		links: vec!["r".into()],
+		seq: 1,
+		..Default::default()
+	};
+	r.send(&env_at(
+		&id,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&d_info).unwrap(),
+		now,
+		4,
+	))
+	.await;
+	let hb0 = env_at(
+		&id,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&Heartbeat {
+			seq: 1,
+			links: vec!["r".into()],
+			..Default::default()
+		})
+		.unwrap(),
+		now,
+		4,
+	);
+	r.send(&hb0).await;
+	until("a sees d online via r", || {
+		online(&a, "d") && a.mesh.st().routes.contains_key("d")
+	})
+	.await;
+
+	// Case 1: r keeps listing d, while d ages past offline_s + 10 min: d must drop out of routes too.
+	{
+		let mut st = a.mesh.st();
+		st.nodes.get_mut("d").unwrap().last_seen_ms = now - 15 * 60 * 1000;
+		st.recompute("a");
+	}
+	assert!(!online(&a, "d"), "d past far window must be offline");
+	assert!(
+		!a.mesh.st().routes.contains_key("d"),
+		"relay keeping a dead link must not keep d routed past far window"
+	);
+
+	let r_hb = |ts, links: &[&str]| {
+		env_at(
+			&ir,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::HEARTBEAT,
+			&to_cbor(&Heartbeat {
+				seq: 1,
+				links: links.iter().map(|s| (*s).into()).collect(),
+				..Default::default()
+			})
+			.unwrap(),
+			ts,
+			1,
+		)
+	};
+	// Case 2: r drops d (back = true), then re-lists d and replays d's already-seen hb0.
+	r.frame(&r_beat(now + 1, &["a"])).await;
+	r.frame(&r_beat(now + 2, &["a", "d"])).await;
+	r.send(&hb0).await;
+	// Send a signed heartbeat on the same link so we know hb0 has been processed in order.
+	r.send(&r_hb(now + 3, &["a", "d"])).await;
+	until("r's trailing heartbeat processed", || {
+		a.mesh.st().nodes.get("r").is_some_and(|n| n.signed_hb_ts >= now + 3)
+	})
+	.await;
+	assert!(
+		!online(&a, "d") && !a.mesh.st().routes.contains_key("d"),
+		"replaying an already-seen heartbeat must not bring dead far node d back online"
+	);
+
+	// Case 3: r withholds a never-before-seen heartbeat of d for 25 minutes (< 30 min GOSSIP_MAX_AGE_MS).
+	let withheld = env_at(
+		&id,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&Heartbeat {
+			seq: 1,
+			links: vec!["r".into()],
+			..Default::default()
+		})
+		.unwrap(),
+		now - 25 * 60 * 1000,
+		4,
+	);
+	r.send(&withheld).await;
+	r.send(&r_hb(now + 4, &["a", "d"])).await;
+	until("r's second trailing heartbeat processed", || {
+		a.mesh.st().nodes.get("r").is_some_and(|n| n.signed_hb_ts >= now + 4)
+	})
+	.await;
+	assert!(
+		!online(&a, "d") && !a.mesh.st().routes.contains_key("d"),
+		"a 25-minute-old withheld heartbeat must not bring dead far node d back online"
+	);
+}
