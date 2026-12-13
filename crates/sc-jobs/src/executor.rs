@@ -329,8 +329,9 @@ impl Executor {
 				}
 				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
-				// Off here: no job is held, whatever the origin asked.
-				let log = (spec.resume && self.s.cfg.jobs.resume).then(|| Arc::new(Log::new(kill.clone())));
+				// Off here, or a group's job: no job is held, whatever the origin asked.
+				let log = (spec.resume && self.s.cfg.jobs.resume && group.is_none())
+					.then(|| Arc::new(Log::new(kill.clone())));
 				let summary = JobSummary {
 					job: job.to_string(),
 					origin: origin.into(),
@@ -377,19 +378,7 @@ impl Executor {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
 					}
 					if log.resume(after) {
-						let (l, tx, origin, kill) =
-							(log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
-						let reach = self.s.reachable.clone();
-						log.spawn(async move {
-							while let Some(after) = l.next_resume() {
-								if let Err(why) = l.replay(&tx, &origin, job, after, &*reach).await {
-									tracing::info!("job {job:?} from {origin} not taken up: {why}");
-									refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
-									set_kill(&kill, Kill::Cancel);
-									return;
-								}
-							}
-						});
+						serve(&self.s, log, job, origin, &e.kill);
 					}
 				}
 				(_, JobMsg::Resume { .. }) => {
@@ -406,6 +395,19 @@ impl Executor {
 				}
 				(None, _) => tracing::debug!("dropping a frame for unknown job {job:?} from {origin}"),
 			},
+		}
+	}
+
+	/// `node` is reachable again: each replay to it that stopped while the link was down goes on from where it
+	/// stopped (DESIGN.md, Jobs, Restarts). A held job sends nothing else that would show the gap.
+	pub fn node_up(&self, node: &str) {
+		let st = lock(&self.s.st);
+		for (job, e) in st.jobs.iter().filter(|(_, e)| e.origin == node) {
+			if let Some(log) = &e.log
+				&& log.wake()
+			{
+				serve(&self.s, log, *job, node, &e.kill);
+			}
 		}
 	}
 
@@ -887,6 +889,24 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 		));
 	}
 	None
+}
+
+/// Start the task that serves `log`'s `Resume`s for `job`; a replay that cannot go on ends the job.
+fn serve(s: &Shared, log: &Arc<Log>, job: JobId, origin: &str, kill: &KillTx) {
+	let (l, tx, origin, kill, reach) = (
+		log.clone(),
+		s.tx.clone(),
+		origin.to_string(),
+		kill.clone(),
+		s.reachable.clone(),
+	);
+	log.spawn(async move {
+		if let Err(why) = l.serve(&tx, &origin, job, &*reach).await {
+			tracing::info!("job {job:?} from {origin} not taken up: {why}");
+			refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
+			set_kill(&kill, Kill::Cancel);
+		}
+	});
 }
 
 /// An `Error` outside the job's numbered frames (`seq` 0), sent without custody: a refusal of a `Resume`.

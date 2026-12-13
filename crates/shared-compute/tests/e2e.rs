@@ -3067,8 +3067,8 @@ fn reload_applies_hand_edits_keeps_old_config_on_error_and_starts_no_daemon() {
 #[cfg(unix)]
 #[test]
 fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
-	// Opt-in on both nodes.
-	let m = Mesh::new(|_, c| c.jobs.resume = true);
+	// The default config: restart survival is on.
+	let m = Mesh::new(|_, _| {});
 	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
 	let ws = d.path("ws");
 	std::fs::create_dir(&ws).unwrap();

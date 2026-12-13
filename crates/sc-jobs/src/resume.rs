@@ -16,8 +16,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Bytes an executor sends again for one job beyond twice what its origin acknowledged; past them a replay ends
-/// the job. Room for the results of a job at the default `max_download_mb` twice, none of them acknowledged.
-pub(crate) const REPLAY_FREE: u64 = 4 << 30;
+/// the job. Room for the results of a job at the default `max_download_mb` twice, none of them acknowledged, with
+/// the envelopes of their chunks.
+pub(crate) const REPLAY_FREE: u64 = (4 << 30) + (256 << 20);
+/// What a frame costs to send beyond its weight: its sealed and signed envelope (hybrid post-quantum, about 6.5 KiB).
+const ENVELOPE: u64 = 8 << 10;
+/// Replays that send a frame between two signs of progress (a `Got` that frees a frame, an `after` past every
+/// earlier one); one more ends the job.
+pub(crate) const STUCK: u32 = 16;
 
 /// A frame kept for sending again: whole, or a `Blob` of the results as where to read it again.
 #[derive(Clone)]
@@ -49,17 +55,23 @@ struct State {
 	acked: u64,
 	/// The `after` of the latest `Resume` no replay took yet; while one runs, it stops for it.
 	want: Option<u32>,
+	/// The highest `after` a replay served, and the replays that sent a frame since the last progress.
+	top: u32,
+	stuck: u32,
+	/// Where a replay stopped because the link was down: it goes on from there once the link is back.
+	stalled: Option<u32>,
 	replaying: bool,
 	/// The replay task, while it may run.
 	tasks: Vec<tokio::task::AbortHandle>,
 }
 
-/// What `item` costs when it goes out: its weight as sent, a `Blob` with the bytes read again.
+/// What `item` costs when it goes out: its envelope and its weight as sent, a `Blob` with the bytes read again.
 fn cost(item: &Item, w: usize) -> u64 {
-	match item {
-		Item::Blob { path, len, .. } => (256 + path.len() + len) as u64,
-		Item::Msg(_) => w as u64,
-	}
+	ENVELOPE
+		+ match item {
+			Item::Blob { path, len, .. } => (256 + path.len() + len) as u64,
+			Item::Msg(_) => w as u64,
+		}
 }
 
 /// What an executor keeps of the frames it sent one job's origin, until the origin acknowledges them (`Got`). Live
@@ -187,7 +199,37 @@ impl Log {
 	pub(crate) fn resume(&self, after: u32) -> bool {
 		let mut st = lock(&self.st);
 		st.want = Some(after);
+		st.stalled = None;
 		!std::mem::replace(&mut st.replaying, true)
+	}
+
+	/// The link to the origin is back: a replay that stopped while it was down goes on from where it stopped.
+	/// Whether none runs, so the caller starts one, as for [`Log::resume`].
+	pub(crate) fn wake(&self) -> bool {
+		let mut st = lock(&self.st);
+		match st.stalled.take() {
+			Some(at) if st.want.is_none() && !st.closed => {
+				st.want = Some(at);
+				!std::mem::replace(&mut st.replaying, true)
+			}
+			_ => false,
+		}
+	}
+
+	/// Serve [`Log::next_resume`] until it is `None`, in `order` throughout, so no live frame goes out between two
+	/// replays. An error ends the job, as for [`Log::replay`].
+	pub(crate) async fn serve(
+		&self,
+		tx: &FrameTx,
+		dest: &str,
+		job: JobId,
+		reachable: &(dyn Fn(&str) -> bool + Send + Sync),
+	) -> Result<(), String> {
+		let _order = self.order.lock().await;
+		while let Some(after) = self.next_resume() {
+			self.replay_in_order(tx, dest, job, after, reachable).await?;
+		}
+		Ok(())
 	}
 
 	/// The `after` of the latest `Resume` not served yet; `None` ends the replay task.
@@ -229,6 +271,7 @@ impl Log {
 			if let Some((_, item, w)) = st.items.pop_front() {
 				st.bytes -= w;
 				st.acked += cost(&item, w);
+				st.stuck = 0;
 			}
 		}
 		if st.ended && st.items.is_empty() {
@@ -251,11 +294,13 @@ impl Log {
 	}
 
 	/// Send every kept frame after `after` again, in order, before any new one; stop early for a newer `Resume` or
-	/// once `reachable` says the link is down (the frames would go nowhere). Each frame is taken and paid for as it
-	/// goes, so over the job's life replays send at most `free` ([`REPLAY_FREE`]) plus twice the bytes of the frames
-	/// the origin acknowledged (`Got`); the frame past that ends the job. An honest origin acknowledges what a replay
-	/// brings, so a link that drops often does not end a long job. An error says why the job cannot be taken up:
-	/// that bound, frames it no longer holds, or results it cannot read again.
+	/// once `reachable` says the link is down (the frames would go nowhere; [`Log::wake`] goes on from there). Each
+	/// frame is taken and paid for as it goes, so over the job's life replays send at most `free` ([`REPLAY_FREE`])
+	/// plus twice the bytes of the frames the origin acknowledged (`Got`), each with its envelope; the frame past
+	/// that ends the job, and so does a replay past [`STUCK`] without progress. An honest origin acknowledges what a
+	/// replay brings, so a link that drops often does not end a long job. An error says why the job cannot be taken
+	/// up: those bounds, frames it no longer holds, or results it cannot read again.
+	#[cfg(test)]
 	pub(crate) async fn replay(
 		&self,
 		tx: &FrameTx,
@@ -265,8 +310,20 @@ impl Log {
 		reachable: &(dyn Fn(&str) -> bool + Send + Sync),
 	) -> Result<(), String> {
 		let _order = self.order.lock().await;
+		self.replay_in_order(tx, dest, job, after, reachable).await
+	}
+
+	/// [`Log::replay`] for a caller that holds `order`.
+	async fn replay_in_order(
+		&self,
+		tx: &FrameTx,
+		dest: &str,
+		job: JobId,
+		after: u32,
+		reachable: &(dyn Fn(&str) -> bool + Send + Sync),
+	) -> Result<(), String> {
 		{
-			let st = lock(&self.st);
+			let mut st = lock(&self.st);
 			if st.closed {
 				return Err("it ended".into());
 			}
@@ -280,10 +337,14 @@ impl Log {
 					st.last
 				));
 			}
+			if after > st.top {
+				(st.top, st.stuck) = (after, 0);
+			}
 		}
 		let mut at = after;
 		loop {
 			if !reachable(dest) {
+				lock(&self.st).stalled = Some(at);
 				return Ok(());
 			}
 			let (seq, item) = {
@@ -295,6 +356,12 @@ impl Log {
 				let Some((seq, item, w)) = st.items.get(i).map(|(s, i, w)| (*s, i.clone(), *w)) else {
 					return Ok(());
 				};
+				if at == after {
+					st.stuck += 1;
+					if st.stuck > STUCK {
+						return Err(format!("taken up {STUCK} times without progress"));
+					}
+				}
 				let c = cost(&item, w);
 				if st.spent + c > self.free + 2 * st.acked {
 					return Err(format!(

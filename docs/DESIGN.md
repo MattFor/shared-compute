@@ -733,10 +733,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
   (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
   the link can reach the bound too, after 64 MiB of backlog.
-- **Restarts**: opt-in on both nodes with `jobs.resume = true`, off by default. With it, a job survives a restart
+- **Restarts**: on by default (`jobs.resume = true`); both nodes need it. With it, a job survives a restart
   of the daemon that asked for it (an update, a crash and auto-start) when its executor says `NodeInfo.job_resume`
   (a node says so only with the key on). The origin then sets `JobSpec.resume` (only with the key on), and both
-  sides keep what a new daemon needs to take the job up again. With the key off a node writes no record, a restart
+  sides keep what a new daemon needs to take the job up again. An executor never holds a group peer's job: it keeps
+  nothing for it, so a stranger gets no replays. With the key off a node writes no record, a restart
   cancels and names its jobs as before, and as an executor it keeps no frames and holds no job, whatever the spec
   says, and answers `Resume` as for a job it does not hold:
   - **Record**: before the `Submit` the origin writes `<state>/running/<job>.cbor` (mode 600, by rename): the
@@ -751,7 +752,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     a restart cancels). Only `Restart`, a crash or a kill leave them.
   - **Order**: the executor numbers its frames of a job in `JobFrame.seq` from 1. The origin takes them only in that
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
-    once until it takes more. A frame with `seq` 0 (a refusal) always passes.
+    once until it takes more, and again every 5 s while nothing fills the gap and the executor is reachable (the
+    `Resume` or what it brought went on a link that dropped). A frame with `seq` 0 (a refusal) always passes, and so
+    does an `Error`: it ends the job, whatever it skips.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
     origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
@@ -798,21 +801,20 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
     kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
     origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
-    a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each. A replay
-    stops while the link to the origin is down. Over a job's life its replays send at most 4 GiB plus twice the
-    bytes of the frames the origin acknowledged with `Got`, each frame as it goes out (a result chunk with its data);
-    the frame past that ends the job with an `Error`. An honest origin acknowledges what a replay brings, so a link
-    that drops often does not end a long job. Results are acknowledged only at the end: the 4 GiB holds the results
-    of a job at the default `max_download_mb` twice. A `Resume` for a job it does not hold for that origin gets
-    `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
+    a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each, and no live
+    frame goes out between the two. A replay stops while the link to the origin is down and goes on from there when
+    the link is back (`NodeUp`): a held job sends nothing else that would show the origin the gap. Over a job's
+    life its replays send at most 4.25 GiB plus twice the bytes of the frames the origin acknowledged with `Got`,
+    each frame as it goes out with 8 KiB for its envelope (a result chunk with its data); the frame past that ends
+    the job with an `Error`. So does the 17th replay that sends a frame without progress since the 16th before it
+    (progress: a `Got` that frees a frame, or an `after` past every earlier one). So a peer that asks for the same
+    frames again and again gets 16 replays, each kept in the outbox at most once. An honest origin acknowledges
+    what a replay brings, so a link that drops often does not end a long job. Results are acknowledged only at the
+    end: the 4.25 GiB holds the results of a job at the default `max_download_mb` twice, with their envelopes. A
+    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
+    whether the job is another node's or none.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
-  - **Known limits**:
-    - A link that drops in the middle of a replay can leave the asking side waiting until the job is cancelled: it
-      asks once for each gap.
-    - The replay budget is coarse: a peer with the `jobs` right can make the executor send far more than it
-      acknowledged. Turn the key on only between machines you own.
-    - A newer `Resume` that replaces a running replay can make a frame arrive twice or out of order.
 
 ### Sandbox
 
@@ -2288,6 +2290,8 @@ shared-compute doctor                              config, keys, links, probes, 
 - Restarts: in sc-jobs, a new origin takes a job up in the middle of its output and in the middle of its results
   (output once and in order, the exit code, every file back), an origin that never comes back, a `Resume` from
   another node, and an executor or origin without the feature; end to end, a `run` client goes on through a killed
-  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. The tests turn
-  `jobs.resume` on; a node set back to off says no `job_resume` and stands in for an executor one version older,
-  whose job a restart cancels. An executor with the default holds no job, whatever its spec asks.
+  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. The end to end
+  test runs on the default; a node set to off says no `job_resume` and stands in for an executor one version older,
+  whose job a restart cancels. An executor with the key off holds no job, whatever its spec asks. A replay goes on
+  when the link is back, a gap nobody filled is asked for again, replays without progress end the job, and a live
+  frame waits for a replay that was replaced.

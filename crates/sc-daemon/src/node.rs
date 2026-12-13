@@ -571,6 +571,7 @@ impl Node {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
 			MeshEvent::NodeUp(n) => {
+				self.executor.node_up(&n);
 				crate::notes::sync(self, &n, true);
 				self.workspaces.peer_up(&n);
 			}

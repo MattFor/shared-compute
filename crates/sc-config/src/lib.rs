@@ -298,7 +298,7 @@ pub struct JobsConfig {
 	pub max_download_mb: u64,
 	/// Kill a job whose origin has been unreachable this long.
 	pub orphan_grace_s: u64,
-	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. Off by default.
+	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. On by default.
 	pub resume: bool,
 	/// Hard ceiling on any job.
 	pub max_runtime_s: u64,
@@ -373,7 +373,7 @@ impl Default for JobsConfig {
 			max_upload_mb: 2048,
 			max_download_mb: 2048,
 			orphan_grace_s: 60,
-			resume: false,
+			resume: true,
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,
 			probe_tools: [

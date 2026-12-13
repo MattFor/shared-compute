@@ -4,7 +4,7 @@
 use super::*;
 
 /// An executor alone that holds a finished job for `grace_s`, with its outgoing frames collected.
-/// `cfg` with `jobs.resume` on: keeping jobs across a restart is opt-in on both nodes.
+/// `cfg` with `jobs.resume` on, as by default, whatever a test helper sets.
 fn rcfg(name: &str, max_jobs: u32) -> Config {
 	let mut c = cfg(name, max_jobs);
 	c.jobs.resume = true;
@@ -75,11 +75,12 @@ fn state(e: &Executor) -> Vec<String> {
 	e.running().into_iter().map(|j| j.state).collect()
 }
 
-/// Off by default: an executor holds no job and keeps no frame, whatever the spec says.
+/// With the key off an executor holds no job and keeps no frame, whatever the spec says.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_executor_with_the_default_holds_nothing() {
+async fn an_executor_with_the_key_off_holds_nothing() {
 	let home = tempfile::tempdir().unwrap();
 	let mut c = cfg("beta", 2);
+	c.jobs.resume = false;
 	// A hold would outlast the wait below.
 	c.jobs.orphan_grace_s = 60;
 	let (e, mut rx) = executor_with(home.path(), c);
@@ -91,6 +92,25 @@ async fn an_executor_with_the_default_holds_nothing() {
 	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
 	let (_, f) = frame(&mut rx).await;
 	assert_eq!(refusal(&f), crate::not_held(job));
+}
+
+/// A group peer's job is never held: a stranger gets no replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_executor_holds_no_job_of_a_group_peer() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let submit = JobFrame {
+		job,
+		seq: 0,
+		msg: JobMsg::Submit(resumable("echo one")),
+	};
+	e.deliver_group("alpha", submit, Some(&team(|_| {})));
+	let sent = until_end(&mut rx).await;
+	assert!(matches!(sent.last().unwrap().1, JobMsg::Done), "it ran");
+	eventually("the job to be let go without a Got", || e.running().is_empty()).await;
+	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
+	assert_eq!(refusal(&frame(&mut rx).await.1), crate::not_held(job));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -232,12 +252,112 @@ async fn a_burst_of_resumes_runs_one_replay() {
 /// A replay does not send into a link that is down.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_stops_while_the_link_is_down() {
-	let (log, tx, mut rx, job, _) = small_log(50_000).await;
+	let (log, tx, mut rx, job, _) = small_log(1 << 30).await;
 	assert!(log.resume(0));
 	assert_eq!(log.next_resume(), Some(0));
 	log.replay(&tx, "alpha", job, 0, &|_: &str| false).await.unwrap();
 	assert!(rx.try_recv().is_err(), "nothing sent");
 	assert_eq!(log.next_resume(), None);
+	// Once the link is back it goes on from where it stopped, once.
+	assert!(log.wake(), "no replay runs");
+	assert!(!log.wake());
+	log.serve(&tx, "alpha", job, &|_: &str| true).await.unwrap();
+	let seqs: Vec<u32> = std::iter::from_fn(|| rx.try_recv().ok().map(|f| f.1.seq)).collect();
+	assert_eq!(seqs, (1..=200).collect::<Vec<_>>());
+}
+
+/// A held job whose replay stopped while the link was down sends its frames once the link is back: nothing else
+/// would show its origin the gap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_job_replays_when_its_origin_is_back() {
+	let home = tempfile::tempdir().unwrap();
+	let sees = Arc::new(AtomicBool::new(true));
+	let (tx, mut rx) = mpsc::channel(64);
+	let s2 = sees.clone();
+	let mut c = rcfg("beta", 2);
+	c.jobs.orphan_grace_s = 60;
+	let e = Executor::new(
+		Arc::new(c),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(move |_| s2.load(Ordering::SeqCst)),
+		tx,
+	);
+	let job = JobId::random();
+	deliver(&e, job, 0, JobMsg::Submit(resumable("echo one")));
+	let n = until_end(&mut rx).await.len() as u32;
+	eventually("the job to be held", || state(&e) == ["held"]).await;
+	sees.store(false, Ordering::SeqCst);
+	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(rx.try_recv().is_err(), "nothing sent while the link is down");
+	sees.store(true, Ordering::SeqCst);
+	e.node_up("gamma");
+	e.node_up("alpha");
+	for seq in 1..=n {
+		assert_eq!(frame(&mut rx).await.1.seq, seq);
+	}
+	assert_eq!(state(&e), ["held"]);
+}
+
+/// An origin that asks for the same frames again and again without taking more ends the job after a few replays; a
+/// `Got` that frees a frame counts as taking more.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumes_without_progress_end_the_job_after_a_few() {
+	let (log, tx, mut rx, job, _) = small_log(1 << 40).await;
+	for _ in 0..10 {
+		serve_once(&log, &tx, &mut rx, job, 150).await.unwrap();
+	}
+	log.got(100);
+	for _ in 0..crate::resume::STUCK {
+		serve_once(&log, &tx, &mut rx, job, 150).await.unwrap();
+	}
+	let err = serve_once(&log, &tx, &mut rx, job, 150).await.unwrap_err();
+	assert!(err.contains("without progress"), "{err}");
+	// A replay with nothing to send costs nothing.
+	let (log, tx, mut rx, job, _) = small_log(1 << 40).await;
+	for _ in 0..100 {
+		serve_once(&log, &tx, &mut rx, job, 200).await.unwrap();
+	}
+}
+
+/// One `Resume` for the frames after `after`, served, and what it sent taken.
+async fn serve_once(
+	log: &crate::resume::Log,
+	tx: &crate::FrameTx,
+	rx: &mut mpsc::Receiver<(String, JobFrame)>,
+	job: JobId,
+	after: u32,
+) -> Result<(), String> {
+	assert!(log.resume(after), "a replay runs");
+	let r = log.serve(tx, "alpha", job, &|_: &str| true).await;
+	while rx.try_recv().is_ok() {}
+	r
+}
+
+/// A `Resume` that replaces a running replay keeps the order: no live frame goes out between the two replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_frame_waits_for_a_replay_that_was_replaced() {
+	let (log, _tx, _rx, job, _) = small_log(1 << 30).await;
+	let (one, mut out) = mpsc::channel(1);
+	assert!(log.resume(0));
+	let (l, o) = (log.clone(), one.clone());
+	let run = tokio::spawn(async move { l.serve(&o, "alpha", job, &|_: &str| true).await });
+	eventually("the first frame to go out", || out.len() == 1).await;
+	let (l, o) = (log.clone(), one.clone());
+	let live = tokio::spawn(async move { l.send(&o, "alpha", job, JobMsg::Done).await });
+	// The live frame waits on the order before the newer `Resume` comes.
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert!(!log.resume(190));
+	drop(one);
+	let mut seqs = Vec::new();
+	while let Some((_, f)) = out.recv().await {
+		seqs.push(f.seq);
+	}
+	run.await.unwrap().unwrap();
+	live.await.unwrap();
+	assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+	assert!(seqs.ends_with(&(191..=201).collect::<Vec<_>>()), "{seqs:?}");
 }
 
 /// Ask `e` for `job`'s frames after `after` and take them, up to its last, `n`.
@@ -1064,9 +1184,9 @@ async fn a_job_whose_origin_never_comes_back_ends_and_a_late_one_is_refused() {
 	assert_eq!(net.records(), 0);
 }
 
-/// A daemon set back to the default takes nothing up: it removes the records its predecessor left.
+/// A daemon set to off takes nothing up: it removes the records its predecessor left.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_daemon_with_the_default_takes_nothing_up() {
+async fn a_daemon_with_the_key_off_takes_nothing_up() {
 	let net = Restarts::new(30, 30, true);
 	let (job, run, mut rx) = net.start(net.req("echo started; sleep 30"));
 	let first = net.origin();
@@ -1077,8 +1197,10 @@ async fn a_daemon_with_the_default_takes_nothing_up() {
 	run.abort();
 	let _ = run.await;
 	assert_eq!(net.records(), 2);
+	let mut c = cfg("alpha", 0);
+	c.jobs.resume = false;
 	let off = Origin::new(
-		Arc::new(cfg("alpha", 0)),
+		Arc::new(c),
 		net.alpha.clone(),
 		mpsc::channel(64).0,
 		Arc::new(|_: &str| true),
@@ -1263,6 +1385,53 @@ async fn a_refusal_leaves_no_record_behind() {
 	let msg = JobMsg::Error { reason: "over".into() };
 	o.deliver("gamma", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
+}
+
+/// A gap whose `Resume` or replay was lost is asked for again after a while, and an `Error` ends the job wherever it
+/// stands in the order.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_asks_again_for_a_gap_nobody_filled() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, _paths, mut out, req) = lone_origin(home.path());
+	let mut beta = status("beta", 1, vec![]);
+	beta.info.job_resume = true;
+	let job = JobId::random();
+	let o2 = o.clone();
+	let nodes = vec![status("alpha", 0, vec![]), beta];
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	out.recv().await.unwrap();
+	o.deliver(
+		"beta",
+		JobFrame {
+			job,
+			seq: 1,
+			msg: JobMsg::Accepted { cached_files: 0 },
+		},
+	);
+	let msg = JobMsg::Output {
+		stream: Stream::Stdout,
+		data: b"x".to_vec(),
+	};
+	o.deliver("beta", JobFrame { job, seq: 3, msg });
+	let mut asks = 0;
+	while asks < 2 {
+		let (_, f) = tokio::time::timeout(Duration::from_secs(20), out.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		match f.msg {
+			JobMsg::Resume { after } => {
+				assert_eq!(after, 1);
+				asks += 1;
+			}
+			JobMsg::Got { .. } => {}
+			m => panic!("{}", crate::job_msg_name(&m)),
+		}
+	}
+	let msg = JobMsg::Error { reason: "over".into() };
+	o.deliver("beta", JobFrame { job, seq: 9, msg });
+	let err = run.await.unwrap().unwrap_err();
+	assert!(format!("{err:#}").contains("over"), "{err:#}");
 }
 
 /// An executor that ends a job while its origin hands its jobs over leaves nothing for the next daemon to take up.

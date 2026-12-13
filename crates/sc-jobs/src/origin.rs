@@ -35,6 +35,9 @@ const GOT_BYTES: usize = 4 << 20;
 const UNREPORTED: u32 = u32::MAX;
 const MB: f64 = 1024.0 * 1024.0;
 const MAX_BAD_NEEDS: usize = 3;
+/// A gap asked for and not filled this long is asked for again: the `Resume` or what it brought went on a link that
+/// dropped.
+const REASK: Duration = Duration::from_secs(5);
 
 /// Which nodes a person is using now, asked once for each placement (the daemon answers from their presence).
 pub type InUse = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
@@ -71,8 +74,8 @@ struct Entry {
 	root: PathBuf,
 	/// The executor's next frame (`seq`) for a job with a record; 0: frames are taken as they come.
 	next: u32,
-	/// A `Resume` for the frames after `next - 1` is out.
-	asked: bool,
+	/// When a `Resume` for the frames after `next - 1` went out.
+	asked: Option<Instant>,
 	/// A record of it is on disk: a new daemon can take it up.
 	resumable: bool,
 	/// The last `Output` its reader wrote out ([`UNREPORTED`] until the reader reports).
@@ -97,7 +100,7 @@ impl Entry {
 			summary,
 			root,
 			next: 0,
-			asked: false,
+			asked: None,
 			resumable: false,
 			shown: Arc::new(AtomicU32::new(UNREPORTED)),
 			waiting: None,
@@ -328,7 +331,8 @@ impl Origin {
 			};
 			let executor = rec.executor.clone();
 			let mut e = Entry::new(kill.clone(), summary, PathBuf::from(&rec.root));
-			(e.executor, e.frames, e.next, e.asked, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true, true);
+			// Its own `Resume` goes below; a gap after it asks again.
+			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
 			e.waiting = Some(Waiting { rec, acked, frx });
 			lock(&self.s.jobs).insert(job, e);
 			tracing::info!("taking up job {} on {executor}", job.short());
@@ -380,6 +384,28 @@ impl Origin {
 }
 
 impl Shared {
+	/// Ask `executor` for `job`'s frames after `after`; when the ask went out, if it did.
+	fn ask(&self, executor: &str, job: JobId, after: u32) -> Option<Instant> {
+		let resume = JobFrame {
+			job,
+			seq: 0,
+			msg: JobMsg::Resume { after },
+		};
+		self.tx.try_send((executor.into(), resume)).ok().map(|_| Instant::now())
+	}
+
+	/// Ask again for a gap not filled within [`REASK`]. Only a job with a gap asks: a `Resume` while the executor
+	/// takes its inputs ends the job.
+	fn ask_again(&self, job: JobId, node: &str) {
+		let mut jobs = lock(&self.jobs);
+		if let Some(e) = jobs.get_mut(&job)
+			&& e.next > 0
+			&& e.asked.is_some_and(|t| t.elapsed() >= REASK)
+		{
+			e.asked = self.ask(node, job, e.next - 1).or(e.asked);
+		}
+	}
+
 	/// [`Origin::attach`] once claimed.
 	async fn follow(
 		&self,
@@ -481,22 +507,18 @@ impl Origin {
 		else {
 			return tracing::debug!("dropping a frame for job {:?} from {executor}", frame.job);
 		};
-		if e.next > 0 && frame.seq > 0 {
+		// An `Error` ends the job wherever it stands: what it skips would not change that.
+		if e.next > 0 && frame.seq > 0 && !matches!(frame.msg, JobMsg::Error { .. }) {
 			if frame.seq < e.next {
 				return;
 			}
 			if frame.seq > e.next {
-				if !e.asked {
-					let resume = JobFrame {
-						job: frame.job,
-						seq: 0,
-						msg: JobMsg::Resume { after: e.next - 1 },
-					};
-					e.asked = self.s.tx.try_send((executor.into(), resume)).is_ok();
+				if e.asked.is_none() {
+					e.asked = self.s.ask(executor, frame.job, e.next - 1);
 				}
 				return;
 			}
-			(e.next, e.asked) = (e.next + 1, false);
+			(e.next, e.asked) = (e.next + 1, None);
 		}
 		if let Some(f) = &e.frames
 			&& !f.push(frame.seq, frame.msg)
@@ -932,7 +954,7 @@ impl Shared {
 		self.update(ctx.job, |e| {
 			e.executor = node.into();
 			e.frames = Some(ftx);
-			(e.next, e.asked, e.resumable) = (u32::from(spec.resume), false, spec.resume);
+			(e.next, e.asked, e.resumable) = (u32::from(spec.resume), None, spec.resume);
 			e.summary.executor = node.into();
 			e.summary.state = "submitted".into();
 		});
@@ -985,6 +1007,7 @@ impl Shared {
 					_ = tick.tick() => {
 						if (self.reachable)(node) {
 							last_seen = Instant::now();
+							self.ask_again(ctx.job, node);
 						} else if last_seen.elapsed() >= grace {
 							bail!("lost {node} for {} s", grace.as_secs())
 						}

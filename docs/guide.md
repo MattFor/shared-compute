@@ -335,11 +335,11 @@ names the cap.
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. `daemon --stop`
 cancels the jobs the daemon started and the jobs it runs, and names them first. So does `daemon --restart` by
-default. With `jobs.resume = true` on both nodes (opt-in, off by default; only between machines you own),
+default. With `jobs.resume = true` on both nodes (the default; a group peer's jobs are never kept),
 `daemon --restart`, a crash or a kill keeps the jobs it started on the other node: a waiting `run` or MCP job
 connects to the new daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice.
 `--restart` names the jobs it still cancels: those still placing, those run here, those it runs for others, and
-those on a node that does not keep them (DESIGN.md, Restarts, lists the known limits). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
+those on a node that does not keep them (DESIGN.md, Restarts). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
 a job, its executor holds the job's results until the end: a job that returns more than about 130,000 small files,
 or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
 without stopping jobs, run `shared-compute daemon --reload`.
