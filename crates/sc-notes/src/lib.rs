@@ -645,12 +645,12 @@ impl Notes {
 		self.pass();
 		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let (choice, _) = best_proofs(m, proofs, ds);
-			let mut unsigned: HashSet<(String, [u8; 32])> = HashSet::new();
+			let mut unsigned: HashMap<(String, [u8; 32]), MsgId> = HashMap::new();
 			for r in m.values() {
 				if let Some((node, d)) = record_digest(r, ds)
 					&& !choice.contains_key(&(node.to_string(), d))
 				{
-					unsigned.insert((node.to_string(), d));
+					unsigned.insert((node.to_string(), d), r.note.id);
 				}
 			}
 			let mut by_dig: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
@@ -674,7 +674,7 @@ impl Notes {
 				if body_candidates.contains(&k) {
 					matches_body = true;
 				}
-				if existing_unsigned.contains(&k) {
+				if existing_unsigned.contains_key(&k) {
 					matches_unsigned = true;
 				}
 				if let Some(&old) = existing_choice.get(&k) {
@@ -836,11 +836,17 @@ impl Notes {
 				}
 				Some((false, seq, false)) => {
 					if pid.is_some() {
-						self.store.note_replace(NoteRecord {
+						let rec = NoteRecord {
 							note: n.clone(),
 							gone_ms: None,
 							seq,
-						})?;
+						};
+						// Hidden while its writer signs: a new arrival number, so the hooks show it once.
+						if must_sign {
+							self.store.note_put(rec)?;
+						} else {
+							self.store.note_replace(rec)?;
+						}
 						t.upgraded += 1;
 						upgraded_notes.push((n, d));
 					}
@@ -871,6 +877,26 @@ impl Notes {
 			.filter(|pid| self.store.note_has_proof(pid))
 			.copied()
 			.collect();
+		// So do held notes that a proof alone shows now.
+		let rewritten: HashSet<MsgId> = upgraded_notes.iter().map(|(n, _)| n.id).collect();
+		let mut shown: HashSet<MsgId> = HashSet::new();
+		for p in kept_new_pids.iter().filter_map(|pid| verified_new.get(pid)) {
+			if matches!(writer_auth(&p.node), WriterAuth::Known { must_sign: true, .. }) {
+				shown.extend(
+					p.iter_digests()
+						.filter_map(|d| existing_unsigned.get(&(p.node.clone(), d)))
+						.filter(|id| !rewritten.contains(*id)),
+				);
+			}
+		}
+		for id in shown {
+			let live = self
+				.store
+				.notes_read(|m| m.get(&id).filter(|r| r.gone_ms.is_none()).cloned());
+			if let Some(r) = live {
+				self.store.note_put(r)?;
+			}
+		}
 
 		// Pass on what is new here and still held, each item with the proof this node kept for it: the proof it
 		// came with may have given way to a larger one.
@@ -917,7 +943,7 @@ impl Notes {
 			if let Some(p) = verified_new.get(pid) {
 				let newly_covered = p
 					.iter_digests()
-					.filter(|d| existing_unsigned.contains(&(p.node.clone(), *d)))
+					.filter(|d| existing_unsigned.contains_key(&(p.node.clone(), *d)))
 					.count();
 				if newly_covered > 0 && !had_item_upgrades {
 					t.upgraded += newly_covered;

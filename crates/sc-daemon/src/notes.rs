@@ -167,8 +167,11 @@ pub(crate) fn add(node: &Node, text: &str, cwd: Option<&str>, from: Option<Sessi
 		Some((c, None)) => return error(format!("{c:?} is not an absolute path: give the project's folder")),
 	};
 	match node.notes.add(&cfg.notes, project, text, from) {
-		Ok((note, dropped, body)) => {
+		Ok((note, mut dropped, body)) => {
 			spread(node, &body);
+			// A note this node does not show is not printed as dropped either.
+			let nodes = node.nodes();
+			dropped.retain(|n| n.signed == Some(true) || !sc_notes::signs(&node.me, &nodes, &n.node));
 			ApiResponse::NoteSaved { note, dropped }
 		}
 		Err(e) => error(format!("{e:#}")),

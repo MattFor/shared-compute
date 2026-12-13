@@ -1254,6 +1254,46 @@ fn a_note_passed_on_goes_with_the_proof_kept_here_and_an_evicted_one_not_at_all(
 	assert_eq!(ids(&t.fresh.notes), [2, 3], "the evicted note 1 is not passed on");
 }
 
+/// A held note a session's hook skipped while it was hidden reaches that session once its proof arrives, with the
+/// note or alone, and only once.
+#[test]
+fn a_note_shown_once_its_proof_arrives_reaches_a_session_that_ran_while_it_was_hidden() {
+	let (_d, _id_a, _s, a) = make_node("a");
+	let id_w = Identity::generate("w");
+	let cfg = NotesConfig::default();
+	let (x, y) = (note(1, "w", "p", 10), note(2, "w", "p", 20));
+	let body = NotesBody {
+		notes: vec![x.clone(), y.clone()],
+		..Default::default()
+	};
+	a.take(&cfg, "w", &body, auth_map(&[(&id_w, false)]), || true, || true)
+		.unwrap();
+	let s = SessionAddr {
+		node: "a".into(),
+		agent: "claude".into(),
+		id: "s1".into(),
+	};
+	// `w` now signs: both notes are hidden, so the hook shows none of them.
+	let w_signs = |w: &str| w == "w";
+	assert!(a.for_session(&s, "p", w_signs).is_empty());
+	let auth = auth_map(&[(&id_w, true)]);
+	a.take(&cfg, "w", &sign_notes(&id_w, vec![x]), &auth, || true, || true)
+		.unwrap();
+	assert_eq!(ids(&a.for_session(&s, "p", w_signs)), [1], "upgraded with its note");
+	let proof_alone = NotesBody {
+		proofs: sign_notes(&id_w, vec![y]).proofs,
+		..Default::default()
+	};
+	let t = a.take(&cfg, "w", &proof_alone, &auth, || true, || true).unwrap();
+	assert_eq!(t.upgraded, 1);
+	assert_eq!(
+		ids(&a.for_session(&s, "p", w_signs)),
+		[2],
+		"shown by a proof that came alone"
+	);
+	assert!(a.for_session(&s, "p", w_signs).is_empty(), "each only once");
+}
+
 /// A peer that floods bodies makes `take` do only what its allowances pay for: a body that paid nothing costs no
 /// pass over the store, one that paid costs at most three, and each body asks at most once past an allowance.
 #[test]
