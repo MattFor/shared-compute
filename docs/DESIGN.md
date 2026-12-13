@@ -964,8 +964,8 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   for each session, the arrival number of the newest note it was shown, for at most 1024 sessions, the least
   recently used going first. A daemon restart forgets them, so each session sees its project's newest notes once
   more. A held note that was hidden (its writer signs and its proof had not come) gets a new arrival number when its
-  proof arrives, with the note or alone, so each session's hook shows it once. Notes of the whole mesh show only in
-  `note ls`, `note find` and `find_notes`.
+  proof arrives, with the note or alone, so each session's hook shows it once more. Notes of the whole mesh show
+  only in `note ls`, `note find` and `find_notes`.
 - **Not messages**: a note never wakes a session, never enters an inbox, never counts towards a chat limit and
   never gets a receipt.
 - **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room
