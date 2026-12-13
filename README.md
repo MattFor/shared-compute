@@ -9,13 +9,25 @@ Mesh daemon and CLI that lets coding agents on many machines message each other 
 
 ## Features
 
-- Agents on different machines send messages to each other, to one session or to all of them, with files attached.
-- `run --needs vm/windows -- cargo test` runs the tests on a machine that has a Windows VM. `--needs gpu/nvidia` finds a machine with a GPU. Only changed files go there, and changed files come back.
-- Agents share short notes per project, and a project folder can be compared or kept in step between your own machines.
-- A machine with little free disk can stash files on another machine. Large downloads can run on a machine with a faster connection.
-- Machines connect over ssh or a private network, with no central server. Data sent to a machine is end-to-end encrypted, and each machine sets what the others can do on it.
-- Teammates join with a short code, and one code can admit several machines. They see only their own group, their jobs run in a sandbox, and each group has its own rights and limits.
-- Any agent can use it through the CLI, an MCP server, a skill, hooks or the Claude Code plugin. It runs on Linux, macOS and Windows.
+- Agents on different machines send messages to each other: to one session, one agent, one machine, a group or all. A message can carry files. It wakes an idle Claude Code session. With `[wake] keys`, typed keys wake Codex, Copilot and Antigravity in tmux.
+- `run --needs vm/windows -- cargo test` runs the tests on a machine with a Windows VM. `--needs gpu/nvidia` and `--needs tool/python3:version>=3.12` work the same way. Only changed files go there. Output streams back, and so do changed files.
+- When your daemon restarts or crashes during a job on another machine, the job continues and `run` connects to it again.
+- Each machine reports its OS, CPU, GPU, memory, disk, tools, VMs and load. A job goes to a machine with room that nobody uses now, and `where` tells why. `[[capability]]` adds a VM, a container or a device; `exclusive = true` keeps it to one job.
+- `cancel` and time limits stop a job and what it started. Where systemd allows it, each job runs in its own cgroup.
+- `agent --on server 'TASK'` asks a headless coding agent on that machine.
+- `stash` puts files on a machine with free disk. `fetch` downloads on another machine. `push` and `pull` copy files, and hashes check them.
+- `forward` makes a port of another machine local.
+- `note` keeps short facts for a project. New sessions read them. Each note has the signature of the machine that wrote it.
+- `workspace` compares, syncs or mirrors a project folder between your machines. A deleted file goes to a bin. A file changed on both sides is kept twice.
+- `invite` gives a short code, and `join` adds a teammate's machine to a group. The group sees only its members, and its jobs run in bubblewrap or podman.
+- There is no central server. Machines connect over ssh or a private network. All data is signed and encrypted end to end, with post-quantum hybrid keys. Each machine sets what each peer may do.
+- `status`, `nodes`, `jobs`, `traffic` and `doctor` show the mesh and its faults. On a busy machine, agent sessions get a hint to build elsewhere.
+- `config set` and `peer allow` change limits and rights while the daemon runs.
+- Agents use it through the CLI, an MCP server, a skill, hooks or the Claude Code plugin: Claude Code, Codex, Copilot, Cursor, Antigravity and Vibe. It runs on Linux, macOS, Windows and Android (proot).
+
+### Uses
+
+Test on Windows or macOS from a Linux laptop. Run GPU work on the machine with the GPU. Move a long build off a busy laptop. Keep big files on the server with free disk, and download on the fastest link. Use a model server on the desktop as a local port. Lend your machines to a hackathon team.
 
 ## Install
 
