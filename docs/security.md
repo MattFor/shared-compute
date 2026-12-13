@@ -158,7 +158,7 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
 | `store`     | stash files here, up to `stash.max_gb` and never below `stash.min_free_gb` free                                                                        |
 | `tunnel`    | open TCP connections from this node to the `host:port` targets in `tunnel.allow`, and nothing else                                                     |
 | `notes`     | send notes and removals here, and get this node's (see [Notes](#notes)); only for config peers outside groups                                          |
-| `workspace` | read and write every file a pass covers in any eligible folder under this node's home folder (see [Workspaces](#workspaces))                           |
+| `workspace` | read and write every file a pass covers in any folder of `workspace.folders` (see [Workspaces](#workspaces))                                           |
 
 - Job permission is checked by the executing node against the origin's signature, never against the relay that
   delivered it. A node advertises who may run jobs on it, so others do not try.
@@ -627,11 +627,18 @@ bound it:
 ## Workspaces
 
 A workspace pass reads and writes a folder on two own machines (DESIGN.md, Workspaces). Granting `workspace` to
-a peer lets it read and write eligible folders under this node's home folder.
+a peer lets it read and write the folders in `workspace.folders` (default: none) and nothing else.
+
+The folder list is the fence that holds for every caller: the CLI, the MCP tools, hooks and jobs all reach it, because
+the daemon checks each request against the live config, on the side that starts a pass and on the side that serves it.
+The path is resolved first, so a symlink cannot lead out of the list. Hidden folders and shared-compute's own folders
+stay refused whatever the list says. An agent with a shell runs as the person and can do what the person can: it can
+edit the config and the files itself. The list limits what another machine may read and replace, not what a local
+process may do.
 
 What a peer with the right can do here, by plain passes it opens:
 
-- Read every file a pass covers in any eligible folder under the home folder. The peer names the path and supplies
+- Read every file a pass covers in any listed folder. The peer names the path and supplies
   its project key. The receiver checks the key against the folder, but this does not prove the peer holds it.
   Outside git, the key is the path; for a repository, it comes from `origin`. No session or person is needed here.
 - Write, replace or remove any of those files: source, build scripts, `.envrc`, `Makefile`, editor and CI config,

@@ -61,6 +61,8 @@ other machine has changes to this project that this folder lacks, or the reverse
 
 - Tell the user when it matters for the task: work on an old copy can end in a conflict.
 - `shared-compute workspace status NODE` (MCP: `workspace_status`) lists the files. It reads only.
+- Only folders in `workspace.folders` take part (default: none). A refusal names the command that adds one; it is
+  the user's call whether to run it.
 - Bringing folders in step (`workspace sync`) and mirrors (`workspace mirror`) are the user's to start: suggest the
   command, do not run it unasked. Files changed on both sides are kept twice, as `NAME.conflict-NODE-...`; merge
   them only when the user asks.

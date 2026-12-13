@@ -230,6 +230,12 @@ each other's `allow`.
 | `bin_days`      | integer | `14`    | Days a removed file, or one a one-way pass replaced, stays in `workspace-bin/` in the cache folder.       |
 | `bin_mb`        | integer | `4096`  | Most the bin holds; a change whose file would not fit is skipped and listed, never deleted.               |
 | `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
+| `folders`       | list    | `[]`    | Folders a project must be in, on both sides. Empty: none. `["~"]`: every folder not hidden. See below.    |
+
+`folders` holds `~/x` or absolute paths. A node takes part in a status, a pass or a mirror only for a project
+folder inside one of them; hidden folders and shared-compute's own folders stay refused. Set it with
+`shared-compute config set workspace.folders '["~/projects"]'`. A reload applies it, and a mirror whose folder left
+the list stops.
 
 ## `[daemon]`
 

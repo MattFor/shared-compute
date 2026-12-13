@@ -607,6 +607,9 @@ pub struct WorkspaceConfig {
 	pub bin_mb: u64,
 	/// Conflicts one pass resolves; the rest wait for the next pass.
 	pub conflicts_max: u32,
+	/// Folders (`~/x` or absolute) a project folder must be in to take part in a workspace; `["~"]` is every
+	/// folder of the home folder that is not hidden. Empty: none is shared.
+	pub folders: Vec<String>,
 }
 
 impl Default for WorkspaceConfig {
@@ -620,6 +623,7 @@ impl Default for WorkspaceConfig {
 			bin_days: 14,
 			bin_mb: 4096,
 			conflicts_max: 100,
+			folders: Vec::new(),
 		}
 	}
 }

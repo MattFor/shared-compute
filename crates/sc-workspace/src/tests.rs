@@ -28,7 +28,8 @@ impl Two {
 			Arc::new(w)
 		};
 		let (a, b) = (node("a", 0, ta), node("b", 1, tb));
-		let cfg = Config::default();
+		let mut cfg = Config::default();
+		cfg.workspace.folders = vec!["~".into()];
 		// What a sends reaches b, and the other way round.
 		for (to, from, mut rx, ok) in [(b.clone(), "a", ra, may), (a.clone(), "b", rb, true)] {
 			let cfg = cfg.clone();
@@ -325,7 +326,8 @@ fn a_far_node_reads_removes_and_replaces_only_files_of_its_manifest() {
 		fs::write(proj.join(rel), text).unwrap();
 	}
 	let key = root::local(&proj, &home, &[]).unwrap().key;
-	let cfg = Config::default();
+	let mut cfg = Config::default();
+	cfg.workspace.folders = vec!["~".into()];
 	let pass = MsgId::random();
 	let send = |from: &str, msg: WsMsg| b.deliver(&cfg, from, WorkspaceFrame { pass, msg }, true);
 	let mut answers = || {
@@ -475,7 +477,8 @@ fn losing_the_right_ends_every_served_frame_and_drops_partial_files() {
 	fs::create_dir_all(&proj).unwrap();
 	fs::write(proj.join("file"), b"original").unwrap();
 	let key = root::local(&proj, &home, &[]).unwrap().key;
-	let cfg = Config::default();
+	let mut cfg = Config::default();
+	cfg.workspace.folders = vec!["~".into()];
 	let pass = MsgId::random();
 	let send = |msg: WsMsg, may| b.deliver(&cfg, "a", WorkspaceFrame { pass, msg }, may);
 
@@ -721,4 +724,150 @@ async fn opens_count_before_the_right() {
 	}
 	let e = t.pass(Mode::Status, false).await.error.unwrap();
 	assert!(e.contains("too many passes this minute"), "{e}");
+}
+
+/// One node `n` with its own home folder and these folders: `listed/proj`, `other/proj`, `.hid/proj`.
+fn lone() -> (
+	tempfile::TempDir,
+	Workspaces,
+	PathBuf,
+	mpsc::Receiver<(String, WorkspaceFrame)>,
+) {
+	let dir = tempfile::tempdir().unwrap();
+	let home = fs::canonicalize(dir.path()).unwrap();
+	let (tx, rx) = mpsc::channel(64);
+	let mut ws = Workspaces::new("n", Paths::from_home(&home.join("sc-n")), tx);
+	ws.home = Some(home.clone());
+	for d in ["listed/proj", "other/proj", ".hid/proj"] {
+		fs::create_dir_all(home.join(d)).unwrap();
+	}
+	(dir, ws, home, rx)
+}
+
+fn folders(list: &[&str]) -> Config {
+	let mut cfg = Config::default();
+	cfg.workspace.folders = list.iter().map(|s| s.to_string()).collect();
+	cfg
+}
+
+#[test]
+fn the_starting_side_takes_only_folders_in_the_list() {
+	let (_d, ws, home, _rx) = lone();
+	let at = |cfg: &Config, p: &str| ws.folder(cfg, home.join(p).to_str().unwrap()).map(|f| f.rel);
+	let e = at(&folders(&[]), "listed/proj").unwrap_err().to_string();
+	assert!(
+		e.contains("~/listed/proj is not in this node's workspace folders (none)")
+			&& e.contains("on n run: shared-compute config set workspace.folders '[\"~/listed\"]'"),
+		"{e}"
+	);
+	let cfg = folders(&["~/listed"]);
+	assert_eq!(at(&cfg, "listed/proj").unwrap(), "~/listed/proj");
+	assert!(at(&cfg, "other/proj").unwrap_err().to_string().contains("(~/listed)"));
+	// Entries that are relative, empty or missing share nothing.
+	for bad in ["listed", "", "~listed", "~/missing", "~/"] {
+		assert!(at(&folders(&[bad]), "listed/proj").is_err(), "{bad:?}");
+	}
+	let abs = home.join("other").display().to_string();
+	assert!(at(&folders(&[&abs]), "other/proj").is_ok());
+	// The list does not widen the fixed refusals.
+	let all = folders(&["~"]);
+	assert!(at(&all, "other/proj").is_ok());
+	let e = at(&all, ".hid/proj").unwrap_err().to_string();
+	assert!(e.contains("hidden folder"), "{e}");
+	let e = at(&folders(&["~/.hid"]), ".hid/proj").unwrap_err().to_string();
+	assert!(e.contains("hidden folder"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_out_of_the_list_is_refused_on_the_starting_side() {
+	let (_d, ws, home, _rx) = lone();
+	std::os::unix::fs::symlink(home.join("other/proj"), home.join("listed/link")).unwrap();
+	let e = ws
+		.folder(&folders(&["~/listed"]), home.join("listed/link").to_str().unwrap())
+		.unwrap_err()
+		.to_string();
+	assert!(
+		e.contains("~/other/proj is not in this node's workspace folders"),
+		"{e}"
+	);
+	// A list entry that is a symlink counts by where it leads.
+	std::os::unix::fs::symlink(home.join("other"), home.join("listed/out")).unwrap();
+	let cfg = folders(&["~/listed/out"]);
+	assert!(ws.folder(&cfg, home.join("other/proj").to_str().unwrap()).is_ok());
+	assert!(ws.folder(&cfg, home.join("listed/proj").to_str().unwrap()).is_err());
+}
+
+#[test]
+fn the_serving_side_refuses_folders_outside_its_list() {
+	let (_d, ws, home, mut rx) = lone();
+	let mut ask = |cfg: &Config, path: &str| {
+		let key = root::local(&home.join(path.trim_start_matches("~/")), &home, &[])
+			.map(|f| f.key)
+			.unwrap_or_else(|_| path.into());
+		let pass = MsgId::random();
+		let open = WsMsg::Open {
+			key,
+			path: path.into(),
+			one_way: false,
+		};
+		ws.deliver(cfg, "p", WorkspaceFrame { pass, msg: open }, true);
+		rx.try_recv().unwrap().1.msg
+	};
+	let refused = |m: WsMsg| match m {
+		WsMsg::Refused { reason } => reason,
+		other => panic!("expected a refusal, got {other:?}"),
+	};
+	let r = refused(ask(&folders(&[]), "~/listed/proj"));
+	assert!(
+		r.contains("workspace folders (none)") && r.contains("config set workspace.folders"),
+		"{r}"
+	);
+	let cfg = folders(&["~/listed"]);
+	assert!(refused(ask(&cfg, "~/other/proj")).contains("workspace folders (~/listed)"));
+	assert!(matches!(ask(&cfg, "~/listed/proj"), WsMsg::Files { .. }));
+	assert!(refused(ask(&folders(&["~"]), "~/.hid/proj")).contains("hidden"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_whose_folder_left_the_list_stops_and_says_why() {
+	let (_d, ws, home, _rx) = lone();
+	let root = home.join("listed/proj").display().to_string();
+	let m = MirrorInfo {
+		node: "p".into(),
+		project: "~/listed/proj".into(),
+		root,
+		far: "~/listed/proj".into(),
+		..Default::default()
+	};
+	// The list is read from the config of each request: the same node, the list changed.
+	assert!(ws.folder(&folders(&["~/listed"]), &m.root).is_ok());
+	let rep = ws.mirror_pass(&folders(&["~/other"]), &m).await.unwrap();
+	let e = rep.error.unwrap_or_default();
+	assert!(e.contains("is not in this node's workspace folders (~/other)"), "{e}");
+	assert!(
+		!e.contains(&home.display().to_string()),
+		"no home path in the text: {e}"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_way_mirror_never_carries_git_to_the_reading_machine() {
+	let t = Two::new(true);
+	t.write(0, "proj/f", "a");
+	t.write(0, "proj/.git/config", "[core]\n\tbare = false\n");
+	t.write(0, "proj/.git/HEAD", "ref: refs/heads/main\n");
+	t.write(0, "proj/sub/.git/config", "[core]\n");
+	t.write(1, "proj/.git/hooks/post-checkout", "b's own hook");
+	let r = t.pass(Mode::Pass, true).await;
+	assert_eq!((r.error.as_deref(), r.failed.len()), (None, 0), "{r:?}");
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("a"));
+	for p in ["proj/.git/config", "proj/.git/HEAD", "proj/sub/.git/config"] {
+		assert_eq!(t.read(1, p), None, "{p} stays on the source");
+	}
+	assert_eq!(
+		t.read(1, "proj/.git/hooks/post-checkout").as_deref(),
+		Some("b's own hook"),
+		"the replica's own .git is not removed either"
+	);
 }
