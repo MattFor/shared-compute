@@ -1,5 +1,6 @@
 //! The origin: jobs this node asked for, wherever they run.
 
+use crate::executor::{Guards, LocalLocks};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
@@ -52,6 +53,8 @@ struct Shared {
 	synced: Mutex<HashSet<(String, String)>>,
 	kept: Mutex<HashMap<JobId, (StashEntry, KeptRules)>>,
 	in_use: Mutex<Option<InUse>>,
+	/// The executor's exclusive locks, which a job run here takes too (until set, none).
+	locks: Mutex<Option<LocalLocks>>,
 	/// The daemon stops for a `Restart`: jobs with a record are left for the next one.
 	handover: AtomicBool,
 	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
@@ -241,6 +244,7 @@ impl Origin {
 				synced: Mutex::new(HashSet::new()),
 				kept: Mutex::new(HashMap::new()),
 				in_use: Mutex::new(None),
+				locks: Mutex::new(None),
 				handover: AtomicBool::new(false),
 				ends: Mutex::new(HashMap::new()),
 				cgroup_kill: Mutex::new(None),
@@ -256,6 +260,11 @@ impl Origin {
 	/// How placement learns which nodes a person is using (until this is called, none).
 	pub fn set_in_use(&self, f: InUse) {
 		*lock(&self.s.in_use) = Some(f);
+	}
+
+	/// Share the executor's `exclusive` locks with jobs run here (`Executor::local_locks`).
+	pub fn set_locks(&self, l: LocalLocks) {
+		*lock(&self.s.locks) = Some(l);
 	}
 
 	/// Register a job before it starts; a later `run` keeps this entry and remains safe to call directly.
@@ -791,7 +800,11 @@ impl Shared {
 			node: me,
 		};
 		let cg = lock(&self.cgroup_kill).clone();
-		let r = run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await;
+		let r = match self.take_locks(ctx, &needs, &mut kill).await {
+			// Held until the processes have ended.
+			Ok(_held) => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
+			Err(k) => Err(Stop::Kill(k)),
+		};
 		timer.abort();
 		match r {
 			Ok(()) => Ok(()),
@@ -799,6 +812,25 @@ impl Shared {
 			Err(Stop::Kill(_)) => bail!("cancelled"),
 			Err(Stop::Fail(r)) => bail!(r),
 		}
+	}
+
+	/// The `exclusive` locks of a job run here, as for a job from another node. The wait ends on a kill (cancel,
+	/// time limit, shutdown).
+	async fn take_locks(&self, ctx: &Ctx<'_>, needs: &[Requirement], kill: &mut KillRx) -> Result<Guards, Kill> {
+		let Some(locks) = lock(&self.locks).clone() else {
+			return Ok(Vec::new());
+		};
+		let ids = locks.ids(needs);
+		let busy = match locks.try_take(&ids) {
+			Ok(g) => return Ok(g),
+			Err(id) => id,
+		};
+		tracing::info!("job {:?} waits for {busy} here", ctx.job);
+		self.update(ctx.job, |e| e.summary.state = "queued".into());
+		let _ = ctx.events.send(JobEvent::Queued { ahead: 0 }).await;
+		let held = run::or_kill(kill, locks.take(&ids)).await?;
+		self.update(ctx.job, |e| e.summary.state = "running".into());
+		Ok(held)
 	}
 
 	/// Wake the best node that would be eligible if it were online and has a `wake` command, and wait for it.

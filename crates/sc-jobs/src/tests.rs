@@ -1335,6 +1335,162 @@ async fn the_time_limit_covers_the_wait_for_an_exclusive_capability() {
 	holder.await.unwrap().unwrap();
 }
 
+/// beta with an `exclusive` capability.
+#[cfg(unix)]
+fn beta_with_dev() -> Config {
+	let mut beta = cfg("beta", 2);
+	beta.capabilities.push(CapabilityConfig {
+		id: "dev/thing".into(),
+		exclusive: true,
+		..Default::default()
+	});
+	beta
+}
+
+/// A second origin on beta itself: its jobs run in place and share beta's locks with jobs from alpha.
+#[cfg(unix)]
+struct Here {
+	origin: Arc<Origin>,
+	nodes: Vec<NodeStatus>,
+	_frames: mpsc::Receiver<(String, JobFrame)>,
+}
+
+#[cfg(unix)]
+impl Here {
+	fn new(n: &Net) -> Self {
+		let (tx, frames) = mpsc::channel(64);
+		let paths = Paths::from_home(&n.home.path().join("beta-origin"));
+		let origin = Arc::new(Origin::new(Arc::new(beta_with_dev()), paths, tx, Arc::new(|_| true)));
+		origin.set_locks(n.exec.local_locks());
+		Self {
+			origin,
+			nodes: vec![n.nodes[1].clone()],
+			_frames: frames,
+		}
+	}
+
+	fn start(&self, job: JobId, req: RunRequest) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+		self.origin.begin(job, &req);
+		let (o, nodes, (tx, mut rx)) = (self.origin.clone(), self.nodes.clone(), mpsc::channel(1024));
+		tokio::spawn(async move {
+			let events = tokio::spawn(async move {
+				let mut evs = Vec::new();
+				while let Some(e) = rx.recv().await {
+					evs.push(e);
+				}
+				evs
+			});
+			o.run(job, req, nodes, tx).await?;
+			let evs = events.await.unwrap();
+			anyhow::ensure!(exit_code(&evs) == Some(0), "{evs:?}");
+			Ok(())
+		})
+	}
+}
+
+/// A request for `dev/thing` in its own folder.
+#[cfg(unix)]
+fn dev_req(n: &Net, i: u32, script: &str) -> RunRequest {
+	let root = n.home.path().join(format!("p{i}"));
+	fs::create_dir_all(&root).unwrap();
+	let mut req = n.req(script);
+	req.root = root.to_string_lossy().into();
+	req.cwd = req.root.clone();
+	req.needs = vec!["dev/thing".into()];
+	req
+}
+
+/// Fails with 9 when another job runs it at the same time.
+#[cfg(unix)]
+fn overlap_script(n: &Net) -> String {
+	let lock = n.home.path().join("lock");
+	format!("mkdir {0} || exit 9; sleep 0.5; rmdir {0}", lock.display())
+}
+
+/// Two jobs run here for this node's own asker never overlap on an `exclusive` capability.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_run_here_never_share_an_exclusive_capability() {
+	let n = net(cfg("alpha", 0), beta_with_dev());
+	let here = Here::new(&n);
+	let script = overlap_script(&n);
+	let jobs: Vec<_> = (0..2)
+		.map(|i| here.start(JobId::random(), dev_req(&n, i, &script)))
+		.collect();
+	for h in jobs {
+		h.await.unwrap().unwrap();
+	}
+}
+
+/// A job run here, then a job from another node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_from_another_node_waits_for_one_run_here() {
+	let n = net(cfg("alpha", 0), beta_with_dev());
+	let here = Here::new(&n);
+	let script = overlap_script(&n);
+	let first = here.start(JobId::random(), dev_req(&n, 0, &script));
+	eventually("the local job to run", || n.home.path().join("lock").exists()).await;
+	let (r, evs) = n.run(dev_req(&n, 1, &script)).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
+	first.await.unwrap().unwrap();
+}
+
+/// A job from another node, then a job run here.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_run_here_waits_for_one_from_another_node() {
+	let n = net(cfg("alpha", 0), beta_with_dev());
+	let here = Here::new(&n);
+	let script = overlap_script(&n);
+	let (first, mut rx) = n.start(dev_req(&n, 0, &script));
+	eventually("the remote job to run", || n.home.path().join("lock").exists()).await;
+	here.start(JobId::random(), dev_req(&n, 1, &script))
+		.await
+		.unwrap()
+		.unwrap();
+	let mut evs = Vec::new();
+	while let Some(e) = rx.recv().await {
+		evs.push(e);
+	}
+	first.await.unwrap().unwrap();
+	assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
+}
+
+/// A job run here ends its wait for a busy capability on cancel and at its time limit.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_run_here_ends_its_wait_on_cancel_and_at_its_limit() {
+	let n = net(cfg("alpha", 0), beta_with_dev());
+	let here = Here::new(&n);
+	let stop = n.home.path().join("stop");
+	let up = n.home.path().join("up");
+	let hold = format!(
+		"touch {}; while [ ! -e '{}' ]; do sleep 0.05; done",
+		up.display(),
+		stop.display()
+	);
+	let holder = here.start(JobId::random(), dev_req(&n, 0, &hold));
+	eventually("the holder to run", || up.exists()).await;
+	let job = JobId::random();
+	let waiter = here.start(job, dev_req(&n, 1, "touch never"));
+	eventually("the waiter to queue", || {
+		here.origin.running().iter().any(|j| j.state == "queued")
+	})
+	.await;
+	assert!(here.origin.cancel(job));
+	let err = waiter.await.unwrap().unwrap_err();
+	assert!(err.to_string().contains("cancelled"), "{err}");
+	let mut limited = dev_req(&n, 2, "touch never");
+	limited.timeout_s = Some(1);
+	let err = here.start(JobId::random(), limited).await.unwrap().unwrap_err();
+	assert!(err.to_string().contains("timed out after 1 s"), "{err}");
+	assert!(!n.home.path().join("p1/never").exists() && !n.home.path().join("p2/never").exists());
+	fs::write(&stop, "").unwrap();
+	holder.await.unwrap().unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_whole_process_group() {
