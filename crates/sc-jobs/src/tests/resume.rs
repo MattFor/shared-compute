@@ -78,7 +78,8 @@ async fn an_executor_sends_a_jobs_frames_again_and_holds_it_until_they_are_in() 
 	for n in ["Output", "Exited", "Artefacts", "Blob", "Done"] {
 		assert!(names.contains(&n), "{names:?}");
 	}
-	assert_eq!(state(&e), ["held"], "kept after its end");
+	// It turns held just after `Done` goes out.
+	eventually("the job to be kept after its end", || state(&e) == ["held"]).await;
 
 	// Everything again, the results read again from the folder it still holds.
 	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
@@ -178,7 +179,7 @@ async fn a_held_job_goes_after_the_grace_without_got() {
 	let (e, mut rx) = executor(home.path(), 1);
 	deliver(&e, JobId::random(), 0, JobMsg::Submit(resumable("true")));
 	until_end(&mut rx).await;
-	assert_eq!(state(&e), ["held"]);
+	eventually("the job to be held", || state(&e) == ["held"]).await;
 	eventually("the grace to end the hold", || e.running().is_empty()).await;
 }
 
