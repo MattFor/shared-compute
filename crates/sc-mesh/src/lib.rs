@@ -159,6 +159,8 @@ struct Inner {
 	hints: Mutex<BTreeMap<String, PathInfo>>,
 	/// Peers found on the local network.
 	lan: Mutex<Lan>,
+	/// The store compaction and outbox task: [`Mesh::shutdown`] waits for it, so no rewrite outlives the mesh.
+	housekeeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Addresses of peers found on the local network (mDNS), tried before their configured dial.
@@ -1493,11 +1495,13 @@ impl Mesh {
 				prekeys: Mutex::new(prekeys),
 				hints: Mutex::default(),
 				lan: Mutex::default(),
+				housekeeping: Mutex::default(),
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
 		tokio::spawn(mesh.clone().gossip_loop(local));
-		tokio::spawn(mesh.clone().housekeeping());
+		let h = tokio::spawn(mesh.clone().housekeeping());
+		*mesh.inner.housekeeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
 		(mesh, rx)
 	}
 
@@ -1927,6 +1931,10 @@ impl Mesh {
 			}
 		})
 		.await;
+		let h = self.inner.housekeeping.lock().unwrap_or_else(|e| e.into_inner()).take();
+		if let Some(h) = h {
+			let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+		}
 	}
 
 	/// Peers found on the local network (name to `host:port` of their TCP listener). Each is dialed there before
@@ -3333,6 +3341,9 @@ impl Mesh {
 		let mut shutdown = self.inner.shutdown.subscribe();
 		let mut compacted: Option<Instant> = None;
 		loop {
+			if *shutdown.borrow() {
+				return;
+			}
 			if compacted.is_none_or(|t| t.elapsed() >= COMPACT_EVERY) {
 				let days = self.st().cfg.mesh.outbox_days;
 				if let Err(e) = self.inner.store.compact(days) {

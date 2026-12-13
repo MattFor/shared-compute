@@ -1532,7 +1532,8 @@ answers `Messages` (empty when none came). Broad targets reach sessions already 
 registered within ten minutes after it. The daemon uses its local arrival time and session start time. If the start
 is unknown, it uses the first local registration time. It ignores the sender's timestamp. A session-specific target
 has no time window. Read-inclusive store lookups may still show an older broad message. Inbox records remain until
-compaction removes records older than `outbox_days`, which defaults to seven days. Any language can talk to the
+compaction removes records older than `outbox_days`, which defaults to seven days. The mesh compacts at start and
+then at intervals; its shutdown waits for a compaction under way. Any language can talk to the
 socket. `sc-proto::api` is the source of truth; the summary below names the requests and leaves out most fields.
 
 ```text
