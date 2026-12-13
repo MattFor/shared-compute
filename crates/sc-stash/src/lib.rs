@@ -289,12 +289,18 @@ impl Stash {
 	/// Record a job's kept results (`JobMsg::Kept`), stored on the executor, so `list`, `get` and `remove` know
 	/// them. Without `--to`, `get` puts the files inside `source[0]`, so the caller should set `source` to the
 	/// job's folder itself rather than take it from the executor. `rules` is what the job asked to have brought
-	/// back; `get` applies it. An id this node knows already is refused: the executor chose it.
+	/// back; `get` applies it. An id this node knows already is refused (the executor chose it), unless it is the
+	/// same kept item: a daemon that took the job up after a restart is told of it again.
 	pub fn record(&self, entry: StashEntry, rules: KeptRules) -> Result<()> {
-		let (id, mut known) = (entry.id.clone(), false);
+		let (id, mut known) = (entry.id.clone(), None);
 		self.update(|recs| {
-			known = recs.iter().any(|r| r.entry.id == entry.id);
-			if !known {
+			known = recs.iter().find(|r| r.entry.id == entry.id).map(|r| {
+				let e = &r.entry;
+				e.kept
+					&& (&e.holder, &e.source, e.size, e.files)
+						== (&entry.holder, &entry.source, entry.size, entry.files)
+			});
+			if known.is_none() {
 				recs.push(Record {
 					entry: StashEntry { kept: true, ..entry },
 					files: Vec::new(),
@@ -303,7 +309,7 @@ impl Stash {
 				});
 			}
 		})?;
-		if known {
+		if known == Some(false) {
 			bail!("item {id} is already in this node's stash records: the kept results were not recorded")
 		}
 		Ok(())
@@ -2710,6 +2716,13 @@ mod tests {
 		);
 		assert!(format!("{:#}", again.unwrap_err()).contains("already in this node's stash records"));
 		assert_eq!(p.a.list()[0].holder, "b", "the first record stands");
+		// The same item again, as a daemon that took the job up hears of it.
+		let same = StashEntry {
+			created_ms: e.created_ms + 1,
+			..e.clone()
+		};
+		p.a.record(same, KeptRules::default()).unwrap();
+		assert_eq!(p.a.list().len(), 1);
 
 		// A record from before `get` checked kept results has no rules.
 		p.a.upsert(Record {
