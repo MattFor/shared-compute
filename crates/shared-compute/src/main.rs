@@ -1012,16 +1012,17 @@ fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
 
 /// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it closes its API.
 async fn stop_daemon(paths: &Paths) -> Result<()> {
-	stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await
+	let _ = stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await?;
+	Ok(())
 }
 
-async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<()> {
+async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<bool> {
 	let deadline = tokio::time::Instant::now() + wait;
 	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
 		Ok(Ok(c)) => c,
 		Ok(Err(_)) => {
 			println!("not running");
-			return Ok(());
+			return Ok(false);
 		}
 		Err(_) => bail!(
 			"the daemon did not answer the initial connection before {} s; see {}",
@@ -1076,15 +1077,17 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Resu
 			paths.log().display()
 		)
 	}
-	if tokio::time::timeout_at(deadline, sc_transport::local::connect(&paths.socket()))
-		.await
-		.is_ok_and(|r| r.is_ok())
-	{
+	let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+	let answering = !remaining.is_zero()
+		&& sc_client::Client::probe(paths, sc_client::PROBE_WAIT.min(remaining))
+			.await
+			.is_ok();
+	if answering {
 		println!("stopped; a new daemon answers already (an agent hook, an MCP server or a peer's link started it)");
 	} else {
 		println!("stopped");
 	}
-	Ok(())
+	Ok(answering)
 }
 
 async fn stop_before_deadline<T>(
@@ -1176,6 +1179,57 @@ mod tests {
 		server.join().unwrap();
 		let error = result.expect("the stop deadline").unwrap_err();
 		assert!(error.to_string().contains("jobs request"), "{error}");
+	}
+
+	#[tokio::test]
+	async fn daemon_stop_ignores_a_silent_socket_after_shutdown() {
+		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+		let home = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(home.path());
+		paths.ensure().unwrap();
+		let mut listener = sc_transport::local::Listener::bind(&paths.socket()).unwrap();
+		let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+		let server = tokio::spawn(async move {
+			// Connection 1: Jobs, then Shutdown after connection 2 (idle) connects.
+			let c1 = listener.accept().await.unwrap();
+			let (r1, mut w1) = sc_transport::local::split(c1);
+			let mut r1 = BufReader::new(r1);
+			let mut line = String::new();
+			r1.read_line(&mut line).await.unwrap();
+			assert!(line.contains(r#""op":"jobs""#), "{line}");
+			w1.write_all(b"{\"type\":\"job_list\",\"jobs\":[]}\n").await.unwrap();
+			let idle = listener.accept().await.unwrap();
+			line.clear();
+			r1.read_line(&mut line).await.unwrap();
+			assert!(line.contains(r#""op":"shutdown""#), "{line}");
+			w1.write_all(b"{\"type\":\"ok\"}\n").await.unwrap();
+			drop(idle);
+			// Keep the listening socket accepting silently, as a dying daemon can before exit.
+			let mut silent = Vec::new();
+			loop {
+				tokio::select! {
+					r = listener.accept() => match r {
+						Ok(s) => silent.push(s),
+						Err(_) => break,
+					},
+					_ = &mut stop_rx => break,
+				}
+			}
+			drop(silent);
+			drop(listener);
+		});
+
+		let answering = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			stop_daemon_with_wait(&paths, std::time::Duration::from_secs(2)),
+		)
+		.await
+		.expect("stop finishes inside its bound")
+		.unwrap();
+		let _ = stop_tx.send(());
+		server.await.unwrap();
+		assert!(!answering, "stop treated a silent socket as a new answering daemon");
 	}
 
 	#[test]

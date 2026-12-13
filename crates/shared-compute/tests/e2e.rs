@@ -2982,6 +2982,114 @@ fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
 	a.ok(&["status"]);
 }
 
+/// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
+#[cfg(unix)]
+fn hold_dying_daemon(paths: &Paths) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+	let lock = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(paths.lock())
+		.unwrap();
+	lock.try_lock().unwrap();
+	let _ = std::fs::remove_file(paths.socket());
+	let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let thread = std::thread::spawn(move || {
+		let mut conns = Vec::new();
+		while rx.try_recv().is_err() {
+			match listener.accept() {
+				Ok((s, _)) => conns.push(s),
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+					std::thread::sleep(Duration::from_millis(20));
+				}
+				Err(_) => break,
+			}
+		}
+		drop(conns);
+		drop(listener);
+		drop(lock);
+	});
+	(tx, thread)
+}
+
+/// A dying daemon holds the lock and still accepts on the socket without answering: `daemon --detach` and
+/// `daemon --foreground` wait for it to let go instead of saying "already running", while a healthy daemon makes a
+/// second `daemon` say so at once.
+#[cfg(unix)]
+#[test]
+fn daemon_start_waits_for_a_dying_daemon_and_skips_a_running_one() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	let _stops = Stops(&a);
+	let paths = Paths::from_home(&a.home);
+	paths.ensure().unwrap();
+
+	// 1. `daemon --detach` waits past a dying stand-in, then starts and answers `status`.
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut detach = a.command(&["daemon", "--detach"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = detach.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --detach returned while the dying stand-in still held the lock and socket"
+	);
+	let out = detach.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --detach failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	a.ok(&["status"]);
+
+	// 2. A healthy running daemon still makes a second `daemon` say "the daemon is already running" at once.
+	let started = Instant::now();
+	let o = a.sc(&["daemon"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(
+		o.stderr.contains("the daemon is already running"),
+		"stderr: {}",
+		o.stderr
+	);
+	assert!(
+		started.elapsed() < Duration::from_secs(3),
+		"second daemon waited {:?}",
+		started.elapsed()
+	);
+	a.ok(&["status"]);
+
+	// 3. `daemon --foreground` also waits past a dying stand-in and starts once it lets go.
+	a.ok(&["daemon", "--stop"]);
+	until("the stopped daemon to release its lock", || {
+		std::fs::File::open(paths.lock()).map_or(true, |f| f.try_lock().is_ok())
+	});
+	let (release, stand_in) = hold_dying_daemon(&paths);
+	let mut fg = a.command(&["daemon", "--foreground"], false).spawn().unwrap();
+	std::thread::sleep(Duration::from_millis(700));
+	let early = fg.try_wait().unwrap();
+	release.send(()).unwrap();
+	stand_in.join().unwrap();
+	assert!(
+		early.is_none(),
+		"daemon --foreground took a dying daemon for a running one"
+	);
+	until("the foreground daemon to answer status", || {
+		a.sc(&["status"]).code == Some(0)
+	});
+	a.ok(&["daemon", "--stop"]);
+	let out = fg.wait_with_output().unwrap();
+	assert!(
+		out.status.success(),
+		"daemon --foreground failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	let stderr = String::from_utf8_lossy(&out.stderr);
+	assert!(!stderr.contains("the daemon is already running"), "stderr: {stderr}");
+}
+
 /// Node `a` alone under `root`, set up but not started.
 #[cfg(unix)]
 fn alone(root: &Path) -> Node {
