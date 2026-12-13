@@ -123,6 +123,55 @@ async fn a_job_is_sent_again_at_most_sixteen_times() {
 	eventually("the job to end", || e.running().is_empty()).await;
 }
 
+/// Ask `e` for `job`'s frames after `after` and take them, up to its last, `n`.
+async fn replayed(e: &Executor, rx: &mut mpsc::Receiver<(String, JobFrame)>, job: JobId, after: u32, n: u32) {
+	deliver(e, job, 0, JobMsg::Resume { after });
+	for seq in after + 1..=n {
+		assert_eq!(frame(rx).await.1.seq, seq, "after {after}");
+	}
+}
+
+/// Only `Resume`s without progress count: a job whose link drops again and again goes on while the origin takes
+/// frames in between, in its results (no `Got` comes there before the end) as in its output.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_replays_without_progress_count() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(resumable("for i in $(seq 60); do echo $i > f$i; done")),
+	);
+	let n = until_end(&mut rx).await.len() as u32;
+	assert!(n > 60, "{n} frames");
+	// Each gap after the origin took more.
+	for after in 0..20 {
+		replayed(&e, &mut rx, job, after, n).await;
+	}
+	// Each after a `Got` that freed frames, from below what the origin asked for before (a new daemon).
+	replayed(&e, &mut rx, job, n - 1, n).await;
+	for got in 20..40 {
+		deliver(&e, job, 0, JobMsg::Got { seq: got });
+		replayed(&e, &mut rx, job, got, n).await;
+	}
+	assert_eq!(state(&e), ["held"]);
+	// Without progress: sixteen, then the job ends.
+	deliver(&e, job, 0, JobMsg::Got { seq: 40 });
+	for _ in 0..crate::resume::MAX_REPLAYS {
+		replayed(&e, &mut rx, job, 40, n).await;
+	}
+	deliver(&e, job, 0, JobMsg::Resume { after: 40 });
+	let (_, f) = frame(&mut rx).await;
+	assert!(
+		refusal(&f).contains("more than 16 times without progress"),
+		"{}",
+		refusal(&f)
+	);
+	eventually("the job to end", || e.running().is_empty()).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_job_goes_after_the_grace_without_got() {
 	let home = tempfile::tempdir().unwrap();

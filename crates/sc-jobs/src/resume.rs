@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// How often an executor sends one job's frames again; one more `Resume` ends the job.
+/// How often an executor sends one job's frames again without progress; one more `Resume` ends the job.
 pub(crate) const MAX_REPLAYS: u32 = 16;
 
 /// A frame kept for sending again: whole, or a `Blob` of the results as where to read it again.
@@ -42,7 +42,10 @@ struct State {
 	closed: bool,
 	/// The job sent its last frame.
 	ended: bool,
+	/// `Resume`s since the origin last made progress.
 	replays: u32,
+	/// The highest `after` a `Resume` asked for.
+	after: u32,
 	/// The replays that may still run.
 	tasks: Vec<tokio::task::AbortHandle>,
 }
@@ -164,6 +167,7 @@ impl Log {
 		while st.items.front().is_some_and(|i| i.0 <= seq) {
 			if let Some((_, _, w)) = st.items.pop_front() {
 				st.bytes -= w;
+				st.replays = 0;
 			}
 		}
 		if st.ended && st.items.is_empty() {
@@ -186,7 +190,9 @@ impl Log {
 	}
 
 	/// Send every kept frame after `after` again, in order, before any new one. An error says why the job cannot be
-	/// taken up: past [`MAX_REPLAYS`], frames it no longer holds, or results it cannot read again.
+	/// taken up: past [`MAX_REPLAYS`] without progress, frames it no longer holds, or results it cannot read again.
+	/// Progress is a `Got` that freed a frame, or an `after` past every one before: either needs frames the origin
+	/// took, so resets stay bounded by the frames sent.
 	pub(crate) async fn replay(&self, tx: &FrameTx, dest: &str, job: JobId, after: u32) -> Result<(), String> {
 		let _order = self.order.lock().await;
 		let items = {
@@ -194,10 +200,6 @@ impl Log {
 			if st.closed {
 				return Err("it ended".into());
 			}
-			if st.replays >= MAX_REPLAYS {
-				return Err(format!("taken up more than {MAX_REPLAYS} times"));
-			}
-			st.replays += 1;
 			let first = st.items.front().map_or(st.last + 1, |i| i.0);
 			if after > st.last || after.saturating_add(1) < first {
 				return Err(format!(
@@ -205,6 +207,13 @@ impl Log {
 					st.last
 				));
 			}
+			if after > st.after {
+				(st.after, st.replays) = (after, 0);
+			}
+			if st.replays >= MAX_REPLAYS {
+				return Err(format!("taken up more than {MAX_REPLAYS} times without progress"));
+			}
+			st.replays += 1;
 			st.items
 				.iter()
 				.filter(|i| i.0 > after)
