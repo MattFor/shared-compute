@@ -62,6 +62,7 @@ mod tests {
 				id: "e36365b8".into(),
 			}),
 			ts_ms: 0,
+			signed: None,
 		};
 		let out = notes_text(std::slice::from_ref(&n));
 		let lines: Vec<&str> = out.lines().collect();
@@ -100,6 +101,7 @@ mod tests {
 			node: "a".into(),
 			session: None,
 			ts_ms: 0,
+			signed: None,
 		};
 		let shown = format_note(&n);
 		assert!(shown.contains("for github.com/app:"), "{shown}");

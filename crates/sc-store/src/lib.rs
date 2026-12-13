@@ -74,7 +74,7 @@ pub struct OutboxRecord {
 /// A mesh note as kept here, or the removal of one (DESIGN.md, Notes).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NoteRecord {
-	/// The note; a removal keeps only its id.
+	/// The note; a removal keeps only its id and, when known, the remover's name and time in `node` and `ts_ms`.
 	pub note: sc_proto::Note,
 	/// When it was removed; `None` while it is live.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,11 +84,41 @@ pub struct NoteRecord {
 	pub seq: u64,
 }
 
+impl NoteRecord {
+	/// The removal this record keeps, as the wire carries it: the remover's own time, or for a removal without a
+	/// remover's name (from an older node) when it arrived here.
+	pub fn gone(&self) -> sc_proto::NoteGone {
+		sc_proto::NoteGone {
+			id: self.note.id,
+			ts_ms: if self.note.node.is_empty() {
+				self.gone_ms.unwrap_or(self.note.ts_ms)
+			} else {
+				self.note.ts_ms
+			},
+			node: self.note.node.clone(),
+		}
+	}
+
+	/// The digest its writer signs; `None` for a removal without a remover's name.
+	pub fn digest(&self) -> Option<[u8; 32]> {
+		match self.gone_ms {
+			None => Some(sc_proto::note_digest(&self.note)),
+			Some(_) if self.note.node.is_empty() => None,
+			Some(_) => Some(sc_proto::gone_digest(&self.gone())),
+		}
+	}
+}
+
+/// 32-byte id of a [`sc_proto::NoteProof`] (`proof.id()`).
+pub type ProofId = [u8; 32];
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum NoteLine {
 	Put(NoteRecord),
 	Forget(MsgId),
+	Proof(sc_proto::NoteProof),
+	ForgetProof(#[serde(with = "hex32")] ProofId),
 }
 
 /// A job as recorded on either side.
@@ -195,9 +225,24 @@ struct Inner {
 	jobs: Vec<JobRecord>,
 	/// Notes and removals by id.
 	notes: HashMap<MsgId, NoteRecord>,
+	/// Verified writer proofs for held notes and removals, keyed by `proof.id()`.
+	note_proofs: HashMap<ProofId, sc_proto::NoteProof>,
+	/// [`NoteRecord::digest`] of each record in `notes` that has one: hashed once, not on every read.
+	note_digests: HashMap<MsgId, [u8; 32]>,
 	/// The highest `NoteRecord::seq` given out.
 	note_seq: u64,
 	files: Files,
+}
+
+impl Inner {
+	/// Hold `rec` in `notes` and its digest in `note_digests`.
+	fn note_index(&mut self, rec: NoteRecord) {
+		match rec.digest() {
+			Some(d) => self.note_digests.insert(rec.note.id, d),
+			None => self.note_digests.remove(&rec.note.id),
+		};
+		self.notes.insert(rec.note.id, rec);
+	}
 }
 
 /// The store.
@@ -262,6 +307,7 @@ impl Store {
 			upsert_job(&mut jobs, r);
 		}
 		let mut notes = HashMap::new();
+		let mut note_proofs = HashMap::new();
 		for l in read_lines::<NoteLine>(&paths.notes())? {
 			match l {
 				NoteLine::Put(r) => {
@@ -270,9 +316,18 @@ impl Store {
 				NoteLine::Forget(id) => {
 					notes.remove(&id);
 				}
+				NoteLine::Proof(p) => {
+					if p.structure_valid() {
+						note_proofs.insert(p.id(), p);
+					}
+				}
+				NoteLine::ForgetProof(pid) => {
+					note_proofs.remove(&pid);
+				}
 			}
 		}
 		let note_seq = notes.values().map(|r: &NoteRecord| r.seq).max().unwrap_or(0);
+		let note_digests = notes.values().filter_map(|r| Some((r.note.id, r.digest()?))).collect();
 		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
 		let files = Files {
 			seen: rewrite(&paths.seen(), seen.lines())?,
@@ -281,7 +336,7 @@ impl Store {
 			inbox: rewrite(&paths.inbox(), inbox.iter())?,
 			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
 			jobs: rewrite(&paths.jobs(), jobs.iter())?,
-			notes: rewrite(&paths.notes(), notes.values().map(|r| NoteLine::Put(r.clone())))?,
+			notes: rewrite(&paths.notes(), note_lines(&notes, &note_proofs))?,
 		};
 		Ok(Self {
 			inner: Mutex::new(Inner {
@@ -291,6 +346,8 @@ impl Store {
 				outbox,
 				jobs,
 				notes,
+				note_proofs,
+				note_digests,
 				note_seq,
 				files,
 			}),
@@ -505,6 +562,16 @@ impl Store {
 		f(&self.lock().notes)
 	}
 
+	/// Read the notes table, the verified writer proofs and each record's [`NoteRecord::digest`] under the store's
+	/// lock.
+	pub fn notes_and_proofs_read<T>(
+		&self,
+		f: impl FnOnce(&HashMap<MsgId, NoteRecord>, &HashMap<ProofId, sc_proto::NoteProof>, &HashMap<MsgId, [u8; 32]>) -> T,
+	) -> T {
+		let g = self.lock();
+		f(&g.notes, &g.note_proofs, &g.note_digests)
+	}
+
 	/// Add or replace a note or removal by its id, with the next arrival number; returns that number.
 	pub fn note_put(&self, mut rec: NoteRecord) -> Result<u64> {
 		let mut g = self.lock();
@@ -512,8 +579,18 @@ impl Store {
 		rec.seq = inner.note_seq + 1;
 		append(&mut inner.files.notes, &NoteLine::Put(rec.clone()))?;
 		inner.note_seq = rec.seq;
-		inner.notes.insert(rec.note.id, rec);
+		inner.note_index(rec);
 		Ok(inner.note_seq)
+	}
+
+	/// Replace an existing note or removal keeping its arrival number (used when upgrading an unsigned entry).
+	pub fn note_replace(&self, rec: NoteRecord) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		append(&mut inner.files.notes, &NoteLine::Put(rec.clone()))?;
+		inner.note_seq = inner.note_seq.max(rec.seq);
+		inner.note_index(rec);
+		Ok(())
 	}
 
 	/// Forget notes and removals entirely (no removal is kept).
@@ -521,8 +598,38 @@ impl Store {
 		let mut g = self.lock();
 		let inner = &mut *g;
 		for id in ids {
+			inner.note_digests.remove(id);
 			if inner.notes.remove(id).is_some() {
 				append(&mut inner.files.notes, &NoteLine::Forget(*id))?;
+			}
+		}
+		Ok(())
+	}
+
+	/// Whether a verified writer proof with `id` is already held.
+	pub fn note_has_proof(&self, id: &ProofId) -> bool {
+		self.lock().note_proofs.contains_key(id)
+	}
+
+	/// Store a verified writer proof if not already held; returns its id.
+	pub fn note_proof_put(&self, proof: sc_proto::NoteProof) -> Result<ProofId> {
+		let pid = proof.id();
+		let mut g = self.lock();
+		let inner = &mut *g;
+		if !inner.note_proofs.contains_key(&pid) {
+			append(&mut inner.files.notes, &NoteLine::Proof(proof.clone()))?;
+			inner.note_proofs.insert(pid, proof);
+		}
+		Ok(pid)
+	}
+
+	/// Drop writer proofs no longer needed by any held note or removal.
+	pub fn note_proofs_forget(&self, ids: &[ProofId]) -> Result<()> {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		for id in ids {
+			if inner.note_proofs.remove(id).is_some() {
+				append(&mut inner.files.notes, &NoteLine::ForgetProof(*id))?;
 			}
 		}
 		Ok(())
@@ -558,7 +665,7 @@ impl Store {
 		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
 		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
 		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
-		inner.files.notes = rewrite(&p.notes(), inner.notes.values().map(|r| NoteLine::Put(r.clone())))?;
+		inner.files.notes = rewrite(&p.notes(), note_lines(&inner.notes, &inner.note_proofs))?;
 		Ok(())
 	}
 }
@@ -630,6 +737,16 @@ fn append<T: Serialize>(f: &mut File, v: &T) -> Result<()> {
 	Ok(())
 }
 
+fn note_lines<'a>(
+	notes: &'a HashMap<MsgId, NoteRecord>,
+	proofs: &'a HashMap<ProofId, sc_proto::NoteProof>,
+) -> impl Iterator<Item = NoteLine> + 'a {
+	notes
+		.values()
+		.map(|r| NoteLine::Put(r.clone()))
+		.chain(proofs.values().cloned().map(NoteLine::Proof))
+}
+
 mod b64 {
 	use serde::{Deserialize, Deserializer, Serializer};
 
@@ -639,6 +756,21 @@ mod b64 {
 
 	pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
 		hex::decode(String::deserialize(d)?).map_err(serde::de::Error::custom)
+	}
+}
+
+mod hex32 {
+	use serde::{Deserialize, Deserializer, Serializer};
+
+	pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+		s.serialize_str(&hex::encode(v))
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+		hex::decode(String::deserialize(d)?)
+			.map_err(serde::de::Error::custom)?
+			.try_into()
+			.map_err(|_| serde::de::Error::custom("proof id length"))
 	}
 }
 
@@ -728,6 +860,7 @@ mod tests {
 				node: "node".into(),
 				session: None,
 				ts_ms: now,
+				signed: None,
 			},
 			gone_ms: None,
 			seq: 1,
@@ -1050,6 +1183,7 @@ mod tests {
 				node: "a".into(),
 				session: None,
 				ts_ms: 1,
+				signed: None,
 			},
 			gone_ms: None,
 			seq: 0,
@@ -1069,6 +1203,95 @@ mod tests {
 		assert_eq!(s.note_put(rec(4)).unwrap(), 4, "numbers go on rising after a restart");
 		s.compact(7).unwrap();
 		assert_eq!(s.notes_read(|m| m.len()), 2);
+	}
+
+	#[test]
+	fn note_proofs_survive_restart_and_compaction_and_forget_drops_them() {
+		let (_d, p, s) = store();
+		let a = sc_proto::Identity::generate("a");
+		let n1 = sc_proto::Note {
+			id: MsgId([1; 16]),
+			project: "p".into(),
+			text: "one".into(),
+			node: "a".into(),
+			session: None,
+			ts_ms: 10,
+			signed: None,
+		};
+		let n2 = sc_proto::Note {
+			id: MsgId([2; 16]),
+			text: "two".into(),
+			..n1.clone()
+		};
+		let seq1 = s
+			.note_put(NoteRecord {
+				note: n1.clone(),
+				gone_ms: None,
+				seq: 0,
+			})
+			.unwrap();
+		let p1 = sc_proto::NoteProof::sign(&a, &[sc_proto::note_digest(&n1)]).unwrap();
+		let p2 = sc_proto::NoteProof::sign(&a, &[sc_proto::note_digest(&n2)]).unwrap();
+		let pid1 = s.note_proof_put(p1.clone()).unwrap();
+		let pid2 = s.note_proof_put(p2).unwrap();
+		assert!(s.note_has_proof(&pid1) && s.note_has_proof(&pid2));
+		s.note_proofs_forget(&[pid2]).unwrap();
+		assert!(!s.note_has_proof(&pid2));
+		// Replace keeps the existing arrival number.
+		let upgraded = sc_proto::Note {
+			text: "one-upgraded".into(),
+			..n1.clone()
+		};
+		s.note_replace(NoteRecord {
+			note: upgraded.clone(),
+			gone_ms: None,
+			seq: seq1,
+		})
+		.unwrap();
+		// The digest index follows every write: a removal by `a`, one from an older node without a name, a forget.
+		let gone = |id: u8, node: &str| NoteRecord {
+			note: sc_proto::Note {
+				id: MsgId([id; 16]),
+				project: String::new(),
+				text: String::new(),
+				node: node.into(),
+				session: None,
+				ts_ms: 20,
+				signed: None,
+			},
+			gone_ms: Some(30),
+			seq: 0,
+		};
+		s.note_put(gone(3, "a")).unwrap();
+		s.note_put(gone(4, "")).unwrap();
+		s.note_put(gone(5, "a")).unwrap();
+		s.notes_forget(&[MsgId([5; 16])]).unwrap();
+		let held = |s: &Store| s.notes_and_proofs_read(|_, _, d| d.clone());
+		let index = held(&s);
+		assert_eq!(index.len(), 2, "{index:?}");
+		assert_eq!(index[&MsgId([1; 16])], sc_proto::note_digest(&upgraded));
+		assert_eq!(index[&MsgId([3; 16])], sc_proto::gone_digest(&gone(3, "a").gone()));
+		assert_eq!(gone(3, "a").gone().ts_ms, 20, "the remover's own time");
+		assert_eq!(
+			gone(4, "").gone().ts_ms,
+			30,
+			"an unnamed removal carries when it arrived"
+		);
+		drop(s);
+
+		let s = Store::open(&p).unwrap();
+		assert_eq!(held(&s), index, "rebuilt at open");
+		s.notes_and_proofs_read(|notes, proofs, _| {
+			assert_eq!(notes[&MsgId([1; 16])].seq, seq1);
+			assert_eq!(notes[&MsgId([1; 16])].note.text, "one-upgraded");
+			assert_eq!(proofs.len(), 1);
+			assert_eq!(proofs[&pid1], p1);
+			proofs[&pid1].verify(&a.public()).unwrap();
+		});
+		s.compact(7).unwrap();
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert!(s.note_has_proof(&pid1) && !s.note_has_proof(&pid2));
 	}
 
 	#[test]

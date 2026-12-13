@@ -1,6 +1,6 @@
-use crate::{ANSWER_BYTES, Notes, check, project_key};
+use crate::{ANSWER_BYTES, Notes, PROOFS_PER_BODY, WriterAuth, check, project_key};
 use sc_config::{NotesConfig, Paths};
-use sc_proto::{Digest, MsgId, Note, NoteGone, NotesBody, SessionAddr};
+use sc_proto::{Digest, Identity, MsgId, Note, NoteGone, NoteProof, NotesBody, SessionAddr};
 use sc_store::Store;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -21,6 +21,10 @@ impl Rng {
 		(0..n)
 			.map(|_| char::from_u32((self.next() % 0x11_0000) as u32).unwrap_or('\u{fffd}'))
 			.collect()
+	}
+
+	fn bytes(&mut self, n: usize) -> Vec<u8> {
+		(0..n).map(|_| self.next() as u8).collect()
 	}
 
 	fn id(&mut self) -> MsgId {
@@ -48,6 +52,7 @@ fn note(id: MsgId, project: String, text: String, node: String, ts_ms: u64) -> N
 			id: "session".into(),
 		}),
 		ts_ms,
+		signed: None,
 	}
 }
 
@@ -56,9 +61,21 @@ fn note_checks_digests_and_answers_handle_hostile_values() {
 	let mut rng = Rng(0x082e_fa98_ec4e_6c89);
 	let dir = tempfile::tempdir().unwrap();
 	let store = Arc::new(Store::open(&Paths::from_home(dir.path())).unwrap());
-	let notes = Notes::new("node", store);
+	let id = Arc::new(Identity::generate("node"));
+	let peer_key = Identity::generate("peer").public();
+	let notes = Notes::new(id, store);
 	let cfg = NotesConfig::default();
 	let now = sc_proto::now_ms();
+	let auth = |w: &str| {
+		if w == "peer" {
+			WriterAuth::Known {
+				key: peer_key.clone(),
+				must_sign: false,
+			}
+		} else {
+			WriterAuth::Refused("unknown")
+		}
+	};
 	for i in 0..96 {
 		let project_len = (rng.next() % 700) as usize;
 		let text_len = (rng.next() % 2500) as usize;
@@ -76,33 +93,41 @@ fn note_checks_digests_and_answers_handle_hostile_values() {
 			assert!(sc_config::is_name(&n.node));
 			assert!(n.ts_ms <= now.saturating_add(sc_proto::MAX_SKEW_MS));
 		}
+		let proof_len = (rng.next() % 256) as usize;
+		let sig_len = (rng.next() % 5000) as usize;
+		let gone_node_len = (rng.next() % 80) as usize;
+		let proof_node_len = (rng.next() % 80) as usize;
 		let body = NotesBody {
 			notes: vec![n],
 			gone: vec![NoteGone {
 				id: rng.id(),
 				ts_ms: rng.next(),
+				node: rng.text(gone_node_len),
 			}],
 			digest: Some(Digest {
 				notes: (0..i).map(|_| rng.id()).collect(),
 				gone: (0..i).map(|_| rng.id()).collect(),
+				unsigned: (0..i).map(|_| rng.id()).collect(),
+				unsigned_gone: (0..i).map(|_| rng.id()).collect(),
 			}),
+			proofs: vec![NoteProof {
+				node: rng.text(proof_node_len),
+				digests: rng.bytes(proof_len),
+				sig: rng.bytes(sig_len),
+			}],
 		};
-		let _ = no_panic(|| notes.take(&cfg, &body, || true));
+		let _ = no_panic(|| notes.take(&cfg, "peer", &body, auth, || true, || true));
 		let digest = body.digest.unwrap();
-		for answer in no_panic(|| notes.answer(&digest)) {
+		for answer in no_panic(|| notes.answer(&digest, true, |_| false)) {
 			assert!(
 				answer
 					.notes
 					.iter()
 					.all(|n| !digest.notes.contains(&n.id) && !digest.gone.contains(&n.id))
 			);
-			let estimate: usize = answer
-				.notes
-				.iter()
-				.map(|n| n.text.len() + n.project.len() + 512)
-				.sum::<usize>()
-				+ answer.gone.len() * 64;
-			assert!(estimate <= ANSWER_BYTES);
+			assert!(answer.proofs.len() <= PROOFS_PER_BODY);
+			let encoded = sc_proto::codec::to_cbor(&answer).unwrap();
+			assert!(encoded.len() <= ANSWER_BYTES, "{} bytes", encoded.len());
 		}
 	}
 	let huge = note(

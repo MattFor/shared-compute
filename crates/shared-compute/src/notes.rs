@@ -44,9 +44,19 @@ fn cwd() -> Result<Option<String>> {
 	Ok(Some(std::env::current_dir()?.display().to_string()))
 }
 
+fn json_notes(notes: &[Note]) -> Vec<Note> {
+	notes
+		.iter()
+		.map(|n| Note {
+			signed: Some(n.signed.unwrap_or(false)),
+			..n.clone()
+		})
+		.collect()
+}
+
 fn print(project: &str, notes: &[Note], json: bool) -> Result<()> {
 	if json {
-		return out::json(&notes);
+		return out::json(&json_notes(notes));
 	}
 	match (notes.is_empty(), project) {
 		(false, _) => println!("{}", sc_agents::notes_text(notes)),
@@ -107,4 +117,31 @@ pub async fn note(paths: &Paths, cmd: NoteCmd, json: bool) -> Result<i32> {
 		other => return Err(unexpected(other)),
 	}
 	Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sc_proto::MsgId;
+
+	#[test]
+	fn json_output_always_shows_whether_each_note_is_signed() {
+		let base = |id: u8, signed: Option<bool>| Note {
+			id: MsgId([id; 16]),
+			project: String::new(),
+			text: "fact".into(),
+			node: "a".into(),
+			session: None,
+			ts_ms: 1,
+			signed,
+		};
+		let out = json_notes(&[base(1, Some(true)), base(2, Some(false)), base(3, None)]);
+		let v = serde_json::to_value(&out).unwrap();
+		assert_eq!(v[0]["signed"], true);
+		assert_eq!(v[1]["signed"], false);
+		assert_eq!(
+			v[2]["signed"], false,
+			"older daemon omitting signed shows as not signed"
+		);
+	}
 }
