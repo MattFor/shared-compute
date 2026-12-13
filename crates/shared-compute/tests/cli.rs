@@ -665,6 +665,51 @@ fn fetch_runs_here_only_when_no_other_machine_can() {
 	}
 }
 
+/// `run`, `fetch`, `push` and `pull` refuse what the MCP fence refuses unless `--hidden`, which needs a terminal.
+#[test]
+fn hidden_folders_need_hidden_and_a_terminal() {
+	let f = fake("", |_| {
+		vec![ApiResponse::Error {
+			message: "stop here".into(),
+		}]
+	});
+	let home = f.path();
+	let ssh = home.join(".ssh");
+	std::fs::create_dir_all(&ssh).unwrap();
+	std::fs::write(ssh.join("id"), "key").unwrap();
+	let key = ssh.join("id").to_string_lossy().into_owned();
+	let cases: [(&Path, Vec<&str>); 4] = [
+		(home, vec!["push", "beta", &key]),
+		(
+			home,
+			vec!["fetch", "https://example.com/x", "-o", ".bashrc", "--on", "beta"],
+		),
+		(home, vec!["pull", "beta", "/srv/x", ".ssh"]),
+		(&ssh, vec!["run", "--on", "beta", "--", "ls"]),
+	];
+	for (dir, args) in cases {
+		let o = sc_in(home, dir, &args, "", &[]);
+		assert!(
+			text(&o.stderr).contains("add --hidden"),
+			"{args:?}: {}",
+			text(&o.stderr)
+		);
+		let mut with = args.clone();
+		with.insert(1, "--hidden");
+		let o = sc_in(home, dir, &with, "y\n", &[]);
+		assert!(
+			!o.status.success() && text(&o.stderr).contains("confirm at a terminal"),
+			"{with:?}: {}",
+			text(&o.stderr)
+		);
+	}
+	assert!(f.seen().is_empty(), "nothing reached the daemon: {:?}", f.seen());
+	// A plain file in the home folder stays open.
+	std::fs::write(home.join("notes.txt"), "x").unwrap();
+	let o = sc(home, &["push", "beta", "notes.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+}
+
 /// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
 #[test]
 fn a_hook_says_why_it_found_no_agent_process() {

@@ -1888,10 +1888,10 @@ shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE,
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
-                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] -- CMD...
+                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
-shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
+shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
@@ -1902,8 +1902,12 @@ shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | l
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]
 shared-compute send TARGET TEXT --attach FILE...  message with files
-shared-compute push NODE PATH...                  files into NODE's received folder
-shared-compute pull NODE PATH [DEST]              a file or folder from NODE (needs `jobs` there)
+shared-compute push NODE PATH... [--hidden]       files into NODE's received folder
+shared-compute pull NODE PATH [DEST] [--hidden]   a file or folder from NODE (needs `jobs` there)
+                                                   run, fetch, push and pull refuse what the MCP fence refuses (a
+                                                   hidden folder of the home folder, shared-compute's own, or a folder
+                                                   holding one) unless --hidden; a person then types y at a terminal,
+                                                   and without one --hidden is refused
 shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [--icon I] [--cwd DIR]
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:

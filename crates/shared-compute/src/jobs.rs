@@ -18,6 +18,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let root = sc_mcp::find_root(&cwd);
 	if !(a.no_inputs && a.no_return && a.outputs.is_empty() && !a.keep_remote) {
 		refuse_home(&root)?;
+		crate::guard::fence(paths, a.hidden, [root.clone()])?;
 	}
 	let (argv, shell) = split_command(a.cmd);
 	let req = RunRequest {

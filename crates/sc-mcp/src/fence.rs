@@ -55,15 +55,7 @@ impl Fence {
 			bail!("{}: give the path without `..`", p.display());
 		}
 		let r = real(p);
-		let hidden = self
-			.home
-			.as_ref()
-			.and_then(|h| r.strip_prefix(h).ok())
-			.and_then(|rest| rest.components().next())
-			.is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-		let inside = self.closed.iter().any(|c| r.starts_with(c));
-		let holds = self.closed.iter().chain(&self.home).any(|c| c.starts_with(&r));
-		if hidden || inside || holds {
+		if self.closes(&r) {
 			bail!(
 				"{}: no MCP tool reads or writes shared-compute's own folders, a hidden folder of the home folder \
 				 (~/.ssh, ~/.config, ~/.local, ...), a folder that holds one of them, or the home folder itself. The \
@@ -73,6 +65,28 @@ impl Fence {
 		}
 		Ok(r)
 	}
+
+	/// Whether real path `r` lies in a closed folder or a hidden folder of the home folder, or holds one of them or
+	/// the home folder.
+	fn closes(&self, r: &Path) -> bool {
+		let hidden = self
+			.home
+			.as_ref()
+			.and_then(|h| r.strip_prefix(h).ok())
+			.and_then(|rest| rest.components().next())
+			.is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+		let inside = self.closed.iter().any(|c| r.starts_with(c));
+		let holds = self.closed.iter().chain(&self.home).any(|c| c.starts_with(r));
+		hidden || inside || holds
+	}
+}
+
+/// `p` as a real path when the fence of this node closes it: the CLI asks for `--hidden` there. A `..` that the
+/// existing folders do not resolve counts as closed.
+pub fn closed(paths: &Paths, p: &Path) -> Option<PathBuf> {
+	let r = real(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+	let up = r.components().any(|c| c == Component::ParentDir);
+	(up || Fence::new(paths).closes(&r)).then_some(r)
 }
 
 /// `p` with its longest existing ancestor resolved (links and all), the rest appended as written.

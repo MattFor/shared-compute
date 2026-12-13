@@ -272,6 +272,10 @@ Pushed and attached files are hash-checked on arrival, kept private to the recei
 `files.keep_days`. A sender needs only `message` there, up to `files.max_mb` per send. `pull` runs as a job on the
 far machine, so it needs `jobs` there.
 
+`run`, `fetch`, `push` and `pull` refuse a hidden folder of the home folder (`~/.ssh`, `~/.config`, ...),
+shared-compute's own folders, and a folder that holds one of them. Add `--hidden` to go on: the command names the
+folder and waits for you to type `y` at a terminal. Without a terminal, `--hidden` is refused.
+
 ## Finding environments
 
 ```sh

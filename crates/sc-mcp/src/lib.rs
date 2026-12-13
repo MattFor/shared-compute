@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 mod fence;
+pub use fence::closed;
 mod jobs;
 pub mod requests;
 mod tools;

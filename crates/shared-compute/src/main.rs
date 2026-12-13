@@ -12,6 +12,7 @@ mod agents;
 #[cfg(test)]
 mod cli_doc;
 mod cmds;
+mod guard;
 mod jobs;
 mod notes;
 mod out;
@@ -161,6 +162,9 @@ enum Cmd {
 		/// File name (default: the URL's last path segment).
 		#[arg(short = 'o', value_name = "NAME")]
 		output: Option<String>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Send files into NODE's received folder.
 	Push {
@@ -169,6 +173,9 @@ enum Cmd {
 		/// Files or folders.
 		#[arg(required = true)]
 		paths: Vec<PathBuf>,
+		/// Allow sending from a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Copy a file or folder from NODE (a job there: needs the `jobs` permission).
 	Pull {
@@ -178,6 +185,9 @@ enum Cmd {
 		path: String,
 		/// Local folder (default: the current one).
 		dest: Option<PathBuf>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Recent and running jobs.
 	Jobs,
@@ -438,6 +448,9 @@ struct RunArgs {
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
+	/// Allow a root in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+	#[arg(long)]
+	hidden: bool,
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
@@ -666,9 +679,29 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			on,
 			keep_remote,
 			output,
-		} => return jobs::fetch(&paths, &url, on, keep_remote, output).await,
-		Cmd::Push { node, paths: files } => return jobs::push(&paths, node, &files).await,
-		Cmd::Pull { node, path, dest } => return jobs::pull(&paths, node, &path, dest).await,
+			hidden,
+		} => {
+			let name = output.clone().unwrap_or_else(|| sc_mcp::fetch_name(&url));
+			guard::fence(&paths, hidden, [std::env::current_dir()?.join(name)])?;
+			return jobs::fetch(&paths, &url, on, keep_remote, output).await;
+		}
+		Cmd::Push {
+			node,
+			paths: files,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, files.iter().cloned())?;
+			return jobs::push(&paths, node, &files).await;
+		}
+		Cmd::Pull {
+			node,
+			path,
+			dest,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, [guard::pull_landing(dest.as_deref(), &path)?])?;
+			return jobs::pull(&paths, node, &path, dest).await;
+		}
 		Cmd::Jobs => cmds::jobs(&paths, json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
