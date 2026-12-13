@@ -1063,6 +1063,30 @@ async fn a_job_whose_origin_never_comes_back_ends_and_a_late_one_is_refused() {
 	assert_eq!(net.records(), 0);
 }
 
+/// A daemon set back to the default takes nothing up: it removes the records its predecessor left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_with_the_default_takes_nothing_up() {
+	let net = Restarts::new(30, 30, true);
+	let (job, run, mut rx) = net.start(net.req("echo started; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	assert_eq!(net.records(), 2);
+	let off = Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		net.alpha.clone(),
+		mpsc::channel(64).0,
+		Arc::new(|_: &str| true),
+	);
+	off.take_up();
+	assert!(off.running().is_empty());
+	assert_eq!(net.records(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_taken_up_without_a_client_is_cancelled_after_the_grace() {
 	let net = Restarts::new(1, 30, true);
