@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A machine that relays between two others now passes on the last messages of a link that one of them closes. Before,
+  a stop could still lose a job's cancel on the way.
+
 ## [1.0.2] - 22:56 CET 13-12-2026
 
 ### Fixed
