@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// How often an executor sends one job's frames again; one more `Resume` ends the job.
@@ -38,11 +38,13 @@ struct State {
 	items: VecDeque<(u32, Item, usize)>,
 	bytes: usize,
 	overflowed: bool,
-	/// Where the results are read again from, once they are being sent.
-	results: Option<PathBuf>,
+	/// The job let go of its results: nothing is kept, and a `Resume` is refused.
+	closed: bool,
 	/// The job sent its last frame.
 	ended: bool,
 	replays: u32,
+	/// The replays that may still run.
+	tasks: Vec<tokio::task::AbortHandle>,
 }
 
 /// What an executor keeps of the frames it sent one job's origin, until the origin acknowledges them (`Got`). Live
@@ -50,9 +52,21 @@ struct State {
 pub(crate) struct Log {
 	order: tokio::sync::Mutex<()>,
 	st: Mutex<State>,
+	/// Where the results are read again from while the job holds them (its workspace lock, its processes dead). A
+	/// read takes this lock, and so does [`Log::close`], so no read happens after the hold.
+	results: Mutex<Option<PathBuf>>,
 	kill: KillTx,
 	/// Set once the job ended and the origin has every frame.
 	released: watch::Sender<bool>,
+}
+
+/// A job's hold on its results: once it drops, no replay reads them (see [`Log::close`]).
+pub(crate) struct Results(Arc<Log>);
+
+impl Drop for Results {
+	fn drop(&mut self) {
+		self.0.close();
+	}
 }
 
 impl Log {
@@ -60,6 +74,7 @@ impl Log {
 		Self {
 			order: tokio::sync::Mutex::new(()),
 			st: Mutex::default(),
+			results: Mutex::default(),
 			kill,
 			released: watch::channel(false).0,
 		}
@@ -68,40 +83,47 @@ impl Log {
 	/// Number `msg`, keep it, and send it. Past [`FRAME_BYTES`] unacknowledged the job is stopped.
 	pub(crate) async fn send(&self, tx: &FrameTx, dest: &str, job: JobId, msg: JobMsg) {
 		let _order = self.order.lock().await;
-		let seq = {
-			let mut st = lock(&self.st);
-			st.last += 1;
-			let item = match (&msg, &st.results) {
-				(
-					JobMsg::Blob {
-						path,
-						offset,
-						data,
-						last,
-					},
-					Some(_),
-				) => Item::Blob {
-					path: path.clone(),
-					offset: *offset,
-					len: data.len(),
-					last: *last,
-				},
-				_ => Item::Msg(Box::new(msg.clone())),
-			};
-			let w = match &item {
-				Item::Blob { path, .. } => 256 + path.len(),
-				Item::Msg(m) => weight(m),
-			};
-			let seq = st.last;
-			st.items.push_back((seq, item, w));
-			st.bytes += w;
-			if st.bytes > FRAME_BYTES && !st.overflowed {
-				st.overflowed = true;
-				set_kill(&self.kill, Kill::Overflow);
-			}
-			seq
-		};
+		let seq = self.keep(&msg);
 		let _ = tx.send((dest.into(), JobFrame { job, seq, msg })).await;
+	}
+
+	/// Number `msg` and keep it, unless the job let go of its frames.
+	fn keep(&self, msg: &JobMsg) -> u32 {
+		let results = lock(&self.results).is_some();
+		let mut st = lock(&self.st);
+		st.last += 1;
+		let seq = st.last;
+		if st.closed {
+			return seq;
+		}
+		let item = match (msg, results) {
+			(
+				JobMsg::Blob {
+					path,
+					offset,
+					data,
+					last,
+				},
+				true,
+			) => Item::Blob {
+				path: path.clone(),
+				offset: *offset,
+				len: data.len(),
+				last: *last,
+			},
+			_ => Item::Msg(Box::new(msg.clone())),
+		};
+		let w = match &item {
+			Item::Blob { path, .. } => 256 + path.len(),
+			Item::Msg(m) => weight(m),
+		};
+		st.items.push_back((seq, item, w));
+		st.bytes += w;
+		if st.bytes > FRAME_BYTES && !st.overflowed {
+			st.overflowed = true;
+			set_kill(&self.kill, Kill::Overflow);
+		}
+		seq
 	}
 
 	/// Whether the job was stopped because the origin acknowledged too little.
@@ -109,9 +131,31 @@ impl Log {
 		lock(&self.st).overflowed
 	}
 
-	/// From now on a `Blob` is kept as where to read it again under `root` (the results, which the job holds).
-	pub(crate) fn results_from(&self, root: &Path) {
-		lock(&self.st).results = Some(root.to_path_buf());
+	/// From now on a `Blob` is kept as where to read it again under `root`, until the [`Results`] drops: the job
+	/// holds its workspace lock and its processes are dead as long as it lives.
+	pub(crate) fn results_from(self: &Arc<Self>, root: &Path) -> Results {
+		*lock(&self.results) = Some(root.to_path_buf());
+		Results(self.clone())
+	}
+
+	/// The job lets go of its results: once this returns, no replay reads them, every replay is stopped (and the
+	/// frames it took dropped with it), nothing is kept and a `Resume` is refused.
+	pub(crate) fn close(&self) {
+		*lock(&self.results) = None;
+		let mut st = lock(&self.st);
+		st.closed = true;
+		st.items = VecDeque::new();
+		st.bytes = 0;
+		for t in st.tasks.drain(..) {
+			t.abort();
+		}
+	}
+
+	/// Run `replay`, a task of [`Log::replay`], until it ends or [`Log::close`] stops it.
+	pub(crate) fn spawn(&self, replay: impl Future<Output = ()> + Send + 'static) {
+		let mut st = lock(&self.st);
+		st.tasks.retain(|t| !t.is_finished());
+		st.tasks.push(tokio::spawn(replay).abort_handle());
 	}
 
 	/// The origin has every frame up to `seq`.
@@ -145,8 +189,11 @@ impl Log {
 	/// taken up: past [`MAX_REPLAYS`], frames it no longer holds, or results it cannot read again.
 	pub(crate) async fn replay(&self, tx: &FrameTx, dest: &str, job: JobId, after: u32) -> Result<(), String> {
 		let _order = self.order.lock().await;
-		let (items, root) = {
+		let items = {
 			let mut st = lock(&self.st);
+			if st.closed {
+				return Err("it ended".into());
+			}
 			if st.replays >= MAX_REPLAYS {
 				return Err(format!("taken up more than {MAX_REPLAYS} times"));
 			}
@@ -158,13 +205,11 @@ impl Log {
 					st.last
 				));
 			}
-			let items: Vec<(u32, Item)> = st
-				.items
+			st.items
 				.iter()
 				.filter(|i| i.0 > after)
 				.map(|i| (i.0, i.1.clone()))
-				.collect();
-			(items, st.results.clone())
+				.collect::<Vec<_>>()
 		};
 		for (seq, item) in items {
 			let msg = match item {
@@ -175,9 +220,13 @@ impl Log {
 					len,
 					last,
 				} => {
-					let root = root.as_deref().ok_or("no results folder")?;
-					let data = read_at(&root.join(&path), offset, len)
-						.map_err(|e| format!("reading {} again: {e}", path.escape_debug()))?;
+					// Under the lock the end of the hold takes: a read is done before it, or not at all.
+					let data = {
+						let root = lock(&self.results);
+						let root = root.as_deref().ok_or("it ended")?;
+						read_at(&root.join(&path), offset, len)
+							.map_err(|e| format!("reading {} again: {e}", path.escape_debug()))?
+					};
 					JobMsg::Blob {
 						path,
 						offset,

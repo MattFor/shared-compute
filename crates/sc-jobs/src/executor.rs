@@ -332,9 +332,9 @@ impl Executor {
 					if e.open {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
 					}
-					let (log, tx, origin, kill) = (log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
-					tokio::spawn(async move {
-						if let Err(why) = log.replay(&tx, &origin, job, after).await {
+					let (l, tx, origin, kill) = (log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
+					log.spawn(async move {
+						if let Err(why) = l.replay(&tx, &origin, job, after).await {
 							tracing::info!("job {job:?} from {origin} not taken up: {why}");
 							refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
 							set_kill(&kill, Kill::Cancel);
@@ -1035,6 +1035,10 @@ async fn job_task(
 		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
 	}
 	lock(&s.st).jobs.remove(&job);
+	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
+	if let Some(l) = &log {
+		l.close();
+	}
 	// After the answer went out: the origin does not wait for this.
 	let s2 = s.clone();
 	let _ = tokio::task::spawn_blocking(move || {
@@ -1218,9 +1222,11 @@ impl Drop for CpuSlot<'_> {
 struct Scratch(Option<PathBuf>);
 
 /// What a finished job keeps while its origin may still take it up: its slots, its workspace and scratch folder
-/// (the results are read again from there). Its exclusive locks are gone, and it waits for no lock (only `Got`, the
-/// grace or a kill), so the rank order of `acquire_slot` holds.
+/// (the results are read again from there). Its exclusive locks are gone. It waits only for `Got`, the grace, a kill
+/// and its own log's order (held by a replay only while it sends), so the rank order of `acquire_slot` holds. Fields
+/// drop in order: the results first, so no replay reads them after the workspace lock.
 struct Hold<'a> {
+	_results: Option<crate::resume::Results>,
 	_slots: (Option<GroupSlot<'a>>, NodeSlot<'a>, Option<CpuSlot<'a>>),
 	_ws: tokio::sync::OwnedMutexGuard<()>,
 	_scratch: Scratch,
@@ -1534,16 +1540,18 @@ async fn run_job<'a>(
 			.map_err(|e| fail(format!("collecting results: {e:#}")))?
 	};
 	hashes.save(&root).map_err(fail)?;
-	if spec.keep_remote {
+	// Dropped before `ws` on every way out: results are read again only under the workspace lock, processes dead.
+	let results = if spec.keep_remote {
 		let entry = keep(s, &asker, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
 		sink.send(JobMsg::Kept { entry }).await;
+		None
 	} else {
-		if let Some(l) = sink.log() {
-			l.results_from(&root);
-		}
+		let results = sink.log().map(|l| l.results_from(&root));
 		send_artefacts(sink, &root, &files).await?;
-	}
+		results
+	};
 	Ok(Hold {
+		_results: results,
 		_slots: (group_slot, node_slot, cpu_slot),
 		_ws: ws,
 		_scratch: scratch,

@@ -234,6 +234,72 @@ async fn unacknowledged_frames_past_the_cap_stop_the_job() {
 	eventually("the job to end", || e.running().is_empty()).await;
 }
 
+/// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
+/// folder of the results for a link out of it, and no byte from outside goes to the origin.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_reads_no_result_after_the_hold_ends() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	// More frames before `sub/f` than the outgoing queue holds, so a replay waits there.
+	let shell = "mkdir a sub; for i in $(seq 100); do echo $i > a/$i; done; printf inside > sub/f";
+	let s = JobSpec {
+		shell: Some(shell.into()),
+		workspace: "w".into(),
+		return_changed: true,
+		resume: true,
+		..spec(vec![])
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	let n = until_end(&mut rx).await.len() as u32;
+	assert!(n > 100, "{n} frames");
+	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
+	eventually("the replay to fill the queue", || rx.len() == rx.max_capacity()).await;
+	deliver(&e, job, 0, JobMsg::Got { seq: n });
+	eventually("the hold to end", || e.running().is_empty()).await;
+
+	let root = Paths::from_home(home.path()).workspaces().join("alpha").join("w");
+	let outside = home.path().join("outside");
+	fs::create_dir_all(&outside).unwrap();
+	// As long as the result, so a read through the link would succeed.
+	fs::write(outside.join("f"), "SECRET").unwrap();
+	fs::remove_dir_all(root.join("sub")).unwrap();
+	std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+	while let Ok(Some((_, f))) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+		if let JobMsg::Blob { path, data, .. } = &f.msg {
+			assert_ne!(data.as_slice(), b"SECRET", "{path} read through the link");
+		}
+	}
+}
+
+/// The end of the hold stops a replay that waits to send, which lets go of the log and the frames it took.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_hold_stops_a_waiting_replay() {
+	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
+	let log = Arc::new(crate::resume::Log::new(kill));
+	let dir = tempfile::tempdir().unwrap();
+	let results = log.results_from(dir.path());
+	let (tx, mut rx) = mpsc::channel(1);
+	let job = JobId::random();
+	for _ in 0..3 {
+		let data = b"x".to_vec();
+		let stream = sc_proto::Stream::Stdout;
+		log.send(&tx, "alpha", job, JobMsg::Output { stream, data }).await;
+		rx.recv().await.unwrap();
+	}
+	let (l, t) = (log.clone(), tx.clone());
+	log.spawn(async move {
+		let _ = l.replay(&t, "alpha", job, 0).await;
+	});
+	eventually("the replay to wait on the full queue", || rx.len() == 1).await;
+	assert_eq!(Arc::strong_count(&log), 3, "the log, its results and the replay");
+	drop(results);
+	eventually("the replay to stop", || Arc::strong_count(&log) == 1).await;
+	assert_eq!(rx.recv().await.unwrap().1.seq, 1);
+	assert!(rx.try_recv().is_err(), "nothing after the end of the hold");
+}
+
 /// Longer than the origin waits between two `Got`s.
 const GOT_DUE: Duration = Duration::from_millis(1500);
 

@@ -725,7 +725,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     once until it takes more. A frame with `seq` 0 (a refusal) always passes.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
-    origin checks the hash as always). The origin sends `Got { seq }` at most once a second or every 4 MiB of
+    origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
+    processes are dead: the end of the hold (and any other end of the job) first stops every replay, waits out a
+    read in progress, and keeps nothing more. The origin sends `Got { seq }` at most once a second or every 4 MiB of
     output, after it wrote `<job>.got`: up to the last `Output` its client has read (the last frame it took while
     every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
     the end. So a new daemon always gets the exit and the whole of the results again.
