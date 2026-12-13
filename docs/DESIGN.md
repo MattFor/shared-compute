@@ -1340,6 +1340,10 @@ loses its results, since nothing is left to take them; its executor ends it on `
 stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait above lets one take over after the
 old daemon releases the lock; `--stop` says when a new one answers already.
 
+`daemon --restart` is the form for an update: it stops the daemon exactly as `--stop` does (it names the jobs the
+stop cancels and waits for the same idle connection), then starts a new one as `--detach` does, or leaves the one a
+client started meanwhile.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -1883,7 +1887,7 @@ shared-compute presence [--active]                 every node's presence and whe
 shared-compute integrate [AGENT...] [--write | --dry-run] [--finish-notice]
                                                    print the hook and MCP entries for installed agents, or merge them
 shared-compute skill [--install [DIR] [--force]]   print the agent skill, or write DIR/shared-compute/SKILL.md
-shared-compute daemon [--foreground | --detach | --stop] | link --from NAME | mcp | hook AGENT EVENT
+shared-compute daemon [--foreground | --detach | --stop | --restart] | link --from NAME | mcp | hook AGENT EVENT
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP

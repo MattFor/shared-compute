@@ -251,6 +251,9 @@ enum Cmd {
 		/// Stop the running daemon (it closes its links cleanly; running jobs are stopped).
 		#[arg(long, conflicts_with_all = ["foreground", "detach"])]
 		stop: bool,
+		/// Stop the running daemon as --stop does, then start a new one in the background (after an update).
+		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop"])]
+		restart: bool,
 	},
 	/// Bridge stdin/stdout to the local daemon as a mesh link (the far end of a dial command).
 	Link {
@@ -682,6 +685,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
+		Cmd::Daemon { restart: true, .. } => {
+			stop_daemon(&paths).await?;
+			// Returns at once when a client already started a new one.
+			sc_daemon::run(paths, true).await?
+		}
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
@@ -1260,6 +1268,8 @@ mod tests {
 		assert!(parse_grants(&["none".into(), "jobs".into()]).is_err() && parse_grants(&["all".into()]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "notify", "t", "--urgency", "loud"]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--foreground", "--detach"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--stop"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--detach"]).is_err());
 		let Cmd::Presence { active } = parse(&["presence", "--active"]).cmd else {
 			panic!()
 		};

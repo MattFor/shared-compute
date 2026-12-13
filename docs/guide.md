@@ -106,7 +106,7 @@ Every `[[group]]` key: [config.md](config.md).
 
 A group's **members** are its peers and the machines they introduce. What they may do on your machine is its
 `[[group]]` table in `config.toml` (every key: [config.md](config.md#group)). `group set` writes these keys and
-reloads the daemon; after editing by hand, restart it (`shared-compute daemon --stop`). Each machine decides for
+reloads the daemon; after editing by hand, restart it (`shared-compute daemon --restart`). Each machine decides for
 itself: the others write their own tables.
 
 Chat only (the defaults):
@@ -299,7 +299,8 @@ names the cap.
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
-restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` names them first.
+restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` and `daemon --restart` name
+them first.
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
