@@ -207,6 +207,13 @@ async fn spawn_detached(paths: &Paths) -> Result<()> {
 		}
 		tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
 	}
+	// It listens but has not answered yet: a slow start (a loaded machine), not a failed one.
+	if tokio::time::timeout(SOCKET_PROBE_WAIT, local::connect(&paths.socket()))
+		.await
+		.is_ok_and(|r| r.is_ok())
+	{
+		return Ok(());
+	}
 	bail!(
 		"the daemon did not answer within {} s; see {}",
 		DETACH_WAIT.as_secs(),
