@@ -795,10 +795,11 @@ machines the operator does not control (group peers); the owner's own machines k
   `bwrap --unshare-all` sandbox starts (user namespaces may be off), `sandbox/podman` when
   `podman info --format json` reports `host.cgroupVersion` `v2`, `host.cgroupManager` `systemd` and `memory`, `pids`
   and `cpu` among `host.cgroupControllers` (the controllers delegated to this user), `podman image exists` confirms
-  `[sandbox] image` is already pulled locally (podman runs with `--pull=never`, so a node without the image does not
-  offer `sandbox/podman`), and `podman run --help` confirms `--timeout` is supported. On cgroup v1 rootless podman
-  ignores the limits below; without a controller it drops that limit or fails each job; without a systemd user
-  session (no user D-Bus) it falls back to `cgroupfs` and ignores all three. podman does not count there.
+  `[sandbox] image` is already pulled locally (podman runs with `--pull=never`), and the help of `podman run` and
+  `podman rm` lists `--timeout` and `--time` (podman 4.0 or newer). Without the image or the options, the probe lists
+  `sandbox/podman` as `Down` with what to do there, and the placement note and the refusal quote it. On cgroup v1
+  rootless podman ignores the limits below; without a controller it drops that limit or fails each job; without a
+  systemd user session (no user D-Bus) it falls back to `cgroupfs` and ignores all three. podman does not count there.
   Without one, a sandboxed job is `Rejected` with the reason before anything is synced; it never runs unsandboxed.
 - **bubblewrap**: `--unshare-all` (new user, pid, ipc, uts, network and cgroup namespaces; `--share-net` only with
   `[sandbox] network = true`), `--die-with-parent`, `--new-session`; `[sandbox] ro_binds` bound read-only (`/usr`,

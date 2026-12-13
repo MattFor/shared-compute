@@ -133,7 +133,13 @@ fn score(
 						.iter()
 						.any(|x| x.id.starts_with("sandbox/") && x.state == CapState::Ready) =>
 					{
-						exclude(&mut c, "offers no sandbox (sandboxed job)".into())
+						let why: String = i
+							.caps
+							.iter()
+							.filter(|x| x.id.starts_with("sandbox/") && x.state == CapState::Down)
+							.map(|x| format!(": {}", x.description))
+							.collect();
+						exclude(&mut c, format!("offers no sandbox (sandboxed job){why}"))
 					}
 					_ => {}
 				}
@@ -867,10 +873,12 @@ mod tests {
 		let mut vm = cap("vm/test", true, CapState::Ready);
 		let mut safe_vm = cap("vm/safe", true, CapState::Ready);
 		safe_vm.attrs.insert("sandbox_ok".into(), "true".into());
+		let mut broken = cap("sandbox/podman", false, CapState::Down);
+		broken.description = "podman image x is missing: run 'podman pull x' on this node".into();
 		let nodes = vec![
 			node("plain", 8, vec![cap("os/linux", false, CapState::Ready)]),
 			node("bwrap", 4, vec![cap("sandbox/bwrap", false, CapState::Ready)]),
-			node("broken", 16, vec![cap("sandbox/podman", false, CapState::Down)]),
+			node("broken", 16, vec![broken]),
 			node(
 				"vms",
 				2,
@@ -891,6 +899,12 @@ mod tests {
 				.any(|n| n == "offers no sandbox (sandboxed job)")
 		);
 		assert!(!get(&c, "broken").eligible, "a sandbox that is down does not count");
+		assert!(
+			get(&c, "broken").notes.iter().any(|n| n
+				== "offers no sandbox (sandboxed job): podman image x is missing: run 'podman pull x' on this node"),
+			"{:?}",
+			get(&c, "broken").notes
+		);
 		assert!(
 			place(&nodes, "me", &req(&[]), 0.0, &|_| false)[0].node == "broken",
 			"only sandboxed jobs care"

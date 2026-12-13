@@ -670,88 +670,91 @@ async fn podman_is_a_sandbox_only_with_cgroup_v2_the_controllers_delegated_and_s
 		("host: cgroupVersion v2".into(), false),
 	];
 	for (info, want) in cases {
-		let bin = tempfile::tempdir().unwrap();
-		std::fs::write(bin.path().join("info.json"), format!("{info}\n")).unwrap();
-		let json = bin.path().join("info.json");
-		fake_tool(
-			bin.path(),
-			"podman",
-			&format!(
-				"case \"$1 $2\" in \
-				 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
-				 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'docker.io/library/debian:stable-slim' ] ;; \
-				 'run --help') echo '      --timeout uint   Maximum length of time' ;; \
-				 *) exit 1 ;; \
-				 esac",
-				json.display()
-			),
-		);
-		let cfg = sc_config::SandboxConfig {
-			backend: sc_config::SandboxBackend::Podman,
-			..Default::default()
-		};
-		let caps = sandbox_caps(cfg, bin.path().to_string_lossy().into()).await;
+		let caps = podman_caps(&info, RUN_HELP, RM_HELP, DEFAULT_IMAGE).await;
 		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "{info}");
+		assert_eq!(ready(&caps), want, "{info}");
 	}
 
-	// Missing or empty image: podman runs with --pull=never, so a node without the image does not offer it.
+	// Limits held, but no image or an old podman: listed down, with what to do on this node.
 	let good = format!(r#"{{"host":{{"cgroupVersion":"v2","cgroupManager":"systemd","cgroupControllers":{all}}}}}"#);
+	for (image, run_help, rm_help, why) in [
+		(DEFAULT_IMAGE, RUN_HELP, RM_HELP, None),
+		("missing:1", RUN_HELP, RM_HELP, Some("podman pull missing:1")),
+		("", RUN_HELP, RM_HELP, Some("no [sandbox] image is set")),
+		(
+			DEFAULT_IMAGE,
+			"      --stop-timeout uint   Timeout",
+			RM_HELP,
+			Some("podman 4.0"),
+		),
+		(
+			DEFAULT_IMAGE,
+			"      --health-timeout string   Health timeout",
+			RM_HELP,
+			Some("podman 4.0"),
+		),
+		(DEFAULT_IMAGE, "", RM_HELP, Some("podman 4.0")),
+		(
+			DEFAULT_IMAGE,
+			RUN_HELP,
+			"  -f, --force   Force removal",
+			Some("podman 4.0"),
+		),
+		(
+			DEFAULT_IMAGE,
+			RUN_HELP,
+			"      --timeout uint   Seconds",
+			Some("podman 4.0"),
+		),
+	] {
+		let caps = podman_caps(&good, run_help, rm_help, image).await;
+		let case = format!("image={image:?} run={run_help:?} rm={rm_help:?}");
+		assert_eq!(ready(&caps), why.is_none(), "{case}: {caps:?}");
+		if let Some(w) = why {
+			let c = caps.iter().find(|c| c.id == "sandbox/podman").expect(&case);
+			assert!(c.state == CapState::Down && c.description.contains(w), "{case}: {c:?}");
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+const DEFAULT_IMAGE: &str = "docker.io/library/debian:stable-slim";
+#[cfg(target_os = "linux")]
+const RUN_HELP: &str = "      --timeout uint   Maximum length of time";
+#[cfg(target_os = "linux")]
+const RM_HELP: &str = "  -t, --time int   Seconds to wait for stop";
+
+#[cfg(target_os = "linux")]
+fn ready(caps: &[Capability]) -> bool {
+	caps.iter()
+		.any(|c| c.id == "sandbox/podman" && c.state == CapState::Ready)
+}
+
+/// The podman sandbox caps with a fake podman: `info` prints `info`, only `DEFAULT_IMAGE` exists, and the help
+/// texts of `run` and `rm` are given.
+#[cfg(target_os = "linux")]
+async fn podman_caps(info: &str, run_help: &str, rm_help: &str, image: &str) -> Vec<Capability> {
 	let bin = tempfile::tempdir().unwrap();
 	let json = bin.path().join("info.json");
-	std::fs::write(&json, format!("{good}\n")).unwrap();
+	std::fs::write(&json, format!("{info}\n")).unwrap();
 	fake_tool(
 		bin.path(),
 		"podman",
 		&format!(
 			"case \"$1 $2\" in \
 			 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
-			 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'present:1' ] ;; \
-			 'run --help') echo '      --timeout uint   Maximum length of time' ;; \
+			 'image exists') [ \"$3\" = -- ] && [ \"$4\" = '{DEFAULT_IMAGE}' ] ;; \
+			 'run --help') echo '{run_help}' ;; \
+			 'rm --help') echo '{rm_help}' ;; \
 			 *) exit 1 ;; \
 			 esac",
 			json.display()
 		),
 	);
-	let path = bin.path().to_string_lossy().to_string();
-	for (image, want) in [("present:1", true), ("missing:1", false), ("", false)] {
-		let cfg = sc_config::SandboxConfig {
-			backend: sc_config::SandboxBackend::Podman,
-			image: image.into(),
-			..Default::default()
-		};
-		let caps = sandbox_caps(cfg, path.clone()).await;
-		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "image={image:?}");
-	}
-
-	// Missing --timeout in `podman run --help`: only `--stop-timeout` does not count.
-	for (help, want) in [
-		("      --timeout uint   Maximum length of time", true),
-		("      --stop-timeout uint   Timeout before SIGKILL", false),
-		("      --health-timeout string   Health timeout", false),
-		("", false),
-	] {
-		let bin = tempfile::tempdir().unwrap();
-		let json = bin.path().join("info.json");
-		std::fs::write(&json, format!("{good}\n")).unwrap();
-		fake_tool(
-			bin.path(),
-			"podman",
-			&format!(
-				"case \"$1 $2\" in \
-				 'info --format') [ \"$3\" = json ] && while read -r l; do echo \"$l\"; done < '{}' ;; \
-				 'image exists') [ \"$3\" = -- ] && [ \"$4\" = 'present:1' ] ;; \
-				 'run --help') echo '{help}' ;; \
-				 *) exit 1 ;; \
-				 esac",
-				json.display()
-			),
-		);
-		let cfg = sc_config::SandboxConfig {
-			backend: sc_config::SandboxBackend::Podman,
-			image: "present:1".into(),
-			..Default::default()
-		};
-		let caps = sandbox_caps(cfg, bin.path().to_string_lossy().into()).await;
-		assert_eq!(caps.iter().any(|c| c.id == "sandbox/podman"), want, "help={help:?}");
-	}
+	let cfg = sc_config::SandboxConfig {
+		backend: sc_config::SandboxBackend::Podman,
+		image: image.into(),
+		..Default::default()
+	};
+	sandbox_caps(cfg, bin.path().to_string_lossy().into()).await
 }

@@ -42,7 +42,7 @@ async fn probed_with(cfg: SandboxConfig) -> Option<Vec<Capability>> {
 	} else {
 		("sandbox/bwrap", "bubblewrap")
 	};
-	if !caps.iter().any(|c| c.id == id) {
+	if !caps.iter().any(|c| c.id == id && c.state == CapState::Ready) {
 		if backend == PODMAN
 			&& let Some(podman) = crate::run::which(&path, "podman")
 			&& !std::process::Command::new(podman)
@@ -543,19 +543,19 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 async fn a_podman_job_fails_with_a_missing_image_and_never_pulls() {
 	let Some(caps) = probed(PODMAN).await else { return };
 	let missing = "localhost/sc-missing-image-test:never";
-	// The probe itself does not offer podman when [sandbox] image is not pulled locally.
+	// The probe lists podman down when [sandbox] image is not pulled locally, saying what to pull.
 	let path = std::env::var("PATH").unwrap();
 	let missing_cfg = SandboxConfig {
 		backend: PODMAN,
 		image: missing.into(),
 		..Default::default()
 	};
+	let down = sc_caps::sandbox_caps(missing_cfg.clone(), path).await;
 	assert!(
-		!sc_caps::sandbox_caps(missing_cfg.clone(), path)
-			.await
-			.iter()
-			.any(|c| c.id == "sandbox/podman"),
-		"probe must not advertise podman without its image"
+		down.iter().any(|c| c.id == "sandbox/podman"
+			&& c.state == CapState::Down
+			&& c.description.contains(&format!("podman pull {missing}"))),
+		"probe must list podman down without its image: {down:?}"
 	);
 	// If the image vanished after the last probe, the job still never pulls and fails with one clear line.
 	let mut beta = cfg("beta", 2);
@@ -819,6 +819,17 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 		..bwrap.clone()
 	};
 	assert!(exec(cfg("beta", 2)).check("alpha", &flagged, &[down]).is_err());
+	let no_image = Capability {
+		id: "sandbox/podman".into(),
+		description: "podman image x is missing: run 'podman pull x' on this node".into(),
+		state: CapState::Down,
+		..Default::default()
+	};
+	let why = exec(cfg("beta", 2)).check("alpha", &flagged, &[no_image]).unwrap_err();
+	assert!(
+		why.ends_with("so no sandboxed jobs: podman image x is missing: run 'podman pull x' on this node"),
+		"{why}"
+	);
 	assert!(
 		exec(cfg("beta", 2)).check("alpha", &plain, &[]).is_ok(),
 		"unflagged jobs need none"

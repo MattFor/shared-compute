@@ -653,8 +653,8 @@ fn parse_ollama_list(text: &str) -> Vec<Capability> {
 
 /// `sandbox/bwrap` and `sandbox/podman` for the sandboxes that work here and `[sandbox] backend` allows: bwrap must
 /// start a throwaway sandbox (user namespaces may be off), podman must be able to hold a job to its limits
-/// ([`podman_limits`]) and already hold `[sandbox] image` locally (podman runs with `--pull=never`). Executors run
-/// sandboxed jobs only with a backend listed here.
+/// ([`podman_limits`]); without `[sandbox] image` pulled locally (podman runs with `--pull=never`) or the options
+/// jobs use it is listed `Down` with what to do. Executors run sandboxed jobs only with a backend listed `Ready`.
 pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Vec<Capability> {
 	use sc_config::SandboxBackend as B;
 	let mut caps = Vec::new();
@@ -686,15 +686,30 @@ pub async fn sandbox_caps(cfg: sc_config::SandboxConfig, path_env: String) -> Ve
 		&& o.ok
 		&& podman_limits(&o.stdout)
 	{
-		let (has_image, has_timeout) = tokio::join!(
+		let (has_image, has_options) = tokio::join!(
 			podman_has_image(&p, &cfg.image, &path_env),
-			podman_has_timeout(&p, &path_env),
+			podman_has_options(&p, &path_env),
 		);
-		if has_image && has_timeout {
-			let mut c = cap("sandbox/podman", "podman sandbox for jobs");
-			c.attrs.insert("image".into(), cfg.image);
-			caps.push(c);
+		// Down, not left out: placement and refusals then say what to do on this node.
+		let down = if !has_options {
+			Some("podman is too old for jobs (no 'run --timeout' or 'rm --time'): install podman 4.0 or newer".into())
+		} else if cfg.image.is_empty() {
+			Some("no [sandbox] image is set: set one and run 'podman pull IMAGE' on this node".into())
+		} else if !has_image {
+			Some(format!(
+				"podman image {0} is missing: run 'podman pull {0}' on this node",
+				cfg.image
+			))
+		} else {
+			None
+		};
+		let mut c = cap("sandbox/podman", "podman sandbox for jobs");
+		if let Some(d) = down {
+			c.description = d;
+			c.state = CapState::Down;
 		}
+		c.attrs.insert("image".into(), cfg.image);
+		caps.push(c);
 	}
 	caps
 }
@@ -707,16 +722,18 @@ async fn podman_has_image(prog: &Path, image: &str, path_env: &str) -> bool {
 			.is_some_and(|o| o.ok)
 }
 
-/// Whether this podman build accepts `podman run --timeout` (container-side runtime ceiling).
-async fn podman_has_timeout(prog: &Path, path_env: &str) -> bool {
-	run(prog, &["run", "--help"], Some(path_env), &[])
-		.await
-		.is_some_and(|o| {
+/// Whether this podman takes the options jobs use: `run --timeout` (podman 3.2) and `rm --time` (podman 4.0).
+async fn podman_has_options(prog: &Path, path_env: &str) -> bool {
+	let has = |args: &'static [&'static str], flag: &'static str| async move {
+		run(prog, args, Some(path_env), &[]).await.is_some_and(|o| {
 			o.ok && o
 				.stdout
 				.split_whitespace()
-				.any(|w| w == "--timeout" || w.starts_with("--timeout="))
+				.any(|w| w == flag || w.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
 		})
+	};
+	let (timeout, time) = tokio::join!(has(&["run", "--help"], "--timeout"), has(&["rm", "--help"], "--time"));
+	timeout && time
 }
 
 /// Whether podman can hold a job to `--memory`, `--pids-limit` and `--cpus`: cgroup v2 with the `memory`, `pids` and

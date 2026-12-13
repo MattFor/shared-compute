@@ -94,8 +94,13 @@ pub(crate) fn mode(
 			}));
 		}
 	}
+	let why: String = caps
+		.iter()
+		.filter(|c| c.state == CapState::Down && names.iter().any(|n| c.id == format!("sandbox/{n}")))
+		.map(|c| format!(": {}", c.description))
+		.collect();
 	Err(format!(
-		"no working sandbox here ({}), so no sandboxed jobs",
+		"no working sandbox here ({}), so no sandboxed jobs{why}",
 		names.join(" or ")
 	))
 }
