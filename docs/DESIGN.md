@@ -883,10 +883,12 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   hold, its removals the sender does not hold as removals, and signed replacements for items the sender holds
   unsigned, in CBOR-encoded bodies of at most 256 KiB and at most 64 proofs. It answers any digest from a peer it
   takes notes from once that peer's `NodeInfo` is known, at most 10 per peer an hour: a node sends a digest only to
-  a peer it takes notes from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent
-  that peer a digest within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a
-  node also sends its digest to each such peer it has sent none since it started: a peer whose `notes_from` came to
-  name it after it came up. The caps keep a digest under 20,000 ids, well inside one frame.
+  a peer it takes notes from, so the sender takes the answer even before its new `NodeInfo` arrived. A digest that
+  comes before its sender's `NodeInfo` is held, the newest one per peer, and answered within 5 seconds after that
+  `NodeInfo` arrives. Unless it sent that peer a digest within the last minute, it sends its own too, so one digest
+  syncs both ways. Every 5 seconds a node also sends its digest to each such peer it has sent none since it started:
+  a peer whose `notes_from` came to name it after it came up. The caps keep a digest under 20,000 ids, well inside
+  one frame.
 - **Proof of the writer**: every note and removal is vouched for by a `NoteProof` signed by its writer's composite
   identity key (`NOTE_PROOF_CONTEXT || node || count || digests`). Each 32-byte digest is the domain-separated
   SHA3-256 of every field that matters: for a note (`shared-compute note v1`) its `id`, `project`, `text`, `node`,
@@ -923,33 +925,51 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   until the writer's `NodeInfo` arrives. A note a new node wrote and an older node passed on arrives without its
   proof and is refused. The writer's `NodeInfo` does cross the older node, so a new node that reaches the writer
   only through an older one hides the writer's earlier notes too, until the older node is updated.
-- **Limits of the proof**: a relay that holds a writer's older signed `NodeInfo` (`notes_signed = false`) can
-  replay it within the 30 minutes gossip lives, to a node that holds no `NodeInfo` for that writer (after a
-  restart). Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name;
-  they stop showing once it does. At start a node signs every note in its store that names it, so a note forged
-  under its name before it signed becomes its own.
+- **Limits of the proof**: a relay that holds a writer's older signed `NodeInfo` (`notes_signed = false`) can make
+  a node take it again, by the mesh's rules for `NodeInfo`:
+  - after the node restarts: a `NodeInfo` under 30 minutes old (the time gossip lives), or an older one together
+    with a signed heartbeat of the writer that names its `seq` and is still live (at most 16 minutes old for a
+    writer reached through relays, 6 minutes for a neighbour);
+  - while the node runs and sees the writer offline and not linked (no sign of life for `mesh.offline_s`): a
+    `NodeInfo` this node never took, at most `offline_s` + 2 × 5 minutes + 5 minutes of clock skew old, so 16
+    minutes at the default `offline_s` of 60 seconds.
+
+  Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name; they stop
+  showing once it does. Both cases need a relay that is an own `notes` peer, and both close within 16 to 30 minutes
+  after the writer last ran a build that did not sign. At start a node signs every note in its store that names
+  it, so a note forged under its name before it signed becomes its own.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
   line with no hidden character (`sc_config::text::is_hidden`), a `node` that passes `is_name`, a session whose
   node passes it too and whose agent and id are at most 128 characters, and a `ts_ms` at most 5 minutes ahead of
   this node's clock. A removal's `ts_ms` meets the same clock rule and its `node` (when set) passes `is_name`.
   Anything else is dropped. At most `notes.per_peer_hour` notes and removals from one peer count per hour, catch-up
-  included; the rest is dropped and comes with the next catch-up. Signature checks are bounded too: at most 64
-  proofs are inspected and checked per `NotesBody` (`PROOFS_PER_BODY`) and at most 128 composite verifications per
-  peer per minute (`PROOFS_PER_MINUTE`). Proofs already held in the store are reused without re-verifying, and
-  irrelevant proofs are skipped before verifying. The defaults let a whole store through in one catch-up. A body
-  that carries only a digest costs no pass over the store, and the proofs a node keeps are chosen in one pass, so a
-  writer that signs each note on its own costs linear time.
+  included; the rest is dropped and comes with the next catch-up. Every piece of work a body causes is paid for
+  first, from one of two allowances per peer:
+  - each note and removal spends one of `notes.per_peer_hour` before it is hashed; the first refusal ends the rest
+    of the body, which is counted at once;
+  - each proof spends one of 128 a minute (`PROOFS_PER_MINUTE`) before any store read when it is malformed, not
+    held here, a second copy, or held but covers no note or removal of the body; that unit also pays for its
+    composite signature check. A held proof that covers an item of the body is free. A proof that names a writer
+    this node does not take notes from is refused at once and free, since a peer in a partial mesh passes such
+    proofs on in good faith. At most 64 proofs of a body are looked at (`PROOFS_PER_BODY`).
+
+  A body that spent nothing costs no pass over the store. One that spent costs one pass, and three when it writes
+  a note, a removal or a proof. So in an hour a peer can make this node do at most 3 × (`per_peer_hour` + 60 × 128)
+  passes. The defaults let a whole store through in one catch-up. The proofs a node keeps are chosen in one pass,
+  so a writer that signs each note on its own costs linear time.
 - **Sessions**: a hook whose event shows text sets `Register.notes` and gets `Registered { hint, notes }`. The
   first such call for a session (its start, or its first event after the daemon started) gets the project's newest
   notes; later calls get the project's notes that arrived since the session's last call. Both are newest first, at
   most 10 notes and 4 KiB of text (at least one note). A session is never shown a note it wrote. The daemon keeps,
   for each session, the arrival number of the newest note it was shown, for at most 1024 sessions, the least
   recently used going first. A daemon restart forgets them, so each session sees its project's newest notes once
-  more. Notes of the whole mesh show only in `note ls`, `note find` and `find_notes`.
+  more. A held note that was hidden (its writer signs and its proof had not come) gets a new arrival number when its
+  proof arrives, with the note or alone, so each session's hook shows it once. Notes of the whole mesh show only in
+  `note ls`, `note find` and `find_notes`.
 - **Not messages**: a note never wakes a session, never enters an inbox, never counts towards a chat limit and
   never gets a receipt.
-- **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room,
-  and the daemon logs how many notes from a peer it did not keep, by reason.
+- **Full**: a full store refuses nothing silently. `note add` and `save_note` name each note that went to make room
+  (except a hidden one), and the daemon logs how many notes from a peer it did not keep, by reason.
 - **No trust change**: no hook and no MCP tool changes `allow`; the MCP tools read and save notes only.
 
 ### Workspaces
