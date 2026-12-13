@@ -1357,7 +1357,7 @@ async fn write_loop(
 		};
 		let t = Instant::now();
 		if w.write_all(&wire).await.is_err() || (q.is_empty() && w.flush().await.is_err()) {
-			q.close("write failed");
+			q.close(WRITE_FAILED);
 			return;
 		}
 		stats.note_sent(tally, wire.len());
@@ -1394,6 +1394,11 @@ async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>
 async fn stopped(rx: &mut watch::Receiver<bool>) {
 	let _ = rx.wait_for(|v| *v).await;
 }
+
+/// Why a link closes when its own writer fails.
+const WRITE_FAILED: &str = "write failed";
+/// How long a closing link waits for its peer's last bytes, and for its own to go.
+const LINGER: Duration = Duration::from_secs(2);
 
 async fn closed_reason(rx: &mut watch::Receiver<Option<String>>) -> String {
 	rx.wait_for(Option::is_some)
@@ -2558,10 +2563,21 @@ impl Mesh {
 		let mut answered = (tokio::time::Instant::now(), 0);
 		// Beats this link's peer may still send now, and when that was counted: see `BEATS_PER_S`.
 		let mut beats = (BEAT_BURST, tokio::time::Instant::now());
+		// A failed write mostly means the peer closed: what it sent before, its last frames, still waits to be read.
+		let mut drain: Option<tokio::time::Instant> = None;
 		let end = loop {
 			let f = tokio::select! {
 				f = link::read_sized(&mut reader, &noise, &mut received) => f,
-				r = closed_reason(&mut closed) => break End::Closed(r),
+				r = closed_reason(&mut closed), if drain.is_none() => {
+					if r == WRITE_FAILED {
+						drain = Some(tokio::time::Instant::now() + LINGER);
+						continue;
+					}
+					break End::Closed(r)
+				}
+				() = tokio::time::sleep_until(drain.unwrap_or_else(tokio::time::Instant::now)), if drain.is_some() => {
+					break End::Closed(WRITE_FAILED.into())
+				}
 				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
 			};
 			last_rx.store(now_ms(), Ordering::Relaxed);
@@ -2634,10 +2650,13 @@ impl Mesh {
 			}
 		};
 		self.emit(events).await;
-		if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
-			.await
-			.is_err()
-		{
+		// Read on, unheard, until the peer ends too: a socket closed with bytes unread may reset, and a reset loses
+		// what this end sent last, its `Close` with it.
+		let linger = async {
+			let _ = (&mut writer_task).await;
+			while let Ok(Some(_)) = link::read_sized(&mut reader, &noise, &mut received).await {}
+		};
+		if tokio::time::timeout(LINGER, linger).await.is_err() {
 			writer_task.abort();
 		}
 		match &end {
