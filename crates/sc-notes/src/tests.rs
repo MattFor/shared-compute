@@ -820,7 +820,8 @@ fn forged_proofs_that_reach_the_signature_check_are_refused() {
 		..Default::default()
 	});
 	assert_eq!((t.removed, t.skipped.get("bad note signature")), (0, Some(&2)), "{t:?}");
-	assert_eq!(checks, 5, "every forgery reached the signature check");
+	// The "bad note signature" counts above show each forgery failed its signature check; each paid one unit.
+	assert_eq!(checks, 5);
 	assert_eq!(ids(&receiver.list(None, true, &[], none)), [3]);
 }
 
@@ -1059,7 +1060,7 @@ fn signature_checks_are_bounded_per_body_and_by_quota() {
 	assert_eq!(t.kept, 2);
 	assert_eq!(t.skipped.get("over signature check limit"), Some(&5)); // 1 proof stop + 4 unsigned notes
 
-	// 3. Already-stored proofs and irrelevant proofs consume zero signature checks.
+	// 3. A held proof that covers an item of the body is free; an irrelevant one pays one unit and is not checked.
 	let mut checks = 0usize;
 	let irrelevant = NoteProof::sign(&id_b, &[sc_proto::pq::sha3_256(b"unrelated")]).unwrap();
 	let _ = a2
@@ -1079,7 +1080,7 @@ fn signature_checks_are_bounded_per_body_and_by_quota() {
 			},
 		)
 		.unwrap();
-	assert_eq!(checks, 0, "cached and irrelevant proofs cost zero verifications");
+	assert_eq!(checks, 1, "only the irrelevant proof paid");
 }
 
 /// The figures DESIGN.md gives for a full set at the default caps: 1000 live notes of 2 KiB in 10 projects and 1000
@@ -1197,4 +1198,100 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 		 take {take_ms} ms); a proof per item would add {naive_wire} B and {naive_disk} B",
 		answers.len()
 	);
+}
+
+/// A peer that floods bodies makes `take` do only what its allowances pay for: a body that paid nothing costs no
+/// pass over the store, one that paid costs at most three, and each body asks at most once past an allowance.
+#[test]
+fn a_flooding_peer_cannot_make_take_work_past_its_allowance() {
+	let (_d, _id_a, _s, a) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
+	let cfg = NotesConfig::default();
+	let held: Vec<Note> = (1..=50).map(|i| note(i, "b", "p", u64::from(i))).collect();
+	a.take(&cfg, "b", &sign_notes(&id_b, held.clone()), &auth, || true, || true)
+		.unwrap();
+	let sha = |k: u32| sc_proto::pq::sha3_256(&k.to_be_bytes());
+	let irrelevant = NoteProof::sign(&id_b, &[sha(0)]).unwrap();
+	let wide = NoteProof::sign(&id_b, &(1..=512).map(sha).collect::<Vec<_>>()).unwrap();
+	let removals: Vec<NoteGone> = (0..3000u32)
+		.map(|i| {
+			let mut id = [9u8; 16];
+			id[..4].copy_from_slice(&i.to_be_bytes());
+			NoteGone {
+				id: MsgId(id),
+				ts_ms: 10,
+				node: "b".into(),
+			}
+		})
+		.collect();
+	let bodies = [
+		NotesBody {
+			proofs: vec![NoteProof {
+				node: "b".into(),
+				digests: vec![7; 33],
+				sig: vec![1],
+			}],
+			..Default::default()
+		},
+		NotesBody {
+			proofs: vec![irrelevant.clone()],
+			..Default::default()
+		},
+		NotesBody {
+			proofs: vec![
+				NoteProof {
+					node: "z".into(),
+					..irrelevant
+				};
+				PROOFS_PER_BODY
+			],
+			..Default::default()
+		},
+		NotesBody {
+			gone: removals,
+			..Default::default()
+		},
+		NotesBody {
+			proofs: vec![wide; PROOFS_PER_BODY],
+			..Default::default()
+		},
+		sign_notes(&id_b, vec![held[0].clone()]),
+	];
+	let (mut item_asks, mut items_paid, mut proof_asks, mut proofs_paid) = (0, 0, 0, 0);
+	let before = a.passes.load(std::sync::atomic::Ordering::Relaxed);
+	let rounds = 100;
+	for _ in 0..rounds {
+		for body in &bodies {
+			a.take(
+				&cfg,
+				"b",
+				body,
+				&auth,
+				|| {
+					item_asks += 1;
+					let ok = items_paid < 20;
+					items_paid += usize::from(ok);
+					ok
+				},
+				|| {
+					proof_asks += 1;
+					let ok = proofs_paid < 10;
+					proofs_paid += usize::from(ok);
+					ok
+				},
+			)
+			.unwrap();
+		}
+	}
+	let passes = a.passes.load(std::sync::atomic::Ordering::Relaxed) - before;
+	let sent = rounds * bodies.len();
+	assert_eq!((items_paid, proofs_paid), (20, 10));
+	assert!(
+		passes <= 3 * (items_paid + proofs_paid),
+		"{passes} passes for {sent} bodies"
+	);
+	assert!(item_asks <= items_paid + sent, "{item_asks} asks");
+	assert!(proof_asks <= proofs_paid + sent, "{proof_asks} asks");
+	assert_eq!(a.list(None, true, &[], none).len(), 50);
 }

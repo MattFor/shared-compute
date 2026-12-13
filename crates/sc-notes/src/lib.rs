@@ -88,7 +88,13 @@ pub struct Taken {
 
 impl Taken {
 	fn skip(&mut self, why: &'static str) {
-		*self.skipped.entry(why).or_default() += 1;
+		self.skip_n(why, 1);
+	}
+
+	fn skip_n(&mut self, why: &'static str, n: usize) {
+		if n > 0 {
+			*self.skipped.entry(why).or_default() += n;
+		}
 	}
 }
 
@@ -104,6 +110,9 @@ pub struct Notes {
 	marks: Mutex<Marks>,
 	/// When this node last sent each peer a digest.
 	digests: Mutex<HashMap<String, Instant>>,
+	/// Passes over the whole store, for the tests that bound what a peer can make this node do.
+	#[cfg(test)]
+	passes: std::sync::atomic::AtomicUsize,
 }
 
 /// A removal as kept here: `note.node` and `note.ts_ms` keep the remover's signed claim; `gone_ms` is when this
@@ -315,7 +324,15 @@ impl Notes {
 			write: Mutex::new(()),
 			marks: Mutex::default(),
 			digests: Mutex::default(),
+			#[cfg(test)]
+			passes: Default::default(),
 		}
+	}
+
+	/// Count a pass over the whole store (tests only).
+	fn pass(&self) {
+		#[cfg(test)]
+		self.passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	}
 
 	/// Sign the notes and removals this node wrote without a proof (before it signed), once, in batches of up to
@@ -517,9 +534,11 @@ impl Notes {
 		shown
 	}
 
-	/// Take a body from peer `from`, already allowed to send notes: verify writer proofs (at most [`PROOFS_PER_BODY`]
-	/// and bounded by `sig_quota`), then apply removals and notes (bounded by `quota`), then tidy and drop unused
-	/// proofs.
+	/// Take a body from peer `from`, already allowed to send notes. Work is paid for before it is done: each note and
+	/// removal spends one `quota` before it is hashed (the first refusal ends the rest), and each proof that is
+	/// malformed, not held here, or held but of no use to this body spends one `sig_quota` before any store read (that
+	/// unit also pays its signature check); at most [`PROOFS_PER_BODY`] proofs are looked at. A body that spends
+	/// nothing costs no pass over the store, and one that writes nothing costs one.
 	pub fn take(
 		&self,
 		cfg: &NotesConfig,
@@ -531,13 +550,99 @@ impl Notes {
 	) -> Result<Taken> {
 		let now = now_ms();
 		let mut t = Taken::default();
-		// A digest alone changes nothing here: no pass over the store for it.
-		if body.notes.is_empty() && body.gone.is_empty() && body.proofs.is_empty() {
+
+		// Notes and removals in body order, each paid for before it is hashed.
+		let items = body.gone.len() + body.notes.len();
+		let mut admitted = 0;
+		while admitted < items && quota() {
+			admitted += 1;
+		}
+		t.skip_n("over notes.per_peer_hour", items - admitted);
+		let gone = &body.gone[..admitted.min(body.gone.len())];
+		let notes = &body.notes[..admitted.saturating_sub(body.gone.len())];
+
+		// Proofs a cheap look refuses. A writer this node does not know costs nothing: in a mesh where not every
+		// node lists every other, a peer passes such proofs on in good faith.
+		let mut over_proof_limit = body.proofs.len() > PROOFS_PER_BODY;
+		let mut known: Vec<(&NoteProof, PublicKey)> = Vec::new();
+		for p in body.proofs.iter().take(PROOFS_PER_BODY) {
+			let bad = if !valid_name(&p.node) || !p.structure_valid() {
+				"malformed note proof"
+			} else {
+				match writer_auth(&p.node) {
+					WriterAuth::Refused(why) => {
+						t.skip(why);
+						continue;
+					}
+					WriterAuth::Known { key, .. } if !key.is_legacy() => {
+						known.push((p, key));
+						continue;
+					}
+					WriterAuth::Known { .. } => "bad note signature",
+				}
+			};
+			t.skip(bad);
+			if !sig_quota() {
+				over_proof_limit = true;
+				break;
+			}
+		}
+		if admitted == 0 && known.is_empty() {
 			return Ok(t);
 		}
-		let _w = lock(&self.write);
 
-		// Snapshot existing store coverage for relevance checks and proof lookups.
+		// Hash what was paid for: each item once, then each proof's id.
+		let gone_digests: Vec<Option<[u8; 32]>> = gone
+			.iter()
+			.map(|g| (!g.node.is_empty() && valid_name(&g.node)).then(|| gone_digest(g)))
+			.collect();
+		let note_digests: Vec<Option<[u8; 32]>> = notes
+			.iter()
+			.map(|n| check(n, now).is_ok().then(|| note_digest(n)))
+			.collect();
+		let mut body_candidates: HashSet<(String, [u8; 32])> = HashSet::new();
+		for (g, d) in gone.iter().zip(&gone_digests) {
+			if let Some(d) = d
+				&& g.ts_ms <= now.saturating_add(MAX_SKEW_MS)
+			{
+				body_candidates.insert((g.node.clone(), *d));
+			}
+		}
+		for (n, d) in notes.iter().zip(&note_digests) {
+			if let Some(d) = d {
+				body_candidates.insert((n.node.clone(), *d));
+			}
+		}
+		// The first copy of a held proof that covers an item of this body is free; any other pays one unit first.
+		let mut verified_digests: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+		let mut to_check: Vec<(&NoteProof, PublicKey, ProofId)> = Vec::new();
+		let mut seen_pids: HashSet<ProofId> = HashSet::new();
+		for (p, key) in known {
+			let pid = p.id();
+			let first = seen_pids.insert(pid);
+			let held = self.store.note_has_proof(&pid);
+			if first && held && p.iter_digests().any(|d| body_candidates.contains(&(p.node.clone(), d))) {
+				for d in p.iter_digests() {
+					verified_digests.insert((p.node.clone(), d), pid);
+				}
+				continue;
+			}
+			if !sig_quota() {
+				over_proof_limit = true;
+				t.skip("over signature check limit");
+				break;
+			}
+			if first && !held {
+				to_check.push((p, key, pid));
+			}
+		}
+		if admitted == 0 && to_check.is_empty() {
+			return Ok(t);
+		}
+
+		let _w = lock(&self.write);
+		// Existing store coverage, for relevance and proof lookups: the one pass every paid body costs.
+		self.pass();
 		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let (choice, _) = best_proofs(m, proofs, ds);
 			let mut unsigned: HashSet<(String, [u8; 32])> = HashSet::new();
@@ -557,48 +662,10 @@ impl Notes {
 			(choice, unsigned, by_dig)
 		});
 
-		// Candidate (writer, digest) pairs in `body` that could possibly need a proof.
-		let mut body_candidates: HashSet<(String, [u8; 32])> = HashSet::new();
-		for g in &body.gone {
-			if !g.node.is_empty() && valid_name(&g.node) && g.ts_ms <= now.saturating_add(MAX_SKEW_MS) {
-				body_candidates.insert((g.node.clone(), gone_digest(g)));
-			}
-		}
-		for n in &body.notes {
-			if check(n, now).is_ok() {
-				body_candidates.insert((n.node.clone(), note_digest(n)));
-			}
-		}
-
-		// Verify relevant proofs in `body.proofs`, capped per body and per minute.
-		let mut over_proof_limit = body.proofs.len() > PROOFS_PER_BODY;
+		// Verify the paid proofs that cover an item of this body or improve what this node holds.
 		let mut verified_new: HashMap<ProofId, NoteProof> = HashMap::new();
-		let mut verified_digests: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
 		let mut failed_digests: HashSet<(String, [u8; 32])> = HashSet::new();
-		for p in body.proofs.iter().take(PROOFS_PER_BODY) {
-			if !valid_name(&p.node) || !p.structure_valid() {
-				t.skip("malformed note proof");
-				continue;
-			}
-			let key = match writer_auth(&p.node) {
-				WriterAuth::Known { key, .. } => key,
-				WriterAuth::Refused(why) => {
-					t.skip(why);
-					continue;
-				}
-			};
-			if key.is_legacy() {
-				t.skip("bad note signature");
-				continue;
-			}
-			let pid = p.id();
-			if self.store.note_has_proof(&pid) || verified_new.contains_key(&pid) {
-				for d in p.iter_digests() {
-					verified_digests.insert((p.node.clone(), d), pid);
-				}
-				continue;
-			}
-			// Only spend CPU on proofs relevant to an item in `body` or improving coverage in our store.
+		for (p, key, pid) in to_check {
 			let mut matches_body = false;
 			let mut matches_unsigned = false;
 			let mut distinct_existing: HashSet<ProofId> = HashSet::new();
@@ -616,11 +683,6 @@ impl Notes {
 			}
 			if !matches_body && !matches_unsigned && distinct_existing.len() < 2 {
 				continue;
-			}
-			if !sig_quota() {
-				over_proof_limit = true;
-				t.skip("over signature check limit");
-				break;
 			}
 			match p.verify(&key) {
 				Ok(()) => {
@@ -650,11 +712,7 @@ impl Notes {
 		// Apply removals first, so a removal always beats its note even in the same body.
 		let mut seen_gone: HashSet<MsgId> = HashSet::new();
 		let mut fresh_gone: Vec<(NoteGone, Option<ProofId>)> = Vec::new();
-		for g in &body.gone {
-			if !quota() {
-				t.skip("over notes.per_peer_hour");
-				continue;
-			}
+		for (g, dig) in gone.iter().zip(gone_digests) {
 			if g.ts_ms > now.saturating_add(MAX_SKEW_MS) {
 				t.skip("dated more than 5 minutes ahead");
 				continue;
@@ -674,7 +732,6 @@ impl Notes {
 					continue;
 				}
 			};
-			let dig = (!g.node.is_empty()).then(|| gone_digest(g));
 			let pid = dig.and_then(|d| find_proof(writer, d));
 			if pid.is_none() {
 				if dig.is_some_and(|d| failed_digests.contains(&(writer.to_string(), d))) {
@@ -727,17 +784,15 @@ impl Notes {
 		let mut new_notes: HashMap<MsgId, (Note, Option<ProofId>)> = HashMap::new();
 		let mut upgraded_notes: Vec<(Note, ProofId)> = Vec::new();
 		let mut seen_notes: HashSet<MsgId> = HashSet::new();
-		for raw in &body.notes {
-			if !quota() {
-				t.skip("over notes.per_peer_hour");
-				continue;
-			}
+		for (raw, d) in notes.iter().zip(note_digests) {
 			let mut n = raw.clone();
 			n.signed = None;
-			if let Err(why) = check(&n, now) {
-				t.skip(why);
+			let Some(d) = d else {
+				if let Err(why) = check(&n, now) {
+					t.skip(why);
+				}
 				continue;
-			}
+			};
 			let must_sign = match writer_auth(&n.node) {
 				WriterAuth::Known { must_sign, .. } => must_sign,
 				WriterAuth::Refused(why) => {
@@ -745,7 +800,6 @@ impl Notes {
 					continue;
 				}
 			};
-			let d = note_digest(&n);
 			let pid = find_proof(&n.node, d);
 			if pid.is_none() {
 				if failed_digests.contains(&(n.node.clone(), d)) {
@@ -795,6 +849,10 @@ impl Notes {
 			}
 		}
 
+		// A body that wrote nothing needs no more passes over the store.
+		if fresh_gone.is_empty() && new_notes.is_empty() && upgraded_notes.is_empty() && verified_new.is_empty() {
+			return Ok(t);
+		}
 		for d in self.tidy_notes(cfg, now)? {
 			if new_notes.remove(&d.id).is_some() {
 				t.skip("older than every note a full table keeps");
@@ -803,24 +861,15 @@ impl Notes {
 			}
 		}
 
-		// Store verified proofs that match at least one surviving record, then drop superseded/unused ones.
-		let surviving: HashSet<(String, [u8; 32])> = self.store.notes_and_proofs_read(|m, _, ds| {
-			m.values()
-				.filter_map(|r| record_digest(r, ds))
-				.map(|(w, d)| (w.to_string(), d))
-				.collect()
-		});
-		let mut stored_new_pids: Vec<ProofId> = Vec::new();
-		for (pid, p) in &verified_new {
-			if p.iter_digests().any(|d| surviving.contains(&(p.node.clone(), d))) {
-				self.store.note_proof_put(p.clone())?;
-				stored_new_pids.push(*pid);
-			}
+		// Keep the verified proofs; those no held note or removal needs go again with the rest.
+		for p in verified_new.values() {
+			self.store.note_proof_put(p.clone())?;
 		}
 		let dropped_proofs = self.gc_proofs()?;
-		let kept_new_pids: HashSet<ProofId> = stored_new_pids
-			.into_iter()
+		let kept_new_pids: HashSet<ProofId> = verified_new
+			.keys()
 			.filter(|pid| self.store.note_has_proof(pid))
+			.copied()
 			.collect();
 
 		// Build the fresh body to pass on to other peers.
@@ -1140,6 +1189,7 @@ impl Notes {
 
 	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids.
 	fn gc_proofs(&self) -> Result<Vec<ProofId>> {
+		self.pass();
 		let unused: Vec<ProofId> = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let (_, active) = best_proofs(m, proofs, ds);
 			proofs
@@ -1159,6 +1209,7 @@ impl Notes {
 	/// went (with [`Note::signed`] set).
 	fn tidy_notes(&self, cfg: &NotesConfig, now: u64) -> Result<Vec<Note>> {
 		let cutoff = now.saturating_sub(cfg.tombstone_days.saturating_mul(DAY_MS));
+		self.pass();
 		let (drop, forget) = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let covered = covered_digests(proofs);
 			let mut live: Vec<&NoteRecord> = m.values().filter(|r| r.gone_ms.is_none()).collect();
