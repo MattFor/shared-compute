@@ -1495,9 +1495,11 @@ ApiResponse =
                                              // `Register` with `notes`; `workspace`: hint lines
   NoteSaved { note, dropped } | Notes { project, notes }
   Workspace { reports: Vec<WsReport> } | Mirrors { mirrors }
-StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_off: Option<String> }
+StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_off: Option<String>,
+             cgroup_kills: bool }
                                              // hint: the pressure hint, no limit; wake_off: why native wake was
-                                             // last found off for a session here
+                                             // last found off for a session here; cgroup_kills: jobs run in scopes
+                                             // of their own (Jobs, Killing)
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
