@@ -237,13 +237,8 @@ impl Record {
 	}
 }
 
-/// `<state>/running/`: the records.
-fn dir(paths: &Paths) -> PathBuf {
-	paths.state_dir.join("running")
-}
-
 fn file(paths: &Paths, job: JobId, ext: &str) -> PathBuf {
-	dir(paths).join(format!("{job}.{ext}"))
+	paths.running_jobs().join(format!("{job}.{ext}"))
 }
 
 /// Write `bytes` to `p` by rename, mode 600, in a folder only this user reads.
@@ -277,7 +272,7 @@ pub(crate) fn remove(paths: &Paths, job: JobId) {
 /// Every record, with what it acknowledged; one that does not read is removed.
 pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 	let mut out = Vec::new();
-	for e in fs::read_dir(dir(paths)).into_iter().flatten().flatten() {
+	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
 		let Some(job) = name.strip_suffix(".cbor").and_then(|j| j.parse::<JobId>().ok()) else {
 			continue;
@@ -301,5 +296,5 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 
 /// Remove every record: a stop that is not a `Restart`.
 pub(crate) fn remove_all(paths: &Paths) {
-	let _ = fs::remove_dir_all(dir(paths));
+	let _ = fs::remove_dir_all(paths.running_jobs());
 }

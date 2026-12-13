@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sc_client::Client;
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent, RunRequest};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, StashEntry};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -129,6 +129,82 @@ pub async fn stream(c: &mut Client, req: &ApiRequest, mut f: impl FnMut(ApiRespo
 		}
 	}
 	Ok(())
+}
+
+/// `Run` `req` and hand each answer to `f`, as [`stream`] does. When the daemon goes during the job and leaves its
+/// record (a restart or a crash; a stop deletes it), connect again for up to `jobs.orphan_grace_s`, starting a
+/// daemon where [`connect`] may, and go on with `Attach` (DESIGN.md, Jobs, Restarts). `f` gets each `Output` once.
+pub async fn run_job(
+	paths: &Paths,
+	mut c: Client,
+	req: RunRequest,
+	mut f: impl FnMut(ApiResponse) -> bool,
+) -> Result<()> {
+	let (mut req, mut job, mut seen) = (ApiRequest::Run(req), None, 0u32);
+	// While the daemon is away: when to give up. It is back once it answers.
+	let mut away: Option<tokio::time::Instant> = None;
+	loop {
+		let lost = 'read: {
+			if let Err(e) = c.start(&req).await {
+				break 'read e;
+			}
+			loop {
+				let next = match away {
+					Some(until) => tokio::time::timeout_at(until, c.next())
+						.await
+						.unwrap_or_else(|_| Err(anyhow!("no answer"))),
+					None => c.next().await,
+				};
+				let r = match next {
+					Ok(Some(r)) => r,
+					Ok(None) => return Ok(()),
+					Err(e) => break 'read e,
+				};
+				away = None;
+				match &r {
+					ApiResponse::Error { message } => bail!(message.clone()),
+					ApiResponse::Job(JobEvent::Placed { job: j, .. }) => job = Some(*j),
+					ApiResponse::Job(JobEvent::Output { seq, .. }) if *seq != 0 => {
+						if *seq <= seen {
+							continue;
+						}
+						seen = *seq;
+					}
+					_ => {}
+				}
+				if !f(r) {
+					return Ok(());
+				}
+			}
+		};
+		let Some(j) = job.filter(|j| paths.running_jobs().join(format!("{j}.cbor")).exists()) else {
+			return Err(lost);
+		};
+		let grace = Config::load(paths).map_or(sc_config::JobsConfig::default().orphan_grace_s, |c| {
+			c.jobs.orphan_grace_s
+		});
+		let until = *away.get_or_insert_with(|| {
+			let message = format!(
+				"the daemon went away; waiting up to {grace} s for a new one to take job {} up",
+				j.short()
+			);
+			f(ApiResponse::Note { message });
+			tokio::time::Instant::now() + Duration::from_secs(grace)
+		});
+		c = loop {
+			let late = || anyhow!("the daemon did not come back within {grace} s ({lost:#})");
+			let left = until.saturating_duration_since(tokio::time::Instant::now());
+			if left.is_zero() {
+				return Err(late());
+			}
+			match tokio::time::timeout(left, connect(paths, true)).await {
+				Ok(Ok(c)) => break c,
+				Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(200).min(left)).await,
+				Err(_) => return Err(late()),
+			}
+		};
+		req = ApiRequest::Attach { job: j };
+	}
 }
 
 /// Who answers message `id` (full id or a unique prefix) goes to: its sender session, else its sender node, as

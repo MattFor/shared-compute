@@ -832,6 +832,9 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 		);
 		return send(w, &error(message)).await;
 	};
+	// At once: a client counts the daemon back on its first answer, and a quiet job may send nothing for long.
+	let message = format!("job {} on {} taken up again", job.short(), s.executor);
+	send(w, &ApiResponse::Note { message }).await?;
 	node.origin.shown(job, 0);
 	let (tx, rx) = mpsc::channel(256);
 	let n = node.clone();

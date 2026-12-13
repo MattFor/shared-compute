@@ -2311,6 +2311,10 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 		"{jobs:?}"
 	);
 	let events = b.stream(ApiRequest::Attach { job }).await;
+	assert!(
+		matches!(events.first(), Some(ApiResponse::Note { message }) if message.contains("taken up again")),
+		"a client hears at once that the job is back: {events:?}"
+	);
 	assert_eq!(
 		ran(&events),
 		("two\n".into(), Some(4)),

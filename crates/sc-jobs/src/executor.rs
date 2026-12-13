@@ -1218,7 +1218,8 @@ impl Drop for CpuSlot<'_> {
 struct Scratch(Option<PathBuf>);
 
 /// What a finished job keeps while its origin may still take it up: its slots, its workspace and scratch folder
-/// (the results are read again from there).
+/// (the results are read again from there). Its exclusive locks are gone, and it waits for no lock (only `Got`, the
+/// grace or a kill), so the rank order of `acquire_slot` holds.
 struct Hold<'a> {
 	_slots: (Option<GroupSlot<'a>>, NodeSlot<'a>, Option<CpuSlot<'a>>),
 	_ws: tokio::sync::OwnedMutexGuard<()>,

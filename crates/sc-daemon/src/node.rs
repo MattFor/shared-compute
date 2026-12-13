@@ -1046,7 +1046,8 @@ pub(crate) fn info_of(
 		stash_used_mb,
 		notes_from: sc_notes::notes_from(cfg),
 		workspace_from: sc_workspace::workspace_from(cfg),
-		job_resume: true,
+		// A debug build stands in for an executor one version older in the end-to-end tests.
+		job_resume: !(cfg!(debug_assertions) && std::env::var_os("SHARED_COMPUTE_TEST_NO_RESUME").is_some()),
 		sessions,
 		..Default::default()
 	}

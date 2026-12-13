@@ -2982,6 +2982,142 @@ fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
 	a.ok(&["status"]);
 }
 
+/// A `run` client goes on through a killed daemon (it starts the next one itself) and through `daemon --restart` of
+/// the node that asked for the job: the output once and in order, the exit code and the file come back. So does a
+/// background job of the MCP server. A restart still cancels a job on an executor without `job_resume`, and
+/// `daemon --stop` cancels as before, with no daemon started after it.
+#[cfg(unix)]
+#[test]
+fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
+	let m = Mesh::new(|_, _| {});
+	let (a, b, d) = (m.node("a"), m.node("b"), m.node("d"));
+	let ws = d.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let records = Paths::from_home(&d.home).running_jobs();
+	let count = || std::fs::read_dir(&records).map_or(0, |r| r.count());
+	let acked = || {
+		std::fs::read_dir(&records).is_ok_and(|r| {
+			r.flatten().any(|e| {
+				e.path().extension().is_some_and(|x| x == "got")
+					&& std::fs::read_to_string(e.path()).is_ok_and(|s| s.trim() != "0")
+			})
+		})
+	};
+	// As a person's would, the client may start a daemon.
+	let run = |on: &str, shell: &str| {
+		let mut c = d.command(&["run", "--on", on, "--out", "out.txt", "--", "sh", "-c", shell], true);
+		c.current_dir(&ws);
+		finish(c, "", 4 * WAIT)
+	};
+	let running = |n: &Node| {
+		n.json(&["jobs"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|j| j["state"] == "running")
+	};
+	// A job placed before the executor's NodeInfo reached a new daemon goes without a record.
+	let resumes = |on: &str, yes: bool| {
+		until(&format!("d to see whether {on} says job_resume"), || {
+			let v = d.json(&["nodes"]);
+			v.as_array()
+				.unwrap()
+				.iter()
+				.any(|n| n["info"]["name"] == on && n["online"] == true && n["info"]["job_resume"] == yes)
+		})
+	};
+	let script = "for i in 1 2 3 4 5 6; do echo line$i; sleep 1; done; echo done > out.txt; exit 5";
+	let want: String = (1..=6).map(|i| format!("line{i}\n")).collect();
+	for how in ["kill", "restart"] {
+		let _ = std::fs::remove_file(ws.join("out.txt"));
+		resumes("b", true);
+		let daemons = procs(&d.home);
+		let o = std::thread::scope(|s| {
+			let client = s.spawn(|| run("b", script));
+			until("d to acknowledge some output", acked);
+			if how == "kill" {
+				// Not the client: it starts the next daemon.
+				daemons.into_iter().for_each(kill);
+			} else {
+				let o = d.sc(&["daemon", "--restart"]);
+				assert_eq!(o.code, Some(0), "{}", o.stderr);
+				assert!(!o.stderr.contains("cancels"), "{}", o.stderr);
+			}
+			client.join().unwrap()
+		});
+		assert_eq!(
+			(o.stdout.as_str(), o.code),
+			(want.as_str(), Some(5)),
+			"{how}: {}",
+			o.stderr
+		);
+		assert!(
+			o.stderr.contains("waiting up to") && o.stderr.contains("taken up again"),
+			"{how}: {}",
+			o.stderr
+		);
+		assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "done\n", "{how}");
+		assert_eq!(count(), 0, "{how}: no record after the end");
+	}
+
+	resumes("b", true);
+	let mut mcp = Mcp::new(d);
+	let init =
+		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}});
+	mcp.call(1, "initialize", init);
+	mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+	let args = json!({"command": script, "cwd": ws, "on": "b", "background": true});
+	let r = mcp.call(2, "tools/call", json!({"name": "run_job", "arguments": args}));
+	let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	let id = t.split("with job \"").nth(1).and_then(|s| s.split('"').next());
+	let id = id.unwrap_or_else(|| panic!("{r}")).to_string();
+	until("d to acknowledge some output", acked);
+	let o = d.sc(&["daemon", "--restart"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	let args = json!({"job": id, "wait_s": 60});
+	let r = mcp.call(3, "tools/call", json!({"name": "job_result", "arguments": args}));
+	let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+	assert!(t.contains("exit code 5") && t.contains(want.trim_end()), "{r}");
+	assert_eq!(t.matches("line2").count(), 1, "{r}");
+	drop(mcp);
+
+	// a stands in for an executor one version older.
+	a.ok(&["daemon", "--stop"]);
+	let mut c = a.command(&["daemon", "--detach"], false);
+	c.env("SHARED_COMPUTE_TEST_NO_RESUME", "1");
+	let o = finish(c, "", WAIT);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	resumes("a", false);
+	let o = std::thread::scope(|s| {
+		let client = s.spawn(|| run("a", "echo started; sleep 30"));
+		until("the job to run on a", || running(a));
+		let o = d.sc(&["daemon", "--restart"]);
+		assert!(
+			o.code == Some(0) && o.stderr.contains("restarting cancels job") && o.stderr.contains("(a)"),
+			"{}",
+			o.stderr
+		);
+		client.join().unwrap()
+	});
+	assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	assert!(!o.stderr.contains("waiting up to") && count() == 0, "{}", o.stderr);
+	until("a to end the job", || !running(a));
+
+	resumes("b", true);
+	let o = std::thread::scope(|s| {
+		let client = s.spawn(|| run("b", "echo started; sleep 30"));
+		until("the job's record", || count() == 2);
+		d.ok(&["daemon", "--stop"]);
+		client.join().unwrap()
+	});
+	assert!(o.code != Some(0) && o.stderr.contains("cancelled"), "{}", o.stderr);
+	assert!(!o.stderr.contains("waiting up to") && count() == 0, "{}", o.stderr);
+	until("d's daemon to exit, and no client to start one", || {
+		procs(&d.home).is_empty()
+	});
+	until("b to end the job", || !running(b));
+}
+
 /// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
 #[cfg(unix)]
 fn hold_dying_daemon(paths: &Paths) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {

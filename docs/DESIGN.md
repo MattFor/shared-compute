@@ -739,10 +739,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     exit code and writes the results again; a file that already has the returned hash or link target counts as
     brought back.
   - **Clients**: a client takes the job up with `Attach { job }` within `jobs.orphan_grace_s` of the start; else the
-    daemon cancels the job, as when a client goes. `run` and the MCP server do it by themselves: when the daemon
-    goes during a job, they connect again (starting a daemon where they may) for up to `jobs.orphan_grace_s`, then
-    fail with `the daemon did not come back within N s`. `Output` events carry their `seq`, so a client drops what
-    it printed already; another event (a stage, the exit, a file brought back) may show twice.
+    daemon cancels the job, as when a client goes. `Attach` answers a `Note` at once, so a quiet job's client knows
+    the daemon is back. `run` and the MCP server do it by themselves: when the daemon goes during a job and leaves
+    its record (a restart or a crash; a stop deletes it), they connect again (starting a daemon where they may) for
+    up to `jobs.orphan_grace_s`, then fail with `the daemon did not come back within N s`. The wait is one per
+    outage: it ends at the first answer to `Attach`. An `Error` answer is final. Without a record a client fails at
+    once, as before. `Output` events carry their `seq`, so a client drops what it printed already; another event (a
+    stage, the exit, a file brought back) may show twice.
   - **Not taken up**: a job still placing (no record yet); a job whose executor has some of its inputs already (it
     ends the job: the origin restarted while it sent the job's files); a job run on the origin itself and every job
     a node runs for others (they end with their daemon); a job on an executor without `job_resume`.
@@ -2129,4 +2132,6 @@ shared-compute doctor                              config, keys, links, probes, 
 - Restarts: in sc-jobs, a new origin takes a job up in the middle of its output and in the middle of its results
   (output once and in order, the exit code, every file back), an origin that never comes back, a `Resume` from
   another node, and an executor or origin without the feature; end to end, a `run` client goes on through a killed
-  daemon and through `daemon --restart`, and `--stop` still cancels.
+  daemon and through `daemon --restart`, so does an MCP background job, and `--stop` still cancels. A debug build
+  with `SHARED_COMPUTE_TEST_NO_RESUME` set says no `job_resume`: there it stands in for an executor one version
+  older, whose job a restart cancels.

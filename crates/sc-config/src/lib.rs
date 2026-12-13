@@ -105,6 +105,10 @@ impl Paths {
 	pub fn jobs(&self) -> PathBuf {
 		self.state_dir.join("jobs.jsonl")
 	}
+	/// Records of the running jobs a new daemon can take up: `<job>.cbor` and `<job>.got`.
+	pub fn running_jobs(&self) -> PathBuf {
+		self.state_dir.join("running")
+	}
 	/// Introductions of this node's own mesh (outside groups), kept across restarts.
 	pub fn introduced(&self) -> PathBuf {
 		self.state_dir.join("introduced.txt")

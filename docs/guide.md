@@ -323,9 +323,11 @@ names the cap.
 
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
-left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
-restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` and `daemon --restart` name
-them first.
+left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. `daemon --stop`
+cancels the jobs the daemon started and the jobs it runs, and names them first. `daemon --restart`, a crash or a
+kill keeps the jobs it started on another node of this version: a waiting `run` or MCP job connects to the new
+daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice. `--restart` names the jobs it
+still cancels: those run here, those it runs for others, and those on a node too old to keep them.
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
