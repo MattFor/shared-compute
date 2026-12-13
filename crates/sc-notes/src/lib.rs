@@ -312,11 +312,22 @@ impl Notes {
 		}
 	}
 
-	/// Sign any pre-existing unsigned notes (or removals) written by this node, once, in batches of up to
-	/// [`PROOF_MAX_DIGESTS`]. Returns how many items were newly signed.
+	/// Sign the notes and removals this node wrote without a proof (before it signed), once, in batches of up to
+	/// [`PROOF_MAX_DIGESTS`]. A removal kept without a remover's name becomes this node's own first: any notes peer
+	/// may remove any note, and only a named removal reaches a node that checks proofs. Returns how many were signed.
 	pub fn sign_own(&self) -> Result<usize> {
 		let _w = lock(&self.write);
 		let me = &self.identity.name;
+		let unnamed: Vec<NoteRecord> = self.store.notes_read(|m| {
+			m.values()
+				.filter(|r| r.gone_ms.is_some() && r.note.node.is_empty())
+				.cloned()
+				.collect()
+		});
+		for mut r in unnamed {
+			(r.note.node, r.note.ts_ms) = (me.clone(), r.gone().ts_ms);
+			self.store.note_replace(r)?;
+		}
 		let mut unsigned: Vec<[u8; 32]> = self.store.notes_and_proofs_read(|m, proofs, ds| {
 			let covered = covered_digests(proofs);
 			m.values()

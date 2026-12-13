@@ -781,8 +781,22 @@ async fn preexisting_notes_are_signed_once_at_start_and_reach_peers_by_catchup()
 
 	let shared = raw_note("a", "pre-upgrade note already on both");
 	let only_a = raw_note("a", "pre-upgrade note only on a");
+	// A note both held, which a removed before it signed: a kept the removal without a remover's name.
+	let removed = raw_note("c", "pre-upgrade note a removed");
 	{
 		let sa = Store::open(&a.paths).unwrap();
+		sa.note_put(NoteRecord {
+			note: Note {
+				project: String::new(),
+				text: String::new(),
+				node: String::new(),
+				ts_ms: 0,
+				..removed.clone()
+			},
+			gone_ms: Some(now_ms()),
+			seq: 0,
+		})
+		.unwrap();
 		sa.note_put(NoteRecord {
 			note: shared.clone(),
 			gone_ms: None,
@@ -796,21 +810,26 @@ async fn preexisting_notes_are_signed_once_at_start_and_reach_peers_by_catchup()
 		})
 		.unwrap();
 		let sb = Store::open(&b.paths).unwrap();
-		sb.note_put(NoteRecord {
-			note: shared.clone(),
-			gone_ms: None,
-			seq: 0,
-		})
-		.unwrap();
+		for note in [shared.clone(), removed.clone()] {
+			sb.note_put(NoteRecord {
+				note,
+				gone_ms: None,
+				seq: 0,
+			})
+			.unwrap();
+		}
 	}
 
 	let tb = b.start().await;
 	let ta = a.start().await;
-	// Wait until `b` holds both notes AND both are verified signed.
-	until("b to hold both pre-upgrade notes signed", async || {
-		let notes = b.notes().await;
-		notes.len() == 2 && notes.iter().all(|n| n.signed == Some(true))
-	})
+	// Wait until `b` holds both notes, both verified signed, and took a's removal.
+	until(
+		"b to hold both pre-upgrade notes signed and not the removed one",
+		async || {
+			let notes = b.notes().await;
+			notes.len() == 2 && notes.iter().all(|n| n.signed == Some(true) && n.node == "a")
+		},
+	)
 	.await;
 
 	a.stop(ta).await;
