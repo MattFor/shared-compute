@@ -751,7 +751,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			..
 		} if std::env::var_os(sc_config::os::RUN_MARK).is_some() => {
 			// Run by a job: the stop ends that job and kills this process, so a copy out of its reach restarts.
-			let mut c = std::process::Command::new(std::env::current_exe()?);
+			let path_env = std::env::var("PATH").unwrap_or_default();
+			let mut c = sc_config::os::outside_job_cgroup(&std::env::current_exe()?, &path_env);
 			c.args(["daemon", "--restart", "--detached"])
 				.env_remove(sc_config::os::RUN_MARK)
 				.stdin(std::process::Stdio::null())

@@ -356,6 +356,7 @@ impl Node {
 			hint: crate::hint::line(self),
 			wake_off: lock(&self.wake).foreground_line(),
 			last_group_refusal,
+			cgroup_kills: self.executor.cgroup_kills(),
 		}
 	}
 

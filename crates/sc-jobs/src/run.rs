@@ -331,23 +331,33 @@ pub(crate) struct Launch<'a> {
 }
 
 impl Launch<'_> {
-	/// The job's shell text: `sh -c TEXT` on Unix (through `command`), on Windows what `jobs.shell` says.
-	pub fn shell(&self, text: &str, dir: &Path) -> Command {
+	/// The job's shell text: `sh -c TEXT` on Unix (through `command_in_cgroup`), on Windows what `jobs.shell` says.
+	pub fn shell_in_cgroup(&self, text: &str, dir: &Path, cg: Option<&os::CgroupKill>) -> (Command, Option<PathBuf>) {
 		match shell_words(self.shell, self.path_env) {
 			Some(mut w) => {
 				w.push(text.into());
-				self.command(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir)
+				self.command_in_cgroup(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir, cg)
 			}
-			None => self.plain(os::shell(Path::new("sh"), text), dir, false),
+			None => (self.plain(os::shell(Path::new("sh"), text), dir, false), None),
 		}
 	}
 
 	/// A configured command (a runner stage, a probe): `sh -c TEXT` on Unix (through `command`), `cmd` on Windows.
 	pub fn config_shell(&self, text: &str, dir: &Path) -> Command {
+		self.config_shell_in_cgroup(text, dir, None).0
+	}
+
+	/// [`Launch::config_shell`], optionally wrapped in a per-job systemd scope for `cgroup.kill`.
+	pub fn config_shell_in_cgroup(
+		&self,
+		text: &str,
+		dir: &Path,
+		cg: Option<&os::CgroupKill>,
+	) -> (Command, Option<PathBuf>) {
 		if cfg!(unix) {
-			self.command(&["sh", "-c", text], dir)
+			self.command_in_cgroup(&["sh", "-c", text], dir, cg)
 		} else {
-			self.plain(os::shell(Path::new("sh"), text), dir, false)
+			(self.plain(os::shell(Path::new("sh"), text), dir, false), None)
 		}
 	}
 
@@ -385,11 +395,57 @@ impl Launch<'_> {
 	}
 
 	/// `words` wrapped in `setsid`, `nice`, `ionice` and `taskset` (each when present; Unix only), in a session of
-	/// its own (or else its own process group), with a clean environment. The session lets a kill find what left
-	/// the group (`os::kill_marked`). In a sandbox, the job's variables are set only inside it, and the programs on
-	/// this machine start in `/`, out of the workspace's reach; the sandbox ends everything in it with itself.
+	/// its own (or else its own process group), with a clean environment.
+	#[cfg(test)]
 	pub fn command(&self, words: &[&str], dir: &Path) -> Command {
+		self.command_in_cgroup(words, dir, None).0
+	}
+
+	/// `words` wrapped in `setsid`, `nice`, `ionice` and `taskset` (each when present; Unix only), in a session of
+	/// its own (or else its own process group), with a clean environment. When `cg` is set and the job is not in
+	/// podman, wraps the command in a transient systemd scope and returns that scope's cgroup folder for
+	/// `cgroup.kill`. The session lets a kill find what left the group (`os::kill_marked`). In a sandbox, the job's
+	/// variables are set only inside it, and the programs on this machine start in `/`, out of the workspace's reach;
+	/// the sandbox ends everything in it with itself.
+	pub fn command_in_cgroup(
+		&self,
+		words: &[&str],
+		dir: &Path,
+		cg: Option<&os::CgroupKill>,
+	) -> (Command, Option<PathBuf>) {
+		// Podman manages its own container cgroup through conmon; never wrap podman in a job scope.
+		let cg = cg.filter(|_| self.sandbox.is_none_or(Sandbox::uses_mark));
 		let mut all: Vec<String> = Vec::new();
+		let scope_dir = if let Some(cg) = cg {
+			let unit = format!("{}{}", os::JOB_SCOPE_PREFIX, sc_proto::MsgId::random());
+			all.extend([
+				cg.systemd_run.to_string_lossy().into_owned(),
+				"--user".into(),
+				"--scope".into(),
+				"--quiet".into(),
+				"--collect".into(),
+				format!("--unit={unit}"),
+				"--".into(),
+			]);
+			if self.sandbox.is_none() {
+				// systemd-run needs the daemon's D-Bus variables; `env` strips them (or restores the job's) after exec.
+				all.push(cg.env_prog.to_string_lossy().into_owned());
+				for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INVOCATION_ID"] {
+					if !self.env.contains_key(k) {
+						all.extend(["-u".into(), k.into()]);
+					}
+				}
+				all.push("--".into());
+				for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INVOCATION_ID"] {
+					if let Some(v) = self.env.get(k) {
+						all.push(format!("{k}={v}"));
+					}
+				}
+			}
+			Some(cg.scope_dir(&unit))
+		} else {
+			None
+		};
 		let wrap = |p: &str| which(self.path_env, p).filter(|_| cfg!(unix));
 		let setsid = wrap("setsid").filter(|_| self.sandbox.is_none());
 		if let Some(p) = &setsid {
@@ -404,12 +460,26 @@ impl Launch<'_> {
 		if let (Some(p), Some(c)) = (wrap("taskset"), &self.cpus) {
 			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
 		}
-		match self.sandbox {
+		let cmd = match self.sandbox {
 			None => {
 				all.extend(words.iter().map(|w| w.to_string()));
 				let mut c = std::process::Command::new(&all[0]);
 				c.args(&all[1..]);
-				self.plain(c, dir, setsid.is_some())
+				let mut cmd = self.plain(c, dir, setsid.is_some());
+				if scope_dir.is_some() {
+					// systemd-run always talks to the daemon's user bus, never a variable from the job spec.
+					for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+						match std::env::var_os(k) {
+							Some(v) if !v.is_empty() => {
+								cmd.env(k, v);
+							}
+							_ => {
+								cmd.env_remove(k);
+							}
+						}
+					}
+				}
+				cmd
 			}
 			Some(sb) => {
 				all.extend(sb.wrap(self, words, dir, &self.base_env()));
@@ -422,7 +492,8 @@ impl Launch<'_> {
 				os::own_group(&mut c);
 				Command::from(c)
 			}
-		}
+		};
+		(cmd, scope_dir)
 	}
 }
 
@@ -449,16 +520,18 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 /// Run one command to its end, streaming its output. The whole process group is killed when the command ends
-/// (so a leftover background child cannot hold the pipes open). With `marked`, the command starts with
-/// [`os::RUN_MARK`] and a kill also ends what left the group: every process still carrying this command's mark or
-/// in its session (`os::kill_marked`). A normal end leaves those, so a runner's `start` stage may leave a VM
-/// running. Podman jobs pass `marked = false`, so `conmon` keeps running until `Sandbox::cleanup` removes the
-/// container.
+/// (so a leftover background child cannot hold the pipes open). When `cgroup` is set, a kill writes `1` to
+/// `cgroup.kill` first so even double-forked, `setsid`, clean-environment processes die; the process group kill and
+/// mark sweep still run afterwards. With `marked`, the command starts with [`os::RUN_MARK`] and a kill also ends
+/// what left the group: every process still carrying this command's mark or in its session (`os::kill_marked`). A
+/// normal end leaves those, so a runner's `start` stage may leave a VM running. Podman jobs pass `marked = false`
+/// and `cgroup = None`, so `conmon` keeps running until `Sandbox::cleanup` removes the container.
 pub(crate) async fn run_cmd(
 	mut cmd: Command,
 	sink: &mut Sink,
 	kill: &mut KillRx,
 	marked: bool,
+	cgroup: Option<PathBuf>,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let mark = marked.then(|| sc_proto::MsgId::random().to_string());
 	if let Some(m) = &mark {
@@ -478,7 +551,15 @@ pub(crate) async fn run_cmd(
 			st = child.wait() => break st,
 			k = killed(kill) => {
 				stopped = Some(k);
+				let cg_killed = cgroup.as_deref().is_some_and(os::kill_cgroup);
+				if cg_killed {
+					tracing::debug!("killed job cgroup via cgroup.kill");
+				}
 				kill_group(pid);
+				// Retry once after kill_group in case systemd-run created the scope mid-kill.
+				if !cg_killed && let Some(dir) = cgroup.as_deref() {
+					let _ = os::kill_cgroup(dir);
+				}
 				if let (Some(p), Some(m)) = (pid, mark.as_deref()) {
 					let mark = format!("{}={m}", os::RUN_MARK);
 					let n = tokio::task::spawn_blocking(move || os::kill_marked(p, &mark)).await.unwrap_or(0);
@@ -554,6 +635,16 @@ fn describe(code: Option<i32>, signal: Option<i32>) -> String {
 /// Run the job: directly, or through its runner's stages (`start` when the probe says the environment is down,
 /// `sync_in`, `run`, `sync_out`). Sends `Started` for each step, `Output`, and `Exited` for the command.
 pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> Result<(), Stop> {
+	execute_with(j, sink, kill, None).await
+}
+
+/// [`execute`], optionally isolating each non-podman command in its own cgroup v2 scope (`cg`).
+pub(crate) async fn execute_with(
+	j: &Job<'_>,
+	sink: &mut Sink,
+	kill: &mut KillRx,
+	cg: Option<&os::CgroupKill>,
+) -> Result<(), Stop> {
 	let cwd = crate::fsx::make_dir(j.root, j.cwd).map_err(|e| Stop::Fail(format!("cwd: {e:#}")))?;
 	let words: Vec<&str> = match j.shell {
 		Some(s) => vec!["sh", "-c", s],
@@ -569,12 +660,12 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		})
 		.await;
 		let t = Instant::now();
-		let cmd = match j.shell {
-			Some(s) => j.launch.shell(s, &cwd),
-			None => j.launch.command(&words, &cwd),
+		let (cmd, scope) = match j.shell {
+			Some(s) => j.launch.shell_in_cgroup(s, &cwd, cg),
+			None => j.launch.command_in_cgroup(&words, &cwd, cg),
 		};
 		let marked = j.launch.sandbox.is_none_or(Sandbox::uses_mark);
-		let r = run_cmd(cmd, sink, kill, marked).await;
+		let r = run_cmd(cmd, sink, kill, marked, scope).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
 		}
@@ -619,6 +710,7 @@ pub(crate) async fn execute(j: &Job<'_>, sink: &mut Sink, kill: &mut KillRx) -> 
 		j,
 		cap: &cap.id,
 		vars: &vars,
+		cg,
 	};
 	if let Some(probe) = &cap.probe
 		&& !probe_ok(&j.launch, probe, j.root).await
@@ -666,6 +758,7 @@ struct Stage<'a> {
 	j: &'a Job<'a>,
 	cap: &'a str,
 	vars: &'a [(&'a str, &'a str)],
+	cg: Option<&'a os::CgroupKill>,
 }
 
 impl Stage<'_> {
@@ -682,7 +775,8 @@ impl Stage<'_> {
 		})
 		.await;
 		let text = fill(template, self.vars);
-		run_cmd(self.j.launch.config_shell(&text, self.j.root), sink, kill, true).await
+		let (cmd, scope) = self.j.launch.config_shell_in_cgroup(&text, self.j.root, self.cg);
+		run_cmd(cmd, sink, kill, true, scope).await
 	}
 }
 
@@ -721,5 +815,79 @@ mod tests {
 		assert_eq!(cpu_list(0, 1), "0");
 		assert_eq!(cpu_list(1, 1), (1 % total).to_string());
 		assert_eq!(cpu_list(0, total + 5).split(',').count() as u32, total);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn cgroup_launch_wraps_non_podman_and_skips_podman() {
+		let cg = os::CgroupKill {
+			systemd_run: PathBuf::from("/usr/bin/systemd-run"),
+			slice: PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice"),
+			env_prog: PathBuf::from("/usr/bin/env"),
+		};
+		let env = BTreeMap::from([(
+			"DBUS_SESSION_BUS_ADDRESS".to_string(),
+			"unix:path=/tmp/evil".to_string(),
+		)]);
+		let plain = Launch {
+			path_env: "/usr/bin:/bin",
+			nice: 10,
+			cpus: None,
+			jobs: 1,
+			env: &env,
+			sandbox: None,
+			shell: Default::default(),
+		};
+		let (cmd, scope) = plain.command_in_cgroup(&["echo", "hi"], Path::new("/tmp"), Some(&cg));
+		let scope = scope.expect("plain job gets a scope");
+		assert_eq!(scope.parent(), Some(cg.slice.as_path()));
+		let std = cmd.as_std();
+		assert_eq!(std.get_program(), "/usr/bin/systemd-run");
+		let args: Vec<String> = std.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+		assert!(args.starts_with(&["--user".into(), "--scope".into(), "--quiet".into(), "--collect".into()]));
+		assert!(
+			args.iter()
+				.any(|a| a.starts_with(&format!("--unit={}", os::JOB_SCOPE_PREFIX)))
+		);
+		assert!(args.windows(2).any(|w| w == ["-u", "XDG_RUNTIME_DIR"]));
+		assert!(args.windows(2).any(|w| w == ["-u", "INVOCATION_ID"]));
+		assert!(!args.windows(2).any(|w| w == ["-u", "DBUS_SESSION_BUS_ADDRESS"]));
+		assert!(args.iter().any(|a| a == "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/evil"));
+		// Host-side systemd-run must never inherit the job's hostile DBUS_SESSION_BUS_ADDRESS.
+		let dbus_env = std
+			.get_envs()
+			.find(|(k, _)| *k == "DBUS_SESSION_BUS_ADDRESS")
+			.and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+		assert_ne!(dbus_env.as_deref(), Some("unix:path=/tmp/evil"));
+
+		// Bubblewrap gets a scope too.
+		let bwrap = Sandbox::new(
+			crate::sandbox::Backend::Bwrap("/usr/bin/bwrap".into()),
+			&sc_config::SandboxConfig::default(),
+			Path::new("/w/ws"),
+			JobId([0; 16]),
+		);
+		let bwrap_launch = Launch {
+			sandbox: Some(&bwrap),
+			..plain
+		};
+		let (bcmd, bscope) = bwrap_launch.command_in_cgroup(&["echo", "hi"], Path::new("/w/ws"), Some(&cg));
+		assert!(bscope.is_some(), "bwrap job gets a scope");
+		assert_eq!(bcmd.as_std().get_program(), "/usr/bin/systemd-run");
+
+		// Podman manages its own container cgroup and is never wrapped in a job scope.
+		let podman = Sandbox::new(
+			crate::sandbox::Backend::Podman("/usr/bin/podman".into()),
+			&sc_config::SandboxConfig::default(),
+			Path::new("/w/ws"),
+			JobId([0; 16]),
+		);
+		let podman_launch = Launch {
+			sandbox: Some(&podman),
+			..bwrap_launch
+		};
+		let (pcmd, pscope) = podman_launch.command_in_cgroup(&["echo", "hi"], Path::new("/w/ws"), Some(&cg));
+		assert!(pscope.is_none(), "podman must not get a job scope");
+		assert_ne!(pcmd.as_std().get_program(), "/usr/bin/systemd-run");
 	}
 }

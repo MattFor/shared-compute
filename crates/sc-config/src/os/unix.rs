@@ -206,3 +206,170 @@ pub fn pid_alive(pid: u32) -> bool {
 	rustix::process::Pid::from_raw(pid as i32)
 		.is_some_and(|p| !matches!(rustix::process::test_kill_process(p), Err(rustix::io::Errno::SRCH)))
 }
+
+/// Probe once whether Linux cgroup v2 with a user-delegated systemd subtree and writable `cgroup.kill` is available.
+/// Returns `None` on non-Linux Unix, without `systemd-run`, without a working systemd user session, on cgroup v1, or
+/// on kernels without writable `cgroup.kill`.
+pub fn probe_cgroup_kill(path_env: &str) -> Option<super::CgroupKill> {
+	if !cfg!(target_os = "linux") {
+		return None;
+	}
+	let systemd_run = super::which("systemd-run", path_env)?;
+	let sh = super::which("sh", path_env).unwrap_or_else(|| PathBuf::from("/bin/sh"));
+	let unit = format!("sc-probe-{}-{}", std::process::id(), sc_proto::MsgId::random().short());
+	let script = r#"while IFS=: read -r h _ p; do [ "$h" = 0 ] && [ -n "$p" ] && [ -w "/sys/fs/cgroup$p/cgroup.kill" ] && printf '%s' "/sys/fs/cgroup$p" && exit 0; done < /proc/self/cgroup; exit 1"#;
+	let mut cmd = std::process::Command::new(&systemd_run);
+	cmd.args([
+		"--user",
+		"--scope",
+		"--quiet",
+		"--collect",
+		&format!("--unit={unit}"),
+		"--",
+	])
+	.arg(&sh)
+	.args(["-c", script])
+	.env("PATH", path_env)
+	.env_remove(super::RUN_MARK)
+	.stdin(std::process::Stdio::null())
+	.stdout(std::process::Stdio::piped())
+	.stderr(std::process::Stdio::null());
+	let out = run_probe_sync(cmd, std::time::Duration::from_secs(5))?;
+	let slice = parse_probe_cgroup_dir(&out, &unit)?;
+	if !slice.is_dir() {
+		return None;
+	}
+	Some(super::CgroupKill {
+		systemd_run,
+		slice,
+		env_prog: super::which("env", path_env)?,
+	})
+}
+
+/// Run a short probe command synchronously with a timeout, reading its stdout on a thread so a full pipe never
+/// stalls, and killing its process group if it overruns.
+fn run_probe_sync(mut cmd: std::process::Command, limit: std::time::Duration) -> Option<String> {
+	use std::io::Read;
+	own_group(&mut cmd);
+	let mut child = cmd.spawn().ok()?;
+	let mut pipe = child.stdout.take()?;
+	let reader = std::thread::spawn(move || {
+		let mut buf = Vec::new();
+		let _ = pipe.read_to_end(&mut buf);
+		buf
+	});
+	let deadline = std::time::Instant::now() + limit;
+	let status = loop {
+		match child.try_wait() {
+			Ok(Some(s)) => break s,
+			Ok(None) if std::time::Instant::now() < deadline => {
+				std::thread::sleep(std::time::Duration::from_millis(10));
+			}
+			_ => {
+				kill_tree(child.id());
+				let _ = child.wait();
+				return None;
+			}
+		}
+	};
+	let out = reader.join().ok()?;
+	status.success().then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Parse the cgroup folder printed by [`probe_cgroup_kill`] and return its parent slice folder.
+fn parse_probe_cgroup_dir(stdout: &str, unit: &str) -> Option<PathBuf> {
+	let s = stdout.trim();
+	if !s.starts_with("/sys/fs/cgroup/") || s.contains('\n') || s.contains('\0') {
+		return None;
+	}
+	let p = Path::new(s);
+	if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+		return None;
+	}
+	if p.file_name()? != std::ffi::OsStr::new(&format!("{unit}.scope")) {
+		return None;
+	}
+	p.parent().map(Path::to_path_buf)
+}
+
+/// Kill every process in Linux cgroup v2 folder `dir` by writing `1` to `cgroup.kill`. Returns `true` when the write
+/// succeeded.
+pub fn kill_cgroup(dir: &Path) -> bool {
+	if !cfg!(target_os = "linux") {
+		return false;
+	}
+	std::fs::write(dir.join("cgroup.kill"), b"1").is_ok()
+}
+
+/// Whether `/proc/self/cgroup` text shows this process is inside one of our job scopes (`sc-job-*.scope`).
+fn in_job_cgroup_text(text: &str) -> bool {
+	text.lines().any(|l| {
+		l.strip_prefix("0::")
+			.and_then(|rel| rel.rsplit('/').next())
+			.is_some_and(|leaf| leaf.starts_with(super::JOB_SCOPE_PREFIX) && leaf.ends_with(".scope"))
+	})
+}
+
+/// A command for `exe` that leaves the caller's job cgroup: inside a job's systemd scope (`sc-job-*.scope`), `exe`
+/// starts through `systemd-run --user --scope` in a sibling scope, so `cgroup.kill` on the job spares it (`daemon
+/// --detach`, and `daemon --restart` run by a job). Elsewhere, and on other systems, plain `exe`.
+pub fn outside_job_cgroup(exe: &Path, path_env: &str) -> std::process::Command {
+	let in_job = cfg!(target_os = "linux")
+		&& std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cg| in_job_cgroup_text(&cg));
+	let Some(prog) = super::which("systemd-run", path_env).filter(|_| in_job) else {
+		return std::process::Command::new(exe);
+	};
+	let mut c = std::process::Command::new(prog);
+	c.args(["--user", "--scope", "--quiet", "--collect"])
+		.arg(format!("--unit=sc-daemon-{}", sc_proto::MsgId::random().short()))
+		.arg("--")
+		.arg(exe);
+	// A job runs without the bus variables: find the user bus as systemd-run would in a login.
+	if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty())
+		&& std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty())
+	{
+		let dir = PathBuf::from(format!("/run/user/{}", rustix::process::geteuid().as_raw()));
+		if check_owned(&dir, None).is_ok() && dir.join("bus").exists() {
+			c.env("XDG_RUNTIME_DIR", dir);
+		}
+	}
+	c
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parse_probe_cgroup_dir_validates_slice_and_unit() {
+		let ok = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/sc-probe-1-abcd.scope";
+		assert_eq!(
+			parse_probe_cgroup_dir(ok, "sc-probe-1-abcd"),
+			Some(PathBuf::from(
+				"/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice"
+			))
+		);
+		assert_eq!(parse_probe_cgroup_dir(ok, "sc-probe-other"), None);
+		assert_eq!(
+			parse_probe_cgroup_dir("/tmp/sc-probe-1-abcd.scope", "sc-probe-1-abcd"),
+			None
+		);
+		assert_eq!(
+			parse_probe_cgroup_dir("/sys/fs/cgroup/../etc/sc-probe-1-abcd.scope", "sc-probe-1-abcd"),
+			None
+		);
+		assert_eq!(parse_probe_cgroup_dir("", "sc-probe-1-abcd"), None);
+	}
+
+	#[test]
+	fn in_job_cgroup_text_matches_only_job_scopes() {
+		assert!(in_job_cgroup_text(
+			"0::/user.slice/user-1000.slice/user@1000.service/app.slice/sc-job-0123abcd.scope\n"
+		));
+		assert!(!in_job_cgroup_text("0::/user.slice/user-1000.slice/session-1.scope\n"));
+		assert!(!in_job_cgroup_text(
+			"0::/user.slice/user-1000.slice/user@1000.service/app.slice/sc-daemon-0123.scope\n"
+		));
+		assert!(!in_job_cgroup_text("1:name=systemd:/user.slice/sc-job-1.scope\n"));
+	}
+}

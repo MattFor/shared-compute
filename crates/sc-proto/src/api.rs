@@ -567,6 +567,9 @@ pub struct StatusInfo {
 	/// Why native wake was last found off for a session here (its agent ran the waiter in the foreground).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub wake_off: Option<String>,
+	/// Whether non-podman jobs run in per-job cgroups killed through `cgroup.kill`.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub cgroup_kills: bool,
 }
 
 fn one() -> u32 {

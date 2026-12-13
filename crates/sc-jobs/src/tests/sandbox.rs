@@ -779,6 +779,41 @@ async fn startup_cleanup_removes_only_this_nodes_leftover_containers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bwrap_job_runs_and_dies_in_its_own_cgroup_when_delegated() {
+	let path = std::env::var("PATH").unwrap();
+	let Some(cg) = sc_config::os::probe_cgroup_kill(&path) else {
+		eprintln!("skipped: delegated cgroup v2 kills are not available here");
+		return;
+	};
+	let Some(n) = sandboxed(BWRAP, cfg("beta", 2)).await else {
+		return;
+	};
+	n.exec.set_cgroup_kill(Some(cg));
+	let mut req = sandboxed_req(&n, "echo ok > out.txt; echo BWRAP-CG");
+	req.outputs = vec!["out.txt".into()];
+	let (r, evs) = n.run(req).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(output(&evs, Stream::Stdout), "BWRAP-CG\n");
+	assert_eq!(read(&n.root, "out.txt"), "ok\n");
+
+	let s = format!("{}99", std::process::id());
+	let (h, mut rx) = n.start(sandboxed_req(&n, &format!("sleep {s} & wait")));
+	let job = loop {
+		if let JobEvent::Placed { job, .. } = rx.recv().await.expect("events ended") {
+			break job;
+		}
+	};
+	eventually("bwrap sleep in cgroup", || !pids_running(&["sleep", &s]).is_empty()).await;
+	assert!(n.origin.cancel(job));
+	let err = h.await.unwrap().unwrap_err().to_string();
+	assert!(err.contains("cancelled"), "{err}");
+	eventually("bwrap sleep in cgroup to die", || {
+		pids_running(&["sleep", &s]).is_empty()
+	})
+	.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	let home = tempfile::tempdir().unwrap();
 	// A `bwrap` on PATH, so this runs without bubblewrap installed: the probed capability decides.

@@ -700,10 +700,18 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   ControlMaster, a build daemon) carries it, and so does what the user later runs under that server, so a cancel of
   the job kills them too. A process that copies a mark into its own environment joins that sweep; it cannot make an
   unrelated, already-running process join it. A command that ends by
-  itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
-  used: few machines delegate them to the user. `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and
-  starts the daemon in a session and process group of its own, so a daemon started by a job survives the job's end or
-  kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
+  itself has only its process group killed, so a runner's `start` stage may leave a VM running.
+  cgroups: at start the daemon asks `systemd-run --user --scope` for a throwaway scope once (Linux). When the shell in
+  it can write its `cgroup.kill` (cgroup v2 delegated to the user's systemd manager), each command of a job that is
+  not in podman starts through `systemd-run --user --scope --collect` in a scope of its own (`sc-job-<random>`); the
+  bus variables reach only `systemd-run`. A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
+  escapes above too, and still runs the group kill and the sweep. The scope goes with its last process, whatever
+  holds the job after. Without delegation nothing changes; `doctor` says which way is in use. systemd-run, not file
+  writes: a daemon started from a login shell sits in a session scope it cannot write, and the user manager owns
+  the cgroups under it.
+  `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and starts the daemon in a session and process group
+  of its own (from a job's scope, in a scope of its own through `systemd-run`), so a daemon started by a job survives
+  the job's end or kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
   starts escapes this way.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin

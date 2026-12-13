@@ -132,6 +132,28 @@ pub fn rel_string(rel: &Path) -> Option<String> {
 /// The environment variable that marks every process one job command started, with a value of its own.
 pub const RUN_MARK: &str = "SHARED_COMPUTE_RUN";
 
+/// Prefix of systemd transient scope names used for jobs (also recognized by `daemon --detach` to leave a job scope).
+pub const JOB_SCOPE_PREFIX: &str = "sc-job-";
+
+/// A delegated Linux cgroup v2 setup usable to isolate each non-podman job in a scope of its own and kill it through
+/// `cgroup.kill`. Always `None` on other operating systems or where no subtree is delegated to this user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CgroupKill {
+	/// Path to `systemd-run`.
+	pub systemd_run: PathBuf,
+	/// Parent slice folder under `/sys/fs/cgroup` where transient user scopes land (e.g. `.../app.slice`).
+	pub slice: PathBuf,
+	/// Path to `env`, used to strip systemd's D-Bus variables before execing an unsandboxed job.
+	pub env_prog: PathBuf,
+}
+
+impl CgroupKill {
+	/// Cgroup folder of a transient scope unit `unit` (without `.scope`).
+	pub fn scope_dir(&self, unit: &str) -> PathBuf {
+		self.slice.join(format!("{unit}.scope"))
+	}
+}
+
 /// Kill what a command `pid` started and [`kill_tree`] cannot reach: every process whose environment holds `mark`
 /// (one `KEY=VALUE` entry) or whose session `pid` leads (Unix; a command started through `setsid`). Not found: a
 /// process that started a session of its own and cleared or overwrote its initial environment. Sweeps again while

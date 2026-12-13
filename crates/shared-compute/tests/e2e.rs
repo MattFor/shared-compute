@@ -276,6 +276,22 @@ impl Node {
 		});
 	}
 
+	/// [`Node::start`] with this test's user bus, so the daemon uses cgroup kills where they are delegated.
+	#[cfg(unix)]
+	fn start_with_bus(&self) {
+		let mut c = self.command(&["daemon", "--detach"], false);
+		for k in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+			if let Some(v) = std::env::var_os(k) {
+				c.env(k, v);
+			}
+		}
+		let o = finish(c, "", WAIT);
+		assert_eq!(o.code, Some(0), "{}: {}{}", self.name, o.stdout, o.stderr);
+		until(&format!("{} to answer", self.name), || {
+			self.sc(&["status"]).code == Some(0)
+		});
+	}
+
 	fn links(&self) -> Vec<String> {
 		let s = self.json(&["status"]);
 		s["links"]
@@ -3534,7 +3550,7 @@ fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
 	]);
 	b.ok(&["peer", "add", "a", &key_of(&a), "--allow", "message,jobs"]);
 	let (_sa, _sb, _st) = (Stops(&a), Stops(&b), Stops(&target));
-	b.start();
+	b.start_with_bus();
 	a.start();
 	until("a to see b online", || a.online().iter().any(|n| n == "b"));
 
@@ -3602,7 +3618,18 @@ fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
 					sc_config::os::RUN_MARK
 				);
 			}
+			// With cgroup kills, the daemon left the job's scope too.
+			let cg = std::fs::read_to_string(format!("/proc/{p}/cgroup")).unwrap_or_default();
+			assert!(!cg.contains(sc_config::os::JOB_SCOPE_PREFIX), "{p} stays in {cg}");
 		}
+		let doctor = b.ok(&["doctor"]).stdout;
+		eprintln!(
+			"b: {}",
+			doctor
+				.lines()
+				.find(|l| l.contains("cgroups"))
+				.unwrap_or("no cgroups line")
+		);
 	}
 }
 
@@ -3649,7 +3676,7 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 	]);
 	b.ok(&["peer", "add", "a", &key_of(&a), "--allow", "message,jobs"]);
 	let (_sa, _sb) = (Stops(&a), Stops(&b));
-	b.start();
+	b.start_with_bus();
 	a.start();
 	until("a to see b online", || a.online().iter().any(|n| n == "b"));
 	// The daemon itself, not a link process that carries b's home too.
@@ -3672,6 +3699,34 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 		now.len() == 1 && now != old
 	});
 	assert!(out.code.is_some(), "{}\n{}", out.stdout, out.stderr);
+}
+
+/// `doctor` says whether cgroup kills are in use: never without the user bus, as the probe finds them with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_cgroup_kills_state() {
+	let root = scratch();
+	let a = Node::lone(root.path(), |_| {});
+	let _stops = Stops(&a);
+	let line = || {
+		let out = a.ok(&["doctor"]).stdout;
+		out.lines()
+			.find(|l| l.starts_with("ok") && l.contains("cgroups"))
+			.unwrap_or_else(|| panic!("no cgroups line in:\n{out}"))
+			.to_string()
+	};
+	let off = line();
+	assert!(off.contains("cgroup kills not in use"), "{off}");
+	a.ok(&["daemon", "--stop"]);
+	a.start_with_bus();
+	let path = std::env::var("PATH").unwrap_or_default();
+	let want = if sc_config::os::probe_cgroup_kill(&path).is_some() {
+		"cgroup v2 kills in use"
+	} else {
+		"cgroup kills not in use"
+	};
+	let now = line();
+	assert!(now.contains(want), "{now}");
 }
 
 #[path = "e2e/workspace.rs"]

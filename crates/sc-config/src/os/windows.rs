@@ -326,6 +326,21 @@ pub fn pid_alive(pid: u32) -> bool {
 	s.process(p).is_some()
 }
 
+/// Never: Windows has no Linux cgroup v2.
+pub fn probe_cgroup_kill(_path_env: &str) -> Option<super::CgroupKill> {
+	None
+}
+
+/// Never: Windows has no Linux cgroup v2.
+pub fn kill_cgroup(_dir: &Path) -> bool {
+	false
+}
+
+/// Plain `exe`: Windows has no Linux cgroup v2.
+pub fn outside_job_cgroup(exe: &Path, _path_env: &str) -> std::process::Command {
+	std::process::Command::new(exe)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

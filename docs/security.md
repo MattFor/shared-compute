@@ -203,8 +203,11 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   process group too (DESIGN.md, Killing), unless it cleared or overwrote its environment and started a session of
   its own (on Linux), or forks faster than the sweep's 20 rounds. The other side of that sweep: a server the job
   started that outlives it (a tmux server, `gpg-agent`, an ssh ControlMaster) carries the job's mark, and so does
-  what the user later runs under that server, so a cancel of the job kills them too. cgroups would end this; they
-  are not used yet. Returned files that would land outside the origin's root are refused; symlinks are recreated,
+  what the user later runs under that server, so a cancel of the job kills them too. Where the user's systemd
+  manager has cgroup v2 delegated, each job that is not in podman runs in a scope of its own, and a kill first writes
+  its `cgroup.kill`: that ends the escapes above too (`doctor` says whether it is in use). Such a job still leaves its
+  scope when it asks systemd for a unit of its own, and a user bus lost after the daemon started fails every job
+  until a restart. Returned files that would land outside the origin's root are refused; symlinks are recreated,
   never followed, and targets that are absolute or leave the root are refused.
 - The CLI's `run` refuses the home folder, or a folder that holds it, as a job's root unless the job sends nothing
   and brings nothing back (`--no-inputs --no-return`, with no `--out` and no `--keep-remote`): such a job would send

@@ -67,6 +67,8 @@ struct Shared {
 	clock: Mutex<Clock>,
 	/// Kept results being written: [`kept_room`] counts them until their `meta.json` exists.
 	keeping: Mutex<Vec<Keeping>>,
+	/// Delegated Linux cgroup v2 setup probed once at daemon start (`None` when unavailable).
+	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
 
 /// Kept results being written: item id, the origin's group, bytes.
@@ -185,8 +187,19 @@ impl Executor {
 				room_free: Notify::new(),
 				clock: Mutex::new(Arc::new(Instant::now)),
 				keeping: Mutex::default(),
+				cgroup_kill: Mutex::new(None),
 			}),
 		}
+	}
+
+	/// Set the delegated Linux cgroup v2 kill setup probed once at daemon start (`None` when unavailable).
+	pub fn set_cgroup_kill(&self, cg: Option<os::CgroupKill>) {
+		*lock(&self.s.cgroup_kill) = cg;
+	}
+
+	/// Whether non-podman jobs on this executor run in per-job cgroups killed through `cgroup.kill`.
+	pub fn cgroup_kills(&self) -> bool {
+		lock(&self.s.cgroup_kill).is_some()
 	}
 
 	/// The newest reading of this machine, for admission by measured room: the daemon sends one every few seconds,
@@ -1538,7 +1551,8 @@ async fn run_job<'a>(
 	if let NodeSlot::Room(r) = &node_slot {
 		r.started();
 	}
-	let r = run::execute(&j, sink, &mut kill).await;
+	let cg = lock(&s.cgroup_kill).clone();
+	let r = run::execute_with(&j, sink, &mut kill, cg.as_ref()).await;
 	if let Some(c) = runner
 		&& let Some(u) = lock(&s.st).runners.get_mut(&c.id)
 	{

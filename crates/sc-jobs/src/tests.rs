@@ -2231,3 +2231,94 @@ async fn cancel_kills_what_left_the_process_group() {
 		eventually(&format!("{escape} to die"), || !alive(pid)).await;
 	}
 }
+
+/// On Linux with delegated cgroup v2 (`systemd-run --user --scope` + writable `cgroup.kill`), a child that
+/// double-forks, starts a new session (`setsid`) and clears its entire environment still dies on cancel, timeout
+/// and a lost origin. Skips where cgroup kills are not delegated.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn cgroup_kills_double_forked_setsid_clean_env_child() {
+	let path = std::env::var("PATH").unwrap();
+	let Some(cg) = sc_config::os::probe_cgroup_kill(&path) else {
+		eprintln!("skipped: delegated cgroup v2 kills are not available here");
+		return;
+	};
+	let tool = |p: &str| sc_config::os::which(p, &path).map(|p| p.display().to_string());
+	let (Some(python3), Some(sleep)) = (tool("python3"), tool("sleep")) else {
+		eprintln!("skipped: needs python3 and sleep");
+		return;
+	};
+	let py = format!(
+		"import os\n\
+		 if os.fork() > 0: os._exit(0)\n\
+		 os.setsid()\n\
+		 if os.fork() > 0: os._exit(0)\n\
+		 print(os.getpid(), flush=True)\n\
+		 fd = os.open('/dev/null', os.O_RDWR)\n\
+		 for d in (0, 1, 2): os.dup2(fd, d)\n\
+		 os.close(fd)\n\
+		 os.execve({sleep:?}, ['sleep', '300'], {{}})\n"
+	);
+	let script = format!("{python3} dfork.py; sleep 300");
+
+	for end in ["cancelled", "timed out", "orphaned"] {
+		let n = net(cfg("alpha", 0), cfg("beta", 2));
+		write(&n.root, "dfork.py", &py);
+		n.exec.set_cgroup_kill(Some(cg.clone()));
+		let mut req = n.req(&script);
+		if end == "timed out" {
+			req.timeout_s = Some(3);
+		}
+		let (h, mut rx) = n.start(req);
+		let (job, pid) = job_and_pid(&mut rx).await;
+		let _reap = Reap(pid);
+		eventually("the double-forked child to exec with empty env", || {
+			alive(pid) && fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| e.is_empty())
+		})
+		.await;
+		let cgroup_text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+		assert!(
+			cgroup_text.contains(sc_config::os::JOB_SCOPE_PREFIX),
+			"{end}: grandchild not in job scope: {cgroup_text}"
+		);
+		let scope = scope_dir(&cgroup_text);
+		assert!(scope.is_dir(), "{end}: {scope:?}");
+		match end {
+			"cancelled" => assert!(n.origin.cancel(job)),
+			"orphaned" => n.beta_sees_alpha.store(false, Ordering::SeqCst),
+			_ => {}
+		}
+		if end == "orphaned" {
+			h.abort();
+		} else {
+			let err = h.await.unwrap().unwrap_err().to_string();
+			assert!(err.contains(end), "{err}");
+		}
+		eventually(&format!("{end} double-forked child to die"), || !alive(pid)).await;
+		eventually(&format!("{end}: the job's scope to go"), || !scope.exists()).await;
+		eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
+	}
+
+	// A normal end: the scope goes with the job's last process, whatever holds the job afterwards.
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let slice = cg.slice.clone();
+	n.exec.set_cgroup_kill(Some(cg));
+	let (r, evs) = n.run(n.req("cat /proc/self/cgroup")).await;
+	r.unwrap();
+	let scope = scope_dir(&output(&evs, Stream::Stdout));
+	assert!(
+		scope.parent() == Some(slice.as_path()) && scope.to_string_lossy().contains(sc_config::os::JOB_SCOPE_PREFIX),
+		"{scope:?}"
+	);
+	eventually("the scope of a job that ended to go", || !scope.exists()).await;
+}
+
+/// The cgroup folder `/proc/PID/cgroup` text names (cgroup v2).
+#[cfg(target_os = "linux")]
+fn scope_dir(cgroup_text: &str) -> PathBuf {
+	let rel = cgroup_text
+		.lines()
+		.find_map(|l| l.strip_prefix("0::"))
+		.expect(cgroup_text);
+	PathBuf::from(format!("/sys/fs/cgroup{}", rel.trim()))
+}

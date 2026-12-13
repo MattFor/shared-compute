@@ -176,11 +176,13 @@ fn init_logging(paths: &Paths, cfg: &Config) {
 }
 
 /// Start `<this executable> daemon --foreground --detached` without the job run mark and outside the caller's
-/// process group and session, then wait until its socket answers.
+/// process group, session and (when started from inside a job scope) cgroup, then wait until its socket answers.
 async fn spawn_detached(paths: &Paths) -> Result<()> {
 	rotate_log(&paths.log());
 	let log = open_log(paths)?;
-	let mut cmd = std::process::Command::new(std::env::current_exe().context("finding this executable")?);
+	let exe = std::env::current_exe().context("finding this executable")?;
+	let path_env = std::env::var("PATH").unwrap_or_default();
+	let mut cmd = sc_config::os::outside_job_cgroup(&exe, &path_env);
 	cmd.args(["daemon", "--foreground", "--detached"])
 		.env_remove(sc_config::os::RUN_MARK)
 		.stdin(Stdio::null())
@@ -263,6 +265,17 @@ async fn serve(
 		job_tx.clone(),
 	);
 	executor.set_caps(caps.clone());
+	let cgroup_kill = tokio::task::spawn_blocking({
+		let p = path_env.clone();
+		move || sc_config::os::probe_cgroup_kill(&p)
+	})
+	.await
+	.ok()
+	.flatten();
+	if cgroup_kill.is_some() {
+		info!("cgroup v2 kills in use for jobs");
+	}
+	executor.set_cgroup_kill(cgroup_kill);
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
 	origin.take_up();

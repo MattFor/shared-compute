@@ -548,6 +548,15 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 		);
 	}
 	line(true, "PATH", st.path_env.clone());
+	line(
+		true,
+		"cgroups",
+		if st.cgroup_kills {
+			"cgroup v2 kills in use".into()
+		} else {
+			"cgroup kills not in use (process group and mark sweep)".into()
+		},
+	);
 	if let Some(off) = &st.wake_off {
 		line(false, "wake", off.clone());
 	}
