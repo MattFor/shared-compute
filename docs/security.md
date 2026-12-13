@@ -302,7 +302,7 @@ The two backends side by side:
 |-----------------------|-----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
 | Files                 | `ro_binds` read-only, the workspace read-write                        | the image's files, the workspace read-write                                                                 |
 | `/tmp`                | its own tmpfs, in memory, outside the memory cap                      | its own, on disk in the container's layer                                                                   |
-| User                  | the daemon's user in a user namespace                                 | root inside, the daemon's user outside                                                                      |
+| User                  | the daemon's user in a user namespace                                 | `--user 0` (root inside, the daemon's user outside, even for non-root images)                               |
 | Privileges            | no capabilities, `no_new_privs`                                       | `--cap-drop all`, `no-new-privileges`                                                                       |
 | Processes             | own pid namespace                                                     | own pid namespace                                                                                           |
 | Network off           | own network namespace, loopback only                                  | `--network none`, loopback only                                                                             |
@@ -316,8 +316,8 @@ The two backends side by side:
 Both backends run in the sc-jobs sandbox tests (`docs/DESIGN.md`, Testing). bubblewrap runs there on every Linux
 machine that has it. podman ran there rootless: podman 5.4.2 with crun 1.21, conmon 2.1.12 and pasta (passt
 2025-05-03), on Debian 13 with Linux 6.12, cgroup v2 and the systemd cgroup manager. Not tested: rootful podman,
-the slirp4netns network, cgroup v1, SELinux hosts (`label=disable`), older podman, images whose default user is not
-root, and `ionice` inside a container. macOS and Windows run no sandboxed jobs.
+the slirp4netns network, cgroup v1, SELinux hosts (`label=disable`), older podman, and `ionice` inside a container.
+macOS and Windows run no sandboxed jobs.
 
 ## Introductions
 

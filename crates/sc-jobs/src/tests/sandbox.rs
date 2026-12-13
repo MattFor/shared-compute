@@ -565,6 +565,71 @@ async fn a_podman_job_fails_with_a_missing_image_and_never_pulls() {
 	);
 }
 
+/// Removes a temporary podman image when dropped, even on panic.
+struct TempImage(String);
+
+impl Drop for TempImage {
+	fn drop(&mut self) {
+		let _ = std::process::Command::new("podman")
+			.args(["rmi", "-f", &self.0])
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.status();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_podman_job_writes_the_workspace_with_a_non_root_image() {
+	if probed(PODMAN).await.is_none() {
+		return;
+	}
+	let img = format!("localhost/sc-nonroot-test-{}:latest", std::process::id());
+	let cid = podman(&["create", PODMAN_IMAGE, "true"]);
+	assert!(!cid.is_empty(), "podman create failed");
+	let committed = std::process::Command::new("podman")
+		.args(["commit", "-q", "--change", "USER 1000:1000", &cid, &img])
+		.stdout(std::process::Stdio::null())
+		.status()
+		.unwrap();
+	let _ = podman(&["rm", "-f", &cid]);
+	assert!(committed.success(), "podman commit failed");
+	let _cleanup = TempImage(img.clone());
+	assert_eq!(
+		podman(&["inspect", "--format", "{{.Config.User}}", &img]),
+		"1000:1000",
+		"test image must set a non-root default USER"
+	);
+
+	let mut beta = cfg("beta", 2);
+	beta.sandbox = SandboxConfig {
+		backend: PODMAN,
+		image: img,
+		..Default::default()
+	};
+	let caps = probed_with(beta.sandbox.clone())
+		.await
+		.expect("non-root image should probe as ready");
+	let mut n = net_at(home_outside_tmp(), cfg("alpha", 0), beta, Arc::new(|_: &str| true));
+	n.nodes[1].info.caps.extend(caps.clone());
+	n.exec.set_caps(caps);
+
+	let script = "id -u; id -g; echo ok > made.txt; mkdir sub; echo deep > sub/nested.txt";
+	let mut req = sandboxed_req(&n, script);
+	req.outputs = vec!["made.txt".into(), "sub/*".into()];
+	let (r, evs) = n.run(req).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	let out = output(&evs, Stream::Stdout);
+	assert_eq!(exit_code(&evs), Some(0), "{out}\n{}", output(&evs, Stream::Stderr));
+	assert_eq!(out, "0\n0\n", "{out}");
+	let me = fs::metadata(n.home.path()).unwrap();
+	for f in ["made.txt", "sub", "sub/nested.txt"] {
+		let m = fs::metadata(n.ws().join(f)).unwrap();
+		assert_eq!((m.uid(), m.gid()), (me.uid(), me.gid()), "{f} ownership");
+	}
+	assert_eq!(read(&n.root, "made.txt"), "ok\n");
+	assert_eq!(read(&n.root, "sub/nested.txt"), "deep\n");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	let home = tempfile::tempdir().unwrap();

@@ -188,6 +188,8 @@ impl Sandbox {
 					"run",
 					"--rm",
 					"--pull=never",
+					"--user",
+					"0",
 					"--name",
 					&self.name,
 					"--cap-drop",
@@ -419,7 +421,8 @@ mod tests {
 		let args = sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws/sub"), &base);
 		for seq in [
 			&["--pull=never"][..],
-			&["--network", "none"][..],
+			&["--user", "0"],
+			&["--network", "none"],
 			&["--memory", "512m"],
 			&["--pids-limit", "100"],
 			&["--cpus", "2"],

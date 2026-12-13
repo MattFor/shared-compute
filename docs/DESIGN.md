@@ -633,12 +633,14 @@ machines the operator does not control (group peers); the owner's own machines k
   else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
   The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
-- **podman**: `podman run --rm --pull=never --name sc-JOB` with the workspace as a volume at its own path, `--network none`
+- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
   `--memory`, `--pids-limit`, the same variables minus `PATH` and `HOME` (the image's), and `[sandbox] image`,
   which must already be pulled locally and contain the toolchains the jobs need (if the image is missing at run time,
-  the job fails with one line naming the image and asking to pull it on that node). The container keeps the `nice` value and CPUs of its client
+  the job fails with one line naming the image and asking to pull it on that node). `--user 0` runs the job as user 0
+  in the container (the daemon's own user under rootless podman), so images whose default `USER` is non-root can still
+  write the workspace. The container keeps the `nice` value and CPUs of its client
   (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
   then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
   of the job. A kill also takes conmon (it carries the job's mark); the first `rm` then stops the container but
