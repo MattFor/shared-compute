@@ -1345,7 +1345,9 @@ A platform where children die with their parent overrides `daemon.spawn` (for ex
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
-and log paths if the wait expires; a held lock alone does not mean a daemon answers.
+and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
+replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
+clients and `--stop`'s check for a new daemon use the same probe.
 
 `daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
