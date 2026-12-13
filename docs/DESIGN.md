@@ -1443,7 +1443,8 @@ turns auto-start off. One daemon per state directory: `daemon.lock` (flock) deci
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
-clients and `--stop`'s check for a new daemon use the same probe.
+clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
+client ends, a daemon that listens but has not answered yet counts as started: it starts slowly on a loaded machine.
 
 `daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here

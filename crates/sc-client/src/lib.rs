@@ -166,7 +166,9 @@ fn check_socket_owned(sock: &Path) -> Result<()> {
 	}
 }
 
-/// Wait up to `wait` for an answering daemon on `paths`'s socket after starting one.
+/// Wait up to `wait` for an answering daemon on `paths`'s socket after starting one. After `wait`, a daemon that
+/// listens but has not answered yet counts as started: it is slow (a loaded machine), and the caller's request
+/// waits for it.
 async fn wait_for_answering(paths: &Paths, wait: Duration, first: std::io::Error) -> Result<Client> {
 	let sock = paths.socket();
 	let deadline = Instant::now() + wait;
@@ -175,19 +177,18 @@ async fn wait_for_answering(paths: &Paths, wait: Duration, first: std::io::Error
 		check_socket_owned(&sock)?;
 		let remaining = deadline.saturating_duration_since(Instant::now());
 		if remaining.is_zero() {
-			return Err(not_running(paths, last));
+			break;
 		}
 		match Client::probe_socket(&sock, PROBE_WAIT.min(remaining)).await {
 			Ok(c) => return Ok(c),
-			Err(e) => {
-				last = e;
-				let remaining = deadline.saturating_duration_since(Instant::now());
-				if remaining.is_zero() {
-					return Err(not_running(paths, last));
-				}
-				tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
-			}
+			Err(e) => last = e,
 		}
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+	}
+	match tokio::time::timeout(PROBE_WAIT, local::connect(&sock)).await {
+		Ok(Ok(s)) => Ok(Client::new(s)),
+		_ => Err(not_running(paths, last)),
 	}
 }
 
@@ -330,6 +331,32 @@ mod tests {
 		let mut c = Client::probe(&paths, PROBE_WAIT).await.unwrap();
 		assert!(matches!(c.request(&ApiRequest::Reload).await.unwrap(), ApiResponse::Ok));
 		task.await.unwrap();
+	}
+
+	/// A daemon that listens and is slow to answer is a started one once the wait is over; no listener is none.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn wait_for_answering_takes_a_listening_daemon_after_the_wait() {
+		let d = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(d.path());
+		paths.ensure().unwrap();
+		let first = || std::io::Error::from(std::io::ErrorKind::NotFound);
+		let slow = local::Listener::bind(&paths.socket()).unwrap();
+		let started = Instant::now();
+		let r = wait_for_answering(&paths, Duration::from_millis(300), first()).await;
+		assert!(r.is_ok(), "{:?}", r.as_ref().err());
+		assert!(
+			started.elapsed() >= Duration::from_millis(300),
+			"{:?}",
+			started.elapsed()
+		);
+		drop(slow);
+		let _ = std::fs::remove_file(paths.socket());
+		assert!(
+			wait_for_answering(&paths, Duration::from_millis(100), first())
+				.await
+				.is_err()
+		);
 	}
 
 	#[tokio::test]
