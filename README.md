@@ -3,7 +3,7 @@
 [![CI](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml/badge.svg)](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best environment.
+Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best suited environment.
 
 ![A terminal session against three scratch nodes on one machine: agent sessions on desktop, laptop and server, a cargo test placed on laptop, and a message that server's session reads](docs/images/cli-session.png)
 

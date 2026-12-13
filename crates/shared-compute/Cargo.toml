@@ -1,6 +1,6 @@
 [package]
 name = "shared-compute"
-description = "Mesh daemon and CLI that lets coding agents message each other and run jobs on the machine with the best environment"
+description = "Mesh daemon and CLI that lets coding agents message each other and run jobs on the machine with the best suited environment"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
