@@ -238,29 +238,95 @@ async fn a_job_from_an_origin_without_resume_keeps_nothing() {
 	assert_eq!(refusal(&frame(&mut rx).await.1), crate::not_held(job));
 }
 
+/// Submit a job of `a.txt` and `b.txt` to `e`; returns once it asked for them.
+async fn needing(e: &Executor, rx: &mut mpsc::Receiver<(String, JobFrame)>, job: JobId) -> Vec<(u32, JobMsg)> {
+	let s = JobSpec {
+		resume: true,
+		shell: Some("cat a.txt b.txt".into()),
+		..spec(vec![file("a.txt", b"x"), file("b.txt", b"y")])
+	};
+	deliver(e, job, 0, JobMsg::Submit(s));
+	let mut sent = Vec::new();
+	loop {
+		let (_, f) = frame(rx).await;
+		let need = matches!(f.msg, JobMsg::Need { .. });
+		sent.push((f.seq, f.msg));
+		if need {
+			return sent;
+		}
+	}
+}
+
+fn input(path: &str, data: &[u8]) -> JobMsg {
+	JobMsg::Blob {
+		path: path.into(),
+		offset: 0,
+		data: data.to_vec(),
+		last: true,
+	}
+}
+
 /// A job that has some of its inputs cannot take them again from a new origin: it ends, and says why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_while_the_job_takes_its_inputs_ends_it() {
 	let home = tempfile::tempdir().unwrap();
 	let (e, mut rx) = executor(home.path(), 60);
 	let job = JobId::random();
-	let s = JobSpec {
-		resume: true,
-		..spec(vec![file("a.txt", b"x")])
-	};
-	deliver(&e, job, 0, JobMsg::Submit(s));
-	loop {
-		if let JobMsg::Need { .. } = frame(&mut rx).await.1.msg {
-			break;
-		}
-	}
-	deliver(&e, job, 1, JobMsg::Resume { after: 0 });
+	needing(&e, &mut rx, job).await;
+	deliver(&e, job, 1, input("a.txt", b"x"));
+	deliver(&e, job, 2, JobMsg::Resume { after: 0 });
 	let sent = until_end(&mut rx).await;
 	match &sent.last().unwrap().1 {
 		JobMsg::Error { reason } => assert!(reason.contains("restarted while it sent"), "{reason}"),
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
+}
+
+/// A job that has none of its inputs yet is taken up: it sends its `Need` again, and the new origin's files run it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_before_any_input_takes_the_job_up() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let first = needing(&e, &mut rx, job).await;
+	deliver(&e, job, 1, JobMsg::Resume { after: 0 });
+	for (seq, m) in &first {
+		let (_, f) = frame(&mut rx).await;
+		assert_eq!((f.seq, cbor(&f.msg)), (*seq, cbor(m)), "sent again");
+	}
+	deliver(&e, job, 2, input("a.txt", b"x"));
+	deliver(&e, job, 3, input("b.txt", b"y"));
+	deliver(&e, job, 4, JobMsg::InputsDone);
+	let sent = until_end(&mut rx).await;
+	assert!(matches!(sent.last().unwrap().1, JobMsg::Done));
+	let out: Vec<u8> = sent
+		.iter()
+		.filter_map(|(_, m)| match m {
+			JobMsg::Output { data, .. } => Some(data.clone()),
+			_ => None,
+		})
+		.flatten()
+		.collect();
+	assert_eq!(out, b"xy");
+}
+
+/// The parts of a manifest are the old daemon's frames: a job still taking them fails at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_while_the_job_takes_its_manifest_ends_it_at_once() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let s = JobSpec {
+		manifest_parts: 1,
+		..resumable("true")
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	deliver(&e, job, 1, JobMsg::Resume { after: 0 });
+	match until_end(&mut rx).await.last().unwrap() {
+		(_, JobMsg::Error { reason }) => assert!(reason.contains("while it sent this job's manifest"), "{reason}"),
+		(_, m) => panic!("{}", crate::job_msg_name(m)),
+	}
 }
 
 /// Frames the origin does not acknowledge count in the 64 MiB a job may hold: past it the job stops, saying so.

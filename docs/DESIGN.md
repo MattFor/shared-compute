@@ -756,10 +756,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     outage: it ends at the first answer to `Attach`. An `Error` answer is final. Without a record a client fails at
     once, as before. `Output` events carry their `seq`, so a client drops what it printed already; another event (a
     stage, the exit, a file brought back) may show twice.
-  - **Not taken up**: a job still placing (no record yet); a job whose executor has some of its inputs already (it
-    ends the job: the origin restarted while it sent the job's files); a job run on the origin itself and every job
-    a node runs for others (they end with their daemon); a job on an executor without `job_resume`, or placed before
-    this node had the executor's `NodeInfo` (a daemon that just started may have only its placeholder).
+  - **Not taken up**: a job still placing (no record yet); a job whose executor takes the parts of its manifest, or
+    has some of its inputs already (it ends the job at once: the origin restarted while it sent the job's manifest
+    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again); a job
+    run on the origin itself and every job a node runs for others (they end with their daemon); a job on an
+    executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
+    started may have only its placeholder).
   - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
     plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
     more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns

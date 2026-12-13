@@ -1603,6 +1603,12 @@ async fn gather(
 				full.manifest.extend(files);
 				full.manifest_parts -= 1;
 			}
+			// The parts are the old daemon's frames: no new one sends them again.
+			Ok(Some(JobMsg::Resume { .. })) => {
+				return Err(fail(
+					"the origin's daemon restarted while it sent this job's manifest: run the job again",
+				));
+			}
 			Ok(Some(other)) => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 			Ok(None) => return Err(fail("the job's frames stopped")),
 			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
@@ -1709,7 +1715,7 @@ async fn sync_in(
 	for paths in batches {
 		sink.send(JobMsg::Need { paths }).await;
 	}
-	let mut done = 0;
+	let (mut done, mut some) = (0, false);
 	while done < rounds {
 		match or_kill(kill, frx.recv())
 			.await?
@@ -1721,6 +1727,7 @@ async fn sync_in(
 				data,
 				last,
 			} => {
+				some = true;
 				if data.len() > BLOB_CHUNK {
 					return Err(fail(format!("{path}: chunk too large")));
 				}
@@ -1731,8 +1738,9 @@ async fn sync_in(
 					a.place().map_err(|e| fail(format!("{e:#}")))?;
 				}
 			}
-			JobMsg::InputsDone => done += 1,
-			JobMsg::Resume { .. } => {
+			JobMsg::InputsDone => (done, some) = (done + 1, true),
+			// Before any input the new daemon answers the `Need` sent again; after some, it would send them twice.
+			JobMsg::Resume { .. } if some => {
 				return Err(fail(
 					"the origin's daemon restarted while it sent this job's files: run the job again",
 				));
