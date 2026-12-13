@@ -717,7 +717,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and starts the daemon in a session and process group
   of its own (from a job's scope, in a scope of its own through `systemd-run`), so a daemon started by a job survives
   the job's end or kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
-  starts escapes this way.
+  starts escapes this way. Known limit: such a daemon keeps the job's environment, working folder, nice value and
+  CPU pinning, and finds `systemd-run` on the job's `PATH`.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
   sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can

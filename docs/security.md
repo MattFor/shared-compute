@@ -359,7 +359,9 @@ The two backends side by side:
 
 Both backends run in the sc-jobs sandbox tests (`docs/DESIGN.md`, Testing). bubblewrap runs there on every Linux
 machine that has it. podman ran there rootless: podman 5.4.2 with crun 1.21, conmon 2.1.12 and pasta (passt
-2025-05-03), on Debian 13 with Linux 6.12, cgroup v2 and the systemd cgroup manager. Not tested: rootful podman,
+2025-05-03), on Debian 13 with Linux 6.12, cgroup v2 and the systemd cgroup manager. A daemon that runs as root
+runs podman rootful, so `--user 0` is the real root, with all capabilities dropped and only the workspace bound.
+Not tested: rootful podman,
 the slirp4netns network, cgroup v1, SELinux hosts (`label=disable`), older podman, and `ionice` inside a container.
 macOS and Windows run no sandboxed jobs.
 
