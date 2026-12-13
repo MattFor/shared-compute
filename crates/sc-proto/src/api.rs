@@ -864,6 +864,9 @@ pub enum JobEvent {
 		stream: Stream,
 		/// Bytes, base64.
 		data_b64: String,
+		/// The executor's `JobFrame.seq`, so a client that connects again drops what it printed already (0: none).
+		#[serde(default)]
+		seq: u32,
 	},
 	/// Ended.
 	Exited {

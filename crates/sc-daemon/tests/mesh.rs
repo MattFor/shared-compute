@@ -567,6 +567,33 @@ async fn three_nodes_end_to_end() {
 	.await
 	.expect("a refused the job");
 	assert!(reason.contains("may not run jobs"), "{reason}");
+	// Nor can it take a job up: the answer is the one for a job not held, outside the job's numbered frames.
+	let frame = JobFrame {
+		job,
+		seq: 1,
+		msg: JobMsg::Resume { after: 0 },
+	};
+	dm.send(Dest::Node("a".into()), kind::JOB, to_cbor(&frame).unwrap(), true)
+		.await
+		.unwrap();
+	let reason = tokio::time::timeout(WAIT, async {
+		loop {
+			if let Some(MeshEvent::Delivery(dl)) = drx.recv().await
+				&& dl.kind == kind::JOB
+				&& let Ok(JobFrame {
+					job: j,
+					seq: 0,
+					msg: JobMsg::Error { reason },
+				}) = from_cbor(&dl.body)
+				&& j == job
+			{
+				return reason;
+			}
+		}
+	})
+	.await
+	.expect("a refused to take the job up");
+	assert_eq!(reason, sc_jobs::not_held(job));
 
 	// A peer allowed only `message` cannot fill a's inbox: a text over the limit and unread messages beyond it go.
 	for text in ["x".repeat(2000), "one".into(), "two".into(), "three".into()] {

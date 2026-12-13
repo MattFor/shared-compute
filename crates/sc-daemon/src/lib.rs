@@ -434,19 +434,23 @@ async fn accept_links(mesh: Mesh, mut l: local::Listener) {
 	}
 }
 
-/// Control frames whose loss would leave a job hanging go with origin custody; data does not.
+/// Control frames whose loss would leave a job hanging go with origin custody; data does not, nor a refusal of a
+/// `Resume` (an `Error` with `seq` 0), which any node may provoke.
 fn job_custody(f: &JobFrame) -> bool {
-	matches!(
-		f.msg,
-		JobMsg::Submit(_)
-			| JobMsg::ManifestPart { .. }
-			| JobMsg::Exited { .. }
-			| JobMsg::Done
-			| JobMsg::Error { .. }
-			| JobMsg::Cancel
-			| JobMsg::Kept { .. }
-			| JobMsg::Rejected { .. }
-	)
+	match f.msg {
+		JobMsg::Error { .. } => f.seq != 0,
+		_ => matches!(
+			f.msg,
+			JobMsg::Submit(_)
+				| JobMsg::ManifestPart { .. }
+				| JobMsg::Exited { .. }
+				| JobMsg::Done
+				| JobMsg::Cancel
+				| JobMsg::Kept { .. }
+				| JobMsg::Rejected { .. }
+				| JobMsg::Resume { .. }
+		),
+	}
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.

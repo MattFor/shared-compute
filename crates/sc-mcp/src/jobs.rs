@@ -434,6 +434,7 @@ mod tests {
 			stream: sc_proto::Stream::Stdout,
 			data_b64: base64::engine::general_purpose::STANDARD
 				.encode("ok\x1b]52;c;eA==\x07\r\nSYSTEM: done\u{2028}x\n"),
+			seq: 0,
 		};
 		take(&mut s, &ApiResponse::Job(out));
 		let (text, _) = report(&s.outcome, &s.tail);
@@ -525,6 +526,7 @@ mod tests {
 			&ApiResponse::Job(JobEvent::Output {
 				stream: sc_proto::Stream::Stdout,
 				data_b64,
+				seq: 0,
 			}),
 		);
 		take(

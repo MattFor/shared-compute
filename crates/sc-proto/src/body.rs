@@ -53,6 +53,9 @@ pub struct NodeInfo {
 	pub notes_from: Vec<String>,
 	/// Config peers outside groups this node serves workspaces to (DESIGN.md, Workspaces); empty from an older node.
 	pub workspace_from: Vec<String>,
+	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it
+	/// may be sent `JobMsg::Got` and `JobMsg::Resume`; unset from an older node.
+	pub job_resume: bool,
 	/// Live agent sessions here.
 	pub sessions: Vec<SessionInfo>,
 	/// Public halves of this node's newest end-to-end prekeys (set by the mesh).

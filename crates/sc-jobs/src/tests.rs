@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 #[cfg(unix)]
 mod load;
 #[cfg(unix)]
+mod resume;
+#[cfg(unix)]
 mod sandbox;
 #[cfg(windows)]
 mod windows;
@@ -205,7 +207,7 @@ fn fits_a_frame(f: &JobFrame) -> bool {
 fn output(evs: &[JobEvent], which: Stream) -> String {
 	let mut s = Vec::new();
 	for e in evs {
-		if let JobEvent::Output { stream, data_b64 } = e
+		if let JobEvent::Output { stream, data_b64, .. } = e
 			&& *stream == which
 		{
 			s.extend(base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap());

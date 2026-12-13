@@ -198,7 +198,7 @@ impl Origin {
 				kill,
 				..
 			}) if x == executor => {
-				if !f.push(frame.msg) {
+				if !f.push(frame.seq, frame.msg) {
 					set_kill(kill, Kill::Overflow);
 				}
 			}
@@ -365,6 +365,7 @@ impl Shared {
 			queue_s: req.queue_s,
 			ts_ms: now_ms(),
 			sandbox: req.sandbox,
+			resume: false,
 		};
 		let ctx = Ctx {
 			job,
@@ -642,7 +643,7 @@ impl Shared {
 							}
 							_ => {}
 						}
-						if let Some(e) = to_event(node, m) {
+						if let Some(e) = to_event(node, 0, m) {
 							pass(events, &mut kill, e).await?;
 						}
 					}

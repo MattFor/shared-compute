@@ -149,6 +149,7 @@ fn output(stream: Stream, s: &str) -> ApiResponse {
 	ApiResponse::Job(JobEvent::Output {
 		stream,
 		data_b64: base64::engine::general_purpose::STANDARD.encode(s),
+		seq: 0,
 	})
 }
 

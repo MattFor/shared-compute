@@ -168,7 +168,7 @@ impl Shown {
 			_ => return,
 		};
 		match ev {
-			JobEvent::Output { stream, data_b64 } => {
+			JobEvent::Output { stream, data_b64, .. } => {
 				let data = base64::engine::general_purpose::STANDARD
 					.decode(data_b64)
 					.unwrap_or_default();
