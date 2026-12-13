@@ -370,7 +370,7 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 		.stdout(Stdio::piped())
 		.stderr(Stdio::null())
 		.kill_on_drop(true);
-	let Ok(out) = tokio::time::timeout(Duration::from_secs(10), ps.output()).await else {
+	let Ok(out) = tokio::time::timeout(Duration::from_secs(5), ps.output()).await else {
 		tracing::warn!("timed out listing leftover podman containers");
 		return 0;
 	};
@@ -395,7 +395,7 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
 		.kill_on_drop(true);
-	match tokio::time::timeout(Duration::from_secs(60), rm.status()).await {
+	match tokio::time::timeout(Duration::from_secs(10), rm.status()).await {
 		Ok(Ok(s)) if s.success() => {
 			tracing::info!(
 				"removed {} leftover podman container(s) from an earlier daemon",
