@@ -92,6 +92,17 @@ struct State {
 	queue: VecDeque<(u64, Instant)>,
 }
 
+impl State {
+	/// Waiting jobs ahead of `turn` (all of them when `None`) that still hold later jobs back (`age < HOLD`).
+	fn waiting_ahead(&self, turn: Option<u64>, now: Instant) -> usize {
+		self.queue
+			.iter()
+			.take_while(|(t, _)| Some(*t) != turn)
+			.filter(|(_, at)| now.saturating_duration_since(*at) < HOLD)
+			.count()
+	}
+}
+
 /// A job admitted by measured room: what it is charged and the CPUs it is pinned to.
 struct Held {
 	charge: Charge,
@@ -208,9 +219,14 @@ impl Executor {
 	pub fn slots(&self) -> Slots {
 		let cpus_per_job = self.s.cfg.cpus_per_job(run::ncpus());
 		if self.s.load() {
-			let (max, busy, room) = self.s.with_room(|rm, _| {
+			let (max, busy, room) = self.s.with_room(|rm, st, _| {
 				let ask = rm.ask(cpus_per_job, None);
-				(rm.jobs.ceiling(rm.cpus), rm.charges.len() as u32, rm.more(ask, false))
+				let room = if st.waiting_ahead(None, rm.now) > 0 {
+					0
+				} else {
+					rm.more(ask, false)
+				};
+				(rm.jobs.ceiling(rm.cpus), rm.charges.len() as u32, room)
 			});
 			return Slots {
 				max,
@@ -235,7 +251,7 @@ impl Executor {
 	/// admission mode (the pressure hint); `None` without one.
 	pub fn busy(&self) -> Option<bool> {
 		let width = self.s.cfg.cpus_per_job(run::ncpus());
-		self.s.with_room(|rm, _| rm.busy(rm.ask(width, None)))
+		self.s.with_room(|rm, _, _| rm.busy(rm.ask(width, None)))
 	}
 
 	/// A frame for a job running here arrived from `origin` (whose permission the daemon already checked for
@@ -445,7 +461,10 @@ impl Shared {
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let waits = self.load() && spec.queue_s.is_some();
 		if let Some(m) = spec.mem_mb
-			&& let Some(most) = self.load().then(|| self.with_room(|rm, _| rm.mem_for_jobs())).flatten()
+			&& let Some(most) = self
+				.load()
+				.then(|| self.with_room(|rm, _, _| rm.mem_for_jobs()))
+				.flatten()
 			&& m > most
 		{
 			return Err(format!("needs {m} MB memory, the most a job gets here is {most} MB"));
@@ -508,25 +527,32 @@ impl Shared {
 	fn limits(&self) -> Result<(), String> {
 		let read = self
 			.load()
-			.then(|| self.with_room(|rm, _| rm.reading.map(|r| (r.mem_avail_mb, r.load1.or(r.busy)))));
+			.then(|| self.with_room(|rm, _, _| rm.reading.map(|r| (r.mem_avail_mb, r.load1.or(r.busy)))));
 		let (mem, load) = read.flatten().unwrap_or((None, None));
 		room(&self.cfg.jobs, mem.or_else(os::mem_avail_mb), load.or_else(os::load1))
 	}
 
-	/// `f` of the admission inputs as they are now (load mode), and whether a person is using this machine.
-	fn with_room<T>(&self, f: impl FnOnce(&Room<'_>, bool) -> T) -> T {
+	/// `f` of the admission inputs as they are now (load mode), the locked state, and whether a person is using this machine.
+	fn with_room<T>(&self, f: impl FnOnce(&Room<'_>, &State, bool) -> T) -> T {
 		let now = self.now();
 		let st = lock(&self.st);
 		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
-		f(&room_of(&self.load_jobs, &st, &charges, now), in_use(&st))
+		f(&room_of(&self.load_jobs, &st, &charges, now), &st, in_use(&st))
 	}
 
 	/// Load mode: whether a job of `width` CPUs asking `mem_mb` would be admitted now, or why not; `own`: it runs on
 	/// a device of its own, and only the owner's limits bind it.
 	fn room_for(&self, width: u32, mem_mb: Option<u64>, own: bool) -> Result<(), String> {
-		self.with_room(|rm, in_use| match own {
+		self.with_room(|rm, st, in_use| match own {
 			true => rm.fits_device(mem_mb.unwrap_or(0)),
-			false => rm.fits(rm.ask(width, mem_mb), in_use),
+			false => {
+				rm.fits(rm.ask(width, mem_mb), in_use)?;
+				let ahead = st.waiting_ahead(None, rm.now);
+				if ahead > 0 {
+					return Err(format!("no room now: {ahead} jobs wait before it"));
+				}
+				Ok(())
+			}
 		})
 	}
 
@@ -539,12 +565,7 @@ impl Shared {
 		let mut st = lock(&self.st);
 		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
 		let busy = in_use(&st);
-		let ahead = st
-			.queue
-			.iter()
-			.take_while(|(t, _)| Some(*t) != turn)
-			.filter(|(_, at)| now.saturating_duration_since(*at) < HOLD)
-			.count();
+		let ahead = st.waiting_ahead(turn, now);
 		let ask = {
 			let rm = room_of(&self.load_jobs, &st, &charges, now);
 			if own {

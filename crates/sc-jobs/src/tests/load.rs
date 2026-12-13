@@ -409,3 +409,62 @@ async fn a_waiting_job_holds_later_ones_back_for_a_while_only() {
 	n.exec.set_reading(reading);
 	wide.0.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_at_the_head_reports_zero_room_and_refuses_plain_check_before_gather() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let clock = fake_clock(&n);
+	let caps = vec![sc_proto::Capability {
+		id: "gpu/nvidia/rtx-4090".into(),
+		state: sc_proto::CapState::Ready,
+		..Default::default()
+	}];
+	n.exec.set_caps(caps.clone());
+	// 10 GB total (1024 MB floor), 4000 MB avail -> 2976 MB free; one young 1024 MB job leaves 1952 MB (< 2500 MB wide, yet enough for another 1024 MB plain job).
+	let reading = Reading {
+		cpus: 16,
+		busy: Some(0.0),
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..Default::default()
+	};
+	n.exec.set_reading(reading);
+	let (stop1, stop2) = (n.home.path().join("stop1"), n.home.path().join("stop2"));
+	let narrow = n.start(blocking(&n, &stop1));
+	eventually("narrow job running", || in_state(n.exec.running(), "running") == 1).await;
+	let wide = n.start(RunRequest {
+		queue_s: Some(3600),
+		mem_mb: Some(2_500),
+		..blocking(&n, &stop2)
+	});
+	eventually("wide job queued", || in_state(n.exec.running(), "queued") == 1).await;
+
+	assert_eq!(
+		n.exec.slots().room,
+		0,
+		"waiting head job must make slots() advertise room = 0"
+	);
+	let e = n
+		.exec
+		.check("alpha", &spec(vec![]), &caps)
+		.expect_err("plain check must refuse while a job waits at the head");
+	assert!(e.contains("wait before it"), "{e}");
+	let gpu = JobSpec {
+		needs: vec!["gpu/nvidia".into()],
+		..spec(vec![])
+	};
+	assert!(
+		n.exec.check("alpha", &gpu, &caps).is_ok(),
+		"device jobs still pass check while plain jobs wait"
+	);
+
+	// Past HOLD, the head waiter stops holding the queue, so room and plain check open again.
+	clock.fetch_add(HOLD.as_millis() as u64 + 1000, Ordering::SeqCst);
+	assert!(n.exec.slots().room > 0, "room reopens once HOLD expires");
+	assert!(n.exec.check("alpha", &spec(vec![]), &caps).is_ok());
+
+	fs::write(&stop1, "").unwrap();
+	narrow.0.await.unwrap().unwrap();
+	fs::write(&stop2, "").unwrap();
+	wide.0.await.unwrap().unwrap();
+}
