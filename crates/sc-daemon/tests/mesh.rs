@@ -1545,6 +1545,92 @@ async fn start_reports_a_lock_held_without_a_listening_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_waits_past_a_dying_daemon_holding_lock_and_silent_socket() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+	let mut silent = sc_transport::local::Listener::bind(&a.paths.socket()).unwrap();
+	let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+	let stand_in = tokio::spawn(async move {
+		let mut conns = Vec::new();
+		loop {
+			tokio::select! {
+				r = silent.accept() => match r {
+					Ok(s) => conns.push(s),
+					Err(_) => break,
+				},
+				_ = &mut stop_rx => break,
+			}
+		}
+		drop(conns);
+		drop(silent);
+	});
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	tokio::time::sleep(Duration::from_millis(700)).await;
+	let gave_up = task.is_finished();
+	let _ = stop_tx.send(());
+	stand_in.await.unwrap();
+	drop(held);
+	assert!(!gave_up, "the start took a dying daemon for a running one");
+
+	until("a to answer after the dying stand-in lets go", async || {
+		Client::probe(&a.paths, Duration::from_secs(1)).await.is_ok()
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_reports_a_held_lock_with_a_silent_socket() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let held = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(a.paths.lock())
+		.unwrap();
+	held.try_lock().unwrap();
+	let mut silent = sc_transport::local::Listener::bind(&a.paths.socket()).unwrap();
+	let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+	let stand_in = tokio::spawn(async move {
+		let mut conns = Vec::new();
+		loop {
+			tokio::select! {
+				r = silent.accept() => match r {
+					Ok(s) => conns.push(s),
+					Err(_) => break,
+				},
+				_ = &mut stop_rx => break,
+			}
+		}
+		drop(conns);
+		drop(silent);
+	});
+
+	let task = tokio::spawn(sc_daemon::run(a.paths.clone(), false));
+	let wait = if cfg!(windows) { 16 } else { 8 };
+	let result = tokio::time::timeout(Duration::from_secs(wait), task)
+		.await
+		.expect("a locked startup with a silent socket ends within its bound")
+		.unwrap();
+	let _ = stop_tx.send(());
+	stand_in.await.unwrap();
+	drop(held);
+	let error = result.unwrap_err().to_string();
+	assert!(error.contains("daemon lock is held but no daemon answers"), "{error}");
+	assert!(error.contains("daemon.log"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_counts_the_jobs_its_members_run_here() {
 	use Permission::{Jobs, Message};
 	let (a, b) = (Home::new("a"), Home::new("b"));
