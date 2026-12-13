@@ -21,10 +21,11 @@ so check spelling against this page. Commented examples: [`examples/`](../exampl
 
 ## `[policy]`
 
-| key                | type                                | default       | meaning                                                       |
-|--------------------|-------------------------------------|---------------|---------------------------------------------------------------|
-| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here.           |
-| `introduced_send`  | list of [grants](#grants)           | `[]`          | What this node may send to nodes introduced by an introducer. |
+| key                | type                                | default       | meaning                                                                                                                                                     |
+|--------------------|-------------------------------------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `introduced_allow` | list of [permissions](#permissions) | `["message"]` | What nodes introduced by an introducer may do here.                                                                                                         |
+| `introduced_send`  | list of [grants](#grants)           | `[]`          | What this node may send to nodes introduced by an introducer.                                                                                               |
+| `node_info_kb`     | integer                             | `960`         | Most KiB of a node's description this node takes or sends, 16 to 960. One introduced name costs about 2.7 KiB: `64` refuses a node with more than about 15. |
 
 ## `[jobs]`
 

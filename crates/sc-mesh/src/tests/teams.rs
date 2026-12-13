@@ -609,15 +609,16 @@ async fn a_kicked_key_stays_out_of_its_group() {
 	);
 }
 
-/// A small cap for the two tests below: the real one is a whole frame.
+/// A small cap for the two tests below (`policy.node_info_kb = 64`): the default is a whole frame.
 const CAP: usize = 64 * 1024;
 
 /// A node info over the cap is refused where it arrives, one under it is taken, and the node tells the owner.
 #[tokio::test]
 async fn a_node_info_over_the_cap_is_refused_on_arrival() {
 	let (io, iz, ia) = (ident("o"), ident("zoe"), ident("alice"));
-	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
-	o.mesh.st().max_node_info = CAP;
+	let mut co = zoe_and_alice(&io, &iz, &ia);
+	co.policy.node_info_kb = 64;
+	let o = start(&io, co);
 	let mut zoe = Raw::connect(&iz, &o).await;
 	let ids: Vec<Arc<Identity>> = (0..40).map(|i| ident(&format!("n{i}"))).collect();
 	let refs: Vec<&Arc<Identity>> = ids.iter().collect();
@@ -646,8 +647,9 @@ async fn an_own_node_info_over_the_cap_loses_sessions_first() {
 	};
 	let mut info = vouch(&[&ident("a")]);
 	info.sessions = (0..1000).map(session).collect();
-	let o = start(&ident("o"), cfg(&ident("o"), vec![]));
-	o.mesh.st().max_node_info = CAP;
+	let mut co = cfg(&ident("o"), vec![]);
+	co.policy.node_info_kb = 64;
+	let o = start(&ident("o"), co);
 	let v = o.mesh.st().scoped_info(&info, None);
 	assert!(to_cbor(&info).unwrap().len() > CAP);
 	assert!(to_cbor(&v).unwrap().len() <= CAP);

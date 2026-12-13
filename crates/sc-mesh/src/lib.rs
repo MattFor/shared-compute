@@ -37,9 +37,6 @@ const HANDSHAKE: Duration = Duration::from_secs(20);
 /// The same for a connection from a listener open to the network: nobody known holds it yet.
 const PENDING_HANDSHAKE: Duration = Duration::from_secs(10);
 const INFO_EVERY: Duration = Duration::from_secs(600);
-/// Most bytes (CBOR) of a `NodeInfo` this node takes or sends: what one frame carries. An honest node at the
-/// introduction caps (256 names, about 2.7 KB each) needs about 710 KB, so a lower cap would refuse it.
-const MAX_NODE_INFO: usize = sc_proto::FRAME_ROOM;
 /// Gossip older than this is ignored: it is only kept in memory, and a fresher copy is always on its way.
 const GOSSIP_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
@@ -182,8 +179,6 @@ struct State {
 	introduced: BTreeMap<String, Intro>,
 	/// [`INTRO_GRACE_MS`], shorter in tests.
 	intro_grace_ms: u64,
-	/// [`MAX_NODE_INFO`], larger in tests that list many names.
-	max_node_info: usize,
 	/// Where the introductions outside groups are kept across restarts, and what it holds now.
 	intro_file: std::path::PathBuf,
 	intro_saved: BTreeMap<String, (String, PublicKey)>,
@@ -408,6 +403,12 @@ fn load_intros(p: &std::path::Path, cfg: &Config, me: &str) -> BTreeMap<String, 
 }
 
 impl State {
+	/// Most bytes (CBOR) of a `NodeInfo` this node takes or sends (`policy.node_info_kb`), never over one frame:
+	/// an honest node at the introduction caps (256 names, about 2.7 KB each) needs about 710 KB.
+	fn max_node_info(&self) -> usize {
+		(self.cfg.policy.node_info_kb.clamp(16, 960) as usize) << 10
+	}
+
 	/// The name a config peer or an introduced node holds `key` under.
 	fn name_of_key(&self, key: &PublicKey) -> Option<&str> {
 		self.cfg.peer_by_key(key).map(|p| p.name.as_str()).or_else(|| {
@@ -531,7 +532,7 @@ impl State {
 		// Sessions go first: they are the part that grows without a person's choice.
 		let size = |v: &NodeInfo| to_cbor(v).map_or(0, |b| b.len());
 		let (all, mut len) = (v.sessions.len(), size(&v));
-		let max = self.max_node_info;
+		let max = self.max_node_info();
 		while len > max && !v.sessions.is_empty() {
 			v.sessions.truncate(v.sessions.len() / 2);
 			len = size(&v);
@@ -1224,7 +1225,6 @@ impl Mesh {
 			nodes: BTreeMap::new(),
 			introduced,
 			intro_grace_ms: INTRO_GRACE_MS,
-			max_node_info: MAX_NODE_INFO,
 			intro_file,
 			intro_saved,
 			intro_warned: BTreeSet::new(),
@@ -2492,12 +2492,12 @@ impl Mesh {
 		let now = now_ms();
 		let mut st = self.st();
 		// Before it is stored or relayed. The sender is signed in, so one line per node says it.
-		if s.kind == kind::NODE_INFO && s.body.len() > st.max_node_info {
+		if s.kind == kind::NODE_INFO && s.body.len() > st.max_node_info() {
 			if st.intro_warned.len() >= 4096 {
 				st.intro_warned.clear();
 			}
 			if st.intro_warned.insert((s.from.clone(), "node info".into())) {
-				warn!(from = %shown(&s.from), size = s.body.len(), "refused a node info over {} bytes", st.max_node_info);
+				warn!(from = %shown(&s.from), size = s.body.len(), "refused a node info over {} bytes", st.max_node_info());
 			}
 			return None;
 		}

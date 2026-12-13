@@ -249,6 +249,8 @@ pub struct PolicyConfig {
 	pub introduced_allow: Vec<Permission>,
 	/// What this node may send to nodes introduced by an introducer (none by default).
 	pub introduced_send: Vec<Grant>,
+	/// Most KiB of a node's own description (`NodeInfo`) this node takes or sends, 16 to 960 (one frame).
+	pub node_info_kb: u32,
 }
 
 impl Default for PolicyConfig {
@@ -256,6 +258,7 @@ impl Default for PolicyConfig {
 		Self {
 			introduced_allow: vec![Permission::Message],
 			introduced_send: Vec::new(),
+			node_info_kb: 960,
 		}
 	}
 }

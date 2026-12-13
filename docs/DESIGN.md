@@ -349,7 +349,7 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   becomes its sponsor only after those 10 minutes, as for a new name, within that one's cap of names; the node then has
   that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
-- A `NodeInfo` is at most 960 KiB encoded, what one frame carries. A node refuses a larger one where it arrives,
+- A `NodeInfo` is at most `policy.node_info_kb` encoded (960 KiB, what one frame carries; 16 to 960). A node refuses a larger one where it arrives,
   before it stores or relays it, and logs the sender once. A node cuts its own session list first when it would be
   over, and logs that. A peer entry costs about 2.7 KB (its key) and a prekey about 6.4 KB, so a node at the cap of
   256 introduced names needs about 710 KB.
