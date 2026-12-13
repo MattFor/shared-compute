@@ -2040,10 +2040,15 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 	let store = Arc::new(sc_store::Store::open(&d.paths).unwrap());
 	let dc = d.config(vec![a.peer(&[Permission::Message], false)]);
 	let (dm, _drx) = Mesh::start(Arc::new(dc), d.paths.clone(), id, store, info_rx, hb_rx);
+	until("d signed its initial NodeInfo", async || dm.nodes()[0].info.seq > 0).await;
+	let pre = dm.nodes()[0].info.seq;
 	let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
 		.await
 		.unwrap();
 	dm.attach_dialed(conn, "a".into());
+	// Link-up sends d's Beat (links = ["a"]) right after its pre-link NodeInfo; wait for links_changed to sign the post-link one.
+	until("d signed its post-link NodeInfo", async || dm.nodes()[0].info.seq > pre).await;
+	let first = dm.nodes()[0].info.seq;
 	// d's NodeInfo as a holds it: (seq, room).
 	let seen = async || match a.ask(ApiRequest::Nodes).await {
 		ApiResponse::Nodes { nodes } => nodes
@@ -2052,8 +2057,10 @@ async fn a_changing_room_never_makes_a_new_node_info() {
 			.map(|n| (n.info.seq, n.info.slots.room)),
 		_ => None,
 	};
-	until("a to see d linked", async || seen().await.is_some()).await;
-	let (first, _) = seen().await.unwrap();
+	until("a to see d's post-link NodeInfo", async || {
+		seen().await.is_some_and(|(seq, _)| seq == first)
+	})
+	.await;
 	for room in 1..=3 {
 		info_tx.send_replace(info(room));
 		hb_tx.send_replace(beat(room));
