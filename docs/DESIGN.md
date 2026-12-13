@@ -822,7 +822,12 @@ Have { hash, link }                         what a path holds: content hash, or 
 
 - **Project and folder**: the project key is the one Notes use. The **root** is the git work tree's top folder,
   else the folder itself. It must lie inside the home folder, below a folder that is not hidden (`~/work/app`, never
-  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. `path`
+  `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. It must
+  also lie inside a folder of `workspace.folders` (empty: none; `["~"]`: every folder that is not hidden). Both nodes
+  check this on the real path, for each request, from the live config: on the side that starts a pass (CLI, hint,
+  mirror tick) and on the side that serves it. A mirror whose folder left the list fails its passes and says so in
+  `workspace ls`; a reload applies a change with no restart. The list is the fence for every caller: an agent with a
+  shell runs as the person and can do what the person can, so the MCP and hook fences are not the only line. `path`
   is the root as `~/rel` (or `--at`). The far node checks the supplied key against the folder's computed key.
   This does not prove the peer holds that project: a peer with `workspace` can name any eligible folder and supply
   its key. Outside git, the key is the path itself; for a repository, it comes from `origin`.
@@ -1480,6 +1485,7 @@ max_total_mb = 4096             # a bigger folder is refused
 bin_days = 14                   # removed and replaced files are kept this long
 bin_mb = 4096                   # and at most this much of them
 conflicts_max = 100             # conflicts one pass resolves; more wait for the next
+folders = []                    # folders (~/x or absolute) that take part in workspaces; ["~"]: all not hidden
 
 [listen]
 tcp = ["0.0.0.0:7810"]          # default: none

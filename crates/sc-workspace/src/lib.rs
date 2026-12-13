@@ -222,7 +222,10 @@ impl Workspaces {
 		if !p.is_absolute() {
 			bail!("{cwd:?} is not an absolute path: give the project's folder")
 		}
-		root::local(p, &self.home()?, &root::own_dirs(&self.paths, cfg))
+		let home = self.home()?;
+		let f = root::local(p, &home, &root::own_dirs(&self.paths, cfg))?;
+		root::listed(&f.root, &home, &cfg.workspace.folders, &self.me)?;
+		Ok(f)
 	}
 
 	/// `WorkspaceStatus` and `WorkspaceSync`: one report for `node`, or for each peer this node may open passes with.
@@ -341,7 +344,7 @@ pub fn why_not(me: &str, cfg: &Config, nodes: &[NodeStatus], peer: &str) -> Opti
 	}
 	if !shares(cfg, peer) {
 		return Some(format!(
-			"{me} does not share workspaces with {peer}: add `workspace` to {peer}'s allow (peer add {peer} ... --allow ...,workspace)"
+			"{me} does not share workspaces with {peer}: on {me} run: shared-compute peer allow {peer} +workspace"
 		));
 	}
 	match nodes.iter().find(|n| n.info.name == peer) {
@@ -350,7 +353,7 @@ pub fn why_not(me: &str, cfg: &Config, nodes: &[NodeStatus], peer: &str) -> Opti
 				None
 			} else {
 				Some(format!(
-					"{peer} does not share workspaces with {me}: add `workspace` to {me}'s allow there (or update it)"
+					"{peer} does not share workspaces with {me}: on {peer} run: shared-compute peer allow {me} +workspace (or update {peer})"
 				))
 			}
 		}

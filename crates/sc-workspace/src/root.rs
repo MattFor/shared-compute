@@ -112,6 +112,43 @@ pub fn far(path: &str, key: &str, home: &Path, own: &[PathBuf]) -> Result<PathBu
 	Ok(real)
 }
 
+/// Whether the real folder `real` (already checked by `local` or `far`) is in `folders`, the list of `~/x` or
+/// absolute folders a node shares. An entry that does not resolve shares nothing.
+pub fn listed(real: &Path, home: &Path, folders: &[String], me: &str) -> Result<()> {
+	let hit = folders.iter().any(|f| {
+		let p = match f.strip_prefix('~') {
+			Some("") => home.to_path_buf(),
+			Some(r) => match r.strip_prefix('/') {
+				Some(r) if !r.is_empty() => home.join(r),
+				_ => return false,
+			},
+			None if Path::new(f).is_absolute() => PathBuf::from(f),
+			None => return false,
+		};
+		fs::canonicalize(p).is_ok_and(|p| real.starts_with(p))
+	});
+	if hit {
+		return Ok(());
+	}
+	let rel = real.strip_prefix(home).unwrap_or(real);
+	let top = rel
+		.components()
+		.next()
+		.and_then(|c| c.as_os_str().to_str())
+		.filter(|c| c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+		.unwrap_or("projects");
+	bail!(
+		"~/{} is not in this node's workspace folders ({}): on {me} run: shared-compute config set \
+		 workspace.folders '[\"~/{top}\"]'",
+		rel.display(),
+		if folders.is_empty() {
+			"none".to_string()
+		} else {
+			folders.join(", ")
+		}
+	)
+}
+
 /// The git commit checked out in work tree `root`, as hex, when it can be read.
 pub fn head(root: &Path) -> Option<String> {
 	let git = root.join(".git");
