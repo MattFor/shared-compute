@@ -1,6 +1,6 @@
 //! Mesh notes on this node (DESIGN.md, Notes): what peers send, what goes to them, and the local API.
 
-use crate::node::Node;
+use crate::node::{Node, Quotas};
 use sc_proto::api::ApiResponse;
 use sc_proto::api::NodeStatus;
 use sc_proto::codec::from_cbor;
@@ -13,6 +13,25 @@ const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
 /// Lines a minute that say what a peer's bodies lost, so that a flood does not move to the log.
 const LOST_LINES_PER_MINUTE: u64 = 6;
+/// Reasons with an allowance of their own each, so neither routine lines nor another reason can hide them.
+const ALARMS: [&str; 3] = [
+	"bad note signature",
+	"over notes.per_peer_hour",
+	"over signature check limit",
+];
+
+/// Whether a line about the notes `from` lost may be shown, and if so how many lines of its kind were not.
+fn lost_line(q: &Quotas, from: &str, skipped: &std::collections::BTreeMap<&'static str, usize>) -> Option<u64> {
+	let mut kinds: Vec<&'static str> = ALARMS.into_iter().filter(|a| skipped.contains_key(a)).collect();
+	if kinds.is_empty() {
+		kinds.push("notes-log");
+	}
+	// Every kind is counted, so each one's next line says what it missed.
+	kinds
+		.into_iter()
+		.filter_map(|k| q.take_noting(from, k, MINUTE, (LOST_LINES_PER_MINUTE, u64::MAX), 0))
+		.max()
+}
 
 fn error(e: impl std::fmt::Display) -> ApiResponse {
 	ApiResponse::Error { message: e.to_string() }
@@ -75,10 +94,7 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 					dropped = t.dropped,
 					"notes taken"
 				);
-			} else if node
-				.quotas
-				.take(from, "notes-log", MINUTE, (LOST_LINES_PER_MINUTE, u64::MAX), 0)
-			{
+			} else if let Some(hidden) = lost_line(&node.quotas, from, &t.skipped) {
 				info!(
 					from = %from,
 					kept = t.kept,
@@ -86,6 +102,7 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 					upgraded = t.upgraded,
 					skipped = t.skipped.values().sum::<usize>(),
 					why = ?t.skipped,
+					lines_not_shown = hidden,
 					"notes not kept"
 				);
 			} else {
@@ -250,5 +267,27 @@ pub(crate) fn for_session(node: &Node, s: &SessionInfo) -> Vec<sc_proto::Note> {
 			.notes
 			.for_session(&addr, &p, |w| sc_notes::signs(&node.me, &nodes, w)),
 		None => Vec::new(),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn no_kind_of_lost_notes_line_hides_another() {
+		let q = Quotas::default();
+		let why = |r: &[&'static str]| r.iter().map(|r| (*r, 1)).collect();
+		let (routine, quota, bad) = (
+			why(&["dated more than 5 minutes ahead"]),
+			why(&["over notes.per_peer_hour"]),
+			why(&["bad note signature"]),
+		);
+		for _ in 0..LOST_LINES_PER_MINUTE {
+			assert!(lost_line(&q, "b", &routine).is_some() && lost_line(&q, "b", &quota).is_some());
+		}
+		assert_eq!((lost_line(&q, "b", &routine), lost_line(&q, "b", &quota)), (None, None));
+		assert_eq!(lost_line(&q, "b", &bad), Some(0), "a bad signature is shown past both");
+		assert_eq!(lost_line(&q, "c", &routine), Some(0), "per peer");
 	}
 }
