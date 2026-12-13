@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The 1.0.1 fix now holds over ssh and exec links too: a stop no longer cuts off the last messages on them, so a job
+  on another machine gets its cancel.
+
 ## [1.0.1] - 22:11 CET 13-12-2026
 
 ### Fixed
