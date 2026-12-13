@@ -227,8 +227,9 @@ cleaned.
 
 Every own machine that takes notes keeps a copy, and a machine that was offline catches up when it returns. Each
 note and removal is signed automatically by its writing machine's identity key and checked against each receiver's
-peer table before it is stored or passed on. Two machines exchange notes when each lists the other as a peer outside
-groups with `notes` in `allow`:
+peer table before it is stored or passed on. When a machine updates to a version that signs, its older notes stop
+showing elsewhere for a moment, until their signatures arrive. Two machines exchange notes when each lists the
+other as a peer outside groups with `notes` in `allow`:
 
 ```sh
 shared-compute peer add laptop mldsa87-ed448:... --allow message,introduce,notes   # on desktop, and the same on laptop

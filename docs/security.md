@@ -662,8 +662,9 @@ bound it:
   `per_project` and `total` live notes, `tombstones` removals for `tombstone_days`. A digest is answered at most 10
   times per peer an hour. At most 64 writer proofs are inspected and checked per body and at most 128 composite
   signature verifications per peer a minute; proofs already held are reused without re-verifying, and irrelevant
-  proofs are skipped before verifying. Past a cap the oldest note goes, by its claimed time and id, the same on
-  every node.
+  proofs are skipped before verifying. A body with only a digest costs no pass over the store; each held note is
+  hashed once, and the proofs kept are chosen in one pass. Past a cap the oldest note goes, by its claimed time and
+  id, the same on every node.
 - Every note and removal carries a writer proof (`NoteProof`, up to 512 sorted SHA3-256 digests under one composite
   identity signature). A node checks the proof against the writer's key in its own config peer table (this node, or
   an own config peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item. Writers
@@ -671,7 +672,14 @@ bound it:
   dropped and counted. A writer announces signing in its own signed `NodeInfo.notes_signed`, so a relay cannot claim
   a new node is old; unsigned notes and removals are accepted only when this node holds the writer's signed
   `NodeInfo` with `notes_signed = false`, and show `"signed": false` in `note ls --json`. Pre-existing notes written
-  here before signing are signed once at start and catch up automatically.
+  here before signing are signed once at start and catch up automatically. Removals kept from then without a
+  remover's name become this node's own, signed at start.
+- A note held without a proof stops showing, and is not passed on, once its writer announces `notes_signed`. It
+  shows again when its proof arrives. A note forged under a writer's name before the writer signed never shows again.
+- Limits: at start a node signs every held note that names it, so a note forged under its name before it signed
+  becomes its own. A relay that holds a writer's older signed `NodeInfo` can replay it, within the 30 minutes gossip
+  lives, to a node that holds none for that writer or sees it offline. That node then takes unsigned notes under the
+  writer's name until the writer's newer `NodeInfo` arrives, and hides them from then on.
 - Every own machine taking notes stores each note in its state folder. A secret in a note is a secret on every one
   of them; the skill and the MCP tool descriptions say so.
 - No hook and no MCP tool changes `allow`. `save_note` and `find_notes` only save and read notes, and the MCP path

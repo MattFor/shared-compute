@@ -858,15 +858,16 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   as a path. A relative folder has no project: `NoteAdd` refuses it, and `NoteList` and hooks see no project notes.
 - **Hidden characters in keys**: Control characters, line separators, bidi controls and default-ignorable code
   points in a host or path are written as `\u{...}`. Literal backslashes are doubled.
-- **Store**: `notes.jsonl` in the state folder keeps live notes, removals and verified writer proofs (sc-store). Live notes are capped per
-  project (`notes.per_project`; the whole mesh counts as one project) and in all (`notes.total`). Past a cap the
-  oldest note by `(ts_ms, id)` goes, so nodes with the same caps keep the same notes, and a note that would go at
-  once is not kept: a note one node dropped and another sends back is dropped again and never pushes out a newer
-  one. A removal is kept `notes.tombstone_days` (90), at most `notes.tombstones` of them, the oldest going first,
-  while retaining the remover's name and original time so its signature stays valid across relays.
-  A removal beats a note: a note whose id was removed is never kept again, also when the removal came first. A node
-  offline for longer than a removal is kept can bring the note back. Proofs that no held note or removal needs are
-  forgotten.
+- **Store**: `notes.jsonl` in the state folder keeps live notes, removals and verified writer proofs (sc-store).
+  Live notes are capped per project (`notes.per_project`; the whole mesh counts as one project) and in all
+  (`notes.total`). Past a cap the oldest note by `(ts_ms, id)` goes, so nodes with the same caps keep the same notes,
+  and a note that would go at once is not kept: a note one node dropped and another sends back is dropped again and
+  never pushes out a newer one. A removal is kept `notes.tombstone_days` (90), at most `notes.tombstones` of them,
+  the oldest going first. It keeps the remover's name and time, so its proof still holds when another node passes
+  it on. A removal beats a note: a note whose id was removed is never kept again, also when the removal came first.
+  A node offline for longer than a removal is kept can bring the note back. Proofs that no held note or removal
+  needs are forgotten. The store hashes each record once, when it is written or loaded, so a body from a peer costs
+  no pass of hashing over every note.
 - **Who exchanges notes**: a node takes notes and removals only from a config peer outside groups whose `allow`
   has `notes`. The daemon checks the peer entry of the envelope's origin, as for every right. It sends them only to
   such a peer, and only while that peer's `NodeInfo.notes_from` names this node: so `notes` is needed on both ends.
@@ -880,12 +881,12 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   `Digest` of every id it holds (and, to a peer that announces `notes_signed`, which ids it holds without a proof).
   The peer answers with what the digest lacks: its live notes the sender does not
   hold, its removals the sender does not hold as removals, and signed replacements for items the sender holds
-  unsigned, in CBOR-encoded bodies of at most 256 KiB and at most 64 proofs. It answers any digest
-  from a peer it takes notes from once that peer's `NodeInfo` is known, at most 10 per peer an hour: a node sends a digest only to a peer it takes notes
-  from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent that peer a digest
-  within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a node also sends
-  its digest to each such peer it has sent none since it started: a peer whose `notes_from` came to name it after
-  it came up. The caps keep a digest under 20,000 ids, well inside one frame.
+  unsigned, in CBOR-encoded bodies of at most 256 KiB and at most 64 proofs. It answers any digest from a peer it
+  takes notes from once that peer's `NodeInfo` is known, at most 10 per peer an hour: a node sends a digest only to
+  a peer it takes notes from, so the sender takes the answer even before its new `NodeInfo` arrived. Unless it sent
+  that peer a digest within the last minute, it sends its own too, so one digest syncs both ways. Every 5 seconds a
+  node also sends its digest to each such peer it has sent none since it started: a peer whose `notes_from` came to
+  name it after it came up. The caps keep a digest under 20,000 ids, well inside one frame.
 - **Proof of the writer**: every note and removal is vouched for by a `NoteProof` signed by its writer's composite
   identity key (`NOTE_PROOF_CONTEXT || node || count || digests`). Each 32-byte digest is the domain-separated
   SHA3-256 of every field that matters: for a note (`shared-compute note v1`) its `id`, `project`, `text`, `node`,
@@ -893,13 +894,20 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   1 to 512 sorted, unique digests (at most ~21 KiB). Writing one note or removal signs a 1-digest proof for
   immediate sending; once a writer holds 8 unsealed proofs of its own (or sparse ones with under 64 surviving
   items), it merges them into proofs of up to 512 digests and sends the coalesced proof so peers drop the old ones.
-  At start, a node signs any pre-existing unsigned notes it wrote, once, in batches of up to 512, and they reach
-  other machines through catch-up. Because a proof commits to digests rather than full texts, a third machine can
-  still pass on surviving notes after others in the same batch were removed or evicted. A receiver checks each
+  At start, a node signs the notes and removals it wrote before it signed, once, in batches of up to 512, and they
+  reach other machines through catch-up. A removal it kept from then has no remover's name; the node takes it as
+  its own, dated when it arrived, and signs it too. Any notes peer may remove any note, and a node that checks
+  proofs takes no unnamed removal, so this is how an older removal still spreads. Because a proof commits to
+  digests rather than full texts, a third machine can still pass on surviving notes after others in the same batch
+  were removed or evicted. A receiver checks each
   note's and removal's proof against the writer's key in its own config peer table (this node itself, or a config
   peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item; writers known only by
   introduction or absent from the peer table are refused. Anything whose signature is missing or invalid is dropped
   and counted, never shown.
+- **Size of the proofs**: a full store at the default caps, 1000 notes of 2 KiB and 1000 removals, needs 4 proofs.
+  They add about 111 KB (5%) to the 2.4 MB store on disk, and 277 KB (13%) to the 2.2 MB of a whole catch-up: a
+  proof goes in every body that carries one of its items. A proof per note and removal would add 12.8 MB on disk and
+  9.6 MB on the wire, four to five times the notes themselves, and 2000 signatures to check.
 - **A node one version older**: `NodeInfo.notes_signed` announces signed notes in the writer's own signed
   `NodeInfo`, so a relay cannot claim a new node is old. When sending to a peer whose `NodeInfo.notes_signed` is
   false, a node strips `proofs`, `NoteGone.node`, `Note.signed`, `Digest.unsigned` and `Digest.unsigned_gone` (and
@@ -907,7 +915,16 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   naming an own `notes` peer whose signed `NodeInfo` is known and has `notes_signed = false` is accepted unsigned
   (unless an attached proof for it fails verification) and shown with `"signed": false` in `note ls --json`. A note
   or removal naming this node, a writer announcing `notes_signed = true`, or a writer whose signed `NodeInfo` has
-  not been seen must carry a valid proof, or it is refused.
+  not been seen must carry a valid proof, or it is refused. A note held without a proof shows, and goes on in
+  catch-up, only while its writer is not this node and its signed `NodeInfo` does not announce `notes_signed`. When
+  the writer starts signing, its notes stop showing until their proofs arrive by catch-up; a note the writer does
+  not hold, such as one forged under its name earlier, never shows again. A note a new node wrote and an older node
+  passed on arrives without its proof and is refused; it comes with a catch-up from a node that holds the proof.
+- **Limits of the proof**: a relay that holds a writer's older signed `NodeInfo` (`notes_signed = false`) can
+  replay it within the 30 minutes gossip lives, to a node that holds none for that writer (after a restart) or sees
+  it offline. Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name;
+  they stop showing once it does. At start a node signs every note in its store that names it, so a note forged
+  under its name before it signed becomes its own.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
   line with no hidden character (`sc_config::text::is_hidden`), a `node` that passes `is_name`, a session whose
   node passes it too and whose agent and id are at most 128 characters, and a `ts_ms` at most 5 minutes ahead of
@@ -916,7 +933,9 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   included; the rest is dropped and comes with the next catch-up. Signature checks are bounded too: at most 64
   proofs are inspected and checked per `NotesBody` (`PROOFS_PER_BODY`) and at most 128 composite verifications per
   peer per minute (`PROOFS_PER_MINUTE`). Proofs already held in the store are reused without re-verifying, and
-  irrelevant proofs are skipped before verifying. The defaults let a whole store through in one catch-up.
+  irrelevant proofs are skipped before verifying. The defaults let a whole store through in one catch-up. A body
+  that carries only a digest costs no pass over the store, and the proofs a node keeps are chosen in one pass, so a
+  writer that signs each note on its own costs linear time.
 - **Sessions**: a hook whose event shows text sets `Register.notes` and gets `Registered { hint, notes }`. The
   first such call for a session (its start, or its first event after the daemon started) gets the project's newest
   notes; later calls get the project's notes that arrived since the session's last call. Both are newest first, at
