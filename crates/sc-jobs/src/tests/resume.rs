@@ -608,7 +608,6 @@ impl Restarts {
 			o.running().iter().map(|j| j.state.as_str()).collect::<Vec<_>>(),
 			["resuming"]
 		);
-		o.shown(job, 0);
 		let (tx, rx) = mpsc::channel(4);
 		(tokio::spawn(o.attach(job, tx).unwrap()), rx)
 	}
@@ -791,6 +790,33 @@ async fn a_restart_before_the_client_has_the_end_hands_it_over_again() {
 	second.ended(job, true).await;
 	assert_eq!(net.records(), 0);
 	eventually("beta to let the job go", || net.exec.running().is_empty()).await;
+}
+
+/// Output that waited for a client is acknowledged only once a client wrote it out, however much of it the new
+/// daemon passed on: a second restart would lose what it acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_taken_up_is_acknowledged_only_once_a_client_has_it() {
+	let net = Restarts::new(30, 30, true);
+	// 8 MiB, past the 4 MiB after which an origin acknowledges at once.
+	let (job, run, mut rx) = net.start(net.req("echo started; head -c 8388608 /dev/zero; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	let before = net.acked(job);
+	let second = net.restart();
+	second.take_up();
+	// As the daemon reads a socket: room for 256 events nobody has read yet.
+	let (tx, mut events) = mpsc::channel(256);
+	let run = tokio::spawn(second.attach(job, tx).unwrap());
+	eventually("the output to be passed on", || events.len() >= 128).await;
+	assert_eq!(net.acked(job), before, "nothing the client did not write out");
+	second.cancel(job);
+	while events.recv().await.is_some() {}
+	let _ = run.await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
