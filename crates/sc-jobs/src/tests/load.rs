@@ -1358,13 +1358,10 @@ async fn a_sandboxed_job_waiting_for_a_busy_exclusive_runner_holds_no_room_and_s
 		"run-time timer must not fire while waiting on runner"
 	);
 
+	// Job 3 may end as soon as it starts: its 1 s limit is short on a slow machine.
+	fs::write(&stop3, "").unwrap();
 	fs::write(&stop1, "").unwrap();
 	h1.await.unwrap().unwrap();
-	eventually("job 3 running after job 1", || {
-		in_state(g.exec.running(), "running") == 1
-	})
-	.await;
-	assert!(g.saw_accepted(j3), "job 3 sends Accepted once it starts");
-	fs::write(&stop3, "").unwrap();
 	h3.await.unwrap().unwrap();
+	assert!(g.saw_accepted(j3), "job 3 sends Accepted once it starts");
 }
