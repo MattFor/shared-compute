@@ -2983,6 +2983,60 @@ fn restart_names_the_jobs_it_cancels_and_starts_a_new_daemon() {
 	a.ok(&["status"]);
 }
 
+/// `daemon --reload` applies a hand edit to `config.toml` without restarting, keeps the old config on a broken file,
+/// and exits 1 without starting a daemon when none is running.
+#[cfg(unix)]
+#[test]
+fn reload_applies_hand_edits_keeps_old_config_on_error_and_starts_no_daemon() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let a = alone(root.path());
+	a.ok(&["daemon", "--detach"]);
+	let _stops = Stops(&a);
+	let cfg_path = a.path("config/config.toml");
+	let base = std::fs::read_to_string(&cfg_path).unwrap();
+	let big = "x".repeat(2048);
+
+	// Hand edit `limits.chat_text_kb = 1`: not in force until `--reload`.
+	let edited = base.replace("chat_text_kb = 64", "chat_text_kb = 1");
+	assert_ne!(edited, base, "config must hold default chat_text_kb = 64");
+	std::fs::write(&cfg_path, &edited).unwrap();
+	a.ok(&["send", "@a", &big]);
+
+	let o = a.sc(&["daemon", "--reload"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	assert!(o.stderr.contains("the daemon re-read the config"), "{}", o.stderr);
+	let o = a.sc(&["send", "@a", &big]);
+	assert_eq!(o.code, Some(1), "{}", o.stdout);
+	assert!(
+		o.stderr.contains("limited to 1 KB (limits.chat_text_kb)"),
+		"{}",
+		o.stderr
+	);
+
+	// A broken config returns exit 1 with the daemon's error and leaves the old config in force.
+	std::fs::write(&cfg_path, base.replace("chat_text_kb = 64", "chat_text_kb = -1")).unwrap();
+	let o = a.sc(&["daemon", "--reload"]);
+	assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+	assert!(o.stderr.contains("the daemon did not reload:"), "{}", o.stderr);
+	let o = a.sc(&["send", "@a", &big]);
+	assert_eq!(o.code, Some(1));
+	assert!(
+		o.stderr.contains("limited to 1 KB (limits.chat_text_kb)"),
+		"{}",
+		o.stderr
+	);
+	a.ok(&["send", "@a", "ok"]);
+
+	// Restore a valid file, stop the daemon, and check `--reload` exits 1 and starts nothing.
+	std::fs::write(&cfg_path, &base).unwrap();
+	a.ok(&["daemon", "--stop"]);
+	until("the daemon to exit", || procs(&a.home).is_empty());
+	let o = a.sc(&["daemon", "--reload"]);
+	assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+	assert!(o.stderr.contains("the daemon is not running"), "{}", o.stderr);
+	assert!(procs(&a.home).is_empty(), "daemon --reload started a daemon");
+}
+
 /// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
 #[cfg(unix)]
 fn hold_dying_daemon(paths: &Paths) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {

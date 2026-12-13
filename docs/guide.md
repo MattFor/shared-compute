@@ -64,7 +64,10 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 `shared-compute config get` lists the keys an agent may change: caps, intervals, switches of this node's own features,
 and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay) and reloads the daemon; `config unset KEY`
 goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
-rights stay with you ([config.md](config.md#settings-on-the-go)). On another of your machines, run it as a job there:
+rights stay with you ([config.md](config.md#settings-on-the-go)). After editing `config.toml` by hand, run
+`shared-compute daemon --reload` to apply the file without stopping running jobs. If the file fails to load or changes
+the node name, the daemon prints the error and keeps its previous config. `config get` shows which keys need
+`shared-compute daemon --restart`. On another of your machines, run `config set` as a job there:
 
 ```sh
 shared-compute run --on desktop --no-inputs --no-return -- shared-compute config set jobs.max_download_mb 4096
@@ -125,7 +128,7 @@ Every `[[group]]` key: [config.md](config.md).
 
 A group's **members** are its peers and the machines they introduce. What they may do on your machine is its
 `[[group]]` table in `config.toml` (every key: [config.md](config.md#group)). `group set` writes these keys and
-reloads the daemon; after editing by hand, restart it (`shared-compute daemon --restart`). Each machine decides for
+reloads the daemon; after editing by hand, run `shared-compute daemon --reload`. Each machine decides for
 itself: the others write their own tables.
 
 Chat only (the defaults):
@@ -331,7 +334,7 @@ names the cap.
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. Stopping or
 restarting a daemon cancels the jobs it started and the jobs it runs; `daemon --stop` and `daemon --restart` name
-them first.
+them first. To apply hand edits to `config.toml` without stopping jobs, run `shared-compute daemon --reload`.
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
@@ -362,7 +365,7 @@ one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While
 stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
 to another machine. Waiting jobs start in the order they came, but none holds the others back for more than ten
 minutes. A job for a VM runner or a GPU of the machine takes
-that device's one slot instead, so a full machine still runs it. A config reload switches `admit`.
+that device's one slot instead, so a full machine still runs it. `shared-compute daemon --reload` switches `admit`.
 
 `max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
 delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of

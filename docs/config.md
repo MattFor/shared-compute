@@ -4,6 +4,10 @@ Each node reads `config.toml` from its config folder (see [Files](#files)). `sha
 the node's name; every other key below is optional and takes its default when left out. Unknown keys are ignored,
 so check spelling against this page. Commented examples: [`examples/`](../examples).
 
+After editing `config.toml` by hand, run `shared-compute daemon --reload` to apply changes without stopping running
+jobs. If the file fails to load or changes `name`, the daemon prints the error and keeps its previous config. Keys read
+only at start (`shared-compute config get` shows which) still need `shared-compute daemon --restart`.
+
 ## Top level
 
 | key    | type   | default                                                     | meaning                                                     |
@@ -428,7 +432,8 @@ node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME
 `[env] path`, and its jobs run without a sandbox.
 
 VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
-Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`.
+Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`. After editing
+`config.toml` by hand, run `shared-compute daemon --reload` (on an error the running daemon keeps its previous config).
 
 - `jobs.admit`: slots, load
 - `jobs.max_jobs`: 0 to 1024; after a restart
