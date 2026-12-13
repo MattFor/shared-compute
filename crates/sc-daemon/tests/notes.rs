@@ -10,8 +10,8 @@ use sc_mesh::{Mesh, MeshEvent};
 use sc_proto::api::{ApiRequest, ApiResponse};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
-	Chat, ChatTarget, Dest, Heartbeat, Identity, MsgId, NOTE_TEXT_MAX, NodeInfo, Note, NoteGone, NoteProof, NotesBody,
-	PeerRef, PublicKey, SessionAddr, SessionInfo, gone_digest, kind, note_digest, now_ms,
+	Chat, ChatTarget, Dest, Digest, Heartbeat, Identity, MsgId, NOTE_TEXT_MAX, NodeInfo, Note, NoteGone, NoteProof,
+	NotesBody, PeerRef, PublicKey, SessionAddr, SessionInfo, gone_digest, kind, note_digest, now_ms,
 };
 use sc_store::{NoteRecord, Store};
 use serde::Deserialize;
@@ -1045,4 +1045,70 @@ async fn full_set_at_caps_syncs_within_time_and_size_bounds() {
 	eprintln!(
 		"full-set mesh sync (1000 notes of 2 KiB + 1000 removals): {elapsed_ms} ms, disk={disk} B, proofs={proof_bytes} B"
 	);
+}
+
+/// A digest that arrives before its sender's `NodeInfo` is held, and answered once that `NodeInfo` arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_digest_before_its_senders_node_info_is_answered_once_it_arrives() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let mut cfg = a.config(vec![b.peer(&[Message, Notes], false)]);
+	// `a` refuses `b`'s first `NodeInfo`, which is over this limit, so `b`'s digest comes first.
+	cfg.policy.node_info_kb = 16;
+	cfg.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	a.add("held for b", None, None).await;
+	let padding: Vec<String> = (0..2000).map(|i| format!("padding-name-{i:05}")).collect();
+	let takes: Vec<&str> = std::iter::once("a").chain(padding.iter().map(String::as_str)).collect();
+	let mut bb = Bare::start_with(&b, &a, &takes, true, Vec::new()).await;
+	let digest = NotesBody {
+		digest: Some(Digest::default()),
+		..Default::default()
+	};
+	// Without custody: `a` cannot seal an ack to `b` before it holds `b`'s `NodeInfo`. The chat after it comes on
+	// the same link, so once `a` shows the chat it has handled the digest.
+	let to_a = || Dest::Node("a".into());
+	bb.mesh
+		.send(to_a(), kind::NOTES, to_cbor(&digest).unwrap(), false)
+		.await
+		.unwrap();
+	let chat = Chat {
+		target: ChatTarget {
+			node: Some("a".into()),
+			..Default::default()
+		},
+		from_session: None,
+		text: "after the digest".into(),
+		reply_to: None,
+		ts_ms: now_ms(),
+		attachments: vec![],
+	};
+	bb.mesh
+		.send(to_a(), kind::CHAT, to_cbor(&chat).unwrap(), false)
+		.await
+		.unwrap();
+	let inbox = ApiRequest::Inbox {
+		session: None,
+		ack: false,
+		wait_s: None,
+	};
+	until("a to show the chat", async || match a.ask(inbox.clone()).await {
+		ApiResponse::Messages { messages } => messages.iter().any(|m| m.text == "after the digest"),
+		_ => false,
+	})
+	.await;
+	let early = bb.got(Duration::from_secs(2)).await;
+	assert!(
+		!early.iter().any(|t| t == "held for b"),
+		"answered before its NodeInfo: {early:?}"
+	);
+	bb.info.send_modify(|i| i.notes_from = vec!["a".into()]);
+	let mut got = Vec::new();
+	until("a to answer the held digest", async || {
+		got.extend(bb.got(Duration::from_millis(200)).await);
+		got.iter().any(|t| t == "held for b")
+	})
+	.await;
+
+	bb.mesh.shutdown().await;
+	a.stop(ta).await;
 }

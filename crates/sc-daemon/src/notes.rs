@@ -2,8 +2,9 @@
 
 use crate::node::Node;
 use sc_proto::api::ApiResponse;
+use sc_proto::api::NodeStatus;
 use sc_proto::codec::from_cbor;
-use sc_proto::{NotesBody, SessionAddr, SessionInfo, kind};
+use sc_proto::{Digest, NotesBody, SessionAddr, SessionInfo, kind};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -92,22 +93,31 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 		}
 		Err(e) => warn!(from = %from, "notes not stored: {e:#}"),
 	}
-	// Answer once this peer's `NodeInfo` has arrived (so we know whether it reads proofs) and within the hourly cap.
-	if let Some(d) = &b.digest
-		&& let Some(peer_signed) = sc_notes::peer_signed(&nodes, from)
-		&& node
-			.quotas
-			.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
+	// Answered once this peer's `NodeInfo` has arrived, so that we know whether it reads proofs; held till then.
+	if let Some(d) = b.digest {
+		match sc_notes::peer_signed(&nodes, from) {
+			Some(peer_signed) => answer_digest(node, from, &d, peer_signed, &nodes),
+			None => node.notes.hold_digest(from, d),
+		}
+	}
+}
+
+/// Answer `from`'s digest within the hourly cap, and send it this node's own unless it got one lately.
+fn answer_digest(node: &Node, from: &str, d: &Digest, peer_signed: bool, nodes: &[NodeStatus]) {
+	if !node
+		.quotas
+		.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
 	{
-		for a in node
-			.notes
-			.answer(d, peer_signed, |w| sc_notes::signs(&node.me, &nodes, w))
-		{
-			send_notes(node, from, peer_signed, &a);
-		}
-		if let Some(mine) = node.notes.digest_for(from, false) {
-			send_notes(node, from, peer_signed, &mine);
-		}
+		return;
+	}
+	for a in node
+		.notes
+		.answer(d, peer_signed, |w| sc_notes::signs(&node.me, nodes, w))
+	{
+		send_notes(node, from, peer_signed, &a);
+	}
+	if let Some(mine) = node.notes.digest_for(from, false) {
+		send_notes(node, from, peer_signed, &mine);
 	}
 }
 
@@ -130,7 +140,8 @@ pub(crate) fn sync_all(node: &Node) {
 }
 
 /// Every 5 seconds: a digest to each peer that came to take notes from this node without coming up again (its
-/// `NodeInfo` changed after a reload there); every hour, and at the start, removals past their keep time go.
+/// `NodeInfo` changed after a reload there), and an answer to each held digest whose sender's `NodeInfo` arrived;
+/// every hour, and at the start, removals past their keep time go.
 pub(crate) async fn housekeeping(node: Arc<Node>) {
 	const TICK: Duration = Duration::from_secs(5);
 	let mut tick = 0u64;
@@ -144,6 +155,18 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 				&& let Some(d) = node.notes.digest_for(&t, true)
 			{
 				send_notes(&node, &t, peer_signed, &d);
+			}
+		}
+		let (cfg, nodes) = (node.cfg(), node.nodes());
+		let known = |p: &str| sc_notes::peer_signed(&nodes, p);
+		for (peer, d) in node
+			.notes
+			.ready_digests(|p| !sc_notes::may_send(&cfg, p) || known(p).is_some())
+		{
+			if sc_notes::may_send(&cfg, &peer)
+				&& let Some(peer_signed) = known(&peer)
+			{
+				answer_digest(&node, &peer, &d, peer_signed, &nodes);
 			}
 		}
 		tokio::time::sleep(TICK).await;

@@ -110,6 +110,8 @@ pub struct Notes {
 	marks: Mutex<Marks>,
 	/// When this node last sent each peer a digest.
 	digests: Mutex<HashMap<String, Instant>>,
+	/// The newest digest of each peer whose `NodeInfo` had not arrived, to answer once it does.
+	held_digests: Mutex<HashMap<String, Digest>>,
 	/// Passes over the whole store, for the tests that bound what a peer can make this node do.
 	#[cfg(test)]
 	passes: std::sync::atomic::AtomicUsize,
@@ -324,6 +326,7 @@ impl Notes {
 			write: Mutex::new(()),
 			marks: Mutex::default(),
 			digests: Mutex::default(),
+			held_digests: Mutex::default(),
 			#[cfg(test)]
 			passes: Default::default(),
 		}
@@ -1001,6 +1004,21 @@ impl Notes {
 		}
 		sent.insert(peer.to_string(), Instant::now());
 		Some(self.digest())
+	}
+
+	/// Keep `peer`'s digest until its `NodeInfo` arrives: one for each peer, the newest.
+	pub fn hold_digest(&self, peer: &str, d: Digest) {
+		lock(&self.held_digests).insert(peer.to_string(), d);
+	}
+
+	/// Take out the held digests of the peers for which `ready` is true.
+	pub fn ready_digests(&self, ready: impl Fn(&str) -> bool) -> Vec<(String, Digest)> {
+		let mut held = lock(&self.held_digests);
+		let peers: Vec<String> = held.keys().filter(|p| ready(p)).cloned().collect();
+		peers
+			.into_iter()
+			.filter_map(|p| held.remove(&p).map(|d| (p, d)))
+			.collect()
 	}
 
 	/// Whether this node sent `peer` a digest since it started.
