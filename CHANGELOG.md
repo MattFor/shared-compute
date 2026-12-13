@@ -11,22 +11,32 @@
   sessions in tmux can be woken by typed keys (`[wake] keys`).
 - `run` sends a command to the machine that meets its needs (`--needs gpu/nvidia`, `vm/windows`,
   `tool/python3:version>=3.12`) and has room for it. Only changed files travel, output streams back, and changed
-  files come back.
+  files come back. A job on another machine goes on when the daemon that asked for it restarts or crashes: `run`
+  connects again, and no output is lost or shown twice.
+- A machine takes jobs by free slots, or by its load (`admit = "load"`): then it starts a job while CPU and memory
+  have room. `[[capability]]` declares what a machine offers and how a job starts in it, such as a VM or a
+  container; `exclusive = true` allows one job at a time there.
+- `status`, `nodes`, `caps`, `where`, `jobs`, `traffic` and `doctor` show the mesh: its links, what each machine
+  offers, where a job would run and why, and what is wrong. When this machine is busy, an agent session gets a hint
+  to run builds elsewhere.
 - `agent` asks a headless coding agent on another machine and prints its answer.
 - `stash` lends disk on another machine, `fetch` runs a download on another machine, and `push` and `pull` copy
   files. Stashed and pushed files are checked by their hashes.
 - `forward` makes a TCP port of another machine reachable here.
-- `note` keeps short facts for a project or for the whole mesh. New sessions see them when they start.
+- `note` keeps short facts for a project or for the whole mesh. New sessions see them when they start. Each note
+  carries the signature of the machine that wrote it, so no machine can pass one on under another's name.
 - `workspace` compares a project folder between two of your own machines, syncs it, or keeps the two in step.
   A removed file goes into a bin, and a file changed on both sides is kept twice. Only the folders in
   `workspace.folders` take part, and none does by default.
 - `config get`, `config set` and `config unset` show and change a machine's limits, intervals, switches and folder
   lists, within bounds. `peer allow NAME +RIGHT -RIGHT` changes what one peer may do. Peers, groups and rights stay
-  out of `config set`.
+  out of `config set`. `daemon --reload` applies a hand edit of `config.toml` without stopping jobs.
 - `run`, `fetch`, `push` and `pull` stay out of the hidden folders of the home folder unless you add `--hidden` and
   confirm at a terminal. A linked git work tree there stays open, so agents can work in one.
 - Teams: `invite` prints a short code, and `join` adds a machine to a group that sees only its own members. Their
-  jobs run in a sandbox, within the group's rights and limits.
+  jobs run in a sandbox (bubblewrap or podman), within the group's rights and limits.
+- `cancel` and a time limit end a job with everything it started. On a machine with systemd the job runs in a
+  cgroup of its own, so nothing escapes the kill; `doctor` says whether that is in use.
 - Notices go to the machine the person is using, or to a fallback command when nobody is there.
 - Hooks, an MCP server and a skill for Claude Code, Codex, Copilot, Cursor, Antigravity and Vibe, and a Claude Code
   plugin. `integrate` merges the hooks and MCP entries into each agent's files, or prints the agent's own command.
