@@ -84,6 +84,7 @@ fn removal(id: MsgId, gone_ms: u64) -> NoteRecord {
 			node: String::new(),
 			session: None,
 			ts_ms: 0,
+			signed: None,
 		},
 		gone_ms: Some(gone_ms),
 		seq: 0,
@@ -195,6 +196,7 @@ impl Notes {
 			node: self.me.clone(),
 			session,
 			ts_ms: now_ms(),
+			signed: None,
 		};
 		if let Err(why) = check(&note, note.ts_ms) {
 			bail!("this note cannot be saved: {why}")
@@ -236,7 +238,11 @@ impl Notes {
 		let now = now_ms();
 		self.store.note_put(removal(id, now))?;
 		self.tidy(cfg, now)?;
-		Ok(NoteGone { id, ts_ms: now })
+		Ok(NoteGone {
+			id,
+			ts_ms: now,
+			node: self.me.clone(),
+		})
 	}
 
 	/// Live notes, newest first: every one with `all`, else the whole mesh's and `project`'s; only those holding
@@ -415,6 +421,7 @@ impl Notes {
 					Some(ms) => cur.gone.push(NoteGone {
 						id: r.note.id,
 						ts_ms: ms,
+						node: r.note.node.clone(),
 					}),
 					None => cur.notes.push(r.note.clone()),
 				}

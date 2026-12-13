@@ -368,6 +368,7 @@ fn notes_from(node: &str, texts: &[&str]) -> Vec<u8> {
 			node: node.into(),
 			session: None,
 			ts_ms: now_ms(),
+			signed: None,
 		})
 		.collect();
 	to_cbor(&NotesBody {

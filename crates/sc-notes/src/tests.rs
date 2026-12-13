@@ -17,6 +17,7 @@ fn note(id: u8, project: &str, ts_ms: u64) -> Note {
 		node: "b".into(),
 		session: None,
 		ts_ms,
+		signed: None,
 	}
 }
 
@@ -161,6 +162,7 @@ fn a_removal_beats_its_note_and_is_kept_for_a_bounded_time() {
 		gone: vec![NoteGone {
 			id: MsgId([2; 16]),
 			ts_ms: 1,
+			node: String::new(),
 		}],
 		..Default::default()
 	};
@@ -171,6 +173,7 @@ fn a_removal_beats_its_note_and_is_kept_for_a_bounded_time() {
 		gone: vec![NoteGone {
 			id: MsgId([3; 16]),
 			ts_ms: 1,
+			node: String::new(),
 		}],
 		..Default::default()
 	};
@@ -280,6 +283,7 @@ fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
 				id: field.clone(),
 			}),
 			ts_ms: now_ms(),
+			signed: None,
 		})
 		.collect();
 	assert_eq!(n.take(&cfg, &body(stored), || true).unwrap().kept, 100);

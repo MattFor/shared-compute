@@ -6,7 +6,7 @@ use crate::body::{
 use crate::codec::{from_cbor, read_frame, to_cbor};
 use crate::crypto::{Sealed, open_sealed, seal};
 use crate::job::{FileEntry, JobFrame, JobMsg, JobSpec};
-use crate::note::{Digest, Note, NoteGone, NotesBody};
+use crate::note::{Digest, Note, NoteGone, NoteProof, NotesBody};
 use crate::stash::{StashFrame, StashMsg};
 use crate::tunnel::{TunnelFrame, TunnelMsg};
 use crate::wire::{Dest, Envelope, Frame, Signed, kind};
@@ -167,12 +167,23 @@ fn cbor_and_every_wire_body_handle_hostile_bytes() {
 				node: "node".into(),
 				session: None,
 				ts_ms: 1,
+				signed: None,
 			}],
-			gone: vec![NoteGone { id, ts_ms: 2 }],
+			gone: vec![NoteGone {
+				id,
+				ts_ms: 2,
+				node: "node".into(),
+			}],
 			digest: Some(Digest {
 				notes: vec![id],
 				gone: vec![id],
+				..Default::default()
 			}),
+			proofs: vec![NoteProof {
+				node: "node".into(),
+				digests: vec![0xaa; 32],
+				sig: vec![0xbb; pq::SIG_LEN],
+			}],
 		}),
 		roundtrip(&ApiRequest::Register {
 			session: SessionInfo {

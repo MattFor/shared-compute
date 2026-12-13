@@ -1520,6 +1520,7 @@ fn mcp_every_tool_through_tools_call() {
 				node: "alpha".into(),
 				session: None,
 				ts_ms: 0,
+				signed: None,
 			},
 			dropped: vec![],
 		}],
@@ -1533,6 +1534,7 @@ fn mcp_every_tool_through_tools_call() {
 					node: "beta".into(),
 					session: None,
 					ts_ms: 0,
+					signed: None,
 				}]
 			} else {
 				vec![]

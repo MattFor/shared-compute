@@ -48,6 +48,7 @@ fn note(id: MsgId, project: String, text: String, node: String, ts_ms: u64) -> N
 			id: "session".into(),
 		}),
 		ts_ms,
+		signed: None,
 	}
 }
 
@@ -81,11 +82,14 @@ fn note_checks_digests_and_answers_handle_hostile_values() {
 			gone: vec![NoteGone {
 				id: rng.id(),
 				ts_ms: rng.next(),
+				node: String::new(),
 			}],
 			digest: Some(Digest {
 				notes: (0..i).map(|_| rng.id()).collect(),
 				gone: (0..i).map(|_| rng.id()).collect(),
+				..Default::default()
 			}),
+			..Default::default()
 		};
 		let _ = no_panic(|| notes.take(&cfg, &body, || true));
 		let digest = body.digest.unwrap();
