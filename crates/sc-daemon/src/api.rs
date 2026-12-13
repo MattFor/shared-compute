@@ -834,9 +834,12 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 		.unwrap_or_default();
 	// At once: a client counts the daemon back on its first answer, and a quiet job may send nothing for long.
 	let message = format!("job {} on {} taken up again", job.short(), s.executor);
-	send(w, &ApiResponse::Note { message }).await?;
-	node.origin.shown(job, 0);
+	// Running before anything can fail: the claim took the job from the grace that would cancel it.
 	let run = tokio::spawn(run);
+	if send(w, &ApiResponse::Note { message }).await.is_err() {
+		node.origin.cancel(job);
+	}
+	node.origin.shown(job, 0);
 	let seen = Seen {
 		job: Some(job),
 		placed: s.executor,
