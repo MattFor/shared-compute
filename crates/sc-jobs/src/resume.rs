@@ -300,7 +300,7 @@ impl Log {
 	/// that ends the job, and so does a replay past [`STUCK`] without progress. An honest origin acknowledges what a
 	/// replay brings, so a link that drops often does not end a long job. An error says why the job cannot be taken
 	/// up: those bounds, frames it no longer holds, or results it cannot read again.
-	#[cfg(test)]
+	#[cfg(all(test, unix))]
 	pub(crate) async fn replay(
 		&self,
 		tx: &FrameTx,
