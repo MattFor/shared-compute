@@ -11,6 +11,8 @@ use tracing::{debug, info, warn};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
+/// Lines a minute that say what a peer's bodies lost, so that a flood does not move to the log.
+const LOST_LINES_PER_MINUTE: u64 = 6;
 
 fn error(e: impl std::fmt::Display) -> ApiResponse {
 	ApiResponse::Error { message: e.to_string() }
@@ -73,7 +75,10 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 					dropped = t.dropped,
 					"notes taken"
 				);
-			} else {
+			} else if node
+				.quotas
+				.take(from, "notes-log", MINUTE, (LOST_LINES_PER_MINUTE, u64::MAX), 0)
+			{
 				info!(
 					from = %from,
 					kept = t.kept,
@@ -83,6 +88,8 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 					why = ?t.skipped,
 					"notes not kept"
 				);
+			} else {
+				debug!(from = %from, skipped = t.skipped.values().sum::<usize>(), why = ?t.skipped, "notes not kept");
 			}
 			// Passed on at once, so a note crosses a chain of peers; each node passes on only what was new to it.
 			if t.fresh != NotesBody::default() {
