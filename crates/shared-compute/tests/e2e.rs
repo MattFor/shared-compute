@@ -295,7 +295,12 @@ impl Node {
 		for p in procs(&self.home) {
 			kill(p);
 		}
-		until(&format!("{} to die", self.name), || procs(&self.home).is_empty());
+		// A killed process leaves the process list before its files close. A daemon started in between finds the
+		// lock held and the socket open, takes the dying one for a running daemon and ends.
+		let lock = Paths::from_home(&self.home).lock();
+		until(&format!("{} to die", self.name), || {
+			procs(&self.home).is_empty() && std::fs::File::open(&lock).map_or(true, |f| f.try_lock().is_ok())
+		});
 	}
 }
 
