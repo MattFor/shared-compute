@@ -172,12 +172,14 @@ fn init_logging(paths: &Paths, cfg: &Config) {
 		.try_init();
 }
 
-/// Start `<this executable> daemon --foreground` in its own process group and wait until its socket answers.
+/// Start `<this executable> daemon --foreground --detached` without the job run mark and outside the caller's
+/// process group and session, then wait until its socket answers.
 async fn spawn_detached(paths: &Paths) -> Result<()> {
 	rotate_log(&paths.log());
 	let log = open_log(paths)?;
 	let mut cmd = std::process::Command::new(std::env::current_exe().context("finding this executable")?);
-	cmd.args(["daemon", "--foreground"])
+	cmd.args(["daemon", "--foreground", "--detached"])
+		.env_remove(sc_config::os::RUN_MARK)
 		.stdin(Stdio::null())
 		.stdout(log.try_clone()?)
 		.stderr(log);
@@ -185,7 +187,7 @@ async fn spawn_detached(paths: &Paths) -> Result<()> {
 	if let Some(home) = paths.config_dir.parent().filter(|h| Paths::from_home(h) == *paths) {
 		cmd.env("SHARED_COMPUTE_HOME", home);
 	}
-	sc_config::os::spawn_detached(&mut cmd).context("starting the daemon")?;
+	sc_config::os::spawn_detached_session(&mut cmd).context("starting the daemon")?;
 	let deadline = Instant::now() + DETACH_WAIT;
 	while Instant::now() < deadline {
 		if local::connect(&paths.socket()).await.is_ok() {

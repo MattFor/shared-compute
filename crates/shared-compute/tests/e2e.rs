@@ -3106,5 +3106,123 @@ fn wakes_in_a_row_end_until_a_person_prompts() {
 	);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
+	let root = scratch();
+	let a = Node {
+		name: "a",
+		home: root.path().join("a"),
+	};
+	let b = Node {
+		name: "b",
+		home: root.path().join("b"),
+	};
+	let target = Node {
+		name: "target",
+		home: root.path().join("target"),
+	};
+	for n in [&a, &b, &target] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		c.save(&p).unwrap();
+	}
+	let key_of = |n: &Node| {
+		n.ok(&["join-line"])
+			.stdout
+			.split_whitespace()
+			.nth(4)
+			.unwrap()
+			.to_string()
+	};
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&key_of(&b),
+		"--allow",
+		"message",
+		"--exec",
+		&link_command(&b),
+	]);
+	b.ok(&["peer", "add", "a", &key_of(&a), "--allow", "message,jobs"]);
+	let (_sa, _sb, _st) = (Stops(&a), Stops(&b), Stops(&target));
+	b.start();
+	a.start();
+	until("a to see b online", || a.online().iter().any(|n| n == "b"));
+
+	let exe = q(BIN);
+	let target_home = q(&target.home.display().to_string());
+
+	// 1. Normal end of the job: the detached daemon stays up.
+	let cmd = format!("SHARED_COMPUTE_HOME={target_home} {exe} daemon --detach");
+	let out = a.ok(&["run", "--on", "b", "--no-inputs", "--no-return", "--", &cmd]);
+	assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+	assert_eq!(
+		target.sc(&["status"]).code,
+		Some(0),
+		"target daemon died when the job ended normally"
+	);
+	target.ok(&["daemon", "--stop"]);
+	until("target to stop", || procs(&target.home).is_empty());
+
+	// 2. Killed job (timeout): the detached daemon survives, while a stray setsid child dies.
+	let cmd = format!(
+		"SHARED_COMPUTE_HOME={target_home} {exe} daemon --detach && \
+		 ( setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \"STRAY=$!\" ); \
+		 sleep 300"
+	);
+	let out = a.sc(&[
+		"run",
+		"--on",
+		"b",
+		"--no-inputs",
+		"--no-return",
+		"--timeout",
+		"3",
+		"--",
+		&cmd,
+	]);
+	assert_ne!(
+		out.code,
+		Some(0),
+		"job should have timed out: {}\n{}",
+		out.stdout,
+		out.stderr
+	);
+	let stray: u32 = out
+		.stdout
+		.lines()
+		.find_map(|l| l.strip_prefix("STRAY="))
+		.and_then(|s| s.trim().parse().ok())
+		.unwrap_or_else(|| panic!("no STRAY pid in {}\n{}", out.stdout, out.stderr));
+	until("stray setsid child to die", || !sc_config::os::pid_alive(stray));
+	assert_eq!(
+		target.sc(&["status"]).code,
+		Some(0),
+		"target daemon died when the job that started it was killed"
+	);
+	#[cfg(target_os = "linux")]
+	{
+		let pids = procs(&target.home);
+		assert!(!pids.is_empty(), "expected target daemon pid");
+		let needle = format!("{}=", sc_config::os::RUN_MARK);
+		for p in pids {
+			if let Ok(env) = std::fs::read(format!("/proc/{p}/environ")) {
+				assert!(
+					!env.split(|&b| b == 0).any(|e| e.starts_with(needle.as_bytes())),
+					"detached daemon {p} carries {}",
+					sc_config::os::RUN_MARK
+				);
+			}
+		}
+	}
+}
+
 #[path = "e2e/workspace.rs"]
 mod workspace;

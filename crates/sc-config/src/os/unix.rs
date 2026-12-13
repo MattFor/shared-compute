@@ -163,6 +163,19 @@ pub fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<std::pro
 	own_group(c).spawn()
 }
 
+/// Start a detached daemon child that will call [`detach_session`] at startup. Spawning without `own_group` keeps
+/// `child.pid != child.pgid`, which guarantees `setsid()` succeeds so the daemon leaves both the caller's process
+/// group and session.
+pub fn spawn_detached_session(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+	c.spawn()
+}
+
+/// Move this process into a new session and process group of its own (`setsid`), leaving the caller's session and
+/// process group. Ignores `EPERM` if already a process group leader.
+pub fn detach_session() {
+	let _ = rustix::process::setsid();
+}
+
 /// The daemon's variables a job keeps (with `PATH`, which the daemon builds).
 pub const KEEP_ENV: &[&str] = &["HOME", "LANG", "TERM"];
 

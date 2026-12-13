@@ -248,6 +248,9 @@ enum Cmd {
 		/// Start in the background and return.
 		#[arg(long)]
 		detach: bool,
+		/// Internal: started by `--detach`, move into a new session and process group before serving.
+		#[arg(long, hide = true, conflicts_with_all = ["detach", "stop"])]
+		detached: bool,
 		/// Stop the running daemon (it closes its links cleanly; running jobs are stopped).
 		#[arg(long, conflicts_with_all = ["foreground", "detach"])]
 		stop: bool,
@@ -560,6 +563,9 @@ fn main() {
 		default_hook(info);
 	}));
 	let cli = Cli::parse();
+	if matches!(cli.cmd, Cmd::Daemon { detached: true, .. }) {
+		sc_config::os::detach_session();
+	}
 	let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
 	let code = match rt.map_err(anyhow::Error::from).and_then(|rt| {
 		let r = rt.block_on(dispatch(cli));

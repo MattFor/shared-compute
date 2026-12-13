@@ -594,8 +594,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   the job kills them too. A process that copies a mark into its own environment joins that sweep; it cannot make an
   unrelated, already-running process join it. A command that ends by
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
-  used: few machines delegate them to the user. A job that restarts its node's daemon must start the new one with
-  a clean environment (`env -i`): stopping the daemon cancels the job, and the sweep takes what it started.
+  used: few machines delegate them to the user. `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and
+  starts the daemon in a session and process group of its own, so a daemon started by a job survives the job's end or
+  kill; nothing else a job starts escapes this way.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
   sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can

@@ -251,6 +251,14 @@ pub fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<std::pro
 		.or_else(|_| ps.creation_flags(CREATE_NO_WINDOW).spawn())
 }
 
+/// Start a detached daemon child in its own job/process tree (see [`spawn_detached`]).
+pub fn spawn_detached_session(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+	spawn_detached(c)
+}
+
+/// Nothing: Windows detached daemons already break away when started by [`spawn_detached`].
+pub fn detach_session() {}
+
 /// The daemon's variables a job keeps (with `PATH`, which the daemon builds): on Windows also those without which
 /// programs fail to start or find the user's tools (`SystemRoot`, `TEMP`, `USERPROFILE`, `APPDATA`, ...).
 pub const KEEP_ENV: &[&str] = &[
