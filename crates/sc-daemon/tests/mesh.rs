@@ -2280,10 +2280,14 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 			..Default::default()
 		})
 	};
+	// The job goes on only once the restart is over, so b never acknowledges its second line.
+	let gate = b.path("go");
+	let shell = format!(
+		"echo one; while [ ! -e '{}' ]; do sleep 0.1; done; echo two; echo done > out.txt; exit 4",
+		gate.display()
+	);
 	let mut c = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
-	c.start(&run("echo one; sleep 3; echo two; echo done > out.txt; exit 4"))
-		.await
-		.unwrap();
+	c.start(&run(&shell)).await.unwrap();
 	let mut job = None;
 	read_until(&mut c, &mut job, |e| matches!(e, JobEvent::Output { .. })).await;
 	let job = job.unwrap();
@@ -2310,6 +2314,7 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 		jobs.iter().any(|j| j.job == job.to_string() && j.state == "resuming"),
 		"{jobs:?}"
 	);
+	std::fs::write(&gate, "").unwrap();
 	let mut first = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
 	first.start(&ApiRequest::Attach { job }).await.unwrap();
 	let mut events = Vec::new();

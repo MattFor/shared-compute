@@ -3026,10 +3026,18 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 				.any(|n| n["info"]["name"] == on && n["online"] == true && n["info"]["job_resume"] == yes)
 		})
 	};
-	let script = "for i in 1 2 3 4 5 6; do echo line$i; sleep 1; done; echo done > out.txt; exit 5";
+	// The job goes on only once the outage is over, however slow the machine.
+	let gate = d.path("go");
+	let script = format!(
+		"for i in 1 2 3; do echo line$i; done; while [ ! -e '{}' ]; do sleep 0.1; done; \
+		 for i in 4 5 6; do echo line$i; done; echo done > out.txt; exit 5",
+		gate.display()
+	);
+	let script = script.as_str();
 	let want: String = (1..=6).map(|i| format!("line{i}\n")).collect();
 	for how in ["kill", "restart"] {
 		let _ = std::fs::remove_file(ws.join("out.txt"));
+		let _ = std::fs::remove_file(&gate);
 		resumes("b", true);
 		let daemons = procs(&d.home);
 		let o = std::thread::scope(|s| {
@@ -3043,6 +3051,7 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 				assert_eq!(o.code, Some(0), "{}", o.stderr);
 				assert!(!o.stderr.contains("cancels"), "{}", o.stderr);
 			}
+			std::fs::write(&gate, "").unwrap();
 			client.join().unwrap()
 		});
 		assert_eq!(
@@ -3061,6 +3070,7 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 	}
 
 	resumes("b", true);
+	let _ = std::fs::remove_file(&gate);
 	let mut mcp = Mcp::new(d);
 	let init =
 		json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "0"}});
@@ -3074,6 +3084,7 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 	until("d to acknowledge some output", acked);
 	let o = d.sc(&["daemon", "--restart"]);
 	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	std::fs::write(&gate, "").unwrap();
 	let args = json!({"job": id, "wait_s": 60});
 	let r = mcp.call(3, "tools/call", json!({"name": "job_result", "arguments": args}));
 	let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default();

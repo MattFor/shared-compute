@@ -723,8 +723,7 @@ async fn a_new_origin_takes_a_job_up_in_the_middle_of_its_results() {
 	// A `Got` is due as the origin goes on: it must not pass the exit, or a new daemon would never see it.
 	tokio::time::sleep(GOT_DUE).await;
 	assert!(c.next(&first, job, &mut rx).await);
-	tokio::time::sleep(Duration::from_millis(200)).await;
-	assert!(net.acked(job) > 0, "a Got was written down");
+	eventually("a Got to be written down", || net.acked(job) > 0).await;
 	run.abort();
 	let _ = run.await;
 	drop(rx);
