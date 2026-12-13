@@ -111,7 +111,8 @@ fn sc_in(home: &Path, dir: &Path, args: &[&str], stdin: &str, env: &[(&str, &str
 		cmd.env(k, v);
 	}
 	let mut child = cmd.spawn().unwrap();
-	child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+	// A command that ends without reading its input (a waiter that ends at once) closes the pipe first.
+	let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
 	child.wait_with_output().unwrap()
 }
 
