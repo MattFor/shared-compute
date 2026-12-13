@@ -1,5 +1,5 @@
 [package]
-name = "sc-proto"
+name = "shared-compute-proto"
 description = "shared-compute wire types, local API types, signing, capability matching and framing"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_proto"
 
 [dependencies]
 anyhow.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "sc-mcp"
+name = "shared-compute-mcp"
 description = "shared-compute MCP server over stdio"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_mcp"
 
 [dependencies]
 sc-proto.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "sc-daemon"
+name = "shared-compute-daemon"
 description = "shared-compute node daemon and local API server"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_daemon"
 
 [dependencies]
 sc-proto.workspace = true

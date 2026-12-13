@@ -1,5 +1,5 @@
 [package]
-name = "sc-client"
+name = "shared-compute-client"
 description = "shared-compute local API client"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_client"
 
 [dependencies]
 sc-proto.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "sc-jobs"
+name = "shared-compute-jobs"
 description = "shared-compute jobs: placement, manifests, workspaces, executor, artefacts"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_jobs"
 
 [dependencies]
 sc-proto.workspace = true

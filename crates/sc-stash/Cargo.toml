@@ -1,5 +1,5 @@
 [package]
-name = "sc-stash"
+name = "shared-compute-stash"
 description = "shared-compute stash: move files to a node with free space and back"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_stash"
 
 [dependencies]
 sc-proto.workspace = true

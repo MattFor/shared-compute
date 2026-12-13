@@ -1,5 +1,5 @@
 [package]
-name = "sc-store"
+name = "shared-compute-store"
 description = "shared-compute durable queues: inbox, outbox, seen ids, job records"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_store"
 
 [dependencies]
 sc-proto.workspace = true

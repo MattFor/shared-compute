@@ -87,7 +87,9 @@ listen on `127.0.0.1` only, and stop every daemon you start (`shared-compute dae
 
 ### Crates
 
-Each crate depends only on crates above it in this table (`sc-daemon` also on `sc-client`). [docs/DESIGN.md](docs/DESIGN.md) has the details.
+Each crate depends only on crates above it in this table (`sc-daemon` also on `sc-client`). On crates.io a crate
+`sc-NAME` is the package `shared-compute-NAME`; its library keeps the name `sc_NAME`. A `v*` tag publishes all of
+them (`release.yml`, trusted publishing). [docs/DESIGN.md](docs/DESIGN.md) has the details.
 
 | crate            | owns                                                                                      |
 |------------------|-------------------------------------------------------------------------------------------|

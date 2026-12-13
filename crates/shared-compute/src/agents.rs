@@ -275,8 +275,9 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 	})
 }
 
-/// The agent skill, embedded at build time from its one source, `skills/shared-compute/SKILL.md`.
-pub const SKILL: &str = include_str!("../../../skills/shared-compute/SKILL.md");
+/// The agent skill, embedded at build time. The plugin's `skills/shared-compute/SKILL.md` is the same text (a test
+/// checks); this copy sits in the crate so the published crate builds.
+pub const SKILL: &str = include_str!("../SKILL.md");
 
 /// The name of the server, the hook entries and the skill in every agent's config.
 const NAME: &str = "shared-compute";
@@ -1274,6 +1275,11 @@ fn install_skill(paths: &Paths, dir: &Path, force: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn the_plugin_ships_the_skill_the_binary_embeds() {
+		assert_eq!(super::SKILL, include_str!("../../../skills/shared-compute/SKILL.md"));
+	}
+
 	use super::*;
 	use serde_json::json;
 

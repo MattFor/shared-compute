@@ -1,5 +1,5 @@
 [package]
-name = "sc-tunnel"
+name = "shared-compute-tunnel"
 description = "shared-compute tunnels: TCP connections carried across the mesh"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_tunnel"
 
 [dependencies]
 sc-proto.workspace = true

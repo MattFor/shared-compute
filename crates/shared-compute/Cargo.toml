@@ -8,6 +8,18 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+readme = "../../README.md"
+keywords = ["mesh", "agents", "remote-execution", "mcp", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
 sc-proto.workspace = true

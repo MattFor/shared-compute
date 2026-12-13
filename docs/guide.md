@@ -16,8 +16,9 @@ Requirements:
 
 `scripts/install` builds the binary (or takes one: `scripts/install PATH`), puts it in `~/.local/bin`, creates this
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
-`--autostart` takes `desktop`, `systemd` or `runit`. Without the script:
-`cargo install --locked --path crates/shared-compute`, then `shared-compute init`.
+`--autostart` takes `desktop`, `systemd` or `runit`. Without the script: `cargo install --locked shared-compute` from
+crates.io (`cargo binstall shared-compute` takes the release binary), or `cargo install --locked --path
+crates/shared-compute` from a checkout, then `shared-compute init`.
 
 Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
 Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
@@ -26,7 +27,7 @@ the same name. Install the binary from that folder with
 `mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
 `shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
 
-On macOS and Windows: `cargo install --locked --path crates/shared-compute` (the binary lands in `~/.cargo/bin`),
+On macOS and Windows: `cargo install --locked shared-compute` (the binary lands in `~/.cargo/bin`),
 then `shared-compute init`. To start the daemon at login, macOS uses the launchd agent in
 [packaging/launchd](../packaging/launchd), Windows the scheduled task that
 [packaging/windows/register-task.ps1](../packaging/windows/register-task.ps1) registers. Without autostart the CLI

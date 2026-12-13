@@ -1284,267 +1284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sc-agents"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "jiff",
- "sc-config",
- "sc-proto",
- "serde",
- "serde_json",
- "sysinfo",
- "tempfile",
-]
-
-[[package]]
-name = "sc-caps"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "rustix",
- "sc-config",
- "sc-proto",
- "serde_json",
- "sysinfo",
- "tempfile",
- "tokio",
- "x11rb",
-]
-
-[[package]]
-name = "sc-client"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "sc-config",
- "sc-proto",
- "sc-transport",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "sc-config"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "hex",
- "rustix",
- "sc-proto",
- "serde",
- "sysinfo",
- "tempfile",
- "toml",
- "toml_edit",
-]
-
-[[package]]
-name = "sc-daemon"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "getrandom 0.2.17",
- "hex",
- "if-addrs",
- "mdns-sd",
- "sc-agents",
- "sc-caps",
- "sc-client",
- "sc-config",
- "sc-jobs",
- "sc-mesh",
- "sc-notes",
- "sc-proto",
- "sc-stash",
- "sc-store",
- "sc-transport",
- "sc-tunnel",
- "sc-workspace",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "sc-jobs"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "globset",
- "hex",
- "ignore",
- "sc-caps",
- "sc-config",
- "sc-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "shlex",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sc-mcp"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "sc-agents",
- "sc-client",
- "sc-config",
- "sc-proto",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "sc-mesh"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chacha20poly1305 0.10.1",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "hex",
- "hkdf",
- "sc-config",
- "sc-proto",
- "sc-store",
- "sc-transport",
- "serde",
- "serde_bytes",
- "sha2 0.10.9",
- "snow",
- "spake2",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sc-notes"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "sc-config",
- "sc-proto",
- "sc-store",
- "tempfile",
-]
-
-[[package]]
-name = "sc-proto"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "brotli",
- "chacha20poly1305 0.10.1",
- "ciborium",
- "ed25519-dalek",
- "ed448-goldilocks",
- "getrandom 0.2.17",
- "hex",
- "lz4_flex",
- "ml-dsa",
- "ml-kem",
- "rand_core 0.6.4",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha3",
- "shake",
- "tokio",
- "x448",
-]
-
-[[package]]
-name = "sc-stash"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "sc-config",
- "sc-jobs",
- "sc-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sc-store"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "hex",
- "sc-config",
- "sc-proto",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "sc-transport"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "getrandom 0.2.17",
- "rustix",
- "sc-config",
- "sc-proto",
- "sha2 0.10.9",
- "shlex",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sc-tunnel"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "sc-config",
- "sc-proto",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sc-workspace"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "hex",
- "jiff",
- "sc-config",
- "sc-jobs",
- "sc-notes",
- "sc-proto",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1693,26 +1432,287 @@ dependencies = [
  "base64",
  "clap",
  "globset",
- "sc-agents",
- "sc-caps",
- "sc-client",
- "sc-config",
- "sc-daemon",
- "sc-jobs",
- "sc-mcp",
- "sc-mesh",
- "sc-proto",
- "sc-stash",
- "sc-store",
- "sc-transport",
- "sc-tunnel",
  "serde",
  "serde_json",
+ "shared-compute-agents",
+ "shared-compute-caps",
+ "shared-compute-client",
+ "shared-compute-config",
+ "shared-compute-daemon",
+ "shared-compute-jobs",
+ "shared-compute-mcp",
+ "shared-compute-mesh",
+ "shared-compute-proto",
+ "shared-compute-stash",
+ "shared-compute-store",
+ "shared-compute-transport",
+ "shared-compute-tunnel",
  "sysinfo",
  "tempfile",
  "tokio",
  "toml",
  "toml_edit",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-agents"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "serde",
+ "serde_json",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "sysinfo",
+ "tempfile",
+]
+
+[[package]]
+name = "shared-compute-caps"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "serde_json",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "x11rb",
+]
+
+[[package]]
+name = "shared-compute-client"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "shared-compute-transport",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "shared-compute-config"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rustix",
+ "serde",
+ "shared-compute-proto",
+ "sysinfo",
+ "tempfile",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
+name = "shared-compute-daemon"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "getrandom 0.2.17",
+ "hex",
+ "if-addrs",
+ "mdns-sd",
+ "serde",
+ "serde_json",
+ "shared-compute-agents",
+ "shared-compute-caps",
+ "shared-compute-client",
+ "shared-compute-config",
+ "shared-compute-jobs",
+ "shared-compute-mesh",
+ "shared-compute-notes",
+ "shared-compute-proto",
+ "shared-compute-stash",
+ "shared-compute-store",
+ "shared-compute-transport",
+ "shared-compute-tunnel",
+ "shared-compute-workspace",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "shared-compute-jobs"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "globset",
+ "hex",
+ "ignore",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shared-compute-caps",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "shlex",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-mcp"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "serde",
+ "serde_json",
+ "shared-compute-agents",
+ "shared-compute-client",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "shared-compute-mesh"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305 0.10.1",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
+ "serde",
+ "serde_bytes",
+ "sha2 0.10.9",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "shared-compute-store",
+ "shared-compute-transport",
+ "snow",
+ "spake2",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-notes"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "shared-compute-store",
+ "tempfile",
+]
+
+[[package]]
+name = "shared-compute-proto"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "brotli",
+ "chacha20poly1305 0.10.1",
+ "ciborium",
+ "ed25519-dalek",
+ "ed448-goldilocks",
+ "getrandom 0.2.17",
+ "hex",
+ "lz4_flex",
+ "ml-dsa",
+ "ml-kem",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha3",
+ "shake",
+ "tokio",
+ "x448",
+]
+
+[[package]]
+name = "shared-compute-stash"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shared-compute-config",
+ "shared-compute-jobs",
+ "shared-compute-proto",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-store"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "serde",
+ "serde_json",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "tempfile",
+]
+
+[[package]]
+name = "shared-compute-transport"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.2.17",
+ "rustix",
+ "sha2 0.10.9",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "shlex",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-tunnel"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "shared-compute-config",
+ "shared-compute-proto",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "shared-compute-workspace"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "jiff",
+ "serde_json",
+ "sha2 0.10.9",
+ "shared-compute-config",
+ "shared-compute-jobs",
+ "shared-compute-notes",
+ "shared-compute-proto",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 

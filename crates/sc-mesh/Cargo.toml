@@ -1,5 +1,5 @@
 [package]
-name = "sc-mesh"
+name = "shared-compute-mesh"
 description = "shared-compute mesh: links, handshake, routing, gossip, delivery"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_mesh"
 
 [dependencies]
 sc-proto.workspace = true

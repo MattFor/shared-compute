@@ -1,5 +1,5 @@
 [package]
-name = "sc-config"
+name = "shared-compute-config"
 description = "shared-compute config file, paths, identity and peers"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_config"
 
 [dependencies]
 sc-proto.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "sc-agents"
+name = "shared-compute-agents"
 description = "shared-compute agent adapters: sessions, whoami, hooks"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sc_agents"
 
 [dependencies]
 sc-proto.workspace = true
