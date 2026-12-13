@@ -1224,12 +1224,13 @@ struct Scratch(Option<PathBuf>);
 /// What a finished job keeps while its origin may still take it up: its slots, its workspace and scratch folder
 /// (the results are read again from there). Its exclusive locks are gone. It waits only for `Got`, the grace, a kill
 /// and its own log's order (held by a replay only while it sends), so the rank order of `acquire_slot` holds. Fields
-/// drop in order: the results first, so no replay reads them after the workspace lock.
+/// drop in order: the results first (no replay reads them after the workspace lock), the CPU slot before the node
+/// slot (a job admitted in that instant finds its CPUs free).
 struct Hold<'a> {
 	_results: Option<crate::resume::Results>,
-	_slots: (Option<GroupSlot<'a>>, NodeSlot<'a>, Option<CpuSlot<'a>>),
 	_ws: tokio::sync::OwnedMutexGuard<()>,
 	_scratch: Scratch,
+	_slots: (Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>),
 }
 
 impl Drop for Scratch {
@@ -1552,9 +1553,9 @@ async fn run_job<'a>(
 	};
 	Ok(Hold {
 		_results: results,
-		_slots: (group_slot, node_slot, cpu_slot),
 		_ws: ws,
 		_scratch: scratch,
+		_slots: (cpu_slot, node_slot, group_slot),
 	})
 }
 
