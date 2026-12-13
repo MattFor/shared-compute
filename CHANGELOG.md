@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.1] - 22:11 CET 13-12-2026
 
 ### Fixed
 
@@ -50,4 +50,5 @@
   plugin. `integrate` merges the hooks and MCP entries into each agent's files, or prints the agent's own command.
 - Runs on Linux, macOS and Windows, and on an Android phone through a proot Linux userland.
 
+[1.0.1]: https://github.com/MattFor/shared-compute/releases/tag/v1.0.1
 [1.0.0]: https://github.com/MattFor/shared-compute/releases/tag/v1.0.0
