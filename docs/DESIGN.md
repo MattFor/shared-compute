@@ -768,7 +768,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
     plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
     more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
-    at most about 240,000 chunks of up to 256 KiB (a small file is one chunk). A cancel, the orphan kill, the cap and
+    at most about 130,000 to 160,000 small files (each counts about 416 bytes plus twice its path: its entry in
+    `Artefacts` and its one chunk), or about 240,000 chunks of 256 KiB (60 GiB). A cancel, the orphan kill, the cap and
     a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
     kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
     origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
