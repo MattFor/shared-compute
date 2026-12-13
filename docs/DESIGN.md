@@ -1097,10 +1097,11 @@ restart only when they differ.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
+need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
 32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
@@ -1488,6 +1489,7 @@ max_pending = 32                # unauthenticated connections at once
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
+invite_mdns = true              # advertise an open invite on the LAN (invite --no-mdns: not this one)
 
 [[group]]
 name = "hack"
@@ -1838,7 +1840,7 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,no
                    rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER

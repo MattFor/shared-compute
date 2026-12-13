@@ -228,6 +228,9 @@ pub enum ApiRequest {
 		/// How many machines may join with it (1 to 32).
 		#[serde(default = "one")]
 		uses: u32,
+		/// Do not advertise this invite on the local network.
+		#[serde(default)]
+		no_mdns: bool,
 	},
 	/// Every group with its rights, limits and members (config peers and the nodes they introduced).
 	Groups,

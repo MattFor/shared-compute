@@ -58,6 +58,9 @@ enum Cmd {
 		/// addresses, 10.x, 172.16-31.x, 192.168.x and fc00::/7), and keep it in `[listen]`.
 		#[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
 		listen: Option<String>,
+		/// Do not advertise the invite on the local network: joiners then need `join --at HOST:PORT`.
+		#[arg(long)]
+		no_mdns: bool,
 	},
 	/// Join a group with a code from `invite` (sets this machine up first when it has no config).
 	Join {
@@ -598,7 +601,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			ttl,
 			uses,
 			listen,
-		} => return team::invite(&paths, group, ttl, uses, listen).await,
+			no_mdns,
+		} => return team::invite(&paths, group, ttl, uses, listen, no_mdns).await,
 		Cmd::Join { code, at, name, group } => {
 			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
 			let cfg = Config::load(&paths)?;
@@ -1285,6 +1289,7 @@ mod tests {
 				ttl,
 				uses,
 				listen,
+				..
 			} => (group, ttl, uses, listen),
 			_ => panic!(),
 		};
@@ -1299,6 +1304,8 @@ mod tests {
 				.as_deref(),
 			Some("127.0.0.1:0")
 		);
+		let no_mdns = |args: &[&str]| matches!(parse(args).cmd, Cmd::Invite { no_mdns: true, .. });
+		assert!(no_mdns(&["invite", "--no-mdns"]) && !no_mdns(&["invite"]));
 		for bad in ["0", "33", "x"] {
 			assert!(
 				Cli::try_parse_from(["shared-compute", "invite", "--uses", bad]).is_err(),
