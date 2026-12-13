@@ -711,7 +711,7 @@ impl Notes {
 
 		// Apply removals first, so a removal always beats its note even in the same body.
 		let mut seen_gone: HashSet<MsgId> = HashSet::new();
-		let mut fresh_gone: Vec<(NoteGone, Option<ProofId>)> = Vec::new();
+		let mut fresh_gone: Vec<(NoteGone, Option<[u8; 32]>)> = Vec::new();
 		for (g, dig) in gone.iter().zip(gone_digests) {
 			if g.ts_ms > now.saturating_add(MAX_SKEW_MS) {
 				t.skip("dated more than 5 minutes ahead");
@@ -767,22 +767,22 @@ impl Notes {
 					// Kept from when this node learned it, so a removal dated long ago still holds its full time.
 					self.store.note_put(removal(&norm, now))?;
 					t.removed += 1;
-					fresh_gone.push((norm, pid));
+					fresh_gone.push((norm, dig));
 				}
 				Some((Some(learned), seq, false)) if pid.is_some() => {
 					let mut rec = removal(&norm, learned);
 					rec.seq = seq;
 					self.store.note_replace(rec)?;
 					t.upgraded += 1;
-					fresh_gone.push((norm, pid));
+					fresh_gone.push((norm, dig));
 				}
 				Some((Some(_), _, _)) => {}
 			}
 		}
 
 		// Apply live notes.
-		let mut new_notes: HashMap<MsgId, (Note, Option<ProofId>)> = HashMap::new();
-		let mut upgraded_notes: Vec<(Note, ProofId)> = Vec::new();
+		let mut new_notes: HashMap<MsgId, (Note, [u8; 32])> = HashMap::new();
+		let mut upgraded_notes: Vec<(Note, [u8; 32])> = Vec::new();
 		let mut seen_notes: HashSet<MsgId> = HashSet::new();
 		for (raw, d) in notes.iter().zip(note_digests) {
 			let mut n = raw.clone();
@@ -832,17 +832,17 @@ impl Notes {
 						gone_ms: None,
 						seq: 0,
 					})?;
-					new_notes.insert(n.id, (n, pid));
+					new_notes.insert(n.id, (n, d));
 				}
 				Some((false, seq, false)) => {
-					if let Some(pid) = pid {
+					if pid.is_some() {
 						self.store.note_replace(NoteRecord {
 							note: n.clone(),
 							gone_ms: None,
 							seq,
 						})?;
 						t.upgraded += 1;
-						upgraded_notes.push((n, pid));
+						upgraded_notes.push((n, d));
 					}
 				}
 				Some(_) => {}
@@ -865,14 +865,15 @@ impl Notes {
 		for p in verified_new.values() {
 			self.store.note_proof_put(p.clone())?;
 		}
-		let dropped_proofs = self.gc_proofs()?;
+		let (dropped_proofs, choice) = self.gc_proofs()?;
 		let kept_new_pids: HashSet<ProofId> = verified_new
 			.keys()
 			.filter(|pid| self.store.note_has_proof(pid))
 			.copied()
 			.collect();
 
-		// Build the fresh body to pass on to other peers.
+		// Pass on what is new here and still held, each item with the proof this node kept for it: the proof it
+		// came with may have given way to a larger one.
 		let mut fresh_pids: HashSet<ProofId> = HashSet::new();
 		let mut ordered_pids: Vec<ProofId> = Vec::new();
 		let mut want_pid = |pid: ProofId| {
@@ -880,30 +881,36 @@ impl Notes {
 				ordered_pids.push(pid);
 			}
 		};
+		let kept_proof = |writer: &str, d: [u8; 32]| choice.get(&(writer.to_string(), d)).copied();
+		let held = |id: &MsgId, gone: bool| {
+			self.store
+				.notes_read(|m| m.get(id).is_some_and(|r| r.gone_ms.is_some() == gone))
+		};
 		let had_item_upgrades = !upgraded_notes.is_empty() || !fresh_gone.is_empty();
-		for (g, pid) in fresh_gone {
-			if self
-				.store
-				.notes_read(|m| m.get(&g.id).is_some_and(|r| r.gone_ms.is_some()))
-			{
-				t.fresh.gone.push(g);
-				if let Some(pid) = pid {
+		for (g, d) in fresh_gone {
+			if held(&g.id, true) {
+				if let Some(pid) = d.and_then(|d| kept_proof(&g.node, d)) {
 					want_pid(pid);
 				}
+				t.fresh.gone.push(g);
 			}
 		}
 		t.kept = new_notes.len();
-		for raw in &body.notes {
-			if let Some((n, pid)) = new_notes.remove(&raw.id) {
-				t.fresh.notes.push(n);
-				if let Some(pid) = pid {
+		for raw in notes {
+			if let Some((n, d)) = new_notes.remove(&raw.id) {
+				if let Some(pid) = kept_proof(&n.node, d) {
 					want_pid(pid);
 				}
+				t.fresh.notes.push(n);
 			}
 		}
-		for (n, pid) in upgraded_notes {
-			t.fresh.notes.push(n);
-			want_pid(pid);
+		for (n, d) in upgraded_notes {
+			if held(&n.id, false) {
+				if let Some(pid) = kept_proof(&n.node, d) {
+					want_pid(pid);
+				}
+				t.fresh.notes.push(n);
+			}
 		}
 		// Coalescing-only proofs that replaced older proofs (or upgraded unsigned held items) pass on once too.
 		for pid in &kept_new_pids {
@@ -1187,21 +1194,23 @@ impl Notes {
 		Ok(out)
 	}
 
-	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids.
-	fn gc_proofs(&self) -> Result<Vec<ProofId>> {
+	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids and the proof kept for
+	/// each held record that has one.
+	fn gc_proofs(&self) -> Result<(Vec<ProofId>, ProofChoice)> {
 		self.pass();
-		let unused: Vec<ProofId> = self.store.notes_and_proofs_read(|m, proofs, ds| {
-			let (_, active) = best_proofs(m, proofs, ds);
-			proofs
+		let (unused, choice) = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let (choice, active) = best_proofs(m, proofs, ds);
+			let unused: Vec<ProofId> = proofs
 				.keys()
 				.filter(|pid| !active.contains_key(*pid))
 				.copied()
-				.collect()
+				.collect();
+			(unused, choice)
 		});
 		if !unused.is_empty() {
 			self.store.note_proofs_forget(&unused)?;
 		}
-		Ok(unused)
+		Ok((unused, choice))
 	}
 
 	/// Apply the caps: live notes past `per_project` in their project or past `total` go, oldest by `(ts_ms, id)`

@@ -1200,6 +1200,60 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 	);
 }
 
+/// A note passed on after its own proof gave way to a larger one held here goes with the proof this node kept, and
+/// an upgraded note that a full table evicted is not passed on.
+#[test]
+fn a_note_passed_on_goes_with_the_proof_kept_here_and_an_evicted_one_not_at_all() {
+	let (_d, _id_a, _s, a) = make_node("a");
+	let id_w = Identity::generate("w");
+	let auth = auth_map(&[(&id_w, true)]);
+	let cfg = NotesConfig::default();
+	let ns: Vec<Note> = (1..=8).map(|i| note(i, "w", "p", u64::from(i))).collect();
+	let digests: Vec<[u8; 32]> = ns.iter().map(note_digest).collect();
+	let merged = NoteProof::sign(&id_w, &digests).unwrap();
+	// `a` missed note 2 in transit but holds note 8 under the writer's merged proof.
+	let body = NotesBody {
+		notes: vec![ns[7].clone()],
+		proofs: vec![merged.clone()],
+		..Default::default()
+	};
+	a.take(&cfg, "b", &body, &auth, || true, || true).unwrap();
+	// Note 2 comes later with its own proof: `a` keeps the merged proof and passes note 2 on with it.
+	let body = NotesBody {
+		notes: vec![ns[1].clone()],
+		proofs: vec![NoteProof::sign(&id_w, &[digests[1]]).unwrap()],
+		..Default::default()
+	};
+	let t = a.take(&cfg, "b", &body, &auth, || true, || true).unwrap();
+	assert_eq!((t.kept, ids(&t.fresh.notes)), (1, vec![2]));
+	assert_eq!(
+		t.fresh.proofs.iter().map(NoteProof::id).collect::<Vec<_>>(),
+		[merged.id()],
+		"passed on with the proof `a` holds for it"
+	);
+
+	// An older note held unsigned, upgraded and evicted by the same body, is not passed on.
+	let (_d, _id_c, _s, c) = make_node("c");
+	let id_o = Identity::generate("o");
+	let small = NotesConfig {
+		total: 2,
+		..Default::default()
+	};
+	let old = note(1, "o", "p", 10);
+	let body = NotesBody {
+		notes: vec![old.clone()],
+		..Default::default()
+	};
+	c.take(&small, "o", &body, auth_map(&[(&id_o, false)]), || true, || true)
+		.unwrap();
+	let body = sign_notes(&id_o, vec![old, note(2, "o", "p", 20), note(3, "o", "p", 30)]);
+	let t = c
+		.take(&small, "o", &body, auth_map(&[(&id_o, true)]), || true, || true)
+		.unwrap();
+	assert_eq!(ids(&c.list(None, true, &[], none)), [3, 2]);
+	assert_eq!(ids(&t.fresh.notes), [2, 3], "the evicted note 1 is not passed on");
+}
+
 /// A peer that floods bodies makes `take` do only what its allowances pay for: a body that paid nothing costs no
 /// pass over the store, one that paid costs at most three, and each body asks at most once past an allowance.
 #[test]
