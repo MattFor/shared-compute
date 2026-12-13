@@ -947,16 +947,21 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   first, from one of two allowances per peer:
   - each note and removal spends one of `notes.per_peer_hour` before it is hashed; the first refusal ends the rest
     of the body, which is counted at once;
-  - each proof spends one of 128 a minute (`PROOFS_PER_MINUTE`) before any store read when it is malformed, not
-    held here, a second copy, or held but covers no note or removal of the body; that unit also pays for its
-    composite signature check. A held proof that covers an item of the body is free. A proof that names a writer
-    this node does not take notes from is refused at once and free, since a peer in a partial mesh passes such
-    proofs on in good faith. At most 64 proofs of a body are looked at (`PROOFS_PER_BODY`).
+  - each proof spends one of 128 a minute (`PROOFS_PER_MINUTE`) when it is malformed, not held here, a second
+    copy, or held but covers no note or removal of the body; that unit also pays for its composite signature check.
+    Before the unit is asked, a proof costs a check of its writer's name, a scan of its digest list, its hash and
+    one lookup of whether it is held: the passes over the store come only after. A held proof that covers an item
+    of the body is free. A proof that names a writer this node does not take notes from is free and refused after
+    the name check and a lookup in the peer table, since a peer in a partial mesh passes such proofs on in good
+    faith. At most 64 proofs of a body are looked at (`PROOFS_PER_BODY`).
 
-  A body that spent nothing costs no pass over the store. One that spent costs one pass, and three when it writes
-  a note, a removal or a proof. So in an hour a peer can make this node do at most 3 × (`per_peer_hour` + 60 × 128)
-  passes. The defaults let a whole store through in one catch-up. The proofs a node keeps are chosen in one pass,
-  so a writer that signs each note on its own costs linear time.
+  A paid proof is checked only when it covers a note or removal of the body, or a held one without a proof, or
+  merges two or more held proofs and covers more held records than each of them. Of the checked proofs, only those
+  the choice of proofs keeps are written. A body that spent nothing costs no pass over the store. One that spent
+  costs one pass, and three when it writes a note or a removal or checks a proof. So in an hour a peer can make
+  this node do at most 3 × (`per_peer_hour` + 60 × 128) passes. The defaults let a whole store through in one
+  catch-up. The proofs a node keeps are chosen in one pass, so a writer that signs each note on its own costs
+  linear time.
 - **Sessions**: a hook whose event shows text sets `Register.notes` and gets `Registered { hint, notes }`. The
   first such call for a session (its start, or its first event after the daemon started) gets the project's newest
   notes; later calls get the project's notes that arrived since the session's last call. Both are newest first, at

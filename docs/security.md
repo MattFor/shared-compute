@@ -664,11 +664,13 @@ bound it:
   that `NodeInfo` arrives. Past a cap the oldest note goes, by its claimed time and id, the same on every node.
 - What one peer can make a node do is paid for before it is done. Each note and removal spends one of
   `notes.per_peer_hour` before it is hashed, and the first refusal ends the body. Each proof spends one of 128 a
-  minute before any store read when it is malformed, not held, a second copy, or held but of no use to the body;
-  that unit also pays its signature check. A held proof that covers an item of the body is free, and so is a proof
-  of a writer this node does not take notes from, refused at once. At most 64 proofs of a body are looked at. A body
-  that spent nothing costs no pass over the store, one that spent costs one, and three when it writes. This bounds
-  a peer to 3 × (`per_peer_hour` + 60 × 128) passes an hour, on the daemon's one delivery loop.
+  minute when it is malformed, not held, a second copy, or held but of no use to the body; that unit also pays its
+  signature check. Unpaid, a proof costs at most a name check, a scan of its digests, one hash and one lookup of
+  whether it is held. A held proof that covers an item of the body is free, and so is a proof of a writer this
+  node does not take notes from, refused after a lookup in the peer table. At most 64 proofs of a body are looked
+  at. A body that spent nothing costs no pass over the store, one that spent costs one, and three when it writes or
+  verifies. This bounds a peer to 3 × (`per_peer_hour` + 60 × 128) passes an hour, on the daemon's one delivery
+  loop. Only a proof the choice of proofs keeps is written, so a proof sent again and again does not grow the store.
 - Every note and removal carries a writer proof (`NoteProof`, up to 512 sorted SHA3-256 digests under one composite
   identity signature). A node checks the proof against the writer's key in its own config peer table (this node, or
   an own config peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item. Writers

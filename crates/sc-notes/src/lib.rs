@@ -570,7 +570,7 @@ impl Notes {
 		let mut over_proof_limit = body.proofs.len() > PROOFS_PER_BODY;
 		let mut known: Vec<(&NoteProof, PublicKey)> = Vec::new();
 		for p in body.proofs.iter().take(PROOFS_PER_BODY) {
-			let bad = if !valid_name(&p.node) || !p.structure_valid() {
+			let bad = if !valid_name(&p.node) {
 				"malformed note proof"
 			} else {
 				match writer_auth(&p.node) {
@@ -578,6 +578,7 @@ impl Notes {
 						t.skip(why);
 						continue;
 					}
+					WriterAuth::Known { .. } if !p.structure_valid() => "malformed note proof",
 					WriterAuth::Known { key, .. } if !key.is_legacy() => {
 						known.push((p, key));
 						continue;
