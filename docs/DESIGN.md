@@ -732,8 +732,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
     the end. So a new daemon always gets the exit and the whole of the results again.
   - **The end**: the executor keeps a job that ended, with its slot, workspace lock and scratch folder, until `Got`
-    covers its last frame, for at most `jobs.orphan_grace_s` (`jobs` there lists it `held`). A job cancelled,
-    rejected, failed or killed as an orphan is not kept.
+    covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
+    `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
+    cancelled, rejected, failed or killed as an orphan is not kept.
   - **Taking up**: at start, before the mesh, a daemon reads the records, lists each job `resuming` and sends
     `Resume { after }` (in custody) with the `.got` value. The executor checks the origin of the signed envelope
     against the job's and the origin's `jobs` right, then sends every frame after `after` again, in order and with

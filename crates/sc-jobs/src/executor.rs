@@ -976,20 +976,27 @@ async fn job_task(
 		group: group.as_ref(),
 	};
 	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
+	let ended = tokio::time::Instant::now();
 	watcher.abort();
 	match res {
 		Ok(hold) => {
 			// A job its origin cannot take up again lets go before its answer, as it always did.
-			let mut hold = Some(hold);
-			if log.is_none() {
-				hold.take();
+			let mut hold = log.is_some().then_some(hold);
+			// The grace counts from the job's end: past it the hold goes, even while `Done` waits to go out.
+			let until = ended + grace;
+			{
+				let done = sink.send(JobMsg::Done);
+				tokio::pin!(done);
+				if tokio::time::timeout_at(until, &mut done).await.is_err() {
+					hold = None;
+					done.await;
+				}
 			}
-			sink.send(JobMsg::Done).await;
-			if let Some(log) = &log {
+			if let (Some(log), Some(_)) = (&log, &hold) {
 				log.end();
 				s.set_state(job, "held");
 				let mut k = kill.subscribe();
-				let _ = tokio::time::timeout(grace, run::or_kill(&mut k, log.released())).await;
+				let _ = tokio::time::timeout_at(until, run::or_kill(&mut k, log.released())).await;
 			}
 			drop(hold);
 		}
