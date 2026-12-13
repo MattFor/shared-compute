@@ -1,6 +1,7 @@
 # Shared Compute
 
 [![CI](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml/badge.svg)](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/shared-compute.svg)](https://crates.io/crates/shared-compute)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best suited environment.
