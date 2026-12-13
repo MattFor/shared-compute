@@ -740,9 +740,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon { restart: true, .. } => {
-			stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await?;
-			// Returns at once when a client already started a new one.
-			sc_daemon::run(paths, true).await?
+			// A client may have started the new daemon already: then a second would only rotate its log and exit.
+			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {
+				sc_daemon::run(paths, true).await?
+			}
 		}
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
