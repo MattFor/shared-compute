@@ -597,13 +597,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
   names it.
 
-  Every job, sandboxed or not, with or without `queue_s`, takes its locks in a fixed order. Load mode: (1) its
-  group's `max_jobs` slot, (2) every exclusive lock it needs (all matching `exclusive = true` capabilities, its
-  runner and any matching `gpu/...` capability) in one sorted pass, (3) room, (4) its workspace lock. Slots mode:
-  (1) its group's `max_jobs` slot, (2) a slot, (3) every matching `exclusive = true` capability in one sorted pass,
-  (4) its workspace lock. No job waits for a group slot or a slot while it holds another lock, a job that holds
-  room waits only for a workspace lock, and the holder of a workspace lock waits for nothing. So no wait can form
-  a cycle, also not between a job admitted before a `jobs.admit` reload and one after it.
+  Every job, sandboxed or not, with or without `queue_s`, takes its locks in one rank order: (1) its group's
+  `max_jobs` slot, (2) a slot (slots mode only), (3) every exclusive lock it needs in one sorted pass (all matching
+  `exclusive = true` capabilities, and in load mode its runner and any matching `gpu/...` capability), (4) room
+  (load mode only), (5) its workspace lock. No job waits for a lock of a lower rank than one it holds. So no wait
+  can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it.
 
   Only an unsandboxed job that runs on a **device of its own** here (the runner it goes through, `best_runner`,
   else a `gpu/...` capability it needs) skips the CPU room and the plain queue (`own`) and is charged no CPUs; the

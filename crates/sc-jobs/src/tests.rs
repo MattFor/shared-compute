@@ -1294,6 +1294,45 @@ async fn a_job_waiting_for_an_exclusive_capability_holds_a_slot() {
 	}
 }
 
+/// Slots mode: one time limit covers a job's wait for an `exclusive` capability and its run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_limit_covers_the_wait_for_an_exclusive_capability() {
+	let mut beta = cfg("beta", 2);
+	beta.capabilities.push(CapabilityConfig {
+		id: "dev/thing".into(),
+		exclusive: true,
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let req = |i: u32, cmd: &str| {
+		let root = n.home.path().join(format!("p{i}"));
+		fs::create_dir_all(&root).unwrap();
+		let mut req = n.req(cmd);
+		req.root = root.to_string_lossy().into();
+		req.cwd = req.root.clone();
+		req.needs = vec!["dev/thing".into()];
+		req
+	};
+	let (holder, mut rx) = n.start(req(0, "sleep 4"));
+	eventually("the holder to run", || {
+		n.exec.running().iter().any(|j| j.state == "running")
+	})
+	.await;
+	let mut waiter = req(1, "sleep 30");
+	waiter.timeout_s = Some(5);
+	let began = Instant::now();
+	let (r, _) = n.run(waiter).await;
+	let (took, err) = (began.elapsed(), format!("{:#}", r.unwrap_err()));
+	assert!(err.contains("timed out after 5 s"), "{err}");
+	assert!(
+		took < Duration::from_secs(8),
+		"the limit began again after the wait: {took:?}"
+	);
+	while rx.recv().await.is_some() {}
+	holder.await.unwrap().unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_whole_process_group() {

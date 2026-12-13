@@ -250,10 +250,10 @@ and the introduction limits below.
 
 In load mode an unsandboxed job that names a runner or a GPU of this node skips the CPU room: a trusted peer allowed
 `jobs` can use that to start a job on that device while CPUs are full. A sandboxed job gets no device bypass and
-passes the usual CPU, memory, queue and in-use checks. A load-mode job (sandboxed or not) takes its group slot, then
-all needed `exclusive`, runner and GPU locks in one sorted pass, then room, then its workspace lock; a slots-mode job
-takes its group slot, a slot, its `exclusive` locks, then its workspace lock, and these orders cannot deadlock each
-other. In load mode a busy lock refuses a non-queued job at once, and a
+passes the usual CPU, memory, queue and in-use checks. Every job (sandboxed or not) takes its locks in one rank
+order, so jobs cannot deadlock each other: its group slot, a slot (slots mode), all needed `exclusive` locks in one
+sorted pass (in load mode also its runner and GPU locks), room (load mode), then its workspace lock. In load mode a
+busy lock refuses a non-queued job at once, and a
 queued job holds neither `jobs.max_jobs` nor young memory (and sends no `Accepted`) while waiting; `jobs.max_jobs`,
 `jobs.max_load`, the
 memory floor, CPU pinning and a group's `max_jobs` still apply. A node that must not take unsandboxed device jobs

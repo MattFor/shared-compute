@@ -1206,14 +1206,15 @@ async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMut
 
 /// Acquire a job's group slot, the exclusive locks in `need.locks` and its node slot.
 ///
-/// Lock order of a job, sandboxed or not, with or without `queue_s`:
-///   - load mode: `GroupSlot`, `exclusive[id]` (every matching `exclusive = true` capability, the runner and the
-///     GPU, in one sorted pass), `RoomSlot`, then `ws_lock` in `run_job`;
-///   - slots mode: `GroupSlot`, the `slots` permit, then in `run_job` `exclusive[id]` (every matching
-///     `exclusive = true` capability, sorted; `need.locks` is empty here) and `ws_lock`.
+/// Every job, sandboxed or not, with or without `queue_s`, takes its locks in one rank order and never waits for a
+/// lock of a lower rank than one it holds, so no wait can form a cycle, also across a `jobs.admit` reload:
+///   1. `GroupSlot` (group `max_jobs`)
+///   2. the `slots` permit (slots mode only)
+///   3. `exclusive[id]`, sorted: every matching `exclusive = true` capability, and in load mode the runner and the
+///      GPU. Load mode takes them here (`need.locks`); slots mode in `run_job`, once it holds its permit.
+///   4. `RoomSlot` (load mode only)
+///   5. `ws_lock` (workspace folder, in `run_job`)
 ///
-/// No cycle, also across a `jobs.admit` reload: no job waits for a group slot or a `slots` permit while it holds
-/// another lock, a job that holds room waits only for a workspace lock, and a workspace's holder waits for nothing.
 /// In load mode a job waiting on an exclusive lock holds no `RoomSlot` (neither `max_jobs` nor memory) and its
 /// run-time timer has not started; without `queue_s` a busy lock refuses at once. In slots mode such a job holds its
 /// slot and its time limit runs, so a full node refuses the next job; other runners and GPUs take jobs side by side.
