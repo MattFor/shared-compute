@@ -749,7 +749,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     brought back.
   - **Clients**: a client takes the job up with `Attach { job }` within `jobs.orphan_grace_s` of the start; else the
     daemon cancels the job, as when a client goes. `Attach` answers a `Note` at once, so a quiet job's client knows
-    the daemon is back. `run` and the MCP server do it by themselves: when the daemon goes during a job and leaves
+    the daemon is back. One client takes a job up: a second `Attach` gets an `Error` at once and changes nothing. `run` and the MCP server do it by themselves: when the daemon goes during a job and leaves
     its record (a restart or a crash; a stop deletes it), they connect again (starting a daemon where they may) for
     up to `jobs.orphan_grace_s`, then fail with `the daemon did not come back within N s`. The wait is one per
     outage: it ends at the first answer to `Attach`. An `Error` answer is final. Without a record a client fails at

@@ -820,25 +820,23 @@ struct Seen {
 /// `Attach`: the events of a job this daemon took up from the daemon before, as `Run` streams them.
 async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	let id = job.to_string();
-	let Some(s) = node
+	let (tx, rx) = mpsc::channel(256);
+	// Claimed before anything else: a second client gets an error and changes nothing.
+	let run = match node.origin.attach(job, tx) {
+		Ok(run) => run,
+		Err(e) => return send(w, &error(format!("{e:#}"))).await,
+	};
+	let s = node
 		.origin
 		.running()
 		.into_iter()
-		.find(|s| s.job == id && s.state == "resuming")
-	else {
-		let message = format!(
-			"no job {} waits for a client here: it ended, or the daemon before this one could not hand it over",
-			job.short()
-		);
-		return send(w, &error(message)).await;
-	};
+		.find(|s| s.job == id)
+		.unwrap_or_default();
 	// At once: a client counts the daemon back on its first answer, and a quiet job may send nothing for long.
 	let message = format!("job {} on {} taken up again", job.short(), s.executor);
 	send(w, &ApiResponse::Note { message }).await?;
 	node.origin.shown(job, 0);
-	let (tx, rx) = mpsc::channel(256);
-	let n = node.clone();
-	let run = tokio::spawn(async move { n.origin.attach(job, tx).await });
+	let run = tokio::spawn(run);
 	let seen = Seen {
 		job: Some(job),
 		placed: s.executor,

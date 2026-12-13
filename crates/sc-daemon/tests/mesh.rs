@@ -2310,11 +2310,29 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 		jobs.iter().any(|j| j.job == job.to_string() && j.state == "resuming"),
 		"{jobs:?}"
 	);
-	let events = b.stream(ApiRequest::Attach { job }).await;
+	let mut first = Client::connect(&b.paths, false, Duration::ZERO).await.unwrap();
+	first.start(&ApiRequest::Attach { job }).await.unwrap();
+	let mut events = Vec::new();
+	while let Some(r) = tokio::time::timeout(WAIT, first.next()).await.unwrap().unwrap() {
+		let note = matches!(r, ApiResponse::Note { .. });
+		events.push(r);
+		if note {
+			break;
+		}
+	}
 	assert!(
 		matches!(events.first(), Some(ApiResponse::Note { message }) if message.contains("taken up again")),
 		"a client hears at once that the job is back: {events:?}"
 	);
+	// A second client gets an error at once and changes nothing: the first still gets the whole job.
+	let second = b.stream(ApiRequest::Attach { job }).await;
+	assert!(
+		matches!(second.as_slice(), [ApiResponse::Error { message }] if message.contains("has a client already")),
+		"{second:?}"
+	);
+	while let Some(r) = tokio::time::timeout(WAIT, first.next()).await.unwrap().unwrap() {
+		events.push(r);
+	}
 	assert_eq!(
 		ran(&events),
 		("two\n".into(), Some(4)),

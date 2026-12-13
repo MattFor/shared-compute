@@ -543,7 +543,7 @@ impl Restarts {
 		);
 		o.shown(job, 0);
 		let (tx, rx) = mpsc::channel(4);
-		(tokio::spawn(async move { o.attach(job, tx).await }), rx)
+		(tokio::spawn(o.attach(job, tx).unwrap()), rx)
 	}
 
 	fn records(&self) -> usize {
@@ -767,7 +767,7 @@ async fn a_job_taken_up_without_a_client_is_cancelled_after_the_grace() {
 	eventually("the job to be given up", || second.running().is_empty()).await;
 	assert_eq!(net.records(), 0);
 	eventually("beta to cancel it", || net.exec.running().is_empty()).await;
-	assert!(second.attach(job, mpsc::channel(1).0).await.is_err());
+	assert!(second.attach(job, mpsc::channel(1).0).is_err());
 }
 
 /// An executor one version older says no `job_resume`: no record, no `Got`, no `Resume`; the job runs as before.

@@ -328,18 +328,45 @@ impl Origin {
 		}
 	}
 
-	/// Stream a job [`Origin::take_up`] took up into `events`, from its executor's frames after what the daemon
-	/// before acknowledged, to its end, as [`Origin::run`] would have.
-	pub async fn attach(&self, job: JobId, events: mpsc::Sender<JobEvent>) -> Result<()> {
-		let (w, shown) = {
+	/// Claim a job [`Origin::take_up`] took up for one client, at once: a second gets an error and changes nothing.
+	/// The future streams it into `events`, from its executor's frames after what the daemon before acknowledged, to
+	/// its end, as [`Origin::run`] would have.
+	pub fn attach(
+		&self,
+		job: JobId,
+		events: mpsc::Sender<JobEvent>,
+	) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
+		let (Waiting { rec, acked, frx }, shown) = {
 			let mut jobs = lock(&self.s.jobs);
-			let e = jobs.get_mut(&job).filter(|e| e.waiting.is_some());
-			let e = e.ok_or_else(|| anyhow!("no job {} waits for a client here", job.short()))?;
-			(e.waiting.take(), e.shown.clone())
+			let Some(e) = jobs.get_mut(&job) else {
+				bail!(
+					"no job {} waits for a client here: it ended, or the daemon before this one could not hand it over",
+					job.short()
+				)
+			};
+			let w = e
+				.waiting
+				.take()
+				.with_context(|| format!("job {} has a client already", job.short()))?;
+			e.summary.state = "running".into();
+			(w, e.shown.clone())
 		};
-		let Some(Waiting { rec, acked, frx }) = w else {
-			bail!("no job {} waits for a client here", job.short())
-		};
+		let s = self.s.clone();
+		Ok(async move { s.follow(job, rec, acked, frx, shown, events).await })
+	}
+}
+
+impl Shared {
+	/// [`Origin::attach`] once claimed.
+	async fn follow(
+		&self,
+		job: JobId,
+		rec: Record,
+		acked: u32,
+		frx: FrameRx,
+		shown: Arc<AtomicU32>,
+		events: mpsc::Sender<JobEvent>,
+	) -> Result<()> {
 		let ctx = Ctx {
 			job,
 			root: PathBuf::from(&rec.root),
@@ -347,10 +374,9 @@ impl Origin {
 			events: &events,
 			caps: Vec::new(),
 		};
-		let mut sink = Sink::remote(self.s.tx.clone(), &rec.executor, job);
-		let acks = Acks::new(&self.s.paths, job, acked, shown, true);
+		let mut sink = Sink::remote(self.tx.clone(), &rec.executor, job);
+		let acks = Acks::new(&self.paths, job, acked, shown, true);
 		let r = match self
-			.s
 			.converse(&ctx, &rec.executor, &rec.spec(), frx, &mut sink, Some(acks))
 			.await
 		{
@@ -358,9 +384,11 @@ impl Origin {
 			Ok(Outcome::Rejected(r)) => Err(anyhow!("{}: {r}", rec.executor)),
 			Err(e) => Err(e),
 		};
-		self.s.finish(job, r, &events).await
+		self.finish(job, r, &events).await
 	}
+}
 
+impl Origin {
 	/// The reader of `job`'s events wrote out its `Output` up to `seq`; 0 says, before the job runs, that it will
 	/// report. A job taken up again sends nothing that was not written out again.
 	pub fn shown(&self, job: JobId, seq: u32) {
