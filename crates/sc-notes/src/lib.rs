@@ -1,11 +1,15 @@
-//! Mesh notes (DESIGN.md, Notes): the project key, the caps and removals of the notes table, the frames, catch-up,
-//! and which sessions see which notes. The daemon decides who may send and sends what this crate returns.
+//! Mesh notes (DESIGN.md, Notes): the project key, the caps and removals of the notes table, writer proofs and
+//! coalescing, catch-up, and which sessions see which notes. The daemon decides who may send and sends what this
+//! crate returns.
 
 use anyhow::{Result, bail};
 use sc_config::{Config, NOTES_CAP_MAX, NotesConfig, Permission};
 use sc_proto::api::NodeStatus;
-use sc_proto::{Digest, MAX_SKEW_MS, MsgId, NOTE_TEXT_MAX, Note, NoteGone, NotesBody, SessionAddr, now_ms};
-use sc_store::{NoteRecord, Store};
+use sc_proto::{
+	Digest, Identity, MAX_SKEW_MS, MsgId, NOTE_TEXT_MAX, Note, NoteGone, NoteProof, NotesBody, PROOF_MAX_DIGESTS,
+	PublicKey, SessionAddr, gone_digest, note_digest, now_ms, strip_for_legacy,
+};
+use sc_store::{NoteRecord, ProofId, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,6 +35,14 @@ pub const DIGEST_EVERY: Duration = Duration::from_secs(60);
 /// Digests a node answers per peer and hour: enough for restarts and reloads, few enough to bound a peer that asks
 /// for the whole store again and again.
 pub const DIGESTS_PER_HOUR: u64 = 10;
+/// Unsealed own proofs that trigger coalescing into proofs of up to [`PROOF_MAX_DIGESTS`] digests.
+pub const COALESCE_AT: usize = 8;
+/// A full-size proof with fewer surviving items than this is treated as sparse and repacked on the next coalesce.
+pub const PROOF_REPACK_MIN: usize = 64;
+/// Most writer proofs inspected and verified in one [`NotesBody`] (and packed into one catch-up answer body).
+pub const PROOFS_PER_BODY: usize = 64;
+/// Most composite signature checks one peer may trigger per minute across live traffic and catch-ups.
+pub const PROOFS_PER_MINUTE: u64 = 128;
 /// Sessions whose last shown note is remembered.
 const MAX_SESSIONS: usize = 1024;
 const DAY_MS: u64 = 24 * 3600 * 1000;
@@ -39,18 +51,38 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn valid_name(s: &str) -> bool {
+	sc_config::is_name(s) && s.len() <= 64
+}
+
+/// What this node knows about a note or removal's claimed writer (from its own peer table and signed `NodeInfo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriterAuth {
+	/// Known own peer (or this node itself), with its pinned identity key and whether it must sign.
+	Known {
+		/// Pinned identity key from this node's config peer table (or this node's own key).
+		key: PublicKey,
+		/// True unless this node holds the writer's own signed `NodeInfo` with `notes_signed = false`.
+		must_sign: bool,
+	},
+	/// Not in this node's own peer table (unknown, group member, introduced-only, or without `notes`).
+	Refused(&'static str),
+}
+
 /// What became of a body from a peer.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Taken {
-	/// Notes kept.
+	/// New notes kept.
 	pub kept: usize,
 	/// Removals applied.
 	pub removed: usize,
-	/// Notes and removals not kept, by reason.
+	/// Existing unsigned notes or removals upgraded to verified signed ones.
+	pub upgraded: usize,
+	/// Notes, removals and proofs not kept, by reason.
 	pub skipped: BTreeMap<&'static str, usize>,
 	/// Older notes that went to make room.
 	pub dropped: usize,
-	/// The notes kept and removals applied, to pass on to this node's other peers.
+	/// Fresh notes, removals and proofs to pass on to this node's other peers.
 	pub fresh: NotesBody,
 }
 
@@ -65,29 +97,52 @@ type Marks = (u64, HashMap<SessionAddr, (u64, u64)>);
 
 /// This node's notes.
 pub struct Notes {
-	me: String,
+	identity: Arc<Identity>,
 	store: Arc<Store>,
-	/// One writer at a time: the caps are applied after each write.
+	/// One writer at a time: caps, proofs and coalescing are applied atomically per write.
 	write: Mutex<()>,
 	marks: Mutex<Marks>,
 	/// When this node last sent each peer a digest.
 	digests: Mutex<HashMap<String, Instant>>,
 }
 
-/// A removal as kept here.
-fn removal(id: MsgId, gone_ms: u64) -> NoteRecord {
+/// A removal as kept here: `note.node` and `note.ts_ms` preserve the remover's signed claim; `gone_ms` is when this
+/// node learned it (for local expiry).
+fn removal(g: &NoteGone, learned_ms: u64) -> NoteRecord {
 	NoteRecord {
 		note: Note {
-			id,
+			id: g.id,
 			project: String::new(),
 			text: String::new(),
-			node: String::new(),
+			node: g.node.clone(),
 			session: None,
-			ts_ms: 0,
+			ts_ms: g.ts_ms,
 			signed: None,
 		},
-		gone_ms: Some(gone_ms),
+		gone_ms: Some(learned_ms),
 		seq: 0,
+	}
+}
+
+/// The wire [`NoteGone`] for a stored removal record (preserving the remover's original clock and name).
+fn gone_of(r: &NoteRecord) -> NoteGone {
+	NoteGone {
+		id: r.note.id,
+		ts_ms: if r.note.ts_ms > 0 || !r.note.node.is_empty() {
+			r.note.ts_ms
+		} else {
+			r.gone_ms.unwrap_or(0)
+		},
+		node: r.note.node.clone(),
+	}
+}
+
+/// The writer name and canonical 32-byte digest of a stored record; `None` for a pre-upgrade unattributed removal.
+fn record_digest(r: &NoteRecord) -> Option<(&str, [u8; 32])> {
+	match r.gone_ms {
+		None => Some((r.note.node.as_str(), note_digest(&r.note))),
+		Some(_) if r.note.node.is_empty() => None,
+		Some(_) => Some((r.note.node.as_str(), gone_digest(&gone_of(r)))),
 	}
 }
 
@@ -100,21 +155,82 @@ fn cap(n: u32) -> usize {
 	n.min(NOTES_CAP_MAX) as usize
 }
 
+/// All `(writer, digest)` pairs covered by `proofs`.
+fn covered_digests(proofs: &HashMap<ProofId, NoteProof>) -> HashSet<(&str, [u8; 32])> {
+	let mut out = HashSet::new();
+	for p in proofs.values() {
+		for d in p.iter_digests() {
+			out.insert((p.node.as_str(), d));
+		}
+	}
+	out
+}
+
+/// Chosen proof per `(writer, digest)`.
+type ProofChoice = HashMap<(String, [u8; 32]), ProofId>;
+
+/// Greedy set-cover picking a minimal set of stored proofs covering every held record that has a proof: returns the
+/// chosen proof per `(writer, digest)` and how many held records chose each kept proof.
+fn best_proofs(
+	notes: &HashMap<MsgId, NoteRecord>,
+	proofs: &HashMap<ProofId, NoteProof>,
+) -> (ProofChoice, HashMap<ProofId, usize>) {
+	let mut by_node: HashMap<&str, HashSet<[u8; 32]>> = HashMap::new();
+	for r in notes.values() {
+		if let Some((node, d)) = record_digest(r) {
+			by_node.entry(node).or_default().insert(d);
+		}
+	}
+	let mut proofs_by_node: HashMap<&str, Vec<(&ProofId, &NoteProof)>> = HashMap::new();
+	for (pid, p) in proofs {
+		if by_node.contains_key(p.node.as_str()) {
+			proofs_by_node.entry(p.node.as_str()).or_default().push((pid, p));
+		}
+	}
+	let mut chosen: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+	let mut counts: HashMap<ProofId, usize> = HashMap::new();
+	for (node, mut uncovered) in by_node {
+		let Some(mut candidates) = proofs_by_node.remove(node) else {
+			continue;
+		};
+		while !uncovered.is_empty() && !candidates.is_empty() {
+			let best = candidates
+				.iter()
+				.enumerate()
+				.filter_map(|(i, (pid, p))| {
+					let hits = p.iter_digests().filter(|d| uncovered.contains(d)).count();
+					(hits > 0).then_some((i, hits, p.digest_count(), **pid))
+				})
+				.max_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)).then(b.3.cmp(&a.3)));
+			let Some((idx, hits, _, pid)) = best else {
+				break;
+			};
+			let (_, p) = candidates.swap_remove(idx);
+			for d in p.iter_digests() {
+				if uncovered.remove(&d) {
+					chosen.insert((node.to_string(), d), pid);
+				}
+			}
+			counts.insert(pid, hits);
+		}
+	}
+	(chosen, counts)
+}
+
 /// Why a note from the wire (or a new one here) cannot be kept, if it cannot.
 pub fn check(n: &Note, now: u64) -> Result<(), &'static str> {
-	let name = |s: &str| sc_config::is_name(s) && s.len() <= 64;
 	if n.text.trim().is_empty() || n.text.len() > NOTE_TEXT_MAX {
 		return Err("its text is empty or over 2048 bytes");
 	}
 	if n.project.len() > PROJECT_MAX || n.project.chars().any(sc_config::text::is_hidden) {
 		return Err("its project key is over 512 bytes or not one plain line");
 	}
-	if !name(&n.node) {
+	if !valid_name(&n.node) {
 		return Err("its node is not a node name");
 	}
 	if n.session
 		.as_ref()
-		.is_some_and(|s| !name(&s.node) || s.agent.chars().count() > 128 || s.id.chars().count() > 128)
+		.is_some_and(|s| !valid_name(&s.node) || s.agent.chars().count() > 128 || s.id.chars().count() > 128)
 	{
 		return Err("its session is not a session address");
 	}
@@ -159,6 +275,41 @@ pub fn notes_from(cfg: &Config) -> Vec<String> {
 		.collect()
 }
 
+/// Whether `peer`'s own signed `NodeInfo` has been received and announces `notes_signed`; `None` until its
+/// `NodeInfo` arrives.
+pub fn peer_signed(nodes: &[NodeStatus], peer: &str) -> Option<bool> {
+	nodes
+		.iter()
+		.find(|n| n.info.name == peer && (n.info.seq > 0 || n.info.ts_ms > 0))
+		.map(|n| n.info.notes_signed)
+}
+
+/// Decide whether this node accepts notes and removals naming `writer`, and whether they must carry a valid
+/// signature from `writer`'s key in this node's config peer table.
+pub fn writer_auth(me: &str, my_key: &PublicKey, cfg: &Config, nodes: &[NodeStatus], writer: &str) -> WriterAuth {
+	if writer == me {
+		return WriterAuth::Known {
+			key: my_key.clone(),
+			must_sign: true,
+		};
+	}
+	let Some(peer) = cfg
+		.peer(writer)
+		.filter(|p| p.group.is_none() && p.may(Permission::Notes))
+	else {
+		return WriterAuth::Refused("writer is not an own notes peer");
+	};
+	// Only accept unsigned items when this node holds the writer's own signed `NodeInfo` showing `notes_signed = false`.
+	let must_sign = match peer_signed(nodes, writer) {
+		Some(false) => false,
+		Some(true) | None => true,
+	};
+	WriterAuth::Known {
+		key: peer.key.clone(),
+		must_sign,
+	}
+}
+
 /// The project key of folder `cwd` on this machine; `None` unless `cwd` is an absolute path.
 pub fn project_of(cwd: &str) -> Option<String> {
 	let p = Path::new(cwd);
@@ -166,11 +317,16 @@ pub fn project_of(cwd: &str) -> Option<String> {
 		.then(|| project_key(p, sc_config::home_dir().ok().as_deref()))
 }
 
+/// Strip every newer wire field when sending to a node that does not announce `notes_signed`.
+pub fn for_legacy(body: &NotesBody) -> NotesBody {
+	strip_for_legacy(body)
+}
+
 impl Notes {
-	/// The notes of node `me`, kept in `store`.
-	pub fn new(me: &str, store: Arc<Store>) -> Self {
+	/// The notes of the node identified by `identity`, kept in `store`.
+	pub fn new(identity: Arc<Identity>, store: Arc<Store>) -> Self {
 		Self {
-			me: me.into(),
+			identity,
 			store,
 			write: Mutex::new(()),
 			marks: Mutex::default(),
@@ -178,14 +334,40 @@ impl Notes {
 		}
 	}
 
-	/// Save a note written here; returns it and the notes that went to make room.
+	/// Sign any pre-existing unsigned notes (or removals) written by this node, once, in batches of up to
+	/// [`PROOF_MAX_DIGESTS`]. Returns how many items were newly signed.
+	pub fn sign_own(&self) -> Result<usize> {
+		let _w = lock(&self.write);
+		let me = &self.identity.name;
+		let mut unsigned: Vec<[u8; 32]> = self.store.notes_and_proofs_read(|m, proofs| {
+			let covered = covered_digests(proofs);
+			m.values()
+				.filter_map(record_digest)
+				.filter(|(node, d)| *node == me.as_str() && !covered.contains(&(*node, *d)))
+				.map(|(_, d)| d)
+				.collect()
+		});
+		unsigned.sort_unstable();
+		unsigned.dedup();
+		if unsigned.is_empty() {
+			return Ok(0);
+		}
+		for chunk in unsigned.chunks(PROOF_MAX_DIGESTS) {
+			let proof = NoteProof::sign(&self.identity, chunk)?;
+			self.store.note_proof_put(proof)?;
+		}
+		let _ = self.gc_proofs()?;
+		Ok(unsigned.len())
+	}
+
+	/// Save a note written here; returns it, any notes that went to make room, and the signed body to send peers.
 	pub fn add(
 		&self,
 		cfg: &NotesConfig,
 		project: String,
 		text: &str,
 		session: Option<SessionAddr>,
-	) -> Result<(Note, Vec<Note>)> {
+	) -> Result<(Note, Vec<Note>, NotesBody)> {
 		if !cfg.enabled {
 			bail!("notes are off on this node: set `enabled = true` under [notes] in the config")
 		}
@@ -193,7 +375,7 @@ impl Notes {
 			id: MsgId::random(),
 			project,
 			text: text.trim().to_string(),
-			node: self.me.clone(),
+			node: self.identity.name.clone(),
 			session,
 			ts_ms: now_ms(),
 			signed: None,
@@ -207,15 +389,24 @@ impl Notes {
 			gone_ms: None,
 			seq: 0,
 		})?;
-		let dropped = self.tidy(cfg, note.ts_ms)?;
+		let dropped = self.tidy_notes(cfg, note.ts_ms)?;
 		if dropped.iter().any(|d| d.id == note.id) {
+			let _ = self.gc_proofs()?;
 			bail!("the notes table is full of newer notes, so this one went at once: raise the caps under [notes]")
 		}
-		Ok((note, dropped))
+		let proofs = self.sign_new_item(note_digest(&note))?;
+		let body = NotesBody {
+			notes: vec![note.clone()],
+			proofs,
+			..Default::default()
+		};
+		let mut api_note = note;
+		api_note.signed = Some(true);
+		Ok((api_note, dropped, body))
 	}
 
-	/// Remove the live note whose id starts with `prefix`; returns the removal to send to the other nodes.
-	pub fn remove(&self, cfg: &NotesConfig, prefix: &str) -> Result<NoteGone> {
+	/// Remove the live note whose id starts with `prefix`; returns the removal and the signed body to send peers.
+	pub fn remove(&self, cfg: &NotesConfig, prefix: &str) -> Result<(NoteGone, NotesBody)> {
 		if !cfg.enabled {
 			bail!("notes are off on this node: set `enabled = true` under [notes] in the config")
 		}
@@ -236,20 +427,28 @@ impl Notes {
 			_ => bail!("{prefix} starts {} note ids: give more of it", ids.len()),
 		};
 		let now = now_ms();
-		self.store.note_put(removal(id, now))?;
-		self.tidy(cfg, now)?;
-		Ok(NoteGone {
+		let gone = NoteGone {
 			id,
 			ts_ms: now,
-			node: self.me.clone(),
-		})
+			node: self.identity.name.clone(),
+		};
+		self.store.note_put(removal(&gone, now))?;
+		self.tidy_notes(cfg, now)?;
+		let proofs = self.sign_new_item(gone_digest(&gone))?;
+		let body = NotesBody {
+			gone: vec![gone.clone()],
+			proofs,
+			..Default::default()
+		};
+		Ok((gone, body))
 	}
 
 	/// Live notes, newest first: every one with `all`, else the whole mesh's and `project`'s; only those holding
-	/// every term (case ignored).
+	/// every term (case ignored). Each returned note has [`Note::signed`] set from its verified writer proof.
 	pub fn list(&self, project: Option<&str>, all: bool, terms: &[String]) -> Vec<Note> {
 		let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
-		let mut v: Vec<Note> = self.store.notes_read(|m| {
+		let mut v: Vec<Note> = self.store.notes_and_proofs_read(|m, proofs| {
+			let covered = covered_digests(proofs);
 			m.values()
 				.filter(|r| r.gone_ms.is_none())
 				.map(|r| &r.note)
@@ -258,7 +457,11 @@ impl Notes {
 					let hay = format!("{}\n{}", n.text, n.project).to_lowercase();
 					terms.iter().all(|t| hay.contains(t.as_str()))
 				})
-				.cloned()
+				.map(|n| {
+					let mut out = n.clone();
+					out.signed = Some(covered.contains(&(n.node.as_str(), note_digest(n))));
+					out
+				})
 				.collect()
 		});
 		v.sort_by(newest_first);
@@ -271,13 +474,18 @@ impl Notes {
 	pub fn for_session(&self, session: &SessionAddr, project: &str) -> Vec<Note> {
 		let mut marks = lock(&self.marks);
 		let since = marks.1.get(session).map(|(seq, _)| *seq);
-		let (mut fresh, top) = self.store.notes_read(|m| {
+		let (mut fresh, top) = self.store.notes_and_proofs_read(|m, proofs| {
+			let covered = covered_digests(proofs);
 			let top = m.values().map(|r| r.seq).max().unwrap_or(0);
 			let fresh: Vec<Note> = m
 				.values()
 				.filter(|r| r.gone_ms.is_none() && since.is_none_or(|s| r.seq > s))
 				.filter(|r| r.note.project == project && r.note.session.as_ref() != Some(session))
-				.map(|r| r.note.clone())
+				.map(|r| {
+					let mut out = r.note.clone();
+					out.signed = Some(covered.contains(&(r.note.node.as_str(), note_digest(&r.note))));
+					out
+				})
 				.collect();
 			(fresh, top)
 		});
@@ -305,62 +513,386 @@ impl Notes {
 		shown
 	}
 
-	/// Take a body from peer `from`, already allowed to send notes: its removals, then its notes. `quota` is asked
-	/// once for each removal and note and says whether the peer's hourly allowance has room for it.
-	pub fn take(&self, cfg: &NotesConfig, body: &NotesBody, mut quota: impl FnMut() -> bool) -> Result<Taken> {
+	/// Take a body from peer `from`, already allowed to send notes: verify writer proofs (at most [`PROOFS_PER_BODY`]
+	/// and bounded by `sig_quota`), then apply removals and notes (bounded by `quota`), then tidy and drop unused
+	/// proofs.
+	pub fn take(
+		&self,
+		cfg: &NotesConfig,
+		from: &str,
+		body: &NotesBody,
+		writer_auth: impl Fn(&str) -> WriterAuth,
+		mut quota: impl FnMut() -> bool,
+		mut sig_quota: impl FnMut() -> bool,
+	) -> Result<Taken> {
 		let now = now_ms();
 		let mut t = Taken::default();
 		let _w = lock(&self.write);
+
+		// Snapshot existing store coverage for relevance checks and proof lookups.
+		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs| {
+			let (choice, _) = best_proofs(m, proofs);
+			let mut unsigned: HashSet<(String, [u8; 32])> = HashSet::new();
+			for r in m.values() {
+				if let Some((node, d)) = record_digest(r)
+					&& !choice.contains_key(&(node.to_string(), d))
+				{
+					unsigned.insert((node.to_string(), d));
+				}
+			}
+			let mut by_dig: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+			for (pid, p) in proofs {
+				for d in p.iter_digests() {
+					by_dig.entry((p.node.clone(), d)).or_insert(*pid);
+				}
+			}
+			(choice, unsigned, by_dig)
+		});
+
+		// Candidate (writer, digest) pairs in `body` that could possibly need a proof.
+		let mut body_candidates: HashSet<(String, [u8; 32])> = HashSet::new();
+		for g in &body.gone {
+			if !g.node.is_empty() && valid_name(&g.node) && g.ts_ms <= now.saturating_add(MAX_SKEW_MS) {
+				body_candidates.insert((g.node.clone(), gone_digest(g)));
+			}
+		}
+		for n in &body.notes {
+			if check(n, now).is_ok() {
+				body_candidates.insert((n.node.clone(), note_digest(n)));
+			}
+		}
+
+		// Verify relevant proofs in `body.proofs`, capped per body and per minute.
+		let mut over_proof_limit = body.proofs.len() > PROOFS_PER_BODY;
+		let mut verified_new: HashMap<ProofId, NoteProof> = HashMap::new();
+		let mut verified_digests: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+		let mut failed_digests: HashSet<(String, [u8; 32])> = HashSet::new();
+		for p in body.proofs.iter().take(PROOFS_PER_BODY) {
+			if !valid_name(&p.node) || !p.structure_valid() {
+				t.skip("malformed note proof");
+				continue;
+			}
+			let key = match writer_auth(&p.node) {
+				WriterAuth::Known { key, .. } => key,
+				WriterAuth::Refused(why) => {
+					t.skip(why);
+					continue;
+				}
+			};
+			if key.is_legacy() {
+				t.skip("bad note signature");
+				continue;
+			}
+			let pid = p.id();
+			if self.store.note_has_proof(&pid) || verified_new.contains_key(&pid) {
+				for d in p.iter_digests() {
+					verified_digests.insert((p.node.clone(), d), pid);
+				}
+				continue;
+			}
+			// Only spend CPU on proofs relevant to an item in `body` or improving coverage in our store.
+			let mut matches_body = false;
+			let mut matches_unsigned = false;
+			let mut distinct_existing: HashSet<ProofId> = HashSet::new();
+			for d in p.iter_digests() {
+				let k = (p.node.clone(), d);
+				if body_candidates.contains(&k) {
+					matches_body = true;
+				}
+				if existing_unsigned.contains(&k) {
+					matches_unsigned = true;
+				}
+				if let Some(&old) = existing_choice.get(&k) {
+					distinct_existing.insert(old);
+				}
+			}
+			if !matches_body && !matches_unsigned && distinct_existing.len() < 2 {
+				continue;
+			}
+			if !sig_quota() {
+				over_proof_limit = true;
+				t.skip("over signature check limit");
+				break;
+			}
+			match p.verify(&key) {
+				Ok(()) => {
+					for d in p.iter_digests() {
+						verified_digests.insert((p.node.clone(), d), pid);
+					}
+					verified_new.insert(pid, p.clone());
+				}
+				Err(_) => {
+					t.skip("bad note signature");
+					for d in p.iter_digests() {
+						failed_digests.insert((p.node.clone(), d));
+					}
+				}
+			}
+		}
+
+		let find_proof = |writer: &str, d: [u8; 32]| -> Option<ProofId> {
+			let k = (writer.to_string(), d);
+			verified_digests
+				.get(&k)
+				.or_else(|| existing_choice.get(&k))
+				.or_else(|| store_digests.get(&k))
+				.copied()
+		};
+
+		// Apply removals first, so a removal always beats its note even in the same body.
+		let mut seen_gone: HashSet<MsgId> = HashSet::new();
+		let mut fresh_gone: Vec<(NoteGone, Option<ProofId>)> = Vec::new();
 		for g in &body.gone {
 			if !quota() {
 				t.skip("over notes.per_peer_hour");
-			} else if g.ts_ms > now.saturating_add(MAX_SKEW_MS) {
+				continue;
+			}
+			if g.ts_ms > now.saturating_add(MAX_SKEW_MS) {
 				t.skip("dated more than 5 minutes ahead");
-			} else if self
-				.store
-				.notes_read(|m| m.get(&g.id).is_none_or(|r| r.gone_ms.is_none()))
-			{
-				// Kept from when this node learned it, so a removal dated long ago still holds its full time.
-				self.store.note_put(removal(g.id, now))?;
-				t.removed += 1;
-				t.fresh.gone.push(g.clone());
+				continue;
+			}
+			let writer = if g.node.is_empty() {
+				from
+			} else if valid_name(&g.node) {
+				&g.node
+			} else {
+				t.skip("its node is not a node name");
+				continue;
+			};
+			let must_sign = match writer_auth(writer) {
+				WriterAuth::Known { must_sign, .. } => must_sign,
+				WriterAuth::Refused(why) => {
+					t.skip(why);
+					continue;
+				}
+			};
+			let dig = (!g.node.is_empty()).then(|| gone_digest(g));
+			let pid = dig.and_then(|d| find_proof(writer, d));
+			if pid.is_none() {
+				if dig.is_some_and(|d| failed_digests.contains(&(writer.to_string(), d))) {
+					t.skip("bad note signature");
+					continue;
+				}
+				if must_sign {
+					t.skip(if over_proof_limit {
+						"over signature check limit"
+					} else {
+						"missing or bad note signature"
+					});
+					continue;
+				}
+			}
+			if !seen_gone.insert(g.id) {
+				continue;
+			}
+			let norm = NoteGone {
+				id: g.id,
+				ts_ms: g.ts_ms,
+				node: writer.to_string(),
+			};
+			let state = self.store.notes_read(|m| {
+				m.get(&g.id).map(|r| {
+					let signed =
+						record_digest(r).is_some_and(|(w, d)| existing_choice.contains_key(&(w.to_string(), d)));
+					(r.gone_ms, r.seq, signed)
+				})
+			});
+			match state {
+				None | Some((None, _, _)) => {
+					// Kept from when this node learned it, so a removal dated long ago still holds its full time.
+					self.store.note_put(removal(&norm, now))?;
+					t.removed += 1;
+					fresh_gone.push((norm, pid));
+				}
+				Some((Some(learned), seq, false)) if pid.is_some() => {
+					let mut rec = removal(&norm, learned);
+					rec.seq = seq;
+					self.store.note_replace(rec)?;
+					t.upgraded += 1;
+					fresh_gone.push((norm, pid));
+				}
+				Some((Some(_), _, _)) => {}
 			}
 		}
-		let mut new = HashSet::new();
-		for n in &body.notes {
+
+		// Apply live notes.
+		let mut new_notes: HashMap<MsgId, (Note, Option<ProofId>)> = HashMap::new();
+		let mut upgraded_notes: Vec<(Note, ProofId)> = Vec::new();
+		let mut seen_notes: HashSet<MsgId> = HashSet::new();
+		for raw in &body.notes {
 			if !quota() {
 				t.skip("over notes.per_peer_hour");
-			} else if let Err(why) = check(n, now) {
+				continue;
+			}
+			let mut n = raw.clone();
+			n.signed = None;
+			if let Err(why) = check(&n, now) {
 				t.skip(why);
-			} else if !self.store.notes_read(|m| m.contains_key(&n.id)) {
-				self.store.note_put(NoteRecord {
-					note: n.clone(),
-					gone_ms: None,
-					seq: 0,
-				})?;
-				new.insert(n.id);
+				continue;
+			}
+			let must_sign = match writer_auth(&n.node) {
+				WriterAuth::Known { must_sign, .. } => must_sign,
+				WriterAuth::Refused(why) => {
+					t.skip(why);
+					continue;
+				}
+			};
+			let d = note_digest(&n);
+			let pid = find_proof(&n.node, d);
+			if pid.is_none() {
+				if failed_digests.contains(&(n.node.clone(), d)) {
+					t.skip("bad note signature");
+					continue;
+				}
+				if must_sign {
+					t.skip(if over_proof_limit {
+						"over signature check limit"
+					} else {
+						"missing or bad note signature"
+					});
+					continue;
+				}
+			}
+			if !seen_notes.insert(n.id) {
+				continue;
+			}
+			let state = self.store.notes_read(|m| {
+				m.get(&n.id).map(|r| {
+					let signed =
+						record_digest(r).is_some_and(|(w, dig)| existing_choice.contains_key(&(w.to_string(), dig)));
+					(r.gone_ms.is_some(), r.seq, signed)
+				})
+			});
+			match state {
+				None => {
+					self.store.note_put(NoteRecord {
+						note: n.clone(),
+						gone_ms: None,
+						seq: 0,
+					})?;
+					new_notes.insert(n.id, (n, pid));
+				}
+				Some((false, seq, false)) => {
+					if let Some(pid) = pid {
+						self.store.note_replace(NoteRecord {
+							note: n.clone(),
+							gone_ms: None,
+							seq,
+						})?;
+						t.upgraded += 1;
+						upgraded_notes.push((n, pid));
+					}
+				}
+				Some(_) => {}
 			}
 		}
-		for d in self.tidy(cfg, now)? {
-			if new.remove(&d.id) {
+
+		for d in self.tidy_notes(cfg, now)? {
+			if new_notes.remove(&d.id).is_some() {
 				t.skip("older than every note a full table keeps");
 			} else {
 				t.dropped += 1;
 			}
 		}
-		t.kept = new.len();
-		t.fresh.notes = body.notes.iter().filter(|n| new.remove(&n.id)).cloned().collect();
+
+		// Store verified proofs that match at least one surviving record, then drop superseded/unused ones.
+		let surviving: HashSet<(String, [u8; 32])> = self.store.notes_read(|m| {
+			m.values()
+				.filter_map(record_digest)
+				.map(|(w, d)| (w.to_string(), d))
+				.collect()
+		});
+		let mut stored_new_pids: Vec<ProofId> = Vec::new();
+		for (pid, p) in &verified_new {
+			if p.iter_digests().any(|d| surviving.contains(&(p.node.clone(), d))) {
+				self.store.note_proof_put(p.clone())?;
+				stored_new_pids.push(*pid);
+			}
+		}
+		let dropped_proofs = self.gc_proofs()?;
+		let kept_new_pids: HashSet<ProofId> = stored_new_pids
+			.into_iter()
+			.filter(|pid| self.store.note_has_proof(pid))
+			.collect();
+
+		// Build the fresh body to pass on to other peers.
+		let mut fresh_pids: HashSet<ProofId> = HashSet::new();
+		let mut ordered_pids: Vec<ProofId> = Vec::new();
+		let mut want_pid = |pid: ProofId| {
+			if fresh_pids.insert(pid) {
+				ordered_pids.push(pid);
+			}
+		};
+		let had_item_upgrades = !upgraded_notes.is_empty() || !fresh_gone.is_empty();
+		for (g, pid) in fresh_gone {
+			if self
+				.store
+				.notes_read(|m| m.get(&g.id).is_some_and(|r| r.gone_ms.is_some()))
+			{
+				t.fresh.gone.push(g);
+				if let Some(pid) = pid {
+					want_pid(pid);
+				}
+			}
+		}
+		t.kept = new_notes.len();
+		for raw in &body.notes {
+			if let Some((n, pid)) = new_notes.remove(&raw.id) {
+				t.fresh.notes.push(n);
+				if let Some(pid) = pid {
+					want_pid(pid);
+				}
+			}
+		}
+		for (n, pid) in upgraded_notes {
+			t.fresh.notes.push(n);
+			want_pid(pid);
+		}
+		// Coalescing-only proofs that replaced older proofs (or upgraded unsigned held items) pass on once too.
+		for pid in &kept_new_pids {
+			if let Some(p) = verified_new.get(pid) {
+				let newly_covered = p
+					.iter_digests()
+					.filter(|d| existing_unsigned.contains(&(p.node.clone(), *d)))
+					.count();
+				if newly_covered > 0 && !had_item_upgrades {
+					t.upgraded += newly_covered;
+				}
+				if !dropped_proofs.is_empty() || newly_covered > 0 {
+					want_pid(*pid);
+				}
+			}
+		}
+		self.store.notes_and_proofs_read(|_, proofs| {
+			for pid in ordered_pids {
+				if let Some(p) = proofs.get(&pid) {
+					t.fresh.proofs.push(p.clone());
+				}
+			}
+		});
 		Ok(t)
 	}
 
-	/// A body with this node's digest.
+	/// A body with this node's digest (including which held items lack a writer proof).
 	pub fn digest(&self) -> NotesBody {
-		let digest = self.store.notes_read(|m| {
+		let digest = self.store.notes_and_proofs_read(|m, proofs| {
+			let covered = covered_digests(proofs);
 			let mut d = Digest::default();
 			for r in m.values() {
+				let signed = record_digest(r).is_some_and(|(node, dig)| covered.contains(&(node, dig)));
 				match r.gone_ms {
-					Some(_) => d.gone.push(r.note.id),
-					None => d.notes.push(r.note.id),
+					Some(_) => {
+						d.gone.push(r.note.id);
+						if !signed {
+							d.unsigned_gone.push(r.note.id);
+						}
+					}
+					None => {
+						d.notes.push(r.note.id);
+						if !signed {
+							d.unsigned.push(r.note.id);
+						}
+					}
 				}
 			}
 			d
@@ -386,46 +918,148 @@ impl Notes {
 		lock(&self.digests).contains_key(peer)
 	}
 
-	/// Drop removals past their keep time, and notes past the caps (after the caps were lowered); returns the
-	/// notes that went.
+	/// Drop removals past their keep time, notes past the caps (after the caps were lowered), and unused proofs;
+	/// returns the notes that went.
 	pub fn expire(&self, cfg: &NotesConfig) -> Result<Vec<Note>> {
 		let _w = lock(&self.write);
-		self.tidy(cfg, now_ms())
+		let drop = self.tidy_notes(cfg, now_ms())?;
+		let _ = self.gc_proofs()?;
+		Ok(drop)
 	}
 
-	/// What a node whose digest is `d` lacks: live notes it does not hold, and removals it does not hold as
-	/// removals; in CBOR-encoded bodies of at most [`ANSWER_BYTES`] bytes.
-	pub fn answer(&self, d: &Digest) -> Vec<NotesBody> {
+	/// What a node whose digest is `d` lacks: live notes it does not hold, removals it does not hold as removals,
+	/// and (when `peer_signed`) signed versions of items `d` holds unsigned; in CBOR-encoded bodies of at most
+	/// [`ANSWER_BYTES`] bytes and [`PROOFS_PER_BODY`] proofs.
+	pub fn answer(&self, d: &Digest, peer_signed: bool) -> Vec<NotesBody> {
 		let held: HashSet<&MsgId> = d.notes.iter().chain(&d.gone).collect();
 		let gone: HashSet<&MsgId> = d.gone.iter().collect();
-		self.store.notes_read(|m| {
-			let (mut out, mut cur, mut size) = (Vec::new(), NotesBody::default(), 0);
+		let need_note_proof: HashSet<&MsgId> = if peer_signed {
+			d.unsigned.iter().collect()
+		} else {
+			HashSet::new()
+		};
+		let need_gone_proof: HashSet<&MsgId> = if peer_signed {
+			d.unsigned_gone.iter().collect()
+		} else {
+			HashSet::new()
+		};
+
+		enum Item {
+			Live(Note),
+			Gone(NoteGone),
+		}
+
+		self.store.notes_and_proofs_read(|m, proofs| {
+			let (chosen, _) = best_proofs(m, proofs);
+			let mut items: Vec<(Option<ProofId>, Item)> = Vec::new();
 			for r in m.values() {
-				let extra = match r.gone_ms {
-					Some(_) if !gone.contains(&r.note.id) => 64,
-					None if !held.contains(&r.note.id) => {
-						let session = r
-							.note
+				match r.gone_ms {
+					Some(_) => {
+						if peer_signed && r.note.node.is_empty() {
+							continue;
+						}
+						let pid = record_digest(r).and_then(|(w, dig)| chosen.get(&(w.to_string(), dig)).copied());
+						let want = !gone.contains(&r.note.id)
+							|| (peer_signed && pid.is_some() && need_gone_proof.contains(&r.note.id));
+						if !want {
+							continue;
+						}
+						let mut g = gone_of(r);
+						if !peer_signed {
+							g.node.clear();
+						}
+						items.push((peer_signed.then_some(pid).flatten(), Item::Gone(g)));
+					}
+					None => {
+						let pid = chosen.get(&(r.note.node.clone(), note_digest(&r.note))).copied();
+						let want = !held.contains(&r.note.id)
+							|| (peer_signed && pid.is_some() && need_note_proof.contains(&r.note.id));
+						if !want {
+							continue;
+						}
+						let mut n = r.note.clone();
+						n.signed = None;
+						items.push((peer_signed.then_some(pid).flatten(), Item::Live(n)));
+					}
+				}
+			}
+			// Group items sharing a proof together so each proof travels in the fewest bodies.
+			items.sort_by_key(|a| a.0);
+
+			let mut out = Vec::new();
+			let mut cur = NotesBody::default();
+			let mut cur_pids: HashSet<ProofId> = HashSet::new();
+			let mut cur_est = 32usize;
+			for (pid, item) in items {
+				let item_est = match &item {
+					Item::Gone(g) => g.node.len() + 64,
+					Item::Live(n) => {
+						let session = n
 							.session
 							.as_ref()
 							.map_or(0, |s| s.node.len() + s.agent.len() + s.id.len());
-						r.note.text.len() + r.note.project.len() + r.note.node.len() + session + 512
+						n.text.len() + n.project.len() + n.node.len() + session + 256
 					}
-					_ => continue,
 				};
-				if size > 0 && size + extra > ANSWER_BYTES {
+				let need_proof = pid.filter(|p| !cur_pids.contains(p)).and_then(|p| proofs.get(&p));
+				let proof_est = need_proof.map_or(0, |p| p.node.len() + p.digests.len() + p.sig.len() + 64);
+				let would_overflow = (need_proof.is_some() && cur.proofs.len() >= PROOFS_PER_BODY)
+					|| cur_est + item_est + proof_est > ANSWER_BYTES;
+				if cur != NotesBody::default() && would_overflow {
 					out.push(std::mem::take(&mut cur));
-					size = 0;
+					cur_pids.clear();
+					cur_est = 32;
 				}
-				match r.gone_ms {
-					Some(ms) => cur.gone.push(NoteGone {
-						id: r.note.id,
-						ts_ms: ms,
-						node: r.note.node.clone(),
-					}),
-					None => cur.notes.push(r.note.clone()),
+				let added_proof = if let Some(p) = pid {
+					if cur_pids.insert(p) {
+						if let Some(proof) = proofs.get(&p) {
+							cur.proofs.push(proof.clone());
+							cur_est += proof.node.len() + proof.digests.len() + proof.sig.len() + 64;
+							true
+						} else {
+							false
+						}
+					} else {
+						false
+					}
+				} else {
+					false
+				};
+				let is_gone = matches!(item, Item::Gone(_));
+				match item {
+					Item::Gone(g) => cur.gone.push(g),
+					Item::Live(n) => cur.notes.push(n),
 				}
-				size += extra;
+				cur_est += item_est;
+				// Verify exact CBOR size near the boundary so no body ever exceeds ANSWER_BYTES.
+				if cur_est > ANSWER_BYTES.saturating_sub(32 << 10)
+					&& sc_proto::codec::to_cbor(&cur).is_ok_and(|b| b.len() > ANSWER_BYTES)
+					&& (cur.notes.len() + cur.gone.len() > 1)
+				{
+					let popped = if is_gone {
+						cur.gone.pop().map(Item::Gone)
+					} else {
+						cur.notes.pop().map(Item::Live)
+					};
+					let popped_proof = if added_proof { cur.proofs.pop() } else { None };
+					out.push(std::mem::take(&mut cur));
+					cur_pids.clear();
+					cur_est = 32;
+					if let Some(p) = pid
+						&& let Some(proof) = popped_proof.or_else(|| proofs.get(&p).cloned())
+					{
+						cur_pids.insert(p);
+						cur_est += proof.node.len() + proof.digests.len() + proof.sig.len() + 64;
+						cur.proofs.push(proof);
+					}
+					if let Some(item) = popped {
+						match item {
+							Item::Gone(g) => cur.gone.push(g),
+							Item::Live(n) => cur.notes.push(n),
+						}
+						cur_est += item_est;
+					}
+				}
 			}
 			if cur != NotesBody::default() {
 				out.push(cur);
@@ -434,19 +1068,100 @@ impl Notes {
 		})
 	}
 
+	/// Sign one new local item, coalescing this node's unsealed/sparse proofs once there are [`COALESCE_AT`] of them.
+	fn sign_new_item(&self, new_digest: [u8; 32]) -> Result<Vec<NoteProof>> {
+		let me = &self.identity.name;
+		let (small_pids, unsealed_digests) = self.store.notes_and_proofs_read(|m, proofs| {
+			let (chosen, counts) = best_proofs(m, proofs);
+			let sealed: HashSet<ProofId> = proofs
+				.iter()
+				.filter(|(pid, p)| {
+					p.node == *me
+						&& p.digest_count() == PROOF_MAX_DIGESTS
+						&& counts.get(*pid).copied().unwrap_or(0) >= PROOF_REPACK_MIN
+				})
+				.map(|(pid, _)| *pid)
+				.collect();
+			let small_pids: Vec<ProofId> = proofs
+				.iter()
+				.filter(|(pid, p)| p.node == *me && !sealed.contains(*pid))
+				.map(|(pid, _)| *pid)
+				.collect();
+			let mut digests: Vec<[u8; 32]> = Vec::new();
+			if small_pids.len() + 1 >= COALESCE_AT {
+				for r in m.values() {
+					if let Some((node, d)) = record_digest(r)
+						&& node == me.as_str()
+					{
+						let in_sealed = chosen
+							.get(&(node.to_string(), d))
+							.is_some_and(|pid| sealed.contains(pid));
+						if !in_sealed {
+							digests.push(d);
+						}
+					}
+				}
+				digests.push(new_digest);
+				digests.sort_unstable();
+				digests.dedup();
+			}
+			(small_pids, digests)
+		});
+		let out = if !unsealed_digests.is_empty() {
+			let mut created = Vec::new();
+			for chunk in unsealed_digests.chunks(PROOF_MAX_DIGESTS) {
+				let proof = NoteProof::sign(&self.identity, chunk)?;
+				self.store.note_proof_put(proof.clone())?;
+				created.push(proof);
+			}
+			let created_ids: HashSet<ProofId> = created.iter().map(NoteProof::id).collect();
+			let forget: Vec<ProofId> = small_pids
+				.into_iter()
+				.filter(|pid| !created_ids.contains(pid))
+				.collect();
+			self.store.note_proofs_forget(&forget)?;
+			created
+		} else {
+			let proof = NoteProof::sign(&self.identity, &[new_digest])?;
+			self.store.note_proof_put(proof.clone())?;
+			vec![proof]
+		};
+		let _ = self.gc_proofs()?;
+		Ok(out)
+	}
+
+	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids.
+	fn gc_proofs(&self) -> Result<Vec<ProofId>> {
+		let unused: Vec<ProofId> = self.store.notes_and_proofs_read(|m, proofs| {
+			let (_, active) = best_proofs(m, proofs);
+			proofs
+				.keys()
+				.filter(|pid| !active.contains_key(*pid))
+				.copied()
+				.collect()
+		});
+		if !unused.is_empty() {
+			self.store.note_proofs_forget(&unused)?;
+		}
+		Ok(unused)
+	}
+
 	/// Apply the caps: live notes past `per_project` in their project or past `total` go, oldest by `(ts_ms, id)`
 	/// first; removals older than `tombstone_days` or past `tombstones` go, oldest first. Returns the notes that
-	/// went.
-	fn tidy(&self, cfg: &NotesConfig, now: u64) -> Result<Vec<Note>> {
+	/// went (with [`Note::signed`] set).
+	fn tidy_notes(&self, cfg: &NotesConfig, now: u64) -> Result<Vec<Note>> {
 		let cutoff = now.saturating_sub(cfg.tombstone_days.saturating_mul(DAY_MS));
-		let (drop, forget) = self.store.notes_read(|m| {
+		let (drop, forget) = self.store.notes_and_proofs_read(|m, proofs| {
+			let covered = covered_digests(proofs);
 			let mut live: Vec<&Note> = m.values().filter(|r| r.gone_ms.is_none()).map(|r| &r.note).collect();
 			live.sort_by(|a, b| newest_first(a, b));
 			let (mut per, mut kept, mut drop) = (HashMap::<&str, usize>::new(), 0, Vec::new());
 			for n in live {
 				let c = per.entry(n.project.as_str()).or_default();
 				if *c >= cap(cfg.per_project) || kept >= cap(cfg.total) {
-					drop.push(n.clone());
+					let mut out = n.clone();
+					out.signed = Some(covered.contains(&(n.node.as_str(), note_digest(n))));
+					drop.push(out);
 				} else {
 					*c += 1;
 					kept += 1;

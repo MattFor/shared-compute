@@ -3,33 +3,80 @@ use key::remote_key;
 use sc_config::{GroupConfig, Paths, PeerConfig};
 use sc_proto::{Identity, NodeInfo};
 
-fn notes(me: &str) -> (tempfile::TempDir, Notes) {
+fn make_node(me: &str) -> (tempfile::TempDir, Arc<Identity>, Arc<Store>, Notes) {
 	let d = tempfile::tempdir().unwrap();
+	let id = Arc::new(Identity::generate(me));
 	let store = Arc::new(Store::open(&Paths::from_home(d.path())).unwrap());
-	(d, Notes::new(me, store))
+	let n = Notes::new(id.clone(), store.clone());
+	(d, id, store, n)
 }
 
-fn note(id: u8, project: &str, ts_ms: u64) -> Note {
+fn note(id: u8, node: &str, project: &str, ts_ms: u64) -> Note {
 	Note {
 		id: MsgId([id; 16]),
 		project: project.into(),
 		text: format!("fact {id}"),
-		node: "b".into(),
+		node: node.into(),
 		session: None,
 		ts_ms,
 		signed: None,
 	}
 }
 
-fn ids(v: &[Note]) -> Vec<u8> {
-	v.iter().map(|n| n.id.0[0]).collect()
-}
-
-fn body(notes: Vec<Note>) -> NotesBody {
+fn sign_notes(writer: &Identity, notes: Vec<Note>) -> NotesBody {
+	let digests: Vec<[u8; 32]> = notes.iter().map(note_digest).collect();
+	let proofs = if digests.is_empty() {
+		Vec::new()
+	} else {
+		digests
+			.chunks(PROOF_MAX_DIGESTS)
+			.map(|c| NoteProof::sign(writer, c).unwrap())
+			.collect()
+	};
 	NotesBody {
 		notes,
+		proofs,
 		..Default::default()
 	}
+}
+
+fn sign_gone(writer: &Identity, gone: Vec<NoteGone>) -> NotesBody {
+	let digests: Vec<[u8; 32]> = gone.iter().map(gone_digest).collect();
+	let proofs = if digests.is_empty() {
+		Vec::new()
+	} else {
+		digests
+			.chunks(PROOF_MAX_DIGESTS)
+			.map(|c| NoteProof::sign(writer, c).unwrap())
+			.collect()
+	};
+	NotesBody {
+		gone,
+		proofs,
+		..Default::default()
+	}
+}
+
+fn auth_map(peers: &[(&Identity, bool)]) -> impl Fn(&str) -> WriterAuth + use<> {
+	let entries: Vec<(String, PublicKey, bool)> = peers
+		.iter()
+		.map(|(id, must_sign)| (id.name.clone(), id.public(), *must_sign))
+		.collect();
+	move |w: &str| {
+		for (name, key, must_sign) in &entries {
+			if name == w {
+				return WriterAuth::Known {
+					key: key.clone(),
+					must_sign: *must_sign,
+				};
+			}
+		}
+		WriterAuth::Refused("writer is not an own notes peer")
+	}
+}
+
+fn ids(v: &[Note]) -> Vec<u8> {
+	v.iter().map(|n| n.id.0[0]).collect()
 }
 
 #[test]
@@ -114,7 +161,9 @@ fn the_key_comes_from_origin_in_trees_worktrees_and_submodules_else_from_the_pat
 
 #[test]
 fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
-	let (_d, n) = notes("a");
+	let (_d, _id_a, _s, n) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
 	let cfg = NotesConfig {
 		per_project: 2,
 		total: 3,
@@ -123,7 +172,13 @@ fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
 	let t = n
 		.take(
 			&cfg,
-			&body(vec![note(1, "p", 10), note(2, "p", 20), note(3, "p", 30)]),
+			"b",
+			&sign_notes(
+				&id_b,
+				vec![note(1, "b", "p", 10), note(2, "b", "p", 20), note(3, "b", "p", 30)],
+			),
+			&auth,
+			|| true,
 			|| true,
 		)
 		.unwrap();
@@ -131,53 +186,105 @@ fn caps_keep_the_newest_notes_of_each_project_and_of_all() {
 	assert_eq!(t.skipped.values().sum::<usize>(), 1, "the oldest went at once: {t:?}");
 	assert_eq!(ids(&n.list(None, true, &[])), [3, 2]);
 	// A note older than all a full project keeps is not taken, again and again.
-	let t = n.take(&cfg, &body(vec![note(1, "p", 10)]), || true).unwrap();
+	let t = n
+		.take(
+			&cfg,
+			"b",
+			&sign_notes(&id_b, vec![note(1, "b", "p", 10)]),
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
 	assert_eq!((t.kept, t.dropped), (0, 0));
 	assert_eq!(ids(&n.list(None, true, &[])), [3, 2]);
 	// The total pushes out the oldest of any project.
-	n.take(&cfg, &body(vec![note(4, "q", 40), note(5, "", 50)]), || true)
-		.unwrap();
+	n.take(
+		&cfg,
+		"b",
+		&sign_notes(&id_b, vec![note(4, "b", "q", 40), note(5, "b", "", 50)]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
 	assert_eq!(ids(&n.list(None, true, &[])), [5, 4, 3]);
-	// A local note that pushes one out says which.
-	let (mine, dropped) = n.add(&cfg, "q".into(), "  new fact\n", None).unwrap();
-	assert_eq!((mine.text.as_str(), mine.node.as_str()), ("new fact", "a"));
+	// A local note that pushes one out says which, and carries a valid proof.
+	let (mine, dropped, spread) = n.add(&cfg, "q".into(), "  new fact\n", None).unwrap();
+	assert_eq!(
+		(mine.text.as_str(), mine.node.as_str(), mine.signed),
+		("new fact", "a", Some(true))
+	);
 	assert_eq!(ids(&dropped), [3]);
+	assert_eq!(spread.proofs.len(), 1);
 }
 
 #[test]
 fn a_removal_beats_its_note_and_is_kept_for_a_bounded_time() {
-	let (_d, n) = notes("a");
+	let (_d, _id_a, _s, n) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
 	let cfg = NotesConfig {
 		tombstones: 2,
 		..Default::default()
 	};
-	n.take(&cfg, &body(vec![note(1, "p", 10)]), || true).unwrap();
-	let gone = n.remove(&cfg, &MsgId([1; 16]).to_string()[..6]).unwrap();
-	assert_eq!(gone.id, MsgId([1; 16]));
+	n.take(
+		&cfg,
+		"b",
+		&sign_notes(&id_b, vec![note(1, "b", "p", 10)]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
+	let (gone, body) = n.remove(&cfg, &MsgId([1; 16]).to_string()[..6]).unwrap();
+	assert_eq!((gone.id, gone.node.as_str()), (MsgId([1; 16]), "a"));
+	assert_eq!(body.proofs.len(), 1);
 	assert!(n.list(None, true, &[]).is_empty());
-	let t = n.take(&cfg, &body(vec![note(1, "p", 10)]), || true).unwrap();
+	let t = n
+		.take(
+			&cfg,
+			"b",
+			&sign_notes(&id_b, vec![note(1, "b", "p", 10)]),
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
 	assert_eq!(t.kept, 0, "a removed note does not come back");
 	// A removal that comes before its note blocks it too.
-	let early = NotesBody {
-		gone: vec![NoteGone {
+	let early = sign_gone(
+		&id_b,
+		vec![NoteGone {
 			id: MsgId([2; 16]),
 			ts_ms: 1,
-			node: String::new(),
+			node: "b".into(),
 		}],
-		..Default::default()
-	};
-	assert_eq!(n.take(&cfg, &early, || true).unwrap().removed, 1);
-	assert_eq!(n.take(&cfg, &body(vec![note(2, "p", 5)]), || true).unwrap().kept, 0);
+	);
+	assert_eq!(n.take(&cfg, "b", &early, &auth, || true, || true).unwrap().removed, 1);
+	assert_eq!(
+		n.take(
+			&cfg,
+			"b",
+			&sign_notes(&id_b, vec![note(2, "b", "p", 5)]),
+			&auth,
+			|| true,
+			|| true
+		)
+		.unwrap()
+		.kept,
+		0
+	);
 	// Past `tombstones` the oldest removal goes, and its note may come back.
-	let third = NotesBody {
-		gone: vec![NoteGone {
+	let third = sign_gone(
+		&id_b,
+		vec![NoteGone {
 			id: MsgId([3; 16]),
 			ts_ms: 1,
-			node: String::new(),
+			node: "b".into(),
 		}],
-		..Default::default()
-	};
-	n.take(&cfg, &third, || true).unwrap();
+	);
+	n.take(&cfg, "b", &third, &auth, || true, || true).unwrap();
 	assert_eq!(n.digest().digest.unwrap().gone.len(), 2);
 	assert!(n.remove(&cfg, "zz").is_err() && n.remove(&cfg, "").is_err());
 	// Removals older than `tombstone_days` go at the next write.
@@ -185,17 +292,27 @@ fn a_removal_beats_its_note_and_is_kept_for_a_bounded_time() {
 		tombstone_days: 0,
 		..cfg
 	};
-	n.take(&cfg0, &body(vec![note(9, "p", 1)]), || true).unwrap();
+	n.take(
+		&cfg0,
+		"b",
+		&sign_notes(&id_b, vec![note(9, "b", "p", 1)]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
 	assert!(n.digest().digest.unwrap().gone.is_empty());
 }
 
 #[test]
 fn hostile_notes_and_floods_are_refused() {
-	let (_d, n) = notes("a");
+	let (_d, _id_a, _s, n) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
 	let cfg = NotesConfig::default();
 	let now = now_ms();
 	let bad = |f: fn(&mut Note)| {
-		let mut x = note(7, "p", 1);
+		let mut x = note(7, "b", "p", 1);
 		f(&mut x);
 		x
 	};
@@ -218,17 +335,29 @@ fn hostile_notes_and_floods_are_refused() {
 		bad(|n| n.ts_ms = u64::MAX),
 	] {
 		assert!(check(&x, now).is_err(), "{x:?}");
-		assert_eq!(n.take(&cfg, &body(vec![x]), || true).unwrap().kept, 0);
+		assert_eq!(
+			n.take(&cfg, "b", &sign_notes(&id_b, vec![x]), &auth, || true, || true)
+				.unwrap()
+				.kept,
+			0
+		);
 	}
 	assert!(n.list(None, true, &[]).is_empty());
 	// The allowance is asked once per note and removal.
 	let mut left = 3;
-	let flood: Vec<Note> = (10..20).map(|i| note(i, "p", u64::from(i))).collect();
+	let flood: Vec<Note> = (10..20).map(|i| note(i, "b", "p", u64::from(i))).collect();
 	let t = n
-		.take(&cfg, &body(flood), || {
-			left -= 1;
-			left >= 0
-		})
+		.take(
+			&cfg,
+			"b",
+			&sign_notes(&id_b, flood),
+			&auth,
+			|| {
+				left -= 1;
+				left >= 0
+			},
+			|| true,
+		)
 		.unwrap();
 	assert_eq!((t.kept, t.skipped.get("over notes.per_peer_hour")), (3, Some(&7)));
 	assert!(
@@ -240,23 +369,41 @@ fn hostile_notes_and_floods_are_refused() {
 #[test]
 fn a_digest_and_its_answers_sync_two_nodes_both_ways() {
 	let cfg = NotesConfig::default();
-	let (_da, a) = notes("a");
-	let (_db, b) = notes("b");
-	a.take(&cfg, &body(vec![note(1, "p", 1), note(2, "p", 2)]), || true)
-		.unwrap();
-	b.take(&cfg, &body(vec![note(1, "p", 1), note(3, "q", 3)]), || true)
-		.unwrap();
-	let gone = a.remove(&cfg, &MsgId([1; 16]).to_string()).unwrap();
+	let (_da, id_a, _sa, a) = make_node("a");
+	let (_db, id_b, _sb, b) = make_node("b");
+	let auth = auth_map(&[(&id_a, true), (&id_b, true)]);
+	a.take(
+		&cfg,
+		"b",
+		&sign_notes(&id_b, vec![note(1, "b", "p", 1), note(2, "b", "p", 2)]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
+	b.take(
+		&cfg,
+		"b",
+		&sign_notes(&id_b, vec![note(1, "b", "p", 1), note(3, "b", "q", 3)]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
+	let (gone, _) = a.remove(&cfg, &MsgId([1; 16]).to_string()).unwrap();
 	assert_eq!(gone.id, MsgId([1; 16]));
-	for (from, to) in [(&a, &b), (&b, &a)] {
+	for (from_name, from, to) in [("a", &a, &b), ("b", &b, &a)] {
 		let d = to.digest().digest.unwrap();
-		for body in from.answer(&d) {
-			to.take(&cfg, &body, || true).unwrap();
+		for body in from.answer(&d, true) {
+			to.take(&cfg, from_name, &body, &auth, || true, || true).unwrap();
 		}
 	}
 	assert_eq!(ids(&a.list(None, true, &[])), [3, 2]);
 	assert_eq!(ids(&b.list(None, true, &[])), [3, 2]);
-	assert!(a.answer(&b.digest().digest.unwrap()).is_empty(), "nothing left to send");
+	assert!(
+		a.answer(&b.digest().digest.unwrap(), true).is_empty(),
+		"nothing left to send"
+	);
 	assert!(a.digest_for("b", false).is_some() && a.digest_for("b", false).is_none());
 	assert!(
 		a.digest_for("b", true).is_some(),
@@ -266,7 +413,9 @@ fn a_digest_and_its_answers_sync_two_nodes_both_ways() {
 
 #[test]
 fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
-	let (_d, n) = notes("a");
+	let (_d, _id_a, _s, n) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
 	let cfg = NotesConfig::default();
 	let project = "💡".repeat(PROJECT_MAX / 4);
 	let field = "💡".repeat(128);
@@ -286,10 +435,16 @@ fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
 			signed: None,
 		})
 		.collect();
-	assert_eq!(n.take(&cfg, &body(stored), || true).unwrap().kept, 100);
-	let answer = n.answer(&Digest::default());
+	assert_eq!(
+		n.take(&cfg, "b", &sign_notes(&id_b, stored), &auth, || true, || true)
+			.unwrap()
+			.kept,
+		100
+	);
+	let answer = n.answer(&Digest::default(), true);
 	assert!(answer.len() > 1, "maximal notes require multiple bodies");
 	for body in answer {
+		assert!(body.proofs.len() <= PROOFS_PER_BODY);
 		let encoded = sc_proto::codec::to_cbor(&body).unwrap();
 		assert!(encoded.len() <= ANSWER_BYTES, "{} bytes", encoded.len());
 	}
@@ -297,31 +452,53 @@ fn catch_up_bodies_stay_within_the_encoded_size_limit_for_maximal_notes() {
 
 #[test]
 fn a_session_sees_its_projects_newest_notes_once_and_never_its_own() {
-	let (_d, n) = notes("a");
+	let (_d, _id_a, _s, n) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
 	let cfg = NotesConfig::default();
 	let me = SessionAddr {
 		node: "a".into(),
 		agent: "claude".into(),
 		id: "s1".into(),
 	};
-	let mut mine = note(1, "p", 1);
+	let mut mine = note(1, "b", "p", 1);
 	mine.session = Some(me.clone());
-	let mut big = note(4, "p", 4);
+	let mut big = note(4, "b", "p", 4);
 	big.text = "x".repeat(NOTE_TEXT_MAX);
-	let mut big2 = note(5, "p", 5);
+	let mut big2 = note(5, "b", "p", 5);
 	big2.text = "y".repeat(NOTE_TEXT_MAX);
 	n.take(
 		&cfg,
-		&body(vec![mine, note(2, "p", 2), note(3, "", 3), note(6, "q", 6), big, big2]),
+		"b",
+		&sign_notes(
+			&id_b,
+			vec![
+				mine,
+				note(2, "b", "p", 2),
+				note(3, "b", "", 3),
+				note(6, "b", "q", 6),
+				big,
+				big2,
+			],
+		),
+		&auth,
+		|| true,
 		|| true,
 	)
 	.unwrap();
 	assert_eq!(ids(&n.for_session(&me, "p")), [5, 4], "newest first, within 4 KiB");
 	assert!(n.for_session(&me, "p").is_empty(), "shown once");
-	let mut mine_later = note(9, "p", 9);
+	let mut mine_later = note(9, "b", "p", 9);
 	mine_later.session = Some(me.clone());
-	n.take(&cfg, &body(vec![note(7, "p", 0), note(8, "q", 8), mine_later]), || true)
-		.unwrap();
+	n.take(
+		&cfg,
+		"b",
+		&sign_notes(&id_b, vec![note(7, "b", "p", 0), note(8, "b", "q", 8), mine_later]),
+		&auth,
+		|| true,
+		|| true,
+	)
+	.unwrap();
 	assert_eq!(
 		ids(&n.for_session(&me, "p")),
 		[7],
@@ -363,6 +540,8 @@ fn notes_go_only_to_own_peers_that_take_them_from_this_node() {
 		}],
 		peers: vec![
 			peer("own", true),
+			peer("old", true),
+			peer("unseen", true),
 			peer("plain", false),
 			peer("quiet", true),
 			peer("away", true),
@@ -373,10 +552,12 @@ fn notes_go_only_to_own_peers_that_take_them_from_this_node() {
 		],
 		..Default::default()
 	};
-	let status = |name: &str, hops: Option<u32>, from: &[&str]| NodeStatus {
+	let status = |name: &str, hops: Option<u32>, from: &[&str], seq: u64, signed: bool| NodeStatus {
 		info: NodeInfo {
 			name: name.into(),
+			seq,
 			notes_from: from.iter().map(|s| s.to_string()).collect(),
+			notes_signed: signed,
 			..Default::default()
 		},
 		online: true,
@@ -389,18 +570,51 @@ fn notes_go_only_to_own_peers_that_take_them_from_this_node() {
 		introduced_by: None,
 	};
 	let nodes = vec![
-		status("a", Some(0), &["own"]),
-		status("own", Some(1), &["a"]),
-		status("plain", Some(1), &["a"]),
-		status("quiet", Some(1), &[]),
-		status("away", None, &["a"]),
-		status("guest", Some(1), &["a"]),
-		status("introduced", Some(2), &["a"]),
+		status("a", Some(0), &["own"], 1, true),
+		status("own", Some(1), &["a"], 1, true),
+		status("old", Some(1), &["a"], 1, false),
+		status("unseen", None, &[], 0, false),
+		status("plain", Some(1), &["a"], 1, true),
+		status("quiet", Some(1), &[], 1, true),
+		status("away", None, &["a"], 1, true),
+		status("guest", Some(1), &["a"], 1, true),
+		status("introduced", Some(2), &["a"], 1, false),
 	];
-	assert_eq!(targets("a", &cfg, &nodes), ["own"]);
+	assert_eq!(targets("a", &cfg, &nodes), ["own", "old"]);
 	assert!(may_send(&cfg, "own") && !may_send(&cfg, "plain") && !may_send(&cfg, "guest"));
 	assert!(!may_send(&cfg, "introduced"));
-	assert_eq!(notes_from(&cfg), ["own", "quiet", "away"]);
+	assert_eq!(notes_from(&cfg), ["own", "old", "unseen", "quiet", "away"]);
+
+	let my_key = key();
+	assert_eq!(
+		writer_auth("a", &my_key, &cfg, &nodes, "a"),
+		WriterAuth::Known {
+			key: my_key.clone(),
+			must_sign: true
+		}
+	);
+	assert!(matches!(
+		writer_auth("a", &my_key, &cfg, &nodes, "own"),
+		WriterAuth::Known { must_sign: true, .. }
+	));
+	assert!(matches!(
+		writer_auth("a", &my_key, &cfg, &nodes, "old"),
+		WriterAuth::Known { must_sign: false, .. }
+	));
+	assert!(
+		matches!(
+			writer_auth("a", &my_key, &cfg, &nodes, "unseen"),
+			WriterAuth::Known { must_sign: true, .. }
+		),
+		"an unseen peer requires a signature so a relay cannot claim it is old"
+	);
+	for refused in ["plain", "guest", "introduced", "nobody"] {
+		assert!(
+			matches!(writer_auth("a", &my_key, &cfg, &nodes, refused), WriterAuth::Refused(_)),
+			"{refused} must be refused"
+		);
+	}
+
 	cfg.notes.enabled = false;
 	assert!(targets("a", &cfg, &nodes).is_empty() && notes_from(&cfg).is_empty() && !may_send(&cfg, "own"));
 }
@@ -410,7 +624,497 @@ fn a_project_path_with_a_variation_selector_can_save_a_note() {
 	let home = Path::new("/home/alice");
 	let project = project_key(Path::new("/home/alice/app\u{fe0f}"), Some(home));
 	assert_eq!(project, "~/app\\u{FE0F}");
-	let (_d, n) = notes("a");
-	let (saved, _) = n.add(&NotesConfig::default(), project, "a fact", None).unwrap();
+	let (_d, _id, _s, n) = make_node("a");
+	let (saved, _, _) = n.add(&NotesConfig::default(), project, "a fact", None).unwrap();
 	assert_eq!(saved.project, "~/app\\u{FE0F}");
+	assert_eq!(saved.signed, Some(true));
+}
+
+#[test]
+fn forged_writer_altered_text_and_forged_removal_are_refused() {
+	let (_d, id_a, _s, receiver) = make_node("a");
+	let id_b = Identity::generate("b");
+	let id_c = Identity::generate("c");
+	let auth = auth_map(&[(&id_a, true), (&id_b, true), (&id_c, true)]);
+	let cfg = NotesConfig::default();
+
+	// 1. Relay `b` signs a proof with `b`'s key over a note claiming writer `c`.
+	let claimed_c = note(1, "c", "p", 10);
+	let forged_proof = NoteProof::sign(&id_b, &[note_digest(&claimed_c)]).unwrap();
+	let t = receiver
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				notes: vec![claimed_c.clone()],
+				proofs: vec![forged_proof],
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.kept, 0);
+	assert_eq!(t.skipped.get("missing or bad note signature"), Some(&1));
+
+	// 2. Relay `b` tampers with `c`'s signed note's text.
+	let mut altered = sign_notes(&id_c, vec![claimed_c.clone()]);
+	altered.notes[0].text = "tampered".into();
+	let t = receiver.take(&cfg, "b", &altered, &auth, || true, || true).unwrap();
+	assert_eq!(t.kept, 0);
+	assert_eq!(t.skipped.get("missing or bad note signature"), Some(&1));
+
+	// 3. Unsigned note claiming signing writer `c` is refused.
+	let t = receiver
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				notes: vec![claimed_c.clone()],
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.kept, 0);
+	assert_eq!(t.skipped.get("missing or bad note signature"), Some(&1));
+
+	// 4. Legitimate note from `c` (relayed by `b`) succeeds; then `b` tries to forge a removal claiming `c`.
+	let valid = sign_notes(&id_c, vec![claimed_c.clone()]);
+	assert_eq!(
+		receiver.take(&cfg, "b", &valid, &auth, || true, || true).unwrap().kept,
+		1
+	);
+	let forged_rm = NoteGone {
+		id: claimed_c.id,
+		ts_ms: 20,
+		node: "c".into(),
+	};
+	let forged_rm_proof = NoteProof::sign(&id_b, &[gone_digest(&forged_rm)]).unwrap();
+	let t = receiver
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				gone: vec![forged_rm],
+				proofs: vec![forged_rm_proof],
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.removed, 0);
+	assert_eq!(receiver.list(None, true, &[]).len(), 1, "note stays live");
+
+	// 5. Empty-node legacy removal from a signing peer `b` is also refused.
+	let t = receiver
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				gone: vec![NoteGone {
+					id: claimed_c.id,
+					ts_ms: 20,
+					node: String::new(),
+				}],
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.removed, 0);
+	assert_eq!(receiver.list(None, true, &[]).len(), 1);
+
+	// 6. Unknown / introduced writer is refused even with a self-consistent signature.
+	let unknown = Identity::generate("stranger");
+	let t = receiver
+		.take(
+			&cfg,
+			"b",
+			&sign_notes(&unknown, vec![note(9, "stranger", "p", 30)]),
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.kept, 0);
+	assert_eq!(t.skipped.get("writer is not an own notes peer"), Some(&2));
+}
+
+#[test]
+fn unsigned_notes_from_older_writer_show_unsigned_and_upgrade_after_resign() {
+	let cfg = NotesConfig::default();
+	let (_da, id_a, store_a, a) = make_node("a");
+	let (_db, id_b, _sb, b) = make_node("b");
+
+	// Before upgrade: `a` wrote a note on disk without any proof.
+	let old_note = note(1, "a", "p", 10);
+	store_a
+		.note_put(NoteRecord {
+			note: old_note.clone(),
+			gone_ms: None,
+			seq: 0,
+		})
+		.unwrap();
+	// `b` also receives an unsigned note from `a` while `a` does not announce `notes_signed`.
+	let auth_old = auth_map(&[(&id_a, false), (&id_b, true)]);
+	let t = b
+		.take(
+			&cfg,
+			"a",
+			&NotesBody {
+				notes: vec![old_note.clone()],
+				..Default::default()
+			},
+			&auth_old,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.kept, 1);
+	let listed = b.list(None, true, &[]);
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].signed, Some(false), "shown as not signed");
+
+	// Even when `a` is an older writer (`must_sign = false`), an explicitly tampered proof is refused.
+	let mut bad_proof = NoteProof::sign(&id_a, &[note_digest(&note(2, "a", "p", 11))]).unwrap();
+	bad_proof.sig[0] ^= 1;
+	let t = b
+		.take(
+			&cfg,
+			"a",
+			&NotesBody {
+				notes: vec![note(2, "a", "p", 11)],
+				proofs: vec![bad_proof],
+				..Default::default()
+			},
+			&auth_old,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	assert_eq!(t.kept, 0);
+	assert_eq!(t.skipped.get("bad note signature"), Some(&2));
+
+	// Now `a` upgrades: at start `sign_own` signs `a`'s existing notes once.
+	assert_eq!(a.sign_own().unwrap(), 1);
+	assert_eq!(a.sign_own().unwrap(), 0, "signing at start happens once");
+
+	// `b`'s digest reports `old_note` as unsigned; `a` answers with the signed note + proof; `b` upgrades it.
+	let auth_new = auth_map(&[(&id_a, true), (&id_b, true)]);
+	let d = b.digest().digest.unwrap();
+	assert_eq!(d.unsigned, [old_note.id]);
+	let answers = a.answer(&d, true);
+	assert_eq!(answers.len(), 1);
+	let t = b.take(&cfg, "a", &answers[0], &auth_new, || true, || true).unwrap();
+	assert_eq!((t.kept, t.upgraded), (0, 1));
+	assert_eq!(b.list(None, true, &[])[0].signed, Some(true));
+	assert!(b.digest().digest.unwrap().unsigned.is_empty());
+}
+
+#[test]
+fn coalescing_keeps_proofs_small_and_third_node_passes_surviving_subset() {
+	let cfg = NotesConfig::default();
+	let (_da, id_a, store_a, a) = make_node("a");
+	let (_db, id_b, store_b, b) = make_node("b");
+	let (_dc, id_c, _sc, c) = make_node("c");
+	let auth = auth_map(&[(&id_a, true), (&id_b, true), (&id_c, true)]);
+
+	// `a` writes 20 notes one by one; coalescing triggers every COALESCE_AT (8) writes.
+	let mut added = Vec::new();
+	for i in 0..20 {
+		let (n, _, body) = a.add(&cfg, "p".into(), &format!("fact {i}"), None).unwrap();
+		added.push(n);
+		b.take(&cfg, "a", &body, &auth, || true, || true).unwrap();
+	}
+	let proofs_a = store_a.notes_and_proofs_read(|_, p| p.len());
+	let proofs_b = store_b.notes_and_proofs_read(|_, p| p.len());
+	assert!(proofs_a < COALESCE_AT, "coalesced on writer: {proofs_a}");
+	assert!(proofs_b < COALESCE_AT, "coalesced on peer too: {proofs_b}");
+
+	// `b` removes 5 of `a`'s notes locally (so `b` drops their texts), then `c` catches up from `b` alone (`a` is
+	// never involved). `c` must still verify and keep all 15 surviving notes from `a` plus `b`'s 5 removals.
+	for n in &added[..5] {
+		b.remove(&cfg, &n.id.to_string()).unwrap();
+	}
+	let d = c.digest().digest.unwrap();
+	for body in b.answer(&d, true) {
+		c.take(&cfg, "b", &body, &auth, || true, || true).unwrap();
+	}
+	let held = c.list(None, true, &[]);
+	assert_eq!(held.len(), 15);
+	assert!(held.iter().all(|n| n.node == "a" && n.signed == Some(true)));
+}
+
+#[test]
+fn signature_checks_are_bounded_per_body_and_by_quota() {
+	let cfg = NotesConfig::default();
+	let (_da, _id_a, _sa, a) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
+
+	// 1. Per-body bound: PROOFS_PER_BODY + 5 distinct proofs in one body -> stops at PROOFS_PER_BODY.
+	let count = PROOFS_PER_BODY + 5;
+	let mut notes_vec = Vec::with_capacity(count);
+	let mut proofs_vec = Vec::with_capacity(count);
+	for i in 0..count {
+		let n = Note {
+			id: MsgId([
+				(i / 256) as u8,
+				(i % 256) as u8,
+				1,
+				2,
+				3,
+				4,
+				5,
+				6,
+				7,
+				8,
+				9,
+				10,
+				11,
+				12,
+				13,
+				14,
+			]),
+			project: "p".into(),
+			text: format!("n {i}"),
+			node: "b".into(),
+			session: None,
+			ts_ms: 100 + i as u64,
+			signed: None,
+		};
+		proofs_vec.push(NoteProof::sign(&id_b, &[note_digest(&n)]).unwrap());
+		notes_vec.push(n);
+	}
+	let mut sig_checks = 0usize;
+	let t = a
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				notes: notes_vec,
+				proofs: proofs_vec,
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| {
+				sig_checks += 1;
+				true
+			},
+		)
+		.unwrap();
+	assert_eq!(sig_checks, PROOFS_PER_BODY);
+	assert_eq!(t.kept, PROOFS_PER_BODY);
+	assert_eq!(t.skipped.get("over signature check limit"), Some(&5));
+
+	// 2. Per-minute quota bound: 6 new signed notes, quota allows 2 -> checks 2, keeps 2, skips 4.
+	let (_da2, _id_a2, _sa2, a2) = make_node("a");
+	let mut notes_vec = Vec::new();
+	let mut proofs_vec = Vec::new();
+	for i in 0..6u8 {
+		let n = note(i + 1, "b", "p", 500 + u64::from(i));
+		proofs_vec.push(NoteProof::sign(&id_b, &[note_digest(&n)]).unwrap());
+		notes_vec.push(n);
+	}
+	let mut left = 2isize;
+	let t = a2
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				notes: notes_vec.clone(),
+				proofs: proofs_vec.clone(),
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| {
+				left -= 1;
+				left >= 0
+			},
+		)
+		.unwrap();
+	assert_eq!(t.kept, 2);
+	assert_eq!(t.skipped.get("over signature check limit"), Some(&5)); // 1 proof stop + 4 unsigned notes
+
+	// 3. Already-stored proofs and irrelevant proofs consume zero signature checks.
+	let mut checks = 0usize;
+	let irrelevant = NoteProof::sign(&id_b, &[sc_proto::pq::sha3_256(b"unrelated")]).unwrap();
+	let _ = a2
+		.take(
+			&cfg,
+			"b",
+			&NotesBody {
+				notes: notes_vec[..2].to_vec(),
+				proofs: vec![proofs_vec[0].clone(), irrelevant],
+				..Default::default()
+			},
+			&auth,
+			|| true,
+			|| {
+				checks += 1;
+				true
+			},
+		)
+		.unwrap();
+	assert_eq!(checks, 0, "cached and irrelevant proofs cost zero verifications");
+}
+
+#[test]
+fn full_set_at_default_caps_measures_size_and_timing() {
+	let cfg = NotesConfig::default(); // total = 1000, per_project = 100, tombstones = 1000
+	let (_da, id_a, store_a, a) = make_node("a");
+	let (_db, _id_b, _sb, b) = make_node("b");
+	let auth = auth_map(&[(&id_a, true)]);
+
+	// Populate a full set at default caps: 1000 live notes across 10 projects (100 each) + 1000 removals.
+	let base_ms = now_ms() - 10_000;
+	let mut all_notes = Vec::with_capacity(1000);
+	let mut all_gone = Vec::with_capacity(1000);
+	for i in 0..1000u32 {
+		let mut id_bytes = [0u8; 16];
+		id_bytes[..4].copy_from_slice(&i.to_be_bytes());
+		id_bytes[4] = 1;
+		let n = Note {
+			id: MsgId(id_bytes),
+			project: format!("example.org/alice/project-{}", i / 100),
+			text: format!("fact #{i}: remember to run cargo test --locked before tagging a release build"),
+			node: "a".into(),
+			session: Some(SessionAddr {
+				node: "a".into(),
+				agent: "claude".into(),
+				id: format!("sess-{i:04}"),
+			}),
+			ts_ms: base_ms + u64::from(i),
+			signed: None,
+		};
+		store_a
+			.note_put(NoteRecord {
+				note: n.clone(),
+				gone_ms: None,
+				seq: 0,
+			})
+			.unwrap();
+		all_notes.push(n);
+
+		let mut gid_bytes = [0u8; 16];
+		gid_bytes[..4].copy_from_slice(&i.to_be_bytes());
+		gid_bytes[4] = 2;
+		let g = NoteGone {
+			id: MsgId(gid_bytes),
+			ts_ms: base_ms + u64::from(i),
+			node: "a".into(),
+		};
+		store_a.note_put(removal(&g, base_ms + u64::from(i))).unwrap();
+		all_gone.push(g);
+	}
+
+	// Batched signing (`sign_own` chunks up to PROOF_MAX_DIGESTS = 512).
+	let t0 = Instant::now();
+	let signed_count = a.sign_own().unwrap();
+	let batch_sign_ms = t0.elapsed().as_millis();
+	assert_eq!(signed_count, 2000);
+	store_a.compact(7).unwrap();
+	let batch_disk_bytes = std::fs::metadata(_da.path().join("state/notes.jsonl")).unwrap().len();
+	let batch_proofs = store_a.notes_and_proofs_read(|_, p| p.len());
+	assert_eq!(batch_proofs, 4, "2000 items / 512 digests = 4 proofs");
+
+	let answers = a.answer(&Digest::default(), true);
+	let batch_wire_bytes: usize = answers
+		.iter()
+		.map(|body| {
+			let b = sc_proto::codec::to_cbor(body).unwrap();
+			assert!(b.len() <= ANSWER_BYTES, "body {} bytes", b.len());
+			assert!(body.proofs.len() <= PROOFS_PER_BODY);
+			b.len()
+		})
+		.sum();
+
+	let t1 = Instant::now();
+	let mut verifications = 0usize;
+	for body in &answers {
+		b.take(
+			&cfg,
+			"a",
+			body,
+			&auth,
+			|| true,
+			|| {
+				verifications += 1;
+				true
+			},
+		)
+		.unwrap();
+	}
+	let batch_verify_ms = t1.elapsed().as_millis();
+	assert_eq!(verifications, 4);
+	assert_eq!(b.list(None, true, &[]).len(), 1000);
+	assert_eq!(b.digest().digest.unwrap().gone.len(), 1000);
+
+	// Naive 1-signature-per-item comparison (exact encoding of 1 composite sig per note + 1 per removal).
+	let sample_note_sig = NoteProof::sign(&id_a, &[note_digest(&all_notes[0])]).unwrap();
+	let sample_gone_sig = NoteProof::sign(&id_a, &[gone_digest(&all_gone[0])]).unwrap();
+	let one_note_cbor = sc_proto::codec::to_cbor(&all_notes[0]).unwrap().len();
+	let one_gone_cbor = sc_proto::codec::to_cbor(&all_gone[0]).unwrap().len();
+	let one_sig_cbor = sc_proto::codec::to_cbor(&sample_note_sig).unwrap().len();
+	let naive_wire_bytes = 1000 * (one_note_cbor + one_sig_cbor) + 1000 * (one_gone_cbor + one_sig_cbor);
+	// Measure exact Store JSONL bytes for one note+proof and one removal+proof on disk.
+	let (dn, _, sn, _) = make_node("m");
+	sn.note_put(NoteRecord {
+		note: all_notes[0].clone(),
+		gone_ms: None,
+		seq: 0,
+	})
+	.unwrap();
+	sn.note_proof_put(sample_note_sig).unwrap();
+	sn.compact(7).unwrap();
+	let one_note_disk = std::fs::metadata(dn.path().join("state/notes.jsonl")).unwrap().len() as usize;
+	let (dg, _, sg, _) = make_node("m");
+	sg.note_put(removal(&all_gone[0], base_ms)).unwrap();
+	sg.note_proof_put(sample_gone_sig).unwrap();
+	sg.compact(7).unwrap();
+	let one_gone_disk = std::fs::metadata(dg.path().join("state/notes.jsonl")).unwrap().len() as usize;
+	let naive_disk_bytes = 1000 * one_note_disk + 1000 * one_gone_disk;
+
+	// Measure pure crypto time for 20 individual signs and verifies to compare against 4 batched ones.
+	let ts = Instant::now();
+	let mut singles = Vec::with_capacity(20);
+	for n in &all_notes[..20] {
+		singles.push(NoteProof::sign(&id_a, &[note_digest(n)]).unwrap());
+	}
+	let single_sign_us = ts.elapsed().as_micros() / 20;
+	let pk_a = id_a.public();
+	let tv = Instant::now();
+	for p in &singles {
+		p.verify(&pk_a).unwrap();
+	}
+	let single_verify_us = tv.elapsed().as_micros() / 20;
+	let naive_frames = naive_wire_bytes.div_ceil(ANSWER_BYTES);
+
+	// Verify batched is dramatically smaller than naive per-item signatures.
+	assert!(
+		batch_wire_bytes * 20 < naive_wire_bytes,
+		"batched wire {batch_wire_bytes} vs naive {naive_wire_bytes}"
+	);
+	assert!(
+		(batch_disk_bytes as usize) * 20 < naive_disk_bytes,
+		"batched disk {batch_disk_bytes} vs naive {naive_disk_bytes}"
+	);
+	eprintln!(
+		"full set (1000 notes + 1000 removals): batched wire={batch_wire_bytes} B ({} frames) disk={batch_disk_bytes} B \
+		 proofs={batch_proofs} sign={batch_sign_ms} ms verify={batch_verify_ms} ms | naive 1-sig/item wire={naive_wire_bytes} B \
+		 (~{naive_frames} frames) disk={naive_disk_bytes} B (2000 sigs, ~{} ms sign, ~{} ms verify at {single_sign_us}/{single_verify_us} us/sig)",
+		answers.len(),
+		(single_sign_us * 2000) / 1000,
+		(single_verify_us * 2000) / 1000,
+	);
 }

@@ -986,6 +986,7 @@ pub(crate) fn info_of(
 		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
 		stash_used_mb,
 		notes_from: sc_notes::notes_from(cfg),
+		notes_signed: true,
 		workspace_from: sc_workspace::workspace_from(cfg),
 		sessions,
 		..Default::default()

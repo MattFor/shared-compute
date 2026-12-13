@@ -1682,6 +1682,7 @@ fn a_note_reaches_the_other_machine_and_shows_once_at_session_start() {
 	let notes = ls.json();
 	assert_eq!(notes[0]["project"], "example.org/alice/app", "{}", ls.stdout);
 	assert_eq!(notes[0]["node"], "a");
+	assert_eq!(notes[0]["signed"], true, "{}", ls.stdout);
 
 	let hook = |id: &str, event: &str| {
 		let input = json!({"session_id": id, "cwd": pb, "hook_event_name": event, "source": "startup"});

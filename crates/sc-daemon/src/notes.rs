@@ -9,13 +9,37 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const HOUR: Duration = Duration::from_secs(3600);
+const MINUTE: Duration = Duration::from_secs(60);
 
 fn error(e: impl std::fmt::Display) -> ApiResponse {
 	ApiResponse::Error { message: e.to_string() }
 }
 
-fn targets(node: &Node) -> Vec<String> {
-	sc_notes::targets(&node.me, &node.cfg(), &node.nodes())
+/// Reachable targets with whether each peer's signed `NodeInfo` announces `notes_signed`.
+fn target_peers(node: &Node) -> Vec<(String, bool)> {
+	let nodes = node.nodes();
+	sc_notes::targets(&node.me, &node.cfg(), &nodes)
+		.into_iter()
+		.map(|name| {
+			let signed = sc_notes::peer_signed(&nodes, &name).unwrap_or(false);
+			(name, signed)
+		})
+		.collect()
+}
+
+/// Send `body` to `to`, stripping every newer field when `to` does not announce `notes_signed`.
+fn send_notes(node: &Node, to: &str, peer_signed: bool, body: &NotesBody) {
+	let legacy;
+	let out = if peer_signed {
+		body
+	} else {
+		legacy = sc_notes::for_legacy(body);
+		if legacy == NotesBody::default() {
+			return;
+		}
+		&legacy
+	};
+	node.send_bg(to, kind::NOTES, out, false);
 }
 
 /// A `NOTES` body from `from`, the origin of its signed envelope.
@@ -29,53 +53,75 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 		Ok(b) => b,
 		Err(e) => return debug!(from = %from, "unreadable notes: {e}"),
 	};
+	let nodes = node.nodes();
+	let writer_auth = |writer: &str| sc_notes::writer_auth(&node.me, &node.key, &cfg, &nodes, writer);
 	let per_hour = u64::from(cfg.notes.per_peer_hour);
 	let quota = || node.quotas.take(from, "notes", HOUR, (per_hour, u64::MAX), 0);
-	match node.notes.take(&cfg.notes, &b, quota) {
+	let sig_quota = || {
+		node.quotas
+			.take(from, "notes-sig", MINUTE, (sc_notes::PROOFS_PER_MINUTE, u64::MAX), 0)
+	};
+	match node.notes.take(&cfg.notes, from, &b, writer_auth, quota, sig_quota) {
 		Ok(t) => {
 			if t.skipped.is_empty() {
-				debug!(from = %from, kept = t.kept, removed = t.removed, dropped = t.dropped, "notes taken");
+				debug!(
+					from = %from,
+					kept = t.kept,
+					removed = t.removed,
+					upgraded = t.upgraded,
+					dropped = t.dropped,
+					"notes taken"
+				);
 			} else {
-				info!(from = %from, kept = t.kept, removed = t.removed, skipped = t.skipped.len(), "notes not kept");
+				info!(
+					from = %from,
+					kept = t.kept,
+					removed = t.removed,
+					upgraded = t.upgraded,
+					skipped = t.skipped.len(),
+					"notes not kept"
+				);
 			}
 			// Passed on at once, so a note crosses a chain of peers; each node passes on only what was new to it.
 			if t.fresh != NotesBody::default() {
-				for to in targets(node).into_iter().filter(|t| t != from) {
-					node.send_bg(&to, kind::NOTES, &t.fresh, false);
+				for (to, peer_signed) in target_peers(node).into_iter().filter(|(t, _)| t != from) {
+					send_notes(node, &to, peer_signed, &t.fresh);
 				}
 			}
 		}
 		Err(e) => warn!(from = %from, "notes not stored: {e:#}"),
 	}
-	// A node sends a digest only to a peer it takes notes from, so the sender takes the answer, whether or not its
-	// new `NodeInfo` has arrived here yet. Bounded per peer.
+	// Answer once this peer's `NodeInfo` has arrived (so we know whether it reads proofs) and within the hourly cap.
 	if let Some(d) = &b.digest
+		&& let Some(peer_signed) = sc_notes::peer_signed(&nodes, from)
 		&& node
 			.quotas
 			.take(from, "notes-digest", HOUR, (sc_notes::DIGESTS_PER_HOUR, u64::MAX), 0)
 	{
-		for a in node.notes.answer(d) {
-			node.send_bg(from, kind::NOTES, &a, false);
+		for a in node.notes.answer(d, peer_signed) {
+			send_notes(node, from, peer_signed, &a);
 		}
 		if let Some(mine) = node.notes.digest_for(from, false) {
-			node.send_bg(from, kind::NOTES, &mine, false);
+			send_notes(node, from, peer_signed, &mine);
 		}
 	}
 }
 
 /// Send `peer` this node's digest, when it takes notes from this node (`force`: even when it got one lately).
 pub(crate) fn sync(node: &Node, peer: &str, force: bool) {
-	if targets(node).iter().any(|t| t == peer)
+	if let Some((_, peer_signed)) = target_peers(node).into_iter().find(|(t, _)| t == peer)
 		&& let Some(d) = node.notes.digest_for(peer, force)
 	{
-		node.send_bg(peer, kind::NOTES, &d, false);
+		send_notes(node, peer, peer_signed, &d);
 	}
 }
 
 /// Send every peer that takes notes from this node its digest (after a config reload).
 pub(crate) fn sync_all(node: &Node) {
-	for t in targets(node) {
-		sync(node, &t, true);
+	for (t, peer_signed) in target_peers(node) {
+		if let Some(d) = node.notes.digest_for(&t, true) {
+			send_notes(node, &t, peer_signed, &d);
+		}
 	}
 }
 
@@ -89,9 +135,11 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 			let (n, cfg) = (node.clone(), node.cfg());
 			let _ = tokio::task::spawn_blocking(move || n.notes.expire(&cfg.notes)).await;
 		}
-		for t in targets(&node) {
-			if !node.notes.digest_sent(&t) {
-				sync(&node, &t, true);
+		for (t, peer_signed) in target_peers(&node) {
+			if !node.notes.digest_sent(&t)
+				&& let Some(d) = node.notes.digest_for(&t, true)
+			{
+				send_notes(&node, &t, peer_signed, &d);
 			}
 		}
 		tokio::time::sleep(TICK).await;
@@ -99,10 +147,10 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 	}
 }
 
-/// Send a new note or removal to every peer that takes notes from this node.
+/// Send a new note or removal (with its writer proof for peers announcing `notes_signed`) to every target peer.
 fn spread(node: &Node, body: &NotesBody) {
-	for t in targets(node) {
-		node.send_bg(&t, kind::NOTES, body, false);
+	for (t, peer_signed) in target_peers(node) {
+		send_notes(node, &t, peer_signed, body);
 	}
 }
 
@@ -115,14 +163,8 @@ pub(crate) fn add(node: &Node, text: &str, cwd: Option<&str>, from: Option<Sessi
 		Some((c, None)) => return error(format!("{c:?} is not an absolute path: give the project's folder")),
 	};
 	match node.notes.add(&cfg.notes, project, text, from) {
-		Ok((note, dropped)) => {
-			spread(
-				node,
-				&NotesBody {
-					notes: vec![note.clone()],
-					..Default::default()
-				},
-			);
+		Ok((note, dropped, body)) => {
+			spread(node, &body);
 			ApiResponse::NoteSaved { note, dropped }
 		}
 		Err(e) => error(format!("{e:#}")),
@@ -144,14 +186,8 @@ pub(crate) fn list(node: &Node, cwd: Option<&str>, all: bool, terms: &[String]) 
 /// `NoteRm`.
 pub(crate) fn remove(node: &Node, id: &str) -> ApiResponse {
 	match node.notes.remove(&node.cfg().notes, id) {
-		Ok(gone) => {
-			spread(
-				node,
-				&NotesBody {
-					gone: vec![gone],
-					..Default::default()
-				},
-			);
+		Ok((_gone, body)) => {
+			spread(node, &body);
 			ApiResponse::Ok
 		}
 		Err(e) => error(format!("{e:#}")),
