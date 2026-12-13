@@ -534,7 +534,7 @@ fn losing_the_right_ends_every_served_frame_and_drops_partial_files() {
 	};
 	assert_eq!(
 		reason,
-		"b does not share workspaces with a: add `workspace` to a's allow there"
+		"b does not share workspaces with a: on b run: shared-compute peer allow a +workspace"
 	);
 	send(
 		WsMsg::Get {
@@ -547,7 +547,7 @@ fn losing_the_right_ends_every_served_frame_and_drops_partial_files() {
 	};
 	assert_eq!(
 		reason,
-		"b does not share workspaces with a: add `workspace` to a's allow there"
+		"b does not share workspaces with a: on b run: shared-compute peer allow a +workspace"
 	);
 	send(
 		WsMsg::Blob {
@@ -764,8 +764,22 @@ fn the_starting_side_takes_only_folders_in_the_list() {
 	assert_eq!(at(&cfg, "listed/proj").unwrap(), "~/listed/proj");
 	assert!(at(&cfg, "other/proj").unwrap_err().to_string().contains("(~/listed)"));
 	// Entries that are relative, empty or missing share nothing.
-	for bad in ["listed", "", "~listed", "~/missing", "~/"] {
+	for bad in [
+		"listed",
+		"",
+		"~listed",
+		"~/missing",
+		"~/",
+		"~//",
+		"~//listed",
+		"~/listed//proj",
+		"~/../",
+	] {
 		assert!(at(&folders(&[bad]), "listed/proj").is_err(), "{bad:?}");
+	}
+	// A folder below the top one, with or without a `/` at its end.
+	for good in ["~/listed/proj", "~/listed/proj/", "~/listed/"] {
+		assert!(at(&folders(&[good]), "listed/proj").is_ok(), "{good:?}");
 	}
 	let abs = home.join("other").display().to_string();
 	assert!(at(&folders(&[&abs]), "other/proj").is_ok());
@@ -829,6 +843,33 @@ fn the_serving_side_refuses_folders_outside_its_list() {
 	assert!(refused(ask(&folders(&["~"]), "~/.hid/proj")).contains("hidden"));
 }
 
+#[test]
+fn a_folder_taken_off_the_list_ends_its_open_passes() {
+	let (_d, ws, home, mut rx) = lone();
+	let key = root::local(&home.join("listed/proj"), &home, &[]).unwrap().key;
+	let pass = MsgId::random();
+	let get = || WsMsg::Get { paths: vec![] };
+	let mut ask = |cfg: &Config, msg: WsMsg| {
+		ws.deliver(cfg, "p", WorkspaceFrame { pass, msg }, true);
+		rx.try_recv().map(|f| f.1.msg)
+	};
+	let open = WsMsg::Open {
+		key,
+		path: "~/listed/proj".into(),
+		one_way: false,
+	};
+	assert!(matches!(ask(&folders(&["~/listed"]), open), Ok(WsMsg::Files { .. })));
+	// The list is read from the config of each frame: the same node, the list changed by a reload.
+	let Ok(WsMsg::Refused { reason }) = ask(&folders(&["~/other"]), get()) else {
+		panic!("expected a refusal")
+	};
+	assert!(reason.contains("workspace folders (~/other)"), "{reason}");
+	assert!(
+		ask(&folders(&["~/listed"]), get()).is_err(),
+		"the pass is gone, also with the folder back in the list"
+	);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mirror_whose_folder_left_the_list_stops_and_says_why() {
 	let (_d, ws, home, _rx) = lone();
@@ -849,6 +890,10 @@ async fn a_mirror_whose_folder_left_the_list_stops_and_says_why() {
 		!e.contains(&home.display().to_string()),
 		"no home path in the text: {e}"
 	);
+	// It can still be removed.
+	store::save_mirrors(&ws.paths, std::slice::from_ref(&m)).unwrap();
+	assert!(ws.unmirror(&folders(&["~/other"]), &m.root, "p").unwrap());
+	assert!(!ws.unmirror(&folders(&["~/other"]), &m.root, "p").unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

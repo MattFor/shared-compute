@@ -968,11 +968,11 @@ fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig)
 /// A node's `*` ("every introduced node it allows") means this node only when it knows that node through an
 /// introduction and may send it the work; then it becomes this node's name, else it goes.
 fn resolve_star(list: &mut Vec<String>, me: &str, applies: bool) {
-	if let Some(i) = list.iter().position(|n| n == "*") {
-		list.remove(i);
-		if applies && !list.iter().any(|n| n == me) {
-			list.push(me.into());
-		}
+	let had = list.iter().any(|n| n == "*");
+	// Every `*`: the list is the other node's claim and may repeat it.
+	list.retain(|n| n != "*");
+	if had && applies && !list.iter().any(|n| n == me) {
+		list.push(me.into());
 	}
 }
 
@@ -1208,6 +1208,11 @@ mod tests {
 		let mut named = vec!["me".to_string(), "*".to_string()];
 		resolve_star(&mut named, "me", true);
 		assert_eq!(named, ["me"]);
+		for applies in [true, false] {
+			let mut twice = vec!["*".to_string(), "*".to_string()];
+			resolve_star(&mut twice, "me", applies);
+			assert_eq!(twice.concat(), if applies { "me" } else { "" }, "no * stays");
+		}
 	}
 
 	#[test]

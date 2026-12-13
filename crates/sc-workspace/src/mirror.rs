@@ -102,7 +102,8 @@ impl Workspaces {
 
 	/// Remove the mirror of `cwd`'s project with `peer`; whether there was one.
 	pub fn unmirror(&self, cfg: &Config, cwd: &str, peer: &str) -> Result<bool> {
-		let root = self.folder(cfg, cwd)?.root.display().to_string();
+		// Not `folder`: the mirror of a folder that left the list must still go.
+		let root = self.unlisted(cfg, cwd)?.root.display().to_string();
 		self.edit_mirrors(|all| {
 			let n = all.len();
 			all.retain(|x| x.node != peer || x.root != root);

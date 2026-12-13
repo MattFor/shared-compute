@@ -213,8 +213,11 @@ impl Key {
 	fn fits(&self, item: &str) -> bool {
 		match self.kind {
 			Folders => {
+				// `~//x` would name `/x`, not a folder in the home folder.
+				let plain = |r: &str| !r.contains('\\') && r.split('/').all(|c| !c.is_empty());
+				let in_home = item.strip_prefix("~/").is_some_and(|r| plain(r.trim_end_matches('/')));
 				item.len() <= 4096
-					&& (item == "~" || item.starts_with("~/") || Path::new(item).is_absolute())
+					&& (item == "~" || in_home || Path::new(item).is_absolute())
 					&& !item.split(['/', '\\']).any(|c| c.starts_with('.'))
 					&& !item.chars().any(crate::text::is_hidden)
 			}
@@ -367,6 +370,10 @@ mod tests {
 		assert_eq!(list("~"), toml::Value::Array(vec!["~".into()]));
 		assert!(k.parse(&vec!["~/a"; LIST_MAX + 1].join(",")).is_err());
 		assert!(k.parse("~/a\u{202e}b").is_err(), "no hidden characters");
+		for bad in ["~/", "~//", "~//work", "~/a//b", r"~/a\b"] {
+			assert!(k.parse(bad).is_err(), "{bad:?} is not a folder in the home folder");
+		}
+		assert_eq!(list("~/a/b/"), toml::Value::Array(vec!["~/a/b/".into()]));
 	}
 
 	#[test]
