@@ -414,7 +414,7 @@ shared-compute run --no-inputs --keep-remote -- ./generate-dataset
 Results kept remotely come back into the folder the job ran in with `stash get ID`, by the same rules as files a
 job brings back: a new file only when `--out` asked for it (or at the top of a `--no-inputs` job's folder), nothing
 hidden, no new executable bit. `stash get` names each file it left out; `stash get ID --to DIR` puts new files in
-another folder.
+another folder, and `stash get ID --to DIR --as-sent` takes every file there as it was sent.
 
 ## Tunnels
 

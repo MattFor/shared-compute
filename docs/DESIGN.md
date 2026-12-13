@@ -549,7 +549,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   folder; nothing lands through a symlinked folder; an executable bit stays only when `outputs` matched or the
   local file has it; modes and names follow the Artefacts rules. The same rules hold for `--to` the job's folder, a
   folder inside it or one above it. `--to` another folder takes new files too, but still no hidden path and no new
-  executable bit unless `outputs` matched. As with every `get`, a different file in the way stays, and the fetched
+  executable bit unless `outputs` matched; the notes then name `--as-sent`. `--to` another folder with `--as-sent`
+  (`StashGet.as_sent`) takes every file as it was sent, hidden paths and executable bits included; the path checks
+  (no `..`, no symlinked folder) still hold, and `--as-sent` into the job's folder is refused. As with every `get`, a different file in the way stays, and the fetched
   copy goes beside it as `NAME.from-stash`. Files left out are named on the `StashGet` stream as `Note`s (the first 50), and
   `--delete-remote` then keeps the item on its holder. A kept record from before these rules has none, and one
   from before `StashEntry.kept` has neither the flag nor a file list: `get` refuses both in the job's folder and
@@ -1256,7 +1258,7 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
-  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote } | StashList | StashRm { id }
+  StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
   Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
@@ -1891,7 +1893,7 @@ shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT.
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME]
 shared-compute jobs | cancel JOB
-shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR] [--delete-remote] | ls | rm ID
+shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts

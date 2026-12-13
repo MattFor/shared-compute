@@ -174,6 +174,10 @@ pub enum ApiRequest {
 		/// Delete it from the holder after it arrived intact.
 		#[serde(default)]
 		delete_remote: bool,
+		/// Kept job results into `to`, outside the job's folder: every file as it was sent, hidden paths and
+		/// executable bits included (DESIGN.md, Kept results).
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		as_sent: bool,
 	},
 	/// This node's stashed items.
 	StashList,

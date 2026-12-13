@@ -393,9 +393,19 @@ pub async fn stash(paths: &Paths, cmd: StashCmd, json: bool) -> Result<i32> {
 				remove_local,
 			}
 		}
-		StashCmd::Get { id, to, delete_remote } => {
+		StashCmd::Get {
+			id,
+			to,
+			delete_remote,
+			as_sent,
+		} => {
 			let to = to.as_deref().map(absolute).transpose()?;
-			ApiRequest::StashGet { id, to, delete_remote }
+			ApiRequest::StashGet {
+				id,
+				to,
+				delete_remote,
+				as_sent,
+			}
 		}
 	};
 	let mut failed = None;

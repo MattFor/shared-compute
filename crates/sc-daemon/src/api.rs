@@ -299,10 +299,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::End
 		}
-		ApiRequest::StashGet { id, to, delete_remote } => {
+		ApiRequest::StashGet {
+			id,
+			to,
+			delete_remote,
+			as_sent,
+		} => {
 			let stash = node.stash.clone();
 			let (tx, rx) = mpsc::channel(64);
-			let task = tokio::spawn(async move { stash.get(&id, to, delete_remote, tx).await });
+			let task = tokio::spawn(async move { stash.get(&id, to, as_sent, delete_remote, tx).await });
 			drain(rx, w).await?;
 			if let Ok(Ok(left)) = task.await {
 				for message in left {

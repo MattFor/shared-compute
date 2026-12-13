@@ -493,6 +493,10 @@ enum StashCmd {
 		/// Delete it from the holder once it arrived intact.
 		#[arg(long)]
 		delete_remote: bool,
+		/// Kept job results: take every file as it was sent, hidden paths and executable bits included (only with
+		/// --to DIR outside the job's folder).
+		#[arg(long, requires = "to")]
+		as_sent: bool,
 	},
 	/// Items stashed elsewhere.
 	Ls,

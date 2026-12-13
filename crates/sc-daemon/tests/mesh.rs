@@ -395,6 +395,7 @@ async fn three_nodes_end_to_end() {
 			id: kept.id.clone(),
 			to: None,
 			delete_remote: true,
+			as_sent: false,
 		})
 		.await;
 	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
@@ -435,6 +436,7 @@ async fn three_nodes_end_to_end() {
 			id: entries[0].id.clone(),
 			to: None,
 			delete_remote: true,
+			as_sent: false,
 		})
 		.await;
 	assert!(matches!(get.last(), Some(ApiResponse::Ok)), "{get:?}");
