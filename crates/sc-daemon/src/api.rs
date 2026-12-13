@@ -351,7 +351,12 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
-		ApiRequest::Invite { group, ttl_s, uses } => return invite(node, group, ttl_s, uses, r, w).await,
+		ApiRequest::Invite {
+			group,
+			ttl_s,
+			uses,
+			no_mdns,
+		} => return invite(node, (group, no_mdns), ttl_s, uses, r, w).await,
 	};
 	send(w, &answer).await
 }
@@ -360,14 +365,14 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 /// The invite lasts as long as the client stays connected, up to its time.
 async fn invite(
 	node: &Arc<Node>,
-	group: String,
+	(group, no_mdns): (String, bool),
 	ttl_s: u64,
 	uses: u32,
 	r: &mut Reader,
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
 	use crate::team::{self, Event};
-	let (slot, code, mut events) = match team::open(node, &group, uses) {
+	let (slot, code, mut events) = match team::open(node, &group, uses, !no_mdns) {
 		Ok(x) => x,
 		Err(e) => return send(w, &error(format!("{e:#}"))).await,
 	};

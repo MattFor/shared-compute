@@ -267,11 +267,10 @@ interfaces that are up, never `0.0.0.0`. To close a listener, remove it from `tc
 
 ## `[discovery]`
 
-| key    | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
-|--------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mdns` | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
-
-Open invites are advertised on the local network while they last, whatever `mdns` says, so `join` can find them.
+| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
+|---------------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
+| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                                         |
 
 ## `[[group]]`
 

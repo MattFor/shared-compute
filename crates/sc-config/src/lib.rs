@@ -629,12 +629,23 @@ impl Default for WorkspaceConfig {
 }
 
 /// `[discovery]`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoveryConfig {
 	/// Advertise the TCP listener on the local network (mDNS, name and key fingerprint only) and dial peers found
 	/// there directly, before their configured `dial`.
 	pub mdns: bool,
+	/// Advertise an open invite on the local network, so `join` finds it without `--at`.
+	pub invite_mdns: bool,
+}
+
+impl Default for DiscoveryConfig {
+	fn default() -> Self {
+		Self {
+			mdns: false,
+			invite_mdns: true,
+		}
+	}
 }
 
 /// `[[group]]`: peers that see only each other and this node, with shared default rights.
@@ -1324,6 +1335,18 @@ pub fn init(paths: &Paths, name: Option<&str>) -> Result<(Config, Identity)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn invite_mdns_is_on_unless_the_config_turns_it_off() {
+		let d = |t: &str| {
+			toml::from_str::<Config>(&format!("name = \"a\"\n{t}"))
+				.unwrap()
+				.discovery
+		};
+		assert!(d("").invite_mdns && d("[discovery]\nmdns = true").invite_mdns);
+		assert!(!d("[discovery]\ninvite_mdns = false").invite_mdns);
+		assert!(!d("").mdns);
+	}
 
 	#[test]
 	fn init_load_roundtrip() {

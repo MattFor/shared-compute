@@ -345,14 +345,18 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   minutes, never longer than it stays known; removing the introducer, or its `introduce`, from the config ends its introductions at once, and so does moving it
   into another scope (a group, or out of one). A claim holds its
   name while its introducer lists it and for those 10 minutes after: no other introducer takes the name meanwhile,
-  whatever the order of names: the name keeps its key and scope. Only once its introducer stops listing it may
-  another introducer of its scope that lists the same key become its sponsor, within that one's cap of names; the
-  node then has that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
+  whatever the order of names: the name keeps its key and scope. Another introducer of its scope that lists the same key
+  becomes its sponsor only after those 10 minutes, as for a new name, within that one's cap of names; the node then has
+  that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
+- A `NodeInfo` is at most 64 KiB encoded. A node refuses a larger one where it arrives, before it stores or relays it,
+  and logs the sender once. A node cuts its own session list first when it would be over, and logs that. A peer entry
+  costs about 2.7 KB (its key) and a prekey about 6.4 KB, so a node that vouches for more than about 15 others is over.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
-  skip nodes that would refuse.
+  skip nodes that would refuse. `nodes`, `caps`, `where` and the MCP views show a received `*` only as this node's own
+  name, when it knows that node through an introduction and may send it the work; otherwise they drop it.
 - A node with `jobs.max_jobs = 0` never runs jobs (for small or fragile machines). `jobs.auto_place = false` means it
   runs jobs only when targeted explicitly (`--on NAME`).
 - A peer with `group = "NAME"` has its group's `allow` and `send`; its own lists may only narrow them. What a group
@@ -1102,10 +1106,11 @@ restart only when they differ.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
-TXT `invite=SLOT`) whatever `[discovery] mdns` says, and closes after its last joiner (`uses`, 1 by default, at most
+TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
+need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
 32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
@@ -1498,6 +1503,7 @@ max_pending = 32                # unauthenticated connections at once
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
+invite_mdns = true              # advertise an open invite on the LAN (invite --no-mdns: not this one)
 
 [[group]]
 name = "hack"
@@ -1848,7 +1854,7 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,no
                    rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER

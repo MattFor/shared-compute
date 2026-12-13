@@ -652,6 +652,7 @@ async fn invite_for(h: &Home, group: &str, uses: u32) -> (String, Client) {
 		group: group.into(),
 		ttl_s: 120,
 		uses,
+		no_mdns: false,
 	};
 	c.start(&req).await.unwrap();
 	match c.next().await.unwrap() {
@@ -1293,6 +1294,7 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 			group: "team".into(),
 			ttl_s: 60,
 			uses: 33,
+			no_mdns: false,
 		})
 		.await;
 	assert!(
@@ -1441,6 +1443,7 @@ async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
 			group: "team".into(),
 			ttl_s: 60,
 			uses: 1,
+			no_mdns: false,
 		})
 		.await;
 	assert!(

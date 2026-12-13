@@ -2079,6 +2079,17 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 		err.contains("join 3-amber-delta --at HOST:PORT   (HOST: an address of this machine"),
 		"{err}"
 	);
+	assert!(err.contains("finds this node on the local network"), "{err}");
+	let o = sc(f.path(), &["invite", "--no-mdns"], "", &[]);
+	let err = text(&o.stderr);
+	assert!(
+		!err.contains("local network") && err.contains("--at HOST:PORT"),
+		"{err}"
+	);
+	assert!(matches!(
+		f.seen().last(),
+		Some(ApiRequest::Invite { no_mdns: true, .. })
+	));
 	let o = sc(f.path(), &["invite", "--uses", "3"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert_eq!(text(&o.stdout), "");
