@@ -10,6 +10,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 scripts/build-release        # the static musl binaries CI builds
 ```
 
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`. It checks the tag against the workspace version and
+attaches archives and SHA-256 checksums to a GitHub release. It does not publish crates.
+
 macOS and Windows code compiles from Linux too: `rustup target add x86_64-apple-darwin x86_64-pc-windows-gnu`,
 then `cargo clippy --workspace --all-targets --target TARGET -- -D warnings` for each. The `Ports` workflow builds
 and tests natively on both; it runs only when started by hand.

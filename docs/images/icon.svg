@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>shared-compute</title>
+  <rect width="512" height="512" rx="56" fill="#17191c"/>
+  <g transform="translate(64 64) scale(1.5)" fill="#f2efe8">
+    <path d="M48 24H208V64H88V108H133L93 148H48Z"/>
+    <path d="M208 232H48V192H168V148H123L163 108H208Z"/>
+  </g>
+</svg>

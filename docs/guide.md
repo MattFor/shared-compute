@@ -10,7 +10,7 @@ Requirements:
 - macOS or Windows (tested on macOS 15 and Windows 11, x86_64). Messages, files, jobs, stashes and tunnels work the
   same there; what differs is under [Other operating systems](#other-operating-systems).
 - ssh between machines, or a private network. Each pair needs a way in one direction only.
-- Rust 1.89 or newer to build.
+- Rust 1.89 or newer to build from source.
 - Optional on machines that run jobs: `nice`, `ionice`, `taskset` (Unix); `curl` 7.20.2 or newer for `fetch` (Windows 10
   and later ship one); Git for Windows for jobs written for `sh` on Windows.
 
@@ -18,6 +18,12 @@ Requirements:
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
 `--autostart` takes `desktop`, `systemd` or `runit`. Without the script:
 `cargo install --locked --path crates/shared-compute`, then `shared-compute init`.
+
+Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
+Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
+static. Releases also include a `SHA256SUMS` file. On Linux or macOS, extract the binary and install it with
+`mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
+`shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
 
 On macOS and Windows: `cargo install --locked --path crates/shared-compute` (the binary lands in `~/.cargo/bin`),
 then `shared-compute init`. To start the daemon at login, macOS uses the launchd agent in
