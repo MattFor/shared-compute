@@ -1490,6 +1490,9 @@ async fn run_job<'a>(
 		s.take_frames(job, true, &mut frx);
 		sync_in(job, &spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
 		s.take_frames(job, false, &mut frx);
+		if let Some(l) = sink.log() {
+			l.inputs_in();
+		}
 	} else {
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
 	}

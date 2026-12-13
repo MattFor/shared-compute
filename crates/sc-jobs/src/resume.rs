@@ -165,6 +165,23 @@ impl Log {
 		st.tasks.push(tokio::spawn(replay).abort_handle());
 	}
 
+	/// The job has all its inputs: a `Need` sent again asks for nothing, so a new daemon sends no input twice (the
+	/// files there may have changed since, the job's own results among them).
+	pub(crate) fn inputs_in(&self) {
+		let mut st = lock(&self.st);
+		let State { items, bytes, .. } = &mut *st;
+		for (_, item, w) in items.iter_mut() {
+			if let Item::Msg(m) = item
+				&& matches!(**m, JobMsg::Need { .. })
+			{
+				**m = JobMsg::Need { paths: Vec::new() };
+				let now = weight(m);
+				*bytes = *bytes - *w + now;
+				*w = now;
+			}
+		}
+	}
+
 	/// The origin has every frame up to `seq`.
 	pub(crate) fn got(&self, seq: u32) {
 		let mut st = lock(&self.st);
