@@ -105,12 +105,23 @@ dialer reports a version error and retries with backoff, so the link comes up on
 never falls back to 2. On a `[listen]` TCP port a connection may instead open with `SCJ1`: that is a join (see Teams).
 
 ```text
-Frame = Envelope | Ack | Ping | Pong | Close        (Hello and Auth were protocol 1 and are never sent)
+Frame = Envelope | Ack | Ping | Pong | Close | Beat | Want   (Hello and Auth were protocol 1 and are never sent)
 LinkHello { hello: Hello, sig: bytes, kem: bytes, migration: bytes }   each side's identity message payload
 Hello { proto: u16, name, key: bytes, nonce (unused), features: Vec<String>, software: String }
+Beat { ts_ms: u64, hb: Heartbeat }
+Want(String)
 ```
 
 - `Envelope`: below. `Ack { id }`: hop-level receipt (the next hop has it). `Close { reason }`.
+- `Hello.features`: what this end of the link takes. `beat` is the only one: the node takes `Beat` and `Want`
+  frames. A node sends either frame only on a link whose peer listed `beat`; a node one version older lists nothing
+  and would drop the link on a frame it cannot read. The handshake authenticates `Hello`, so the list holds for the
+  link's lifetime.
+- `Beat`: the sender's own heartbeat, unsigned (see Routing). The link authenticates it, so it speaks only for the
+  link's peer: it has no name in it, is never relayed, and its `links` count for routing only as the peer's own.
+  `ts_ms` is the sender's clock, so beats and its signed gossip order on one clock.
+- `Want(name)`: "send me the newest `NodeInfo` you hold of this node". The answer is that signed envelope with ttl
+  1, only when the node is in the asker's scope (as the link-up replay below); otherwise nothing.
 - `Hello.key`: the 2649-byte composite identity key.
 - `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v2" || noise static key ||
   handshake hash || ML-KEM ciphertext`, binding this handshake's Noise key and KEM exchange to the node.
@@ -153,21 +164,21 @@ Dest = Node(String) | Broadcast
   `PresenceTouch` may: any other kind arriving as a broadcast is dropped at the first hop, before it takes a seen id
   or is flooded. Known kinds:
 
-| kind   | body                                                                                                                                                                          | to                                                |
-|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------|
-| 1      | `NodeInfo`                                                                                                                                                                    | Broadcast, when it changes (and every 10 minutes) |
-| 6      | `Heartbeat { seq, load, slots, links, presence, net }`                                                                                                                        | Broadcast, every 15 s (30 s on a metered uplink)  |
-| 7      | `StashFrame`                                                                                                                                                                  | Node                                              |
-| 8      | `TunnelFrame`                                                                                                                                                                 | Node                                              |
-| 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)                  |
-| 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                         |
-| 11     | `NotesBody`                                                                                                                                                                   | Node (own peers that take notes, see Notes)       |
-| 12     | `WorkspaceFrame`                                                                                                                                                              | Node (own peers that serve workspaces)            |
-| 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                                 |
-| 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                                 |
-| 4      | `JobFrame`                                                                                                                                                                    | Node                                              |
-| 5      | `E2eAck { id }`                                                                                                                                                               | Node (the origin of `id`)                         |
-| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end                                                                                            | Node                                              |
+| kind   | body                                                                                                                                                                          | to                                          |
+|--------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
+| 1      | `NodeInfo`                                                                                                                                                                    | Broadcast, when it changes (see Routing)    |
+| 6      | `Heartbeat { seq, load, slots, links, presence, net }`                                                                                                                        | Broadcast, as needed (see Routing)          |
+| 7      | `StashFrame`                                                                                                                                                                  | Node                                        |
+| 8      | `TunnelFrame`                                                                                                                                                                 | Node                                        |
+| 9      | `Notice` plus `fallback: bool` (run `fallback_command` instead of showing it)                                                                                                 | Node (the one chosen to show it)            |
+| 10     | `PresenceTouch`                                                                                                                                                               | Broadcast                                   |
+| 11     | `NotesBody`                                                                                                                                                                   | Node (own peers that take notes, see Notes) |
+| 12     | `WorkspaceFrame`                                                                                                                                                              | Node (own peers that serve workspaces)      |
+| 2      | `Chat`                                                                                                                                                                        | Node or Broadcast                           |
+| 3      | `ChatReceipt { msg_id, session, state: Delivered or Read }`; to a group without `share_sessions`, only one `Delivered` with an empty agent and id (the node), sent on arrival | Node (the sender)                           |
+| 4      | `JobFrame`                                                                                                                                                                    | Node                                        |
+| 5      | `E2eAck { id }`                                                                                                                                                               | Node (the origin of `id`)                   |
+| 0x8000 | `Sealed { prekey, enc, ct }`: a unicast body, its kind and codec sealed end to end                                                                                            | Node                                        |
 
 Relays verify the signature and that `from`/`key` is a known node before forwarding; they drop expired (`ts_ms`
 older than 7 days or more than 5 minutes in the future), duplicate (seen-id cache), zero-ttl envelopes and those with
@@ -187,12 +198,19 @@ the clock was set is not rejected forever.
   for every node and routes unicast envelopes along the shortest path (BFS). A link between two other nodes counts
   only when both list it in their own signed gossip, so no node can claim links it lacks to become everyone's next
   hop. Among equally short paths, the one with fewer introduced (not configured) relays wins, then the first hop's
-  name. A node is **online** when a `NodeInfo` or `Heartbeat` from it is younger than `mesh.offline_s` (60 s).
+  name. A beat counts here as its sender's own heartbeat.
+- A node is **online** when this node heard from it (a `NodeInfo`, `Heartbeat` or beat) within `mesh.offline_s`
+  (60 s). A node this one routes to but has no link to gets 10 minutes more, since it heartbeats every 5 minutes
+  (below). A dead node does not keep that: its neighbours drop their links to it (at most 45 s of silence), their
+  next beat or heartbeat stops listing it, and with no route left the 60 s rule applies. A direct neighbour always
+  gets the 60 s rule. Gossip older than 30 minutes is never a sign of life.
 - A relay may still drop what it should forward: every other custody resend takes the best path around the usual
   path's relays when there is one, and a destination sends its `E2eAck` back over the link the envelope came in on.
 - Broadcast envelopes are flooded to every link except the one they came in on, deduplicated by id. A relay also
-  skips a `Heartbeat`'s origin and the links that heartbeat lists: they had it from the origin. With a 4.7 KB
-  signature on each copy, four nodes that all link to each other send each heartbeat 3 times, not 9.
+  skips the origin of a `Heartbeat` or `NodeInfo` and the links the origin lists: the origin sends each scope's copy
+  to every link of that scope. With a 4.7 KB signature on each copy, four nodes that all link to each other send
+  each heartbeat 3 times, not 9. A neighbour that lost a `NodeInfo` gets it back on request or by the refresh
+  (below).
 - Delivery is at-least-once with **origin custody**: the origin keeps a unicast `Chat` or `JobFrame` (control frames
   only, not bulk data) in its outbox until the destination's `E2eAck` arrives, re-sending when a route appears, for
   up to `mesh.outbox_days` (7). Destinations deduplicate by id. Relays keep nothing. Each record keeps the scope
@@ -202,11 +220,45 @@ the clock was set is not rejected forever.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
-- Gossip cost: a full `NodeInfo` (capabilities, sessions) travels only when it changes; the 15 s `Heartbeat` carries
-  only load, slots and links. A session's `last_seen_ms` or `cwd` alone is not a change: a new `cwd` travels with the next change or the 10-minute refresh. A new link first gets the
-  `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a `NodeInfo` from a node it
-  does not know yet). The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists
-  its peers.
+- Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
+  changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
+  has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
+  that on a metered uplink, but at least twice in each `offline_s`) a node sends its heartbeat, per scope:
+  - **A scope whose nodes all take beats** (each link's peer listed `beat`, each routed node's `NodeInfo.features`
+    says `beat`): a `Beat` of about 350 bytes on each link of the scope. The signed heartbeat (5.2 KB) goes only
+    while the scope has nodes this node routes to but has no link to: every 5 minutes, and at once when such a node
+    appears or when what notices and placement go by changes (a person becomes active or stops being active here
+    by `presence.active_s`, the rest of the presence but its ages and focused window, the uplink). On those ticks
+    it replaces the beats. The `NodeInfo` goes again once a day. So a far node's idle time and load are up to 5
+    minutes old.
+  - **Any other scope** (a link or a routed node takes no beats, or its `NodeInfo` has not come yet): the signed
+    heartbeat every interval and the `NodeInfo` again every 10 minutes, as before beats. A scope that comes to hold
+    a node known to take none gets this node's `NodeInfo` at once.
+
+  A heartbeat or beat names its sender's `NodeInfo.seq` for that scope. A node that holds an older one (or none)
+  sends a `Want` for it on the link it came on, at most once in 30 s for each node (and for the same `seq` once in
+  10 minutes: a peer that sees that node in another scope never has it). A `NodeInfo` older than 30 minutes, from a
+  link-up replay or a `Want` answer, counts only once that node's own heartbeat or beat names its `seq`; until then
+  it is held aside, one for each node. Envelopes older than 7 days are dropped as always. A node's `NodeInfo` can
+  arrive before an introduction gives its key, and is then dropped: when a link peer's `NodeInfo` introduces nodes
+  of its scope that this node holds no `NodeInfo` of, it sends a `Want` for each to that peer at once (same limits).
+
+  Measured on idle in-process meshes with busy `NodeInfo`s (`idle_traffic_per_link_and_hour`), the most bytes on one
+  link in one direction per hour:
+
+  | mesh                          | before beats | with beats |
+  |-------------------------------|--------------|------------|
+  | 4 nodes, all linked           | 1.75 MB      | 94 KB      |
+  | 2 hubs and 2 leaves           | 3.00 MB      | 157 KB     |
+  | a hub and 6 leaves of a group | 8.34 MB      | 412 KB     |
+
+  The 5-minute far heartbeat is the trade-off: a faster one costs 5.2 KB for each far node on each link, a slower
+  one leaves a far node that hangs without dropping its links online for longer.
+
+- A new link first gets the `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a
+  `NodeInfo` from a node it does not know yet). When its peer takes beats it then gets the newest signed heartbeat
+  held of each of those nodes (under 30 minutes old), which vouches for a `NodeInfo` older than that, and a beat.
+  The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists its peers.
 
 ## Encryption
 
@@ -372,6 +424,7 @@ NodeInfo {
   auto_place: bool,
   notes_from: Vec<String>,             // config peers outside groups this node takes notes from (see Notes)
   workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
+  features: Vec<String>,               // "beat": it takes link beats (see Routing); set by the mesh
   sessions: Vec<SessionInfo>,
   prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
   migration: bytes,                    // see Encryption, Migration from protocol 2
@@ -521,10 +574,32 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   reserve (the lowest-numbered CPUs); sets may overlap. A node is **in use** while its own presence shows a person
   active within `presence.active_s` (the test notice routing uses): new jobs then start only inside the smaller
   room, and running jobs go on. A waiting job looks again when a job ends, when a reading arrives and every 5 s.
+  Room goes to waiting jobs in arrival order: a job takes it only when no job waits before it, and one that arrives
+  while others wait is refused or queues behind them. A waiting job holds later ones back for at most 10 minutes
+  from its arrival: a wide job gets the room narrow ones free, and a job that does not fit by then (or one sent to
+  stall others) stops blocking. (Slots mode keeps arrival order through its semaphore.)
+  A job whose `mem_mb` is above the total memory less the floor could never start, so it is refused even with
+  `queue_s`: it would hold every later job back.
   With `queue_s`, a job whose `mem_mb` the node lacks now waits instead of being refused. Every value is this
   node's own reading, except that a `PresenceTouch` from a node it sends notices to counts towards "in use", as for
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
   names it.
+
+  A job that runs on a **device of its own** here is admitted by that device, not by the CPU room: the runner it
+  goes through (`best_runner`, a VM or a container), else a `gpu/...` capability it needs. It takes the device's one
+  slot (a named lock, as for an `exclusive` capability), so one such job runs on each device at a time, and is
+  charged no CPUs. The ceiling, `jobs.max_load` and the memory floor (with its own `mem_mb`) still bind it, and it
+  waits in no queue. Placement shows such a node as eligible with `DEVICE takes it by its own slot` even while it
+  is `full now`.
+
+  A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
+  waiting keeps the mode it began in, and the new mode's ceiling does not count it.
+
+  A load-mode node that fills up or gets room again sends a heartbeat at once instead of at the next interval: at
+  most two at once, then one per `mesh.gossip_s`, so its beats at most double. New `slots` in a heartbeat start a
+  heartbeat round in the mesh at once and put the next round an interval later. A direct neighbour thus sees the
+  room within about one reading (2 s), and its `where` line changes. `NodeInfo` carries the load and slots of the
+  newest heartbeat, so a `NodeInfo` never undoes a beat.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no

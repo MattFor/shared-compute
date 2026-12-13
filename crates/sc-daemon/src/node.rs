@@ -427,6 +427,8 @@ impl Node {
 	/// notices use).
 	pub async fn meter_loop(self: Arc<Self>) {
 		let mut meter = sc_caps::Meter::new();
+		// Heartbeats this loop may still send at once, refilled one per `gossip_s`: see below.
+		let mut kicks = (2.0_f64, Instant::now());
 		loop {
 			let Ok((m, back)) = tokio::task::spawn_blocking(move || {
 				let r = meter.read();
@@ -447,6 +449,15 @@ impl Node {
 				mem_avail_mb: m.mem_avail_mb,
 				in_use,
 			});
+			// A load-mode node that fills up or gets room again tells its links at once (the mesh beats new slots),
+			// not at the next heartbeat; with the bucket, beats at most double whatever the readings do.
+			let full = |s: &Slots| s.auto && (s.room == 0 || s.busy >= s.max);
+			let g = self.cfg().mesh.gossip_s.max(1) as f64;
+			kicks = ((kicks.0 + kicks.1.elapsed().as_secs_f64() / g).min(2.0), Instant::now());
+			if full(&self.executor.slots()) != full(&self.heartbeat.borrow().slots) && kicks.0 >= 1.0 {
+				kicks.0 -= 1.0;
+				self.beat().await;
+			}
 			tokio::time::sleep(METER_EVERY).await;
 		}
 	}
@@ -878,7 +889,7 @@ impl Node {
 	}
 
 	/// Re-read the config: the mesh (peers, policy), probes, presence and what `NodeInfo` advertises follow it.
-	/// Jobs, stash and tunnels keep the config they started with until the daemon restarts.
+	/// Jobs (but `jobs.admit`), stash and tunnels keep the config they started with until the daemon restarts.
 	pub fn reload(&self) -> Result<()> {
 		let cfg = Config::load(&self.paths)?;
 		if cfg.name != self.me {
@@ -889,8 +900,14 @@ impl Node {
 			)
 		}
 		let e = &self.engines;
+		// `jobs.admit` switches here; the rest of `[jobs]` is the executor's startup config.
+		self.executor.set_admit(cfg.jobs.admit);
+		let jobs = sc_config::JobsConfig {
+			admit: e.jobs.admit,
+			..cfg.jobs.clone()
+		};
 		let stale: Vec<&str> = [
-			("[jobs]", cfg.jobs != e.jobs),
+			("[jobs]", jobs != e.jobs),
 			("[stash]", cfg.stash != e.stash),
 			("[tunnel]", cfg.tunnel != e.tunnel),
 			("[files]", cfg.files != e.files),

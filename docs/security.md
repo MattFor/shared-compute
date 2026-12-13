@@ -108,6 +108,17 @@ beat introduced ones; and an origin's custody resends alternate between the shor
 relays, while destinations acknowledge back over the link a message came in on. A relay can still delay traffic that
 has no other path, but not hold it for the whole custody time when another path exists.
 
+A link beat (DESIGN.md, Routing) is not signed: the link's handshake authenticates it, so it is taken only as the
+link peer's own heartbeat, with the gate an envelope from that peer passes (its key still known, `message`). It names
+no node, is never relayed, and its `links` count only as the peer's half of a link, as in its signed gossip. A beat
+is sent only on a link whose peer advertised `beat` in its handshake, and carries the link scope's view (a group gets
+no presence, no interface name, only its own links), as a signed heartbeat to that scope does.
+
+A node heard only through relays stays online up to 10 minutes longer than a direct neighbour (it heartbeats every
+5 minutes). A relay that drops its link to it removes the route, and with it the longer window. A relay that keeps
+listing a dead link keeps a dead node looking reachable for at most those 10 minutes, and traffic to it waits in
+custody as for any lost path.
+
 ## Encryption
 
 Every key exchange and signature pairs a post-quantum algorithm with a classical curve. Traffic recorded today stays
@@ -224,6 +235,22 @@ here read or not: the oldest read ones make room). Each limit per node counts on
 bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
+
+A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most two beats a second from
+a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is
+answered with at most 256 KiB of `NodeInfo` per link and minute, only with the signed envelope it already holds of
+a node in the asker's scope, never the asker's own, and with silence otherwise; past the budget, a request costs no
+encoding. This node asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and
+keeps at most one held-aside `NodeInfo` for each node. A link peer whose `NodeInfo` introduces nodes this node holds
+no `NodeInfo` of gets one `Want` for each, within the same limits and the introduction limits below.
+
+In load mode a job that names a runner or a GPU of this node skips the CPU room: a peer allowed `jobs` can use that
+to start a CPU-heavy job on a full node. It gets one such job per device at a time, within `jobs.max_jobs`,
+`jobs.max_load` and the memory floor, pinned to `cpus_per_job` CPUs, and a group's own `max_jobs` still applies. A
+node that must not take such jobs while busy sets `jobs.max_load`. Waiting load-mode jobs start in arrival order,
+so a queued job holds later ones back, but for at most 10 minutes from its arrival, whatever its `queue_s`. One that
+could never fit (its `mem_mb` above the total memory less the floor) is refused at once. A group's waiting jobs hold
+its `max_jobs` slots.
 
 What a node says about itself in its `NodeInfo` is cleaned and capped when it arrives, before this node keeps or
 shows it (the signed original is relayed unchanged). Control characters, bidi controls and line separators go from
@@ -464,6 +491,9 @@ drops an envelope whose `ttl` is over 16 (origins send 8).
 ## Replay window
 
 - An envelope older than 7 days, or more than 5 minutes in the future, is dropped.
+- A `Heartbeat` or beat older than 30 minutes is dropped. A `NodeInfo` older than 30 minutes is taken only when the
+  node's own fresh heartbeat or beat names its `seq`, so a stored copy can still reach a new neighbour, but a replayed
+  old one cannot bring back what the node no longer says. Only gossip under 30 minutes old counts as a sign of life.
 - Every envelope id seen is kept on disk for 8 days, longer than that window, so nothing can be replayed after a
   restart. `seen.jsonl` is fsynced every 64 new ids and at least every second, so a power cut forgets at most the
   last second of ids; an origin that sends more than 200,000 envelopes in 8 days loses replay protection for its

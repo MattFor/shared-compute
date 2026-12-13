@@ -662,6 +662,22 @@ pub struct LinkStatus {
 	pub error: Option<String>,
 	/// Dialing stopped after an authentication failure.
 	pub stopped: bool,
+	/// What this node sent on the link since it came up, by kind: `beat`, `heartbeat`, `node_info`, `chat`, `job`,
+	/// `stash`, `tunnel`, `other` (pings, acks, requests, and sealed traffic this node only relays). Kinds with no
+	/// frame yet are left out.
+	pub sent: BTreeMap<String, LinkCount>,
+	/// What this node received on the link since it came up, by kind as in `sent`.
+	pub received: BTreeMap<String, LinkCount>,
+}
+
+/// Frames of one kind on a link, and their bytes as they cross it (encrypted, with each frame's length prefix).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkCount {
+	/// Bytes.
+	pub bytes: u64,
+	/// Frames.
+	pub frames: u64,
 }
 
 /// A node as this daemon sees it.

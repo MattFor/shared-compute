@@ -322,7 +322,9 @@ more, so fifteen light jobs can share sixteen CPUs. For its first 45 seconds a j
 `cpus_per_job`, because a build loads the CPUs only after its sync. A burst therefore starts in steps, never all on
 one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While someone uses the machine, a quarter
 stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
-to another machine.
+to another machine. Waiting jobs start in the order they came, but none holds the others back for more than ten
+minutes. A job for a VM runner or a GPU of the machine takes
+that device's one slot instead, so a full machine still runs it. A config reload switches `admit`.
 
 `max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
 delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of

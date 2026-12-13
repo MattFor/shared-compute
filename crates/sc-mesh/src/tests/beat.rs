@@ -1,0 +1,524 @@
+//! Link beats: what they may say, who gets them, and a node one version older that takes none.
+
+use super::*;
+
+/// A node with this gossip and offline time.
+fn quick(id: &Arc<Identity>, peers: Vec<PeerConfig>, gossip_s: u64, offline_s: u64) -> Config {
+	let mut c = cfg(id, peers);
+	(c.mesh.gossip_s, c.mesh.offline_s) = (gossip_s, offline_s);
+	c
+}
+
+/// Started as a node one version older: no beats sent, taken or advertised.
+fn old(id: &Arc<Identity>, c: Config) -> T {
+	let t = start(id, c);
+	// The mesh's tasks have not run yet: this test's runtime runs them at its first await.
+	t.mesh.st().beat = false;
+	t
+}
+
+/// The frames `r` gets within `ms` that are not envelopes.
+async fn frames(r: &mut Raw, ms: u64) -> Vec<Frame> {
+	let mut out = Vec::new();
+	let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+		while let Some(f) = r.frames.recv().await {
+			out.push(f);
+		}
+	})
+	.await;
+	out
+}
+
+fn beats(fs: &[Frame]) -> Vec<&Beat> {
+	fs.iter()
+		.filter_map(|f| match f {
+			Frame::Beat(b) => Some(b),
+			_ => None,
+		})
+		.collect()
+}
+
+fn online(t: &T, n: &str) -> bool {
+	t.mesh.nodes().iter().any(|x| x.info.name == n && x.online)
+}
+
+fn node(t: &T, n: &str) -> Option<NodeInfo> {
+	t.mesh.nodes().into_iter().find(|x| x.info.name == n).map(|x| x.info)
+}
+
+#[tokio::test]
+async fn a_peer_without_the_feature_gets_signed_gossip_and_no_new_frames() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
+	let mut r = Raw::connect(&ir, &a).await;
+	let fs = frames(&mut r, 3500).await;
+	assert!(
+		fs.iter().all(|f| matches!(f, Frame::Ping(_) | Frame::Pong(_))),
+		"only frames an older node reads: {fs:?}"
+	);
+	let hbs = heard(&mut r, 0).await;
+	let n = hbs
+		.iter()
+		.filter(|s| s.from == "a" && s.kind == kind::HEARTBEAT)
+		.count();
+	assert!(n >= 2, "a signed heartbeat every gossip_s, as before: {n}");
+}
+
+#[tokio::test]
+async fn a_node_one_version_older_interoperates_both_ways() {
+	let (ia, ib, io) = (ident("a"), ident("b"), ident("o"));
+	let all = |me: &Arc<Identity>| {
+		let peers = [&ia, &ib, &io]
+			.into_iter()
+			.filter(|x| x.name != me.name)
+			.map(|x| peer(x, &[Permission::Message]))
+			.collect();
+		quick(me, peers, 1, 3)
+	};
+	let a = start(&ia, all(&ia));
+	let mut b = start(&ib, all(&ib));
+	let mut o = old(&io, all(&io));
+	// o - a - b: the older node at one end, a new node relaying.
+	link(&o, &a);
+	link(&a, &b);
+	until("all ready", || o.ready("b") && b.ready("o") && a.ready("o")).await;
+	// Longer than offline_s: each keeps the other online on what it sends.
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(online(&o, "a") && online(&o, "b") && online(&b, "o") && online(&a, "o"));
+	let to_o = a.mesh.links().0.into_iter().find(|l| l.peer == "o").unwrap();
+	assert!(
+		!to_o.sent.contains_key("beat"),
+		"no beat to the older node: {:?}",
+		to_o.sent
+	);
+	o.mesh
+		.send(Dest::Node("b".into()), kind::CHAT, b"old to new".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut b).await.body, b"old to new");
+	b.mesh
+		.send(Dest::Node("o".into()), kind::CHAT, b"new to old".to_vec(), false)
+		.await
+		.unwrap();
+	assert_eq!(delivery(&mut o).await.body, b"new to old");
+}
+
+#[tokio::test]
+async fn new_neighbours_trade_beats_for_signed_heartbeats() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, quick(&ia, vec![peer(&ib, &[Permission::Message])], 1, 3));
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &[Permission::Message])], 1, 3));
+	b.hb.send_replace(Heartbeat {
+		load: sc_proto::Load {
+			cpus: 7,
+			..Default::default()
+		},
+		..Default::default()
+	});
+	link(&a, &b);
+	until("ready", || a.ready("b") && b.ready("a")).await;
+	tokio::time::sleep(Duration::from_secs(5)).await;
+	assert!(online(&a, "b") && online(&b, "a"), "beats keep a neighbour online");
+	let l = a.mesh.links().0.into_iter().find(|l| l.peer == "b").unwrap();
+	assert!(
+		l.received.get("beat").is_some_and(|c| c.frames >= 4),
+		"{:?}",
+		l.received
+	);
+	assert!(
+		!l.received.contains_key("heartbeat"),
+		"no signed heartbeat: {:?}",
+		l.received
+	);
+	assert_eq!(node(&a, "b").unwrap().load.cpus, 7, "a beat carries the load");
+	drop(b);
+}
+
+#[tokio::test]
+async fn a_beat_speaks_only_for_its_link_peer_and_is_never_relayed() {
+	let (ia, ib, ir, iq) = (ident("a"), ident("b"), ident("r"), ident("q"));
+	let peers = |me: &str| {
+		[&ia, &ib, &ir, &iq]
+			.into_iter()
+			.filter(|x| x.name != me)
+			.map(|x| peer(x, &[Permission::Message]))
+			.collect()
+	};
+	let a = start(&ia, quick(&ia, peers("a"), 1, 60));
+	let b = start(&ib, quick(&ib, peers("b"), 1, 60));
+	link(&a, &b);
+	until("ready", || a.ready("b")).await;
+	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
+	let mut q = Raw::connect_with(&iq, &a, &[FEATURE_BEAT]).await;
+	q.announce(&["a"]).await;
+	until("a hears r and q", || node(&a, "r").is_some() && node(&a, "q").is_some()).await;
+	let before = node(&a, "b").unwrap();
+	// r claims a link to b, which b does not list, and a load no one else has.
+	let hb = Heartbeat {
+		links: vec!["a".into(), "b".into()],
+		load: sc_proto::Load {
+			cpus: 99,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	r.frame(&Frame::Beat(Beat { ts_ms: now_ms(), hb })).await;
+	until("a takes r's beat", || node(&a, "r").is_some_and(|n| n.load.cpus == 99)).await;
+	let after = node(&a, "b").unwrap();
+	assert_eq!(
+		(after.load.cpus, after.seq),
+		(before.load.cpus, before.seq),
+		"b is untouched"
+	);
+	assert_eq!(hops(&a, "r"), Some(1));
+	assert!(
+		!a.mesh.st().routes.get("b").is_some_and(|r| r.via == "r"),
+		"no route through r's claim"
+	);
+	drop(b);
+	// q, also a's neighbour, never hears r's beat in any form.
+	let fs = frames(&mut q, 2500).await;
+	assert!(beats(&fs).iter().all(|b| b.hb.load.cpus != 99), "a beat is not relayed");
+	let got = heard(&mut q, 0).await;
+	assert!(
+		got.iter().all(|s| s.from != "r" || s.kind != kind::HEARTBEAT),
+		"nor turned into a heartbeat of r's"
+	);
+}
+
+#[tokio::test]
+async fn a_group_link_beats_the_group_view_and_answers_only_for_the_group() {
+	use sc_proto::SessionInfo;
+	let (io, ip, ig) = (ident("o"), ident("p"), ident("aaa"));
+	let mut co = quick(&io, vec![peer(&ip, &[Permission::Message]), peer(&ig, &[])], 1, 60);
+	co.peers[1].group = Some("team".into());
+	co.peers[1].allow = vec![Permission::Message];
+	co.groups = vec![GroupConfig {
+		name: "team".into(),
+		allow: vec![Permission::Message],
+		..Default::default()
+	}];
+	let o = start(&io, co);
+	let p = start(&ip, quick(&ip, vec![peer(&io, &[Permission::Message])], 1, 60));
+	o.local.send_replace(NodeInfo {
+		sessions: vec![SessionInfo {
+			node: "o".into(),
+			agent: "tester".into(),
+			id: "1".into(),
+			..Default::default()
+		}],
+		..vouch(&[&ip, &ig])
+	});
+	o.hb.send_replace(Heartbeat {
+		presence: Presence {
+			focus: Some("terminal".into()),
+			..Default::default()
+		},
+		net: sc_proto::NetInfo {
+			uplink: "wifi".into(),
+			iface: "wlp3s0".into(),
+			metered: false,
+		},
+		..Default::default()
+	});
+	link(&o, &p);
+	until("o hears p", || o.ready("p")).await;
+	let mut g = Raw::connect_with(&ig, &o, &[FEATURE_BEAT]).await;
+	let fs = frames(&mut g, 2500).await;
+	let bs = beats(&fs);
+	assert!(bs.len() >= 2, "{fs:?}");
+	for b in &bs {
+		assert_eq!(
+			(&b.hb.links, &b.hb.presence),
+			(&vec!["aaa".to_string()], &Presence::default())
+		);
+		assert_eq!((b.hb.net.uplink.as_str(), b.hb.net.iface.as_str()), ("wifi", ""));
+	}
+	let got = heard(&mut g, 0).await;
+	assert!(
+		got.iter().all(|s| s.from == "o" && s.kind != kind::HEARTBEAT),
+		"beats, not signed gossip"
+	);
+	// Asked for o: the group's view. Asked for p, o's own machine: silence.
+	g.frame(&Frame::Want("p".into())).await;
+	g.frame(&Frame::Want("o".into())).await;
+	let got = heard(&mut g, 1500).await;
+	let infos: Vec<NodeInfo> = got
+		.iter()
+		.filter(|s| s.kind == kind::NODE_INFO)
+		.map(|s| from_cbor(&s.body).unwrap())
+		.collect();
+	assert!(got.iter().all(|s| s.from == "o"), "nothing of p");
+	let info = infos.last().expect("o's NodeInfo on request");
+	assert!(info.sessions.is_empty());
+	assert_eq!(info.links, ["aaa"]);
+	assert_eq!(info.peers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["aaa"]);
+	assert_eq!(bs.last().unwrap().hb.seq, info.seq, "a beat names the group view's seq");
+}
+
+#[tokio::test]
+async fn a_lost_node_info_comes_back_on_request() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, quick(&ia, vec![peer(&ib, &[Permission::Message])], 1, 60));
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &[Permission::Message])], 1, 60));
+	link(&a, &b);
+	until("ready", || a.ready("b")).await;
+	let seq = node(&a, "b").unwrap().seq;
+	{
+		// As if b's last NodeInfo never came.
+		let mut st = a.mesh.st();
+		let n = st.nodes.get_mut("b").unwrap();
+		(n.info, n.info_env, n.info_ts) = (None, None, 0);
+	}
+	until("a has b's NodeInfo again", || {
+		a.mesh.st().nodes["b"].info.as_ref().is_some_and(|i| i.seq == seq)
+	})
+	.await;
+	let l = b.mesh.links().0.into_iter().find(|l| l.peer == "a").unwrap();
+	assert!(l.received.get("other").is_some_and(|c| c.frames >= 1), "a asked");
+}
+
+#[tokio::test]
+async fn an_old_node_info_counts_once_its_own_beat_names_it() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
+	// No NodeInfo of r's yet: the hour-old one would be the newest a has.
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let info = NodeInfo {
+		name: "r".into(),
+		key: ir.public().as_bytes().to_vec(),
+		links: vec!["a".into()],
+		seq: 7,
+		hostname: "server".into(),
+		..Default::default()
+	};
+	let hour_ago = now_ms() - 3600 * 1000;
+	let e = env_at(
+		&ir,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&info).unwrap(),
+		hour_ago,
+		1,
+	);
+	r.send(&e).await;
+	let beat = |seq| {
+		Frame::Beat(Beat {
+			ts_ms: now_ms(),
+			hb: Heartbeat {
+				seq,
+				links: vec!["a".into()],
+				..Default::default()
+			},
+		})
+	};
+	// A beat naming another seq: still held back, and a asks for the newest.
+	r.frame(&beat(8)).await;
+	let fs = frames(&mut r, 800).await;
+	assert!(fs.iter().any(|f| matches!(f, Frame::Want(n) if n == "r")), "{fs:?}");
+	assert_ne!(
+		node(&a, "r").unwrap().hostname,
+		"server",
+		"an hour-old NodeInfo alone is not taken"
+	);
+	r.frame(&beat(7)).await;
+	until("a takes it once a beat names its seq", || {
+		node(&a, "r").is_some_and(|n| n.hostname == "server")
+	})
+	.await;
+	// Asked again for the same node within WANT_EVERY_MS: no second request.
+	r.frame(&beat(9)).await;
+	let fs = frames(&mut r, 800).await;
+	assert_eq!(a.mesh.st().nodes["r"].hb.as_ref().map(|h| h.seq), Some(9));
+	assert!(
+		!fs.iter().any(|f| matches!(f, Frame::Want(_))),
+		"one request per node per 30 s: {fs:?}"
+	);
+}
+
+#[tokio::test]
+async fn a_beat_flood_is_taken_twice_a_second_after_a_burst() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
+	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
+	let t0 = now_ms();
+	for cpus in 1..=200 {
+		let load = sc_proto::Load {
+			cpus,
+			..Default::default()
+		};
+		let hb = Heartbeat {
+			load,
+			..Default::default()
+		};
+		r.frame(&Frame::Beat(Beat {
+			ts_ms: t0 + u64::from(cpus),
+			hb,
+		}))
+		.await;
+	}
+	until("a takes the first", || node(&a, "r").is_some_and(|n| n.load.cpus > 0)).await;
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	let cpus = node(&a, "r").unwrap().load.cpus;
+	assert!(cpus < 10, "beats past a burst of four are dropped: took {cpus}");
+}
+
+#[tokio::test]
+async fn a_request_flood_gets_a_bounded_answer() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
+	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
+	until("a hears r", || node(&a, "r").is_some()).await;
+	let _ = heard(&mut r, 300).await;
+	let sent = |a: &T| {
+		let l = a.mesh.links().0.into_iter().find(|l| l.peer == "r").unwrap();
+		l.sent.get("node_info").map_or(0, |c| c.frames)
+	};
+	let before = sent(&a);
+	for _ in 0..2000 {
+		r.frame(&Frame::Want("a".into())).await;
+	}
+	let got = heard(&mut r, 3000).await;
+	let size = got
+		.iter()
+		.find(|s| s.kind == kind::NODE_INFO)
+		.map(|s| s.body.len())
+		.expect("the first requests are answered");
+	let n = (sent(&a) - before) as usize;
+	assert!(n <= WANT_BYTES / size, "{n} answers of over {size} bytes");
+	assert!(online(&a, "r"), "the link stays");
+}
+
+#[tokio::test]
+async fn a_silent_neighbour_goes_offline_as_fast_as_before() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 2));
+	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
+	let beat = Frame::Beat(Beat {
+		ts_ms: now_ms(),
+		hb: Heartbeat {
+			links: vec!["a".into()],
+			..Default::default()
+		},
+	});
+	r.frame(&beat).await;
+	until("a routes to r", || a.mesh.reachable("r") && online(&a, "r")).await;
+	let last = Instant::now();
+	until("a takes r for offline", || !online(&a, "r")).await;
+	// A linked node gets offline_s, however slowly far nodes heartbeat.
+	assert!(last.elapsed() < Duration::from_millis(2600), "{:?}", last.elapsed());
+	assert_eq!(a.mesh.links().0.len(), 1, "r is still linked");
+}
+
+#[tokio::test]
+async fn a_far_node_hears_a_heartbeat_slowly_but_a_presence_change_at_once() {
+	let (ia, ib, ic) = (ident("a"), ident("b"), ident("c"));
+	let peers = |me: &str| {
+		[&ia, &ib, &ic]
+			.into_iter()
+			.filter(|x| x.name != me)
+			.map(|x| peer(x, &[Permission::Message]))
+			.collect()
+	};
+	let a = start(&ia, quick(&ia, peers("a"), 1, 60));
+	let b = start(&ib, quick(&ib, peers("b"), 1, 60));
+	let c = start(&ic, quick(&ic, peers("c"), 1, 60));
+	let active = |idle| Heartbeat {
+		presence: Presence {
+			idle_ms: Some(idle),
+			can_notify: true,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	a.hb.send_replace(active(1000));
+	// a - b - c: c hears a only through b.
+	link(&a, &b);
+	link(&b, &c);
+	let idle_of = |c: &T| {
+		c.mesh
+			.presence()
+			.into_iter()
+			.find(|p| p.0 == "a")
+			.and_then(|p| p.1.idle_ms)
+	};
+	until("c sees a", || c.ready("a") && idle_of(&c) == Some(1000)).await;
+	let count = |b: &T| {
+		let l = b.mesh.links().0.into_iter().find(|l| l.peer == "c").unwrap();
+		l.sent.get("heartbeat").map_or(0, |c| c.frames)
+	};
+	let before = count(&b);
+	a.hb.send_replace(active(1500));
+	tokio::time::sleep(Duration::from_secs(4)).await;
+	assert_eq!(
+		count(&b),
+		before,
+		"no signed heartbeat while nothing that matters changes"
+	);
+	assert!(online(&c, "a"));
+	// Nobody active at a any more: c hears it at a's next tick.
+	a.hb.send_replace(active(10_000_000));
+	until("c sees a idle", || idle_of(&c) == Some(10_000_000)).await;
+}
+
+#[tokio::test]
+async fn new_slots_reach_a_neighbour_at_once() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, quick(&ia, vec![peer(&ib, &[Permission::Message])], 60, 300));
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &[Permission::Message])], 60, 300));
+	link(&a, &b);
+	until("ready", || a.ready("b")).await;
+	let room = |a: &T| node(a, "b").map(|n| n.slots.room);
+	let hb = |room| Heartbeat {
+		slots: sc_proto::Slots {
+			max: 8,
+			auto: true,
+			room,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	b.hb.send_replace(hb(3));
+	until("a hears room 3 long before the next interval", || room(&a) == Some(3)).await;
+	b.hb.send_replace(hb(0));
+	until("and room 0", || room(&a) == Some(0)).await;
+}
+
+#[tokio::test]
+async fn a_node_info_dropped_before_its_introduction_is_asked_for() {
+	let (ib, ia, ic) = (ident("b"), ident("a"), ident("c"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &intro)], 60, 300));
+	let mut r = Raw::handshake_with(&ia, &b, Twist::None, "a".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	// c's NodeInfo, relayed by a, comes before a's introduction of c: b knows no key for c yet and drops it.
+	let info = |name: &str, id: &Identity, links: &[&str], peers: Vec<PeerRef>, seq| NodeInfo {
+		name: name.into(),
+		key: id.public().as_bytes().to_vec(),
+		links: links.iter().map(|l| l.to_string()).collect(),
+		peers,
+		seq,
+		..Default::default()
+	};
+	let seal = |id: &Identity, i: &NodeInfo| id.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(i).unwrap()).unwrap();
+	r.send(&seal(&ic, &info("c", &ic, &["a"], vec![], 3))).await;
+	let pr = |name: &str, id: &Identity| PeerRef {
+		name: name.into(),
+		key: id.public().as_bytes().to_vec(),
+	};
+	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], vec![pr("c", &ic)], 3)))
+		.await;
+	let wants = |fs: &[Frame], who: &str| fs.iter().filter(|f| matches!(f, Frame::Want(n) if n == who)).count();
+	let fs = frames(&mut r, 2000).await;
+	assert_eq!(wants(&fs, "c"), 1, "b asks a for c's NodeInfo: {fs:?}");
+	// A second introduction soon after: b asks for the new node only, not again for c.
+	let id = ident("d");
+	let peers = vec![pr("c", &ic), pr("d", &id)];
+	r.send(&seal(&ia, &info("a", &ia, &["b", "c"], peers, 4))).await;
+	let fs = frames(&mut r, 2000).await;
+	assert_eq!((wants(&fs, "c"), wants(&fs, "d")), (0, 1), "{fs:?}");
+}

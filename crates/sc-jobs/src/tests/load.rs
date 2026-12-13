@@ -3,6 +3,7 @@
 use super::*;
 use crate::Reading;
 use crate::admit::WARM_UP;
+use crate::executor::HOLD;
 use sc_config::Admit;
 use std::sync::atomic::AtomicU64;
 
@@ -208,4 +209,203 @@ async fn max_jobs_zero_runs_nothing_in_load_mode() {
 	let e = n.exec.check("alpha", &spec(vec![]), &[]).unwrap_err();
 	assert_eq!(e, "this node runs no jobs");
 	assert_eq!(n.exec.slots().max, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_node_still_runs_a_job_only_its_runner_runs_one_at_a_time() {
+	let mut beta = load_cfg("beta", None);
+	beta.capabilities.push(sc_config::CapabilityConfig {
+		id: "env/fake".into(),
+		runner: Some(sc_config::RunnerConfig {
+			run: "cd {workdir}/{cwd} && sh -c {cmd_sh}".into(),
+			..Default::default()
+		}),
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	n.exec.set_reading(Reading {
+		busy: Some(3.9),
+		..idle(4)
+	});
+	let (r, _) = n.run(n.req("echo refused")).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("no room now"));
+	let stop = n.home.path().join("stop");
+	let first = n.start(RunRequest {
+		needs: vec!["env/fake".into()],
+		..blocking(&n, &stop)
+	});
+	eventually("the runner's job to run on a full node", || {
+		in_state(n.exec.running(), "running") == 1
+	})
+	.await;
+	// The runner's one slot is taken: the next waits for it, whatever the room.
+	let second = n.start(RunRequest {
+		needs: vec!["env/fake".into()],
+		..blocking(&n, &stop)
+	});
+	eventually("the second to be admitted", || n.exec.running().len() == 2).await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(in_state(n.exec.running(), "running"), 1, "{:?}", n.exec.running());
+	fs::write(&stop, "").unwrap();
+	for (h, _rx) in [first, second] {
+		h.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_switches_admission() {
+	let mut beta = cfg("beta", 0);
+	beta.jobs.max_jobs = None;
+	let n = net(cfg("alpha", 0), beta);
+	let _clock = fake_clock(&n);
+	n.exec.set_reading(idle(4));
+	assert!(!n.exec.slots().auto);
+	// Each mode keeps the ceiling a fresh start in it gives (max_jobs unset: 2, else the 4 CPUs read).
+	n.exec.set_admit(Admit::Load);
+	assert_eq!(n.exec.slots().max, 4);
+	n.exec.set_admit(Admit::Slots);
+	assert_eq!(n.exec.slots().max, 2);
+	let stop = n.home.path().join("stop");
+	// Slots mode: two jobs at once (unset max_jobs), the third refused.
+	let held: Vec<_> = (0..2).map(|_| n.start(blocking(&n, &stop))).collect();
+	eventually("two jobs to run", || in_state(n.exec.running(), "running") == 2).await;
+	let (r, _) = n.run(n.req("echo refused")).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("no free slot"));
+	n.exec.set_admit(Admit::Load);
+	assert!(n.exec.slots().auto);
+	let (r, evs) = n.run(n.req("echo by room")).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout), "by room\n");
+	n.exec.set_admit(Admit::Slots);
+	assert!(!n.exec.slots().auto);
+	fs::write(&stop, "").unwrap();
+	for (h, _rx) in held {
+		h.await.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_jobs_take_room_in_arrival_order() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let _clock = fake_clock(&n);
+	// A job that could never fit would hold every later one back: refused, even with a queue.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(5_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (r, _) = n
+		.run(RunRequest {
+			queue_s: Some(30),
+			mem_mb: Some(4_500),
+			..n.req("true")
+		})
+		.await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("the most a job gets here is 3976 MB"), "{e}");
+	// 2976 MB free for jobs (1024 kept): one 1024 MB job leaves too little for 2500.
+	n.exec.set_reading(Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	});
+	let (stop1, stop2, stop3) = (
+		n.home.path().join("stop1"),
+		n.home.path().join("stop2"),
+		n.home.path().join("stop3"),
+	);
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("the first narrow job to run", || {
+		in_state(n.exec.running(), "running") == 1
+	})
+	.await;
+	let wide = n.start(RunRequest {
+		queue_s: Some(30),
+		mem_mb: Some(2_500),
+		..blocking(&n, &stop2)
+	});
+	eventually("the wide job to wait", || in_state(n.exec.running(), "queued") == 1).await;
+	// It would fit now, but the wide job came first.
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..blocking(&n, &stop3)
+	});
+	eventually("the second narrow job to wait too", || {
+		in_state(n.exec.running(), "queued") == 2
+	})
+	.await;
+	let (r, _) = n.run(n.req("echo refused")).await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("wait before it"), "{e}");
+	fs::write(&stop1, "").unwrap();
+	narrow1.0.await.unwrap().unwrap();
+	eventually("the wide job to run first", || {
+		in_state(n.exec.running(), "running") == 1 && in_state(n.exec.running(), "queued") == 1
+	})
+	.await;
+	fs::write(&stop2, "").unwrap();
+	wide.0.await.unwrap().unwrap();
+	fs::write(&stop3, "").unwrap();
+	narrow2.0.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_holds_later_ones_back_for_a_while_only() {
+	let n = net(cfg("alpha", 0), load_cfg("beta", None));
+	let clock = fake_clock(&n);
+	let reading = Reading {
+		mem_total_mb: Some(10_000),
+		mem_avail_mb: Some(4_000),
+		..idle(4)
+	};
+	n.exec.set_reading(reading.clone());
+	let (stop1, stop2, stop3) = (
+		n.home.path().join("stop1"),
+		n.home.path().join("stop2"),
+		n.home.path().join("stop3"),
+	);
+	let narrow1 = n.start(blocking(&n, &stop1));
+	eventually("a narrow job to run", || in_state(n.exec.running(), "running") == 1).await;
+	// A wide job that waits as long as its sender likes.
+	let wide = n.start(RunRequest {
+		queue_s: Some(3600),
+		mem_mb: Some(2_500),
+		no_inputs: true,
+		..n.req(&format!(
+			": wide; while [ ! -e '{}' ]; do sleep 0.1; done",
+			stop2.display()
+		))
+	});
+	let wide_waits = || {
+		n.exec
+			.running()
+			.iter()
+			.any(|j| j.command.starts_with(": wide") && j.state == "queued")
+	};
+	eventually("the wide job to wait", wide_waits).await;
+	// Ten minutes on: the first job's warm-up is long over, and it is measured using 1 GB.
+	clock.fetch_add(HOLD.as_millis() as u64 + 1000, Ordering::SeqCst);
+	n.exec.set_reading(Reading {
+		mem_avail_mb: Some(3_000),
+		..reading
+	});
+	// Past the wide job's hold, a narrow job that fits passes it.
+	let narrow2 = n.start(RunRequest {
+		queue_s: Some(30),
+		..blocking(&n, &stop3)
+	});
+	eventually("the second narrow job to run", || {
+		in_state(n.exec.running(), "running") == 2 && wide_waits()
+	})
+	.await;
+	for s in [&stop1, &stop2, &stop3] {
+		fs::write(s, "").unwrap();
+	}
+	for (h, _rx) in [narrow1, narrow2] {
+		h.await.unwrap().unwrap();
+	}
+	// Their memory back: the wide job fits at last.
+	n.exec.set_reading(reading);
+	wide.0.await.unwrap().unwrap();
 }

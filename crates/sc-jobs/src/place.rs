@@ -103,6 +103,8 @@ fn score(
 		exclude(&mut c, crate::GROUP_SANDBOX_REFUSAL.into());
 	}
 	let mut score = 0.0;
+	// A job a runner or GPU there runs is admitted by that device's own slot, not by the node's measured room.
+	let device = needs.ok().and_then(|n| own_device(&i.caps, n)).map(|c| c.id.clone());
 	match needs {
 		Err(e) => exclude(&mut c, format!("bad requirement: {e}")),
 		Ok(needs) => {
@@ -174,13 +176,15 @@ fn score(
 	};
 	if s.max == 0 {
 		exclude(&mut c, "runs no jobs".into());
-	} else if s.busy >= s.max || (s.auto && room == 0) {
+	} else if s.busy >= s.max || (s.auto && room == 0 && device.is_none()) {
 		let why = if s.auto { "full now" } else { "no free slot" };
 		if req.queue_s.is_some() {
 			c.notes.push(format!("{why}: would queue"));
 		} else {
 			exclude(&mut c, why.into());
 		}
+	} else if let Some(d) = device.as_ref().filter(|_| s.auto) {
+		c.notes.push(format!("{d} takes it by its own slot"));
 	} else if s.auto {
 		let more = room.min(s.max - s.busy);
 		c.notes
@@ -308,6 +312,15 @@ pub fn best_runner<'a>(caps: &'a [Capability], needs: &[Requirement]) -> Option<
 		}
 	}
 	best.map(|(c, _)| c)
+}
+
+/// The device a job with `needs` runs on there, admitted in load mode by its own slot (one job at a time) instead of
+/// the measured room: the runner it goes through, else a GPU it needs.
+pub(crate) fn own_device<'a>(caps: &'a [Capability], needs: &[Requirement]) -> Option<&'a Capability> {
+	best_runner(caps, needs).or_else(|| {
+		caps.iter()
+			.find(|c| c.id.starts_with("gpu/") && needs.iter().any(|r| r.matches(c)))
+	})
 }
 
 /// A declared capability as placement sees it (state left `Ready`: the executor probes it itself), with
@@ -671,6 +684,34 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn a_full_load_mode_node_still_takes_what_only_its_devices_run() {
+		let mut n = node(
+			"gpu-box",
+			16,
+			vec![
+				cap("gpu/nvidia/rtx-4090", false, CapState::Ready),
+				cap("vm/windows/11", true, CapState::Ready),
+			],
+		);
+		n.info.slots = Slots {
+			max: 16,
+			busy: 3,
+			cpus_per_job: 1,
+			auto: true,
+			room: 0,
+		};
+		let one = |n: &NodeStatus, r: &RunRequest| place(std::slice::from_ref(n), "me", r, 0.0, &|_| false).remove(0);
+		assert!(!one(&n, &req(&[])).eligible, "a plain job: full now");
+		for (need, by) in [("gpu/nvidia", "gpu/nvidia/rtx-4090"), ("vm/windows", "vm/windows/11")] {
+			let c = one(&n, &req(&[need]));
+			assert!(c.eligible, "{need}: {c:?}");
+			assert!(c.notes.contains(&format!("{by} takes it by its own slot")), "{c:?}");
+		}
+		n.info.slots.busy = 16;
+		assert!(!one(&n, &req(&["gpu/nvidia"])).eligible, "the job ceiling still binds");
 	}
 
 	#[test]

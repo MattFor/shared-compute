@@ -1,6 +1,6 @@
 //! Read commands: status, nodes, caps, where, sessions, whoami, inbox, jobs, presence, traffic, doctor.
 
-use crate::out::{self, ago, mb, row};
+use crate::out::{self, ago, bytes, mb, row};
 use crate::{parse_addr, unexpected};
 use anyhow::{Result, anyhow};
 use sc_client::Client;
@@ -21,10 +21,20 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	if json {
 		return out::json(&s);
 	}
+	let total = |m: &std::collections::BTreeMap<String, sc_proto::api::LinkCount>| m.values().map(|c| c.bytes).sum();
 	let up: Vec<String> = s
 		.links
 		.iter()
-		.map(|l| format!("{} ({}, {})", l.peer, l.direction, ago(l.since_ms)))
+		.map(|l| {
+			format!(
+				"{} ({}, {}, {} sent, {} received)",
+				l.peer,
+				l.direction,
+				ago(l.since_ms),
+				bytes(total(&l.sent)),
+				bytes(total(&l.received))
+			)
+		})
 		.collect();
 	let down: Vec<String> = s
 		.down

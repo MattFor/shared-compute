@@ -2099,3 +2099,33 @@ async fn a_message_read_by_a_hook_is_not_acked_again_by_a_waiter() {
 	assert!(matches!(a.ask(ack).await, ApiResponse::Messages { messages } if messages.is_empty()));
 	let _ = a.ask(ApiRequest::Shutdown).await;
 }
+
+/// A config reload switches `jobs.admit`, each mode with its own job ceiling; the heartbeat shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_switches_admission_both_ways() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let own = async |a: &Home| nodes(a).await.remove(0).info.slots;
+	let set = async |admit| {
+		let mut c = Config::load(&a.paths).unwrap();
+		c.jobs.admit = admit;
+		c.save(&a.paths).unwrap();
+		assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+	};
+	until("slots mode first", async || {
+		let s = own(&a).await;
+		!s.auto && s.max == 2
+	})
+	.await;
+	set(sc_config::Admit::Load).await;
+	until("load mode after a reload", async || own(&a).await.auto).await;
+	set(sc_config::Admit::Slots).await;
+	until("slots mode again, with its own ceiling", async || {
+		let s = own(&a).await;
+		!s.auto && s.max == 2
+	})
+	.await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
