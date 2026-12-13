@@ -669,16 +669,18 @@ bound it:
   identity signature). A node checks the proof against the writer's key in its own config peer table (this node, or
   an own config peer outside groups with `notes` in `allow`) before it stores, shows or passes on the item. Writers
   known only by introduction or absent from the peer table are refused, and anything whose signature fails is
-  dropped and counted. A writer announces signing in its own signed `NodeInfo.notes_signed`, so a relay cannot claim
-  a new node is old; unsigned notes and removals are accepted only when this node holds the writer's signed
+  dropped and counted. A writer announces signing in its own signed `NodeInfo.notes_signed`, so a relay cannot make
+  up that a new node is old (it can replay an older `NodeInfo`, see below); unsigned notes and removals are accepted
+  only when this node holds the writer's signed
   `NodeInfo` with `notes_signed = false`, and show `"signed": false` in `note ls --json`. Pre-existing notes written
   here before signing are signed once at start and catch up automatically. Removals kept from then without a
   remover's name become this node's own, signed at start.
 - A note held without a proof stops showing, and is not passed on, once its writer announces `notes_signed`. It
-  shows again when its proof arrives. A note forged under a writer's name before the writer signed never shows again.
+  shows again when its proof arrives. A note forged under a writer's name before the writer signed stays hidden,
+  except after this node restarts and until the writer's `NodeInfo` arrives.
 - Limits: at start a node signs every held note that names it, so a note forged under its name before it signed
   becomes its own. A relay that holds a writer's older signed `NodeInfo` can replay it, within the 30 minutes gossip
-  lives, to a node that holds none for that writer or sees it offline. That node then takes unsigned notes under the
+  lives, to a node that holds none for that writer (after a restart). That node then takes unsigned notes under the
   writer's name until the writer's newer `NodeInfo` arrives, and hides them from then on.
 - Every own machine taking notes stores each note in its state folder. A secret in a note is a secret on every one
   of them; the skill and the MCP tool descriptions say so.

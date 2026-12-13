@@ -907,9 +907,10 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
 - **Size of the proofs**: a full store at the default caps, 1000 notes of 2 KiB and 1000 removals, needs 4 proofs.
   They add about 111 KB (5%) to the 2.4 MB store on disk, and 277 KB (13%) to the 2.2 MB of a whole catch-up: a
   proof goes in every body that carries one of its items. A proof per note and removal would add 12.8 MB on disk and
-  9.6 MB on the wire, four to five times the notes themselves, and 2000 signatures to check.
+  9.6 MB on the wire (5.3 and 4.3 times the notes themselves), and 2000 signatures to check.
 - **A node one version older**: `NodeInfo.notes_signed` announces signed notes in the writer's own signed
-  `NodeInfo`, so a relay cannot claim a new node is old. When sending to a peer whose `NodeInfo.notes_signed` is
+  `NodeInfo`, so a relay cannot make up that a new node is old; it can only replay an older `NodeInfo` (see
+  **Limits of the proof**). When sending to a peer whose `NodeInfo.notes_signed` is
   false, a node strips `proofs`, `NoteGone.node`, `Note.signed`, `Digest.unsigned` and `Digest.unsigned_gone` (and
   drops bodies that become empty), so an older node never sees a field or body it cannot read. A note or removal
   naming an own `notes` peer whose signed `NodeInfo` is known and has `notes_signed = false` is accepted unsigned
@@ -917,12 +918,14 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
   or removal naming this node, a writer announcing `notes_signed = true`, or a writer whose signed `NodeInfo` has
   not been seen must carry a valid proof, or it is refused. A note held without a proof shows, and goes on in
   catch-up, only while its writer is not this node and its signed `NodeInfo` does not announce `notes_signed`. When
-  the writer starts signing, its notes stop showing until their proofs arrive by catch-up; a note the writer does
-  not hold, such as one forged under its name earlier, never shows again. A note a new node wrote and an older node
-  passed on arrives without its proof and is refused; it comes with a catch-up from a node that holds the proof.
+  the writer starts signing, its notes stop showing until their proofs arrive by catch-up. A note the writer does
+  not hold, such as one forged under its name earlier, stays hidden; it shows again only after this node restarts,
+  until the writer's `NodeInfo` arrives. A note a new node wrote and an older node passed on arrives without its
+  proof and is refused. The writer's `NodeInfo` does cross the older node, so a new node that reaches the writer
+  only through an older one hides the writer's earlier notes too, until the older node is updated.
 - **Limits of the proof**: a relay that holds a writer's older signed `NodeInfo` (`notes_signed = false`) can
-  replay it within the 30 minutes gossip lives, to a node that holds none for that writer (after a restart) or sees
-  it offline. Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name;
+  replay it within the 30 minutes gossip lives, to a node that holds no `NodeInfo` for that writer (after a
+  restart). Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name;
   they stop showing once it does. At start a node signs every note in its store that names it, so a note forged
   under its name before it signed becomes its own.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
