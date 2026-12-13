@@ -40,20 +40,20 @@ hook runs the waiter (`shared-compute hook AGENT EVENT+wait`); `prompt_marker` i
 prompt with no dialog open, looked for in the last two non-empty lines of the pane. After typing, Enter needs the
 marker gone: all three markers vanish once the composer holds text (measured).
 
-| agent              | method        | `wake_events` / `prompt_marker` | how verified                                                                                                                                                                        |
-|--------------------|---------------|---------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: by the orchestrator (hand-made `asyncRewake` hooks), and by the wake agent with the waiter against a scratch daemon (see below); 2.1.341 wakes the same way    |
-| Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured by the orchestrator: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted |
-| Copilot 1.0.125    | `keys`        | none / `/ commands`             | measured by hand on 1.0.124 by the orchestrator, the same way as Codex; through the daemon on 1.0.125 by the keys2 agent (see below)                                                |
-| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by hand by the orchestrator, the same way as Codex; through the daemon by the keys2 agent (see below)                                                                      |
-| Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                                  |
-| Cursor             | `notice` only | none / none                     | not measured: `cursor-agent` on the machine measured started Grok Build 2.0.15, whose composer took the line (the account was out of usage, and no positive marker exists)          |
+| agent              | method        | `wake_events` / `prompt_marker` | how verified                                                                                                                                                               |
+|--------------------|---------------|---------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Claude Code        | `native`      | `Stop`, `SessionStart` / none   | measured on 2.1.346: with hand-made `asyncRewake` hooks, and with the waiter against a scratch daemon (see below); 2.1.341 wakes the same way                              |
+| Codex 0.177.1      | `keys`        | none / `? for shortcuts`        | measured: a line typed with `send-keys -l`, Enter 300 ms later, started a turn, and the prompt hook showed the message. Without the pause nothing was submitted            |
+| Copilot 1.0.125    | `keys`        | none / `/ commands`             | measured by hand on 1.0.124, the same way as Codex; through the daemon on 1.0.125 (see below)                                                                              |
+| Antigravity 1.5.30 | `keys`        | none / `? for shortcuts`        | measured by hand, the same way as Codex; through the daemon (see below)                                                                                                    |
+| Vibe 3.2.3         | `notice` only | none / none                     | submission measured (marker `← sessions`), turn not measured: the account's plan refused the model                                                                         |
+| Cursor             | `notice` only | none / none                     | not measured: `cursor-agent` on the machine measured started Grok Build 2.0.15, whose composer took the line (the account was out of usage, and no positive marker exists) |
 
 - **The waiter's lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s, silently).
-  Measured by the orchestrator: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
-  sleep ended the hook at about 610 s with no wake. Measured by the wake agent on 2.1.346: a `Stop` hook with
+  Measured: `"timeout": 3600` and a 660 s sleep woke the session; no `timeout` and a 700 s
+  sleep ended the hook at about 610 s with no wake. Measured on 2.1.346: a `Stop` hook with
   `"timeout": 4000` and a 3720 s sleep started at 16:01:13.94 UTC and woke the session at 17:03:13.96, 62 minutes
-  later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
+  later. That is the longest wait measured so far.
   `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
   a week. A background hook was measured to live 7 hours and then wake the session; a week is not measured.
 - **Foreground or background.** 2.1.341 and 2.1.346 run an `asyncRewake` hook in the background and wake on its
@@ -69,7 +69,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
   person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
   and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again
   until the daemon restarts.
-- **Measured live by the wake agent** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
+- **Measured live** (Claude Code 2.1.346, haiku, two scratch nodes; screens and transcript lines
   kept with the work notes). A message from the peer node woke an idle session 80 ms after `send`, with the text
   wrapped as from a hook. The `Stop` waiter started after a woken turn woke it again 72 s later. A second message
   30 s after a wake was held, then woke the session exactly 60 s after the first, its text opening with the
@@ -87,7 +87,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
   `send`.
 - **The waiter needs a real Claude Code above it.** On this machine `cursor-agent` and `agent` start "Grok Build
   2.0.15", which ran Claude Code's hooks from Claude's settings file and registered as a `claude` session with no
-  pid (measured by the orchestrator). An agent that runs Claude's hooks without knowing `asyncRewake` would wait
+  pid (measured). An agent that runs Claude's hooks without knowing `asyncRewake` would wait
   for the waiter at every stop. So the waiter ends at once, silently, unless the nearest `claude` process above it
   has a session record (`~/.claude/sessions/<pid>.json`) naming the hook's `session_id` with `entrypoint` `cli`,
   and no `-p` argument. The Cursor adapter
@@ -138,7 +138,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
   `sessions` lists the UI under the old id with no hooks. After the first prompt the hooks register the new id.
   Discovery cannot do better: no file ties the UI to its thread.
 - Codex asks the person to review a new or changed hook ("Hooks need review") and runs it only once trusted.
-- **Keys on a real Copilot and Antigravity** (measured by the keys2 agent on 2026-12-12: Copilot 1.0.125 with
+- **Keys on a real Copilot and Antigravity** (measured on 2026-12-12: Copilot 1.0.125 with
   Copilot Fusion, Antigravity 1.5.30 with Claude Sonnet 5.5, each in a tmux pane; a scratch daemon; the installed
   hooks, plus the stop hook in the folder's own hook file). An idle session after one turn got the fixed line
   within a second of `send`. Each started a turn, and its hook showed the message:
@@ -175,7 +175,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
   "..."}]}]}`. Tool events take a `matcher`.
 - Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event. A hook that fires
   inside a subagent also gets `agent_id` and `agent_type`, with the parent's `session_id` (the 2.1.346 binary's
-  schema text). Measured by the wake agent on 2.1.346: two subagents each got the pressure hint from their first
+  schema text). Measured on 2.1.346: two subagents each got the pressure hint from their first
   `PostToolUse`, in their own transcript, after the main thread had it from `SessionStart`.
 - Output: `hookSpecificOutput.additionalContext` reaches the model on `SessionStart`, `UserPromptSubmit` and
   `PostToolUse`.

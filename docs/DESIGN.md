@@ -2041,8 +2041,8 @@ They are the only text a waiter prints besides the wrapped messages.
 
 **Lifetime.** Claude Code ends an `asyncRewake` hook at its `timeout` (default 600 s), silently. `integrate`
 registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after a week, so it
-ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md); longer waits are
-being measured by the orchestrator. A session whose waiter ended and that fires no new stop event gets `notice`:
+ends first; the daemon caps a `Waiter` wait at a week too. Measured: a 62-minute wait (HOOKS.md). A session whose
+waiter ended and that fires no new stop event gets `notice`:
 the model is never woken only to start a new waiter.
 
 **Daemon restart.** A waiter whose connection to the daemon breaks (a restart, a deploy) never starts the daemon.

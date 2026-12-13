@@ -21,7 +21,8 @@ node's identity and config, and prints its join line. `--name NAME` names the no
 
 Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
 Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
-static. Releases also include a `SHA256SUMS` file. On Linux or macOS, extract the binary and install it with
+static. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive: it holds one folder with
+the same name. Install the binary from that folder with
 `mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
 `shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
 
