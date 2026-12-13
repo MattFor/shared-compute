@@ -417,6 +417,37 @@ async fn a_member_cannot_take_over_a_name_inside_its_introducers_grace() {
 	assert!(o.mesh.st().sandboxed("carol"));
 }
 
+/// R5. A member at its cap of names does not sponsor another name once its list is over the cap: after the first
+/// introducer's grace the name is unsponsored, and the member keeps its 32.
+#[tokio::test]
+async fn a_member_at_its_cap_does_not_take_a_name_after_the_grace() {
+	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
+	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
+	o.mesh.st().intro_grace_ms = 300;
+	let own: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
+	let mut alice = Raw::connect(&ia, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	let mut list: Vec<&Arc<Identity>> = own.iter().collect();
+	list.push(&icarol);
+	alice.send(&vouching(&alice, &list)).await;
+	until("o to take alice's 32", || o.mesh.st().introduced.len() == 32).await;
+	let mut zoe = Raw::connect(&iz, &o).await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[&icarol])).await;
+	until("o to know zoe's carol", || {
+		sponsor(&o, "carol").as_deref() == Some("zoe")
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &[])).await;
+	heard_list(&o, "zoe", 0).await;
+	assert_eq!(sponsor(&o, "carol").as_deref(), Some("zoe"), "inside the grace");
+	until("zoe's grace to end", || sponsor(&o, "carol").is_none()).await;
+	let st = o.mesh.st();
+	assert_eq!(st.introduced.values().filter(|i| i.by == "alice").count(), 32);
+	assert!(!st.introduced.contains_key("carol"), "past alice's cap");
+}
+
 /// R7. p introduces q, q introduces r. When p stops listing q, q waits out its grace, and so does r: r is not dropped
 /// the moment q enters it, though q in its grace brings no new name. Both go when the grace ends.
 #[tokio::test]
@@ -576,4 +607,46 @@ async fn a_kicked_key_stays_out_of_its_group() {
 		!o.mesh.st().introduced.contains_key("renamed"),
 		"the key, whatever its name"
 	);
+}
+
+/// A node info over 64 KiB is refused where it arrives, one under it is taken, and the node tells the owner.
+#[tokio::test]
+async fn a_node_info_over_the_cap_is_refused_on_arrival() {
+	let (io, iz, ia) = (ident("o"), ident("zoe"), ident("alice"));
+	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
+	o.mesh.st().max_node_info = MAX_NODE_INFO;
+	let mut zoe = Raw::connect(&iz, &o).await;
+	let ids: Vec<Arc<Identity>> = (0..40).map(|i| ident(&format!("n{i}"))).collect();
+	let refs: Vec<&Arc<Identity>> = ids.iter().collect();
+	let big = vouching(&zoe, &refs);
+	assert!(
+		decode(&big).unwrap().body.len() > MAX_NODE_INFO,
+		"the test info is not over the cap"
+	);
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&big).await;
+	// A heartbeat-free node: once a small info is stored, the big one was not.
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	zoe.send(&vouching(&zoe, &refs[..3])).await;
+	heard_list(&o, "zoe", 3).await;
+	assert!(o.mesh.st().introduced.len() <= 3, "the big list was used");
+}
+
+/// This node's own info is cut to the cap, sessions first, and keeps what it can.
+#[tokio::test]
+async fn an_own_node_info_over_the_cap_loses_sessions_first() {
+	let session = |i: usize| sc_proto::SessionInfo {
+		agent: "claude".into(),
+		id: format!("{i:036}"),
+		cwd: "/work/project/some/long/folder".into(),
+		..Default::default()
+	};
+	let mut info = vouch(&[&ident("a")]);
+	info.sessions = (0..1000).map(session).collect();
+	let o = start(&ident("o"), cfg(&ident("o"), vec![]));
+	o.mesh.st().max_node_info = MAX_NODE_INFO;
+	let v = o.mesh.st().scoped_info(&info, None);
+	assert!(to_cbor(&info).unwrap().len() > MAX_NODE_INFO);
+	assert!(to_cbor(&v).unwrap().len() <= MAX_NODE_INFO);
+	assert!(!v.sessions.is_empty() && v.sessions.len() < 1000 && v.peers.len() == info.peers.len());
 }

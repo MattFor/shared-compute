@@ -349,6 +349,9 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
   becomes its sponsor only after those 10 minutes, as for a new name, within that one's cap of names; the node then has
   that introducer's rights. Introductions outside groups are kept in `introduced.txt` and read back at start;
   their grace starts only once their introducer is heard again without them.
+- A `NodeInfo` is at most 64 KiB encoded. A node refuses a larger one where it arrives, before it stores or relays it,
+  and logs the sender once. A node cuts its own session list first when it would be over, and logs that. A peer entry
+  costs about 2.7 KB (its key) and a prekey about 6.4 KB, so a node that vouches for more than about 15 others is over.
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
