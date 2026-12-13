@@ -24,7 +24,7 @@
   lists, within bounds. `peer allow NAME +RIGHT -RIGHT` changes what one peer may do. Peers, groups and rights stay
   out of `config set`.
 - `run`, `fetch`, `push` and `pull` stay out of the hidden folders of the home folder unless you add `--hidden` and
-  confirm at a terminal.
+  confirm at a terminal. A linked git work tree there stays open, so agents can work in one.
 - Teams: `invite` prints a short code, and `join` adds a machine to a group that sees only its own members. Their
   jobs run in a sandbox, within the group's rights and limits.
 - Notices go to the machine the person is using, or to a fallback command when nobody is there.

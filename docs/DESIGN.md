@@ -1927,7 +1927,9 @@ shared-compute pull NODE PATH [DEST] [--hidden]   a file or folder from NODE (ne
                                                    run, fetch, push and pull refuse what the MCP fence refuses (a
                                                    hidden folder of the home folder, shared-compute's own, or a folder
                                                    holding one) unless --hidden; a person then types y at a terminal,
-                                                   and without one --hidden is refused
+                                                   and without one --hidden is refused. A linked git work tree in a
+                                                   hidden folder (its .git is a file) is open to these four, not to
+                                                   MCP tools, unless it is or holds a closed folder
 shared-compute notify TITLE [BODY] [--topic T] [--urgency low|normal|critical] [--icon I] [--cwd DIR]
                    [--action A] [--route active|all|NODE]
 shared-compute presence [--active]                 every node's presence and where a notice would go (--active:

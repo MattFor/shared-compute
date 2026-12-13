@@ -283,7 +283,9 @@ far machine, so it needs `jobs` there.
 
 `run`, `fetch`, `push` and `pull` refuse a hidden folder of the home folder (`~/.ssh`, `~/.config`, ...),
 shared-compute's own folders, and a folder that holds one of them. Add `--hidden` to go on: the command names the
-folder and waits for you to type `y` at a terminal. Without a terminal, `--hidden` is refused.
+folder and waits for you to type `y` at a terminal. Without a terminal, `--hidden` is refused. One kind of folder
+there stays open: a linked git work tree (`git worktree add`), where agents do their work. A plain clone or any
+other folder in a hidden folder does not.
 
 ## Finding environments
 

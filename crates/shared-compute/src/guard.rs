@@ -1,6 +1,6 @@
 //! The MCP path fence for `run`, `push`, `pull` and `fetch`: a hidden folder of the home folder, shared-compute's own
 //! folders, or a folder that holds one of them goes out or comes in only with `--hidden`, which a person confirms at
-//! a terminal.
+//! a terminal. A linked git work tree in a hidden folder is open (`sc_mcp::closed`): agents work in those.
 
 use anyhow::{Result, bail};
 use sc_config::Paths;

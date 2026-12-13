@@ -708,6 +708,15 @@ fn hidden_folders_need_hidden_and_a_terminal() {
 	std::fs::write(home.join("notes.txt"), "x").unwrap();
 	let o = sc(home, &["push", "beta", "notes.txt"], "", &[]);
 	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	// A linked git work tree in a hidden folder stays open: an agent without a terminal works in one.
+	let tree = home.join(".cache/wt/app");
+	std::fs::create_dir_all(&tree).unwrap();
+	std::fs::write(tree.join(".git"), "gitdir: /x/.git/worktrees/app\n").unwrap();
+	std::fs::write(tree.join("a.txt"), "x").unwrap();
+	let o = sc_in(home, &tree, &["push", "beta", "a.txt"], "", &[]);
+	assert!(text(&o.stderr).contains("stop here"), "{}", text(&o.stderr));
+	let o = sc_in(home, &tree, &["run", "--on", "beta", "--", "ls"], "", &[]);
+	assert!(!text(&o.stderr).contains("add --hidden"), "{}", text(&o.stderr));
 }
 
 /// A hook with no agent process above it says why in fixed words; one that finds its process says nothing.
