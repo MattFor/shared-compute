@@ -118,8 +118,9 @@ pub fn listed(real: &Path, home: &Path, folders: &[String], me: &str) -> Result<
 	let hit = folders.iter().any(|f| {
 		let p = match f.strip_prefix('~') {
 			Some("") => home.to_path_buf(),
-			Some(r) => match r.strip_prefix('/') {
-				Some(r) if !r.is_empty() => home.join(r),
+			// Part by part: a part that starts with `/` would replace the home folder in a plain join.
+			Some(r) => match r.strip_prefix('/').map(|r| r.trim_end_matches('/')) {
+				Some(r) if sc_jobs::fsx::check_rel(r).is_ok() => sc_config::os::join_rel(home, r),
 				_ => return false,
 			},
 			None if Path::new(f).is_absolute() => PathBuf::from(f),

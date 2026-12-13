@@ -218,14 +218,18 @@ impl Workspaces {
 
 	/// The project folder of `cwd` here, when a pass may touch it.
 	pub fn folder(&self, cfg: &Config, cwd: &str) -> Result<Folder> {
+		let f = self.unlisted(cfg, cwd)?;
+		root::listed(&f.root, &self.home()?, &cfg.workspace.folders, &self.me)?;
+		Ok(f)
+	}
+
+	/// The project folder of `cwd` here, in the folder list or not.
+	pub(crate) fn unlisted(&self, cfg: &Config, cwd: &str) -> Result<Folder> {
 		let p = Path::new(cwd);
 		if !p.is_absolute() {
 			bail!("{cwd:?} is not an absolute path: give the project's folder")
 		}
-		let home = self.home()?;
-		let f = root::local(p, &home, &root::own_dirs(&self.paths, cfg))?;
-		root::listed(&f.root, &home, &cfg.workspace.folders, &self.me)?;
-		Ok(f)
+		root::local(p, &self.home()?, &root::own_dirs(&self.paths, cfg))
 	}
 
 	/// `WorkspaceStatus` and `WorkspaceSync`: one report for `node`, or for each peer this node may open passes with.

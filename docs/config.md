@@ -235,8 +235,8 @@ each other's `allow`.
 
 `folders` holds `~/x` or absolute paths. A node takes part in a status, a pass or a mirror only for a project
 folder inside one of them; hidden folders and shared-compute's own folders stay refused. Set it with
-`shared-compute config set workspace.folders '["~/projects"]'`. A reload applies it, and a mirror whose folder left
-the list stops.
+`shared-compute config set workspace.folders '["~/projects"]'`. A reload applies it: passes open on a folder that
+left the list end, and a mirror of it stops (`workspace unmirror` still removes it).
 
 ## `[daemon]`
 

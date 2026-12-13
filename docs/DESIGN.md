@@ -834,8 +834,10 @@ Have { hash, link }                         what a path holds: content hash, or 
   `~`, `~/.config/...` or `~/.ssh`), with no symlink on the way, and outside shared-compute's own folders. It must
   also lie inside a folder of `workspace.folders` (empty: none; `["~"]`: every folder that is not hidden). Both nodes
   check this on the real path, for each request, from the live config: on the side that starts a pass (CLI, hint,
-  mirror tick) and on the side that serves it. A mirror whose folder left the list fails its passes and says so in
-  `workspace ls`; a reload applies a change with no restart. The list is the fence for every caller: an agent with a
+  mirror tick) and on the side that serves it, there for each frame of an open pass too: a folder taken off the list
+  ends the passes open on it. A mirror whose folder left the list fails its passes and says so in `workspace ls`,
+  and `workspace unmirror` still removes it; a reload applies a change with no restart. An entry is `~`, `~/a/b`
+  with plain parts, or an absolute path; any other entry shares nothing. The list is the fence for every caller: an agent with a
   shell runs as the person and can do what the person can, so the MCP and hook fences are not the only line. `path`
   is the root as `~/rel` (or `--at`). The far node checks the supplied key against the folder's computed key.
   This does not prove the peer holds that project: a peer with `workspace` can name any eligible folder and supply
