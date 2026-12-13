@@ -11,6 +11,8 @@ pub const MAX_SESSIONS: usize = 64;
 pub const MAX_CAPS: usize = 512;
 /// Most names kept in each list of node names (links, introductions, who may run jobs or stash).
 pub const MAX_NAMES: usize = 1024;
+/// Most features kept from one node.
+pub const MAX_FEATURES: usize = 32;
 
 /// Whether `s` is shown as it is: not empty, at most `max` bytes, nothing hidden.
 fn plain(s: &str, max: usize) -> bool {
@@ -68,6 +70,8 @@ pub fn node_info(info: &mut NodeInfo) {
 	}
 	info.peers.retain(|p| plain(&p.name, 255));
 	info.peers.truncate(MAX_NAMES);
+	info.features.retain(|f| plain(f, 64));
+	info.features.truncate(MAX_FEATURES);
 	info.prekeys.truncate(4);
 }
 
@@ -110,5 +114,25 @@ mod tests {
 		] {
 			assert!(chat_session(bad.clone()).is_none(), "{bad:?}");
 		}
+	}
+
+	#[test]
+	fn node_features_keep_plain_names_and_are_capped() {
+		let mut i = NodeInfo {
+			features: vec![
+				"beat\x1b[2J".into(),
+				"a\u{202e}".into(),
+				"line\nbreak".into(),
+				String::new(),
+				"x".repeat(65),
+				"beat".into(),
+			],
+			..Default::default()
+		};
+		i.features.extend((0..64).map(|n| format!("f{n}")));
+		node_info(&mut i);
+		assert_eq!(i.features.len(), MAX_FEATURES);
+		assert_eq!(i.features[0], "beat");
+		assert!(i.features.iter().all(|f| plain(f, 64)));
 	}
 }
