@@ -745,6 +745,26 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
+		Cmd::Daemon {
+			restart: true,
+			detached: false,
+			..
+		} if std::env::var_os(sc_config::os::RUN_MARK).is_some() => {
+			// Run by a job: the stop ends that job and kills this process, so a copy out of its reach restarts.
+			let mut c = std::process::Command::new(std::env::current_exe()?);
+			c.args(["daemon", "--restart", "--detached"])
+				.env_remove(sc_config::os::RUN_MARK)
+				.stdin(std::process::Stdio::null())
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null());
+			let mut child = sc_config::os::spawn_detached_session(&mut c).context("starting the restart")?;
+			println!(
+				"shared-compute: the restart runs outside this job and stops it; see {}",
+				paths.log().display()
+			);
+			// Waiting keeps this job, and so its process group, alive until the copy has left it.
+			return Ok(child.wait()?.code().unwrap_or(1));
+		}
 		Cmd::Daemon { restart: true, .. } => {
 			// A client may have started the new daemon already: then a second would only rotate its log and exit.
 			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {

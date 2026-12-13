@@ -703,7 +703,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   itself has only its process group killed, so a runner's `start` stage may leave a VM running. cgroups are not
   used: few machines delegate them to the user. `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and
   starts the daemon in a session and process group of its own, so a daemon started by a job survives the job's end or
-  kill; nothing else a job starts escapes this way.
+  kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
+  starts escapes this way.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
   sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can
@@ -1544,6 +1545,8 @@ this node, run here for others, or on an executor without `job_resume`), waits f
 wait and go on. A daemon that dies (a crash, a kill) keeps the same jobs: the next start, by hand or by a client,
 takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does. A daemon one
 version older does not know `Restart`: `--restart` then stops it as `--stop` does, naming the jobs it cancels.
+Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of itself without the mark, in a session of
+its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.
 
 ### PATH
 

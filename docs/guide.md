@@ -328,7 +328,8 @@ cancels the jobs the daemon started and the jobs it runs, and names them first. 
 kill keeps the jobs it started on another node of this version: a waiting `run` or MCP job connects to the new
 daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice. `--restart` names the jobs it
 still cancels: those still placing, those run here, those it runs for others, and those on a node too old to keep
-them. To keep a job, its executor holds the job's results until the end: a job that returns more than about 240,000
+them. A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
+a job, its executor holds the job's results until the end: a job that returns more than about 240,000
 files or 256 KiB chunks stops with an error that names the 64 MiB cap.
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own

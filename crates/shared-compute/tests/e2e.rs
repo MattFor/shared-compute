@@ -3606,6 +3606,74 @@ fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
 	}
 }
 
+/// A job that restarts the daemon of the node it runs on: the stop ends the job, and a new daemon still comes up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
+	let root = scratch();
+	let a = Node {
+		name: "a",
+		home: root.path().join("a"),
+	};
+	let b = Node {
+		name: "b",
+		home: root.path().join("b"),
+	};
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+		n.ok(&["init", "--name", n.name]);
+		let p = Paths::from_home(&n.home);
+		let mut c = Config::load(&p).unwrap();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		c.save(&p).unwrap();
+	}
+	let key_of = |n: &Node| {
+		n.ok(&["join-line"])
+			.stdout
+			.split_whitespace()
+			.nth(4)
+			.unwrap()
+			.to_string()
+	};
+	a.ok(&[
+		"peer",
+		"add",
+		"b",
+		&key_of(&b),
+		"--allow",
+		"message",
+		"--exec",
+		&link_command(&b),
+	]);
+	b.ok(&["peer", "add", "a", &key_of(&a), "--allow", "message,jobs"]);
+	let (_sa, _sb) = (Stops(&a), Stops(&b));
+	b.start();
+	a.start();
+	until("a to see b online", || a.online().iter().any(|n| n == "b"));
+	// The daemon itself, not a link process that carries b's home too.
+	let daemons = || {
+		procs(&b.home)
+			.into_iter()
+			.filter(|p| std::fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|c| c.windows(6).any(|w| w == b"daemon")))
+			.collect::<Vec<_>>()
+	};
+	let old = daemons();
+	assert_eq!(old.len(), 1, "{old:?}");
+	let cmd = format!(
+		"SHARED_COMPUTE_HOME={} {} daemon --restart",
+		q(&b.home.display().to_string()),
+		q(BIN)
+	);
+	let out = a.sc(&["run", "--on", "b", "--no-inputs", "--no-return", "--", &cmd]);
+	until("a new daemon on b", || {
+		let now = daemons();
+		now.len() == 1 && now != old
+	});
+	assert!(out.code.is_some(), "{}\n{}", out.stdout, out.stderr);
+}
+
 #[path = "e2e/workspace.rs"]
 mod workspace;
 
