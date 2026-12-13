@@ -550,7 +550,14 @@ async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 }
 
 /// `invite`: the code alone on stdout, then the join lines and each joiner on stderr. Exit 0 when a machine joined.
-pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_at: Option<String>) -> Result<i32> {
+pub async fn invite(
+	paths: &Paths,
+	group: String,
+	ttl_s: u64,
+	uses: u32,
+	listen_at: Option<String>,
+	no_mdns: bool,
+) -> Result<i32> {
 	if !is_name(&group) {
 		bail!("group name {group:?} must be lowercase kebab-case");
 	}
@@ -563,6 +570,7 @@ pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_
 		group: group.clone(),
 		ttl_s,
 		uses,
+		no_mdns,
 	})
 	.await?;
 	match c.next().await? {
@@ -573,9 +581,13 @@ pub async fn invite(paths: &Paths, group: String, ttl_s: u64, uses: u32, listen_
 			} else {
 				format!("up to {uses} machines")
 			};
-			let mut lines = vec![format!(
-				"  shared-compute join {code}   (finds this node on the local network)"
-			)];
+			let mdns = !no_mdns && sc_config::Config::load(paths).is_ok_and(|c| c.discovery.invite_mdns);
+			let mut lines = Vec::new();
+			if mdns {
+				lines.push(format!(
+					"  shared-compute join {code}   (finds this node on the local network)"
+				));
+			}
 			lines.extend(listen.iter().map(|a| format!("  shared-compute join {code} --at {a}")));
 			if listen.is_empty() {
 				lines.push(format!(

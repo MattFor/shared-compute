@@ -55,7 +55,7 @@ marker gone: all three markers vanish once the composer holds text (measured).
   `"timeout": 4000` and a 3720 s sleep started at 16:01:13.94 UTC and woke the session at 17:03:13.96, 62 minutes
   later. That is the longest wait measured so far; longer waits are being measured by the orchestrator.
   `integrate` registers the waiter with `timeout` 608400 (a week and an hour), and the waiter ends by itself after
-  a week. A background hook was measured to live 2 hours and then wake the session; a week is not measured.
+  a week. A background hook was measured to live 7 hours and then wake the session; a week is not measured.
 - **Foreground or background.** 2.1.341 and 2.1.346 run an `asyncRewake` hook in the background and wake on its
   exit 2 (both measured). A Claude Code without it would run the `Stop` hook in the foreground and wait on the
   waiter. So a stop waiter stays only when the session record says `kind: "interactive"` and a `version` of

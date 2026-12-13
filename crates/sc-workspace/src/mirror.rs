@@ -102,7 +102,8 @@ impl Workspaces {
 
 	/// Remove the mirror of `cwd`'s project with `peer`; whether there was one.
 	pub fn unmirror(&self, cfg: &Config, cwd: &str, peer: &str) -> Result<bool> {
-		let root = self.folder(cfg, cwd)?.root.display().to_string();
+		// Not `folder`: the mirror of a folder that left the list must still go.
+		let root = self.unlisted(cfg, cwd)?.root.display().to_string();
 		self.edit_mirrors(|all| {
 			let n = all.len();
 			all.retain(|x| x.node != peer || x.root != root);
@@ -149,7 +150,7 @@ impl Workspaces {
 	}
 
 	/// One pass of mirror `m`; `None` when it waits (a job or another pass holds its folder).
-	async fn mirror_pass(&self, cfg: &Config, m: &MirrorInfo) -> Option<WsReport> {
+	pub(crate) async fn mirror_pass(&self, cfg: &Config, m: &MirrorInfo) -> Option<WsReport> {
 		let folder = match self.folder(cfg, &m.root) {
 			Ok(f) if f.key == m.project => f,
 			Ok(f) => return Some(self.failed(m, format!("{} now holds another project ({})", m.root, f.key))),

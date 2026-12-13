@@ -185,10 +185,14 @@ pub fn adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
 
 /// Live sessions of every agent on this machine (one look at the process table for all of them).
 pub fn discover_all(home: &Path) -> Vec<SessionInfo> {
-	let table = procs::all();
-	adapters()
+	discover_all_in(&adapters(), home, &*procs::all())
+}
+
+fn discover_all_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
+	let mine = my_procs(procs);
+	adapters
 		.iter()
-		.flat_map(|a| discover_in(a.as_ref(), home, &*table))
+		.flat_map(|a| sessions_among(a.as_ref(), home, &mine))
 		.collect()
 }
 
@@ -286,20 +290,23 @@ fn process_pane(procs: &dyn Procs, pid: u32) -> Option<Pane> {
 /// The agent process a hook of `a` runs under and its tmux pane: [`agent_pid`] and [`tmux_pane`]. When that process
 /// runs sessions for other clients ([`AgentAdapter::hosts_clients`]), the hook's environment is the server's, from
 /// whichever pane first started it. Then both come from the session's terminal UI, found by the session's folder `cwd`
-/// ([`terminal_ui`]), the pane from that UI's own environment; none found, or several: neither.
-pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>) {
+/// ([`terminal_ui`]), the pane from that UI's own environment; none found, or several: neither. The third value says
+/// why no process was found, in fixed words.
+pub fn hook_agent(a: &dyn AgentAdapter, cwd: &str) -> (Option<u32>, Option<Pane>, Option<String>) {
 	let pid = agent_pid(a);
 	if !pid.and_then(process).is_some_and(|p| a.hosts_clients(&p)) {
-		return (pid, tmux_pane(pid));
+		let why = pid.is_none().then(|| format!("no {} process above the hook", a.name()));
+		return (pid, tmux_pane(pid), why);
 	}
 	// A table that knows no terminals finds no UI: spare the hook the scan.
 	if !procs::TERMINALS {
-		return (None, None);
+		let why = "this system's process table shows no terminals, so the session's terminal is unknown";
+		return (None, None, Some(why.into()));
 	}
 	let procs = procs::all();
 	match terminal_ui(a, &*procs, Path::new(cwd)) {
-		Ok(ui) => (Some(ui), process_pane(&*procs, ui)),
-		Err(_) => (None, None),
+		Ok(ui) => (Some(ui), process_pane(&*procs, ui), None),
+		Err(e) => (None, None, Some(e.to_string())),
 	}
 }
 
@@ -547,13 +554,29 @@ impl ProcInfo {
 }
 
 fn boot_ms(root: &Path) -> Option<u64> {
-	let stat = std::fs::read_to_string(root.join("stat")).ok()?;
-	stat.lines()
-		.find_map(|l| l.strip_prefix("btime "))?
-		.trim()
-		.parse::<u64>()
-		.ok()
-		.map(|s| s * 1000)
+	// One read serves a scan of this system's table. A later scan reads again: a clock step moves the boot time.
+	static REAL: std::sync::Mutex<Option<(std::time::Instant, Option<u64>)>> = std::sync::Mutex::new(None);
+	let read = || {
+		let stat = std::fs::read_to_string(root.join("stat")).ok()?;
+		stat.lines()
+			.find_map(|l| l.strip_prefix("btime "))?
+			.trim()
+			.parse::<u64>()
+			.ok()
+			.map(|s| s * 1000)
+	};
+	if root != Path::new("/proc") {
+		return read();
+	}
+	let mut held = REAL.lock().unwrap_or_else(|e| e.into_inner());
+	match *held {
+		Some((at, v)) if at.elapsed() < std::time::Duration::from_secs(1) => v,
+		_ => {
+			let v = read();
+			*held = Some((std::time::Instant::now(), v));
+			v
+		}
+	}
 }
 
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
@@ -578,21 +601,37 @@ fn environ_var(root: &Path, pid: u32, key: &str) -> Option<String> {
 	})
 }
 
-/// Sessions of the live processes `a` owns that run as this user (another user's agents are not this node's to
-/// announce, and their session files are not in this home); each session id once.
-fn discover_in(a: &dyn AgentAdapter, home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
+/// The live processes that run as this user (another user's agents are not this node's to announce, and their
+/// session files are not in this home): one read of the process table.
+fn my_procs(procs: &dyn Procs) -> Vec<ProcInfo> {
+	let Some(me) = procs.me() else {
+		return Vec::new();
+	};
+	procs
+		.pids()
+		.into_iter()
+		.filter_map(|pid| procs.read(pid))
+		.filter(|p| p.user.as_ref() == Some(&me))
+		.collect()
+}
+
+/// Sessions of the processes among `mine` that `a` owns; each session id once.
+fn sessions_among(a: &dyn AgentAdapter, home: &Path, mine: &[ProcInfo]) -> Vec<SessionInfo> {
 	let mut out: Vec<SessionInfo> = Vec::new();
-	let Some(me) = procs.me() else { return out };
-	let mine = |p: &ProcInfo| p.user.as_ref() == Some(&me);
-	for p in procs.pids().into_iter().filter_map(|pid| procs.read(pid)).filter(mine) {
-		if a.owns(&p)
-			&& let Some(s) = a.session_of_proc(&p, home)
+	for p in mine {
+		if a.owns(p)
+			&& let Some(s) = a.session_of_proc(p, home)
 			&& !out.iter().any(|x| x.id == s.id)
 		{
 			out.push(s);
 		}
 	}
 	out
+}
+
+/// Sessions of the live processes `a` owns that run as this user; each session id once.
+fn discover_in(a: &dyn AgentAdapter, home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
+	sessions_among(a, home, &my_procs(procs))
 }
 
 fn whoami_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs, start: u32) -> Option<SessionInfo> {

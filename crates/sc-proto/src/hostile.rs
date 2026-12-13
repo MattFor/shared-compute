@@ -199,6 +199,7 @@ fn cbor_and_every_wire_body_handle_hostile_bytes() {
 			hint: Some("agent".into()),
 			person: true,
 			notes: true,
+			reason: Some("no codex process above the hook".into()),
 		}),
 	];
 

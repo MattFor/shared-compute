@@ -94,6 +94,10 @@ pub enum ApiRequest {
 		/// Set by a hook whose event can show text: answer `Registered` with the notes to show (DESIGN.md, Notes).
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		notes: bool,
+		/// Why a hook found no agent process or pane, for the daemon's debug log: fixed words, never a prompt, body or
+		/// environment value.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		reason: Option<String>,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -170,6 +174,10 @@ pub enum ApiRequest {
 		/// Delete it from the holder after it arrived intact.
 		#[serde(default)]
 		delete_remote: bool,
+		/// Kept job results into `to`, outside the job's folder: every file as it was sent, hidden paths and
+		/// executable bits included (DESIGN.md, Kept results).
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		as_sent: bool,
 	},
 	/// This node's stashed items.
 	StashList,
@@ -228,6 +236,9 @@ pub enum ApiRequest {
 		/// How many machines may join with it (1 to 32).
 		#[serde(default = "one")]
 		uses: u32,
+		/// Do not advertise this invite on the local network.
+		#[serde(default)]
+		no_mdns: bool,
 	},
 	/// Every group with its rights, limits and members (config peers and the nodes they introduced).
 	Groups,
@@ -662,6 +673,22 @@ pub struct LinkStatus {
 	pub error: Option<String>,
 	/// Dialing stopped after an authentication failure.
 	pub stopped: bool,
+	/// What this node sent on the link since it came up, by kind: `beat`, `heartbeat`, `node_info`, `chat`, `job`,
+	/// `stash`, `tunnel`, `other` (pings, acks, requests, and sealed traffic this node only relays). Kinds with no
+	/// frame yet are left out.
+	pub sent: BTreeMap<String, LinkCount>,
+	/// What this node received on the link since it came up, by kind as in `sent`.
+	pub received: BTreeMap<String, LinkCount>,
+}
+
+/// Frames of one kind on a link, and their bytes as they cross it (encrypted, with each frame's length prefix).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkCount {
+	/// Bytes.
+	pub bytes: u64,
+	/// Frames.
+	pub frames: u64,
 }
 
 /// A node as this daemon sees it.

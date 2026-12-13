@@ -12,9 +12,11 @@ mod agents;
 #[cfg(test)]
 mod cli_doc;
 mod cmds;
+mod guard;
 mod jobs;
 mod notes;
 mod out;
+mod settings;
 mod team;
 mod workspace;
 
@@ -58,6 +60,9 @@ enum Cmd {
 		/// addresses, 10.x, 172.16-31.x, 192.168.x and fc00::/7), and keep it in `[listen]`.
 		#[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
 		listen: Option<String>,
+		/// Do not advertise the invite on the local network: joiners then need `join --at HOST:PORT`.
+		#[arg(long)]
+		no_mdns: bool,
 	},
 	/// Join a group with a code from `invite` (sets this machine up first when it has no config).
 	Join {
@@ -77,6 +82,9 @@ enum Cmd {
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
 	Group(GroupCmd),
+	/// This node's settable keys: caps, intervals, switches and folder lists (peers and rights are not among them).
+	#[command(subcommand)]
+	Config(settings::ConfigCmd),
 	/// This node: links, peers that are down and why, jobs, outbox, listeners, open invites.
 	Status,
 	/// Every known node.
@@ -157,6 +165,9 @@ enum Cmd {
 		/// File name (default: the URL's last path segment).
 		#[arg(short = 'o', value_name = "NAME")]
 		output: Option<String>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Send files into NODE's received folder.
 	Push {
@@ -165,6 +176,9 @@ enum Cmd {
 		/// Files or folders.
 		#[arg(required = true)]
 		paths: Vec<PathBuf>,
+		/// Allow sending from a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Copy a file or folder from NODE (a job there: needs the `jobs` permission).
 	Pull {
@@ -174,6 +188,9 @@ enum Cmd {
 		path: String,
 		/// Local folder (default: the current one).
 		dest: Option<PathBuf>,
+		/// Allow landing in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+		#[arg(long)]
+		hidden: bool,
 	},
 	/// Recent and running jobs.
 	Jobs,
@@ -251,6 +268,9 @@ enum Cmd {
 		/// Stop the running daemon (it closes its links cleanly; running jobs are stopped).
 		#[arg(long, conflicts_with_all = ["foreground", "detach"])]
 		stop: bool,
+		/// Stop the running daemon as --stop does, then start a new one in the background (after an update).
+		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop"])]
+		restart: bool,
 	},
 	/// Bridge stdin/stdout to the local daemon as a mesh link (the far end of a dial command).
 	Link {
@@ -274,6 +294,14 @@ enum Cmd {
 enum PeerCmd {
 	/// Add or replace a peer.
 	Add(Box<PeerAddArgs>),
+	/// Change what a peer may do here: +RIGHT adds a right, -RIGHT removes one.
+	Allow {
+		/// Peer name.
+		name: String,
+		/// +RIGHT or -RIGHT, with RIGHT one of message, jobs, introduce, store, tunnel, notes, workspace.
+		#[arg(required = true, allow_hyphen_values = true, value_name = "+RIGHT|-RIGHT")]
+		changes: Vec<String>,
+	},
 	/// Remove a peer.
 	Rm {
 		/// Peer name.
@@ -426,6 +454,9 @@ struct RunArgs {
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
+	/// Allow a root in a hidden folder of the home folder or shared-compute's own; you confirm at a terminal.
+	#[arg(long)]
+	hidden: bool,
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
@@ -481,6 +512,10 @@ enum StashCmd {
 		/// Delete it from the holder once it arrived intact.
 		#[arg(long)]
 		delete_remote: bool,
+		/// Kept job results: take every file as it was sent, hidden paths and executable bits included (only with
+		/// --to DIR outside the job's folder).
+		#[arg(long, requires = "to")]
+		as_sent: bool,
 	},
 	/// Items stashed elsewhere.
 	Ls,
@@ -598,7 +633,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			ttl,
 			uses,
 			listen,
-		} => return team::invite(&paths, group, ttl, uses, listen).await,
+			no_mdns,
+		} => return team::invite(&paths, group, ttl, uses, listen, no_mdns).await,
 		Cmd::Join { code, at, name, group } => {
 			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
 			let cfg = Config::load(&paths)?;
@@ -628,6 +664,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			}
 		}
 		Cmd::Group(g) => return team::group(&paths, g, json).await,
+		Cmd::Config(c) => return settings::config(&paths, c, json).await,
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
@@ -649,9 +686,29 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			on,
 			keep_remote,
 			output,
-		} => return jobs::fetch(&paths, &url, on, keep_remote, output).await,
-		Cmd::Push { node, paths: files } => return jobs::push(&paths, node, &files).await,
-		Cmd::Pull { node, path, dest } => return jobs::pull(&paths, node, &path, dest).await,
+			hidden,
+		} => {
+			let name = output.clone().unwrap_or_else(|| sc_mcp::fetch_name(&url));
+			guard::fence(&paths, hidden, [std::env::current_dir()?.join(name)])?;
+			return jobs::fetch(&paths, &url, on, keep_remote, output).await;
+		}
+		Cmd::Push {
+			node,
+			paths: files,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, files.iter().cloned())?;
+			return jobs::push(&paths, node, &files).await;
+		}
+		Cmd::Pull {
+			node,
+			path,
+			dest,
+			hidden,
+		} => {
+			guard::fence(&paths, hidden, [guard::pull_landing(dest.as_deref(), &path)?])?;
+			return jobs::pull(&paths, node, &path, dest).await;
+		}
 		Cmd::Jobs => cmds::jobs(&paths, json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
@@ -682,6 +739,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
+		Cmd::Daemon { restart: true, .. } => {
+			stop_daemon(&paths).await?;
+			// Returns at once when a client already started a new one.
+			sc_daemon::run(paths, true).await?
+		}
 		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
@@ -697,17 +759,21 @@ fn expect_ok(r: ApiResponse) -> Result<()> {
 	}
 }
 
-/// Tell a running daemon to re-read the config; never starts one.
-async fn reload(paths: &Paths) {
-	let msg = match connect(paths, false).await {
+/// Tell a running daemon to re-read the config; never starts one. Whether it did.
+async fn reload(paths: &Paths) -> bool {
+	let (msg, done) = match connect(paths, false).await {
 		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
-			Ok(ApiResponse::Ok) => "the daemon re-read the config".to_string(),
-			Ok(other) => format!("the daemon did not reload: {:#}", unexpected(other)),
-			Err(e) => format!("the daemon did not reload: {e:#}"),
+			Ok(ApiResponse::Ok) => ("the daemon re-read the config".to_string(), true),
+			Ok(other) => (format!("the daemon did not reload: {:#}", unexpected(other)), false),
+			Err(e) => (format!("the daemon did not reload: {e:#}"), false),
 		},
-		Err(_) => "the daemon is not running; it reads the config when it starts".into(),
+		Err(_) => (
+			"the daemon is not running; it reads the config when it starts".into(),
+			false,
+		),
 	};
 	eprintln!("{msg}");
+	done
 }
 
 async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
@@ -767,6 +833,23 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			Config::upsert_peer(paths, &p)?;
 			Config::load(paths).context("the config no longer parses after the edit")?;
 			eprintln!("peer {} saved", a.name);
+			reload(paths).await;
+		}
+		PeerCmd::Allow { name, changes } => {
+			let (mut add, mut remove) = (Vec::new(), Vec::new());
+			for c in &changes {
+				match c.split_at_checked(1) {
+					Some(("+", r)) => add.push(parse_permission(r)?),
+					Some(("-", r)) => remove.push(parse_permission(r)?),
+					_ => bail!("{c:?}: write +RIGHT to add a right or -RIGHT to remove one"),
+				}
+			}
+			let (before, after) = Config::peer_allow(paths, &name, &add, &remove)?;
+			let list = |v: &[Permission]| match v {
+				[] => "nothing".to_string(),
+				v => v.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+			};
+			println!("{name} may do here: {} before, {} now", list(&before), list(&after));
 			reload(paths).await;
 		}
 		PeerCmd::Rm { name } => {
@@ -929,16 +1012,17 @@ fn parse_addr(s: &str, here: &str) -> Result<SessionAddr> {
 
 /// Say which jobs stopping cancels, ask the daemon to shut down, and wait until it closes its API.
 async fn stop_daemon(paths: &Paths) -> Result<()> {
-	stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await
+	let _ = stop_daemon_with_wait(paths, std::time::Duration::from_secs(10)).await?;
+	Ok(())
 }
 
-async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<()> {
+async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Result<bool> {
 	let deadline = tokio::time::Instant::now() + wait;
 	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
 		Ok(Ok(c)) => c,
 		Ok(Err(_)) => {
 			println!("not running");
-			return Ok(());
+			return Ok(false);
 		}
 		Err(_) => bail!(
 			"the daemon did not answer the initial connection before {} s; see {}",
@@ -993,15 +1077,17 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration) -> Resu
 			paths.log().display()
 		)
 	}
-	if tokio::time::timeout_at(deadline, sc_transport::local::connect(&paths.socket()))
-		.await
-		.is_ok_and(|r| r.is_ok())
-	{
+	let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+	let answering = !remaining.is_zero()
+		&& sc_client::Client::probe(paths, sc_client::PROBE_WAIT.min(remaining))
+			.await
+			.is_ok();
+	if answering {
 		println!("stopped; a new daemon answers already (an agent hook, an MCP server or a peer's link started it)");
 	} else {
 		println!("stopped");
 	}
-	Ok(())
+	Ok(answering)
 }
 
 async fn stop_before_deadline<T>(
@@ -1093,6 +1179,57 @@ mod tests {
 		server.join().unwrap();
 		let error = result.expect("the stop deadline").unwrap_err();
 		assert!(error.to_string().contains("jobs request"), "{error}");
+	}
+
+	#[tokio::test]
+	async fn daemon_stop_ignores_a_silent_socket_after_shutdown() {
+		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+		let home = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(home.path());
+		paths.ensure().unwrap();
+		let mut listener = sc_transport::local::Listener::bind(&paths.socket()).unwrap();
+		let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+		let server = tokio::spawn(async move {
+			// Connection 1: Jobs, then Shutdown after connection 2 (idle) connects.
+			let c1 = listener.accept().await.unwrap();
+			let (r1, mut w1) = sc_transport::local::split(c1);
+			let mut r1 = BufReader::new(r1);
+			let mut line = String::new();
+			r1.read_line(&mut line).await.unwrap();
+			assert!(line.contains(r#""op":"jobs""#), "{line}");
+			w1.write_all(b"{\"type\":\"job_list\",\"jobs\":[]}\n").await.unwrap();
+			let idle = listener.accept().await.unwrap();
+			line.clear();
+			r1.read_line(&mut line).await.unwrap();
+			assert!(line.contains(r#""op":"shutdown""#), "{line}");
+			w1.write_all(b"{\"type\":\"ok\"}\n").await.unwrap();
+			drop(idle);
+			// Keep the listening socket accepting silently, as a dying daemon can before exit.
+			let mut silent = Vec::new();
+			loop {
+				tokio::select! {
+					r = listener.accept() => match r {
+						Ok(s) => silent.push(s),
+						Err(_) => break,
+					},
+					_ = &mut stop_rx => break,
+				}
+			}
+			drop(silent);
+			drop(listener);
+		});
+
+		let answering = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			stop_daemon_with_wait(&paths, std::time::Duration::from_secs(2)),
+		)
+		.await
+		.expect("stop finishes inside its bound")
+		.unwrap();
+		let _ = stop_tx.send(());
+		server.await.unwrap();
+		assert!(!answering, "stop treated a silent socket as a new answering daemon");
 	}
 
 	#[test]
@@ -1260,6 +1397,8 @@ mod tests {
 		assert!(parse_grants(&["none".into(), "jobs".into()]).is_err() && parse_grants(&["all".into()]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "notify", "t", "--urgency", "loud"]).is_err());
 		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--foreground", "--detach"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--stop"]).is_err());
+		assert!(Cli::try_parse_from(["shared-compute", "daemon", "--restart", "--detach"]).is_err());
 		let Cmd::Presence { active } = parse(&["presence", "--active"]).cmd else {
 			panic!()
 		};
@@ -1285,6 +1424,7 @@ mod tests {
 				ttl,
 				uses,
 				listen,
+				..
 			} => (group, ttl, uses, listen),
 			_ => panic!(),
 		};
@@ -1299,6 +1439,8 @@ mod tests {
 				.as_deref(),
 			Some("127.0.0.1:0")
 		);
+		let no_mdns = |args: &[&str]| matches!(parse(args).cmd, Cmd::Invite { no_mdns: true, .. });
+		assert!(no_mdns(&["invite", "--no-mdns"]) && !no_mdns(&["invite"]));
 		for bad in ["0", "33", "x"] {
 			assert!(
 				Cli::try_parse_from(["shared-compute", "invite", "--uses", bad]).is_err(),
@@ -1336,6 +1478,29 @@ mod tests {
 		assert!(
 			matches!(parse(&["group", "leave", "hack"]).cmd, Cmd::Group(GroupCmd::Leave { name }) if name == "hack")
 		);
+	}
+
+	#[test]
+	fn peer_allow_and_config_args() {
+		let Cmd::Peer(PeerCmd::Allow { name, changes }) = parse(&["peer", "allow", "beta", "-jobs", "+store"]).cmd
+		else {
+			panic!("not peer allow")
+		};
+		assert_eq!(
+			(name.as_str(), changes),
+			("beta", vec!["-jobs".to_string(), "+store".into()])
+		);
+		assert!(Cli::try_parse_from(["shared-compute", "peer", "allow", "beta"]).is_err());
+		let Cmd::Config(settings::ConfigCmd::Set { key, value }) =
+			parse(&["config", "set", "workspace.folders", "[\"~/src\"]"]).cmd
+		else {
+			panic!("not config set")
+		};
+		assert_eq!((key.as_str(), value.as_str()), ("workspace.folders", "[\"~/src\"]"));
+		assert!(matches!(
+			parse(&["--json", "config", "get"]).cmd,
+			Cmd::Config(settings::ConfigCmd::Get { key: None })
+		));
 	}
 
 	#[test]

@@ -218,6 +218,13 @@ impl Workspaces {
 
 	/// The project folder of `cwd` here, when a pass may touch it.
 	pub fn folder(&self, cfg: &Config, cwd: &str) -> Result<Folder> {
+		let f = self.unlisted(cfg, cwd)?;
+		root::listed(&f.root, &self.home()?, &cfg.workspace.folders, &self.me)?;
+		Ok(f)
+	}
+
+	/// The project folder of `cwd` here, in the folder list or not.
+	pub(crate) fn unlisted(&self, cfg: &Config, cwd: &str) -> Result<Folder> {
 		let p = Path::new(cwd);
 		if !p.is_absolute() {
 			bail!("{cwd:?} is not an absolute path: give the project's folder")
@@ -341,7 +348,7 @@ pub fn why_not(me: &str, cfg: &Config, nodes: &[NodeStatus], peer: &str) -> Opti
 	}
 	if !shares(cfg, peer) {
 		return Some(format!(
-			"{me} does not share workspaces with {peer}: add `workspace` to {peer}'s allow (peer add {peer} ... --allow ...,workspace)"
+			"{me} does not share workspaces with {peer}: on {me} run: shared-compute peer allow {peer} +workspace"
 		));
 	}
 	match nodes.iter().find(|n| n.info.name == peer) {
@@ -350,7 +357,7 @@ pub fn why_not(me: &str, cfg: &Config, nodes: &[NodeStatus], peer: &str) -> Opti
 				None
 			} else {
 				Some(format!(
-					"{peer} does not share workspaces with {me}: add `workspace` to {me}'s allow there (or update it)"
+					"{peer} does not share workspaces with {me}: on {peer} run: shared-compute peer allow {me} +workspace (or update {peer})"
 				))
 			}
 		}

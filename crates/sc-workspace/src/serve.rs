@@ -73,6 +73,15 @@ impl Workspaces {
 				let Some(s) = served.get_mut(&pass).filter(|s| s.peer == from) else {
 					return debug!(from = %from, "a workspace frame for no pass it holds here");
 				};
+				// A folder that a reload took off the list ends its open passes, as a lost right does.
+				let listed = self
+					.home()
+					.and_then(|h| root::listed(&s.root, &h, &cfg.workspace.folders, &self.me));
+				if let Err(e) = listed {
+					served.remove(&pass);
+					let reason = format!("{e:#}");
+					return self.send_blocking(from, pass, WsMsg::Refused { reason });
+				}
 				for (path, error) in s.step(cfg, msg, &|m| self.send_blocking(from, pass, m)) {
 					self.send_blocking(from, pass, WsMsg::Done { path, error });
 				}
@@ -93,6 +102,7 @@ impl Workspaces {
 		}
 		let home = self.home()?;
 		let real = root::far(path, key, &home, &root::own_dirs(&self.paths, cfg))?;
+		root::listed(&real, &home, &cfg.workspace.folders, &self.me)?;
 		// The peer holds its folder for a pass, so an older pass of its on this folder is dead there (it restarted).
 		lock(&self.served).retain(|_, s| s.peer != from || s.root != real);
 		let hold = self.hold(&real)?;
@@ -148,8 +158,8 @@ impl Workspaces {
 
 	fn workspace_refusal(&self, from: &str) -> String {
 		format!(
-			"{} does not share workspaces with {from}: add `workspace` to {from}'s allow there",
-			self.me
+			"{me} does not share workspaces with {from}: on {me} run: shared-compute peer allow {from} +workspace",
+			me = self.me
 		)
 	}
 }

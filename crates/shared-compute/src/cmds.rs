@@ -1,6 +1,6 @@
 //! Read commands: status, nodes, caps, where, sessions, whoami, inbox, jobs, presence, traffic, doctor.
 
-use crate::out::{self, ago, mb, row};
+use crate::out::{self, ago, bytes, mb, row};
 use crate::{parse_addr, unexpected};
 use anyhow::{Result, anyhow};
 use sc_client::Client;
@@ -21,10 +21,20 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	if json {
 		return out::json(&s);
 	}
+	let total = |m: &std::collections::BTreeMap<String, sc_proto::api::LinkCount>| m.values().map(|c| c.bytes).sum();
 	let up: Vec<String> = s
 		.links
 		.iter()
-		.map(|l| format!("{} ({}, {})", l.peer, l.direction, ago(l.since_ms)))
+		.map(|l| {
+			format!(
+				"{} ({}, {}, {} sent, {} received)",
+				l.peer,
+				l.direction,
+				ago(l.since_ms),
+				bytes(total(&l.sent)),
+				bytes(total(&l.received))
+			)
+		})
 		.collect();
 	let down: Vec<String> = s
 		.down
@@ -281,6 +291,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 				hint: None,
 				person: false,
 				notes: false,
+				reason: None,
 			})
 			.await;
 	} else {
@@ -455,6 +466,9 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "config", format!("{e:#}; run `shared-compute init`")),
 	}
 	if let Ok(c) = &cfg {
+		let f = &c.workspace.folders;
+		let shared = if f.is_empty() { "none".to_string() } else { f.join(", ") };
+		println!("{:<5} {:<10} {shared}", "-", "workspaces");
 		for g in &c.groups {
 			let fields = crate::team::widened_config(g);
 			if !fields.is_empty() {

@@ -56,7 +56,7 @@ const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
 const DETACH_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
 const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 4 });
-const SOCKET_PROBE_WAIT: Duration = Duration::from_millis(500);
+const SOCKET_PROBE_WAIT: Duration = sc_client::PROBE_WAIT;
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
 /// output to the log and return at once in the parent.
@@ -86,14 +86,17 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 						paths.log().display()
 					);
 				}
-				let answers =
-					tokio::time::timeout(SOCKET_PROBE_WAIT.min(remaining), local::connect(&paths.socket())).await;
-				if answers.is_ok_and(|r| r.is_ok()) {
+				if sc_client::Client::probe(&paths, SOCKET_PROBE_WAIT.min(remaining))
+					.await
+					.is_ok()
+				{
 					eprintln!("shared-compute: the daemon is already running");
 					return Ok(());
 				}
 				let remaining = deadline.saturating_duration_since(Instant::now());
-				tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+				if !remaining.is_zero() {
+					tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+				}
 			}
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
@@ -187,11 +190,29 @@ async fn spawn_detached(paths: &Paths) -> Result<()> {
 	}
 	sc_config::os::spawn_detached(&mut cmd).context("starting the daemon")?;
 	let deadline = Instant::now() + DETACH_WAIT;
-	while Instant::now() < deadline {
-		if local::connect(&paths.socket()).await.is_ok() {
+	loop {
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		if sc_client::Client::probe(paths, SOCKET_PROBE_WAIT.min(remaining))
+			.await
+			.is_ok()
+		{
 			return Ok(());
 		}
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+	}
+	// It listens but has not answered yet: a slow start (a loaded machine), not a failed one.
+	if tokio::time::timeout(SOCKET_PROBE_WAIT, local::connect(&paths.socket()))
+		.await
+		.is_ok_and(|r| r.is_ok())
+	{
+		return Ok(());
 	}
 	bail!(
 		"the daemon did not answer within {} s; see {}",

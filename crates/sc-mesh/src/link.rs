@@ -2,9 +2,11 @@
 //! messages (65535 bytes at most each) carrying its CBOR. Also the link's measured speed.
 
 use anyhow::{Result, anyhow, bail};
+use sc_proto::api::LinkCount;
 use sc_proto::codec::from_cbor;
 use sc_proto::{Frame, MAX_FRAME};
 use snow::StatelessTransportState;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -43,6 +45,15 @@ pub(crate) async fn read_sealed<R: AsyncRead + Unpin>(
 	t: &StatelessTransportState,
 	nonce: &mut u64,
 ) -> Result<Option<Frame>> {
+	Ok(read_sized(r, t, nonce).await?.map(|(f, _)| f))
+}
+
+/// [`read_sealed`], with the frame's size on the wire (length prefix included).
+pub(crate) async fn read_sized<R: AsyncRead + Unpin>(
+	r: &mut R,
+	t: &StatelessTransportState,
+	nonce: &mut u64,
+) -> Result<Option<(Frame, usize)>> {
 	let n = match r.read_u32().await {
 		Ok(n) => n as usize,
 		Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -62,7 +73,84 @@ pub(crate) async fn read_sealed<R: AsyncRead + Unpin>(
 		*nonce += 1;
 		plain.extend_from_slice(&buf[..m]);
 	}
-	Ok(Some(from_cbor(&plain)?))
+	Ok(Some((from_cbor(&plain)?, 4 + n)))
+}
+
+/// What a frame on a link carries, for the link's counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tally {
+	Beat,
+	Heartbeat,
+	NodeInfo,
+	Chat,
+	Job,
+	Stash,
+	Tunnel,
+	Other,
+}
+
+impl Tally {
+	const ALL: [Tally; 8] = [
+		Tally::Beat,
+		Tally::Heartbeat,
+		Tally::NodeInfo,
+		Tally::Chat,
+		Tally::Job,
+		Tally::Stash,
+		Tally::Tunnel,
+		Tally::Other,
+	];
+
+	fn name(self) -> &'static str {
+		match self {
+			Tally::Beat => "beat",
+			Tally::Heartbeat => "heartbeat",
+			Tally::NodeInfo => "node_info",
+			Tally::Chat => "chat",
+			Tally::Job => "job",
+			Tally::Stash => "stash",
+			Tally::Tunnel => "tunnel",
+			Tally::Other => "other",
+		}
+	}
+
+	/// An envelope body kind (a relay sees only `SEALED`, which counts as other).
+	pub(crate) fn of_kind(k: u16) -> Self {
+		use sc_proto::kind;
+		match k {
+			kind::NODE_INFO => Tally::NodeInfo,
+			kind::HEARTBEAT => Tally::Heartbeat,
+			kind::CHAT | kind::CHAT_RECEIPT => Tally::Chat,
+			kind::JOB => Tally::Job,
+			kind::STASH => Tally::Stash,
+			kind::TUNNEL => Tally::Tunnel,
+			_ => Tally::Other,
+		}
+	}
+}
+
+/// Bytes and frames of each [`Tally`] one way on a link.
+#[derive(Default)]
+struct Counts([[AtomicU64; 2]; 8]);
+
+impl Counts {
+	fn note(&self, t: Tally, bytes: usize) {
+		let c = &self.0[t as usize];
+		c[0].fetch_add(bytes as u64, Ordering::Relaxed);
+		c[1].fetch_add(1, Ordering::Relaxed);
+	}
+
+	/// The kinds seen so far, by name.
+	fn get(&self) -> BTreeMap<String, LinkCount> {
+		Tally::ALL
+			.iter()
+			.filter_map(|t| {
+				let c = &self.0[*t as usize];
+				let (bytes, frames) = (c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed));
+				(frames > 0).then(|| (t.name().to_string(), LinkCount { bytes, frames }))
+			})
+			.collect()
+	}
 }
 
 /// One handshake message: a 4-byte length, then the message.
@@ -88,14 +176,30 @@ pub(crate) async fn read_hs<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> 
 pub(crate) const RATE_FRESH: Duration = Duration::from_secs(60);
 
 /// What a link has measured: write throughput while frames were waiting (moving average, with when it was last
-/// sampled) and the shortest ping round trip (a busy far side only ever adds to it; zero means not yet).
+/// sampled), the shortest ping round trip (a busy far side only ever adds to it; zero means not yet), and the bytes
+/// and frames sent and received by kind.
 #[derive(Default)]
 pub(crate) struct Stats {
 	rate: Mutex<Option<(f64, Instant)>>,
 	rtt_ms: AtomicU64,
+	sent: Counts,
+	received: Counts,
 }
 
 impl Stats {
+	pub(crate) fn note_sent(&self, t: Tally, bytes: usize) {
+		self.sent.note(t, bytes);
+	}
+
+	pub(crate) fn note_received(&self, t: Tally, bytes: usize) {
+		self.received.note(t, bytes);
+	}
+
+	/// Sent and received so far, by kind.
+	pub(crate) fn counts(&self) -> (BTreeMap<String, LinkCount>, BTreeMap<String, LinkCount>) {
+		(self.sent.get(), self.received.get())
+	}
+
 	/// Bytes per second, when sampled within `RATE_FRESH`.
 	pub(crate) fn rate(&self) -> Option<f64> {
 		let r = *self.rate.lock().unwrap_or_else(|e| e.into_inner());
