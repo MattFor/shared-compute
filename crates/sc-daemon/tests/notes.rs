@@ -1112,3 +1112,26 @@ async fn a_digest_before_its_senders_node_info_is_answered_once_it_arrives() {
 	bb.mesh.shutdown().await;
 	a.stop(ta).await;
 }
+
+/// `note add` names no note it pushed out that this node does not show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn note_add_names_no_hidden_note_it_pushed_out() {
+	let (a, old) = (Home::new("a"), Home::new("old"));
+	let mut cfg = a.config(vec![old.peer(&[Message, Notes], false)]);
+	cfg.notes.total = 1;
+	cfg.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let bold = Bare::start_with(&old, &a, &["a"], false, Vec::new()).await;
+	a.sees("old", Some("a")).await;
+	bold.send(&a, kind::NOTES, notes_from("old", &["unsigned, then hidden"]))
+		.await;
+	assert_eq!(a.held().await, ["unsigned, then hidden"]);
+	bold.info.send_modify(|i| i.notes_signed = true);
+	until("a to hide old's unsigned note", async || a.held().await.is_empty()).await;
+	// The table is full: the hidden note goes to make room, and `add` (which wants none named) does not name it.
+	a.add("mine", None, None).await;
+	assert_eq!(a.held().await, ["mine"]);
+
+	bold.mesh.shutdown().await;
+	a.stop(ta).await;
+}
