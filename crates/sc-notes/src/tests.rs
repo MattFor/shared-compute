@@ -1082,25 +1082,29 @@ fn signature_checks_are_bounded_per_body_and_by_quota() {
 	assert_eq!(checks, 0, "cached and irrelevant proofs cost zero verifications");
 }
 
+/// The figures DESIGN.md gives for a full set at the default caps: 1000 live notes of 2 KiB in 10 projects and 1000
+/// removals. Batched proofs add about 13% to the catch-up on the wire and 5% on disk; a proof per item would add four
+/// to five times what the notes themselves cost.
 #[test]
 fn full_set_at_default_caps_measures_size_and_timing() {
-	let cfg = NotesConfig::default(); // total = 1000, per_project = 100, tombstones = 1000
-	let (_da, id_a, store_a, a) = make_node("a");
+	let cfg = NotesConfig::default();
+	let (da, id_a, store_a, a) = make_node("a");
 	let (_db, _id_b, _sb, b) = make_node("b");
 	let auth = auth_map(&[(&id_a, true)]);
-
-	// Populate a full set at default caps: 1000 live notes across 10 projects (100 each) + 1000 removals.
 	let base_ms = now_ms() - 10_000;
-	let mut all_notes = Vec::with_capacity(1000);
-	let mut all_gone = Vec::with_capacity(1000);
+	let item = |i: u32, kind: u8| {
+		let mut id = [0u8; 16];
+		id[..4].copy_from_slice(&i.to_be_bytes());
+		id[4] = kind;
+		MsgId(id)
+	};
 	for i in 0..1000u32 {
-		let mut id_bytes = [0u8; 16];
-		id_bytes[..4].copy_from_slice(&i.to_be_bytes());
-		id_bytes[4] = 1;
+		let mut text = format!("fact {i:04} ");
+		text.extend(std::iter::repeat_n('x', NOTE_TEXT_MAX - text.len()));
 		let n = Note {
-			id: MsgId(id_bytes),
+			id: item(i, 1),
 			project: format!("example.org/alice/project-{}", i / 100),
-			text: format!("fact #{i}: remember to run cargo test --locked before tagging a release build"),
+			text,
 			node: "a".into(),
 			session: Some(SessionAddr {
 				node: "a".into(),
@@ -1112,48 +1116,48 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 		};
 		store_a
 			.note_put(NoteRecord {
-				note: n.clone(),
+				note: n,
 				gone_ms: None,
 				seq: 0,
 			})
 			.unwrap();
-		all_notes.push(n);
-
-		let mut gid_bytes = [0u8; 16];
-		gid_bytes[..4].copy_from_slice(&i.to_be_bytes());
-		gid_bytes[4] = 2;
 		let g = NoteGone {
-			id: MsgId(gid_bytes),
+			id: item(i, 2),
 			ts_ms: base_ms + u64::from(i),
 			node: "a".into(),
 		};
-		store_a.note_put(removal(&g, base_ms + u64::from(i))).unwrap();
-		all_gone.push(g);
+		store_a.note_put(removal(&g, g.ts_ms)).unwrap();
 	}
+	let disk = |d: &tempfile::TempDir, s: &Store| {
+		s.compact(7).unwrap();
+		std::fs::metadata(d.path().join("state/notes.jsonl")).unwrap().len() as usize
+	};
+	let wire = |bodies: &[NotesBody]| -> usize {
+		bodies
+			.iter()
+			.map(|body| {
+				let b = sc_proto::codec::to_cbor(body).unwrap();
+				assert!(b.len() <= ANSWER_BYTES, "body {} bytes", b.len());
+				assert!(body.proofs.len() <= PROOFS_PER_BODY);
+				b.len()
+			})
+			.sum()
+	};
+	let (bare_disk, bare_wire) = (disk(&da, &store_a), wire(&a.answer(&Digest::default(), false, none)));
 
-	// Batched signing (`sign_own` chunks up to PROOF_MAX_DIGESTS = 512).
-	let t0 = Instant::now();
-	let signed_count = a.sign_own().unwrap();
-	let batch_sign_ms = t0.elapsed().as_millis();
-	assert_eq!(signed_count, 2000);
-	store_a.compact(7).unwrap();
-	let batch_disk_bytes = std::fs::metadata(_da.path().join("state/notes.jsonl")).unwrap().len();
-	let batch_proofs = store_a.notes_and_proofs_read(|_, p, _| p.len());
-	assert_eq!(batch_proofs, 4, "2000 items / 512 digests = 4 proofs");
-
+	let t = Instant::now();
+	assert_eq!(a.sign_own().unwrap(), 2000);
+	let sign_ms = t.elapsed().as_millis();
+	assert_eq!(
+		store_a.notes_and_proofs_read(|_, p, _| p.len()),
+		4,
+		"2000 items in proofs of 512"
+	);
 	let answers = a.answer(&Digest::default(), true, none);
-	let batch_wire_bytes: usize = answers
-		.iter()
-		.map(|body| {
-			let b = sc_proto::codec::to_cbor(body).unwrap();
-			assert!(b.len() <= ANSWER_BYTES, "body {} bytes", b.len());
-			assert!(body.proofs.len() <= PROOFS_PER_BODY);
-			b.len()
-		})
-		.sum();
+	let (disk_cost, wire_cost) = (disk(&da, &store_a) - bare_disk, wire(&answers) - bare_wire);
 
-	let t1 = Instant::now();
-	let mut verifications = 0usize;
+	let t = Instant::now();
+	let mut checks = 0;
 	for body in &answers {
 		b.take(
 			&cfg,
@@ -1162,72 +1166,35 @@ fn full_set_at_default_caps_measures_size_and_timing() {
 			&auth,
 			|| true,
 			|| {
-				verifications += 1;
+				checks += 1;
 				true
 			},
 		)
 		.unwrap();
 	}
-	let batch_verify_ms = t1.elapsed().as_millis();
-	assert_eq!(verifications, 4);
+	let take_ms = t.elapsed().as_millis();
+	assert_eq!(checks, 4);
 	assert_eq!(b.list(None, true, &[], none).len(), 1000);
 	assert_eq!(b.digest().digest.unwrap().gone.len(), 1000);
 
-	// Naive 1-signature-per-item comparison (exact encoding of 1 composite sig per note + 1 per removal).
-	let sample_note_sig = NoteProof::sign(&id_a, &[note_digest(&all_notes[0])]).unwrap();
-	let sample_gone_sig = NoteProof::sign(&id_a, &[gone_digest(&all_gone[0])]).unwrap();
-	let one_note_cbor = sc_proto::codec::to_cbor(&all_notes[0]).unwrap().len();
-	let one_gone_cbor = sc_proto::codec::to_cbor(&all_gone[0]).unwrap().len();
-	let one_sig_cbor = sc_proto::codec::to_cbor(&sample_note_sig).unwrap().len();
-	let naive_wire_bytes = 1000 * (one_note_cbor + one_sig_cbor) + 1000 * (one_gone_cbor + one_sig_cbor);
-	// Measure exact Store JSONL bytes for one note+proof and one removal+proof on disk.
-	let (dn, _, sn, _) = make_node("m");
-	sn.note_put(NoteRecord {
-		note: all_notes[0].clone(),
-		gone_ms: None,
-		seq: 0,
-	})
-	.unwrap();
-	sn.note_proof_put(sample_note_sig).unwrap();
-	sn.compact(7).unwrap();
-	let one_note_disk = std::fs::metadata(dn.path().join("state/notes.jsonl")).unwrap().len() as usize;
-	let (dg, _, sg, _) = make_node("m");
-	sg.note_put(removal(&all_gone[0], base_ms)).unwrap();
-	sg.note_proof_put(sample_gone_sig).unwrap();
-	sg.compact(7).unwrap();
-	let one_gone_disk = std::fs::metadata(dg.path().join("state/notes.jsonl")).unwrap().len() as usize;
-	let naive_disk_bytes = 1000 * one_note_disk + 1000 * one_gone_disk;
-
-	// Measure pure crypto time for 20 individual signs and verifies to compare against 4 batched ones.
-	let ts = Instant::now();
-	let mut singles = Vec::with_capacity(20);
-	for n in &all_notes[..20] {
-		singles.push(NoteProof::sign(&id_a, &[note_digest(n)]).unwrap());
-	}
-	let single_sign_us = ts.elapsed().as_micros() / 20;
-	let pk_a = id_a.public();
-	let tv = Instant::now();
-	for p in &singles {
-		p.verify(&pk_a).unwrap();
-	}
-	let single_verify_us = tv.elapsed().as_micros() / 20;
-	let naive_frames = naive_wire_bytes.div_ceil(ANSWER_BYTES);
-
-	// Verify batched is dramatically smaller than naive per-item signatures.
+	// A proof per item instead: the encoding of one 1-digest proof, on the wire and as a store line.
+	let one = NoteProof::sign(&id_a, &[[7; 32]]).unwrap();
+	let (dm, _, sm, _) = make_node("m");
+	sm.note_proof_put(one.clone()).unwrap();
+	let (each_disk, each_wire) = (disk(&dm, &sm), sc_proto::codec::to_cbor(&one).unwrap().len());
+	let (naive_disk, naive_wire) = (2000 * each_disk, 2000 * each_wire);
 	assert!(
-		batch_wire_bytes * 20 < naive_wire_bytes,
-		"batched wire {batch_wire_bytes} vs naive {naive_wire_bytes}"
+		wire_cost * 20 < naive_wire,
+		"batched {wire_cost} B vs a proof per item {naive_wire} B"
 	);
 	assert!(
-		(batch_disk_bytes as usize) * 20 < naive_disk_bytes,
-		"batched disk {batch_disk_bytes} vs naive {naive_disk_bytes}"
+		disk_cost * 20 < naive_disk,
+		"batched {disk_cost} B vs a proof per item {naive_disk} B"
 	);
 	eprintln!(
-		"full set (1000 notes + 1000 removals): batched wire={batch_wire_bytes} B ({} frames) disk={batch_disk_bytes} B \
-		 proofs={batch_proofs} sign={batch_sign_ms} ms verify={batch_verify_ms} ms | naive 1-sig/item wire={naive_wire_bytes} B \
-		 (~{naive_frames} frames) disk={naive_disk_bytes} B (2000 sigs, ~{} ms sign, ~{} ms verify at {single_sign_us}/{single_verify_us} us/sig)",
-		answers.len(),
-		(single_sign_us * 2000) / 1000,
-		(single_verify_us * 2000) / 1000,
+		"full set, 1000 notes of 2 KiB and 1000 removals: notes alone {bare_wire} B on the wire ({} bodies), \
+		 {bare_disk} B on disk; batched proofs add {wire_cost} B and {disk_cost} B (4 proofs, sign {sign_ms} ms, \
+		 take {take_ms} ms); a proof per item would add {naive_wire} B and {naive_disk} B",
+		answers.len()
 	);
 }

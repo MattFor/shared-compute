@@ -10,8 +10,8 @@ use sc_mesh::{Mesh, MeshEvent};
 use sc_proto::api::{ApiRequest, ApiResponse};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
-	Chat, ChatTarget, Dest, Heartbeat, Identity, MsgId, NodeInfo, Note, NoteGone, NoteProof, NotesBody, PeerRef,
-	PublicKey, SessionAddr, SessionInfo, gone_digest, kind, note_digest, now_ms,
+	Chat, ChatTarget, Dest, Heartbeat, Identity, MsgId, NOTE_TEXT_MAX, NodeInfo, Note, NoteGone, NoteProof, NotesBody,
+	PeerRef, PublicKey, SessionAddr, SessionInfo, gone_digest, kind, note_digest, now_ms,
 };
 use sc_store::{NoteRecord, Store};
 use serde::Deserialize;
@@ -966,8 +966,8 @@ async fn signature_verification_rate_limit_bounds_a_flooding_peer() {
 	a.stop(ta).await;
 }
 
-/// A full store at the default caps (1000 live notes across 10 projects + 1000 removals) signs at start and syncs
-/// completely between two daemons over the mesh within the caps and time budget.
+/// A full store at the default caps (1000 live notes of 2 KiB across 10 projects and 1000 removals) signs at start
+/// and syncs whole between two daemons within one hour's `per_peer_hour`; its proofs are under 6% of the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_set_at_caps_syncs_within_time_and_size_bounds() {
 	let (a, b) = (Home::new("a"), Home::new("b"));
@@ -986,7 +986,7 @@ async fn full_set_at_caps_syncs_within_time_and_size_bounds() {
 				note: Note {
 					id: MsgId(nid),
 					project: format!("example.org/alice/p-{}", i / 100),
-					text: format!("note #{i}: keep the release build locked"),
+					text: format!("note {i:04} {}", "x".repeat(NOTE_TEXT_MAX - 10)),
 					node: "a".into(),
 					session: None,
 					ts_ms: base_ms + u64::from(i),
@@ -1029,14 +1029,20 @@ async fn full_set_at_caps_syncs_within_time_and_size_bounds() {
 	b.stop(tb).await;
 
 	let sb = Store::open(&b.paths).unwrap();
-	let (live, gone, proofs) = sb.notes_and_proofs_read(|m, p, _| {
+	let (live, gone, proofs, proof_bytes) = sb.notes_and_proofs_read(|m, p, _| {
 		let live = m.values().filter(|r| r.gone_ms.is_none()).count();
 		let gone = m.values().filter(|r| r.gone_ms.is_some()).count();
-		(live, gone, p.len())
+		let bytes: usize = p.values().map(|p| serde_json::to_vec(p).unwrap().len()).sum();
+		(live, gone, p.len(), bytes)
 	});
 	sb.compact(7).unwrap();
-	let disk = std::fs::metadata(b.paths.notes()).unwrap().len();
+	let disk = std::fs::metadata(b.paths.notes()).unwrap().len() as usize;
 	assert_eq!((live, gone, proofs), (1000, 1000, 4));
-	assert!(disk < 1_000_000, "compacted full set on disk is {disk} bytes");
-	eprintln!("full-set mesh sync (1000 notes + 1000 removals): {elapsed_ms} ms, disk={disk} B, proofs={proofs}");
+	assert!(
+		proof_bytes * 100 < disk * 6,
+		"proofs {proof_bytes} B of {disk} B on disk"
+	);
+	eprintln!(
+		"full-set mesh sync (1000 notes of 2 KiB + 1000 removals): {elapsed_ms} ms, disk={disk} B, proofs={proof_bytes} B"
+	);
 }
