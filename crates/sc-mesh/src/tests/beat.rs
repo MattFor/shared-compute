@@ -269,6 +269,7 @@ async fn a_lost_node_info_comes_back_on_request() {
 		let mut st = a.mesh.st();
 		let n = st.nodes.get_mut("b").unwrap();
 		(n.info, n.info_env, n.info_ts) = (None, None, 0);
+		n.seen_gossip.clear();
 	}
 	until("a has b's NodeInfo again", || {
 		a.mesh.st().nodes["b"].info.as_ref().is_some_and(|i| i.seq == seq)
@@ -1279,4 +1280,189 @@ async fn a_new_node_dialing_an_old_peer_sends_no_beats_or_wants() {
 		.await
 		.unwrap();
 	assert_eq!(delivery(&mut a).await.body, b"old answered new");
+}
+
+#[tokio::test]
+async fn a_seen_node_info_cannot_be_replayed_after_a_clock_rollback() {
+	let (ia, ir, ib, id, ie) = (ident("a"), ident("r"), ident("b"), ident("d"), ident("e"));
+	let p = [Permission::Message];
+	let a = start(
+		&ia,
+		quick(
+			&ia,
+			vec![peer(&ir, &p), peer(&ib, &p), peer(&id, &p), peer(&ie, &p)],
+			60,
+			2,
+		),
+	);
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let mut b = Raw::handshake_with(&ib, &a, Twist::None, "b".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let now = now_ms();
+	let pk1 = PreKey::new(&id, &pq::random().unwrap(), now + 180_000);
+	let pk2 = PreKey::new(&id, &pq::random().unwrap(), now + 90_000);
+	let id1 = MsgId::random();
+	let env1 = env_at(
+		&id,
+		id1,
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&NodeInfo {
+			name: "d".into(),
+			key: id.public().as_bytes().to_vec(),
+			links: vec!["r".into()],
+			prekeys: vec![pk1.clone()],
+			seq: 1,
+			hostname: "pk1".into(),
+			..Default::default()
+		})
+		.unwrap(),
+		now + 180_000,
+		DEFAULT_TTL,
+	);
+	r.send(&env1).await;
+	until("a takes d's first NodeInfo", || {
+		node(&a, "d").is_some_and(|n| n.hostname == "pk1")
+	})
+	.await;
+
+	// d goes offline, its clock steps back to T + 90 s, and it publishes a fresh NodeInfo with pk2.
+	{
+		let mut st = a.mesh.st();
+		st.nodes.get_mut("d").unwrap().last_seen_ms = now - 15 * 60 * 1000;
+		st.recompute("a");
+	}
+	assert!(!online(&a, "d"));
+	let env2 = env_at(
+		&id,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&NodeInfo {
+			name: "d".into(),
+			key: id.public().as_bytes().to_vec(),
+			links: vec!["r".into()],
+			prekeys: vec![pk2.clone()],
+			seq: 2,
+			hostname: "pk2".into(),
+			..Default::default()
+		})
+		.unwrap(),
+		now + 90_000,
+		DEFAULT_TTL,
+	);
+	r.send(&env2).await;
+	until("a accepts d's rolled-back NodeInfo", || {
+		node(&a, "d").is_some_and(|n| n.hostname == "pk2")
+	})
+	.await;
+	// Drain b's link so we see only anything flooded after the replay.
+	let _ = heard(&mut b, 200).await;
+
+	// Replay env1 (T + 180 s > T + 90 s, fresh): a must reject it and not flood it.
+	r.send(&env1).await;
+	let marker = env_at(
+		&ir,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&Heartbeat {
+			seq: 1,
+			links: vec!["a".into()],
+			..Default::default()
+		})
+		.unwrap(),
+		now + 10,
+		1,
+	);
+	r.send(&marker).await;
+	until("r's marker heartbeat processed", || {
+		a.mesh.st().nodes.get("r").is_some_and(|n| n.signed_hb_ts >= now + 10)
+	})
+	.await;
+	assert_eq!(
+		node(&a, "d").unwrap().hostname,
+		"pk2",
+		"replayed seen NodeInfo must not overwrite rolled-back NodeInfo"
+	);
+	assert_eq!(a.mesh.st().nodes["d"].prekeys[0].id, pk2.id);
+	let flooded = heard(&mut b, 200).await;
+	assert!(
+		!flooded.iter().any(|s| s.id == id1),
+		"replayed seen NodeInfo must not be flooded: {flooded:?}"
+	);
+
+	// A stale NodeInfo held only in `pending` (never noted as seen) can still be taken later when vouched.
+	let e1 = env_at(
+		&ie,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&NodeInfo {
+			name: "e".into(),
+			key: ie.public().as_bytes().to_vec(),
+			links: vec!["r".into()],
+			seq: 5,
+			hostname: "pending-ok".into(),
+			..Default::default()
+		})
+		.unwrap(),
+		now - 2 * 3600 * 1000,
+		1,
+	);
+	let e2 = env_at(
+		&ie,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&NodeInfo {
+			name: "e".into(),
+			key: ie.public().as_bytes().to_vec(),
+			links: vec!["r".into()],
+			seq: 6,
+			hostname: "pending-newer".into(),
+			..Default::default()
+		})
+		.unwrap(),
+		now - 90 * 60 * 1000,
+		1,
+	);
+	r.send(&e1).await;
+	r.send(&e2).await;
+	r.send(&env_at(
+		&ie,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&Heartbeat {
+			seq: 5,
+			links: vec!["r".into()],
+			..Default::default()
+		})
+		.unwrap(),
+		now,
+		1,
+	))
+	.await;
+	until("a takes e's heartbeat (seq 5)", || {
+		a.mesh
+			.st()
+			.nodes
+			.get("e")
+			.is_some_and(|n| n.hb.as_ref().is_some_and(|h| h.seq == 5))
+	})
+	.await;
+	assert!(
+		a.mesh.st().nodes["e"].info.is_none(),
+		"e2 (seq 6) was not vouched by seq 5"
+	);
+	// Re-sending e1 (as a Want answer) succeeds because pending never noted e1 in seen_gossip.
+	r.send(&e1).await;
+	until("e1 taken once vouched", || {
+		node(&a, "e").is_some_and(|n| n.hostname == "pending-ok")
+	})
+	.await;
 }

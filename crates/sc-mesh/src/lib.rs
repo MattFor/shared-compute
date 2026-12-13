@@ -269,7 +269,7 @@ struct Node {
 	info_env: Option<Envelope>,
 	info_ts: u64,
 	/// A `NodeInfo` older than [`GOSSIP_MAX_AGE_MS`], held until the node's own heartbeat names its `seq`.
-	pending: Option<(NodeInfo, Envelope, u64)>,
+	pending: Option<(NodeInfo, Envelope, u64, MsgId)>,
 	hb: Option<Heartbeat>,
 	hb_ts: u64,
 	/// The newest signed heartbeat taken: what decides whether one is relayed (a beat never is).
@@ -345,7 +345,8 @@ impl Node {
 		}
 		let seq = self.hb.as_ref().map(|h| h.seq);
 		match self.pending.take() {
-			Some((info, env, at)) if Some(info.seq) == seq && at > self.info_ts => {
+			Some((info, env, at, id)) if Some(info.seq) == seq && at > self.info_ts => {
+				self.note_gossip(id);
 				self.take_info(info, env, at, false, key, now)
 			}
 			p => {
@@ -2814,12 +2815,15 @@ impl Mesh {
 		let seen = now.min(s.ts_ms.saturating_add(MAX_SKEW_MS));
 		let live = fresh && st.heard_at(seen, now, st.link_to(&s.from).is_none());
 		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node::new(key.clone()));
-		let replay = node.seen_gossip.contains(&s.id);
+		// A gossip envelope already taken is never taken again (also not as "newer" after a clock rollback).
+		// Copies only held aside in `pending` are not noted here, so they can still be taken once vouched.
+		if node.seen_gossip.contains(&s.id) {
+			return None;
+		}
 		let peers_changed = match s.kind {
 			kind::NODE_INFO => {
 				let mut info: NodeInfo = from_cbor(&s.body).ok()?;
-				// An already-seen NodeInfo never abuses `back` to revive a dead node, though a lost copy can return.
-				let rollback = back && live && !replay;
+				let rollback = back && live;
 				let newer = s.ts_ms > node.info_ts || rollback;
 				if info.name != s.from || info.key[..] != *key.as_bytes() || !newer {
 					return None;
@@ -2830,7 +2834,7 @@ impl Mesh {
 					&& node.hb.as_ref().is_some_and(|h| h.seq == info.seq);
 				if !fresh && !vouched {
 					if node.pending.as_ref().is_none_or(|p| s.ts_ms > p.2) {
-						node.pending = Some((info, env.clone(), s.ts_ms));
+						node.pending = Some((info, env.clone(), s.ts_ms, s.id));
 					}
 					return None;
 				}
@@ -2838,7 +2842,7 @@ impl Mesh {
 			}
 			kind::HEARTBEAT => {
 				let hb: Heartbeat = from_cbor(&s.body).ok()?;
-				if replay || !live || (s.ts_ms <= node.signed_hb_ts && !back) {
+				if !live || (s.ts_ms <= node.signed_hb_ts && !back) {
 					return None;
 				}
 				(node.signed_hb_ts, node.hb_env) = (s.ts_ms, Some(env.clone()));
@@ -2846,11 +2850,9 @@ impl Mesh {
 			}
 			_ => return None,
 		};
-		if !replay {
-			node.note_gossip(s.id);
-			if fresh {
-				node.last_seen_ms = node.last_seen_ms.max(seen);
-			}
+		node.note_gossip(s.id);
+		if fresh {
+			node.last_seen_ms = node.last_seen_ms.max(seen);
 		}
 		Some(self.took(&mut st, link, &s.from, peers_changed))
 	}
