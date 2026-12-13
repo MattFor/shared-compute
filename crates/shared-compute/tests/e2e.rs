@@ -3110,5 +3110,6 @@ fn wakes_in_a_row_end_until_a_person_prompts() {
 #[path = "e2e/workspace.rs"]
 mod workspace;
 
+#[cfg(unix)]
 #[path = "e2e/settings.rs"]
 mod settings;
