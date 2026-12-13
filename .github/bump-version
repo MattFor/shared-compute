@@ -5,6 +5,8 @@ v=${1:?usage: bump-version X.Y.Z}
 cd "$(dirname "$0")/.."
 
 sed -i '/^\[workspace\.package\]/,/^\[/ s/^version *= *"[^"]*"/version = "'"$v"'"/' Cargo.toml
+# The crates require each other at exactly this version, as crates.io needs.
+sed -i '/package = "shared-compute-/ s/version = "=[^"]*"/version = "='"$v"'"/' Cargo.toml
 sed -i 's/"version": "[^"]*"/"version": "'"$v"'"/' .claude-plugin/plugin.json
 
 # Update only workspace crates in Cargo.lock (external crates keep their versions).
