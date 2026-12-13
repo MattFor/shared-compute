@@ -1227,26 +1227,34 @@ async fn two_sandboxed_jobs_on_non_exclusive_sandbox_ok_runner_never_overlap() {
 	assert_eq!(exit_code(&evs3), Some(0), "{evs3:?}");
 	assert_eq!(output(&evs3, Stream::Stdout), "second\n");
 
-	// Fixed-slot mode without queue_s: two sandboxed jobs on the runner still never overlap.
+	// Fixed-slot mode keeps what it did: a runner without `exclusive = true` takes jobs side by side.
 	n.exec.set_admit(Admit::Slots);
-	let script = format!("mkdir '{0}' || exit 9; sleep 0.25; rmdir '{0}'", lockdir.display());
-	let a = n.start(RunRequest {
+	let (inside, leave) = (n.home.path().join("inside"), n.home.path().join("leave"));
+	let (ha, mut rxa) = n.start(RunRequest {
 		needs: vec!["vm/sandboxed".into()],
 		sandbox: true,
 		no_inputs: true,
-		..n.req(&script)
+		..n.req(&format!(
+			": > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+			inside.display(),
+			leave.display()
+		))
 	});
-	let b = n.start(RunRequest {
-		needs: vec!["vm/sandboxed".into()],
-		sandbox: true,
-		no_inputs: true,
-		..n.req(&script)
-	});
-	for (h, mut rx) in [a, b] {
-		let evs = rest(&mut rx, Vec::new()).await;
-		h.await.unwrap().unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
-		assert_eq!(exit_code(&evs), Some(0), "{evs:?}");
-	}
+	eventually("first slots-mode job inside runner", || inside.exists()).await;
+	let (rb, evsb) = n
+		.run(RunRequest {
+			needs: vec!["vm/sandboxed".into()],
+			sandbox: true,
+			no_inputs: true,
+			..n.req("echo together")
+		})
+		.await;
+	rb.unwrap_or_else(|e| panic!("{e:#}: {evsb:?}"));
+	assert_eq!(output(&evsb, Stream::Stdout), "together\n");
+	fs::write(&leave, "").unwrap();
+	let evsa = rest(&mut rxa, Vec::new()).await;
+	ha.await.unwrap().unwrap();
+	assert_eq!(exit_code(&evsa), Some(0), "{evsa:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

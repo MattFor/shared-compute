@@ -538,9 +538,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   shell text, for `argv` jobs the words joined with spaces), `{cmd_sh}` (the command quoted as one word for POSIX
   `sh -c`). `{cmd_sh}` is the safe form: `{cmd}` is unquoted shell text and must never sit inside quotes of a
   template. A job whose needs match a runner capability runs through that runner; if several
-  match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; every runner
-  and every matching `gpu/...` capability also runs one job at a time, in both admission modes and whether
-  sandboxed or not. Stages run
+  match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
+  every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
@@ -600,9 +599,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 
   Every job, in both admission modes, sandboxed or not, with or without `queue_s`, takes its locks in one fixed
   order: (1) its group's `max_jobs` slot, (2) every exclusive lock it needs (all matching `exclusive = true`
-  capabilities, its runner and any matching `gpu/...` capability) in one sorted pass, (3) its node slot (the
-  `slots` semaphore or load-mode room), and (4) its workspace lock. No path takes a later lock and then waits for
-  an earlier one, so a `jobs.admit` reload cannot deadlock a job admitted before it against one after it.
+  capabilities, and in load mode its runner and any matching `gpu/...` capability) in one sorted pass, (3) its
+  node slot (the `slots` semaphore or load-mode room), and (4) its workspace lock. No path takes a later lock and
+  then waits for an earlier one, so a `jobs.admit` reload cannot deadlock a job admitted before it against one
+  after it.
 
   Only an unsandboxed job that runs on a **device of its own** here (the runner it goes through, `best_runner`,
   else a `gpu/...` capability it needs) skips the CPU room and the plain queue (`own`) and is charged no CPUs; the
@@ -612,8 +612,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   slot` only for unsandboxed device jobs. In load mode, a job waiting for a busy runner, GPU or `exclusive`
   capability holds no room (neither `jobs.max_jobs` nor young memory), sends no `Accepted`, and its run-time timer
   has not started; without `queue_s` a busy lock refuses at once so placement tries another node. In slots mode, a
-  second job for a busy `exclusive` capability or runner waits for it (when a slot is free at arrival) before
-  taking its slot.
+  second job for a busy `exclusive = true` capability waits for it (when a slot is free at arrival) before taking
+  its slot, a job with `queue_s` for at most that long; a runner or GPU without `exclusive = true` takes jobs side
+  by side there. A job admitted in slots mode before a reload to load mode holds no runner or GPU lock, so one
+  load-mode job can run beside it on that device until it ends.
 
   A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
   waiting keeps the mode it began in, and the new mode's ceiling does not count it.

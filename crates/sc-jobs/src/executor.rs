@@ -458,7 +458,7 @@ impl Shared {
 		let waits = load && spec.queue_s.is_some();
 		let sandboxed = !matches!(mode, Mode::Plain);
 		let own = !sandboxed && self.device(caps, &needs).is_some();
-		let locks = self.exclusive_locks(caps, &needs);
+		let locks = self.exclusive_locks(caps, &needs, load);
 		let need_mem = if own {
 			spec.mem_mb.unwrap_or(0)
 		} else {
@@ -527,10 +527,10 @@ impl Shared {
 		}
 	}
 
-	/// Sorted, deduplicated capability ids locked exclusively for a job with `needs` in both admission modes,
-	/// sandboxed or not: every declared `exclusive = true` capability it matches, the runner it runs through, its
-	/// own device and any matching `gpu/...` capability.
-	fn exclusive_locks(&self, caps: Option<&[Capability]>, needs: &[Requirement]) -> Vec<String> {
+	/// Sorted, deduplicated capability ids a job with `needs` locks, sandboxed or not: every declared
+	/// `exclusive = true` capability it matches, and in load mode (`load`) also the runner it runs through, its own
+	/// device and any matching `gpu/...` capability. Slots mode runs those side by side unless declared exclusive.
+	fn exclusive_locks(&self, caps: Option<&[Capability]>, needs: &[Requirement], load: bool) -> Vec<String> {
 		let mut ids: Vec<String> = self
 			.cfg
 			.capabilities
@@ -538,13 +538,13 @@ impl Shared {
 			.filter(|c| c.exclusive && needs.iter().any(|r| r.matches_id(&declared(c))))
 			.map(|c| c.id.clone())
 			.collect();
-		if let Some(r) = runner_for(&self.cfg, needs) {
+		if load && let Some(r) = runner_for(&self.cfg, needs) {
 			ids.push(r.id.clone());
 		}
-		if let Some(d) = self.device(caps, needs) {
+		if load && let Some(d) = self.device(caps, needs) {
 			ids.push(d);
 		}
-		if let Some(caps) = caps {
+		if load && let Some(caps) = caps {
 			for c in caps {
 				if c.id.starts_with("gpu/") && needs.iter().any(|r| r.matches(c)) {
 					ids.push(c.id.clone());
@@ -1209,14 +1209,15 @@ async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMut
 /// Lock order for every job (both admission modes, sandboxed or not, with or without `queue_s`, across `jobs.admit`
 /// reloads):
 ///   1. `GroupSlot` (group `max_jobs`)
-///   2. `exclusive[id]` (every matching `exclusive = true` capability, runner and GPU, in one sorted pass)
+///   2. `exclusive[id]` (every matching `exclusive = true` capability, and in load mode the runner and GPU, in one
+///      sorted pass)
 ///   3. `NodeSlot` (`slots` semaphore in slots mode; `RoomSlot` in load mode)
 ///   4. `ws_lock` (workspace folder, taken in `run_job` after `acquire_slot`)
 ///
 /// No path takes a later lock and then waits for an earlier one. In load mode a job waiting on an exclusive lock
 /// holds no `RoomSlot` (neither `max_jobs` nor memory) and its run-time timer has not started; without `queue_s` a
-/// busy lock refuses at once. In slots mode a second job for a busy exclusive capability or runner still waits for
-/// it (when a slot is free at arrival) before taking its slot.
+/// busy lock refuses at once. In slots mode a second job for a busy `exclusive = true` capability still waits for
+/// it (when a slot is free at arrival) before taking its slot; other runners and GPUs take jobs side by side.
 async fn acquire_slot<'a>(
 	s: &'a Shared,
 	job: JobId,
@@ -1256,7 +1257,7 @@ async fn acquire_slot<'a>(
 		}
 	}
 	let Some(q) = spec.queue_s else {
-		// Slots mode: a second job for a busy exclusive capability or runner waits for it (in the same lock order).
+		// Slots mode: a second job for a busy exclusive capability waits for it (in the same lock order).
 		if !need.load && gs.is_some() && busy_exclusive && s.slots.available_permits() > 0 {
 			let limit = time_limit(&s.cfg, spec, group);
 			let wait = async {
@@ -1355,7 +1356,7 @@ async fn run_job(
 	let load = s.load();
 	let sandboxed = !matches!(mode, Mode::Plain);
 	let own = load && !sandboxed && s.device(caps.as_deref(), &needs).is_some();
-	let locks = s.exclusive_locks(caps.as_deref(), &needs);
+	let locks = s.exclusive_locks(caps.as_deref(), &needs, load);
 	let (_group_slot, exclusive_guards, node_slot) = acquire_slot(
 		s,
 		job,
