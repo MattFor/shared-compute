@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-/// How often an executor sends one job's frames again without progress; one more `Resume` ends the job.
-pub(crate) const MAX_REPLAYS: u32 = 16;
+/// Bytes an executor sends again for one job beyond twice what its origin acknowledged; past them a replay ends
+/// the job. Room for the results of a job at the default `max_download_mb` twice, none of them acknowledged.
+pub(crate) const REPLAY_FREE: u64 = 4 << 30;
 
 /// A frame kept for sending again: whole, or a `Blob` of the results as where to read it again.
 #[derive(Clone)]
@@ -43,12 +44,22 @@ struct State {
 	closed: bool,
 	/// The job sent its last frame.
 	ended: bool,
-	/// `Resume`s since the origin last made progress.
-	replays: u32,
-	/// The highest `after` a `Resume` asked for.
-	after: u32,
-	/// The replays that may still run.
+	/// Bytes replays sent, and bytes of frames the origin acknowledged, each frame as it goes out.
+	spent: u64,
+	acked: u64,
+	/// The `after` of the latest `Resume` no replay took yet; while one runs, it stops for it.
+	want: Option<u32>,
+	replaying: bool,
+	/// The replay task, while it may run.
 	tasks: Vec<tokio::task::AbortHandle>,
+}
+
+/// What `item` costs when it goes out: its weight as sent, a `Blob` with the bytes read again.
+fn cost(item: &Item, w: usize) -> u64 {
+	match item {
+		Item::Blob { path, len, .. } => (256 + path.len() + len) as u64,
+		Item::Msg(_) => w as u64,
+	}
 }
 
 /// What an executor keeps of the frames it sent one job's origin, until the origin acknowledges them (`Got`). Live
@@ -62,6 +73,8 @@ pub(crate) struct Log {
 	kill: KillTx,
 	/// Set once the job ended and the origin has every frame.
 	released: watch::Sender<bool>,
+	/// [`REPLAY_FREE`], lower in tests.
+	free: u64,
 }
 
 /// A job's hold on its results: once it drops, no replay reads them (see [`Log::close`]).
@@ -75,12 +88,17 @@ impl Drop for Results {
 
 impl Log {
 	pub(crate) fn new(kill: KillTx) -> Self {
+		Self::with_free(kill, REPLAY_FREE)
+	}
+
+	pub(crate) fn with_free(kill: KillTx, free: u64) -> Self {
 		Self {
 			order: tokio::sync::Mutex::new(()),
 			st: Mutex::default(),
 			results: Mutex::default(),
 			kill,
 			released: watch::channel(false).0,
+			free,
 		}
 	}
 
@@ -153,12 +171,29 @@ impl Log {
 		st.closed = true;
 		st.items = VecDeque::new();
 		st.bytes = 0;
+		st.replaying = false;
 		for t in st.tasks.drain(..) {
 			t.abort();
 		}
 	}
 
-	/// Run `replay`, a task of [`Log::replay`], until it ends or [`Log::close`] stops it.
+	/// A `Resume`: the running replay stops for it, so one runs at a time and a burst costs a field. Whether none
+	/// runs, so the caller starts one that serves [`Log::next_resume`] until it is `None`.
+	pub(crate) fn resume(&self, after: u32) -> bool {
+		let mut st = lock(&self.st);
+		st.want = Some(after);
+		!std::mem::replace(&mut st.replaying, true)
+	}
+
+	/// The `after` of the latest `Resume` not served yet; `None` ends the replay task.
+	pub(crate) fn next_resume(&self) -> Option<u32> {
+		let mut st = lock(&self.st);
+		let next = st.want.take();
+		st.replaying = next.is_some();
+		next
+	}
+
+	/// Run `replay`, the task that serves [`Log::next_resume`], until it ends or [`Log::close`] stops it.
 	pub(crate) fn spawn(&self, replay: impl Future<Output = ()> + Send + 'static) {
 		let mut st = lock(&self.st);
 		st.tasks.retain(|t| !t.is_finished());
@@ -186,9 +221,9 @@ impl Log {
 	pub(crate) fn got(&self, seq: u32) {
 		let mut st = lock(&self.st);
 		while st.items.front().is_some_and(|i| i.0 <= seq) {
-			if let Some((_, _, w)) = st.items.pop_front() {
+			if let Some((_, item, w)) = st.items.pop_front() {
 				st.bytes -= w;
-				st.replays = 0;
+				st.acked += cost(&item, w);
 			}
 		}
 		if st.ended && st.items.is_empty() {
@@ -210,14 +245,23 @@ impl Log {
 		let _ = self.released.subscribe().wait_for(|r| *r).await;
 	}
 
-	/// Send every kept frame after `after` again, in order, before any new one. An error says why the job cannot be
-	/// taken up: past [`MAX_REPLAYS`] without progress, frames it no longer holds, or results it cannot read again.
-	/// Progress is a `Got` that freed a frame, or an `after` past every one before: either needs frames the origin
-	/// took, so resets stay bounded by the frames sent.
-	pub(crate) async fn replay(&self, tx: &FrameTx, dest: &str, job: JobId, after: u32) -> Result<(), String> {
+	/// Send every kept frame after `after` again, in order, before any new one; stop early for a newer `Resume` or
+	/// once `reachable` says the link is down (the frames would go nowhere). Each frame is taken and paid for as it
+	/// goes, so over the job's life replays send at most `free` ([`REPLAY_FREE`]) plus twice the bytes of the frames
+	/// the origin acknowledged (`Got`); the frame past that ends the job. An honest origin acknowledges what a replay
+	/// brings, so a link that drops often does not end a long job. An error says why the job cannot be taken up:
+	/// that bound, frames it no longer holds, or results it cannot read again.
+	pub(crate) async fn replay(
+		&self,
+		tx: &FrameTx,
+		dest: &str,
+		job: JobId,
+		after: u32,
+		reachable: &(dyn Fn(&str) -> bool + Send + Sync),
+	) -> Result<(), String> {
 		let _order = self.order.lock().await;
-		let items = {
-			let mut st = lock(&self.st);
+		{
+			let st = lock(&self.st);
 			if st.closed {
 				return Err("it ended".into());
 			}
@@ -231,20 +275,32 @@ impl Log {
 					st.last
 				));
 			}
-			if after > st.after {
-				(st.after, st.replays) = (after, 0);
+		}
+		let mut at = after;
+		loop {
+			if !reachable(dest) {
+				return Ok(());
 			}
-			if st.replays >= MAX_REPLAYS {
-				return Err(format!("taken up more than {MAX_REPLAYS} times without progress"));
-			}
-			st.replays += 1;
-			st.items
-				.iter()
-				.filter(|i| i.0 > after)
-				.map(|i| (i.0, i.1.clone()))
-				.collect::<Vec<_>>()
-		};
-		for (seq, item) in items {
+			let (seq, item) = {
+				let mut st = lock(&self.st);
+				if st.want.is_some() {
+					return Ok(());
+				}
+				let i = st.items.partition_point(|x| x.0 <= at);
+				let Some((seq, item, w)) = st.items.get(i).map(|(s, i, w)| (*s, i.clone(), *w)) else {
+					return Ok(());
+				};
+				let c = cost(&item, w);
+				if st.spent + c > self.free + 2 * st.acked {
+					return Err(format!(
+						"taken up too often without progress: {} MiB sent again",
+						st.spent >> 20
+					));
+				}
+				st.spent += c;
+				(seq, item)
+			};
+			at = seq;
 			let msg = match item {
 				Item::Msg(m) => *m,
 				Item::Blob {
@@ -270,7 +326,6 @@ impl Log {
 			};
 			let _ = tx.send((dest.into(), JobFrame { job, seq, msg })).await;
 		}
-		Ok(())
 	}
 }
 

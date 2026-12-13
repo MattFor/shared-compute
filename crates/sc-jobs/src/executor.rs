@@ -332,18 +332,28 @@ impl Executor {
 					if e.open {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
 					}
-					let (l, tx, origin, kill) = (log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
-					log.spawn(async move {
-						if let Err(why) = l.replay(&tx, &origin, job, after).await {
-							tracing::info!("job {job:?} from {origin} not taken up: {why}");
-							refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
-							set_kill(&kill, Kill::Cancel);
-						}
-					});
+					if log.resume(after) {
+						let (l, tx, origin, kill) =
+							(log.clone(), self.s.tx.clone(), origin.to_string(), e.kill.clone());
+						let reach = self.s.reachable.clone();
+						log.spawn(async move {
+							while let Some(after) = l.next_resume() {
+								if let Err(why) = l.replay(&tx, &origin, job, after, &*reach).await {
+									tracing::info!("job {job:?} from {origin} not taken up: {why}");
+									refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
+									set_kill(&kill, Kill::Cancel);
+									return;
+								}
+							}
+						});
+					}
 				}
 				(_, JobMsg::Resume { .. }) => {
-					let (tx, origin) = (self.s.tx.clone(), origin.to_string());
-					tokio::spawn(async move { refuse(&tx, &origin, job, crate::not_held(job)).await });
+					// No task for each: a burst of these costs nothing but the refusals the queue takes.
+					let msg = JobMsg::Error {
+						reason: crate::not_held(job),
+					};
+					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
 				(Some(e), msg) => {
 					if e.open && !e.frames.push(frame_seq, msg) {

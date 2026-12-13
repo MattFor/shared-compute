@@ -769,12 +769,15 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
     at most about 240,000 chunks of up to 256 KiB (a small file is one chunk). A cancel, the orphan kill, the cap and
     a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
-    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An origin that never comes back: the orphan kill
-    at `jobs.orphan_grace_s`, as before. An executor sends a job's frames again at most 16 times without progress;
-    one more `Resume` ends the job. Progress is a `Got` that frees a frame, or a `Resume` whose `after` is past
-    every one before; both need frames the origin took, so a link that drops often does not end a long job. A
-    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
-    whether the job is another node's or none.
+    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
+    origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
+    a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each. A replay
+    stops while the link to the origin is down. Over a job's life its replays send at most 4 GiB plus twice the
+    bytes of the frames the origin acknowledged with `Got`, each frame as it goes out (a result chunk with its data);
+    the frame past that ends the job with an `Error`. An honest origin acknowledges what a replay brings, so a link
+    that drops often does not end a long job. Results are acknowledged only at the end: the 4 GiB holds the results
+    of a job at the default `max_download_mb` twice. A `Resume` for a job it does not hold for that origin gets
+    `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
