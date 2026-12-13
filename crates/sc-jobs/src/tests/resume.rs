@@ -386,6 +386,20 @@ async fn a_resume_before_any_input_takes_the_job_up() {
 	assert_eq!(out, b"xy");
 }
 
+/// A `Resume` past the `Need` while no input is in: no replay sends that `Need` again, so the job ends at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_past_the_need_ends_the_job_at_once() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	let need = needing(&e, &mut rx, job).await.last().unwrap().0;
+	deliver(&e, job, 1, JobMsg::Resume { after: need });
+	match until_end(&mut rx).await.last().unwrap() {
+		(_, JobMsg::Error { reason }) => assert!(reason.contains("restarted while it sent"), "{reason}"),
+		(_, m) => panic!("{}", crate::job_msg_name(m)),
+	}
+}
+
 /// The parts of a manifest are the old daemon's frames: a job still taking them fails at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_while_the_job_takes_its_manifest_ends_it_at_once() {

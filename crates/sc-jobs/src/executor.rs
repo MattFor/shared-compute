@@ -1723,8 +1723,10 @@ async fn sync_in(
 		}
 	}
 	let rounds = batches.len();
+	let mut first_need = None;
 	for paths in batches {
 		sink.send(JobMsg::Need { paths }).await;
+		first_need = first_need.or_else(|| sink.log().map(|l| l.last()));
 	}
 	let (mut done, mut some) = (0, false);
 	while done < rounds {
@@ -1750,8 +1752,9 @@ async fn sync_in(
 				}
 			}
 			JobMsg::InputsDone => (done, some) = (done + 1, true),
-			// Before any input the new daemon answers the `Need` sent again; after some, it would send them twice.
-			JobMsg::Resume { .. } if some => {
+			// Before any input the new daemon answers the `Need` sent again. After some it would send them twice, and
+			// a `Need` it says it took is not sent again: both nodes would wait.
+			JobMsg::Resume { after } if some || first_need.is_some_and(|n| after >= n) => {
 				return Err(fail(
 					"the origin's daemon restarted while it sent this job's files: run the job again",
 				));

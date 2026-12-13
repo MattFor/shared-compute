@@ -760,7 +760,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     stage, the exit, a file brought back) may show twice.
   - **Not taken up**: a job still placing (no record yet); a job whose executor takes the parts of its manifest, or
     has some of its inputs already (it ends the job at once: the origin restarted while it sent the job's manifest
-    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again); a job
+    or files; one that has asked for its inputs and has none yet is taken up, and sends its `Need` again, unless
+    `after` covers that `Need`); a job
     run on the origin itself and every job a node runs for others (they end with their daemon); a job on an
     executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
     started may have only its placeholder).

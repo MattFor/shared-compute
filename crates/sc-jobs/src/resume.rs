@@ -151,6 +151,11 @@ impl Log {
 		seq
 	}
 
+	/// The `seq` of the last frame sent.
+	pub(crate) fn last(&self) -> u32 {
+		lock(&self.st).last
+	}
+
 	/// Whether the job was stopped because the origin acknowledged too little.
 	pub(crate) fn overflowed(&self) -> bool {
 		lock(&self.st).overflowed
