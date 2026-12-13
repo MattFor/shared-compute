@@ -707,8 +707,15 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   itself has only its process group killed, so a runner's `start` stage may leave a VM running.
   cgroups: at start the daemon asks `systemd-run --user --scope` for a throwaway scope once (Linux). When the shell in
   it can write its `cgroup.kill` (cgroup v2 delegated to the user's systemd manager), each command of a job that is
-  not in podman starts through `systemd-run --user --scope --collect` in a scope of its own (`sc-job-<random>`); the
-  bus variables reach only `systemd-run`. A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
+  not in podman starts through `systemd-run --user --scope --collect` in a scope of its own (`sc-job-<tag>-<random>`,
+  the tag from the state folder's hash, as the podman label); the bus variables reach only `systemd-run`. When the
+  bus socket the probe found is gone, or the command never started in its scope (the scope's shell wrote nothing to
+  a file the daemon holds open), the command runs, or runs again, without a scope; the log says so once. When
+  `systemd-run` fails for another reason than a missing bus, its error text is in the job's stderr before that
+  run. Scopes live outside
+  the daemon's cgroup and outlive a crash, so each start writes `cgroup.kill` of this node's leftover scopes, never
+  another node's nor its own. That also ends what a finished job left running on purpose (a runner's VM, a server).
+  A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
   escapes above too, and still runs the group kill and the sweep. The scope goes with its last process, whatever
   holds the job after. Without delegation nothing changes; `doctor` says which way is in use. systemd-run, not file
   writes: a daemon started from a login shell sits in a session scope it cannot write, and the user manager owns
@@ -716,7 +723,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `shared-compute daemon --detach` strips `SHARED_COMPUTE_RUN` and starts the daemon in a session and process group
   of its own (from a job's scope, in a scope of its own through `systemd-run`), so a daemon started by a job survives
   the job's end or kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
-  starts escapes this way.
+  starts escapes this way. Known limit: such a daemon keeps the job's environment, working folder, nice value and
+  CPU pinning, and finds `systemd-run` on the job's `PATH`.
 - **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
   sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can

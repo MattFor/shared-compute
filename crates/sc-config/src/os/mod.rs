@@ -145,12 +145,50 @@ pub struct CgroupKill {
 	pub slice: PathBuf,
 	/// Path to `env`, used to strip systemd's D-Bus variables before execing an unsandboxed job.
 	pub env_prog: PathBuf,
+	/// The socket `systemd-run` reached at the probe; once it is gone (the user manager stopped), jobs run unwrapped.
+	pub bus: Option<PathBuf>,
+	/// This node's part of its scope names (`sc-job-TAG-...`), so a start sweeps only its own; empty: no sweep.
+	pub tag: String,
 }
 
 impl CgroupKill {
 	/// Cgroup folder of a transient scope unit `unit` (without `.scope`).
 	pub fn scope_dir(&self, unit: &str) -> PathBuf {
 		self.slice.join(format!("{unit}.scope"))
+	}
+
+	/// A new job scope's unit name.
+	pub fn unit(&self) -> String {
+		format!("{JOB_SCOPE_PREFIX}{}-{}", self.tag, sc_proto::MsgId::random())
+	}
+
+	/// Whether the user manager `systemd-run` talks to is still there.
+	pub fn alive(&self) -> bool {
+		self.bus.as_ref().is_none_or(|b| b.exists())
+	}
+
+	/// Kill every process in this node's job scopes that an earlier daemon left (never another node's); returns how
+	/// many scopes it killed.
+	pub fn kill_leftovers(&self) -> usize {
+		let Ok(dir) = std::fs::read_dir(&self.slice) else {
+			return 0;
+		};
+		// A daemon a job restarted without escaping its scope sits in it: never kill that one.
+		let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+		dir.flatten()
+			.filter(|e| self.own_scope(&e.file_name().to_string_lossy()))
+			.filter(|e| !me.lines().any(|l| Path::new(l).ends_with(e.file_name())))
+			.filter(|e| kill_cgroup(&e.path()))
+			.count()
+	}
+
+	fn own_scope(&self, name: &str) -> bool {
+		!self.tag.is_empty()
+			&& name.ends_with(".scope")
+			&& name
+				.strip_prefix(JOB_SCOPE_PREFIX)
+				.and_then(|r| r.strip_prefix(self.tag.as_str()))
+				.is_some_and(|r| r.starts_with('-'))
 	}
 }
 
@@ -189,6 +227,32 @@ pub fn kill_marked(pid: u32, mark: &str) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_start_sweeps_only_this_nodes_job_scopes() {
+		let cg = |tag: &str| CgroupKill {
+			systemd_run: "/x/systemd-run".into(),
+			slice: "/x".into(),
+			env_prog: "/x/env".into(),
+			bus: None,
+			tag: tag.into(),
+		};
+		let mine = cg("0123abcd4567");
+		let unit = mine.unit();
+		assert!(mine.own_scope(&format!("{unit}.scope")), "{unit}");
+		for other in [
+			"sc-job-0123abcd4568-ff.scope",
+			"sc-job-0123abcd45-ff.scope",
+			"sc-job-0123abcd4567ff-ff.scope",
+			"sc-job-0123abcd4567-ff.service",
+			"sc-daemon-0123abcd4567-ff.scope",
+			"session-1.scope",
+		] {
+			assert!(!mine.own_scope(other), "{other}");
+		}
+		assert!(!cg("").own_scope("sc-job--ff.scope"), "no tag sweeps nothing");
+		assert_eq!(cg("").kill_leftovers(), 0);
+	}
 
 	#[test]
 	fn rel_paths_use_slashes_on_the_wire() {
