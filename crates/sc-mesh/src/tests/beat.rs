@@ -522,3 +522,228 @@ async fn a_node_info_dropped_before_its_introduction_is_asked_for() {
 	let fs = frames(&mut r, 2000).await;
 	assert_eq!((wants(&fs, "c"), wants(&fs, "d")), (0, 1), "{fs:?}");
 }
+
+#[tokio::test]
+async fn link_up_replay_after_idle_teaches_one_and_two_hop_introductions_at_once() {
+	use Permission::{Introduce, Message};
+	let (il6, ih, ia, ic) = (ident("l6"), ident("h"), ident("a"), ident("c"));
+	let mut ch = quick(
+		&ih,
+		vec![peer(&il6, &[Message]), peer(&ia, &[Message, Introduce])],
+		60,
+		300,
+	);
+	ch.policy.introduced_allow = vec![Message, Introduce];
+	let mut cl6 = quick(&il6, vec![peer(&ih, &[Message, Introduce])], 60, 300);
+	cl6.policy.introduced_allow = vec![Message, Introduce];
+	let h = start(&ih, ch);
+	let a = start(
+		&ia,
+		quick(&ia, vec![peer(&ih, &[Message]), peer(&ic, &[Message])], 60, 300),
+	);
+	let c = start(&ic, quick(&ic, vec![peer(&ia, &[Message])], 60, 300));
+	h.local.send_replace(vouch(&[&il6, &ia]));
+	a.local.send_replace(vouch(&[&ih, &ic]));
+	c.local.send_replace(vouch(&[&ia]));
+	link(&h, &a);
+	link(&a, &c);
+	until("h learns a and c", || h.ready("a") && h.ready("c")).await;
+
+	// Age h's own NodeInfo and both held NodeInfos past GOSSIP_MAX_AGE_MS (as after an idle hour), while h holds
+	// fresh signed heartbeats for a and c. Keep h's normalized self_info listing l6 (as after a half-open link
+	// drop) so links_changed does not re-sign a fresh NodeInfo for h.
+	let old_ts = now_ms() - 2 * 3600 * 1000;
+	let fresh_ts = now_ms();
+	let resign_info = |id: &Identity, mut info: NodeInfo| {
+		info.ts_ms = old_ts;
+		let e = env_at(
+			id,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::NODE_INFO,
+			&to_cbor(&info).unwrap(),
+			old_ts,
+			1,
+		);
+		(info, e)
+	};
+	let sign_hb = |id: &Identity, seq: u64, links: &[&str]| {
+		let hb = Heartbeat {
+			seq,
+			links: links.iter().map(|s| (*s).into()).collect(),
+			..Default::default()
+		};
+		let e = env_at(
+			id,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::HEARTBEAT,
+			&to_cbor(&hb).unwrap(),
+			fresh_ts,
+			1,
+		);
+		(hb, e)
+	};
+	{
+		let mut st = h.mesh.st();
+		let mut hi = st.self_info.clone();
+		hi.links = vec!["a".into(), "l6".into()];
+		let (hi, he) = resign_info(&ih, hi);
+		st.self_norms.insert(None, normalize(&hi));
+		st.self_envs.insert(None, he);
+		st.self_seqs.insert(None, hi.seq);
+
+		for (id, links) in [(&ia, &["h", "c"][..]), (&ic, &["a"][..])] {
+			let n = st.nodes.get_mut(&id.name).unwrap();
+			let info = n.info.clone().unwrap();
+			let seq = info.seq;
+			let (info, ie) = resign_info(id, info);
+			let (hb, hbe) = sign_hb(id, seq, links);
+			n.info = Some(info);
+			n.info_env = Some(ie);
+			n.info_ts = old_ts;
+			n.hb = Some(hb);
+			n.hb_env = Some(hbe);
+			n.hb_ts = fresh_ts;
+			n.signed_hb_ts = fresh_ts;
+			n.last_seen_ms = fresh_ts;
+		}
+	}
+
+	let l6 = start(&il6, cl6);
+	l6.local.send_replace(vouch(&[&ih]));
+	link(&l6, &h);
+	// Must learn h, 1-hop introduced a, and 2-hop introduced c right from the link-up replay (gossip_s is 60 s).
+	let ok = tokio::time::timeout(Duration::from_secs(5), async {
+		until("l6 ready for h, a and c", || {
+			l6.ready("h") && l6.ready("a") && l6.ready("c")
+		})
+		.await;
+	})
+	.await;
+	assert!(
+		ok.is_ok(),
+		"l6 did not learn 1- and 2-hop nodes from idle link-up replay"
+	);
+}
+
+#[tokio::test]
+async fn want_on_stale_node_info_returns_fresh_heartbeat_too() {
+	let (ih, ia, ir) = (ident("h"), ident("a"), ident("r"));
+	let h = start(
+		&ih,
+		quick(
+			&ih,
+			vec![peer(&ir, &[Permission::Message]), peer(&ia, &[Permission::Message])],
+			60,
+			300,
+		),
+	);
+	let old_ts = now_ms() - 2 * 3600 * 1000;
+	let fresh_ts = now_ms();
+	let info = NodeInfo {
+		name: "a".into(),
+		key: ia.public().as_bytes().to_vec(),
+		links: vec!["h".into()],
+		seq: 9,
+		ts_ms: old_ts,
+		features: vec![FEATURE_BEAT.into()],
+		..Default::default()
+	};
+	let ie = env_at(
+		&ia,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::NODE_INFO,
+		&to_cbor(&info).unwrap(),
+		old_ts,
+		1,
+	);
+	let hb = Heartbeat {
+		seq: 9,
+		links: vec!["h".into()],
+		..Default::default()
+	};
+	let hbe = env_at(
+		&ia,
+		MsgId::random(),
+		Dest::Broadcast,
+		kind::HEARTBEAT,
+		&to_cbor(&hb).unwrap(),
+		fresh_ts,
+		1,
+	);
+	{
+		let mut st = h.mesh.st();
+		let mut n = Node::new(ia.public());
+		n.info = Some(info);
+		n.info_env = Some(ie);
+		n.info_ts = old_ts;
+		n.hb = Some(hb);
+		n.hb_env = Some(hbe);
+		n.hb_ts = fresh_ts;
+		n.signed_hb_ts = fresh_ts;
+		n.last_seen_ms = fresh_ts;
+		st.nodes.insert("a".into(), n);
+	}
+	let mut r = Raw::connect_with(&ir, &h, &[FEATURE_BEAT]).await;
+	let _ = heard(&mut r, 300).await;
+	r.frame(&Frame::Want("a".into())).await;
+	let got = heard(&mut r, 1000).await;
+	assert!(
+		got.iter().any(|s| s.from == "a" && s.kind == kind::NODE_INFO),
+		"answer sent a's NodeInfo: {got:?}"
+	);
+	assert!(
+		got.iter().any(|s| s.from == "a" && s.kind == kind::HEARTBEAT),
+		"answer also sent a's fresh Heartbeat to vouch for its stale NodeInfo: {got:?}"
+	);
+}
+
+#[tokio::test]
+async fn returning_far_node_gets_a_signed_heartbeat_at_once() {
+	let (ia, ih, il) = (ident("a"), ident("h"), ident("l"));
+	let peers = |me: &str| {
+		[&ia, &ih, &il]
+			.into_iter()
+			.filter(|x| x.name != me)
+			.map(|x| peer(x, &[Permission::Message]))
+			.collect()
+	};
+	let a = start(&ia, quick(&ia, peers("a"), 1, 2));
+	let h = start(&ih, quick(&ih, peers("h"), 1, 2));
+	let l = start(&il, quick(&il, peers("l"), 1, 2));
+	link(&a, &h);
+	link(&h, &l);
+	until("a sees l as far", || {
+		a.ready("l")
+			&& a.mesh
+				.st()
+				.pace
+				.get(&None)
+				.and_then(|p| p.far.as_ref())
+				.is_some_and(|(_, f, _)| f.contains("l"))
+	})
+	.await;
+	// l leaves; a must shrink pace.far so l returning triggers an immediate signed heartbeat.
+	l.mesh.shutdown().await;
+	until("a drops l from routes", || !a.mesh.st().routes.contains_key("l")).await;
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	let count = |a: &T| {
+		let l = a.mesh.links().0.into_iter().find(|l| l.peer == "h").unwrap();
+		l.sent.get("heartbeat").map_or(0, |c| c.frames)
+	};
+	let before = count(&a);
+	let l2 = start(&il, quick(&il, peers("l"), 1, 2));
+	link(&h, &l2);
+	until("a sends a fresh signed heartbeat for returning l", || {
+		count(&a) > before
+	})
+	.await;
+	assert!(
+		l2.ready("a") || {
+			until("l2 sees a", || l2.ready("a")).await;
+			true
+		}
+	);
+}

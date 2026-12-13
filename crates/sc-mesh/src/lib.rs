@@ -2439,49 +2439,44 @@ impl Mesh {
 						beat,
 					},
 				);
-				// Our own NodeInfo first, then the others in introduction order, so the introductions in each
-				// precede the nodes they introduce: a node not known yet would drop its NodeInfo. All of it as
-				// the peer's scope sees it.
+				// Our own NodeInfo and beat first, so the peer takes our NodeInfo as current and knows who we
+				// introduce, then each other node's NodeInfo with its fresh heartbeat in introduction order.
+				// All of it as the peer's scope sees it.
 				let scope = st.scope_of(&peer).map(str::to_string);
 				if let Some(e) = st.self_envs.get(&scope).cloned() {
 					let f = Frame::Envelope(Envelope { ttl: 1, ..e });
 					let _ = queue.push_frame(&f, Class::Control, Tally::NodeInfo);
 				}
-				for n in st.intro_order(self.me()) {
-					if let Some(e) = st
-						.nodes
-						.get(&n)
-						.filter(|node| {
-							n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
-						})
-						.and_then(|node| node.info_env.clone())
-					{
-						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
-						let _ = queue.push_frame(&f, Class::Gossip, Tally::NodeInfo);
-					}
-				}
-				// What vouches for those NodeInfos when they are older than 30 minutes: each node's own heartbeat.
-				if beat && st.beat {
-					let fresh = |e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms + GOSSIP_MAX_AGE_MS >= since_ms);
-					for n in st.intro_order(self.me()) {
-						if let Some(e) = st
-							.nodes
-							.get(&n)
-							.filter(|node| {
-								n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
-							})
-							.and_then(|node| node.hb_env.as_ref().filter(fresh).cloned())
-						{
-							let f = Frame::Envelope(Envelope { ttl: 1, ..e });
-							let _ = queue.push_frame(&f, Class::Gossip, Tally::Heartbeat);
-						}
-					}
-				}
 				// At once, so the peer takes this node for online and its NodeInfo for current.
 				if beat && st.beat {
 					let mut hb = hb;
 					hb.links = st.link_names();
-					let _ = queue.push_frame(&st.beat_of(&hb, scope.as_deref(), since_ms), Class::Gossip, Tally::Beat);
+					let _ = queue.push_frame(
+						&st.beat_of(&hb, scope.as_deref(), since_ms),
+						Class::Control,
+						Tally::Beat,
+					);
+				}
+				let fresh =
+					|e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= since_ms);
+				for n in st.intro_order(self.me()) {
+					let Some(node) = st.nodes.get(&n).filter(|node| {
+						n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
+					}) else {
+						continue;
+					};
+					if let Some(e) = node.info_env.clone() {
+						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
+						let _ = queue.push_frame(&f, Class::Gossip, Tally::NodeInfo);
+					}
+					// What vouches for a NodeInfo older than 30 minutes: this node's own fresh heartbeat.
+					if beat
+						&& st.beat
+						&& let Some(e) = node.hb_env.as_ref().filter(fresh).cloned()
+					{
+						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
+						let _ = queue.push_frame(&f, Class::Gossip, Tally::Heartbeat);
+					}
 				}
 				Some(st.recompute(self.me()))
 			} else {
@@ -2902,8 +2897,9 @@ impl Mesh {
 	}
 
 	/// Answer link `link`'s peer asking for `node`'s `NodeInfo` with the signed envelope held (ttl 1), when `node` is
-	/// in that peer's scope; silence otherwise. `spent`: when the current minute began and the bytes answered in it,
-	/// at most [`WANT_BYTES`].
+	/// in that peer's scope; silence otherwise. When the `NodeInfo` is older than [`GOSSIP_MAX_AGE_MS`], also send the
+	/// fresh heartbeat (or beat for this node) that vouches for it. `spent`: when the current minute began and the
+	/// bytes answered in it, at most [`WANT_BYTES`].
 	fn answer(&self, link: u64, node: &str, spent: &mut (tokio::time::Instant, usize)) {
 		if spent.0.elapsed() >= Duration::from_secs(60) {
 			*spent = (tokio::time::Instant::now(), 0);
@@ -2911,19 +2907,39 @@ impl Mesh {
 		if spent.1 >= WANT_BYTES {
 			return;
 		}
+		let own_hb = (node == self.me()).then(|| self.inner.heartbeat.borrow().clone());
+		let now = now_ms();
 		let st = self.st();
 		let Some(l) = st.links.get(&link) else { return };
 		if st.key_of(&l.peer) != Some(&l.key) || !st.allow_of(&l.peer).contains(&Permission::Message) {
 			return;
 		}
 		let scope = st.scope_of(&l.peer);
-		let env = if node == self.me() {
-			st.self_envs.get(&scope.map(String::from)).cloned()
+		let stale = |e: &Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now);
+		let fresh_hb = |e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now);
+		let (env, vouch) = if node == self.me() {
+			let env = st.self_envs.get(&scope.map(String::from)).cloned();
+			let beat = env
+				.as_ref()
+				.filter(|e| stale(e) && l.beat && st.beat)
+				.and(own_hb)
+				.map(|mut hb| {
+					hb.links = st.link_names();
+					(st.beat_of(&hb, scope, now), Tally::Beat)
+				});
+			(env, beat)
 		} else {
-			st.nodes
+			let n = st
+				.nodes
 				.get(node)
-				.filter(|_| node != l.peer && st.scope_of(node) == scope)
-				.and_then(|n| n.info_env.clone())
+				.filter(|_| node != l.peer && st.scope_of(node) == scope);
+			let env = n.and_then(|n| n.info_env.clone());
+			let hb = env
+				.as_ref()
+				.filter(|e| stale(e))
+				.and_then(|_| n?.hb_env.as_ref().filter(fresh_hb).cloned())
+				.map(|e| (Frame::Envelope(Envelope { ttl: 1, ..e }), Tally::Heartbeat));
+			(env, hb)
 		};
 		let Some(b) = env.and_then(|e| encode(&Frame::Envelope(Envelope { ttl: 1, ..e })).ok()) else {
 			return;
@@ -2935,6 +2951,16 @@ impl Mesh {
 		}
 		spent.1 += b.len();
 		let _ = l.queue.try_push(b, Class::Gossip, Tally::NodeInfo);
+		if let Some((f, tally)) = vouch
+			&& let Ok(hb_b) = encode(&f)
+		{
+			if spent.1 + hb_b.len() > WANT_BYTES {
+				spent.1 = WANT_BYTES;
+				return debug!(peer = %l.peer, "requests for NodeInfo over the limit: dropped");
+			}
+			spent.1 += hb_b.len();
+			let _ = l.queue.try_push(hb_b, Class::Gossip, tally);
+		}
 	}
 
 	fn on_e2e_ack(&self, from: &str, id: MsgId) {
@@ -3206,6 +3232,9 @@ impl Mesh {
 					turned.insert(s.clone());
 				}
 				pace.old = old;
+				if let Some((_, f, _)) = &mut pace.far {
+					f.retain(|n| far.contains(n));
+				}
 				// Relays pass it on to the nodes that hear this one only through them, so a new one gets it at once.
 				let due = !far.is_empty()
 					&& pace.far.as_ref().is_none_or(|(t, f, was)| {

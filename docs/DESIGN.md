@@ -121,7 +121,8 @@ Want(String)
   link's peer: it has no name in it, is never relayed, and its `links` count for routing only as the peer's own.
   `ts_ms` is the sender's clock, so beats and its signed gossip order on one clock.
 - `Want(name)`: "send me the newest `NodeInfo` you hold of this node". The answer is that signed envelope with ttl
-  1, only when the node is in the asker's scope (as the link-up replay below); otherwise nothing.
+  1, plus the fresh heartbeat (or beat for this node) that vouches for it when the `NodeInfo` is older than 30
+  minutes, only when the node is in the asker's scope (as the link-up replay below); otherwise nothing.
 - `Hello.key`: the 2649-byte composite identity key.
 - `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v2" || noise static key ||
   handshake hash || ML-KEM ciphertext`, binding this handshake's Noise key and KEM exchange to the node.
@@ -255,10 +256,11 @@ the clock was set is not rejected forever.
   The 5-minute far heartbeat is the trade-off: a faster one costs 5.2 KB for each far node on each link, a slower
   one leaves a far node that hangs without dropping its links online for longer.
 
-- A new link first gets the `NodeInfo`s its far end has, introducers before the nodes they introduce (a node drops a
-  `NodeInfo` from a node it does not know yet). When its peer takes beats it then gets the newest signed heartbeat
-  held of each of those nodes (under 30 minutes old), which vouches for a `NodeInfo` older than that, and a beat.
-  The daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists its peers.
+- A new link first gets this node's own `NodeInfo` and, when its peer takes beats, a beat at once so the peer takes
+  that `NodeInfo` as current and knows who this node introduces. Then, in introduction order, it gets each other
+  online node's `NodeInfo` together with its newest fresh signed heartbeat (under 30 minutes old), which vouches for
+  a `NodeInfo` older than that. The daemon builds its real `NodeInfo` before the mesh starts, so even its first
+  gossip lists its peers.
 
 ## Encryption
 

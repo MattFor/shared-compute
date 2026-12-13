@@ -237,10 +237,9 @@ together, and one of the owner's own introducers at most 256. Names in their gra
 and listing new ones gains nothing.
 
 A link peer that takes beats can also send `Beat` and `Want` frames. This node takes at most two beats a second from
-a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is
-answered with at most 256 KiB of `NodeInfo` per link and minute, only with the signed envelope it already holds of
-a node in the asker's scope, never the asker's own, and with silence otherwise; past the budget, a request costs no
-encoding. This node asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and
+a link (after a burst of four), and drops one older than 30 minutes or more than 5 minutes ahead. A `Want` is answered with at most 256 KiB of `NodeInfo` (and, for one older than 30 minutes, its fresh heartbeat)
+per link and minute, only with the signed envelope it already holds of a node in the asker's scope, never the asker's
+own, and with silence otherwise; past the budget, a request costs no encoding. This node asks for one node's `NodeInfo` at most once in 30 s (the same `seq` once in 10 minutes), and
 keeps at most one held-aside `NodeInfo` for each node. A link peer whose `NodeInfo` introduces nodes this node holds
 no `NodeInfo` of gets one `Want` for each, within the same limits and the introduction limits below.
 
