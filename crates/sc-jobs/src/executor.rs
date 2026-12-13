@@ -1601,8 +1601,16 @@ async fn run_job<'a>(
 	}
 	drop(exclusive_guards);
 	r?;
-	// The limit is for the command: its results come back however long that takes.
+	// The limit is for the command: its results come back however long that takes, and one that fired after the
+	// command ended (its output drain, a sandbox's cleanup, `Exited` waiting to go out) stops nothing.
 	drop(timer);
+	kill_tx.send_if_modified(|k| {
+		let late = *k == Some(Kill::Timeout);
+		if late {
+			*k = None;
+		}
+		late
+	});
 
 	s.set_state(job, "returning");
 	let (files, mut hashes) = {
@@ -1862,7 +1870,8 @@ fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<Fi
 	Ok(out.into_values().filter(|e| fsx::check_rel(&e.path).is_ok()).collect())
 }
 
-/// Send the results; a kill (a cancel, the time limit, the 64 MiB a log keeps) stops them.
+/// Send the results; a kill (a cancel, the orphan kill, the 64 MiB a log keeps, a stop) stops them, the time limit
+/// never: it ends with the command.
 async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry], kill: &mut KillRx) -> Result<(), End> {
 	let mut start = 0;
 	while start < files.len() {

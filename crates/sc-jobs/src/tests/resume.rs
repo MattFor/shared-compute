@@ -557,6 +557,29 @@ async fn a_slow_return_outlives_the_time_limit() {
 	assert_eq!(bytes, 32 << 20);
 }
 
+/// A limit that fires after the command ended, while its output drains, stops neither the results nor the hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_after_the_command_ended_stops_nothing() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	// The command ends at once; `sleep`, out of its process group, keeps its output open: it drains for 2 s, past
+	// the 1 s limit.
+	let s = JobSpec {
+		timeout_s: Some(1),
+		..resumable("printf r > out.txt; setsid sleep 5 &")
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	let sent = until_end(&mut rx).await;
+	let last = &sent.last().unwrap().1;
+	assert!(matches!(last, JobMsg::Done), "{}", crate::job_msg_name(last));
+	assert!(
+		sent.iter()
+			.any(|(_, m)| matches!(m, JobMsg::Blob { path, .. } if path == "out.txt"))
+	);
+	eventually("the job to be held", || state(&e) == ["held"]).await;
+}
+
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
 /// folder of the results for a link out of it, and no byte from outside goes to the origin.
 #[cfg(unix)]
