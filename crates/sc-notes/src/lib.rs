@@ -168,16 +168,16 @@ type ProofChoice = HashMap<(String, [u8; 32]), ProofId>;
 
 /// A small set of stored proofs covering every held record that has one: proofs taken in order of how many held
 /// records they cover (then size, then id), each kept only if it covers one not yet covered. One pass, so a writer
-/// that sends a proof per note costs linear time, not quadratic. Returns the chosen proof per `(writer, digest)`
-/// and how many held records chose each kept proof.
-fn best_proofs(
+/// that sends a proof per note costs linear time, not quadratic. Returns the chosen proof per `(writer, digest)`,
+/// how many held records chose each kept proof, and how many held records each proof covers.
+fn best_proofs<'a>(
 	notes: &HashMap<MsgId, NoteRecord>,
-	proofs: &HashMap<ProofId, NoteProof>,
+	proofs: impl IntoIterator<Item = (&'a ProofId, &'a NoteProof)>,
 	ds: &Digests,
-) -> (ProofChoice, HashMap<ProofId, usize>) {
+) -> (ProofChoice, HashMap<ProofId, usize>, HashMap<ProofId, usize>) {
 	let held: HashSet<(&str, [u8; 32])> = notes.values().filter_map(|r| record_digest(r, ds)).collect();
 	let mut ranked: Vec<(usize, usize, ProofId, &NoteProof)> = proofs
-		.iter()
+		.into_iter()
 		.filter_map(|(pid, p)| {
 			let hits = p
 				.iter_digests()
@@ -187,6 +187,7 @@ fn best_proofs(
 		})
 		.collect();
 	ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+	let hits = ranked.iter().map(|(h, _, pid, _)| (*pid, *h)).collect();
 	let mut chosen: ProofChoice = HashMap::new();
 	let mut counts: HashMap<ProofId, usize> = HashMap::new();
 	for (_, _, pid, p) in ranked {
@@ -203,7 +204,7 @@ fn best_proofs(
 			counts.insert(pid, n);
 		}
 	}
-	(chosen, counts)
+	(chosen, counts, hits)
 }
 
 /// Why a note from the wire (or a new one here) cannot be kept, if it cannot.
@@ -646,31 +647,35 @@ impl Notes {
 		let _w = lock(&self.write);
 		// Existing store coverage, for relevance and proof lookups: the one pass every paid body costs.
 		self.pass();
-		let (existing_choice, existing_unsigned, store_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
-			let (choice, _) = best_proofs(m, proofs, ds);
-			let mut unsigned: HashMap<(String, [u8; 32]), MsgId> = HashMap::new();
-			for r in m.values() {
-				if let Some((node, d)) = record_digest(r, ds)
-					&& !choice.contains_key(&(node.to_string(), d))
-				{
-					unsigned.insert((node.to_string(), d), r.note.id);
+		let (existing_choice, existing_hits, existing_unsigned, store_digests) =
+			self.store.notes_and_proofs_read(|m, proofs, ds| {
+				let (choice, _, hits) = best_proofs(m, proofs, ds);
+				let mut unsigned: HashMap<(String, [u8; 32]), MsgId> = HashMap::new();
+				for r in m.values() {
+					if let Some((node, d)) = record_digest(r, ds)
+						&& !choice.contains_key(&(node.to_string(), d))
+					{
+						unsigned.insert((node.to_string(), d), r.note.id);
+					}
 				}
-			}
-			let mut by_dig: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
-			for (pid, p) in proofs {
-				for d in p.iter_digests() {
-					by_dig.entry((p.node.clone(), d)).or_insert(*pid);
+				let mut by_dig: HashMap<(String, [u8; 32]), ProofId> = HashMap::new();
+				for (pid, p) in proofs {
+					for d in p.iter_digests() {
+						by_dig.entry((p.node.clone(), d)).or_insert(*pid);
+					}
 				}
-			}
-			(choice, unsigned, by_dig)
-		});
+				(choice, hits, unsigned, by_dig)
+			});
 
-		// Verify the paid proofs that cover an item of this body or improve what this node holds.
+		// Verify the paid proofs that cover an item of this body or an unsigned held one, or that merge held proofs:
+		// they replace two or more and cover more held records than each. A proof that merely touches larger ones
+		// would be dropped at once, and one that is no larger could be re-signed for ever to churn the store.
 		let mut verified_new: HashMap<ProofId, NoteProof> = HashMap::new();
 		let mut failed_digests: HashSet<(String, [u8; 32])> = HashSet::new();
 		for (p, key, pid) in to_check {
 			let mut matches_body = false;
 			let mut matches_unsigned = false;
+			let mut hits = 0;
 			let mut distinct_existing: HashSet<ProofId> = HashSet::new();
 			for d in p.iter_digests() {
 				let k = (p.node.clone(), d);
@@ -679,12 +684,18 @@ impl Notes {
 				}
 				if existing_unsigned.contains_key(&k) {
 					matches_unsigned = true;
+					hits += 1;
 				}
 				if let Some(&old) = existing_choice.get(&k) {
 					distinct_existing.insert(old);
+					hits += 1;
 				}
 			}
-			if !matches_body && !matches_unsigned && distinct_existing.len() < 2 {
+			let merges = distinct_existing.len() >= 2
+				&& distinct_existing
+					.iter()
+					.all(|q| existing_hits.get(q).is_some_and(|&h| hits > h));
+			if !matches_body && !matches_unsigned && !merges {
 				continue;
 			}
 			match p.verify(&key) {
@@ -870,11 +881,8 @@ impl Notes {
 			}
 		}
 
-		// Keep the verified proofs; those no held note or removal needs go again with the rest.
-		for p in verified_new.values() {
-			self.store.note_proof_put(p.clone())?;
-		}
-		let (dropped_proofs, choice) = self.gc_proofs()?;
+		// Keep only the verified proofs the choice below takes, decided before any is written.
+		let (dropped_proofs, choice) = self.keep_proofs(&verified_new)?;
 		let kept_new_pids: HashSet<ProofId> = verified_new
 			.keys()
 			.filter(|pid| self.store.note_has_proof(pid))
@@ -1059,7 +1067,7 @@ impl Notes {
 		}
 
 		self.store.notes_and_proofs_read(|m, proofs, ds| {
-			let (chosen, _) = best_proofs(m, proofs, ds);
+			let (chosen, _, _) = best_proofs(m, proofs, ds);
 			let mut items: Vec<(Option<ProofId>, Item)> = Vec::new();
 			for r in m.values() {
 				let pid = record_digest(r, ds).and_then(|(w, dig)| chosen.get(&(w.to_string(), dig)).copied());
@@ -1180,7 +1188,7 @@ impl Notes {
 	fn sign_new_item(&self, new_digest: [u8; 32]) -> Result<Vec<NoteProof>> {
 		let me = &self.identity.name;
 		let (small_pids, unsealed_digests) = self.store.notes_and_proofs_read(|m, proofs, ds| {
-			let (chosen, counts) = best_proofs(m, proofs, ds);
+			let (chosen, counts, _) = best_proofs(m, proofs, ds);
 			let sealed: HashSet<ProofId> = proofs
 				.iter()
 				.filter(|(pid, p)| {
@@ -1241,16 +1249,30 @@ impl Notes {
 	/// Drop any stored proof no longer selected by [`best_proofs`]; returns the forgotten ids and the proof kept for
 	/// each held record that has one.
 	fn gc_proofs(&self) -> Result<(Vec<ProofId>, ProofChoice)> {
+		self.keep_proofs(&HashMap::new())
+	}
+
+	/// [`Notes::gc_proofs`] with `new` verified proofs not yet held taking part in the choice: only those chosen are
+	/// written, so none is written and forgotten at once.
+	fn keep_proofs(&self, new: &HashMap<ProofId, NoteProof>) -> Result<(Vec<ProofId>, ProofChoice)> {
 		self.pass();
-		let (unused, choice) = self.store.notes_and_proofs_read(|m, proofs, ds| {
-			let (choice, active) = best_proofs(m, proofs, ds);
+		let (unused, choice, keep) = self.store.notes_and_proofs_read(|m, proofs, ds| {
+			let fresh = new.iter().filter(|(pid, _)| !proofs.contains_key(*pid));
+			let (choice, active, _) = best_proofs(m, proofs.iter().chain(fresh.clone()), ds);
 			let unused: Vec<ProofId> = proofs
 				.keys()
 				.filter(|pid| !active.contains_key(*pid))
 				.copied()
 				.collect();
-			(unused, choice)
+			let keep: Vec<NoteProof> = fresh
+				.filter(|(pid, _)| active.contains_key(*pid))
+				.map(|(_, p)| p.clone())
+				.collect();
+			(unused, choice, keep)
 		});
+		for p in keep {
+			self.store.note_proof_put(p)?;
+		}
 		if !unused.is_empty() {
 			self.store.note_proofs_forget(&unused)?;
 		}

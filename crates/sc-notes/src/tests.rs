@@ -1389,3 +1389,51 @@ fn a_flooding_peer_cannot_make_take_work_past_its_allowance() {
 	assert!(proof_asks <= proofs_paid + sent, "{proof_asks} asks");
 	assert_eq!(a.list(None, true, &[], none).len(), 50);
 }
+
+/// A writer's proof that touches two larger held proofs but would not replace them is never written, and sending it
+/// again and again costs one pass each.
+#[test]
+fn a_proof_that_only_touches_larger_ones_is_not_written_and_costs_one_pass() {
+	let (d, _id_a, _s, a) = make_node("a");
+	let id_b = Identity::generate("b");
+	let auth = auth_map(&[(&id_b, true)]);
+	let cfg = NotesConfig::default();
+	let first: Vec<Note> = (1..=5).map(|i| note(i, "b", "p", u64::from(i))).collect();
+	let second: Vec<Note> = (6..=10).map(|i| note(i, "b", "p", u64::from(i))).collect();
+	for batch in [&first, &second] {
+		a.take(&cfg, "b", &sign_notes(&id_b, batch.clone()), &auth, || true, || true)
+			.unwrap();
+	}
+	let mut ds: Vec<[u8; 32]> = (0..510u32).map(|k| sc_proto::pq::sha3_256(&k.to_be_bytes())).collect();
+	ds.extend([note_digest(&first[0]), note_digest(&second[0])]);
+	let junk = NotesBody {
+		proofs: vec![NoteProof::sign(&id_b, &ds).unwrap()],
+		..Default::default()
+	};
+	let file = d.path().join("state/notes.jsonl");
+	let size = std::fs::metadata(&file).unwrap().len();
+	let before = a.passes.load(std::sync::atomic::Ordering::Relaxed);
+	for _ in 0..20 {
+		a.take(&cfg, "b", &junk, &auth, || true, || true).unwrap();
+	}
+	assert_eq!(std::fs::metadata(&file).unwrap().len(), size, "nothing written");
+	assert_eq!(a.passes.load(std::sync::atomic::Ordering::Relaxed) - before, 20);
+	// A held note with a smaller proof of its own is checked, but the proof is not chosen, so not written.
+	for _ in 0..5 {
+		a.take(
+			&cfg,
+			"b",
+			&sign_notes(&id_b, vec![first[0].clone()]),
+			&auth,
+			|| true,
+			|| true,
+		)
+		.unwrap();
+	}
+	assert_eq!(
+		std::fs::metadata(&file).unwrap().len(),
+		size,
+		"no proof written to be dropped"
+	);
+	assert_eq!(a.list(None, true, &[], none).len(), 10);
+}
