@@ -2164,10 +2164,8 @@ fn a_peers_message_wakes_an_idle_session_and_nothing_else_does() {
 	);
 	// Longer than `min_gap_s`, so the limit cannot be what holds it.
 	let fifth = a.waiter(SID, "Stop", "");
-	assert!(
-		fifth.recv_timeout(Duration::from_secs(7)).is_err(),
-		"the same message woke the session twice"
-	);
+	let again = fifth.recv_timeout(Duration::from_secs(7)).map(|o| (o.code, o.stderr));
+	assert!(again.is_err(), "the same message woke the session twice: {again:?}");
 	// After `/clear` the agent process names another session: the old session's waiter ends, silently.
 	for e in std::fs::read_dir(a.path(".claude/sessions")).unwrap() {
 		std::fs::write(e.unwrap().path(), r#"{"sessionId":"after-clear"}"#).unwrap();
