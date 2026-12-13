@@ -748,7 +748,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     stage, the exit, a file brought back) may show twice.
   - **Not taken up**: a job still placing (no record yet); a job whose executor has some of its inputs already (it
     ends the job: the origin restarted while it sent the job's files); a job run on the origin itself and every job
-    a node runs for others (they end with their daemon); a job on an executor without `job_resume`.
+    a node runs for others (they end with their daemon); a job on an executor without `job_resume`, or placed before
+    this node had the executor's `NodeInfo` (a daemon that just started may have only its placeholder).
   - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held; one more stops the job. A job
     kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
     origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. An executor sends a job's
