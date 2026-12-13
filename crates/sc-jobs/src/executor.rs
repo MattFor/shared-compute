@@ -1512,7 +1512,7 @@ async fn run_job<'a>(
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
 	let limit = time_limit(&s.cfg, &spec, group);
-	let timer = AbortOnDrop(run::kill_after(kill_tx, limit));
+	let mut timer = AbortOnDrop(run::kill_after(kill_tx, limit));
 	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
 	if !load {
 		exclusive_guards = or_kill(&mut kill, lock_exclusive(s, &locks)).await?;
@@ -1603,6 +1603,9 @@ async fn run_job<'a>(
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
 	// command ended (its output drain, a sandbox's cleanup, `Exited` waiting to go out) stops nothing.
+	// Ended before the clear, so it sets nothing after it.
+	timer.0.abort();
+	let _ = (&mut timer.0).await;
 	drop(timer);
 	kill_tx.send_if_modified(|k| {
 		let late = *k == Some(Kill::Timeout);

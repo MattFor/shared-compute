@@ -114,10 +114,10 @@ impl FrameRx {
 pub(crate) type KillTx = Arc<watch::Sender<Option<Kill>>>;
 pub(crate) type KillRx = watch::Receiver<Option<Kill>>;
 
-/// Set the kill reason unless one is set already.
+/// Set the kill reason unless one is set already; any other replaces a time limit, which ends with the command.
 pub(crate) fn set_kill(k: &KillTx, why: Kill) {
 	k.send_if_modified(|v| {
-		if v.is_none() {
+		if v.is_none() || (*v == Some(Kill::Timeout) && why != Kill::Timeout) {
 			*v = Some(why);
 			true
 		} else {

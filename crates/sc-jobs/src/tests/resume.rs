@@ -560,6 +560,9 @@ async fn a_slow_return_outlives_the_time_limit() {
 /// A limit that fires after the command ended, while its output drains, stops neither the results nor the hold.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_after_the_command_ended_stops_nothing() {
+	if !has_setsid() {
+		return;
+	}
 	let home = tempfile::tempdir().unwrap();
 	let (e, mut rx) = executor(home.path(), 60);
 	let job = JobId::random();
@@ -578,6 +581,52 @@ async fn a_limit_after_the_command_ended_stops_nothing() {
 			.any(|(_, m)| matches!(m, JobMsg::Blob { path, .. } if path == "out.txt"))
 	);
 	eventually("the job to be held", || state(&e) == ["held"]).await;
+}
+
+/// `setsid` starts a process out of the job's group; macOS has none.
+fn has_setsid() -> bool {
+	let found = std::process::Command::new("setsid")
+		.arg("true")
+		.status()
+		.is_ok_and(|s| s.success());
+	if !found {
+		eprintln!("skipped: no setsid here");
+	}
+	found
+}
+
+/// A cancel after a limit that fired once the command ended still stops the results.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_after_a_late_limit_still_cancels() {
+	if !has_setsid() {
+		return;
+	}
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	// As above: the limit fires at 1 s, while the output drains until 2 s; the cancel comes between. A drain cut
+	// short under load misses that window: then the job is tried again.
+	for _ in 0..3 {
+		let job = JobId::random();
+		let s = JobSpec {
+			timeout_s: Some(1),
+			..resumable("printf r > out.txt; setsid sleep 5 &")
+		};
+		deliver(&e, job, 0, JobMsg::Submit(s));
+		tokio::time::sleep(Duration::from_millis(1500)).await;
+		let draining = state(&e) == ["running"];
+		deliver(&e, job, 0, JobMsg::Cancel);
+		let last = until_end(&mut rx).await.pop().unwrap().1;
+		eventually("the job to go", || e.running().is_empty()).await;
+		if !draining {
+			continue;
+		}
+		match last {
+			JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
+			m => panic!("{}", crate::job_msg_name(&m)),
+		}
+		return;
+	}
+	panic!("the output never drained past the limit");
 }
 
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
