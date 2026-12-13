@@ -37,6 +37,7 @@ struct State {
 	/// Frames the origin has not acknowledged: `seq`, frame, weight.
 	items: VecDeque<(u32, Item, usize)>,
 	bytes: usize,
+	/// Past [`FRAME_BYTES`]: the job is stopped and nothing is kept any more.
 	overflowed: bool,
 	/// The job let go of its results: nothing is kept, and a `Resume` is refused.
 	closed: bool,
@@ -96,7 +97,7 @@ impl Log {
 		let mut st = lock(&self.st);
 		st.last += 1;
 		let seq = st.last;
-		if st.closed {
+		if st.closed || st.overflowed {
 			return seq;
 		}
 		let item = match (msg, results) {
@@ -122,8 +123,11 @@ impl Log {
 		};
 		st.items.push_back((seq, item, w));
 		st.bytes += w;
-		if st.bytes > FRAME_BYTES && !st.overflowed {
+		if st.bytes > FRAME_BYTES {
+			// Nothing more is kept: the job ends, and no new daemon could take it up.
 			st.overflowed = true;
+			st.items = VecDeque::new();
+			st.bytes = 0;
 			set_kill(&self.kill, Kill::Overflow);
 		}
 		seq
@@ -199,6 +203,9 @@ impl Log {
 			let mut st = lock(&self.st);
 			if st.closed {
 				return Err("it ended".into());
+			}
+			if st.overflowed {
+				return Err(format!("it kept no frames past {} MiB", FRAME_BYTES >> 20));
 			}
 			let first = st.items.front().map_or(st.last + 1, |i| i.0);
 			if after > st.last || after.saturating_add(1) < first {

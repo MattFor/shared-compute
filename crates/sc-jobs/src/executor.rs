@@ -1017,7 +1017,7 @@ async fn job_task(
 			sink.send(JobMsg::Error {
 				reason: format!(
 					"job stopped: {origin} acknowledged none of the last {} MiB of this job's frames (its daemon is \
-					 gone or does not keep up)",
+					 gone or does not keep up, or the results pass what this node keeps for a restart of it)",
 					run::FRAME_BYTES >> 20
 				),
 			})
@@ -1548,7 +1548,7 @@ async fn run_job<'a>(
 		None
 	} else {
 		let results = sink.log().map(|l| l.results_from(&root));
-		send_artefacts(sink, &root, &files).await?;
+		send_artefacts(sink, &root, &files, &mut kill).await?;
 		results
 	};
 	Ok(Hold {
@@ -1779,9 +1779,13 @@ fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<Fi
 	Ok(out.into_values().filter(|e| fsx::check_rel(&e.path).is_ok()).collect())
 }
 
-async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Result<(), End> {
+/// Send the results; a kill (a cancel, the time limit, the 64 MiB a log keeps) stops them.
+async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry], kill: &mut KillRx) -> Result<(), End> {
 	let mut start = 0;
 	while start < files.len() {
+		if let Some(k) = *kill.borrow() {
+			return Err(k.into());
+		}
 		let mut end = start;
 		let mut bytes = 0;
 		while end < files.len() && (end == start || bytes + files[end].path.len() + 80 <= BATCH_BYTES) {
@@ -1791,8 +1795,8 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry]) -> Re
 		let batch = &files[start..end];
 		sink.send(JobMsg::Artefacts { files: batch.to_vec() }).await;
 		for e in batch.iter().filter(|e| e.link.is_none()) {
-			run::send_file(sink, root, &e.path, e.size)
-				.await
+			or_kill(kill, run::send_file(sink, root, &e.path, e.size))
+				.await?
 				.map_err(|err| fail(format!("{}: {err}", e.path)))?;
 		}
 		start = end;

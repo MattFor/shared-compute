@@ -283,6 +283,64 @@ async fn unacknowledged_frames_past_the_cap_stop_the_job() {
 	eventually("the job to end", || e.running().is_empty()).await;
 }
 
+/// Results count in the cap too (as their path and range): past it the log keeps nothing more, the job is stopped,
+/// nothing waits for a `Got`, and a `Resume` is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_past_the_cap_keeps_nothing_more() {
+	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
+	let k = kill.subscribe();
+	let log = Arc::new(crate::resume::Log::new(kill));
+	let dir = tempfile::tempdir().unwrap();
+	let _results = log.results_from(dir.path());
+	let (tx, mut rx) = mpsc::channel(16);
+	tokio::spawn(async move { while rx.recv().await.is_some() {} });
+	// About 4 KiB kept a frame.
+	let blob = || JobMsg::Blob {
+		path: "p/".repeat(2000),
+		offset: 0,
+		data: Vec::new(),
+		last: true,
+	};
+	let job = JobId::random();
+	let mut sent = 0;
+	while k.borrow().is_none() {
+		log.send(&tx, "alpha", job, blob()).await;
+		sent += 1;
+		assert!(sent < 20_000, "no cap after {sent} frames");
+	}
+	assert!(matches!(*k.borrow(), Some(crate::run::Kill::Overflow)));
+	log.send(&tx, "alpha", job, blob()).await;
+	log.end();
+	tokio::time::timeout(Duration::from_secs(5), log.released())
+		.await
+		.expect("frames kept past the cap");
+	let why = log.replay(&tx, "alpha", job, 0).await.unwrap_err();
+	assert!(why.contains("no frames past 64 MiB"), "{why}");
+}
+
+/// A kill stops the results too: a job cancelled while it sends them ends with an error, not with `Done`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_stops_the_results() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	// More chunks than the outgoing queue holds, so the job waits there.
+	deliver(
+		&e,
+		job,
+		0,
+		JobMsg::Submit(resumable("head -c 33554432 /dev/zero > big")),
+	);
+	eventually("the results to fill the queue", || rx.len() == rx.max_capacity()).await;
+	deliver(&e, job, 0, JobMsg::Cancel);
+	let sent = until_end(&mut rx).await;
+	match &sent.last().unwrap().1 {
+		JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
+		m => panic!("{}", crate::job_msg_name(m)),
+	}
+	eventually("the job to end", || e.running().is_empty()).await;
+}
+
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
 /// folder of the results for a link out of it, and no byte from outside goes to the origin.
 #[cfg(unix)]

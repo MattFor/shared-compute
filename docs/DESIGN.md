@@ -752,13 +752,17 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     ends the job: the origin restarted while it sent the job's files); a job run on the origin itself and every job
     a node runs for others (they end with their daemon); a job on an executor without `job_resume`, or placed before
     this node had the executor's `NodeInfo` (a daemon that just started may have only its placeholder).
-  - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held; one more stops the job. A job
-    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
-    origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. An executor sends a job's
-    frames again at most 16 times without progress; one more `Resume` ends the job. Progress is a `Got` that frees
-    a frame, or a `Resume` whose `after` is past every one before; both need frames the origin took, so a link that
-    drops often does not end a long job. A `Resume` for a job it does not hold for that
-    origin gets `Error` with `seq` 0, without custody, the same text whether the job is another node's or none.
+  - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
+    plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
+    more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
+    at most about 240,000 chunks of up to 256 KiB (a small file is one chunk). A kill (a cancel, the time limit, the
+    orphan kill) also stops the results while they go out. A job kept after its end holds its slot, so at most
+    `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An origin that never comes back: the orphan kill
+    at `jobs.orphan_grace_s`, as before. An executor sends a job's frames again at most 16 times without progress;
+    one more `Resume` ends the job. Progress is a `Got` that frees a frame, or a `Resume` whose `after` is past
+    every one before; both need frames the origin took, so a link that drops often does not end a long job. A
+    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
+    whether the job is another node's or none.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
