@@ -3,7 +3,7 @@
 //! or `Chat` reaches no terminal or model with escapes, forged lines or megabytes of text.
 
 use sc_config::text::{is_hidden, one_line};
-use sc_proto::{Capability, NodeInfo, SessionAddr, SessionInfo};
+use sc_proto::{Capability, Heartbeat, NodeInfo, SessionAddr, SessionInfo};
 
 /// Most sessions kept from one node.
 pub const MAX_SESSIONS: usize = 64;
@@ -73,6 +73,15 @@ pub fn node_info(info: &mut NodeInfo) {
 	info.features.retain(|f| plain(f, 64));
 	info.features.truncate(MAX_FEATURES);
 	info.prekeys.truncate(4);
+}
+
+/// Clean and cap a `Heartbeat` (signed or a link beat) before this node keeps it.
+pub fn heartbeat(hb: &mut Heartbeat) {
+	hb.links.retain(|n| plain(n, 255));
+	hb.links.truncate(MAX_NAMES);
+	hb.net.uplink = one_line(&hb.net.uplink, 32);
+	hb.net.iface = one_line(&hb.net.iface, 64);
+	hb.presence.focus = hb.presence.focus.as_deref().map(|f| one_line(f, 256));
 }
 
 /// The sending session of a chat, when its agent and id are plain (as `Node::register` takes them); `None` drops it

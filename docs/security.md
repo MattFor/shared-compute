@@ -264,7 +264,8 @@ every string. It keeps at most 64 sessions, each with an agent name of at most 6
 (a session that breaks this or holds hidden characters there is dropped), a name of 256 characters and a folder
 of 4096. It keeps at most 512 capabilities, each with a plain id of at most 128 bytes (others are dropped, never cut),
 32 attributes, and a description of 200 characters. OS and architecture keep 32 characters, the host name 255, the
-software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes, features 32 plain names of
+software version 64. Each list of node names keeps 1024 plain names of at most 255 bytes (in `Heartbeat` and `Beat`
+`links` too, along with uplink 32, interface 64 and presence focus 256), features 32 plain names of
 at most 64 bytes, and prekeys 4. A chat's sending session is dropped unless its agent, id and node are plain and within
 the same limits.
 

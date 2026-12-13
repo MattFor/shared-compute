@@ -1174,3 +1174,36 @@ async fn asking_one_hub_for_a_node_never_blocks_asking_another_hub() {
 	let fs2 = frames(&mut h2, 1000).await;
 	assert_eq!(wants(&fs2, "c"), 1, "l1 must also ask h2 for c: {fs2:?}");
 }
+
+#[tokio::test]
+async fn a_beat_with_excess_or_hidden_links_is_cleaned_and_capped() {
+	let (ia, ir) = (ident("a"), ident("r"));
+	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 60, 60));
+	let mut r = Raw::handshake_with(&ir, &a, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let mut links = vec![
+		"bad\x1b[2J".into(),
+		"bidi\u{202e}".into(),
+		String::new(),
+		"x".repeat(256),
+		"a".into(),
+	];
+	links.extend((0..2 * tidy::MAX_NAMES).map(|i| format!("n{i}")));
+	let now = now_ms();
+	r.frame(&Frame::Beat(Beat {
+		ts_ms: now,
+		hb: Heartbeat {
+			links,
+			..Default::default()
+		},
+	}))
+	.await;
+	until("a takes r's beat", || {
+		a.mesh.st().nodes.get("r").is_some_and(|n| n.hb_ts == now)
+	})
+	.await;
+	let stored = a.mesh.st().nodes["r"].links.clone();
+	assert_eq!(stored.len(), tidy::MAX_NAMES, "beat links must be capped at MAX_NAMES");
+	assert_eq!(stored[0], "a", "hidden, empty and over-long link names must be dropped");
+}

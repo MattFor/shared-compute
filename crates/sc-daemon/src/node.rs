@@ -458,7 +458,8 @@ impl Node {
 			let full = |s: &Slots| s.auto && (s.room == 0 || s.busy >= s.max);
 			let g = self.cfg().mesh.gossip_s.max(1) as f64;
 			kicks = ((kicks.0 + kicks.1.elapsed().as_secs_f64() / g).min(2.0), Instant::now());
-			if full(&self.executor.slots()) != full(&self.heartbeat.borrow().slots) && kicks.0 >= 1.0 {
+			let (cur, prev) = (self.executor.slots(), self.heartbeat.borrow().slots.clone());
+			if (full(&cur) != full(&prev) || cur.auto != prev.auto) && kicks.0 >= 1.0 {
 				kicks.0 -= 1.0;
 				self.beat().await;
 			}

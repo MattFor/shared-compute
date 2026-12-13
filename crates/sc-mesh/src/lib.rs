@@ -335,7 +335,8 @@ impl Node {
 
 	/// Keep heartbeat `hb` (the node's own, at `ts`, signed or a beat), and the held `NodeInfo` its `seq` vouches
 	/// for; returns whether introductions changed.
-	fn take_hb(&mut self, hb: Heartbeat, ts: u64, back: bool, key: &PublicKey, now: u64) -> bool {
+	fn take_hb(&mut self, mut hb: Heartbeat, ts: u64, back: bool, key: &PublicKey, now: u64) -> bool {
+		tidy::heartbeat(&mut hb);
 		if ts >= self.links_ts || back {
 			(self.links, self.links_ts) = (hb.links.clone(), ts);
 		}
@@ -796,7 +797,9 @@ impl State {
 		let n = self.nodes.get(to)?;
 		n.prekeys
 			.iter()
-			.filter(|p| p.created_ms.saturating_add(PREKEY_MAX_AGE_MS) >= now && p.created_ms <= now + MAX_SKEW_MS)
+			.filter(|p| {
+				p.created_ms.saturating_add(PREKEY_MAX_AGE_MS) >= now && p.created_ms <= now.saturating_add(MAX_SKEW_MS)
+			})
 			.max_by_key(|p| p.created_ms)
 			.cloned()
 	}
