@@ -190,6 +190,35 @@ fn targets_with_agent_names() {
 	);
 }
 
+/// One discovery reads each process once, however many agents there are.
+#[cfg(unix)]
+#[test]
+fn discover_all_reads_the_process_table_once() {
+	struct Counting<'a>(ProcFs<'a>, std::cell::Cell<usize>);
+	impl Procs for Counting<'_> {
+		fn pids(&self) -> Vec<u32> {
+			self.0.pids()
+		}
+		fn read(&self, pid: u32) -> Option<ProcInfo> {
+			self.1.set(self.1.get() + 1);
+			self.0.read(pid)
+		}
+		fn env_var(&self, pid: u32, key: &str) -> Option<String> {
+			self.0.env_var(pid, key)
+		}
+		fn me(&self) -> Option<String> {
+			self.0.me()
+		}
+	}
+	let f = Fake::new();
+	for pid in [10, 11, 12] {
+		f.process(pid, 1, "sh", &["sh"], "/work", &[]);
+	}
+	let table = Counting(ProcFs(&f.proc), std::cell::Cell::new(0));
+	assert!(discover_all_in(&adapters(), &f.home, &table).is_empty());
+	assert_eq!(table.1.get(), 3);
+}
+
 /// A fake `/proc` with processes and a fake home with agent session files.
 // A fake `/proc` needs symlinks (`cwd`): Unix only.
 #[cfg(unix)]
