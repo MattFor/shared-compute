@@ -358,9 +358,11 @@ mod tests {
 	fn lists_take_toml_or_commas() {
 		let k = key("workspace.folders").unwrap();
 		let list = |t: &str| toml_of(&k.parse(t).unwrap());
-		let want = toml_of(&k.parse(r#"["~/src", "/srv/x"]"#).unwrap());
-		assert_eq!(list("~/src, /srv/x"), want);
-		assert_eq!(list(r#""~/src,/srv/x""#), want);
+		// An absolute path of this system.
+		let abs = if cfg!(windows) { "C:/srv/x" } else { "/srv/x" };
+		let want = toml_of(&k.parse(&format!(r#"["~/src", "{abs}"]"#)).unwrap());
+		assert_eq!(list(&format!("~/src, {abs}")), want);
+		assert_eq!(list(&format!(r#""~/src,{abs}""#)), want);
 		assert_eq!(list("[]"), toml::Value::Array(vec![]));
 		assert_eq!(list("~"), toml::Value::Array(vec!["~".into()]));
 		assert!(k.parse(&vec!["~/a"; LIST_MAX + 1].join(",")).is_err());

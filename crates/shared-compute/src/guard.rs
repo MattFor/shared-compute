@@ -92,8 +92,11 @@ mod tests {
 			let e = fence(&p, false, [open.clone(), shut.clone()]).unwrap_err().to_string();
 			assert!(e.contains("add --hidden"), "{}: {e}", shut.display());
 		}
-		let e = fence(&p, false, [open.join("missing/../../x")]).unwrap_err();
-		assert!(e.to_string().contains("add --hidden"), "{e}");
+		// Windows resolves `..` by the text alone, as its own file calls do, so this is `x` in the home folder there.
+		if cfg!(unix) {
+			let e = fence(&p, false, [open.join("missing/../../x")]).unwrap_err();
+			assert!(e.to_string().contains("add --hidden"), "{e}");
+		}
 		assert_eq!(pull_landing(Some(&open), "/srv/data/").unwrap(), open.join("data"));
 	}
 }

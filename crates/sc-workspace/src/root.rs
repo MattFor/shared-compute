@@ -130,7 +130,10 @@ pub fn listed(real: &Path, home: &Path, folders: &[String], me: &str) -> Result<
 	if hit {
 		return Ok(());
 	}
+	// With `/` on every system, as the folder list and the far side write it.
 	let rel = real.strip_prefix(home).unwrap_or(real);
+	let shown: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+	let shown = shown.join("/");
 	let top = rel
 		.components()
 		.next()
@@ -140,7 +143,7 @@ pub fn listed(real: &Path, home: &Path, folders: &[String], me: &str) -> Result<
 	bail!(
 		"~/{} is not in this node's workspace folders ({}): on {me} run: shared-compute config set \
 		 workspace.folders '[\"~/{top}\"]'",
-		rel.display(),
+		shown,
 		if folders.is_empty() {
 			"none".to_string()
 		} else {
