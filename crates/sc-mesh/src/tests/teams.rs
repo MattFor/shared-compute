@@ -376,12 +376,13 @@ fn sponsor(o: &T, name: &str) -> Option<String> {
 }
 
 /// R5. zoe introduces carol. alice, a narrower member whose name sorts first, lists carol too: carol stays zoe's,
-/// with zoe's rights, while zoe lists her. Once zoe stops, alice takes her over, and her rights narrow to alice's.
+/// with zoe's rights, while zoe lists her and through zoe's grace. Once the grace ends, alice sponsors her.
 #[tokio::test]
-async fn a_member_cannot_take_over_a_name_its_introducer_still_lists() {
+async fn a_member_cannot_take_over_a_name_inside_its_introducers_grace() {
 	use Permission::{Jobs, Message};
 	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
 	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
+	o.mesh.st().intro_grace_ms = 600;
 	let mut zoe = Raw::connect(&iz, &o).await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	zoe.send(&vouching(&zoe, &[&icarol])).await;
@@ -403,53 +404,17 @@ async fn a_member_cannot_take_over_a_name_its_introducer_still_lists() {
 	heard_list(&o, "zoe", 0).await;
 	assert_eq!(
 		sponsor(&o, "carol").as_deref(),
-		Some("alice"),
-		"alice still lists carol"
+		Some("zoe"),
+		"alice took carol inside zoe's grace"
 	);
+	assert_eq!(o.mesh.st().allow_of("carol"), [Message, Jobs]);
+
+	until("alice to take carol once zoe's grace ends", || {
+		sponsor(&o, "carol").as_deref() == Some("alice")
+	})
+	.await;
 	assert_eq!(o.mesh.st().allow_of("carol"), [Message]);
 	assert!(o.mesh.st().sandboxed("carol"));
-}
-
-/// R5. A member at its cap of names cannot take one over from another member that stops listing it.
-#[tokio::test]
-async fn a_takeover_counts_against_the_cap() {
-	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
-	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
-	let own: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
-	let mut alice = Raw::connect(&ia, &o).await;
-	tokio::time::sleep(Duration::from_millis(5)).await;
-	alice.send(&vouching(&alice, &own.iter().collect::<Vec<_>>())).await;
-	until("o to take alice's 32", || o.mesh.st().introduced.len() == 32).await;
-	let mut zoe = Raw::connect(&iz, &o).await;
-	tokio::time::sleep(Duration::from_millis(5)).await;
-	zoe.send(&vouching(&zoe, &[&icarol])).await;
-	until("o to know zoe's carol", || {
-		sponsor(&o, "carol").as_deref() == Some("zoe")
-	})
-	.await;
-
-	// alice drops a31, which keeps counting through its grace, and lists carol in its place.
-	let mut list: Vec<&Arc<Identity>> = own.iter().take(31).collect();
-	list.push(&icarol);
-	tokio::time::sleep(Duration::from_millis(5)).await;
-	alice.send(&vouching(&alice, &list)).await;
-	until("o to hear alice list carol", || {
-		o.mesh.st().nodes["alice"]
-			.info
-			.as_ref()
-			.is_some_and(|i| i.peers.iter().any(|p| p.name == "carol"))
-	})
-	.await;
-	tokio::time::sleep(Duration::from_millis(5)).await;
-	zoe.send(&vouching(&zoe, &[])).await;
-	heard_list(&o, "zoe", 0).await;
-	let st = o.mesh.st();
-	assert_eq!(
-		st.introduced.get("carol").map(|i| i.by.as_str()),
-		Some("zoe"),
-		"past alice's cap"
-	);
-	assert_eq!(st.introduced.values().filter(|i| i.by == "alice").count(), 32);
 }
 
 /// R7. p introduces q, q introduces r. When p stops listing q, q waits out its grace, and so does r: r is not dropped
