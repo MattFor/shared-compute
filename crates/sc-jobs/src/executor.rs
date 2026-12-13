@@ -1204,20 +1204,19 @@ async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMut
 	held
 }
 
-/// Acquire a job's group slot, all exclusive/runner/device locks and node slot in one fixed lock order.
+/// Acquire a job's group slot, the exclusive locks in `need.locks` and its node slot.
 ///
-/// Lock order for every job (both admission modes, sandboxed or not, with or without `queue_s`, across `jobs.admit`
-/// reloads):
-///   1. `GroupSlot` (group `max_jobs`)
-///   2. `exclusive[id]` (every matching `exclusive = true` capability, and in load mode the runner and GPU, in one
-///      sorted pass)
-///   3. `NodeSlot` (`slots` semaphore in slots mode; `RoomSlot` in load mode)
-///   4. `ws_lock` (workspace folder, taken in `run_job` after `acquire_slot`)
+/// Lock order of a job, sandboxed or not, with or without `queue_s`:
+///   - load mode: `GroupSlot`, `exclusive[id]` (every matching `exclusive = true` capability, the runner and the
+///     GPU, in one sorted pass), `RoomSlot`, then `ws_lock` in `run_job`;
+///   - slots mode: `GroupSlot`, the `slots` permit, then in `run_job` `exclusive[id]` (every matching
+///     `exclusive = true` capability, sorted; `need.locks` is empty here) and `ws_lock`.
 ///
-/// No path takes a later lock and then waits for an earlier one. In load mode a job waiting on an exclusive lock
-/// holds no `RoomSlot` (neither `max_jobs` nor memory) and its run-time timer has not started; without `queue_s` a
-/// busy lock refuses at once. In slots mode a second job for a busy `exclusive = true` capability still waits for
-/// it (when a slot is free at arrival) before taking its slot; other runners and GPUs take jobs side by side.
+/// No cycle, also across a `jobs.admit` reload: no job waits for a group slot or a `slots` permit while it holds
+/// another lock, a job that holds room waits only for a workspace lock, and a workspace's holder waits for nothing.
+/// In load mode a job waiting on an exclusive lock holds no `RoomSlot` (neither `max_jobs` nor memory) and its
+/// run-time timer has not started; without `queue_s` a busy lock refuses at once. In slots mode such a job holds its
+/// slot and its time limit runs, so a full node refuses the next job; other runners and GPUs take jobs side by side.
 async fn acquire_slot<'a>(
 	s: &'a Shared,
 	job: JobId,
@@ -1240,7 +1239,6 @@ async fn acquire_slot<'a>(
 		None => Some(None),
 	};
 	let mut why = None;
-	let mut busy_exclusive = false;
 	if gs.is_some() {
 		match try_exclusive(s, need.locks) {
 			Ok(ex) => match s.try_node_slot(need.load, need.width, spec.mem_mb, need.own) {
@@ -1250,30 +1248,12 @@ async fn acquire_slot<'a>(
 					why = Some(w);
 				}
 			},
-			Err(id) => {
-				busy_exclusive = true;
-				why = Some(format!("{id} is busy"));
-			}
+			Err(id) => why = Some(format!("{id} is busy")),
 		}
 	}
 	let Some(q) = spec.queue_s else {
-		// Slots mode: a second job for a busy exclusive capability waits for it (in the same lock order).
-		if !need.load && gs.is_some() && busy_exclusive && s.slots.available_permits() > 0 {
-			let limit = time_limit(&s.cfg, spec, group);
-			let wait = async {
-				let ex = lock_exclusive(s, need.locks).await;
-				s.node_slot(false, need.width, spec.mem_mb, false)
-					.await
-					.map(|n| (gs.flatten(), ex, n))
-			};
-			return match or_kill(kill, tokio::time::timeout(Duration::from_secs(limit), wait)).await? {
-				Ok(x) => x,
-				Err(_) => Err(End::Stop(Stop::Kill(Kill::Timeout))),
-			};
-		}
 		return Err(End::Rejected(match (group, &gs) {
 			(Some(g), None) => group_full(g),
-			_ if !need.load && busy_exclusive => "no free slot".into(),
 			_ => why.unwrap_or_else(|| "no free slot".into()),
 		}));
 	};
@@ -1357,7 +1337,7 @@ async fn run_job(
 	let sandboxed = !matches!(mode, Mode::Plain);
 	let own = load && !sandboxed && s.device(caps.as_deref(), &needs).is_some();
 	let locks = s.exclusive_locks(caps.as_deref(), &needs, load);
-	let (_group_slot, exclusive_guards, node_slot) = acquire_slot(
+	let (_group_slot, mut exclusive_guards, node_slot) = acquire_slot(
 		s,
 		job,
 		&spec,
@@ -1366,7 +1346,7 @@ async fn run_job(
 			width: s.width(group),
 			load,
 			own,
-			locks: &locks,
+			locks: if load { &locks } else { &[] },
 		},
 		&mut kill,
 		sink,
@@ -1393,6 +1373,10 @@ async fn run_job(
 	};
 	let timer = run::kill_after(kill_tx, time_limit(&s.cfg, &spec, group));
 	let _timer = AbortOnDrop(timer);
+	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
+	if !load {
+		exclusive_guards = or_kill(&mut kill, lock_exclusive(s, &locks)).await?;
+	}
 	s.set_state(job, "syncing");
 
 	let base = s.cfg.workdir(&s.paths).join(origin);

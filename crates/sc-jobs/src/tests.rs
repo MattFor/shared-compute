@@ -1260,6 +1260,40 @@ async fn exclusive_capability_runs_one_job_at_a_time() {
 	}
 }
 
+/// Slots mode: a job that waits for a busy `exclusive` capability holds a slot, so a full node refuses the next.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_for_an_exclusive_capability_holds_a_slot() {
+	let mut beta = cfg("beta", 2);
+	beta.capabilities.push(CapabilityConfig {
+		id: "dev/thing".into(),
+		exclusive: true,
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta);
+	let stop = n.home.path().join("stop");
+	let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done", stop.display());
+	let mut jobs = Vec::new();
+	for i in 0..2 {
+		let root = n.home.path().join(format!("p{i}"));
+		fs::create_dir_all(&root).unwrap();
+		let mut req = n.req(&script);
+		req.root = root.to_string_lossy().into();
+		req.cwd = req.root.clone();
+		req.needs = vec!["dev/thing".into()];
+		jobs.push(n.start(req));
+	}
+	eventually("both jobs to hold a slot", || n.exec.slots().busy == 2).await;
+	let (r, _) = n.run(n.req("true")).await;
+	let e = format!("{:#}", r.unwrap_err());
+	assert!(e.contains("no free slot"), "{e}");
+	fs::write(&stop, "").unwrap();
+	for (h, mut rx) in jobs {
+		while rx.recv().await.is_some() {}
+		h.await.unwrap().unwrap();
+	}
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_the_whole_process_group() {

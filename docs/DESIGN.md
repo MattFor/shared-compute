@@ -597,12 +597,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   notices: that can only shrink the room. `Slots.room` leaves out the in-use reserve, and the refusal reason never
   names it.
 
-  Every job, in both admission modes, sandboxed or not, with or without `queue_s`, takes its locks in one fixed
-  order: (1) its group's `max_jobs` slot, (2) every exclusive lock it needs (all matching `exclusive = true`
-  capabilities, and in load mode its runner and any matching `gpu/...` capability) in one sorted pass, (3) its
-  node slot (the `slots` semaphore or load-mode room), and (4) its workspace lock. No path takes a later lock and
-  then waits for an earlier one, so a `jobs.admit` reload cannot deadlock a job admitted before it against one
-  after it.
+  Every job, sandboxed or not, with or without `queue_s`, takes its locks in a fixed order. Load mode: (1) its
+  group's `max_jobs` slot, (2) every exclusive lock it needs (all matching `exclusive = true` capabilities, its
+  runner and any matching `gpu/...` capability) in one sorted pass, (3) room, (4) its workspace lock. Slots mode:
+  (1) its group's `max_jobs` slot, (2) a slot, (3) every matching `exclusive = true` capability in one sorted pass,
+  (4) its workspace lock. No job waits for a group slot or a slot while it holds another lock, a job that holds
+  room waits only for a workspace lock, and the holder of a workspace lock waits for nothing. So no wait can form
+  a cycle, also not between a job admitted before a `jobs.admit` reload and one after it.
 
   Only an unsandboxed job that runs on a **device of its own** here (the runner it goes through, `best_runner`,
   else a `gpu/...` capability it needs) skips the CPU room and the plain queue (`own`) and is charged no CPUs; the
@@ -612,10 +613,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   slot` only for unsandboxed device jobs. In load mode, a job waiting for a busy runner, GPU or `exclusive`
   capability holds no room (neither `jobs.max_jobs` nor young memory), sends no `Accepted`, and its run-time timer
   has not started; without `queue_s` a busy lock refuses at once so placement tries another node. In slots mode, a
-  second job for a busy `exclusive = true` capability waits for it (when a slot is free at arrival) before taking
-  its slot, a job with `queue_s` for at most that long; a runner or GPU without `exclusive = true` takes jobs side
-  by side there. A job admitted in slots mode before a reload to load mode holds no runner or GPU lock, so one
-  load-mode job can run beside it on that device until it ends.
+  second job for a busy `exclusive = true` capability waits for it with its slot held and its time limit running
+  (so a full node refuses the next job, and placement tries another node), then syncs its inputs; a runner or GPU
+  without `exclusive = true` takes jobs side by side there. A job admitted in slots mode before a reload to load
+  mode holds no runner or GPU lock, so one load-mode job can run beside it on that device until it ends.
 
   A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
   waiting keeps the mode it began in, and the new mode's ceiling does not count it.
