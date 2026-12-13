@@ -226,6 +226,10 @@ impl Node {
 		let hints = self.path_hints();
 		let mut nodes = self.mesh.nodes();
 		for n in nodes.iter_mut().filter(|n| n.info.name != self.me) {
+			let intro = n.introduced_by.is_some();
+			let (jobs, store) = (n.send.iter().any(|s| s == "jobs"), n.send.iter().any(|s| s == "store"));
+			resolve_star(&mut n.info.accepts_jobs_from, &self.me, intro && jobs);
+			resolve_star(&mut n.info.stash_from, &self.me, intro && store);
 			if let Some(h) = hints.get(&n.info.name) {
 				let p = n.path.get_or_insert_with(PathInfo::default);
 				(p.kind, p.via, p.metered) = (h.kind.clone(), h.via.clone(), h.metered);
@@ -938,6 +942,17 @@ fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig)
 		&& set(cfg) == set(running)
 }
 
+/// A node's `*` ("every introduced node it allows") means this node only when it knows that node through an
+/// introduction and may send it the work; then it becomes this node's name, else it goes.
+fn resolve_star(list: &mut Vec<String>, me: &str, applies: bool) {
+	if let Some(i) = list.iter().position(|n| n == "*") {
+		list.remove(i);
+		if applies && !list.iter().any(|n| n == me) {
+			list.push(me.into());
+		}
+	}
+}
+
 /// A `NodeInfo` from the config (`engines`: what jobs and stash started with) and what the node knows now.
 pub(crate) fn info_of(
 	cfg: &Config,
@@ -1134,6 +1149,24 @@ mod tests {
 			..Default::default()
 		}];
 		assert_eq!(star(&cfg), (true, false), "store is not in the group's allow");
+	}
+
+	#[test]
+	fn a_star_shows_only_what_this_node_may_do() {
+		let star = |applies| {
+			let mut l = vec!["x".to_string(), "*".to_string()];
+			resolve_star(&mut l, "me", applies);
+			l
+		};
+		assert_eq!(
+			star(true),
+			["x", "me"],
+			"introduced and may send: this node is accepted"
+		);
+		assert_eq!(star(false), ["x"], "a config peer is named or not, never covered by *");
+		let mut named = vec!["me".to_string(), "*".to_string()];
+		resolve_star(&mut named, "me", true);
+		assert_eq!(named, ["me"]);
 	}
 
 	#[test]

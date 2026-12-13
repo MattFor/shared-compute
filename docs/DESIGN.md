@@ -355,7 +355,8 @@ dial = { ssh = "ssh -o BatchMode=yes ... user@host shared-compute link --from {s
 - Unicast bodies are encrypted end to end (see Encryption); gossip is readable by every member of the mesh.
 - Job permission is checked by the executing node against the **origin's** signed envelope, never against a relay.
 - A node advertises in its `NodeInfo` who may run jobs on it (`accepts_jobs_from`) and its free slots, so submitters
-  skip nodes that would refuse.
+  skip nodes that would refuse. `nodes`, `caps`, `where` and the MCP views show a received `*` only as this node's own
+  name, when it knows that node through an introduction and may send it the work; otherwise they drop it.
 - A node with `jobs.max_jobs = 0` never runs jobs (for small or fragile machines). `jobs.auto_place = false` means it
   runs jobs only when targeted explicitly (`--on NAME`).
 - A peer with `group = "NAME"` has its group's `allow` and `send`; its own lists may only narrow them. What a group
