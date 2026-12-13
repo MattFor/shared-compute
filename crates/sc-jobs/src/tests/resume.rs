@@ -715,39 +715,33 @@ fn has_setsid() -> bool {
 	found
 }
 
-/// A cancel after a limit that fired once the command ended still stops the results.
+/// A cancel after a limit that fired once the command ended still stops the results. The job's frames wait on a
+/// queue of one past the limit, so the window opens on every machine, with nothing left running.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_after_a_late_limit_still_cancels() {
-	if !has_setsid() {
-		return;
-	}
 	let home = tempfile::tempdir().unwrap();
-	let (e, mut rx) = executor(home.path(), 60);
-	// As above: the limit fires at 1 s, while the output drains until 2 s; the cancel comes between. A drain cut
-	// short under load misses that window: then the job is tried again.
-	for _ in 0..3 {
-		let job = JobId::random();
-		let s = JobSpec {
-			timeout_s: Some(1),
-			..resumable("printf r > out.txt; setsid sleep 5 &")
-		};
-		deliver(&e, job, 0, JobMsg::Submit(s));
-		tokio::time::sleep(Duration::from_millis(1500)).await;
-		let draining = state(&e) == ["running"];
-		deliver(&e, job, 0, JobMsg::Cancel);
-		let last = until_end(&mut rx).await.pop().unwrap().1;
-		eventually("the job to go", || e.running().is_empty()).await;
-		if !draining {
-			continue;
-		}
-		match last {
-			JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
-			m => panic!("{}", crate::job_msg_name(&m)),
-		}
-		return;
+	let (tx, mut rx) = mpsc::channel(1);
+	let e = Executor::new(
+		Arc::new(rcfg("beta", 2)),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		tx,
+	);
+	let job = JobId::random();
+	let s = JobSpec {
+		timeout_s: Some(1),
+		..resumable("printf r > out.txt; echo a; echo b")
+	};
+	deliver(&e, job, 0, JobMsg::Submit(s));
+	// Up to the command's start; then the queue fills, and the output or the exit waits there past the limit.
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Started { .. }) {}
+	tokio::time::sleep(Duration::from_millis(1500)).await;
+	deliver(&e, job, 0, JobMsg::Cancel);
+	match until_end(&mut rx).await.pop().unwrap().1 {
+		JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
+		m => panic!("{}", crate::job_msg_name(&m)),
 	}
-	// A cgroup kill ends what the command left at once, so no drain outlasts the limit there.
-	eprintln!("skipped: the output never drained past the limit");
 }
 
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
