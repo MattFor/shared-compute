@@ -3217,6 +3217,14 @@ fn a_job_outlives_a_restart_of_the_daemon_that_asked_for_it() {
 		procs(&d.home).is_empty()
 	});
 	until("b to end the job", || !running(b));
+	// Every stop of d reached c whole: c read d's `Close`, its last frame. Only the kill above cuts the stream.
+	let log = std::fs::read_to_string(m.node("c").path("state/daemon.log")).unwrap();
+	let ends: Vec<&str> = log
+		.lines()
+		.filter(|l| l.contains("link down: ") && l.ends_with("peer=d"))
+		.collect();
+	let cut = ends.iter().filter(|l| !l.contains("link down: shutdown")).count();
+	assert!(ends.len() >= 4 && cut <= 1, "{log}");
 }
 
 /// Stand in for a dying daemon: hold the lock file and accept API connections without ever answering.
