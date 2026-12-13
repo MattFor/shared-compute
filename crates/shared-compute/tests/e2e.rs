@@ -381,23 +381,31 @@ fn kill(pid: u32) {
 	}
 }
 
-/// Processes whose environment names this home: found by environment, never by command line, so a real
-/// daemon on this machine is never touched.
+/// Whether `exe` is the binary under test. What else inherits a home (podman's pause process, which a
+/// `podman info` probe starts and which never ends, or a probe still running) is not the node.
+fn is_bin(exe: &Path) -> bool {
+	exe.file_name().is_some_and(|n| Some(n) == Path::new(BIN).file_name())
+}
+
+/// The binary's processes whose environment names this home: found by environment, never by command line, so
+/// a real daemon on this machine is never touched.
 #[cfg(any(target_os = "macos", windows))]
 fn procs(home: &Path) -> Vec<u32> {
 	let want = format!("SHARED_COMPUTE_HOME={}", home.display());
 	let mut s = sysinfo::System::new();
-	let kind = sysinfo::ProcessRefreshKind::nothing().with_environ(sysinfo::UpdateKind::Always);
+	let kind = sysinfo::ProcessRefreshKind::nothing()
+		.with_environ(sysinfo::UpdateKind::Always)
+		.with_exe(sysinfo::UpdateKind::Always);
 	s.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
 	s.processes()
 		.iter()
-		.filter(|(_, p)| p.environ().iter().any(|e| e.to_string_lossy() == want))
+		.filter(|(_, p)| p.exe().is_some_and(is_bin) && p.environ().iter().any(|e| e.to_string_lossy() == want))
 		.map(|(pid, _)| pid.as_u32())
 		.collect()
 }
 
-/// Processes whose environment names this home: found by environment, never by command line, so a real
-/// daemon on this machine is never touched.
+/// The binary's processes whose environment names this home: found by environment, never by command line, so
+/// a real daemon on this machine is never touched.
 #[cfg(not(any(target_os = "macos", windows)))]
 fn procs(home: &Path) -> Vec<u32> {
 	let want = format!("SHARED_COMPUTE_HOME={}", home.display());
@@ -407,6 +415,9 @@ fn procs(home: &Path) -> Vec<u32> {
 	dir.flatten()
 		.filter_map(|e| {
 			let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+			if !std::fs::read_link(e.path().join("exe")).is_ok_and(|x| is_bin(&x)) {
+				return None;
+			}
 			let env = std::fs::read(e.path().join("environ")).ok()?;
 			env.split(|b| *b == 0).any(|v| v == want.as_bytes()).then_some(pid)
 		})
