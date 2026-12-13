@@ -757,6 +757,73 @@ fn forged_writer_altered_text_and_forged_removal_are_refused() {
 	assert_eq!(t.skipped.get("writer is not an own notes peer"), Some(&2));
 }
 
+/// Forgeries that pass every cheap check and reach the signature check: a proof that names the writer and covers
+/// the right digests, but was signed with another key; and an altered text whose proof lists the new digest under
+/// the writer's real signature over the old one.
+#[test]
+fn forged_proofs_that_reach_the_signature_check_are_refused() {
+	let (_d, _id_a, _s, receiver) = make_node("a");
+	let id_b = Identity::generate("b");
+	let id_c = Identity::generate("c");
+	let auth = auth_map(&[(&id_b, true), (&id_c, true)]);
+	let cfg = NotesConfig::default();
+	let mut checks = 0;
+	let mut take = |body: &NotesBody| {
+		receiver
+			.take(
+				&cfg,
+				"b",
+				body,
+				&auth,
+				|| true,
+				|| {
+					checks += 1;
+					true
+				},
+			)
+			.unwrap()
+	};
+	let signed_as_c = |key: &Identity, digest: [u8; 32]| NoteProof {
+		node: "c".into(),
+		..NoteProof::sign(key, &[digest]).unwrap()
+	};
+
+	// A note naming `c`, its proof naming `c`, signed with `b`'s key and with a fresh key that calls itself `c`.
+	let n = note(1, "c", "p", 10);
+	for key in [&id_b, &Identity::generate("c")] {
+		let t = take(&NotesBody {
+			notes: vec![n.clone()],
+			proofs: vec![signed_as_c(key, note_digest(&n))],
+			..Default::default()
+		});
+		assert_eq!((t.kept, t.skipped.get("bad note signature")), (0, Some(&2)), "{t:?}");
+	}
+
+	// `c`'s real proof of a note, the text altered and the proof's digest list made to match the new text.
+	let mut altered = sign_notes(&id_c, vec![note(2, "c", "p", 11)]);
+	altered.notes[0].text = "altered".into();
+	altered.proofs[0].digests = note_digest(&altered.notes[0]).to_vec();
+	let t = take(&altered);
+	assert_eq!((t.kept, t.skipped.get("bad note signature")), (0, Some(&2)), "{t:?}");
+
+	// A removal naming `c`, its proof naming `c`, signed with `b`'s key.
+	let kept = sign_notes(&id_c, vec![note(3, "c", "p", 12)]);
+	assert_eq!(take(&kept).kept, 1);
+	let rm = NoteGone {
+		id: MsgId([3; 16]),
+		ts_ms: 20,
+		node: "c".into(),
+	};
+	let t = take(&NotesBody {
+		gone: vec![rm.clone()],
+		proofs: vec![signed_as_c(&id_b, gone_digest(&rm))],
+		..Default::default()
+	});
+	assert_eq!((t.removed, t.skipped.get("bad note signature")), (0, Some(&2)), "{t:?}");
+	assert_eq!(checks, 5, "every forgery reached the signature check");
+	assert_eq!(ids(&receiver.list(None, true, &[], none)), [3]);
+}
+
 /// A note held without a proof shows and goes on only while its writer does not sign.
 #[test]
 fn a_held_unsigned_note_of_a_writer_that_signs_is_neither_shown_nor_passed_on() {

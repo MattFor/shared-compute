@@ -420,6 +420,13 @@ fn notes_from_notes(notes: Vec<Note>) -> Vec<u8> {
 	.unwrap()
 }
 
+fn altered_too(n: &Note) -> Note {
+	Note {
+		text: "altered and relabelled".into(),
+		..n.clone()
+	}
+}
+
 fn signed_note_body(writer: &Identity, note: Note) -> Vec<u8> {
 	let proof = NoteProof::sign(writer, &[note_digest(&note)]).unwrap();
 	to_cbor(&NotesBody {
@@ -551,6 +558,27 @@ async fn relayed_forgeries_tampering_and_unsigned_from_signing_node_are_refused(
 	)
 	.await;
 
+	// The same two forgeries made to reach the signature check: a proof naming `c` over the note's digest but
+	// signed with `b`'s key, and `c`'s real signature over the original text with the digest list made to match the
+	// altered text.
+	let as_c = raw_note("c", "proof named c, key of b");
+	let as_c_proof = NoteProof {
+		node: "c".into(),
+		..NoteProof::sign(&id_b, &[note_digest(&as_c)]).unwrap()
+	};
+	let relabelled = NoteProof {
+		digests: note_digest(&altered_too(&orig)).to_vec(),
+		..NoteProof::sign(&id_c, &[note_digest(&orig)]).unwrap()
+	};
+	for (n, p) in [(as_c, as_c_proof), (altered_too(&orig), relabelled)] {
+		let body = NotesBody {
+			notes: vec![n],
+			proofs: vec![p],
+			..Default::default()
+		};
+		bb.send(&a, kind::NOTES, to_cbor(&body).unwrap()).await;
+	}
+
 	// 3. Unsigned note claiming `c` (which announces `notes_signed`), `b` (which announces it) or `a` (self).
 	bb.send(&a, kind::NOTES, notes_from("c", &["unsigned as c"])).await;
 	bb.send(&a, kind::NOTES, notes_from("b", &["unsigned as b"])).await;
@@ -577,17 +605,19 @@ async fn relayed_forgeries_tampering_and_unsigned_from_signing_node_are_refused(
 		node: "c".into(),
 	};
 	let forged_rm_proof = NoteProof::sign(&id_b, &[gone_digest(&forged_rm)]).unwrap();
-	bb.send(
-		&a,
-		kind::NOTES,
-		to_cbor(&NotesBody {
+	// Also with the proof naming `c`, so it reaches the signature check.
+	let named_c = NoteProof {
+		node: "c".into(),
+		..forged_rm_proof.clone()
+	};
+	for p in [forged_rm_proof, named_c] {
+		let body = NotesBody {
 			gone: vec![forged_rm.clone()],
-			proofs: vec![forged_rm_proof],
+			proofs: vec![p],
 			..Default::default()
-		})
-		.unwrap(),
-	)
-	.await;
+		};
+		bb.send(&a, kind::NOTES, to_cbor(&body).unwrap()).await;
+	}
 	bb.send(
 		&a,
 		kind::NOTES,
