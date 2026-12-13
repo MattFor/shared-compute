@@ -1040,3 +1040,137 @@ async fn a_replayed_or_withheld_heartbeat_cannot_keep_a_dead_far_node_online() {
 		"a 25-minute-old withheld heartbeat must not bring dead far node d back online"
 	);
 }
+
+#[tokio::test]
+async fn a_relayed_want_answer_reaches_the_node_that_asked() {
+	let (il1, ih, il2) = (ident("l1"), ident("h"), ident("l2"));
+	let p = [Permission::Message];
+	let l1 = start(&il1, quick(&il1, vec![peer(&ih, &p), peer(&il2, &p)], 60, 300));
+	let h = start(&ih, quick(&ih, vec![peer(&il1, &p), peer(&il2, &p)], 60, 300));
+	let l2 = start(&il2, quick(&il2, vec![peer(&ih, &p), peer(&il1, &p)], 60, 300));
+	link(&l1, &h);
+	link(&h, &l2);
+	until("l1 and h see l2", || l1.ready("l2") && h.ready("l2")).await;
+	let s0 = node(&l1, "l2").unwrap().seq;
+	let s1 = s0 + 1;
+	// l2 signs a newer NodeInfo whose broadcast was dropped on l2 - h.
+	let now = now_ms();
+	{
+		let mut st = l2.mesh.st();
+		let mut info = st.self_info.clone();
+		info.seq = s1;
+		info.ts_ms = now;
+		info.hostname = "after-want".into();
+		let env = env_at(
+			&il2,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::NODE_INFO,
+			&to_cbor(&info).unwrap(),
+			now,
+			DEFAULT_TTL,
+		);
+		st.self_seqs.insert(None, s1);
+		st.self_envs.insert(None, env);
+		st.self_info = info;
+	}
+	let hb = |ts| {
+		env_at(
+			&il2,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::HEARTBEAT,
+			&to_cbor(&Heartbeat {
+				seq: s1,
+				links: vec!["h".into()],
+				..Default::default()
+			})
+			.unwrap(),
+			ts,
+			DEFAULT_TTL,
+		)
+	};
+	// l1 hears l2's heartbeat first and asks h before h has s1, so h answers l1 with s0 and l1 records wanted(s1).
+	{
+		let q = h
+			.mesh
+			.st()
+			.links
+			.values()
+			.find(|l| l.peer == "l1")
+			.unwrap()
+			.queue
+			.clone();
+		q.push_frame(&Frame::Envelope(hb(now + 1)), Class::Gossip, Tally::Heartbeat)
+			.unwrap();
+	}
+	until("l1 asks h while h still holds s0", || {
+		l1.mesh
+			.st()
+			.nodes
+			.get("l2")
+			.is_some_and(|n| n.hb.as_ref().is_some_and(|x| x.seq == s1))
+			&& !l1.mesh.st().wanted.is_empty()
+	})
+	.await;
+	// Now h hears l2's heartbeat and asks l2; l2's answer must have ttl > 1 so h relays s1 on to l1.
+	{
+		let q = l2
+			.mesh
+			.st()
+			.links
+			.values()
+			.find(|l| l.peer == "h")
+			.unwrap()
+			.queue
+			.clone();
+		q.push_frame(&Frame::Envelope(hb(now + 2)), Class::Gossip, Tally::Heartbeat)
+			.unwrap();
+	}
+	let ok = tokio::time::timeout(Duration::from_secs(3), async {
+		until("l1 gets l2's newer NodeInfo relayed from h", || {
+			node(&l1, "l2").is_some_and(|n| n.hostname == "after-want")
+		})
+		.await;
+	})
+	.await;
+	assert!(ok.is_ok(), "relayed Want answer never reached l1");
+}
+
+#[tokio::test]
+async fn asking_one_hub_for_a_node_never_blocks_asking_another_hub() {
+	let (il1, ih1, ih2, ic) = (ident("l1"), ident("h1"), ident("h2"), ident("c"));
+	let intro = [Permission::Message, Permission::Introduce];
+	let l1 = start(&il1, quick(&il1, vec![peer(&ih1, &intro), peer(&ih2, &intro)], 60, 300));
+	let mut h1 = Raw::handshake_with(&ih1, &l1, Twist::None, "h1".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let mut h2 = Raw::handshake_with(&ih2, &l1, Twist::None, "h2".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let pr = PeerRef {
+		name: "c".into(),
+		key: ic.public().as_bytes().to_vec(),
+	};
+	let intro_env = |id: &Identity, name: &str| {
+		let info = NodeInfo {
+			name: name.into(),
+			key: id.public().as_bytes().to_vec(),
+			links: vec!["l1".into(), "c".into()],
+			peers: vec![pr.clone()],
+			seq: 2,
+			..Default::default()
+		};
+		id.seal(Dest::Broadcast, kind::NODE_INFO, to_cbor(&info).unwrap())
+			.unwrap()
+	};
+	let wants = |fs: &[Frame], who: &str| fs.iter().filter(|f| matches!(f, Frame::Want(n) if n == who)).count();
+	// h1 introduces c and does not answer; l1 asks h1.
+	h1.send(&intro_env(&ih1, "h1")).await;
+	let fs1 = frames(&mut h1, 1000).await;
+	assert_eq!(wants(&fs1, "c"), 1, "l1 asks h1 for c: {fs1:?}");
+	// h2 also introduces c right away: asking h1 must not suppress asking h2.
+	h2.send(&intro_env(&ih2, "h2")).await;
+	let fs2 = frames(&mut h2, 1000).await;
+	assert_eq!(wants(&fs2, "c"), 1, "l1 must also ask h2 for c: {fs2:?}");
+}

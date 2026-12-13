@@ -120,9 +120,10 @@ Want(String)
 - `Beat`: the sender's own heartbeat, unsigned (see Routing). The link authenticates it, so it speaks only for the
   link's peer: it has no name in it, is never relayed, and its `links` count for routing only as the peer's own.
   `ts_ms` is the sender's clock, so beats and its signed gossip order on one clock.
-- `Want(name)`: "send me the newest `NodeInfo` you hold of this node". The answer is that signed envelope with ttl
-  1, plus the fresh heartbeat (or beat for this node) that vouches for it when the `NodeInfo` is older than 30
-  minutes, only when the node is in the asker's scope (as the link-up replay below); otherwise nothing.
+- `Want(name)`: "send me the newest `NodeInfo` you hold of this node". The answer is that signed envelope with default
+  ttl (so a relay passes a newer copy on), plus the fresh heartbeat (or beat for this node) that vouches for it when
+  the `NodeInfo` is older than 30 minutes, only when the node is in the asker's scope (as the link-up replay below);
+  otherwise nothing.
 - `Hello.key`: the 2649-byte composite identity key.
 - `LinkHello.sig`: the identity key's signature over `b"shared-compute noise bind v2" || noise static key ||
   handshake hash || ML-KEM ciphertext`, binding this handshake's Noise key and KEM exchange to the node.
@@ -237,7 +238,7 @@ the clock was set is not rejected forever.
     a node known to take none gets this node's `NodeInfo` at once.
 
   A heartbeat or beat names its sender's `NodeInfo.seq` for that scope. A node that holds an older one (or none)
-  sends a `Want` for it on the link it came on, at most once in 30 s for each node (and for the same `seq` once in
+  sends a `Want` for it on the link it came on, at most once in 30 s per link and node (and for the same `seq` once in
   10 minutes: a peer that sees that node in another scope never has it). A `NodeInfo` older than 30 minutes, from a
   link-up replay or a `Want` answer, counts only once that node's own heartbeat or beat names its `seq`; until then
   it is held aside, one for each node. Envelopes older than 7 days are dropped as always. A node's `NodeInfo` can
