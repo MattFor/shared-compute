@@ -259,9 +259,9 @@ the clock was set is not rejected forever.
 
 - A new link first gets this node's own `NodeInfo` and, when its peer takes beats, a beat at once so the peer takes
   that `NodeInfo` as current and knows who this node introduces. Then, in introduction order, it gets each other
-  online node's `NodeInfo` together with its newest fresh signed heartbeat (under 30 minutes old), which vouches for
-  a `NodeInfo` older than that. The daemon builds its real `NodeInfo` before the mesh starts, so even its first
-  gossip lists its peers.
+  online node's `NodeInfo` together with its newest signed heartbeat while that heartbeat is still live on the
+  receiver (within the far-node window and 30 minutes), which vouches for a `NodeInfo` older than 30 minutes. The
+  daemon builds its real `NodeInfo` before the mesh starts, so even its first gossip lists its peers.
 
 ## Encryption
 

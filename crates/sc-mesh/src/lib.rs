@@ -724,6 +724,14 @@ impl State {
 		age < self.offline_ms() || (far && age < self.offline_ms() + far_ms)
 	}
 
+	/// Whether a gossip envelope stamped at `ts_ms` is still live at `now` (`far`: not a direct neighbour), matching
+	/// `on_gossip`: under [`GOSSIP_MAX_AGE_MS`] and inside [`State::heard_at`] after [`MAX_SKEW_MS`] of clock skew.
+	fn live_gossip(&self, ts_ms: u64, now: u64, far: bool) -> bool {
+		let fresh = ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now;
+		let seen = now.min(ts_ms.saturating_add(MAX_SKEW_MS));
+		fresh && self.heard_at(seen, now, far)
+	}
+
 	/// [`State::online`] for a node that is routed but not linked (`far`), or not.
 	fn heard(&self, n: &Node, now: u64, far: bool) -> bool {
 		self.heard_at(n.last_seen_ms, now, far)
@@ -2484,8 +2492,6 @@ impl Mesh {
 						Tally::Beat,
 					);
 				}
-				let fresh =
-					|e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= since_ms);
 				for n in st.intro_order(self.me()) {
 					let Some(node) = st.nodes.get(&n).filter(|node| {
 						n != peer && st.online(&n, node, since_ms) && st.scope_of(&n) == scope.as_deref()
@@ -2496,10 +2502,14 @@ impl Mesh {
 						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
 						let _ = queue.push_frame(&f, Class::Gossip, Tally::NodeInfo);
 					}
-					// What vouches for a NodeInfo older than 30 minutes: this node's own fresh heartbeat.
+					// Send a stored heartbeat only while the receiver's `on_gossip` would still take it as live.
 					if beat
 						&& st.beat
-						&& let Some(e) = node.hb_env.as_ref().filter(fresh).cloned()
+						&& let Some(e) = node
+							.hb_env
+							.as_ref()
+							.filter(|e| decode(e).is_ok_and(|s| st.live_gossip(s.ts_ms, since_ms, true)))
+							.cloned()
 					{
 						let f = Frame::Envelope(Envelope { ttl: 1, ..e });
 						let _ = queue.push_frame(&f, Class::Gossip, Tally::Heartbeat);
@@ -2813,7 +2823,7 @@ impl Mesh {
 		// cannot extend a dead node's online window past the skew allowance.
 		let fresh = s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now;
 		let seen = now.min(s.ts_ms.saturating_add(MAX_SKEW_MS));
-		let live = fresh && st.heard_at(seen, now, st.link_to(&s.from).is_none());
+		let live = st.live_gossip(s.ts_ms, now, st.link_to(&s.from).is_none());
 		let node = st.nodes.entry(s.from.clone()).or_insert_with(|| Node::new(key.clone()));
 		// A gossip envelope already taken is never taken again (also not as "newer" after a clock rollback).
 		// Copies only held aside in `pending` are not noted here, so they can still be taken once vouched.
@@ -2963,7 +2973,7 @@ impl Mesh {
 		}
 		let scope = st.scope_of(&l.peer);
 		let stale = |e: &Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) < now);
-		let fresh_hb = |e: &&Envelope| decode(e).is_ok_and(|s| s.ts_ms.saturating_add(GOSSIP_MAX_AGE_MS) >= now);
+		let live_hb = |e: &&Envelope| decode(e).is_ok_and(|s| st.live_gossip(s.ts_ms, now, true));
 		let (env, vouch) = if node == self.me() {
 			let env = st.self_envs.get(&scope.map(String::from)).cloned();
 			let beat = env
@@ -2984,7 +2994,7 @@ impl Mesh {
 			let hb = env
 				.as_ref()
 				.filter(|e| stale(e))
-				.and_then(|_| n?.hb_env.as_ref().filter(fresh_hb).cloned())
+				.and_then(|_| n?.hb_env.as_ref().filter(live_hb).cloned())
 				.map(|e| (Frame::Envelope(Envelope { ttl: DEFAULT_TTL, ..e }), Tally::Heartbeat));
 			(env, hb)
 		};

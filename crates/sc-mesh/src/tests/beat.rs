@@ -1466,3 +1466,103 @@ async fn a_seen_node_info_cannot_be_replayed_after_a_clock_rollback() {
 	})
 	.await;
 }
+
+#[tokio::test]
+async fn run_link_and_answer_skip_stored_heartbeats_past_the_live_bound() {
+	let (ih, ia, ib, ir) = (ident("h"), ident("a"), ident("b"), ident("r"));
+	let p = [Permission::Message];
+	let h = start(
+		&ih,
+		quick(&ih, vec![peer(&ia, &p), peer(&ib, &p), peer(&ir, &p)], 60, 60),
+	);
+	let now = now_ms();
+	let old_info_ts = now - 2 * 3600 * 1000;
+	// 20 minutes old: under GOSSIP_MAX_AGE_MS (30 min), yet past on_gossip's live bound (offline_s + 10 min + 5 min = 16 min).
+	let expired_hb_ts = now - 20 * 60 * 1000;
+	let fresh_hb_ts = now - 10_000;
+	let seed = |st: &mut State, id: &Arc<Identity>, hb_ts: u64| {
+		let info = NodeInfo {
+			name: id.name.clone(),
+			key: id.public().as_bytes().to_vec(),
+			links: vec!["h".into()],
+			seq: 4,
+			ts_ms: old_info_ts,
+			features: vec![FEATURE_BEAT.into()],
+			..Default::default()
+		};
+		let ie = env_at(
+			id,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::NODE_INFO,
+			&to_cbor(&info).unwrap(),
+			old_info_ts,
+			1,
+		);
+		let hb = Heartbeat {
+			seq: 4,
+			links: vec!["h".into()],
+			..Default::default()
+		};
+		let hbe = env_at(
+			id,
+			MsgId::random(),
+			Dest::Broadcast,
+			kind::HEARTBEAT,
+			&to_cbor(&hb).unwrap(),
+			hb_ts,
+			1,
+		);
+		let mut n = Node::new(id.public());
+		n.info = Some(info);
+		n.info_env = Some(ie);
+		n.info_ts = old_info_ts;
+		n.hb = Some(hb);
+		n.hb_env = Some(hbe);
+		n.hb_ts = now;
+		n.signed_hb_ts = hb_ts;
+		// Online on h via recent direct Beat, while the stored signed hb_env is older.
+		n.last_seen_ms = now;
+		st.nodes.insert(id.name.clone(), n);
+	};
+	{
+		let mut st = h.mesh.st();
+		seed(&mut st, &ia, expired_hb_ts);
+		seed(&mut st, &ib, fresh_hb_ts);
+	}
+
+	// Link-up replay: b's live hb_env is sent, a's 20-minute-old hb_env is skipped.
+	let mut r = Raw::handshake_with(&ir, &h, Twist::None, "r".into(), &[FEATURE_BEAT])
+		.await
+		.unwrap();
+	let replay = heard(&mut r, 500).await;
+	assert!(
+		replay.iter().any(|s| s.from == "a" && s.kind == kind::NODE_INFO),
+		"link-up sends a's NodeInfo: {replay:?}"
+	);
+	assert!(
+		replay.iter().any(|s| s.from == "b" && s.kind == kind::HEARTBEAT),
+		"link-up sends b's live Heartbeat: {replay:?}"
+	);
+	assert!(
+		!replay.iter().any(|s| s.from == "a" && s.kind == kind::HEARTBEAT),
+		"link-up must not send a's 20-minute-old Heartbeat: {replay:?}"
+	);
+
+	// Want answer: b's live hb_env vouches for its stale NodeInfo, a's 20-minute-old hb_env is skipped.
+	r.frame(&Frame::Want("a".into())).await;
+	r.frame(&Frame::Want("b".into())).await;
+	let ans = heard(&mut r, 500).await;
+	assert!(
+		ans.iter().any(|s| s.from == "a" && s.kind == kind::NODE_INFO),
+		"answer sends a's NodeInfo: {ans:?}"
+	);
+	assert!(
+		ans.iter().any(|s| s.from == "b" && s.kind == kind::HEARTBEAT),
+		"answer sends b's live Heartbeat: {ans:?}"
+	);
+	assert!(
+		!ans.iter().any(|s| s.from == "a" && s.kind == kind::HEARTBEAT),
+		"answer must not send a's 20-minute-old Heartbeat: {ans:?}"
+	);
+}
