@@ -493,10 +493,13 @@ impl Shared {
 		}
 	}
 
-	/// A job's end: its entry and record go, and a failure reaches its reader.
+	/// A job's end: its entry and record go, and a failure reaches its reader. A failure while the daemon hands its
+	/// jobs over (the mesh going down) keeps the record for the next daemon.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
 		lock(&self.jobs).remove(&job);
-		resume::remove(&self.paths, job);
+		if r.is_ok() || !self.handover.load(Ordering::SeqCst) {
+			resume::remove(&self.paths, job);
+		}
 		if let Err(e) = &r {
 			let _ = events
 				.send(JobEvent::Failed {

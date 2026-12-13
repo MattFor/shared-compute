@@ -308,6 +308,14 @@ pub enum ApiRequest {
 	Mirrors,
 	/// Stop the daemon.
 	Shutdown,
+	/// Stop the daemon but keep the jobs this node asked for that a new daemon can take up; answers `JobList` with
+	/// the jobs the stop cancels.
+	Restart,
+	/// The events of a job a new daemon took up, streamed as `Run` streams them.
+	Attach {
+		/// Job.
+		job: JobId,
+	},
 }
 
 /// An answer from the local daemon.

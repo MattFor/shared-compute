@@ -351,6 +351,14 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			node.shutdown.send_replace(true);
 			return Ok(());
 		}
+		ApiRequest::Restart => {
+			let mut jobs = node.executor.running();
+			jobs.extend(node.origin.hand_over());
+			send(w, &ApiResponse::JobList { jobs }).await?;
+			node.shutdown.send_replace(true);
+			return Ok(());
+		}
+		ApiRequest::Attach { job } => return attach_job(node, job, r, w).await,
 		ApiRequest::Invite { group, ttl_s, uses } => return invite(node, group, ttl_s, uses, r, w).await,
 	};
 	send(w, &answer).await
@@ -741,7 +749,7 @@ async fn forward(
 const NOTE_REPEAT: Duration = Duration::from_secs(10);
 
 async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
-	let (tx, mut rx) = mpsc::channel(256);
+	let (tx, rx) = mpsc::channel(256);
 	let (n, rq, nodes, id) = (node.clone(), req.clone(), node.nodes(), JobId::random());
 	let started = Instant::now();
 	if !begin_job(node, id, &req) {
@@ -776,9 +784,71 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 			return send(w, &ApiResponse::End).await;
 		}
 	}
+	node.origin.shown(id, 0);
 	let run = tokio::spawn(async move { n.origin.run(id, rq, nodes, tx).await });
-	let started = now_ms();
-	let (mut job, mut placed, mut code, mut gone) = (None::<JobId>, String::new(), None, false);
+	let seen = Seen {
+		job: None,
+		placed: String::new(),
+		command: req.listed(),
+		started: now_ms(),
+	};
+	follow(node, id, run, rx, seen, r, w).await
+}
+
+/// What a job's record says before its events: its id once placed, where, what and since when.
+struct Seen {
+	job: Option<JobId>,
+	placed: String,
+	command: String,
+	started: u64,
+}
+
+/// `Attach`: the events of a job this daemon took up from the daemon before, as `Run` streams them.
+async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
+	let id = job.to_string();
+	let Some(s) = node
+		.origin
+		.running()
+		.into_iter()
+		.find(|s| s.job == id && s.state == "resuming")
+	else {
+		let message = format!(
+			"no job {} waits for a client here: it ended, or the daemon before this one could not hand it over",
+			job.short()
+		);
+		return send(w, &error(message)).await;
+	};
+	node.origin.shown(job, 0);
+	let (tx, rx) = mpsc::channel(256);
+	let n = node.clone();
+	let run = tokio::spawn(async move { n.origin.attach(job, tx).await });
+	let seen = Seen {
+		job: Some(job),
+		placed: s.executor,
+		command: s.command,
+		started: s.started_ms,
+	};
+	follow(node, job, run, rx, seen, r, w).await
+}
+
+/// Stream a job's events to the client until the job ends, cancelling it when the client goes; then record it and
+/// send `End`. A written `Output` is reported, so a job taken up again resends only what no client wrote out.
+async fn follow(
+	node: &Arc<Node>,
+	id: JobId,
+	run: tokio::task::JoinHandle<anyhow::Result<()>>,
+	mut rx: mpsc::Receiver<JobEvent>,
+	seen: Seen,
+	r: &mut Reader,
+	w: &mut OwnedWriteHalf,
+) -> std::io::Result<()> {
+	let Seen {
+		mut job,
+		mut placed,
+		command,
+		started,
+	} = seen;
+	let (mut code, mut gone) = (None, false);
 	loop {
 		tokio::select! {
 			ev = rx.recv() => {
@@ -793,11 +863,20 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 					JobEvent::Exited { code: c, .. } => code = *c,
 					_ => {}
 				}
-				if !gone && send(w, &ApiResponse::Job(ev)).await.is_err() {
+				let out = match &ev {
+					JobEvent::Output { seq, .. } => *seq,
+					_ => 0,
+				};
+				if gone {
+					continue;
+				}
+				if send(w, &ApiResponse::Job(ev)).await.is_err() {
 					gone = true;
 					if let Some(j) = job {
 						node.origin.cancel(j);
 					}
+				} else if out > 0 {
+					node.origin.shown(id, out);
 				}
 			}
 			_ = closed(r), if !gone => {
@@ -834,7 +913,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 		job: job.to_string(),
 		origin: node.me.clone(),
 		executor: placed,
-		command: req.listed(),
+		command,
 		state: state.into(),
 		code,
 		started_ms: started,

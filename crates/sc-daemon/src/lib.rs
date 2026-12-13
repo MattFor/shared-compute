@@ -391,7 +391,7 @@ async fn serve(
 		node.origin.cancel(*j);
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {
-		while !node.executor.running().is_empty() || !node.origin.running().is_empty() {
+		while !node.executor.running().is_empty() || node.origin.stopping() > 0 {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})
