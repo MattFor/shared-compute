@@ -55,7 +55,7 @@ fn bin(root: &Path) -> PathBuf {
 		),
 		(
 			"systemd-inhibit",
-			"#!/bin/sh\nwhile case \"$1\" in --*) true ;; *) false ;; esac; do shift; done\n\"$@\" &\nwait\n",
+			"#!/bin/sh\nwhile case \"$1\" in --*) true ;; *) false ;; esac; do shift; done\n\"$@\"\n",
 		),
 		("dbus-monitor", "#!/bin/sh\nsleep 300\n"),
 	] {

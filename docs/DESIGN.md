@@ -2233,8 +2233,11 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - logind (Linux): the daemon runs `systemd-inhibit` (or `elogind-inhibit`) `--what=shutdown --mode=delay` around
   `dbus-monitor --system` for `PrepareForShutdown`. On `true` it moves the sessions, waits for the target's answer
   (at most 3 s), then ends the child, which frees the lock. The child runs in a process group of its own, which is
-  killed whenever the watcher ends, a daemon stop included: no watcher and no lock outlive the daemon. A missing tool
-  turns this sensor off; a child that ends by itself starts again after 60 s.
+  killed whenever the watcher ends, a daemon stop included. Under the inhibitor, `sh` starts `dbus-monitor` beside
+  a subshell that reads a pipe only the daemon holds; when the pipe closes, the subshell kills the group. So a daemon
+  killed outright (SIGKILL, an abort, the OOM killer) leaves no watcher and no lock either (e2e test, and a shell
+  run with the real `dbus-monitor` on a private bus). A missing tool turns this sensor off; a child that ends by
+  itself starts again after 60 s.
 - runit (Linux): the execute bit of the file `/etc/runit/stopit` points to, read every 100 ms while `/etc/runit`
   exists.
 - A stop signal (SIGTERM, SIGINT) moves the sessions only when the machine is going down: the runit bit is set or

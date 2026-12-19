@@ -1250,7 +1250,10 @@ mod sense {
 				tokio::time::sleep(LOGIND_RETRY).await;
 				continue;
 			}
-			// A group of its own: killing it ends the lock, which logind else holds until its longest delay.
+			// A group of its own: killing it ends the lock, which logind else holds until its longest delay. A
+			// subshell ends the group once its stdin, a pipe only this daemon holds, closes: also when the daemon is
+			// killed outright and no destructor runs. dbus-monitor alone writes to the daemon, so the daemon still
+			// sees it end.
 			let mut c = std::process::Command::new(inhibit);
 			sc_config::os::own_group(&mut c);
 			let child = tokio::process::Command::from(c)
@@ -1259,12 +1262,14 @@ mod sense {
 					"--mode=delay",
 					"--who=shared-compute",
 					"--why=moving agent sessions to another machine",
-					"dbus-monitor",
-					"--system",
+					"sh",
+					"-c",
+					"exec 3<&0 </dev/null; (read -r _ <&3; kill 0) >/dev/null & exec dbus-monitor --system \"$1\" 3<&-",
+					"sh",
 					"type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForShutdown'",
 				])
 				.env("PATH", &path)
-				.stdin(Stdio::null())
+				.stdin(Stdio::piped())
 				.stdout(Stdio::piped())
 				.stderr(Stdio::null())
 				.kill_on_drop(true)
@@ -1277,7 +1282,8 @@ mod sense {
 					continue;
 				}
 			};
-			// Declared after the child, so it drops first: a stopped daemon leaves no watcher and no lock behind.
+			// Declared after the child, so they drop first: a stopped daemon leaves no watcher and no lock behind.
+			let _alive = child.stdin.take();
 			let group = child.id().map(Group);
 			let Some(out) = child.stdout.take() else { return };
 			let mut lines = BufReader::new(out).lines();
