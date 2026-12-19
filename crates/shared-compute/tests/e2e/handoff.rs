@@ -9,8 +9,6 @@ use std::os::unix::fs::MetadataExt;
 const ID: &str = "0e3f4c2a-1111-4222-8333-444455556666";
 /// The tmux session the session runs in on a: a `.` in it must not read as a pane.
 const TMUX: &str = "work.main";
-/// `TMUX` as a tmux target.
-const AT: &str = "=work.main:";
 
 /// Stops a private tmux server when the test ends, however it ends.
 struct Tmux(PathBuf);
@@ -77,6 +75,8 @@ struct Pair {
 	ta: Tmux,
 	tb: Tmux,
 	pane: String,
+	/// `TMUX` as tmux named it: tmux before 3.7 makes the `.` a `_`.
+	session: String,
 	proj: PathBuf,
 	transcript: PathBuf,
 	_root: tempfile::TempDir,
@@ -145,8 +145,17 @@ impl Pair {
 		let uid = std::fs::metadata(root.path()).unwrap().uid();
 		let tb = Tmux(tmux_dir.join(format!("tmux-{uid}")).join("default"));
 		let ta = Tmux(root.path().join("a.sock"));
-		ta.run(&["new-session", "-d", "-s", TMUX, "sleep 300"]);
-		let pane = ta.run(&["display-message", "-p", "-t", AT, "#{pane_id}"]);
+		let session = ta.run(&[
+			"new-session",
+			"-d",
+			"-P",
+			"-F",
+			"#{session_name}",
+			"-s",
+			TMUX,
+			"sleep 300",
+		]);
+		let pane = ta.run(&["display-message", "-p", "-t", &format!("={session}:"), "#{pane_id}"]);
 		assert!(pane.starts_with('%'), "{pane:?}");
 
 		let proj = a.path("proj");
@@ -158,6 +167,7 @@ impl Pair {
 			ta,
 			tb,
 			pane,
+			session,
 			proj,
 			transcript,
 			_root: root,
@@ -281,9 +291,10 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 		.output()
 		.unwrap();
 	assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-	assert_eq!(tb.run(&["list-sessions", "-F", "#{session_name}"]), TMUX);
+	assert_eq!(tb.run(&["list-sessions", "-F", "#{session_name}"]), p.session);
 	let o = a.ok(&["handoff", "now"]);
-	assert!(o.stdout.starts_with("b: tmux:work.main:"), "{}{}", o.stdout, o.stderr);
+	let into = format!("b: tmux:{}:", p.session);
+	assert!(o.stdout.starts_with(&into), "{}{}", o.stdout, o.stderr);
 	assert!(o.stdout.contains("(resumed)"), "{}", o.stdout);
 
 	until("the agent to start on b", || b.path("claude-args").is_file());
@@ -296,7 +307,13 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 		lines[5].starts_with("[shared-compute] This session moved here from a ("),
 		"{args}"
 	);
-	let windows = tb.run(&["list-windows", "-t", AT, "-F", "#{window_name}"]);
+	let windows = tb.run(&[
+		"list-windows",
+		"-t",
+		&format!("={}:", p.session),
+		"-F",
+		"#{window_name}",
+	]);
 	assert!(windows.lines().any(|w| w.starts_with("claude-0e3f4c2a")), "{windows}");
 
 	// The transcript where Claude Code reads it on b, the record and the patch beside each other.
@@ -304,7 +321,8 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	assert_eq!(std::fs::read(placed).unwrap(), b"{\"n\":1}\n{\"n\":2}\n");
 	let done = std::fs::read_dir(&staged).unwrap().flatten().next().unwrap().path();
 	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
-	assert!(record.contains("> tmux session there: work.main"), "{record}");
+	let there = format!("> tmux session there: {}\n", p.session);
+	assert!(record.contains(&there), "{record}");
 	assert!(record.contains("> permission mode here: auto\n"), "{record}");
 	assert!(record.contains("work.patch"), "{record}");
 	assert!(
@@ -317,7 +335,8 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	});
 	let told = std::fs::read_to_string(b.path("told")).unwrap();
 	assert!(told.contains("SC_TOPIC=session-moved"), "{told}");
-	assert!(told.contains("SC_ACTION=tmux:work.main:"), "{told}");
+	let action = format!("SC_ACTION=tmux:{}:", p.session);
+	assert!(told.contains(&action), "{told}");
 
 	// Once per session and run.
 	let o = a.sc(&["handoff", "now"]);
