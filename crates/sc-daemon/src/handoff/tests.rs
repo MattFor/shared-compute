@@ -441,7 +441,7 @@ fn the_patch_applies_whatever_the_diff_settings_of_the_repository() {
 fn a_resume_id_never_reaches_the_agent_as_an_option() {
 	// The id comes from the source's record; hex digits and `-` pass the check in `open`.
 	for id in ["-d", "-c", "--add-dir"] {
-		if let Some(argv) = sc_agents::interactive_argv("claude", Some(id), "p") {
+		if let Some(argv) = sc_agents::interactive_argv("claude", Some(id), "p", "default") {
 			assert!(!argv.iter().any(|a| a == id), "{argv:?}");
 		}
 	}

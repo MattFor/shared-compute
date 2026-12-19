@@ -1040,7 +1040,8 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	if let Err(e) = std::fs::write(&rec, record(from, st, &cwd, own, resumed, patch)) {
 		return fail(format!("the record could not be written: {e}"));
 	}
-	let Some(argv) = sc_agents::interactive_argv(&st.agent, resumed.then_some(st.id.as_str()), &prompt(from, &rec))
+	let resume = resumed.then_some(st.id.as_str());
+	let Some(argv) = sc_agents::interactive_argv(&st.agent, resume, &prompt(from, &rec), &cfg.claude_permission_mode)
 	else {
 		return fail(format!(
 			"{} is not an agent this node can open",

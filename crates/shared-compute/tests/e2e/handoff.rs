@@ -105,6 +105,7 @@ impl Pair {
 			c.handoff.enabled = true;
 			c.handoff.tell = vec!["tmux".into(), "command".into()];
 			c.handoff.command = "env | grep '^SC_' > \"$HOME/told\"".into();
+			c.handoff.claude_permission_mode = "plan".into();
 			c.save(&p).unwrap();
 			keys.push(
 				n.ok(&["join-line"])
@@ -252,9 +253,10 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	let args = std::fs::read_to_string(b.path("claude-args")).unwrap();
 	let lines: Vec<&str> = args.lines().collect();
 	assert_eq!(lines[0], b.path("proj").display().to_string(), "{args}");
-	assert_eq!(lines[1..3], ["--resume", ID], "{args}");
+	// The mode b's config gives, never the one the transcript recorded on a.
+	assert_eq!(lines[1..5], ["--permission-mode", "plan", "--resume", ID], "{args}");
 	assert!(
-		lines[3].starts_with("[shared-compute] This session moved here from a ("),
+		lines[5].starts_with("[shared-compute] This session moved here from a ("),
 		"{args}"
 	);
 	let windows = tb.run(&["list-windows", "-t", "master", "-F", "#{window_name}"]);

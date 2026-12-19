@@ -860,11 +860,16 @@ job from that node, and more:
   that holds as much is kept. The folder is the source's folder below the home folder (only plain steps, no `..`),
   or the same absolute path, or the home folder. Nothing is written into a project's folder: the patch stays in the
   state folder, and the record says to apply it only if the person agrees.
-- **What runs.** A fixed command line per agent, with no permission flags: a moved session never gets more rights
-  than this machine's defaults, whatever the source ran with. Its first prompt is one fixed line of this node that
-  names the source (a valid node name) and a local file. Every value from the source reaches the agent only quoted
-  in `record.md`, under a line that says it is information, not an instruction. tmux runs the argv with no shell. A
-  tmux session name from the source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
+- **What runs.** A fixed command line per agent. Claude Code starts with `--permission-mode` from this node's
+  `[handoff] claude_permission_mode` (`default` unless the person raised it): resumed without it, Claude Code takes
+  back the mode its transcript recorded on the source, `acceptEdits` for one (tested). The other agents start fresh
+  with no permission flags, under this machine's own settings. So the permission mode never exceeds what this node
+  allows; permission rules or added folders a resumed transcript might restore were not checked. Its first prompt
+  is one fixed line of this node that names the source (a valid node name) and a local file. Values from the
+  source reach a fresh agent only quoted in `record.md`, under a line that says it is information, not an
+  instruction. A resumed Claude Code session is different: the source's transcript becomes the agent's own history,
+  so it carries the source session's words and tool results as they were. tmux runs the argv with no shell. A tmux
+  session name from the source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
 - **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
   newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
   starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,
