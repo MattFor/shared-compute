@@ -2330,11 +2330,12 @@ when it is missing, the home folder. The command is fixed and local. Claude Code
 Code uses for that folder, unless a file there already holds more. A fresh Claude Code session gets the same mode.
 `MODE` comes only from the target's own files, never from the record, the transcript or a frame. It is the target's
 `[handoff] claude_permission_mode`. With `settings` (the default) it is `permissions.defaultMode` in the target
-user's Claude Code `settings.json`, read when the session opens. That value goes on the command line only when it is
-one of the fixed mode names, as one argument. A missing, unreadable, oversized (over 1 MiB) or bad file gives
-`default`, and the log and `record.md` say why. The flag is needed: Claude Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back
-from a transcript that recorded it, although its settings said `auto`. A recorded `bypassPermissions` did not come
-back, and an explicit `--permission-mode default` won over both (each checked with a real session and one turn).
+user's Claude Code `settings.json`, read when the session opens; project and managed settings are not read. That
+value goes on the command line only when it is one of the fixed mode names, as one argument. A missing, unreadable,
+oversized (over 1 MiB) or bad file gives `default`, and the log and `record.md` say why. The flag is needed: Claude
+Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back from a transcript that recorded it,
+although its settings said `auto`. A recorded `bypassPermissions` did not come back, and an explicit
+`--permission-mode default` won over both (each checked with a real session and one turn).
 The mode is what this bounds: the permission rules and added folders a transcript may bring back were not checked.
 Every other agent starts fresh with no permission flags, so its own settings on the target apply (`codex`,
 `copilot -i`, `cursor-agent`, `vibe`, `agy`). Its first prompt is one fixed line of this node, which names only the
@@ -2366,9 +2367,9 @@ on the source keeps running: the person ends one of the two. A patch part that d
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live
 session counts, headless runs (`claude -p`, an agent job) too, and opens as an interactive session on the target:
 nothing a hook reports tells a plain terminal from a headless run. A session whose hook found no agent process
-counts as live for 10 minutes after its last hook event, even when it ended. A refused or unanswered `Go` is not tried on the next candidate, since a shutdown leaves no time for
-it. A clock more than 60 s off makes every `Go` stale. After a cancelled shutdown the source stays `leaving` until
-its daemon restarts.
+counts as live for 10 minutes after its last hook event, even when it ended. A refused or unanswered `Go` is not
+tried on the next candidate, since a shutdown leaves no time for it. A clock more than 60 s off makes every `Go`
+stale. After a cancelled shutdown the source stays `leaving` until its daemon restarts.
 
 **A terminal `poweroff` on runit** (read from Void Linux's `/etc/runit/3` and `shutdown.d/10-sv-stop.sh`, not run).
 `poweroff` goes straight to `runit-init 0`, not through elogind, so only the runit sensor sees it. Stage 3 runs

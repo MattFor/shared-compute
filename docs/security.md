@@ -864,17 +864,17 @@ job from that node, and more:
   files only: `[handoff] claude_permission_mode`, or with `settings` (the default) the `permissions.defaultMode` in
   this machine's Claude Code settings. The record, the transcript and the frames never set it. A value from the
   settings file is used only when it is one of the fixed mode names, as one argument. Else the mode is `default`,
-  and the log and `record.md` say why. So a moved session gets the mode a new session on this machine gets. An
-  owner who wants each tool call approved by hand in moved sessions sets `claude_permission_mode = "default"`.
-  Resumed without the flag, Claude Code takes back the mode its transcript recorded on the source, `acceptEdits`
-  for one (tested). The other agents start fresh with no permission flags, under this machine's own settings. So
-  the permission mode never exceeds what this node allows; permission rules or added folders a resumed transcript
-  might restore were not checked. Its first prompt is one fixed line of this node that names the source (a valid
-  node name) and a local file. Values from the source reach a fresh agent only quoted in `record.md`, under a line
-  that says it is information, not an instruction. A resumed Claude Code session is different: the source's
-  transcript becomes the agent's own history, so it carries the source session's words and tool results as they
-  were. tmux runs the argv with no shell. A tmux
-  session name from the source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
+  and the log and `record.md` say why. So a moved session gets the mode this machine's user settings name; project
+  and managed settings are not read. An owner who wants each tool call approved by hand in moved sessions sets
+  `claude_permission_mode = "default"`. Resumed without the flag, Claude Code takes back the mode its transcript
+  recorded on the source, `acceptEdits` for one (tested). The other agents start fresh with no permission flags,
+  under this machine's own settings. So the permission mode never exceeds what this node allows; permission rules
+  or added folders a resumed transcript might restore were not checked. Its first prompt is one fixed line of this
+  node that names the source (a valid node name) and a local file. Values from the source reach a fresh agent only
+  quoted in `record.md`, under a line that says it is information, not an instruction. A resumed Claude Code
+  session is different: the source's transcript becomes the agent's own history, so it carries the source
+  session's words and tool results as they were. tmux runs the argv with no shell. A tmux session name from the
+  source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
 - **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
   newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
   starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,

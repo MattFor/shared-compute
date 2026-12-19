@@ -290,7 +290,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	let args = std::fs::read_to_string(b.path("claude-args")).unwrap();
 	let lines: Vec<&str> = args.lines().collect();
 	assert_eq!(lines[0], b.path("proj").display().to_string(), "{args}");
-	// The default mode in b's own Claude Code settings, never a's or one the transcript recorded on a.
+	// The default mode in b's own Claude Code settings, never a's.
 	assert_eq!(lines[1..5], ["--permission-mode", "auto", "--resume", ID], "{args}");
 	assert!(
 		lines[5].starts_with("[shared-compute] This session moved here from a ("),
@@ -444,6 +444,12 @@ fn a_move_carries_the_transcript_lines_written_since_the_last_round() {
 	let mut f = std::fs::OpenOptions::new().append(true).open(&p.transcript).unwrap();
 	f.write_all(b"{\"n\":3}\n").unwrap();
 	drop(f);
+	// b's settings name no mode Claude Code knows: the session opens in default and the record says why.
+	std::fs::write(
+		p.b.path(".claude/settings.json"),
+		r#"{"permissions":{"defaultMode":"--dangerously-skip-permissions"}}"#,
+	)
+	.unwrap();
 	let o = p.a.ok(&["handoff", "now"]);
 	assert!(o.stdout.contains("(resumed)"), "{}{}", o.stdout, o.stderr);
 	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj").display().to_string(), ID);
@@ -453,6 +459,13 @@ fn a_move_carries_the_transcript_lines_written_since_the_last_round() {
 		std::fs::read_to_string(&p.transcript).unwrap(),
 		"the session resumed on b without its last turn"
 	);
+	until("the agent to start on b", || p.b.path("claude-args").is_file());
+	let args = std::fs::read_to_string(p.b.path("claude-args")).unwrap();
+	assert!(args.contains("\n--permission-mode\ndefault\n--resume\n"), "{args}");
+	assert!(!args.contains("dangerously"), "{args}");
+	let done = std::fs::read_dir(p.staged()).unwrap().flatten().next().unwrap().path();
+	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
+	assert!(record.contains("> permission mode here: default, since"), "{record}");
 }
 
 #[test]

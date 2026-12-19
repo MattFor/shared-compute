@@ -223,11 +223,12 @@ What each value of `tell` does, on the node the session moves to:
 - `session`: a message to the session address `session`, wrapped as every message is.
 - `command`: `command`, run in `sh -c` (PowerShell on Windows) with the notice in the environment.
 
-With `settings`, a moved Claude Code session opens in the mode a new session on this machine gets. When it opens the
+With `settings`, a moved Claude Code session opens in the mode this machine's user settings name. When it opens the
 session, the daemon reads `permissions.defaultMode` from `~/.claude/settings.json`, or from the folder in
-`CLAUDE_CONFIG_DIR` when the daemon's own environment sets it. It takes the value only when it is one of the modes
-above. When the file is missing, unreadable, over 1 MiB or not JSON, or names no such mode, the session opens in
-`default`. The daemon's log and the session's `record.md` then say why. Nothing the source sends sets the mode.
+`CLAUDE_CONFIG_DIR` when the daemon's own environment sets it. Project and managed settings are not read. It takes
+the value only when it is one of the modes above. When the file is missing, unreadable, over 1 MiB or not JSON, or
+names no such mode, the session opens in `default`. The daemon's log and the session's `record.md` then say why.
+Nothing the source sends sets the mode.
 
 The daemon gives the mode to Claude Code on the command line. Without it, a resumed session would take the mode its
 transcript recorded on the source (tested with Claude Code 2.1.353). To approve each tool call by hand in moved
