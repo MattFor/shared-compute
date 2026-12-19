@@ -525,19 +525,43 @@ impl Node {
 		}
 	}
 
-	/// Look for a desktop session every minute until one appears (the daemon may start before the desktop).
+	/// Look for a desktop session every minute while the stored one has no live session bus: the daemon may start
+	/// before the desktop, catch a login process that has no bus yet, or outlive the login.
 	pub async fn desktop_loop(self: Arc<Self>) {
 		loop {
 			tokio::time::sleep(DESKTOP_RETRY).await;
+			if sc_caps::desktop_env_live(&lock(&self.desktop)) {
+				continue;
+			}
 			let env = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
 				.await
 				.unwrap_or_default();
-			if !env.is_empty() {
-				*lock(&self.desktop) = env;
-				self.reprobe.notify_one();
-				return;
-			}
+			self.store_desktop(env);
 		}
+	}
+
+	/// The desktop variables for a command started now (a notice): looked up again first when the stored ones
+	/// lost their session bus, so the first notice after a new login shows too.
+	pub(crate) fn desktop_now(&self) -> BTreeMap<String, String> {
+		let cur = lock(&self.desktop).clone();
+		if cur.is_empty() || sc_caps::desktop_env_live(&cur) {
+			return cur;
+		}
+		let env = sc_caps::find_desktop_env();
+		if self.store_desktop(env.clone()) { env } else { cur }
+	}
+
+	/// Keep newly found desktop variables and re-probe with them; false when there were none or nothing changed.
+	fn store_desktop(&self, env: BTreeMap<String, String>) -> bool {
+		{
+			let mut cur = lock(&self.desktop);
+			if env.is_empty() || *cur == env {
+				return false;
+			}
+			*cur = env;
+		}
+		self.reprobe.notify_one();
+		true
 	}
 
 	/// Idle runners every minute, expired received files every hour.

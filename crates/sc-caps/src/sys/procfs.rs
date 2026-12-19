@@ -86,8 +86,9 @@ pub(crate) async fn login_path() -> Option<String> {
 }
 
 /// The desktop session's `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY` and
-/// `XDG_RUNTIME_DIR`, from the oldest process of this user that has `DISPLAY` or `WAYLAND_DISPLAY`; empty when
-/// there is none.
+/// `XDG_RUNTIME_DIR`, from a process of this user that has `DISPLAY` or `WAYLAND_DISPLAY`: the lowest-numbered one
+/// on the live session bus most of them share, else the lowest-numbered one; empty when there is none. Displays of
+/// a test X server (Xvfb, Xephyr, Xvnc) are skipped.
 pub(crate) fn desktop_env() -> BTreeMap<String, String> {
 	use std::os::unix::fs::MetadataExt;
 	let uid = rustix::process::getuid().as_raw();
@@ -98,8 +99,30 @@ pub(crate) fn desktop_env() -> BTreeMap<String, String> {
 		.filter_map(|e| e.file_name().to_str()?.parse().ok())
 		.collect();
 	pids.sort_unstable();
-	pids.into_iter()
+	let test_displays = test_x_displays(&pids);
+	let envs = pids
+		.into_iter()
 		.filter(|p| std::fs::metadata(format!("/proc/{p}")).is_ok_and(|m| m.uid() == uid))
-		.find_map(|p| crate::presence::desktop_env_from(&std::fs::read(format!("/proc/{p}/environ")).ok()?))
-		.unwrap_or_default()
+		.filter_map(|p| crate::presence::desktop_env_from(&std::fs::read(format!("/proc/{p}/environ")).ok()?))
+		.filter(|e| {
+			e.get("DISPLAY")
+				.and_then(|d| crate::presence::display_number(d))
+				.is_none_or(|n| !test_displays.iter().any(|t| t == n))
+		});
+	crate::presence::pick_desktop(envs).unwrap_or_default()
+}
+
+/// Display numbers served by Xvfb, Xephyr or Xvnc: test sessions (GUI tests, other agents), never the desktop.
+fn test_x_displays(pids: &[u32]) -> Vec<String> {
+	pids.iter()
+		.filter_map(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
+		.filter_map(|c| {
+			let mut args = c.split(|b| *b == 0).filter_map(|a| std::str::from_utf8(a).ok());
+			let prog = args.next()?.rsplit('/').next()?;
+			if !matches!(prog, "Xvfb" | "Xephyr" | "Xvnc") {
+				return None;
+			}
+			args.find_map(|a| crate::presence::display_number(a).map(str::to_string))
+		})
+		.collect()
 }

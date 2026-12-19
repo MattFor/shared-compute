@@ -264,6 +264,62 @@ fn desktop_env_parsing() {
 }
 
 #[test]
+fn desktop_pick_prefers_a_live_bus() {
+	let d = tempfile::tempdir().unwrap();
+	let _session = std::os::unix::net::UnixListener::bind(d.path().join("bus")).unwrap();
+	let _test = std::os::unix::net::UnixListener::bind(d.path().join("test")).unwrap();
+	drop(std::os::unix::net::UnixListener::bind(d.path().join("stale")).unwrap());
+	let addr = |n: &str| format!("unix:path={},guid=ab", d.path().join(n).display());
+	let (live, test, stale, gone) = (addr("bus"), addr("test"), addr("stale"), addr("old"));
+	assert!(presence::bus_live(&live));
+	assert!(!presence::bus_live(&gone));
+	assert!(d.path().join("stale").exists());
+	assert!(!presence::bus_live(&stale), "a socket file nobody listens on");
+	assert!(presence::bus_live(&format!("{gone};{live}")), "any address of a list");
+	assert!(presence::bus_live("unix:abstract=/tmp/x"), "no path to check");
+	assert!(!presence::bus_live(""));
+
+	let env = |bus: Option<&str>| {
+		let mut m = BTreeMap::from([("DISPLAY".to_string(), ":0".to_string())]);
+		if let Some(b) = bus {
+			m.insert("DBUS_SESSION_BUS_ADDRESS".into(), b.into());
+		}
+		m
+	};
+	// A login process without a bus and a container with its own come first by pid.
+	let picked = presence::pick_desktop([env(None), env(Some(&gone)), env(Some(&live))].into_iter()).unwrap();
+	assert_eq!(picked["DBUS_SESSION_BUS_ADDRESS"], live);
+	assert!(desktop_env_live(&picked));
+	let first = presence::pick_desktop([env(None), env(Some(&gone))].into_iter()).unwrap();
+	assert!(
+		!first.contains_key("DBUS_SESSION_BUS_ADDRESS"),
+		"no live bus: the first one"
+	);
+	assert!(!desktop_env_live(&first));
+	assert!(presence::pick_desktop(std::iter::empty()).is_none());
+	// A test session's own bus comes first by pid; the bus most processes share wins.
+	let envs = [
+		env(Some(&test)),
+		env(Some(&stale)),
+		env(Some(&stale)),
+		env(Some(&stale)),
+		env(Some(&live)),
+		env(Some(&live)),
+	];
+	let picked = presence::pick_desktop(envs.into_iter()).unwrap();
+	assert_eq!(picked["DBUS_SESSION_BUS_ADDRESS"], live);
+}
+
+#[test]
+fn display_numbers() {
+	assert_eq!(presence::display_number(":0"), Some("0"));
+	assert_eq!(presence::display_number(":12.0"), Some("12"));
+	assert_eq!(presence::display_number("host:0"), None);
+	assert_eq!(presence::display_number(":"), None);
+	assert_eq!(presence::display_number("-screen"), None);
+}
+
+#[test]
 fn presence_parsing() {
 	let clients = vec!["".to_string(), "  ".to_string(), "Remote-Viewer".to_string()];
 	assert!(presence::is_remote_viewer(Some("remote-viewer"), &clients));

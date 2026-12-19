@@ -30,6 +30,12 @@ pub fn find_desktop_env() -> BTreeMap<String, String> {
 	sys::desktop_env()
 }
 
+/// Desktop variables from [`find_desktop_env`] still reach their session bus. A new login starts a new bus, and a
+/// command given the old address cannot show anything.
+pub fn desktop_env_live(env: &BTreeMap<String, String>) -> bool {
+	presence::has_live_bus(env)
+}
+
 /// How long one probe may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 

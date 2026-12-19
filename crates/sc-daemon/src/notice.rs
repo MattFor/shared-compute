@@ -205,7 +205,7 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 	let n = b.notice;
 	// Values travel only in the environment, never in the command text; NUL cannot be in either.
 	let clean = |s: &str| s.replace('\0', "");
-	let mut env: Vec<(String, String)> = lock(&node.desktop).clone().into_iter().collect();
+	let mut env: Vec<(String, String)> = node.desktop_now().into_iter().collect();
 	env.push(("PATH".into(), node.path_env.clone()));
 	for (k, v) in [
 		("SC_TOPIC", n.topic.as_str()),

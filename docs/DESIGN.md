@@ -1247,7 +1247,12 @@ idle time and priority are ignored otherwise, and a named route must be one of t
 - `all`: every node with `can_notify`. A node name: that node.
 
 The receiving node runs `notify.command` with the notice in `SC_*` environment variables (never pasted into the
-command text). With `notify.on_agent_finish`, an agent's stop hook (`hook AGENT Stop`) makes an `agent-finished`
+command text). On Linux the command also gets the desktop session's `DISPLAY`, `WAYLAND_DISPLAY`,
+`DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY` and `XDG_RUNTIME_DIR`. The daemon copies them from a process of its user
+that has a display. It takes the session bus that most such processes share and that takes a connection, so a test
+session's own bus or a dead one never wins. With no such bus it takes the lowest-numbered process. Displays of Xvfb,
+Xephyr and Xvnc are skipped. While the stored bus takes no connection, the daemon looks again every minute and
+before each notice. A daemon that starts before the desktop, or outlives a login, still shows notices. With `notify.on_agent_finish`, an agent's stop hook (`hook AGENT Stop`) makes an `agent-finished`
 notice from the session's folder and name. Notices come only from nodes allowed `message`, at most
 `limits.notices_per_minute` per node, with at most `limits.notify_commands` commands running; `fallback: true` is
 honoured only from a config peer whose `send` has `notify`.

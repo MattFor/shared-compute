@@ -327,7 +327,6 @@ async fn serve(
 	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
-	let no_desktop = desktop.is_empty();
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
@@ -409,9 +408,7 @@ async fn serve(
 	tasks.spawn(node.clone().housekeeping());
 	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
-	if no_desktop {
-		tasks.spawn(node.clone().desktop_loop());
-	}
+	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({
 		let node = node.clone();
 		async move {
