@@ -2250,15 +2250,20 @@ After a battery or `handoff now` move the source keeps running, and so does the 
 source is stopped. A second move of the same session waits for the source's next daemon run.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
-hooks or discovery. It sends a
-`State` (agent, id, name, folder, tmux session name, git head and branch, a sequence number and the daemon's start
-time) to every candidate target, when it changed. To the best candidate only it also sends:
+hooks or discovery. It reads git and the tmux session name of a session after a hook event since the last read, or
+at any round for a session no hook reports, but at most once a minute per session. It sends a `State` (agent, id,
+name, folder, tmux session name, git head and branch, a sequence number and the daemon's start time) to every
+candidate target, when it changed. To the best candidate only it also sends:
 
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. Only bytes up to the last whole line go, appended since the last part, at most
-  8 MiB per round and 64 MiB in all.
-- the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed. Nothing is
+  8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
+  source goes on from what the target holds, not from the start.
+- the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed (so at most
+  once a minute). A target that holds the previous patch gets only the bytes after those both share, as a part at
+  that offset; an empty part cuts a shorter patch. When a patch part does not fit, the target's `Have` says so
+  (`patch_lost`) and the whole patch goes again in the next round. Nothing is
   written into the repository. The sizes of the untracked and changed files are summed first; over 16 MiB nothing is
   read and the record says so. Then `git add -A` and `git diff --cached --binary HEAD` run on a copy of the index
   (with its time kept, so git still checks a file changed in the same second by its content) in the scratch folder
@@ -2271,16 +2276,19 @@ time) to every candidate target, when it changed. To the best candidate only it 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.
 A part that does not fit on what the target holds is answered the same way, and the source sends again from there.
+The source takes a `Have` only from a node it sent that session's `State` to.
 Staged records have a life of their own on the target, so a lost frame or a daemon that was down leaves nothing
 behind for long:
 
 - Each round the source sends `Keep { boot_ms, keys }`, the keys of its live sessions, to every candidate whose list
   changed, to one that came back, and to each every 10 minutes. The target deletes every other session it holds from
   that source, and marks the named ones as current. A source with no live session sends an empty list.
-- A `State` or `Keep` from a newer run of the source deletes the sessions of its earlier runs, which no `Go` can open.
-  One from an older run is ignored.
-- The limit of 64 sessions per source counts only sessions of the newest run that the latest list did not remove.
-  A session over it is refused with a warning in the log and a line in `status` and `doctor` for an hour.
+- A `State` or `Keep` from an earlier run of the source than one seen already is ignored. Sessions staged by earlier
+  runs stay until the newest run's `Keep`: a restarted source goes on from the transcript the target holds, since
+  its new `State` for the same session takes over the folder. No `Go` opens a session before that.
+- The limit of 64 sessions per source counts only sessions of the newest run. When 64 folders are held, those of
+  earlier runs are deleted to make room. A session over the limit is refused with a warning in the log and a line
+  in `status` and `doctor` for an hour.
 - Every 30 s, also with `[handoff]` off, the target deletes the staged sessions of each source that is no longer in
   its own `handoff_from` (all of them when it is off), and those no `Keep` named for 7 days.
 

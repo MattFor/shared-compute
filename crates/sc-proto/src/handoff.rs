@@ -85,6 +85,9 @@ pub enum HandoffMsg {
 		transcript: u64,
 		/// Whether its folder exists on the target.
 		folder: bool,
+		/// A part of the patch did not fit: send the whole patch again.
+		#[serde(default)]
+		patch_lost: bool,
 	},
 	/// The sessions the source stages now, sent when the list changes, to a target that came back, and every 10
 	/// minutes (source to target). The target deletes every other session it holds from that source.

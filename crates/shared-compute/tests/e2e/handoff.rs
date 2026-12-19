@@ -234,6 +234,15 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 
 	// A stop signal while the machine runs on (a restart, `daemon --stop`) moves nothing, and leaves no watcher.
 	let boot = state().unwrap();
+	let held = std::fs::read_dir(&staged)
+		.unwrap()
+		.flatten()
+		.next()
+		.unwrap()
+		.path()
+		.join("transcript.jsonl");
+	let written = || std::fs::metadata(&held).unwrap().modified().unwrap();
+	let before = written();
 	let linux = cfg!(target_os = "linux");
 	assert!(!linux || watchers(&a.home).len() == 2, "a's shutdown watcher runs");
 	for p in procs(&a.home) {
@@ -248,6 +257,9 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	a.start();
 	prompt();
 	until("a to stage the session again", || state().is_some_and(|s| s > boot));
+	// A restart sends no transcript again: b said what it holds, and that is all of it.
+	std::thread::sleep(Duration::from_secs(12));
+	assert_eq!(written(), before, "the transcript went again after a restart");
 
 	// The tmux session exists on b already: the session opens as a new window of it.
 	// Started as b's daemon would start it: the server's environment is what the agent gets, never the test's.

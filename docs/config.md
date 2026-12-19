@@ -241,6 +241,13 @@ The target needs tmux and the agent's command on `PATH`, and must list this node
 without `group`, with `jobs` in `allow` and no `sandbox`, and `[handoff] enabled`. This node must send it jobs
 (`send` has `jobs`). No hook and no MCP tool can change this section.
 
+What it costs while on, per live session (computed from the design, not measured): an idle session sends nothing. A
+working session sends its new transcript lines to the best peer each round (every 10 to 30 s), a record of about
+7 KB to each candidate when the record changes, and its uncommitted work at most once a minute, only the bytes after
+the first change (up to 16 MiB). git reads the session's folder at most once a minute. After a restart nothing is
+sent again that the peer holds, except the patch, which goes once whole. Every 10 minutes each candidate also gets
+the list of live sessions, about 7 KB.
+
 ## `[hints]`
 
 Lines a hook adds for its agent, built from this node's own numbers. [agents.md](agents.md#pressure-hint) has the

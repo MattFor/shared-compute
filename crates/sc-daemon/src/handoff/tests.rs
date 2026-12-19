@@ -118,7 +118,12 @@ fn a_part_is_written_only_where_it_fits_and_only_for_a_known_session() {
 	take_part(dir, StagedFile::Patch, 0, b"long patch").unwrap();
 	take_part(dir, StagedFile::Patch, 0, b"short").unwrap();
 	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"short");
-	assert_eq!(take_part(dir, StagedFile::Patch, 0, &vec![0; PATCH_MAX + 1]), Err(5));
+	// A changed patch goes on after the bytes both share; an empty part cuts it.
+	take_part(dir, StagedFile::Patch, 3, b"ve").unwrap();
+	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"shove");
+	take_part(dir, StagedFile::Patch, 2, b"").unwrap();
+	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"sh");
+	assert_eq!(take_part(dir, StagedFile::Patch, 0, &vec![0; PATCH_MAX + 1]), Err(2));
 }
 
 #[test]

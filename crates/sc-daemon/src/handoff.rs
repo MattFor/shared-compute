@@ -23,6 +23,8 @@ const STAGE_EVERY: Duration = Duration::from_secs(30);
 const STAGE_GAP: Duration = Duration::from_secs(10);
 /// Bytes of one part.
 const PART: usize = 512 << 10;
+/// Git and tmux are read at most this often per session.
+const READ_EVERY_MS: u64 = 60_000;
 /// Transcript bytes a move sends with its `Go`, for all sessions together: what the latest round did not carry.
 const GO_TAIL: u64 = 1 << 20;
 /// Staging adds a part only while the link holds at most this much: a `Go` waits behind no more than that and a part.
@@ -86,8 +88,11 @@ struct Src {
 	patch: Vec<u8>,
 	patch_hash: String,
 	patch_at: Option<String>,
-	/// The hook report time the patch and git fields were read at.
+	/// A node holding the patch before the latest change, and how many bytes of the two are the same.
+	patch_delta: Option<(String, u64)>,
+	/// The hook report time the patch and git fields were read at, and when.
 	read_at_ms: u64,
+	read_ms: u64,
 }
 
 impl Handoff {
@@ -203,11 +208,13 @@ async fn stage(node: &Arc<Node>) {
 		let (pane, at_ms) = lock(&node.wake)
 			.seen(&(s.agent.clone(), s.id.clone()))
 			.unwrap_or((None, 0));
+		let now = now_ms();
 		let fresh = lock(&node.handoff)
 			.staged
 			.get(&key)
-			.is_none_or(|x| x.read_at_ms != at_ms || at_ms == 0);
-		// Git and tmux are blocking calls: only after a hook event since the last read.
+			.is_none_or(|x| (x.read_at_ms != at_ms || at_ms == 0) && now.saturating_sub(x.read_ms) >= READ_EVERY_MS);
+		// Git and tmux are blocking calls: after a hook event since the last read (any time for a session no hook
+		// reports), at most once a minute.
 		let read = if fresh {
 			let (cwd, path, scratch) = (s.cwd.clone(), node.path_env.clone(), scratch.clone());
 			tokio::task::spawn_blocking(move || {
@@ -222,10 +229,11 @@ async fn stage(node: &Arc<Node>) {
 		let (state, send_to, patch, sent) = {
 			let mut h = lock(&node.handoff);
 			let boot_ms = h.boot_ms;
+			// Nothing of the transcript before the target said what it holds: after a restart it holds most of it.
 			let have = ranked
 				.first()
 				.and_then(|b| h.have.get(&(b.clone(), key.clone())))
-				.map_or(0, |x| x.0);
+				.map(|x| x.0);
 			let src = h.staged.entry(key.clone()).or_default();
 			let mut st = Staged {
 				key: key.clone(),
@@ -243,10 +251,13 @@ async fn stage(node: &Arc<Node>) {
 			if let Some((tmux, git)) = read {
 				st.tmux = tmux.filter(|t| is_tmux_session(t));
 				(st.head, st.branch, st.patch_note) = (git.head, git.branch, git.note);
-				src.read_at_ms = at_ms;
+				(src.read_at_ms, src.read_ms) = (at_ms, now);
 				let hash = hex::encode(sc_proto::pq::sha3_256(&git.patch));
 				if hash != src.patch_hash {
-					(src.patch, src.patch_hash, src.patch_at) = (git.patch, hash, None);
+					// The node that holds the old patch gets only what changed after the bytes both share.
+					let same = src.patch.iter().zip(&git.patch).take_while(|(a, b)| a == b).count() as u64;
+					src.patch_delta = src.patch_at.take().map(|n| (n, same));
+					(src.patch, src.patch_hash) = (git.patch, hash);
 				}
 			}
 			st.patch_len = src.patch.len() as u64;
@@ -262,8 +273,12 @@ async fn stage(node: &Arc<Node>) {
 				.first()
 				.filter(|b| src.patch_at.as_ref() != Some(*b) && !src.patch.is_empty())
 				.map(|b| {
+					let from = match src.patch_delta.take() {
+						Some((n, same)) if n == **b => same,
+						_ => 0,
+					};
 					src.patch_at = Some(b.clone());
-					src.patch.clone()
+					(from, src.patch[from as usize..].to_vec())
 				});
 			(src.state.clone(), send_to, patch, have)
 		};
@@ -271,11 +286,10 @@ async fn stage(node: &Arc<Node>) {
 			send(node, n, kind::HANDOFF, &HandoffMsg::State(Box::new(state.clone()))).await;
 		}
 		let Some(best) = ranked.first() else { continue };
-		if let Some(p) = patch {
-			send_parts(node, best, &key, StagedFile::Patch, 0, &p).await;
+		if let Some((from, p)) = patch {
+			send_parts(node, best, &key, StagedFile::Patch, from, &p).await;
 		}
-		// Before the target's first answer, from the start: it cuts what it holds there and writes it again.
-		if let (Some(home), "claude") = (home.as_ref(), s.agent.as_str()) {
+		if let (Some(home), "claude", Some(sent)) = (home.as_ref(), s.agent.as_str(), sent) {
 			let path = sc_agents::claude_transcript(home, &s.cwd, &s.id);
 			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES) {
 				send_parts(node, best, &key, StagedFile::Transcript, at, &tail).await;
@@ -334,11 +348,17 @@ fn transcript_tail(path: &Path, from: u64, max: u64) -> Option<(u64, Vec<u8>)> {
 	Some((from, buf))
 }
 
-/// Send `data` as parts of `file` from `offset`. A part goes only while the link towards `to` holds at most
-/// [`STAGE_QUEUED`] bytes, so staging never has more than that plus one part queued ahead of a `Go`.
+/// Send `data` as parts of `file` from `offset`; no data is one empty part, which cuts the file there. A part goes
+/// only while the link towards `to` holds at most [`STAGE_QUEUED`] bytes, so staging never has more than that plus
+/// one part queued ahead of a `Go`.
 async fn send_parts(node: &Node, to: &str, key: &str, file: StagedFile, offset: u64, data: &[u8]) {
 	let mut at = offset;
-	for chunk in data.chunks(PART) {
+	let parts: Vec<&[u8]> = if data.is_empty() {
+		vec![data]
+	} else {
+		data.chunks(PART).collect()
+	};
+	for chunk in parts {
 		let end = tokio::time::Instant::now() + STAGE_QUEUED_WAIT;
 		while node.mesh.queued(to) > STAGE_QUEUED {
 			if tokio::time::Instant::now() > end || lock(&node.handoff).leaving {
@@ -358,7 +378,9 @@ async fn send_parts(node: &Node, to: &str, key: &str, file: StagedFile, offset: 
 		let len = chunk.len() as u64;
 		if file == StagedFile::Transcript {
 			let mut h = lock(&node.handoff);
-			h.have.entry((to.into(), key.into())).or_insert((0, true)).0 = at + len;
+			if let Some(have) = h.have.get_mut(&(to.into(), key.into())) {
+				have.0 = at + len;
+			}
 			h.sent_parts.push_back((to.into(), key.into(), at, len));
 			if h.sent_parts.len() > sc_mesh::QUEUE_FRAMES {
 				h.sent_parts.pop_front();
@@ -596,29 +618,12 @@ fn age_ms(path: &Path, now: u64) -> u64 {
 		.map_or(u64::MAX, |d| now.saturating_sub(d.as_millis() as u64))
 }
 
-/// Target side: `from` stages with `boot_ms` now. A record from an older run is refused (`false`); a newer run
-/// deletes every staged session of the runs before, which no `Go` can open any more.
+/// Target side: `from` stages with `boot_ms` now; `false` for a frame from an earlier run than one seen already.
 fn newest_run(node: &Node, from: &str, boot_ms: u64) -> bool {
-	let newer = {
-		let mut h = lock(&node.handoff);
-		let b = h.boots.entry(from.into()).or_default();
-		if boot_ms < *b {
-			return false;
-		}
-		let newer = boot_ms > *b;
-		*b = boot_ms;
-		newer
-	};
-	if newer {
-		let dir = root(node).join(from);
-		for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-			let name = e.file_name().to_string_lossy().into_owned();
-			if is_key(&name) && read_state(&e.path()).is_none_or(|st| st.boot_ms < boot_ms) {
-				let _ = std::fs::remove_dir_all(e.path());
-			}
-		}
-	}
-	true
+	let mut h = lock(&node.handoff);
+	let b = h.boots.entry(from.into()).or_default();
+	*b = (*b).max(boot_ms);
+	boot_ms == *b
 }
 
 /// Target side: keep only the staged sessions of `dir` that `keys` names, and mark those as named now.
@@ -817,14 +822,23 @@ pub(crate) async fn deliver(
 	};
 	match m {
 		// Answers to what this node sent.
+		// Only from a node this one sent the session's record to.
 		HandoffMsg::Have {
 			key,
 			transcript,
 			folder,
+			patch_lost,
 		} => {
 			let mut h = lock(&node.handoff);
-			if h.staged.contains_key(&key) {
-				h.have.insert((from.into(), key), (transcript, folder));
+			let Some(src) = h.staged.get_mut(&key).filter(|s| s.sent.contains(from)) else {
+				return;
+			};
+			if patch_lost && src.patch_at.as_deref() == Some(from) {
+				(src.patch_at, src.patch_delta) = (None, None);
+			}
+			// The first answer of a target: its transcript goes on from there in the next round.
+			if h.have.insert((from.into(), key), (transcript, folder)).is_none() {
+				h.poke.notify_one();
 			}
 		}
 		HandoffMsg::Done { opened } => {
@@ -856,7 +870,11 @@ pub(crate) async fn deliver(
 			if let Err(held) = take_part(&dir, file, offset, &data) {
 				debug!(from = %from, ?file, offset, held, "a staged part did not fit");
 				let st = read_state(&dir);
-				send(node, from, kind::HANDOFF, &have_of(&dir, key, st.as_ref())).await;
+				let mut have = have_of(&dir, key, st.as_ref());
+				if let (HandoffMsg::Have { patch_lost, .. }, StagedFile::Patch) = (&mut have, file) {
+					*patch_lost = true;
+				}
+				send(node, from, kind::HANDOFF, &have).await;
 			}
 		}
 		HandoffMsg::Keep { boot_ms, keys } => {
@@ -885,12 +903,23 @@ fn take_state(node: &Node, from: &str, st: Staged) -> Option<HandoffMsg> {
 		debug!(from = %from, "ignored a handoff record from an earlier run of its node");
 		return None;
 	}
-	// Only sessions of the newest run are left here, and each `Keep` removes those that ended.
+	// Sessions of earlier runs stay, so a restarted source goes on from what is here, until its `Keep` names the
+	// live ones. They do not count against the limit, and they make room when it is reached.
 	let dir = root(node).join(from);
 	let known = dir.join(&key).is_dir();
-	let count = std::fs::read_dir(&dir)
-		.map(|d| d.flatten().filter(|e| is_key(&e.file_name().to_string_lossy())).count())
-		.unwrap_or(0);
+	let held: Vec<(PathBuf, bool)> = std::fs::read_dir(&dir)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter(|e| is_key(&e.file_name().to_string_lossy()))
+		.map(|e| (e.path(), read_state(&e.path()).is_some_and(|s| s.boot_ms == st.boot_ms)))
+		.collect();
+	if !known && held.len() >= MAX_SESSIONS {
+		for (p, _) in held.iter().filter(|(_, current)| !current) {
+			let _ = std::fs::remove_dir_all(p);
+		}
+	}
+	let count = held.iter().filter(|(_, current)| *current).count();
 	if !known && count >= MAX_SESSIONS {
 		let why = format!("{from} has {MAX_SESSIONS} live sessions staged here already; its next one does not move");
 		warn!("refused a staged session: {why}");
@@ -910,6 +939,7 @@ fn have_of(dir: &Path, key: String, st: Option<&Staged>) -> HandoffMsg {
 		key,
 		transcript: std::fs::metadata(dir.join("transcript.jsonl")).map_or(0, |m| m.len()),
 		folder: st.is_some_and(|st| local_cwd(st).1),
+		patch_lost: false,
 	}
 }
 
