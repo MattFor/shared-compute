@@ -356,6 +356,22 @@ fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
 	);
 	keep_only(d.path(), &BTreeSet::new());
 	assert_eq!(std::fs::read(done.join("transcript.jsonl")).unwrap(), b"{\"n\":1}\n");
+
+	// Every session of a `Go` is claimed before the first opens, so a `Keep` between two opens removes none.
+	let keys: Vec<String> = ["y", "z"].iter().map(|id| key_of("claude", id)).collect();
+	for k in &keys {
+		std::fs::create_dir(d.path().join(k)).unwrap();
+		std::fs::write(d.path().join(k).join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+	}
+	let claimed = claim_all(d.path(), &[keys.clone(), vec!["../x".into()]].concat(), 7, now + 2);
+	assert_eq!(claimed.len(), 2, "a key that is no key is dropped");
+	keep_only(d.path(), &BTreeSet::new());
+	for (k, c) in &claimed {
+		assert!(
+			keys.contains(k) && c.as_ref().is_some_and(|(_, done)| done.is_dir()),
+			"{k}"
+		);
+	}
 }
 
 #[test]

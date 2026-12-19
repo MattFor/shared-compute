@@ -1103,9 +1103,13 @@ fn claim_go(node: &Node, from: &str, boot_ms: u64, at_ms: u64, keys: &[String]) 
 		info!(from = %from, "ignored a handoff: stale, from an earlier run of the sender, or this node is leaving");
 		return None;
 	}
-	let dir = root(node).join(from);
+	Some(claim_all(&root(node).join(from), keys, boot_ms, now))
+}
+
+/// Claim every session of `src_dir` that `keys` names, at once.
+fn claim_all(src_dir: &Path, keys: &[String], boot_ms: u64, now: u64) -> Vec<Claimed> {
 	let keys = keys.iter().take(MAX_SESSIONS).filter(|k| is_key(k));
-	Some(keys.map(|k| (k.clone(), claim(&dir, k, boot_ms, now))).collect())
+	keys.map(|k| (k.clone(), claim(src_dir, k, boot_ms, now))).collect()
 }
 
 /// Open the sessions a `Go` claimed.
