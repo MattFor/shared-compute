@@ -463,7 +463,7 @@ fn staged_sessions_go_once_unlisted_unallowed_or_old_and_opened_ones_after_a_wee
 		mk("laptop", &format!("{}.1", "d".repeat(16))),
 	);
 	let gone = mk("server", &"e".repeat(16));
-	let scratch = mk("work.tmp", "objects");
+	let scratch = mk("git.tmp", "objects");
 	keep_only(&d.path().join("laptop"), &BTreeSet::from(["a".repeat(16)]));
 	assert!(live.is_dir() && !ended.exists(), "a Keep removes what it does not name");
 	tidy(d.path(), &["laptop".to_string()], now);
@@ -475,4 +475,27 @@ fn staged_sessions_go_once_unlisted_unallowed_or_old_and_opened_ones_after_a_wee
 	);
 	tidy(d.path(), &["laptop".to_string()], now + KEEP_MS + 60_000);
 	assert!(!live.exists(), "a staged session no Keep named for a week goes");
+}
+
+#[cfg(unix)]
+#[test]
+fn work_too_large_or_behind_a_git_filter_is_not_read() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	let before = objects(&repo);
+	std::fs::write(repo.join("big.bin"), vec![7u8; PATCH_MAX + 1]).unwrap();
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(g.patch.is_empty() && g.note.contains("was not carried"), "{}", g.note);
+	std::fs::remove_file(repo.join("big.bin")).unwrap();
+	let o = Command::new("git")
+		.arg("-C")
+		.arg(&repo)
+		.args(["config", "filter.lfs.clean", "cat"])
+		.output()
+		.unwrap();
+	assert!(o.status.success());
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(g.patch.is_empty() && g.note.contains("git filters"), "{}", g.note);
+	assert_eq!(objects(&repo), before);
+	assert!(!d.path().join("scratch").exists());
 }

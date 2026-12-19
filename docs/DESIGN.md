@@ -2255,10 +2255,15 @@ time) to every candidate target, when it changed. To the best candidate only it 
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. Only bytes up to the last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all.
-- the uncommitted work, as one binary patch against `HEAD` with untracked files (a copy of the index with its time
-  kept, so git still checks a file changed in the same second by its content, `git add -A`,
-  `git diff --cached --binary HEAD`; the real index is not touched), when the session had a hook event since the last
-  round and the patch changed. Over 16 MiB it is left out and the record says so.
+- the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed. Nothing is
+  written into the repository. The sizes of the untracked and changed files are summed first; over 16 MiB nothing is
+  read and the record says so. Then `git add -A` and `git diff --cached --binary HEAD` run on a copy of the index
+  (with its time kept, so git still checks a file changed in the same second by its content) in the scratch folder
+  `STATE/handoff/git.tmp`, with `GIT_OBJECT_DIRECTORY` there and the repository's own objects as alternates. The
+  folder is emptied before each run, so a lock left by a run that died stops nothing. The diff ignores the
+  repository's prefix, colour, external diff and textconv settings. Each git command has 30 s, and the diff is read
+  only up to 16 MiB. A folder whose git config names a clean filter (Git LFS) is not read at all: `git add` would
+  run the filter, which may write into the repository's own store.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.

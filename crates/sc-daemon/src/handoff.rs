@@ -183,7 +183,7 @@ pub(crate) fn poke(node: &Node) {
 async fn stage(node: &Arc<Node>) {
 	let ranked = rank(node, None);
 	let home = sc_config::home_dir().ok();
-	let index = root(node).join("index.tmp");
+	let scratch = root(node).join("git.tmp");
 	let mut keys = BTreeSet::new();
 	for s in node.sessions().into_iter().take(MAX_SESSIONS) {
 		let key = key_of(&s.agent, &s.id);
@@ -200,10 +200,10 @@ async fn stage(node: &Arc<Node>) {
 			.is_none_or(|x| x.read_at_ms != at_ms || at_ms == 0);
 		// Git and tmux are blocking calls: only after a hook event since the last read.
 		let read = if fresh {
-			let (cwd, path, index) = (s.cwd.clone(), node.path_env.clone(), index.clone());
+			let (cwd, path, scratch) = (s.cwd.clone(), node.path_env.clone(), scratch.clone());
 			tokio::task::spawn_blocking(move || {
 				let tmux = pane.and_then(|p| sc_agents::keys::session_of(&p, &path));
-				(tmux, git_state(Path::new(&cwd), &index))
+				(tmux, git_state(Path::new(&cwd), &scratch))
 			})
 			.await
 			.ok()
@@ -366,61 +366,173 @@ struct Git {
 }
 
 /// The folder's commit, branch and uncommitted work as one binary patch against `HEAD`, untracked files included.
-/// The work goes through a copy of the index, so the real one is never touched and only changed files are read.
+/// Nothing is written into the repository: the work is added to a copy of the index in the scratch folder `tmp`,
+/// with new objects there too and the repository's own objects read as alternates. `tmp` is emptied first, so
+/// what a run that died left there (a lock) never stops the next.
 fn git_state(cwd: &Path, tmp: &Path) -> Git {
-	let git = |args: &[&str], index: Option<&Path>| {
+	let (index_copy, objects) = (tmp.join("index"), tmp.join("objects"));
+	let git = |args: &[&str], scratch: Option<&Path>, max: usize| {
 		let mut c = Command::new("git");
-		c.arg("-C")
-			.arg(cwd)
-			.args(args)
-			.stdin(Stdio::null())
-			.stderr(Stdio::null());
-		c.env("GIT_OPTIONAL_LOCKS", "0");
-		if let Some(i) = index {
-			c.env("GIT_INDEX_FILE", i);
+		// No fsmonitor daemon and no prefix or colour settings of the repository's that would change the patch.
+		c.arg("-C").arg(cwd).args([
+			"-c",
+			"core.fsmonitor=false",
+			"-c",
+			"diff.noprefix=false",
+			"-c",
+			"color.ui=never",
+		]);
+		c.args(args).env("GIT_OPTIONAL_LOCKS", "0");
+		if let Some(real) = scratch {
+			c.env("GIT_INDEX_FILE", &index_copy)
+				.env("GIT_OBJECT_DIRECTORY", &objects)
+				.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real);
 		}
-		c.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+		bounded(c, max)
 	};
 	let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).trim().to_string());
-	let Some(head) = text(git(&["rev-parse", "--verify", "-q", "HEAD"], None)) else {
+	let small = 1 << 20;
+	let Some(head) = text(git(&["rev-parse", "--verify", "-q", "HEAD"], None, small)) else {
 		return Git::default();
 	};
-	let branch = text(git(&["rev-parse", "--abbrev-ref", "HEAD"], None)).unwrap_or_default();
+	let branch = text(git(&["rev-parse", "--abbrev-ref", "HEAD"], None, small)).unwrap_or_default();
 	let mut out = Git {
 		head,
 		branch,
 		..Default::default()
 	};
-	let Some(index) = text(git(
-		&["rev-parse", "--path-format=absolute", "--git-path", "index"],
+	let paths = text(git(
+		&[
+			"rev-parse",
+			"--path-format=absolute",
+			"--show-toplevel",
+			"--git-path",
+			"index",
+			"--git-path",
+			"objects",
+		],
 		None,
-	)) else {
+		small,
+	));
+	let paths: Vec<String> = paths.unwrap_or_default().lines().map(String::from).collect();
+	let [top, index, real] = paths.as_slice() else {
+		out.note = "git could not name the repository's folders".into();
 		return out;
 	};
+	// A clean filter (Git LFS) runs on `git add` and may write into the repository's own store.
+	if git(
+		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+		None,
+		small,
+	)
+	.is_some_and(|o| !o.is_empty())
+	{
+		out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
+		return out;
+	}
+	// The files the patch would carry, summed before anything is read into objects.
+	let mut size = 0u64;
+	for args in [
+		&[
+			"ls-files",
+			"--others",
+			"--exclude-standard",
+			"-z",
+			"--full-name",
+			"--",
+			":/",
+		][..],
+		&["diff", "--name-only", "--no-relative", "-z", "HEAD"][..],
+	] {
+		let Some(list) = git(args, None, 64 << 20).filter(|l| l.len() <= 64 << 20) else {
+			out.note = "git could not list the uncommitted work".into();
+			return out;
+		};
+		size += list
+			.split(|b| *b == 0)
+			.filter(|p| !p.is_empty())
+			.filter_map(|p| std::fs::symlink_metadata(Path::new(top).join(String::from_utf8_lossy(p).as_ref())).ok())
+			.map(|m| m.len())
+			.sum::<u64>();
+	}
+	if size > PATCH_MAX as u64 {
+		out.note = format!(
+			"the uncommitted work is {} and was not carried",
+			sc_config::text::human_bytes(size)
+		);
+		return out;
+	}
 	// The copy keeps the index's time: git compares a file changed in the same second as the index by its content.
 	let copy = || -> std::io::Result<()> {
-		std::fs::create_dir_all(tmp.parent().unwrap_or(Path::new(".")))?;
-		std::fs::copy(&index, tmp)?;
-		let at = std::fs::metadata(&index)?.modified()?;
-		std::fs::File::options().write(true).open(tmp)?.set_modified(at)
+		let _ = std::fs::remove_dir_all(tmp);
+		std::fs::create_dir_all(&objects)?;
+		std::fs::copy(index, &index_copy)?;
+		let at = std::fs::metadata(index)?.modified()?;
+		std::fs::File::options().write(true).open(&index_copy)?.set_modified(at)
 	};
 	if copy().is_err() {
+		let _ = std::fs::remove_dir_all(tmp);
 		out.note = "the index could not be copied".into();
 		return out;
 	}
-	let patch = git(&["add", "-A"], Some(tmp)).and_then(|_| git(&["diff", "--cached", "--binary", "HEAD"], Some(tmp)));
-	let _ = std::fs::remove_file(tmp);
+	let real = Some(Path::new(real));
+	let diff = [
+		"diff",
+		"--cached",
+		"--binary",
+		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-relative",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		"HEAD",
+	];
+	let patch = git(&["add", "-A"], real, small).and_then(|_| git(&diff, real, PATCH_MAX));
+	let _ = std::fs::remove_dir_all(tmp);
 	match patch {
 		None => out.note = "git could not list the uncommitted work".into(),
+		// A deleted or changed binary carries its old content too: the sum above does not bound the patch.
 		Some(p) if p.len() > PATCH_MAX => {
 			out.note = format!(
-				"the uncommitted work is {} and was not carried",
-				sc_config::text::human_bytes(p.len() as u64)
+				"the uncommitted work is over {} and was not carried",
+				sc_config::text::human_bytes(PATCH_MAX as u64)
 			)
 		}
 		Some(p) => out.patch = p,
 	}
 	out
+}
+
+/// How long one git command may take.
+const GIT_WAIT: Duration = Duration::from_secs(30);
+
+/// The output of command `c` when it succeeds within [`GIT_WAIT`]; past `max` bytes it is read no further, and what
+/// is returned is longer than `max` whatever the command's end.
+fn bounded(mut c: Command, max: usize) -> Option<Vec<u8>> {
+	c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+	let mut child = c.spawn().ok()?;
+	let out = child.stdout.take()?;
+	// Read while it runs: a full pipe would stall it. A reader that stops closes the pipe, which ends the command.
+	let reader = std::thread::spawn(move || {
+		let mut buf = Vec::new();
+		let _ = out.take(max as u64 + 1).read_to_end(&mut buf);
+		buf
+	});
+	let end = std::time::Instant::now() + GIT_WAIT;
+	let status = loop {
+		match child.try_wait() {
+			Ok(Some(s)) => break Some(s),
+			Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+			_ => {
+				let _ = child.kill();
+				let _ = child.wait();
+				break None;
+			}
+		}
+	};
+	let buf = reader.join().ok()?;
+	(buf.len() > max || status.is_some_and(|s| s.success())).then_some(buf)
 }
 
 /// Remove what sources staged under `root` that can no longer open: every staged session of a node not in `from`
