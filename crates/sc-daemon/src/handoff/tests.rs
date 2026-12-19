@@ -857,3 +857,58 @@ fn reading_the_work_starts_no_program_a_submodule_names() {
 		assert_eq!(patch.contains("Subproject commit"), moved, "{patch}");
 	}
 }
+
+#[cfg(unix)]
+#[test]
+fn submodules_at_odd_paths_are_left_out_and_nothing_else_is() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let dir = d.path();
+	let repo = repo_with_work(dir);
+	let (prog, mark) = (dir.join("prog"), dir.join("ran"));
+	std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display())).unwrap();
+	std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let odd = ["a\nb", ":c", "d*", "-e"];
+	for p in odd {
+		let m = repo.join(p);
+		std::fs::create_dir(&m).unwrap();
+		git_in(&m, dir, &["init", "-q", "-b", "main"]);
+		std::fs::write(m.join("s.txt"), "s\n").unwrap();
+		git_in(&m, dir, &["add", "s.txt"]);
+		git_in(&m, dir, &["commit", "-q", "-m", "s"]);
+		let o = Command::new("git")
+			.arg("-C")
+			.arg(&m)
+			.args(["rev-parse", "HEAD"])
+			.output()
+			.unwrap();
+		let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
+		git_in(
+			&repo,
+			dir,
+			&["update-index", "--add", "--cacheinfo", &format!("160000,{sha},{p}")],
+		);
+		git_in(&m, dir, &["config", "filter.f.clean", prog.to_str().unwrap()]);
+		std::fs::write(m.join(".git/info/attributes"), "* filter=f\n").unwrap();
+		std::fs::write(m.join("s.txt"), "u\n").unwrap();
+		let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+		std::fs::File::options()
+			.write(true)
+			.open(m.join("s.txt"))
+			.unwrap()
+			.set_modified(old)
+			.unwrap();
+	}
+	git_in(&repo, dir, &["commit", "-q", "-m", "odd"]);
+	// Files a glob or a prefix of those names would also catch.
+	for f in ["dz.txt", "a", ":cc.txt", "-ee.txt"] {
+		std::fs::write(repo.join(f), "x\n").unwrap();
+	}
+	let g = git_state(&repo, &dir.join("scratch"));
+	assert!(!mark.exists(), "reading the work ran a submodule's filter");
+	let patch = String::from_utf8_lossy(&g.patch);
+	for f in ["b/dz.txt", "b/a\n", "b/:cc.txt", "b/-ee.txt", "b/new.txt"] {
+		assert!(patch.contains(f), "{f:?} missing: {}{patch}", g.note);
+	}
+	assert!(!patch.contains("Subproject commit"), "{patch}");
+}
