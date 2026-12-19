@@ -1,5 +1,5 @@
-//! Handoff between two real nodes (DESIGN.md, Agents, Handoff): a session that runs in tmux session `master` on a
-//! opens on b as a window of b's `master`, resumed from the transcript a staged there, with its uncommitted work
+//! Handoff between two real nodes (DESIGN.md, Agents, Handoff): a session that runs in tmux session `work.main` on
+//! a opens on b as a window of b's `work.main`, resumed from the transcript a staged there, with its uncommitted work
 //! and a record beside it. Both tmux servers are private to the test.
 
 use super::*;
@@ -7,6 +7,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 
 const ID: &str = "0e3f4c2a-1111-4222-8333-444455556666";
+/// The tmux session the session runs in on a: a `.` in it must not read as a pane.
+const TMUX: &str = "work.main";
+/// `TMUX` as a tmux target.
+const AT: &str = "=work.main:";
 
 /// Stops a private tmux server when the test ends, however it ends.
 struct Tmux(PathBuf);
@@ -65,7 +69,7 @@ fn bin(root: &Path) -> PathBuf {
 	bin
 }
 
-/// Two nodes with handoff on: `a` stages and moves, `b` takes. A session of `a` runs in tmux session `master` of a
+/// Two nodes with handoff on: `a` stages and moves, `b` takes. A session of `a` runs in tmux session `TMUX` of a
 /// private server, in a git folder with a commit, uncommitted work and a two-line transcript.
 struct Pair {
 	a: Node,
@@ -134,8 +138,8 @@ impl Pair {
 		let uid = std::fs::metadata(root.path()).unwrap().uid();
 		let tb = Tmux(tmux_dir.join(format!("tmux-{uid}")).join("default"));
 		let ta = Tmux(root.path().join("a.sock"));
-		ta.run(&["new-session", "-d", "-s", "master", "sleep 300"]);
-		let pane = ta.run(&["display-message", "-p", "-t", "master", "#{pane_id}"]);
+		ta.run(&["new-session", "-d", "-s", TMUX, "sleep 300"]);
+		let pane = ta.run(&["display-message", "-p", "-t", AT, "#{pane_id}"]);
 		assert!(pane.starts_with('%'), "{pane:?}");
 
 		let proj = a.path("proj");
@@ -245,8 +249,22 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	prompt();
 	until("a to stage the session again", || state().is_some_and(|s| s > boot));
 
+	// The tmux session exists on b already: the session opens as a new window of it.
+	// Started as b's daemon would start it: the server's environment is what the agent gets, never the test's.
+	let o = b
+		.program(
+			Path::new("tmux"),
+			&["new-session", "-d", "-s", TMUX, "sleep 300"],
+			false,
+		)
+		.env("PATH", b.path("bin"))
+		.env("TMUX_TMPDIR", tb.0.parent().unwrap().parent().unwrap())
+		.output()
+		.unwrap();
+	assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+	assert_eq!(tb.run(&["list-sessions", "-F", "#{session_name}"]), TMUX);
 	let o = a.ok(&["handoff", "now"]);
-	assert!(o.stdout.starts_with("b: tmux:master:"), "{}{}", o.stdout, o.stderr);
+	assert!(o.stdout.starts_with("b: tmux:work.main:"), "{}{}", o.stdout, o.stderr);
 	assert!(o.stdout.contains("(resumed)"), "{}", o.stdout);
 
 	until("the agent to start on b", || b.path("claude-args").is_file());
@@ -259,7 +277,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 		lines[5].starts_with("[shared-compute] This session moved here from a ("),
 		"{args}"
 	);
-	let windows = tb.run(&["list-windows", "-t", "master", "-F", "#{window_name}"]);
+	let windows = tb.run(&["list-windows", "-t", AT, "-F", "#{window_name}"]);
 	assert!(windows.lines().any(|w| w.starts_with("claude-0e3f4c2a")), "{windows}");
 
 	// The transcript where Claude Code reads it on b, the record and the patch beside each other.
@@ -267,7 +285,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	assert_eq!(std::fs::read(placed).unwrap(), b"{\"n\":1}\n{\"n\":2}\n");
 	let done = std::fs::read_dir(&staged).unwrap().flatten().next().unwrap().path();
 	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
-	assert!(record.contains("> tmux session there: master"), "{record}");
+	assert!(record.contains("> tmux session there: work.main"), "{record}");
 	assert!(record.contains("work.patch"), "{record}");
 	assert!(
 		std::fs::read_to_string(done.join("work.patch"))
@@ -279,7 +297,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	});
 	let told = std::fs::read_to_string(b.path("told")).unwrap();
 	assert!(told.contains("SC_TOPIC=session-moved"), "{told}");
-	assert!(told.contains("SC_ACTION=tmux:master:"), "{told}");
+	assert!(told.contains("SC_ACTION=tmux:work.main:"), "{told}");
 
 	// Once per session and run.
 	let o = a.sc(&["handoff", "now"]);

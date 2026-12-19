@@ -2326,7 +2326,8 @@ source (a valid node name) and a local file:
 file. The agent opens in a new tmux window, never typed keys: in the tmux session of the same name as on the source
 when `tell` has `tmux` (made when missing), else in `[handoff] tmux_session`. The window is not selected. tmux runs
 the agent's argv directly, with no shell. A session name is used only when it is 1 to 64 letters, digits, `_`, `-`
-or `.`.
+or `.`; it is always named as `=NAME:`, so a `.` never reads as a pane. The agent gets the environment of the tmux
+server it opens in: the person's own server when it runs already, else one the daemon starts with its own.
 
 **Telling the person.** `[handoff] tell`, any of: `notice` (topic `session-moved`, route `active`), `tmux` (above),
 `push` (the `fallback` route: a push service), `session` (a message to the session address in `[handoff] session`),

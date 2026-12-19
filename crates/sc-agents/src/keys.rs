@@ -173,10 +173,10 @@ pub fn session_of(pane: &Pane, path: &str) -> Option<String> {
 /// Run `argv` (no shell) in a new window named `name` of tmux session `session` on this user's default server, in
 /// folder `cwd`, without selecting it; the session is made when missing. Returns `SESSION:WINDOW`.
 pub fn open_window(path: &str, session: &str, cwd: &str, name: &str, argv: &[String]) -> Result<String, String> {
-	let exact = format!("={session}");
-	let into = format!("{exact}:");
+	// The trailing `:` keeps a `.` in the name from being read as a pane.
+	let into = format!("={session}:");
 	let fmt = "#{session_name}:#{window_index}";
-	let mut args: Vec<&str> = if sys::tmux_default(path, &["has-session", "-t", &exact]).is_ok() {
+	let mut args: Vec<&str> = if sys::tmux_default(path, &["has-session", "-t", &into]).is_ok() {
 		vec!["new-window", "-d", "-P", "-F", fmt, "-t", &into]
 	} else {
 		vec!["new-session", "-d", "-P", "-F", fmt, "-s", session]
