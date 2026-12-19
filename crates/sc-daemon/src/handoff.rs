@@ -420,7 +420,7 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 	let (index_copy, objects) = (tmp.join("index"), tmp.join("objects"));
 	// A folder that never exists: no hook of the repository runs.
 	let hooks = format!("core.hooksPath={}", tmp.join("no-hooks").display());
-	let git = |args: &[&str], scratch: Option<&Path>, max: usize| {
+	let cmd = |args: &[&str], scratch: Option<&Path>| {
 		let mut c = Command::new("git");
 		// No program the repository names (hooks, fsmonitor, pager), nothing written beside its index, and no
 		// prefix or colour settings of the repository's that would change the patch.
@@ -454,8 +454,10 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 				.env("GIT_OBJECT_DIRECTORY", &objects)
 				.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real);
 		}
-		bounded(c, max)
+		c.stdin(Stdio::null());
+		c
 	};
+	let git = |args: &[&str], scratch: Option<&Path>, max: usize| bounded(cmd(args, scratch), max);
 	let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).trim().to_string());
 	let small = 1 << 20;
 	let Some(head) = text(git(&["rev-parse", "--verify", "-q", "HEAD"], None, small)) else {
@@ -485,19 +487,9 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 		out.note = "git could not name the repository's folders".into();
 		return out;
 	};
-	// A clean filter (Git LFS) runs on `git add` and may write into the repository's own store.
-	if git(
-		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
-		None,
-		small,
-	)
-	.is_some_and(|o| !o.is_empty())
-	{
-		out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
-		return out;
-	}
 	// The files the patch would carry, summed before anything is read into objects.
 	let mut size = 0u64;
+	let mut carried = Vec::new();
 	for args in [
 		&[
 			"ls-files",
@@ -524,12 +516,14 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			out.note = "git could not list the uncommitted work".into();
 			return out;
 		};
-		size += list
-			.split(|b| *b == 0)
-			.filter(|p| !p.is_empty())
-			.filter_map(|p| std::fs::symlink_metadata(Path::new(top).join(String::from_utf8_lossy(p).as_ref())).ok())
-			.map(|m| m.len())
-			.sum::<u64>();
+		for p in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+			carried.extend_from_slice(top.as_bytes());
+			carried.push(b'/');
+			carried.extend_from_slice(p);
+			carried.push(0);
+			let len = std::fs::symlink_metadata(Path::new(top).join(String::from_utf8_lossy(p).as_ref()));
+			size += len.map(|m| m.len()).unwrap_or(0);
+		}
 	}
 	if size > PATCH_MAX as u64 {
 		out.note = format!(
@@ -537,6 +531,42 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			sc_config::text::human_bytes(size)
 		);
 		return out;
+	}
+	// A clean filter (Git LFS) runs on `git add` for a path whose `filter` attribute names it, and may write into
+	// the repository's own store. A driver alone names no path: `git lfs install` sets one for every folder.
+	let drivers: BTreeSet<String> = text(git(
+		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+		None,
+		small,
+	))
+	.unwrap_or_default()
+	.lines()
+	.filter_map(|l| {
+		let key = l.split_whitespace().next()?.strip_prefix("filter.")?;
+		Some(key.rsplit_once('.')?.0.to_string())
+	})
+	.collect();
+	if !drivers.is_empty() && !carried.is_empty() {
+		let list = tmp.join("carried");
+		let named = std::fs::create_dir_all(tmp)
+			.and_then(|()| std::fs::write(&list, &carried))
+			.ok()
+			.and_then(|()| {
+				let mut c = cmd(&["check-attr", "--stdin", "-z", "filter"], None);
+				c.stdin(std::fs::File::open(&list).ok()?);
+				bounded(c, 64 << 20)
+			});
+		let _ = std::fs::remove_dir_all(tmp);
+		let Some(named) = named else {
+			out.note = "git could not read the attributes of the uncommitted work".into();
+			return out;
+		};
+		// `PATH NUL filter NUL VALUE NUL` per path.
+		let uses = |v: &[u8]| drivers.contains(String::from_utf8_lossy(v).as_ref());
+		if named.split(|b| *b == 0).skip(2).step_by(3).any(uses) {
+			out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
+			return out;
+		}
 	}
 	// `git add` runs git inside each submodule whose commit did not move, under the submodule's own config (its
 	// filters): submodules are left out of it. `MODE OBJECT STAGE<tab>PATH` per entry.
@@ -609,7 +639,7 @@ const GIT_WAIT: Duration = Duration::from_secs(30);
 /// The output of command `c` when it succeeds within [`GIT_WAIT`]; past `max` bytes it is read no further, and what
 /// is returned is longer than `max` whatever the command's end.
 fn bounded(mut c: Command, max: usize) -> Option<Vec<u8>> {
-	c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+	c.stdout(Stdio::piped()).stderr(Stdio::null());
 	let mut child = c.spawn().ok()?;
 	let out = child.stdout.take()?;
 	// Read while it runs: a full pipe would stall it. A reader that stops closes the pipe, which ends the command.

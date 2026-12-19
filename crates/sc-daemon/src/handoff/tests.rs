@@ -602,6 +602,10 @@ fn work_too_large_or_behind_a_git_filter_is_not_read() {
 		.output()
 		.unwrap();
 	assert!(o.status.success());
+	// A driver that no path names (what `git lfs install` leaves) runs on no file.
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(String::from_utf8_lossy(&g.patch).contains("b/new.txt"), "{}", g.note);
+	std::fs::write(repo.join(".gitattributes"), "new.txt filter=lfs\n").unwrap();
 	let g = git_state(&repo, &d.path().join("scratch"));
 	assert!(g.patch.is_empty() && g.note.contains("git filters"), "{}", g.note);
 	assert_eq!(objects(&repo), before);
