@@ -465,3 +465,25 @@ fn a_move_says_so_when_the_last_turns_are_too_long_to_go_with_it() {
 	let placed = std::fs::read(placed).unwrap();
 	assert!(placed.ends_with(b"\n") && placed.len() > 16, "{}", placed.len());
 }
+
+#[test]
+fn the_person_learns_of_a_session_that_did_not_open() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	std::fs::remove_file(p.b.path("bin/claude")).unwrap();
+	let o = p.a.sc(&["handoff", "now"]);
+	assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+	assert!(
+		o.stdout.contains("claude is not on PATH here"),
+		"{}{}",
+		o.stdout,
+		o.stderr
+	);
+	until("b to run its handoff command", || {
+		std::fs::metadata(p.b.path("told")).is_ok_and(|m| m.len() > 0)
+	});
+	let told = std::fs::read_to_string(p.b.path("told")).unwrap();
+	assert!(told.contains("did not open here"), "{told}");
+	assert!(told.contains("record.md"), "{told}");
+}

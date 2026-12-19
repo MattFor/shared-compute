@@ -2347,7 +2347,9 @@ server it opens in: the person's own server when it runs already, else one the d
 
 **Telling the person.** `[handoff] tell`, any of: `notice` (topic `session-moved`, route `active`), `tmux` (above),
 `push` (the `fallback` route: a push service), `session` (a message to the session address in `[handoff] session`),
-`command` (`[handoff] command` with the notice in `SC_*` variables). One per opened session, from the target.
+`command` (`[handoff] command` with the notice in `SC_*` variables). One per opened session, from the target. A
+session that did not open (no tmux, the agent not on `PATH`) is told the same ways, with the reason and the path of
+its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
 
 **Limits.** Claude Code's resume from a transcript copied this way was tested with a stand-in `claude`, not with
 Claude Code itself. Codex can resume too, but its sessions are not carried, so it starts fresh like the others;

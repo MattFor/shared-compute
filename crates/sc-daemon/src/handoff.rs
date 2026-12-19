@@ -755,6 +755,13 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	lock(&node.handoff).moved.extend(keys);
 	node.beat().await;
 	let opened = tokio::time::timeout(ANSWER_WAIT, rx).await.ok().and_then(Result::ok);
+	// A session that did not open there may move again in this run, once staged anew.
+	if let Some(o) = &opened {
+		let mut h = lock(&node.handoff);
+		for x in o.iter().filter(|x| x.at.is_empty()) {
+			h.moved.remove(&x.key);
+		}
+	}
 	let note = if opened.is_none() {
 		format!("{target} did not answer within {} s", ANSWER_WAIT.as_secs())
 	} else {
@@ -1030,7 +1037,14 @@ async fn take_go(node: &Arc<Node>, from: &str, boot_ms: u64, at_ms: u64, keys: &
 	let mut out = Vec::new();
 	for key in keys.iter().take(MAX_SESSIONS).filter(|k| is_key(k)) {
 		match claim(&root(node).join(from), key, boot_ms, now) {
-			Some((st, done)) => out.push(open(node, from, &st, &done).await),
+			Some((st, done)) => {
+				let o = open(node, from, &st, &done).await;
+				// The person learns of a session that did not open too; its folder stays for a week.
+				if o.at.is_empty() {
+					tell(node, from, &st, &done, "", &o.note).await;
+				}
+				out.push(o)
+			}
 			None => out.push(Opened {
 				key: key.clone(),
 				at: String::new(),
@@ -1217,14 +1231,28 @@ fn on_path(path: &str, bin: &str) -> bool {
 	std::env::split_paths(path).any(|d| d.join(bin).is_file())
 }
 
-/// Tell the person of one opened session, by each way in `[handoff] tell`.
+/// Tell the person of one opened session, by each way in `[handoff] tell`; with no `at`, that it did not open
+/// (`how`: why), naming its folder `cwd` here.
 async fn tell(node: &Arc<Node>, from: &str, st: &Staged, cwd: &Path, at: &str, how: &str) {
 	let cfg = node.cfg().handoff.clone();
 	let agent = one_line_name(&st.agent);
+	let (title, body, action) = if at.is_empty() {
+		(
+			format!("{agent} session from {from} did not open here"),
+			format!("{how}; what it was doing is in {}", cwd.join("record.md").display()),
+			String::new(),
+		)
+	} else {
+		(
+			format!("{agent} session moved here from {from}"),
+			format!("{} in tmux {at} ({how})", cwd.display()),
+			format!("tmux:{at}"),
+		)
+	};
 	let notice = Notice {
 		topic: "session-moved".into(),
-		title: format!("{agent} session moved here from {from}"),
-		body: format!("{} in tmux {at} ({how})", cwd.display()),
+		title,
+		body,
 		urgency: "normal".into(),
 		icon: agent.clone(),
 		session: Some(SessionAddr {
@@ -1233,7 +1261,7 @@ async fn tell(node: &Arc<Node>, from: &str, st: &Staged, cwd: &Path, at: &str, h
 			id: st.id.clone(),
 		}),
 		cwd: cwd.to_string_lossy().into_owned(),
-		action: format!("tmux:{at}"),
+		action,
 		..Default::default()
 	};
 	for t in &cfg.tell {
