@@ -2237,7 +2237,10 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
   a subshell that reads a pipe only the daemon holds; when the pipe closes, the subshell kills the group. So a daemon
   killed outright (SIGKILL, an abort, the OOM killer) leaves no watcher and no lock either (e2e test, and a shell
   run with the real `dbus-monitor` on a private bus). A missing tool turns this sensor off; a child that ends by
-  itself starts again after 60 s.
+  itself starts again after 60 s. Tested on elogind's side: a test runs the real `dbus-monitor` under a stand-in
+  `elogind-inhibit` on a system bus of its own and sends `PrepareForShutdown(true)` as elogind sends it; the session
+  opens on the other node and the watcher ends. Not tested: elogind itself on Void Linux, so whether its lock holds
+  and how long it waits (`InhibitDelayMaxSec`, 5 s there) are read, not measured.
 - runit (Linux): the execute bit of the file `/etc/runit/stopit` points to, read every 100 ms while `/etc/runit`
   exists.
 - A stop signal (SIGTERM, SIGINT) moves the sessions only when the machine is going down: the runit bit is set or

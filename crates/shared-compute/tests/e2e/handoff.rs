@@ -318,7 +318,8 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 
 /// The fake shutdown watcher's processes of the node at `home`, by the scripts their command lines run.
 fn watchers(home: &Path) -> Vec<u32> {
-	let names = ["systemd-inhibit", "dbus-monitor"].map(|n| home.join("bin").join(n).into_os_string().into_vec());
+	let names = ["systemd-inhibit", "elogind-inhibit", "dbus-monitor"]
+		.map(|n| home.join("bin").join(n).into_os_string().into_vec());
 	let Ok(dir) = std::fs::read_dir("/proc") else {
 		return vec![];
 	};
@@ -486,4 +487,80 @@ fn the_person_learns_of_a_session_that_did_not_open() {
 	let told = std::fs::read_to_string(p.b.path("told")).unwrap();
 	assert!(told.contains("did not open here"), "{told}");
 	assert!(told.contains("record.md"), "{told}");
+}
+
+/// A private bus, stopped when the test ends.
+#[cfg(target_os = "linux")]
+struct Bus(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Bus {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
+}
+
+/// The elogind path, on a system bus of the test's own: the real `dbus-monitor` under `elogind-inhibit` (a
+/// stand-in: no test takes a real shutdown lock), and `PrepareForShutdown(true)` sent as elogind sends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_for_shutdown_on_the_system_bus_moves_the_sessions_through_elogind_inhibit() {
+	let tool = |t: &str| {
+		std::env::split_paths(&std::env::var_os("PATH").unwrap())
+			.map(|d| d.join(t))
+			.find(|p| p.is_file())
+	};
+	let (Some(daemon), Some(monitor), Some(send)) = (tool("dbus-daemon"), tool("dbus-monitor"), tool("dbus-send"))
+	else {
+		eprintln!("skipped: dbus-daemon, dbus-monitor or dbus-send is missing");
+		return;
+	};
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session on b", || p.state().is_some());
+	let boot = p.state().unwrap();
+	// a runs again with elogind's inhibitor, the real dbus-monitor and a system bus of its own.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a and its watcher to stop", || {
+		procs(&p.a.home).is_empty() && watchers(&p.a.home).is_empty()
+	});
+	let bin = p.a.path("bin");
+	std::fs::rename(bin.join("systemd-inhibit"), bin.join("elogind-inhibit")).unwrap();
+	std::fs::write(
+		bin.join("dbus-monitor"),
+		format!("#!/bin/sh\n{} \"$@\"\n", monitor.display()),
+	)
+	.unwrap();
+	let addr = format!("unix:path={}", p.a.path("bus").display());
+	let _bus = Bus(Command::new(&daemon)
+		.args(["--session", "--nofork", &format!("--address={addr}")])
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()
+		.unwrap());
+	until("the bus to listen", || p.a.path("bus").exists());
+	p.a.start_with_bus_and(&[("DBUS_SYSTEM_BUS_ADDRESS", addr.clone())]);
+	p.prompt();
+	until("a to stage the session again", || p.state().is_some_and(|s| s > boot));
+	until("a's watcher to run on the bus", || watchers(&p.a.home).len() == 2);
+	let _left = KillGroups(watchers(&p.a.home));
+	// Sent until it lands: dbus-monitor subscribes a moment after it starts.
+	until("b to open the session at the signal", || {
+		let _ = Command::new(&send)
+			.args([
+				&format!("--bus={addr}"),
+				"--type=signal",
+				"/org/freedesktop/login1",
+				"org.freedesktop.login1.Manager.PrepareForShutdown",
+				"boolean:true",
+			])
+			.status();
+		p.b.path("claude-args").is_file()
+	});
+	let args = std::fs::read_to_string(p.b.path("claude-args")).unwrap();
+	assert!(args.contains(&format!("--resume\n{ID}\n")), "{args}");
+	until("a's watcher to end, which frees the lock", || {
+		watchers(&p.a.home).is_empty()
+	});
 }
