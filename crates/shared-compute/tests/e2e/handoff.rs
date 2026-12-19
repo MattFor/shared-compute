@@ -198,7 +198,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	assert_eq!(lines[0], b.path("proj").display().to_string(), "{args}");
 	assert_eq!(lines[1..3], ["--resume", ID], "{args}");
 	assert!(
-		lines[3].starts_with("[shared-compute] This session moved here from a when"),
+		lines[3].starts_with("[shared-compute] This session moved here from a ("),
 		"{args}"
 	);
 	let windows = tb.run(&["list-windows", "-t", "master", "-F", "#{window_name}"]);

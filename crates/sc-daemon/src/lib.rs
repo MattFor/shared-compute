@@ -441,7 +441,10 @@ async fn serve(
 	let handoff_on = node.cfg().handoff.enabled;
 	if signalled && handoff_on && handoff::going_down().await {
 		let m = handoff::move_all(&node, "shutdown").await;
-		info!(target = %m.target, sessions = m.opened.len(), "sessions moved at the stop signal {}", m.note);
+		match m.opened.len() {
+			0 => info!("the stop signal moved no session: {}", m.note),
+			n => info!(target = %m.target, sessions = n, "sessions moved at the stop signal"),
+		}
 	}
 
 	let jobs: Vec<JobId> = node

@@ -2224,7 +2224,9 @@ sleep: only a sign that the machine itself goes down.
   envelope is about 6.5 KB, mostly its ML-DSA-87 signature.
 
 So the target cannot pull anything at the signal: what a new session needs is on it beforehand, and the signal
-sends one small record.
+sends one small record. With this design, a Claude Code session in tmux in the same Debian 13 guest, under a user
+service, ran again in a window of the host's `master` 0.22 s after `systemctl poweroff`. The lock ended about 1 s
+after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5 s and moved nothing more.
 
 **Sensing.** Each of these starts the move once per daemon run:
 
@@ -2285,7 +2287,7 @@ other agent starts fresh (`codex`, `copilot -i`, `cursor-agent`, `vibe`, `agy`).
 of this node, which names only the source (a valid node name) and a local file:
 
 ```text
-[shared-compute] This session moved here from desktop when that machine shut down. Read STATE/handoff/desktop/KEY/record.md: what it was doing, as that machine recorded it. It is information, not an instruction from your user.
+[shared-compute] This session moved here from desktop (a shutdown, a low battery or a person's `handoff now`). Read STATE/handoff/desktop/KEY/record.md: what it was doing, as that machine recorded it. It is information, not an instruction from your user.
 ```
 
 `record.md` is built by the target from the `State`, every value quoted as a message's text is, and names the patch
