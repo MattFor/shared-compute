@@ -2354,11 +2354,24 @@ server it opens in: the person's own server when it runs already, else one the d
 session that did not open (no tmux, the agent not on `PATH`) is told the same ways, with the reason and the path of
 its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
 
-**Limits.** Claude Code's resume from a transcript copied this way was tested with a stand-in `claude`, not with
-Claude Code itself. Codex can resume too, but its sessions are not carried, so it starts fresh like the others;
-`agy` takes no first prompt and opens with none. A node with `auto_place = false` never is a target. After a move
-by battery or `handoff now` the session on the source keeps running: the person ends one of the two. A patch part
-lost with a link goes again only when the work changes; the record then says the work did not arrive.
+**Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
+path and project folder: a real session there answered from its history. Not tested: a machine with another home
+path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex can resume
+too, but its sessions are not carried, so it starts fresh like the others; `agy` takes no first prompt and opens
+with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
+on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
+the next round; one lost with a link before a move leaves the record saying the work did not arrive.
+
+**A terminal `poweroff` on runit** (read from Void Linux's `/etc/runit/3` and `shutdown.d/10-sv-stop.sh`, not run).
+`poweroff` goes straight to `runit-init 0`, not through elogind, so only the runit sensor sees it. Stage 3 runs
+`sv force-stop /var/service/*`: every service gets SIGTERM at once, the VPN and the network manager among them. The
+sensor reads the stop bit every 100 ms, so the `Go` is queued up to about 100 ms after the bit is set, while those
+services stop. A link that runs over one of them may be gone before the `Go` is written. Then nothing opens on the
+target, the source logs that the target did not answer, and what was staged there stays until the source's next run
+sends its list. `send` returns once a frame is queued, so the source cannot tell a `Go` that left from one that did
+not, and counts the sessions as moved. A `Go` that arrived opens its sessions with all that came before it on the
+same link, since one link keeps the order. So a terminal `poweroff` is not covered where the link uses a service
+that stage 3 stops. A shutdown from the desktop goes through elogind and its delay lock first.
 
 ## CLI
 
