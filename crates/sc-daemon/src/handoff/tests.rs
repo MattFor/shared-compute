@@ -213,7 +213,7 @@ fn the_uncommitted_work_is_one_patch_and_the_real_index_stays_as_it_was() {
 	let repo = d.path().join("r");
 	std::fs::create_dir(&repo).unwrap();
 	let git = |args: &[&str]| {
-		let o = Command::new("git")
+		let o = test_git()
 			.arg("-C")
 			.arg(&repo)
 			.args(args)
@@ -401,7 +401,7 @@ fn repo_with_work(dir: &Path) -> PathBuf {
 	let repo = dir.join("r");
 	std::fs::create_dir(&repo).unwrap();
 	let git = |args: &[&str]| {
-		let o = Command::new("git")
+		let o = test_git()
 			.arg("-C")
 			.arg(&repo)
 			.args(args)
@@ -504,18 +504,13 @@ fn the_patch_applies_whatever_the_diff_settings_of_the_repository() {
 	let d = tempfile::tempdir().unwrap();
 	let repo = repo_with_work(d.path());
 	for (k, v) in [("color.ui", "always"), ("diff.noprefix", "true")] {
-		let o = Command::new("git")
-			.arg("-C")
-			.arg(&repo)
-			.args(["config", k, v])
-			.output()
-			.unwrap();
+		let o = test_git().arg("-C").arg(&repo).args(["config", k, v]).output().unwrap();
 		assert!(o.status.success());
 	}
 	let g = git_state(&repo, &d.path().join("idx"));
 	assert!(!g.patch.contains(&0x1b), "colour codes in the patch");
 	std::fs::write(d.path().join("p"), &g.patch).unwrap();
-	let o = Command::new("git")
+	let o = test_git()
 		.arg("-C")
 		.arg(&repo)
 		.args(["stash", "-u", "-q"])
@@ -524,7 +519,7 @@ fn the_patch_applies_whatever_the_diff_settings_of_the_repository() {
 		.output()
 		.unwrap();
 	assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-	let o = Command::new("git")
+	let o = test_git()
 		.arg("-C")
 		.arg(&repo)
 		.args(["apply", "--check"])
@@ -598,7 +593,7 @@ fn work_too_large_or_behind_a_git_filter_is_not_read() {
 	let g = git_state(&repo, &d.path().join("scratch"));
 	assert!(g.patch.is_empty() && g.note.contains("was not carried"), "{}", g.note);
 	std::fs::remove_file(repo.join("big.bin")).unwrap();
-	let o = Command::new("git")
+	let o = test_git()
 		.arg("-C")
 		.arg(&repo)
 		.args(["config", "filter.lfs.clean", "cat"])
@@ -649,9 +644,17 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 	out
 }
 
+/// git for the tests' own repositories, with no background maintenance: it writes into them while a test looks.
+#[cfg(unix)]
+fn test_git() -> Command {
+	let mut c = Command::new("git");
+	c.args(["-c", "maintenance.auto=false"]);
+	c
+}
+
 #[cfg(unix)]
 fn git_in(repo: &Path, home: &Path, args: &[&str]) {
-	let o = Command::new("git")
+	let o = test_git()
 		.arg("-C")
 		.arg(repo)
 		.args([
@@ -883,7 +886,7 @@ fn submodules_at_odd_paths_are_left_out_and_nothing_else_is() {
 		std::fs::write(m.join("s.txt"), "s\n").unwrap();
 		git_in(&m, dir, &["add", "s.txt"]);
 		git_in(&m, dir, &["commit", "-q", "-m", "s"]);
-		let o = Command::new("git")
+		let o = test_git()
 			.arg("-C")
 			.arg(&m)
 			.args(["rev-parse", "HEAD"])
