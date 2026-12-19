@@ -421,13 +421,17 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 	let hooks = format!("core.hooksPath={}", tmp.join("no-hooks").display());
 	let git = |args: &[&str], scratch: Option<&Path>, max: usize| {
 		let mut c = Command::new("git");
-		// No program the repository names (hooks, fsmonitor, pager), and no prefix or colour settings of the
-		// repository's that would change the patch.
+		// No program the repository names (hooks, fsmonitor, pager), nothing written beside its index, and no
+		// prefix or colour settings of the repository's that would change the patch.
 		c.arg("--no-pager").arg("-C").arg(cwd).args([
 			"-c",
 			&hooks,
 			"-c",
 			"core.fsmonitor=false",
+			"-c",
+			"core.splitIndex=false",
+			"-c",
+			"core.untrackedCache=false",
 			"-c",
 			"gc.auto=0",
 			"-c",
