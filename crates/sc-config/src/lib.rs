@@ -497,8 +497,8 @@ impl Default for LimitsConfig {
 /// The values `[handoff] tell` takes.
 pub const HANDOFF_TELL: [&str; 5] = ["notice", "tmux", "push", "session", "command"];
 
-/// The values `[handoff] claude_permission_mode` takes: Claude Code's permission modes (`default` is its least one,
-/// called `manual` in newer releases).
+/// Claude Code's permission modes (`default` is its least one, called `manual` in newer releases): what
+/// `[handoff] claude_permission_mode` takes besides `settings`.
 pub const CLAUDE_MODES: [&str; 7] = [
 	"default",
 	"manual",
@@ -534,8 +534,8 @@ pub struct HandoffConfig {
 	pub session: String,
 	/// Shell command run per moved session with the notice in `SC_*` variables (`tell` has `command`).
 	pub command: String,
-	/// The permission mode a moved Claude Code session starts in. Claude Code would else take the mode its transcript
-	/// recorded on the source.
+	/// The permission mode a moved Claude Code session starts in: `settings` (this machine's Claude Code default) or
+	/// one of [`CLAUDE_MODES`]. Claude Code would else take the mode its transcript recorded on the source.
 	pub claude_permission_mode: String,
 }
 
@@ -548,7 +548,7 @@ impl Default for HandoffConfig {
 			tmux_session: "handoff".into(),
 			session: String::new(),
 			command: String::new(),
-			claude_permission_mode: "default".into(),
+			claude_permission_mode: "settings".into(),
 		}
 	}
 }
@@ -1173,9 +1173,9 @@ impl Config {
 		if !is_tmux_session(&h.tmux_session) {
 			bail!("[handoff] tmux_session must be 1 to 64 letters, digits, '_', '-' or '.'")
 		}
-		if !CLAUDE_MODES.contains(&h.claude_permission_mode.as_str()) {
+		if h.claude_permission_mode != "settings" && !CLAUDE_MODES.contains(&h.claude_permission_mode.as_str()) {
 			bail!(
-				"[handoff] claude_permission_mode: {:?} is none of {}",
+				"[handoff] claude_permission_mode: {:?} is none of settings, {}",
 				h.claude_permission_mode,
 				CLAUDE_MODES.join(", ")
 			)
@@ -1458,8 +1458,9 @@ mod tests {
 	#[test]
 	fn a_moved_claude_session_takes_only_a_named_permission_mode() {
 		let c = |m: &str| toml::from_str::<Config>(&format!("name = \"a\"\n[handoff]\nclaude_permission_mode = {m:?}"));
-		assert_eq!(Config::default().handoff.claude_permission_mode, "default");
+		assert_eq!(Config::default().handoff.claude_permission_mode, "settings");
 		assert!(c("acceptEdits").unwrap().validate().is_ok());
+		assert!(c("settings").unwrap().validate().is_ok());
 		for bad in ["", "-d", "--dangerously-skip-permissions", "Default"] {
 			assert!(c(bad).unwrap().validate().is_err(), "{bad:?}");
 		}

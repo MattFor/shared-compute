@@ -2328,8 +2328,11 @@ The target acts only when all of these hold; else it does nothing:
 when it is missing, the home folder. The command is fixed and local. Claude Code resumes
 (`claude --permission-mode MODE --resume ID`) when its transcript arrived: the target writes it at the path Claude
 Code uses for that folder, unless a file there already holds more. A fresh Claude Code session gets the same mode.
-`MODE` is the target's `[handoff] claude_permission_mode` (`default`, Claude Code's least mode, unless the person
-raised it). The flag is needed: Claude Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back
+`MODE` comes only from the target's own files, never from the record, the transcript or a frame. It is the target's
+`[handoff] claude_permission_mode`. With `settings` (the default) it is `permissions.defaultMode` in the target
+user's Claude Code `settings.json`, read when the session opens. That value goes on the command line only when it is
+one of the fixed mode names, as one argument. A missing, unreadable, oversized (over 1 MiB) or bad file gives
+`default`, and the log and `record.md` say why. The flag is needed: Claude Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back
 from a transcript that recorded it, although its settings said `auto`. A recorded `bypassPermissions` did not come
 back, and an explicit `--permission-mode default` won over both (each checked with a real session and one turn).
 The mode is what this bounds: the permission rules and added folders a transcript may bring back were not checked.

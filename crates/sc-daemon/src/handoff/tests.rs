@@ -521,3 +521,20 @@ fn work_too_large_or_behind_a_git_filter_is_not_read() {
 	assert_eq!(objects(&repo), before);
 	assert!(!d.path().join("scratch").exists());
 }
+
+#[test]
+fn a_named_permission_mode_wins_and_settings_that_say_none_give_default() {
+	let home = tempfile::tempdir().unwrap();
+	let none = claude_mode("settings", Some(home.path()));
+	assert_eq!(none.0, "default");
+	assert!(none.1.unwrap().contains("settings.json"));
+	assert_eq!(claude_mode("settings", None).0, "default");
+	std::fs::create_dir(home.path().join(".claude")).unwrap();
+	std::fs::write(
+		home.path().join(".claude/settings.json"),
+		r#"{"permissions":{"defaultMode":"auto"}}"#,
+	)
+	.unwrap();
+	assert_eq!(claude_mode("settings", Some(home.path())), ("auto".into(), None));
+	assert_eq!(claude_mode("plan", Some(home.path())), ("plan".into(), None));
+}

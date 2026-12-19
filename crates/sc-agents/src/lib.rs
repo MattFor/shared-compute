@@ -158,6 +158,36 @@ pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
 		.join(format!("{id}.jsonl"))
 }
 
+/// Bytes of Claude Code's settings file read at most.
+const CLAUDE_SETTINGS_MAX: u64 = 1 << 20;
+
+/// Claude Code's own default permission mode for the user at `home`: `permissions.defaultMode` in `settings.json`
+/// of its config folder, when that is one of [`sc_config::CLAUDE_MODES`]. `Err` says why there is none.
+pub fn claude_default_mode(home: &Path) -> Result<String, String> {
+	let path = agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude").join("settings.json");
+	let at = path.display();
+	let mut buf = Vec::new();
+	std::fs::File::open(&path)
+		.and_then(|f| f.take(CLAUDE_SETTINGS_MAX + 1).read_to_end(&mut buf))
+		.map_err(|e| format!("{at} could not be read: {e}"))?;
+	if buf.len() as u64 > CLAUDE_SETTINGS_MAX {
+		return Err(format!("{at} is over 1 MiB"));
+	}
+	let v: Value = serde_json::from_slice(&buf).map_err(|e| format!("{at} is not JSON: {e}"))?;
+	let mode = v
+		.pointer("/permissions/defaultMode")
+		.and_then(Value::as_str)
+		.ok_or_else(|| format!("{at} names no permissions.defaultMode"))?;
+	if !sc_config::CLAUDE_MODES.contains(&mode) {
+		return Err(format!(
+			"{at} names permission mode {:?}, which is none of {}",
+			sc_config::text::one_line(mode, 40),
+			sc_config::CLAUDE_MODES.join(", ")
+		));
+	}
+	Ok(mode.to_string())
+}
+
 /// Default time limit of a headless agent run (`shared-compute agent`, MCP `run_agent`), in seconds.
 pub const AGENT_TIMEOUT_S: u64 = 1800;
 

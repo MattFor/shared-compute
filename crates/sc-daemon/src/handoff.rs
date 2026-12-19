@@ -1120,6 +1120,20 @@ fn record(
 	l.join("\n") + "\n"
 }
 
+/// The permission mode a moved Claude Code session starts in, from this node's own files only, never from what the
+/// source sent: `configured` (`[handoff] claude_permission_mode`), or for `settings` the default mode in the
+/// Claude Code settings of the user at `home`, else `default`. The second value says why the settings gave none.
+fn claude_mode(configured: &str, home: Option<&Path>) -> (String, Option<String>) {
+	if configured != "settings" {
+		return (configured.into(), None);
+	}
+	match home.map(sc_agents::claude_default_mode) {
+		Some(Ok(mode)) => (mode, None),
+		Some(Err(why)) => ("default".into(), Some(why)),
+		None => ("default".into(), Some("this node has no home folder".into())),
+	}
+}
+
 /// Open one moved session in tmux and tell the person; what became of it.
 async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let fail = |note: String| {
@@ -1152,12 +1166,25 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let patch = (st.patch_len > 0 && std::fs::metadata(&patch).is_ok_and(|m| m.len() == st.patch_len))
 		.then_some(patch.as_path());
 	let rec = dir.join("record.md");
-	if let Err(e) = std::fs::write(&rec, record(from, st, &cwd, own, resumed, partial, patch)) {
+	let mut text = record(from, st, &cwd, own, resumed, partial, patch);
+	let (mode, why) = claude_mode(&cfg.claude_permission_mode, sc_config::home_dir().ok().as_deref());
+	if st.agent == "claude" {
+		text += &match &why {
+			Some(why) => {
+				warn!("a moved Claude Code session opens in permission mode default: {why}");
+				format!(
+					"> permission mode here: default, since this machine's Claude Code settings gave none ({})\n",
+					sc_config::text::one_line(why, 400)
+				)
+			}
+			None => format!("> permission mode here: {mode}\n"),
+		};
+	}
+	if let Err(e) = std::fs::write(&rec, text) {
 		return fail(format!("the record could not be written: {e}"));
 	}
 	let resume = resumed.then_some(st.id.as_str());
-	let Some(argv) = sc_agents::interactive_argv(&st.agent, resume, &prompt(from, &rec), &cfg.claude_permission_mode)
-	else {
+	let Some(argv) = sc_agents::interactive_argv(&st.agent, resume, &prompt(from, &rec), &mode) else {
 		return fail(format!(
 			"{} is not an agent this node can open",
 			one_line_name(&st.agent)

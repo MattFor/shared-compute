@@ -835,3 +835,64 @@ fn a_session_under_the_app_server_has_the_one_codex_terminal_in_its_folder() {
 	f.on_terminal(340, 11, true);
 	assert_eq!(ui(&f), Err("2 terminals run codex in the session's folder".into()));
 }
+
+#[test]
+fn claude_default_mode_is_taken_only_as_one_named_word_from_a_small_settings_file() {
+	let home = tempfile::tempdir().unwrap();
+	let dir = home.path().join(".claude");
+	let file = dir.join("settings.json");
+	let mode = || claude_default_mode(home.path());
+	assert!(mode().unwrap_err().contains("could not be read"), "no folder");
+	std::fs::create_dir(&dir).unwrap();
+	assert!(mode().unwrap_err().contains("could not be read"), "no file");
+	std::fs::create_dir(&file).unwrap();
+	assert!(
+		mode().unwrap_err().contains("could not be read"),
+		"a folder in its place"
+	);
+	std::fs::remove_dir(&file).unwrap();
+	let says = |text: &str| {
+		std::fs::write(&file, text).unwrap();
+		mode()
+	};
+	assert!(says("{\"permissions\":").unwrap_err().contains("not JSON"));
+	assert!(
+		says("{\"model\":\"opus\"}")
+			.unwrap_err()
+			.contains("no permissions.defaultMode")
+	);
+	assert!(
+		says("{\"permissions\":{\"defaultMode\":7}}")
+			.unwrap_err()
+			.contains("no permissions.defaultMode")
+	);
+	for bad in [
+		"",
+		"settings",
+		"Auto",
+		"auto x",
+		"auto --dangerously-skip-permissions",
+		"-d",
+		"--resume",
+	] {
+		let doc = serde_json::json!({"permissions": {"defaultMode": bad}}).to_string();
+		assert!(says(&doc).unwrap_err().contains("none of"), "{bad:?}");
+	}
+	let big = format!(
+		"{{\"permissions\":{{\"defaultMode\":\"auto\"}},\"pad\":\"{}\"}}",
+		"x".repeat(10 << 20)
+	);
+	assert!(says(&big).unwrap_err().contains("over 1 MiB"));
+	assert_eq!(says("{\"permissions\":{\"defaultMode\":\"auto\"}}"), Ok("auto".into()));
+	#[cfg(unix)]
+	{
+		let real = home.path().join("settings-real.json");
+		std::fs::rename(&file, &real).unwrap();
+		symlink(&real, &file).unwrap();
+		assert_eq!(
+			mode(),
+			Ok("auto".into()),
+			"a linked settings file is read through the link"
+		);
+	}
+}

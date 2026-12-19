@@ -98,6 +98,14 @@ impl Pair {
 		let mut keys = Vec::new();
 		for n in [&a, &b] {
 			std::fs::create_dir(&n.home).unwrap();
+			// Each node's own Claude Code default, in its private home: b's is the one a moved session takes.
+			let mode = if n.name == "b" { "auto" } else { "bypassPermissions" };
+			std::fs::create_dir(n.path(".claude")).unwrap();
+			std::fs::write(
+				n.path(".claude/settings.json"),
+				format!("{{\"permissions\":{{\"defaultMode\":\"{mode}\"}}}}"),
+			)
+			.unwrap();
 			n.ok(&["init", "--name", n.name]);
 			let p = Paths::from_home(&n.home);
 			let mut c = Config::load(&p).unwrap();
@@ -109,7 +117,6 @@ impl Pair {
 			c.handoff.enabled = true;
 			c.handoff.tell = vec!["tmux".into(), "command".into()];
 			c.handoff.command = "env | grep '^SC_' > \"$HOME/told\"".into();
-			c.handoff.claude_permission_mode = "plan".into();
 			c.save(&p).unwrap();
 			keys.push(
 				n.ok(&["join-line"])
@@ -283,8 +290,8 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	let args = std::fs::read_to_string(b.path("claude-args")).unwrap();
 	let lines: Vec<&str> = args.lines().collect();
 	assert_eq!(lines[0], b.path("proj").display().to_string(), "{args}");
-	// The mode b's config gives, never the one the transcript recorded on a.
-	assert_eq!(lines[1..5], ["--permission-mode", "plan", "--resume", ID], "{args}");
+	// The default mode in b's own Claude Code settings, never a's or one the transcript recorded on a.
+	assert_eq!(lines[1..5], ["--permission-mode", "auto", "--resume", ID], "{args}");
 	assert!(
 		lines[5].starts_with("[shared-compute] This session moved here from a ("),
 		"{args}"
@@ -298,6 +305,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	let done = std::fs::read_dir(&staged).unwrap().flatten().next().unwrap().path();
 	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
 	assert!(record.contains("> tmux session there: work.main"), "{record}");
+	assert!(record.contains("> permission mode here: auto\n"), "{record}");
 	assert!(record.contains("work.patch"), "{record}");
 	assert!(
 		std::fs::read_to_string(done.join("work.patch"))

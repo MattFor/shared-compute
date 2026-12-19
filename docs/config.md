@@ -201,15 +201,15 @@ Move the live agent sessions of this node to another own machine when this one s
 Off by default. [DESIGN.md](DESIGN.md#handoff) has the details: what counts as a shutdown, what is sent beforehand,
 how the target is chosen and what it checks.
 
-| key                      | type            | default      | meaning                                                                                                                                                                                                                     |
-|--------------------------|-----------------|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `enabled`                | boolean         | `false`      | Take part: stage this node's sessions on the best own peer, move them at a shutdown, and open sessions other own nodes move here.                                                                                           |
-| `battery_percent`        | integer         | `0`          | Also move the sessions when a battery discharges to this level or below (Linux), once per discharge. `0`: never. The sessions here keep running.                                                                            |
-| `tell`                   | list of strings | `["notice"]` | How the person learns of a moved session, any of `notice`, `tmux`, `push`, `session`, `command` (below). Read on the node the session moves to.                                                                             |
-| `tmux_session`           | string          | `"handoff"`  | tmux session for a moved session that did not run in tmux, or for every one when `tell` lacks `tmux`. Made when missing.                                                                                                    |
-| `session`                | string          | `""`         | With `session` in `tell`: the address that gets a message per moved session (`claude@laptop`, `AGENT:ID@NODE`).                                                                                                             |
-| `command`                | string          | `""`         | With `command` in `tell`: a shell command run per moved session, with the notice in the `SC_*` variables of `[notify]` (`SC_TOPIC` is `session-moved`).                                                                     |
-| `claude_permission_mode` | string          | `"default"`  | The permission mode a moved Claude Code session starts in: `default` (called `manual` in newer releases), `manual`, `plan`, `acceptEdits`, `auto`, `dontAsk` or `bypassPermissions`. Read on the node the session moves to. |
+| key                      | type            | default      | meaning                                                                                                                                                                                                                                                                                             |
+|--------------------------|-----------------|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled`                | boolean         | `false`      | Take part: stage this node's sessions on the best own peer, move them at a shutdown, and open sessions other own nodes move here.                                                                                                                                                                   |
+| `battery_percent`        | integer         | `0`          | Also move the sessions when a battery discharges to this level or below (Linux), once per discharge. `0`: never. The sessions here keep running.                                                                                                                                                    |
+| `tell`                   | list of strings | `["notice"]` | How the person learns of a moved session, any of `notice`, `tmux`, `push`, `session`, `command` (below). Read on the node the session moves to.                                                                                                                                                     |
+| `tmux_session`           | string          | `"handoff"`  | tmux session for a moved session that did not run in tmux, or for every one when `tell` lacks `tmux`. Made when missing.                                                                                                                                                                            |
+| `session`                | string          | `""`         | With `session` in `tell`: the address that gets a message per moved session (`claude@laptop`, `AGENT:ID@NODE`).                                                                                                                                                                                     |
+| `command`                | string          | `""`         | With `command` in `tell`: a shell command run per moved session, with the notice in the `SC_*` variables of `[notify]` (`SC_TOPIC` is `session-moved`).                                                                                                                                             |
+| `claude_permission_mode` | string          | `"settings"` | The permission mode a moved Claude Code session starts in: `settings` (the default mode of this machine's Claude Code), or one of `default` (called `manual` in newer releases), `manual`, `plan`, `acceptEdits`, `auto`, `dontAsk` and `bypassPermissions`. Read on the node the session moves to. |
 
 What each value of `tell` does, on the node the session moves to:
 
@@ -223,10 +223,16 @@ What each value of `tell` does, on the node the session moves to:
 - `session`: a message to the session address `session`, wrapped as every message is.
 - `command`: `command`, run in `sh -c` (PowerShell on Windows) with the notice in the environment.
 
-Claude Code takes its permission mode from the command line, so `claude_permission_mode` applies even where this
-machine's Claude Code settings name another `defaultMode`. Without it, a resumed session would take the mode its
-transcript recorded on the source (tested with Claude Code 2.1.353). Raise it only to the mode you want every moved
-session to have. The other agents start fresh with no permission flags, so their own settings on this machine apply.
+With `settings`, a moved Claude Code session opens in the mode a new session on this machine gets. When it opens the
+session, the daemon reads `permissions.defaultMode` from `~/.claude/settings.json`, or from the folder in
+`CLAUDE_CONFIG_DIR` when the daemon's own environment sets it. It takes the value only when it is one of the modes
+above. When the file is missing, unreadable, over 1 MiB or not JSON, or names no such mode, the session opens in
+`default`. The daemon's log and the session's `record.md` then say why. Nothing the source sends sets the mode.
+
+The daemon gives the mode to Claude Code on the command line. Without it, a resumed session would take the mode its
+transcript recorded on the source (tested with Claude Code 2.1.353). To approve each tool call by hand in moved
+sessions, set `claude_permission_mode = "default"`. Any other named mode applies to every moved session. The other
+agents start fresh with no permission flags, so their own settings on this machine apply.
 
 For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
 where the person is:
