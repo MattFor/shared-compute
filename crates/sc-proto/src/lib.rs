@@ -7,6 +7,7 @@ pub mod caps;
 pub mod codec;
 pub mod compress;
 pub mod crypto;
+pub mod handoff;
 pub mod ids;
 pub mod job;
 pub mod note;

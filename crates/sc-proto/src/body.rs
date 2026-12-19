@@ -55,6 +55,10 @@ pub struct NodeInfo {
 	pub notes_signed: bool,
 	/// Config peers outside groups this node serves workspaces to (DESIGN.md, Workspaces); empty from an older node.
 	pub workspace_from: Vec<String>,
+	/// Config peers outside groups this node opens moved sessions for (DESIGN.md, Handoff); empty from an older
+	/// node or with handoff off.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub handoff_from: Vec<String>,
 	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it
 	/// may be sent `JobMsg::Got` and `JobMsg::Resume`; unset from an older node.
 	pub job_resume: bool,
@@ -154,6 +158,9 @@ pub struct Presence {
 	pub can_fallback: bool,
 	/// Tie-break preference from the config (higher wins).
 	pub priority: i32,
+	/// This node announced that it shuts down: no handoff goes to it.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub leaving: bool,
 }
 
 impl Presence {

@@ -2243,7 +2243,8 @@ sends one small record.
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
 source is stopped. A second move of the same session waits for the source's next daemon run.
 
-**Staging.** Every 30 s the source looks at each live local session it knows from hooks or discovery. It sends a
+**Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
+hooks or discovery. It sends a
 `State` (agent, id, name, folder, tmux session name, git head and branch, a sequence number and the daemon's start
 time) to every candidate target, when it changed. To the best candidate only it also sends:
 
@@ -2251,7 +2252,8 @@ time) to every candidate target, when it changed. To the best candidate only it 
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. Only bytes up to the last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all.
-- the uncommitted work, as one binary patch against `HEAD` with untracked files (a copy of the index, `git add -A`,
+- the uncommitted work, as one binary patch against `HEAD` with untracked files (a copy of the index with its time
+  kept, so git still checks a file changed in the same second by its content, `git add -A`,
   `git diff --cached --binary HEAD`; the real index is not touched), when the session had a hook event since the last
   round and the patch changed. Over 16 MiB it is left out and the record says so.
 
@@ -2334,6 +2336,7 @@ shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM..
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
+shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
 shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | ls
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]

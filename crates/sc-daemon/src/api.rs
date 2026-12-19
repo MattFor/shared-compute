@@ -178,6 +178,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			match node.register(session.clone()) {
 				Ok(()) => {
 					crate::wake::report(node, &session, activity, pane, person);
+					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
 					match hint {
 						_ if notes => ApiResponse::Registered {
@@ -355,6 +356,14 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::Traffic { events }
 		}
+		ApiRequest::Handoff => {
+			let m = crate::handoff::move_all(node, "asked").await;
+			ApiResponse::Handoff {
+				target: m.target,
+				opened: m.opened,
+				note: m.note,
+			}
+		}
 		ApiRequest::Shutdown => {
 			send(w, &ApiResponse::Ok).await?;
 			node.shutdown.send_replace(true);
@@ -438,7 +447,7 @@ async fn drain(mut rx: mpsc::Receiver<StashEvent>, w: &mut OwnedWriteHalf) -> st
 
 /// Send a chat. Without attachments: one envelope (unicast, or broadcast plus local delivery). With them, each
 /// destination node gets its own drop and its own message; sessions here get the original files.
-async fn send_chat(
+pub(crate) async fn send_chat(
 	node: &Arc<Node>,
 	target: ChatTarget,
 	text: String,

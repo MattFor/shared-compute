@@ -154,6 +154,11 @@ pub mod kind {
 	pub const NOTES: u16 = 11;
 	/// [`crate::WorkspaceFrame`], only to nodes whose `NodeInfo.workspace_from` names the sender.
 	pub const WORKSPACE: u16 = 12;
+	/// [`crate::handoff::HandoffMsg`] that stages a session, only to nodes whose `NodeInfo.handoff_from` names the
+	/// sender.
+	pub const HANDOFF: u16 = 13;
+	/// [`crate::handoff::HandoffMsg`] `Go` and `Done`: ahead of staged bytes on a link.
+	pub const HANDOFF_GO: u16 = 14;
 	/// [`crate::crypto::Sealed`]: a unicast body sealed to the destination's prekey; the real kind is inside.
 	pub const SEALED: u16 = 0x8000;
 }

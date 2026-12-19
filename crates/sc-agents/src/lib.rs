@@ -123,6 +123,36 @@ pub fn agent_names() -> Vec<&'static str> {
 	adapters().iter().map(|a| a.name()).collect()
 }
 
+/// The command line that opens agent `name` interactively with first prompt `prompt` (a fixed line of the daemon's,
+/// never another node's text), resuming session `resume` where the agent can. No permission flags: the agent runs
+/// with this machine's own defaults. `None` for an agent this does not know. Antigravity takes no first prompt.
+pub fn interactive_argv(name: &str, resume: Option<&str>, prompt: &str) -> Option<Vec<String>> {
+	let v: Vec<&str> = match (name, resume) {
+		("claude", Some(id)) => vec!["claude", "--resume", id, prompt],
+		("claude", None) => vec!["claude", prompt],
+		("codex", _) => vec!["codex", prompt],
+		("copilot", _) => vec!["copilot", "-i", prompt],
+		("cursor", _) => vec!["cursor-agent", prompt],
+		("vibe", _) => vec!["vibe", prompt],
+		("antigravity" | "agy", _) => vec!["agy"],
+		_ => return None,
+	};
+	Some(v.into_iter().map(String::from).collect())
+}
+
+/// Where Claude Code keeps the transcript of session `id` started in folder `cwd`: `projects/` under its config
+/// folder, in a folder named after `cwd` with every character but ASCII letters and digits made `-`.
+pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
+	let slug: String = cwd
+		.chars()
+		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+		.collect();
+	agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
+		.join("projects")
+		.join(slug)
+		.join(format!("{id}.jsonl"))
+}
+
 /// Default time limit of a headless agent run (`shared-compute agent`, MCP `run_agent`), in seconds.
 pub const AGENT_TIMEOUT_S: u64 = 1800;
 

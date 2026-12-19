@@ -1201,7 +1201,9 @@ fn broadcast_kind(k: u16) -> bool {
 fn class_of(k: u16) -> Class {
 	match k {
 		kind::NODE_INFO | kind::HEARTBEAT => Class::Gossip,
-		kind::CHAT | kind::CHAT_RECEIPT | kind::E2E_ACK | kind::NOTICE | kind::PRESENCE_TOUCH => Class::Control,
+		kind::CHAT | kind::CHAT_RECEIPT | kind::E2E_ACK | kind::NOTICE | kind::PRESENCE_TOUCH | kind::HANDOFF_GO => {
+			Class::Control
+		}
 		_ => Class::Bulk,
 	}
 }

@@ -226,6 +226,9 @@ enum Cmd {
 		#[arg(long)]
 		active: bool,
 	},
+	/// Move this machine's live agent sessions to another own machine, as a shutdown does (`[handoff]`).
+	#[command(subcommand)]
+	Handoff(HandoffCmd),
 	/// Recent messages sent or delivered here.
 	Traffic {
 		/// Only the last SECS seconds.
@@ -295,6 +298,12 @@ enum Cmd {
 		/// the messages when the session is woken.
 		event: String,
 	},
+}
+
+#[derive(Debug, Subcommand)]
+enum HandoffCmd {
+	/// Open every live session here on the best own machine now; the sessions here keep running.
+	Now,
 }
 
 #[derive(Debug, Subcommand)]
@@ -733,6 +742,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
+		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
 		Cmd::Integrate {
 			agents: names,
 			write,

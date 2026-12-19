@@ -38,6 +38,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 mod api;
+mod handoff;
 mod hint;
 mod mdns;
 mod node;
@@ -351,6 +352,7 @@ async fn serve(
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
 		wake: Mutex::new(wake::Wake::started()),
+		handoff: Mutex::new(handoff::Handoff::started()),
 		touches: Default::default(),
 		traffic: Default::default(),
 		group_refusal: Default::default(),
@@ -407,6 +409,7 @@ async fn serve(
 	tasks.spawn(node.clone().probe_loop());
 	tasks.spawn(node.clone().housekeeping());
 	tasks.spawn(wake::task(node.clone()));
+	tasks.spawn(handoff::task(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({
@@ -427,9 +430,18 @@ async fn serve(
 	}
 
 	let mut stop = node.shutdown.subscribe();
-	tokio::select! {
-		_ = stop.wait_for(|s| *s) => {}
-		r = signal::stopped()? => info!("{r}"),
+	let signalled = tokio::select! {
+		_ = stop.wait_for(|s| *s) => false,
+		r = signal::stopped()? => {
+			info!("{r}");
+			true
+		}
+	};
+	// A stop signal moves sessions only while the machine itself goes down, before anything else stops.
+	let handoff_on = node.cfg().handoff.enabled;
+	if signalled && handoff_on && handoff::going_down().await {
+		let m = handoff::move_all(&node, "shutdown").await;
+		info!(target = %m.target, sessions = m.opened.len(), "sessions moved at the stop signal {}", m.note);
 	}
 
 	let jobs: Vec<JobId> = node

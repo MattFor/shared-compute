@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Agent sessions can move when a machine shuts down (`[handoff]`, off by default). Each live session opens again on
+  the best other own machine: Claude Code resumes its conversation, other agents start fresh with a record of what
+  the session was doing, and the uncommitted work waits there as a patch. A session that ran in a tmux session
+  opens as a new window of the tmux session of the same name. The person gets a notice, a push, a message or a
+  command of their own, as they choose. `shared-compute handoff now` moves the sessions by hand, and a low battery
+  can too.
+
 ## [1.0.4] - 00:27 CET 14-12-2026
 
 ### Fixed

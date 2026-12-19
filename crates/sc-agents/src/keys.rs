@@ -159,6 +159,33 @@ fn runs(procs: &dyn Procs, pane_pid: u32, agent_pid: u32, owns: &dyn Fn(&ProcInf
 /// Whether this system has keys wakes at all (tmux).
 pub const AVAILABLE: bool = sys::AVAILABLE;
 
+/// The name of the tmux session that `pane` is in, when its server answers.
+pub fn session_of(pane: &Pane, path: &str) -> Option<String> {
+	let out = sys::tmux(
+		pane,
+		path,
+		&["display-message", "-p", "-t", &pane.pane, "#{session_name}"],
+	)
+	.ok()?;
+	Some(out.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Run `argv` (no shell) in a new window named `name` of tmux session `session` on this user's default server, in
+/// folder `cwd`, without selecting it; the session is made when missing. Returns `SESSION:WINDOW`.
+pub fn open_window(path: &str, session: &str, cwd: &str, name: &str, argv: &[String]) -> Result<String, String> {
+	let exact = format!("={session}");
+	let into = format!("{exact}:");
+	let fmt = "#{session_name}:#{window_index}";
+	let mut args: Vec<&str> = if sys::tmux_default(path, &["has-session", "-t", &exact]).is_ok() {
+		vec!["new-window", "-d", "-P", "-F", fmt, "-t", &into]
+	} else {
+		vec!["new-session", "-d", "-P", "-F", fmt, "-s", session]
+	};
+	args.extend(["-c", cwd, "-n", name, "--"]);
+	args.extend(argv.iter().map(String::as_str));
+	Ok(sys::tmux_default(path, &args)?.trim().to_string())
+}
+
 #[cfg(unix)]
 mod sys {
 	use sc_proto::api::Pane;
@@ -175,19 +202,28 @@ mod sys {
 	/// only what tmux needs: the client sends all of it to whatever listens on the socket.
 	pub(super) fn tmux(pane: &Pane, path: &str, args: &[&str]) -> Result<String, String> {
 		let mut c = Command::new("tmux");
-		c.arg("-S")
-			.arg(&pane.socket)
-			.args(args)
-			.env_clear()
-			.env("PATH", path)
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped());
+		c.arg("-S").arg(&pane.socket).args(args).env_clear().env("PATH", path);
 		for k in ["HOME", "TMUX_TMPDIR"] {
 			if let Some(v) = std::env::var_os(k) {
 				c.env(k, v);
 			}
 		}
+		run(c, args)
+	}
+
+	/// One tmux command against this user's default server, with this process's environment: a server it starts
+	/// passes that on to the programs in it.
+	pub(super) fn tmux_default(path: &str, args: &[&str]) -> Result<String, String> {
+		let mut c = Command::new("tmux");
+		c.args(args)
+			.env_remove("TMUX")
+			.env_remove("TMUX_PANE")
+			.env("PATH", path);
+		run(c, args)
+	}
+
+	fn run(mut c: Command, args: &[&str]) -> Result<String, String> {
+		c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 		let mut child = c.spawn().map_err(|e| format!("tmux: {e}"))?;
 		// Read while it runs: a full pipe would stall it.
 		fn read(p: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
@@ -279,6 +315,11 @@ mod sys {
 
 	/// No tmux here.
 	pub(super) fn tmux(_pane: &Pane, _path: &str, _args: &[&str]) -> Result<String, String> {
+		Err("no tmux on this system".into())
+	}
+
+	/// No tmux here.
+	pub(super) fn tmux_default(_path: &str, _args: &[&str]) -> Result<String, String> {
 		Err("no tmux on this system".into())
 	}
 

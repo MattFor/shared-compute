@@ -194,6 +194,12 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 	} else {
 		cfg.notify.command.clone()
 	};
+	spawn_command(node, cmd, from, b.notice);
+}
+
+/// Run `cmd` for notice `n` from `from` in the background, with the notice in `SC_*` variables, in one of the
+/// notify command slots.
+pub(crate) fn spawn_command(node: &Node, cmd: String, from: &str, n: Notice) {
 	if cmd.trim().is_empty() {
 		debug!(from = %from, "a notice arrived but this node shows none");
 		return;
@@ -202,7 +208,6 @@ pub(crate) fn show(node: &Node, from: &str, b: NoticeBody) {
 	let Ok(slot) = node.notify_slots.clone().try_acquire_owned() else {
 		return debug!(from = %from, "dropped a notice: notify commands are all busy");
 	};
-	let n = b.notice;
 	// Values travel only in the environment, never in the command text; NUL cannot be in either.
 	let clean = |s: &str| s.replace('\0', "");
 	let mut env: Vec<(String, String)> = node.desktop_now().into_iter().collect();

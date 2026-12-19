@@ -226,6 +226,11 @@ impl Wake {
 		changed
 	}
 
+	/// A session's tmux pane and when its hooks last reported (wall clock, ms), as handoff stages it.
+	pub(crate) fn seen(&self, k: &Key) -> Option<(Option<Pane>, u64)> {
+		self.sessions.get(k).map(|s| (s.pane.clone(), s.at_ms))
+	}
+
 	/// Why native wake was last found off here, for `status`.
 	pub(crate) fn foreground_line(&self) -> Option<String> {
 		self.foreground.as_ref().map(|((agent, id), at)| {

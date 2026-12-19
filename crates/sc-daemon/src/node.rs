@@ -63,6 +63,8 @@ pub(crate) struct Node {
 	pub sessions: Mutex<Sessions>,
 	/// What each local session's hooks last said, its waiter and its wakes.
 	pub wake: Mutex<crate::wake::Wake>,
+	/// Sessions staged for a move, and what other nodes staged here.
+	pub(crate) handoff: Mutex<crate::handoff::Handoff>,
 	/// Local time of the latest prompt typed at each node (this one, or one an ssh session came from).
 	pub touches: Mutex<HashMap<String, u64>>,
 	pub traffic: Mutex<VecDeque<TrafficEvent>>,
@@ -427,6 +429,7 @@ impl Node {
 			return false;
 		};
 		hb.presence.prompt_age_ms = lock(&self.touches).get(&self.me).map(|t| now_ms().saturating_sub(*t));
+		hb.presence.leaving = lock(&self.handoff).leaving;
 		let metered = hb.net.metered;
 		// The sample took time: publish the slots of now, so a slow beat never undoes a newer one.
 		hb.slots = self.executor.slots();
@@ -590,7 +593,7 @@ impl Node {
 		});
 	}
 
-	pub async fn on_event(&self, ev: MeshEvent) {
+	pub async fn on_event(self: &Arc<Self>, ev: MeshEvent) {
 		match ev {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
@@ -607,7 +610,7 @@ impl Node {
 		}
 	}
 
-	async fn on_delivery(&self, d: Delivery) {
+	async fn on_delivery(self: &Arc<Self>, d: Delivery) {
 		let Delivery {
 			id,
 			from,
@@ -696,6 +699,9 @@ impl Node {
 			},
 			kind::NOTES => crate::notes::deliver(self, &from, &body),
 			kind::WORKSPACE => crate::workspace::deliver(self, &from, &body, sandbox).await,
+			kind::HANDOFF | kind::HANDOFF_GO => {
+				crate::handoff::deliver(self, &from, &body, &allow, sandbox, group.as_deref()).await
+			}
 			// A touch steers where notices go: only from a node this one sends notices to.
 			kind::PRESENCE_TOUCH if self.mesh.may_send(&from, Grant::Notify) => {
 				if let Ok(t) = from_cbor::<PresenceTouch>(&body)
@@ -1089,6 +1095,7 @@ pub(crate) fn info_of(
 		notes_from: sc_notes::notes_from(cfg),
 		notes_signed: true,
 		workspace_from: sc_workspace::workspace_from(cfg),
+		handoff_from: crate::handoff::handoff_from(cfg),
 		job_resume: cfg.jobs.resume,
 		sessions,
 		..Default::default()

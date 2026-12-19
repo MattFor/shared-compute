@@ -449,6 +449,25 @@ pub async fn traffic(paths: &Paths, since: Option<u64>, json: bool) -> Result<()
 	Ok(())
 }
 
+/// `handoff now`: one line per moved session; exit 1 when none opened.
+pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
+	let ApiResponse::Handoff { target, opened, note } = ask(paths, ApiRequest::Handoff).await? else {
+		return Err(anyhow!("unexpected answer to handoff"));
+	};
+	if json {
+		out::json(&json!({"target": target, "opened": opened, "note": note}))?;
+	} else {
+		for o in &opened {
+			let at = if o.at.is_empty() { "not opened" } else { &o.at };
+			println!("{target}: {at} ({})", o.note);
+		}
+		if !note.is_empty() {
+			println!("{note}");
+		}
+	}
+	Ok(if opened.iter().any(|o| !o.at.is_empty()) { 0 } else { 1 })
+}
+
 /// `doctor`: every check on one line each; exit 1 when something essential is wrong.
 pub async fn doctor(paths: &Paths) -> Result<i32> {
 	let mut bad = false;

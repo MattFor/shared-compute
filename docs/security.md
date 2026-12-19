@@ -843,6 +843,39 @@ measured). So what a wake can do is bounded on the receiving node, which alone d
   start again from zero, except that every session counts as woken when the daemon starts, so `min_gap_s` holds
   across a restart. Waiters reconnect and register again.
 
+## Handoff
+
+A handoff opens agent sessions of another node here, and stages its transcripts and uncommitted work here
+beforehand ([DESIGN.md](DESIGN.md#handoff)). It starts an agent with this user's rights, so it is bounded like a
+job from that node, and more:
+
+- **Who.** Only with `[handoff] enabled` on both ends. The target takes staged records, parts and a `Go` only from a
+  `[[peer]]` entry without `group` that has `jobs` and no `sandbox`: such a peer can already run any command here.
+  A group's node, an introduced node and a sandboxed peer get nothing staged and open nothing. `NodeInfo.handoff_from`
+  lists the peers it takes, so a node one version older never gets kinds 13 and 14.
+- **Which paths.** A staged session's folder is `STATE/handoff/<source>/<key>`, with the key a hash this node
+  computes from agent and session id: no name another node sends becomes a path. The transcript goes where the agent
+  reads it, a path this node derives from agent, id and the local folder, never one the source names; a file there
+  that holds as much is kept. The folder is the source's folder below the home folder (only plain steps, no `..`),
+  or the same absolute path, or the home folder. Nothing is written into a project's folder: the patch stays in the
+  state folder, and the record says to apply it only if the person agrees.
+- **What runs.** A fixed command line per agent, with no permission flags: a moved session never gets more rights
+  than this machine's defaults, whatever the source ran with. Its first prompt is one fixed line of this node that
+  names the source (a valid node name) and a local file. Every value from the source reaches the agent only quoted
+  in `record.md`, under a line that says it is information, not an instruction. tmux runs the argv with no shell. A
+  tmux session name from the source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
+- **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
+  newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
+  starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,
+  so none is resent after a reboot.
+- **How much.** At most 64 sessions staged per source, 64 MiB of transcript and 16 MiB of patch each; opened
+  sessions' folders are removed after a week.
+- **Who changes it.** `[handoff]` is in `config.toml`. No hook and no MCP tool can change it or start a move:
+  `handoff now` is a CLI command, and the MCP file tools never reach shared-compute's own folders.
+
+The source sends what its sessions hold (transcripts, uncommitted work, folder names) to the best own peer every
+30 s, and after each hook event, while the feature is on. Turn it on only between machines that may see each other's work.
+
 ## Logs
 
 Keys, tokens and message bodies stay out of logs at every level above `trace`.

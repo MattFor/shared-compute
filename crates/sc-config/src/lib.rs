@@ -204,6 +204,8 @@ pub struct Config {
 	pub notes: NotesConfig,
 	/// A project's folder on several own machines.
 	pub workspace: WorkspaceConfig,
+	/// Moving live agent sessions to another own machine when this one shuts down.
+	pub handoff: HandoffConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
 	/// Finding peers on the local network.
@@ -488,6 +490,49 @@ impl Default for LimitsConfig {
 			files_mb_per_node: 2048,
 			notices_per_minute: 10,
 			notify_commands: 2,
+		}
+	}
+}
+
+/// The values `[handoff] tell` takes.
+pub const HANDOFF_TELL: [&str; 5] = ["notice", "tmux", "push", "session", "command"];
+
+/// A tmux session name a moved session may open in: 1 to 64 letters, digits, `_`, `-` or `.` (tmux would read `:`
+/// as a window and a leading `=` or `-` otherwise).
+pub fn is_tmux_session(s: &str) -> bool {
+	(1..=64).contains(&s.len())
+		&& !s.starts_with(['-', '.'])
+		&& s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// `[handoff]`: live agent sessions open again on another own machine when this one shuts down (DESIGN.md, Agents,
+/// Handoff).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffConfig {
+	/// Take part: stage sessions here, move them at a shutdown, and open sessions other own nodes move here.
+	pub enabled: bool,
+	/// Also move them when a battery discharges to this percentage; 0: never.
+	pub battery_percent: u8,
+	/// How the person learns of a moved session: `notice`, `tmux`, `push`, `session`, `command`.
+	pub tell: Vec<String>,
+	/// tmux session for a moved session that ran in none, or for all when `tell` lacks `tmux`.
+	pub tmux_session: String,
+	/// Session address that gets a message per moved session (`tell` has `session`).
+	pub session: String,
+	/// Shell command run per moved session with the notice in `SC_*` variables (`tell` has `command`).
+	pub command: String,
+}
+
+impl Default for HandoffConfig {
+	fn default() -> Self {
+		Self {
+			enabled: false,
+			battery_percent: 0,
+			tell: vec!["notice".into()],
+			tmux_session: "handoff".into(),
+			session: String::new(),
+			command: String::new(),
 		}
 	}
 }
@@ -1101,6 +1146,16 @@ impl Config {
 	pub fn validate(&self) -> Result<()> {
 		if !is_name(&self.name) {
 			bail!("name {:?} must be lowercase kebab-case", self.name)
+		}
+		let h = &self.handoff;
+		if let Some(t) = h.tell.iter().find(|t| !HANDOFF_TELL.contains(&t.as_str())) {
+			bail!("[handoff] tell: {t:?} is none of {}", HANDOFF_TELL.join(", "))
+		}
+		if h.battery_percent > 100 {
+			bail!("[handoff] battery_percent must be 0 to 100")
+		}
+		if !is_tmux_session(&h.tmux_session) {
+			bail!("[handoff] tmux_session must be 1 to 64 letters, digits, '_', '-' or '.'")
 		}
 		let mut groups = std::collections::BTreeSet::new();
 		for g in &self.groups {

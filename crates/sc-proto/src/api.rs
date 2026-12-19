@@ -317,6 +317,8 @@ pub enum ApiRequest {
 	},
 	/// This node's mirrors; answers `Mirrors`.
 	Mirrors,
+	/// Move this node's live sessions now, as a shutdown would (`handoff now`); answers `Handoff`.
+	Handoff,
 	/// Stop the daemon.
 	Shutdown,
 	/// Stop the daemon but keep the jobs this node asked for that a new daemon can take up; answers `JobList` with
@@ -404,6 +406,15 @@ pub enum ApiResponse {
 	Traffic {
 		/// Events, oldest first.
 		events: Vec<TrafficEvent>,
+	},
+	/// What a `Handoff` did.
+	Handoff {
+		/// The node the sessions went to; empty when none could take them.
+		target: String,
+		/// One entry per session, as the target reported it; empty when it did not answer in time.
+		opened: Vec<crate::handoff::Opened>,
+		/// Why nothing moved, when nothing did.
+		note: String,
 	},
 	/// One event of a stash operation.
 	StashEvent(StashEvent),
