@@ -173,17 +173,26 @@ pub fn session_of(pane: &Pane, path: &str) -> Option<String> {
 /// Run `argv` (no shell) in a new window named `name` of tmux session `session` on this user's default server, in
 /// folder `cwd`, without selecting it; the session is made when missing. Returns `SESSION:WINDOW`.
 pub fn open_window(path: &str, session: &str, cwd: &str, name: &str, argv: &[String]) -> Result<String, String> {
+	const FMT: &str = "#{session_name}:#{window_index}";
+	let open = |head: &[&str]| {
+		let mut args = head.to_vec();
+		args.extend(["-c", cwd, "-n", name, "--"]);
+		args.extend(argv.iter().map(String::as_str));
+		sys::tmux_default(path, &args).map(|o| o.trim().to_string())
+	};
 	// The trailing `:` keeps a `.` in the name from being read as a pane.
 	let into = format!("={session}:");
-	let fmt = "#{session_name}:#{window_index}";
-	let mut args: Vec<&str> = if sys::tmux_default(path, &["has-session", "-t", &into]).is_ok() {
-		vec!["new-window", "-d", "-P", "-F", fmt, "-t", &into]
-	} else {
-		vec!["new-session", "-d", "-P", "-F", fmt, "-s", session]
-	};
-	args.extend(["-c", cwd, "-n", name, "--"]);
-	args.extend(argv.iter().map(String::as_str));
-	Ok(sys::tmux_default(path, &args)?.trim().to_string())
+	if sys::tmux_default(path, &["has-session", "-t", &into]).is_ok() {
+		return open(&["new-window", "-d", "-P", "-F", FMT, "-t", &into]);
+	}
+	open(&["new-session", "-d", "-P", "-F", FMT, "-s", session]).or_else(|e| {
+		// tmux before 3.7 made `a.b` into `a_b`, so an earlier move's session has that name.
+		let old = format!("={}:", session.replace('.', "_"));
+		if old == into || sys::tmux_default(path, &["has-session", "-t", &old]).is_err() {
+			return Err(e);
+		}
+		open(&["new-window", "-d", "-P", "-F", FMT, "-t", &old])
+	})
 }
 
 #[cfg(unix)]
@@ -681,6 +690,34 @@ mod tests {
 		assert_eq!(
 			type_line(&bad, 1, ANY, NOW, MARKER, "", KEYS_LINE),
 			Err("not a tmux pane".into())
+		);
+	}
+
+	/// tmux before 3.7 made `work.main` into `work_main`: the next move opens a window of that session.
+	#[test]
+	fn a_session_that_old_tmux_renamed_gets_the_next_window() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = tempfile::tempdir().unwrap();
+		let log = dir.path().join("log");
+		let fake = dir.path().join("tmux");
+		let script = format!(
+			"#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1 $3\" in\n'has-session =work_main:') ;;\nhas-session*) exit 1 ;;\n\
+			 new-session*) echo 'duplicate session: work_main' >&2; exit 1 ;;\nnew-window*) echo work_main:2 ;;\nesac\n",
+			log.display()
+		);
+		std::fs::write(&fake, script).unwrap();
+		std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+		let path = dir.path().display().to_string();
+		let at = open_window(&path, "work.main", "/", "claude-x", &["true".into()]);
+		assert_eq!(at, Ok("work_main:2".into()));
+		let calls = std::fs::read_to_string(&log).unwrap();
+		assert!(
+			calls
+				.lines()
+				.last()
+				.unwrap()
+				.starts_with("new-window -d -P -F #{session_name}:#{window_index} -t =work_main: "),
+			"{calls}"
 		);
 	}
 }
