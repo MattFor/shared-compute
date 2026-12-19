@@ -89,6 +89,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	if let Some(reason) = &s.last_group_refusal {
 		rows.push(row(["recent group refusal", reason]));
 	}
+	if let Some(reason) = &s.last_handoff_refusal {
+		rows.push(row(["recent handoff refusal", reason]));
+	}
 	out::table(&rows);
 	if let Some(h) = &s.hint {
 		println!("\n{h}");
@@ -542,6 +545,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 	line(true, "daemon", format!("{} as node {}", st.software, st.name));
 	if let Some(reason) = &st.last_group_refusal {
 		println!("WARN  group job {reason}");
+	}
+	if let Some(reason) = &st.last_handoff_refusal {
+		println!("WARN  handoff {reason}");
 	}
 	for l in &st.links {
 		line(

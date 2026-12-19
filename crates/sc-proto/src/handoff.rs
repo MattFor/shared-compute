@@ -84,10 +84,13 @@ pub enum HandoffMsg {
 		/// Whether its folder exists on the target.
 		folder: bool,
 	},
-	/// The session ended: forget it (source to target).
-	End {
-		/// The session's key.
-		key: String,
+	/// The sessions the source stages now, sent when the list changes, to a target that came back, and every 10
+	/// minutes (source to target). The target deletes every other session it holds from that source.
+	Keep {
+		/// `Staged::boot_ms` of the source's run.
+		boot_ms: u64,
+		/// Keys of its live sessions.
+		keys: Vec<String>,
 	},
 	/// The source shuts down: open these sessions (source to target).
 	Go {

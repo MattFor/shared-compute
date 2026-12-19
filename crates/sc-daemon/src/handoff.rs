@@ -35,8 +35,12 @@ const MAX_SESSIONS: usize = 64;
 const GO_MAX_AGE_MS: u64 = 60_000;
 /// How long the source waits for the target's `Done`.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
-/// Opened sessions' folders are kept this long, then removed.
-const DONE_KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Opened sessions' folders, and staged ones that no `Keep` named for this long, are then removed.
+const KEEP_MS: u64 = 7 * 24 * 3600 * 1000;
+/// A target gets the list of live sessions again after this long, even when it did not change.
+const KEEP_EVERY_MS: u64 = 10 * 60 * 1000;
+/// How long a refusal shows in `status`.
+const REFUSAL_SHOWS_MS: u64 = 3600 * 1000;
 
 /// Handoff state of this node, as source and as target.
 #[derive(Default)]
@@ -53,8 +57,12 @@ pub(crate) struct Handoff {
 	moved: BTreeSet<String>,
 	/// The `Done` a `Go` waits for.
 	waiting: Option<(String, oneshot::Sender<Vec<Opened>>)>,
+	/// The list of live sessions each target got last, and when.
+	kept: BTreeMap<String, (BTreeSet<String>, u64)>,
 	/// Target side: the newest `boot_ms` each source staged with.
 	boots: BTreeMap<String, u64>,
+	/// Target side: when and why this node last refused a staged session.
+	refusal: Option<(u64, String)>,
 	/// A hook reported: stage soon.
 	poke: Arc<tokio::sync::Notify>,
 }
@@ -155,10 +163,12 @@ pub(crate) async fn task(node: Arc<Node>) {
 	}
 	let poke = lock(&node.handoff).poke.clone();
 	loop {
-		let on = node.cfg().handoff.enabled && !lock(&node.handoff).leaving;
-		if on {
+		let cfg = node.cfg();
+		if cfg.handoff.enabled && !lock(&node.handoff).leaving {
 			stage(&node).await;
 		}
+		// Also while off: what other nodes staged here goes once they may no longer stage.
+		tidy(&root(&node), &handoff_from(&cfg), now_ms());
 		tokio::time::sleep(STAGE_GAP).await;
 		let _ = tokio::time::timeout(STAGE_EVERY - STAGE_GAP, poke.notified()).await;
 	}
@@ -266,21 +276,37 @@ async fn stage(node: &Arc<Node>) {
 			}
 		}
 	}
-	// Sessions that ended: their targets forget them.
-	let gone: Vec<(String, Vec<String>)> = {
+	// Each target learns which sessions still live; it deletes the rest, also those that ended while this daemon
+	// was down or the target was away.
+	let (boot_ms, to) = {
 		let mut h = lock(&node.handoff);
-		let ended: Vec<String> = h.staged.keys().filter(|k| !keys.contains(*k)).cloned().collect();
-		ended
-			.into_iter()
-			.filter_map(|k| h.staged.remove(&k).map(|s| (k, s.sent.into_iter().collect())))
-			.collect()
+		h.staged.retain(|k, _| keys.contains(k));
+		h.have.retain(|(_, k), _| keys.contains(k));
+		h.kept.retain(|n, _| ranked.contains(n));
+		let now = now_ms();
+		let to: Vec<String> = ranked
+			.iter()
+			.filter(|n| {
+				h.kept
+					.get(*n)
+					.is_none_or(|(k, at)| *k != keys || now.saturating_sub(*at) > KEEP_EVERY_MS)
+			})
+			.cloned()
+			.collect();
+		for n in &to {
+			h.kept.insert(n.clone(), (keys.clone(), now));
+		}
+		(h.boot_ms, to)
 	};
-	for (key, nodes) in gone {
-		for n in nodes {
-			send(node, &n, kind::HANDOFF, &HandoffMsg::End { key: key.clone() }).await;
+	let keep = HandoffMsg::Keep {
+		boot_ms,
+		keys: keys.into_iter().collect(),
+	};
+	for n in to {
+		if !send(node, &n, kind::HANDOFF, &keep).await {
+			lock(&node.handoff).kept.remove(&n);
 		}
 	}
-	tidy(&root(node));
 }
 
 /// Where to go on in the transcript and its bytes from there, up to its last whole line and at most
@@ -397,22 +423,95 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 	out
 }
 
-/// Remove opened sessions' folders older than [`DONE_KEEP_MS`].
-fn tidy(root: &Path) {
-	let now = now_ms();
+/// Remove what sources staged under `root` that can no longer open: every staged session of a node not in `from`
+/// (the nodes that may stage here now), staged sessions that no `Keep` named for [`KEEP_MS`], and opened sessions'
+/// folders older than that.
+fn tidy(root: &Path, from: &[String], now: u64) {
 	let Ok(sources) = std::fs::read_dir(root) else { return };
 	for s in sources.flatten() {
+		let source = s.file_name().to_string_lossy().into_owned();
+		// Only source folders: the git scratch folder has a "." in its name, which no node name has.
+		if !is_name(&source) {
+			continue;
+		}
+		let allowed = from.contains(&source);
 		let Ok(entries) = std::fs::read_dir(s.path()) else {
 			continue;
 		};
 		for e in entries.flatten() {
 			let name = e.file_name().to_string_lossy().into_owned();
-			let done_ms = name.rsplit_once('.').and_then(|(_, ms)| ms.parse::<u64>().ok());
-			if done_ms.is_some_and(|ms| now.saturating_sub(ms) > DONE_KEEP_MS) {
+			let old = match name.split_once('.') {
+				Some((_, ms)) => ms.parse::<u64>().is_ok_and(|ms| now.saturating_sub(ms) > KEEP_MS),
+				None => !allowed || age_ms(&e.path().join("state.json"), now) > KEEP_MS,
+			};
+			if old {
 				let _ = std::fs::remove_dir_all(e.path());
 			}
 		}
 	}
+}
+
+/// How long ago `path` changed; very long when it is missing.
+fn age_ms(path: &Path, now: u64) -> u64 {
+	std::fs::metadata(path)
+		.and_then(|m| m.modified())
+		.ok()
+		.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+		.map_or(u64::MAX, |d| now.saturating_sub(d.as_millis() as u64))
+}
+
+/// Target side: `from` stages with `boot_ms` now. A record from an older run is refused (`false`); a newer run
+/// deletes every staged session of the runs before, which no `Go` can open any more.
+fn newest_run(node: &Node, from: &str, boot_ms: u64) -> bool {
+	let newer = {
+		let mut h = lock(&node.handoff);
+		let b = h.boots.entry(from.into()).or_default();
+		if boot_ms < *b {
+			return false;
+		}
+		let newer = boot_ms > *b;
+		*b = boot_ms;
+		newer
+	};
+	if newer {
+		let dir = root(node).join(from);
+		for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+			let name = e.file_name().to_string_lossy().into_owned();
+			if is_key(&name) && read_state(&e.path()).is_none_or(|st| st.boot_ms < boot_ms) {
+				let _ = std::fs::remove_dir_all(e.path());
+			}
+		}
+	}
+	true
+}
+
+/// Target side: keep only the staged sessions of `dir` that `keys` names, and mark those as named now.
+fn keep_only(dir: &Path, keys: &BTreeSet<String>) {
+	for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+		let name = e.file_name().to_string_lossy().into_owned();
+		if !is_key(&name) {
+			continue;
+		}
+		if keys.contains(&name) {
+			let touch = std::fs::File::options()
+				.write(true)
+				.open(e.path().join("state.json"))
+				.and_then(|f| f.set_modified(std::time::SystemTime::now()));
+			if touch.is_ok() {
+				continue;
+			}
+		}
+		let _ = std::fs::remove_dir_all(e.path());
+	}
+}
+
+/// Why this node last refused a staged session, within the last hour.
+pub(crate) fn refusal(node: &Node) -> Option<String> {
+	lock(&node.handoff)
+		.refusal
+		.as_ref()
+		.filter(|(at, _)| now_ms().saturating_sub(*at) < REFUSAL_SHOWS_MS)
+		.map(|(_, why)| why.clone())
 }
 
 /// What a move did: the target, what it opened, and why nothing moved when nothing did.
@@ -565,7 +664,7 @@ pub(crate) async fn deliver(
 				send(node, from, kind::HANDOFF, &have).await;
 			}
 		}
-		HandoffMsg::Part { key, .. } | HandoffMsg::End { key } if !is_key(&key) => {
+		HandoffMsg::Part { key, .. } if !is_key(&key) => {
 			debug!(from = %from, "refused a handoff frame: its key is no key")
 		}
 		HandoffMsg::Part {
@@ -581,8 +680,11 @@ pub(crate) async fn deliver(
 				send(node, from, kind::HANDOFF, &have_of(&dir, key, st.as_ref())).await;
 			}
 		}
-		HandoffMsg::End { key } => {
-			let _ = std::fs::remove_dir_all(root(node).join(from).join(&key));
+		HandoffMsg::Keep { boot_ms, keys } => {
+			if newest_run(node, from, boot_ms) {
+				let keys: BTreeSet<String> = keys.into_iter().take(MAX_SESSIONS).collect();
+				keep_only(&root(node).join(from), &keys);
+			}
 		}
 		// Opening takes seconds: not on the mesh's delivery loop.
 		HandoffMsg::Go { boot_ms, at_ms, keys } => {
@@ -600,23 +702,21 @@ pub(crate) async fn deliver(
 fn take_state(node: &Node, from: &str, st: Staged) -> Option<HandoffMsg> {
 	// The key is this node's own hash: no name another node sends becomes a path.
 	let key = key_of(&st.agent, &st.id);
+	if !newest_run(node, from, st.boot_ms) {
+		debug!(from = %from, "ignored a handoff record from an earlier run of its node");
+		return None;
+	}
+	// Only sessions of the newest run are left here, and each `Keep` removes those that ended.
 	let dir = root(node).join(from);
 	let known = dir.join(&key).is_dir();
 	let count = std::fs::read_dir(&dir)
-		.map(|d| {
-			d.flatten()
-				.filter(|e| !e.file_name().to_string_lossy().contains('.'))
-				.count()
-		})
+		.map(|d| d.flatten().filter(|e| is_key(&e.file_name().to_string_lossy())).count())
 		.unwrap_or(0);
 	if !known && count >= MAX_SESSIONS {
-		debug!(from = %from, "refused a handoff record: {MAX_SESSIONS} sessions staged from it already");
+		let why = format!("{from} has {MAX_SESSIONS} live sessions staged here already; its next one does not move");
+		warn!("refused a staged session: {why}");
+		lock(&node.handoff).refusal = Some((now_ms(), why));
 		return None;
-	}
-	{
-		let mut h = lock(&node.handoff);
-		let b = h.boots.entry(from.into()).or_default();
-		*b = (*b).max(st.boot_ms);
 	}
 	let dir = dir.join(&key);
 	std::fs::create_dir_all(&dir).ok()?;

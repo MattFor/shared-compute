@@ -575,6 +575,9 @@ pub struct StatusInfo {
 	/// Why this node recently refused a group member's sandboxed job.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub last_group_refusal: Option<String>,
+	/// Why this node recently refused a session another own node staged here (handoff).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub last_handoff_refusal: Option<String>,
 	/// Why native wake was last found off for a session here (its agent ran the waiter in the foreground).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub wake_off: Option<String>,

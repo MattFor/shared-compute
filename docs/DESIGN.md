@@ -2263,7 +2263,18 @@ time) to every candidate target, when it changed. To the best candidate only it 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.
 A part that does not fit on what the target holds is answered the same way, and the source sends again from there.
-A session that ends sends `End`, and the target deletes its folder.
+Staged records have a life of their own on the target, so a lost frame or a daemon that was down leaves nothing
+behind for long:
+
+- Each round the source sends `Keep { boot_ms, keys }`, the keys of its live sessions, to every candidate whose list
+  changed, to one that came back, and to each every 10 minutes. The target deletes every other session it holds from
+  that source, and marks the named ones as current. A source with no live session sends an empty list.
+- A `State` or `Keep` from a newer run of the source deletes the sessions of its earlier runs, which no `Go` can open.
+  One from an older run is ignored.
+- The limit of 64 sessions per source counts only sessions of the newest run that the latest list did not remove.
+  A session over it is refused with a warning in the log and a line in `status` and `doctor` for an hour.
+- Every 30 s, also with `[handoff]` off, the target deletes the staged sessions of each source that is no longer in
+  its own `handoff_from` (all of them when it is off), and those no `Keep` named for 7 days.
 
 **Choosing the target.** Placement ranks the own nodes (`sc_jobs::place_with`): online, this node sends them jobs,
 they take jobs from it. Full job slots do not count, since a session is not a job. Only a node that lists this node
@@ -2278,7 +2289,7 @@ without custody, and waits for `Opened` up to 3 s. The target acts only when all
 - the sender is a config peer outside groups with `jobs` and no sandbox, and this node's `[handoff] enabled`;
 - `at_ms` is less than 60 s old, and `boot_ms` is the start time of the newest `State` from that node: a record from
   a run before the source came back is stale;
-- every key is 16 lowercase hex digits (also in `Part` and `End`), and it holds a `State` for it from that run. The
+- every key is 16 lowercase hex digits (also in `Part`), and it holds a `State` for it from that run. The
   folder is renamed to `KEY.MS` before the agent starts, so a repeat finds nothing; opened folders go after 7 days.
 
 **Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;

@@ -446,3 +446,33 @@ fn a_resume_id_never_reaches_the_agent_as_an_option() {
 		}
 	}
 }
+
+#[test]
+fn staged_sessions_go_once_unlisted_unallowed_or_old_and_opened_ones_after_a_week() {
+	let d = tempfile::tempdir().unwrap();
+	let mk = |source: &str, name: &str| {
+		let p = d.path().join(source).join(name);
+		std::fs::create_dir_all(&p).unwrap();
+		std::fs::write(p.join("state.json"), "{}").unwrap();
+		p
+	};
+	let (live, ended) = (mk("laptop", &"a".repeat(16)), mk("laptop", &"b".repeat(16)));
+	let now = now_ms();
+	let (opened, old) = (
+		mk("laptop", &format!("{}.{now}", "c".repeat(16))),
+		mk("laptop", &format!("{}.1", "d".repeat(16))),
+	);
+	let gone = mk("server", &"e".repeat(16));
+	let scratch = mk("work.tmp", "objects");
+	keep_only(&d.path().join("laptop"), &BTreeSet::from(["a".repeat(16)]));
+	assert!(live.is_dir() && !ended.exists(), "a Keep removes what it does not name");
+	tidy(d.path(), &["laptop".to_string()], now);
+	assert!(live.is_dir() && opened.is_dir() && scratch.is_dir());
+	assert!(!old.exists(), "an opened session's folder goes after a week");
+	assert!(
+		!gone.exists(),
+		"a node that may no longer stage here loses what it staged"
+	);
+	tidy(d.path(), &["laptop".to_string()], now + KEEP_MS + 60_000);
+	assert!(!live.exists(), "a staged session no Keep named for a week goes");
+}

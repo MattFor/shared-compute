@@ -869,8 +869,10 @@ job from that node, and more:
   newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
   starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,
   so none is resent after a reboot.
-- **How much.** At most 64 sessions staged per source, 64 MiB of transcript and 16 MiB of patch each; opened
-  sessions' folders are removed after a week.
+- **How much.** At most 64 live sessions staged per source, 64 MiB of transcript and 16 MiB of patch each. The
+  source's list of live sessions (`Keep`) removes the rest; a newer run of the source removes what its earlier runs
+  staged; a staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no
+  longer stage here, or `[handoff]` is off, what it staged goes within 30 s.
 - **Who changes it.** `[handoff]` is in `config.toml`. No hook and no MCP tool can change it or start a move:
   `handoff now` is a CLI command, and the MCP file tools never reach shared-compute's own folders.
 
