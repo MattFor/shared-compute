@@ -2277,9 +2277,12 @@ candidate target, when it changed. To the best candidate only it also sends:
   diff and textconv settings. No program the repository names runs. Hooks point to a folder that does not exist,
   and fsmonitor and the pager are off. A partial clone fetches no missing object (`GIT_NO_LAZY_FETCH`, and an empty
   `GIT_ALLOW_PROTOCOL` for older git), so no ssh command, upload-pack or credential helper starts. The split index
-  and the untracked cache are off, so nothing is written beside the repository's index. Each git command has 30 s,
-  and the diff is read only up to 16 MiB. A folder whose git config names a clean filter (Git LFS) is not read at
-  all: `git add` would run the filter, which may write into the repository's own store.
+  and the untracked cache are off, so nothing is written beside the repository's index. Git never looks inside a
+  submodule, where the submodule's own config would apply: `git add` leaves submodules out, and the diffs take
+  `--ignore-submodules=dirty` and `--submodule=short`. So a submodule commit moved only in its folder is not carried;
+  one staged in the index is. Each git command has 30 s, and the diff is read only up to 16 MiB. A folder whose git
+  config names a clean filter (Git LFS) is not read at all: `git add` would run the filter, which may write into the
+  repository's own store.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.

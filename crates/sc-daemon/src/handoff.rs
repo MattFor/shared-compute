@@ -514,6 +514,8 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			"--no-ext-diff",
 			"--no-textconv",
 			"--no-relative",
+			// Looking inside a submodule runs git there, under the submodule's own config.
+			"--ignore-submodules=dirty",
 			"-z",
 			"HEAD",
 		][..],
@@ -536,10 +538,30 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 		);
 		return out;
 	}
+	// `git add` runs git inside each submodule whose commit did not move, under the submodule's own config (its
+	// filters): submodules are left out of it. `MODE OBJECT STAGE<tab>PATH` per entry.
+	let Some(entries) = git(&["ls-files", "--stage", "-z"], None, 64 << 20).filter(|l| l.len() <= 64 << 20) else {
+		out.note = "git could not list the uncommitted work".into();
+		return out;
+	};
+	let mut spec = b":/\0".to_vec();
+	for e in entries.split(|b| *b == 0) {
+		if let Some(path) = e
+			.strip_prefix(b"160000 ")
+			.and_then(|r| r.splitn(2, |b| *b == b'\t').nth(1))
+		{
+			spec.extend_from_slice(b":(top,exclude,literal)");
+			spec.extend_from_slice(path);
+			spec.push(0);
+		}
+	}
+	let spec_file = tmp.join("pathspec");
+	let spec_arg = format!("--pathspec-from-file={}", spec_file.display());
 	// The copy keeps the index's time: git compares a file changed in the same second as the index by its content.
 	let copy = || -> std::io::Result<()> {
 		let _ = std::fs::remove_dir_all(tmp);
 		std::fs::create_dir_all(&objects)?;
+		std::fs::write(&spec_file, &spec)?;
 		std::fs::copy(index, &index_copy)?;
 		let at = std::fs::metadata(index)?.modified()?;
 		std::fs::File::options().write(true).open(&index_copy)?.set_modified(at)
@@ -560,9 +582,12 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 		"--no-relative",
 		"--src-prefix=a/",
 		"--dst-prefix=b/",
+		"--submodule=short",
+		"--ignore-submodules=dirty",
 		"HEAD",
 	];
-	let patch = git(&["add", "-A"], real, small).and_then(|_| git(&diff, real, PATCH_MAX));
+	let add = ["add", "-A", &spec_arg, "--pathspec-file-nul"];
+	let patch = git(&add, real, small).and_then(|_| git(&diff, real, PATCH_MAX));
 	let _ = std::fs::remove_dir_all(tmp);
 	match patch {
 		None => out.note = "git could not list the uncommitted work".into(),

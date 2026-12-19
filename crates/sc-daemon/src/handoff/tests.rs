@@ -785,3 +785,59 @@ fn reading_the_work_starts_no_program_the_repository_names() {
 		assert!(!mark.exists(), "reading the work ran the program of {keys:?}");
 	}
 }
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_starts_no_program_a_submodule_names() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	for moved in [false, true] {
+		let dir = d.path().join(if moved { "moved" } else { "dirty" });
+		let sub = dir.join("sub");
+		std::fs::create_dir_all(&sub).unwrap();
+		git_in(&sub, &dir, &["init", "-q", "-b", "main"]);
+		for text in ["s\n", "t\n"] {
+			std::fs::write(sub.join("s.txt"), text).unwrap();
+			git_in(&sub, &dir, &["add", "s.txt"]);
+			git_in(&sub, &dir, &["commit", "-q", "-m", text]);
+		}
+		let repo = repo_with_work(&dir);
+		git_in(&repo, &dir, &["submodule", "add", "-q", sub.to_str().unwrap(), "m"]);
+		git_in(&repo, &dir, &["commit", "-q", "-m", "m"]);
+		let m = repo.join("m");
+		if moved {
+			// Staged: a submodule commit only moved in its folder is not carried.
+			git_in(&m, &dir, &["checkout", "-q", "HEAD~1"]);
+			git_in(&repo, &dir, &["add", "m"]);
+		} else {
+			// The same length and an old time: git compares the content, through the submodule's filter.
+			std::fs::write(m.join("s.txt"), "u\n").unwrap();
+			let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+			std::fs::File::options()
+				.write(true)
+				.open(m.join("s.txt"))
+				.unwrap()
+				.set_modified(old)
+				.unwrap();
+		}
+		let (prog, mark) = (dir.join("prog"), dir.join("ran"));
+		std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display())).unwrap();
+		std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+		let p = prog.to_str().unwrap();
+		git_in(&repo, &dir, &["config", "diff.submodule", "diff"]);
+		for (k, v) in [("diff.external", p), ("filter.f.clean", p), ("core.fsmonitor", p)] {
+			git_in(&m, &dir, &["config", k, v]);
+		}
+		let info = repo.join(".git/modules/m/info");
+		std::fs::create_dir_all(&info).unwrap();
+		std::fs::write(info.join("attributes"), "* filter=f\n").unwrap();
+		let g = git_state(&repo, &dir.join("scratch"));
+		assert!(
+			!mark.exists(),
+			"moved {moved}: reading the work ran a program the submodule names"
+		);
+		let patch = String::from_utf8_lossy(&g.patch);
+		assert!(patch.contains("b/new.txt"), "{}{patch}", g.note);
+		assert_eq!(patch.contains("Subproject commit"), moved, "{patch}");
+	}
+}
