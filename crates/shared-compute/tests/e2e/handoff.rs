@@ -433,3 +433,23 @@ fn a_move_carries_the_transcript_lines_written_since_the_last_round() {
 		"the session resumed on b without its last turn"
 	);
 }
+
+#[test]
+fn a_move_says_so_when_the_last_turns_are_too_long_to_go_with_it() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	// More written since the latest round than a move carries.
+	let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+	let mut f = std::fs::OpenOptions::new().append(true).open(&p.transcript).unwrap();
+	f.write_all(line.repeat(1600).as_bytes()).unwrap();
+	drop(f);
+	let o = p.a.ok(&["handoff", "now"]);
+	assert!(o.stdout.contains("(resumed from "), "{}{}", o.stdout, o.stderr);
+	let done = std::fs::read_dir(p.staged()).unwrap().flatten().next().unwrap().path();
+	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
+	assert!(record.contains("did not arrive"), "{record}");
+	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj").display().to_string(), ID);
+	let placed = std::fs::read(placed).unwrap();
+	assert!(placed.ends_with(b"\n") && placed.len() > 16, "{}", placed.len());
+}

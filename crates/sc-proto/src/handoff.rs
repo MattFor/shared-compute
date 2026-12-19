@@ -33,6 +33,8 @@ pub struct Staged {
 	pub seq: u64,
 	/// When the source's daemon started: a `Go` from an earlier run is stale.
 	pub boot_ms: u64,
+	/// In a record that goes with a `Go`: the bytes of whole lines in the source's transcript then. 0: not known.
+	pub transcript_len: u64,
 }
 
 /// Which staged file a part belongs to.

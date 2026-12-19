@@ -23,6 +23,8 @@ const STAGE_EVERY: Duration = Duration::from_secs(30);
 const STAGE_GAP: Duration = Duration::from_secs(10);
 /// Bytes of one part.
 const PART: usize = 512 << 10;
+/// Transcript bytes a move sends with its `Go`, for all sessions together: what the latest round did not carry.
+const GO_TAIL: u64 = 1 << 20;
 /// Staging adds a part only while the link holds at most this much: a `Go` waits behind no more than that and a part.
 const STAGE_QUEUED: usize = 512 << 10;
 /// How long staging waits for a link to drain before it leaves the rest for the next round.
@@ -61,6 +63,9 @@ pub(crate) struct Handoff {
 	moved: BTreeSet<String>,
 	/// The `Done` a `Go` waits for.
 	waiting: Option<(String, oneshot::Sender<Vec<Opened>>)>,
+	/// The latest transcript parts sent, oldest first: node, key, offset, bytes. Those still queued when a `Go`
+	/// goes would arrive after it, so the move sends them again ahead of it.
+	sent_parts: std::collections::VecDeque<(String, String, u64, u64)>,
 	/// The list of live sessions each target got last, and when.
 	kept: BTreeMap<String, (BTreeSet<String>, u64)>,
 	/// Target side: the newest `boot_ms` each source staged with.
@@ -272,10 +277,7 @@ async fn stage(node: &Arc<Node>) {
 		// Before the target's first answer, from the start: it cuts what it holds there and writes it again.
 		if let (Some(home), "claude") = (home.as_ref(), s.agent.as_str()) {
 			let path = sc_agents::claude_transcript(home, &s.cwd, &s.id);
-			if let Some((at, tail)) = transcript_tail(&path, sent) {
-				lock(&node.handoff)
-					.have
-					.insert((best.clone(), key.clone()), (at + tail.len() as u64, true));
+			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES) {
 				send_parts(node, best, &key, StagedFile::Transcript, at, &tail).await;
 			}
 		}
@@ -313,17 +315,17 @@ async fn stage(node: &Arc<Node>) {
 	}
 }
 
-/// Where to go on in the transcript and its bytes from there, up to its last whole line and at most
-/// [`ROUND_BYTES`]: from `from`, or from the start when the file is shorter (it was written anew). `None` when
-/// there is nothing new or the file is over [`TRANSCRIPT_MAX`].
-fn transcript_tail(path: &Path, from: u64) -> Option<(u64, Vec<u8>)> {
+/// Where to go on in the transcript and its bytes from there, up to its last whole line and at most `max`: from
+/// `from`, or from the start when the file is shorter (it was written anew). `None` when there is nothing new or
+/// the file is over [`TRANSCRIPT_MAX`].
+fn transcript_tail(path: &Path, from: u64, max: u64) -> Option<(u64, Vec<u8>)> {
 	let mut f = std::fs::File::open(path).ok()?;
 	let len = f.metadata().ok()?.len();
 	if len > TRANSCRIPT_MAX {
 		return None;
 	}
 	let from = if len < from { 0 } else { from };
-	let take = (len - from).min(ROUND_BYTES);
+	let take = (len - from).min(max);
 	f.seek(SeekFrom::Start(from)).ok()?;
 	let mut buf = vec![0; take as usize];
 	f.read_exact(&mut buf).ok()?;
@@ -353,7 +355,16 @@ async fn send_parts(node: &Node, to: &str, key: &str, file: StagedFile, offset: 
 		if !send(node, to, kind::HANDOFF, &m).await {
 			return;
 		}
-		at += chunk.len() as u64;
+		let len = chunk.len() as u64;
+		if file == StagedFile::Transcript {
+			let mut h = lock(&node.handoff);
+			h.have.entry((to.into(), key.into())).or_insert((0, true)).0 = at + len;
+			h.sent_parts.push_back((to.into(), key.into(), at, len));
+			if h.sent_parts.len() > sc_mesh::QUEUE_FRAMES {
+				h.sent_parts.pop_front();
+			}
+		}
+		at += len;
 	}
 }
 
@@ -659,24 +670,71 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	let Some(target) = rank(node, None).into_iter().next() else {
 		return none("no own node takes handoffs from here now");
 	};
-	// The newest record of each session, ahead of the `Go` on the same fast lane.
+	// Staging stops adding parts for good.
+	lock(&node.handoff).leaving |= why == "shutdown";
+	// The newest record of each session, and where its transcript must go on from on the target: what it was sent,
+	// or less where parts are still queued, since those would arrive after the `Go`.
+	let queued = node.mesh.queued(&target) as u64;
 	let (boot_ms, records) = {
 		let h = lock(&node.handoff);
 		let live: BTreeSet<String> = node.sessions().iter().map(|s| key_of(&s.agent, &s.id)).collect();
-		let recs: Vec<Staged> = h
+		let mut redo: BTreeMap<&str, u64> = BTreeMap::new();
+		let mut left = queued;
+		for (_, k, at, len) in h.sent_parts.iter().rev().filter(|p| p.0 == target) {
+			if left == 0 {
+				break;
+			}
+			redo.entry(k.as_str()).and_modify(|a| *a = (*a).min(*at)).or_insert(*at);
+			left = left.saturating_sub(*len);
+		}
+		let recs: Vec<(Staged, u64)> = h
 			.staged
 			.iter()
 			.filter(|(k, _)| live.contains(*k) && !h.moved.contains(*k))
-			.map(|(_, s)| s.state.clone())
+			.map(|(k, s)| {
+				let sent = h.have.get(&(target.clone(), k.clone())).map_or(0, |x| x.0);
+				(s.state.clone(), redo.get(k.as_str()).map_or(sent, |r| (*r).min(sent)))
+			})
 			.collect();
 		(h.boot_ms, recs)
 	};
 	if records.is_empty() {
 		return none("no live session here is staged and not moved yet");
 	}
-	let keys: Vec<String> = records.iter().map(|r| r.key.clone()).collect();
-	for r in records {
+	let keys: Vec<String> = records.iter().map(|r| r.0.key.clone()).collect();
+	// The transcript lines since the latest round go with the records, ahead of the `Go` on the same fast lane.
+	let home = sc_config::home_dir().ok();
+	let mut budget = GO_TAIL;
+	for (mut r, from) in records {
+		let path = home
+			.as_ref()
+			.filter(|_| r.agent == "claude")
+			.map(|h| sc_agents::claude_transcript(h, &r.cwd, &r.id));
+		let len = path
+			.as_ref()
+			.and_then(|p| std::fs::metadata(p).ok())
+			.map_or(0, |m| m.len());
+		let tail = path.as_ref().and_then(|p| transcript_tail(p, from, budget));
+		// The source's whole lines: all of them when the tail reached the end of the file.
+		r.transcript_len = match &tail {
+			Some((at, t)) if len - at <= budget => at + t.len() as u64,
+			None if len <= TRANSCRIPT_MAX => from.min(len),
+			_ => len,
+		};
+		let key = r.key.clone();
 		send(node, &target, kind::HANDOFF_GO, &HandoffMsg::State(Box::new(r))).await;
+		if let Some((at, tail)) = tail {
+			budget -= tail.len() as u64;
+			for (i, chunk) in tail.chunks(PART).enumerate() {
+				let m = HandoffMsg::Part {
+					key: key.clone(),
+					file: StagedFile::Transcript,
+					offset: at + (i * PART) as u64,
+					data: chunk.to_vec(),
+				};
+				send(node, &target, kind::HANDOFF_GO, &m).await;
+			}
+		}
 	}
 	let (tx, rx) = oneshot::channel();
 	lock(&node.handoff).waiting = Some((target.clone(), tx));
@@ -689,11 +747,7 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	if !send(node, &target, kind::HANDOFF_GO, &go).await {
 		return none(&format!("{target} could not be reached"));
 	}
-	{
-		let mut h = lock(&node.handoff);
-		h.moved.extend(keys);
-		h.leaving |= why == "shutdown";
-	}
+	lock(&node.handoff).moved.extend(keys);
 	node.beat().await;
 	let opened = tokio::time::timeout(ANSWER_WAIT, rx).await.ok().and_then(Result::ok);
 	let note = if opened.is_none() {
@@ -967,8 +1021,17 @@ pub(crate) fn prompt(from: &str, record: &Path) -> String {
 	)
 }
 
-/// The record a moved session reads: every value from the source on one quoted line.
-fn record(from: &str, st: &Staged, here: &Path, own: bool, resumed: bool, patch: Option<&Path>) -> String {
+/// The record a moved session reads: every value from the source on one quoted line. `short`: the transcript bytes
+/// it resumed from and the source's, when the last turns did not arrive.
+fn record(
+	from: &str,
+	st: &Staged,
+	here: &Path,
+	own: bool,
+	resumed: bool,
+	short: Option<(u64, u64)>,
+	patch: Option<&Path>,
+) -> String {
 	use sc_config::text::one_line;
 	let q = |s: &str| one_line(s, 400);
 	let mut l = vec![
@@ -1003,10 +1066,12 @@ fn record(from: &str, st: &Staged, here: &Path, own: bool, resumed: bool, patch:
 		None if st.patch_len > 0 => "> uncommitted work: there was some, but it did not arrive here".into(),
 		None => "> uncommitted work: none".into(),
 	});
-	l.push(if resumed {
-		"> transcript: this session resumed from it".into()
-	} else {
-		"> transcript: not carried; this is a new session".into()
+	l.push(match short {
+		Some((n, of)) => format!(
+			"> transcript: this session resumed from {n} of its {of} bytes; the turns after them did not arrive"
+		),
+		None if resumed => "> transcript: this session resumed from it".into(),
+		None => "> transcript: not carried; this is a new session".into(),
 	});
 	l.join("\n") + "\n"
 }
@@ -1029,17 +1094,21 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		&& st.id.starts_with(|c: char| c.is_ascii_hexdigit())
 		&& st.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
 	let staged = dir.join("transcript.jsonl");
-	let resumed = st.agent == "claude"
-		&& id_ok
-		&& std::fs::metadata(&staged).is_ok_and(|m| m.len() > 0)
-		&& sc_config::home_dir()
-			.is_ok_and(|home| place_transcript(&staged, &sc_agents::claude_transcript(&home, &cwd_s, &st.id)));
+	let resumed = (st.agent == "claude" && id_ok)
+		.then(|| sc_config::home_dir().ok())
+		.flatten()
+		.and_then(|home| place_transcript(&staged, &sc_agents::claude_transcript(&home, &cwd_s, &st.id)));
+	// How much of the source's transcript it resumes from, when not all of it arrived.
+	let partial = resumed
+		.filter(|n| *n < st.transcript_len)
+		.map(|n| (n, st.transcript_len));
+	let resumed = resumed.is_some();
 	// A patch from before the work was committed stays behind: only one of the length the record names counts.
 	let patch = dir.join("work.patch");
 	let patch = (st.patch_len > 0 && std::fs::metadata(&patch).is_ok_and(|m| m.len() == st.patch_len))
 		.then_some(patch.as_path());
 	let rec = dir.join("record.md");
-	if let Err(e) = std::fs::write(&rec, record(from, st, &cwd, own, resumed, patch)) {
+	if let Err(e) = std::fs::write(&rec, record(from, st, &cwd, own, resumed, partial, patch)) {
 		return fail(format!("the record could not be written: {e}"));
 	}
 	let resume = resumed.then_some(st.id.as_str());
@@ -1073,11 +1142,16 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		Err(e) => return fail(e.to_string()),
 	};
 	info!(from = %from, agent = %st.agent, at = %at, resumed, "opened a moved session");
-	tell(node, from, st, &cwd, &at, resumed).await;
+	let how = match partial {
+		Some((n, of)) => format!("resumed from {n} of {of} bytes"),
+		None if resumed => "resumed".into(),
+		None => "new session".into(),
+	};
+	tell(node, from, st, &cwd, &at, &how).await;
 	Opened {
 		key: st.key.clone(),
 		at: format!("tmux:{at}"),
-		note: if resumed { "resumed" } else { "new session" }.into(),
+		note: how,
 	}
 }
 
@@ -1088,13 +1162,24 @@ fn one_line_name(s: &str) -> String {
 		.collect()
 }
 
-/// Write the staged transcript where the agent reads it, unless a file there already holds as much.
-fn place_transcript(staged: &Path, dest: &Path) -> bool {
-	let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-	if len(dest) >= len(staged) {
-		return true;
+/// Write the whole lines of the staged transcript where the agent reads it, private to this user, unless a file
+/// there already holds as much. The bytes the agent resumes from; `None` when nothing could be placed.
+fn place_transcript(staged: &Path, dest: &Path) -> Option<u64> {
+	let mut data = std::fs::read(staged).ok()?;
+	// A part lost on the way can leave half a line at the end.
+	data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+	let held = std::fs::metadata(dest).map_or(0, |m| m.len());
+	if held >= data.len() as u64 {
+		return (held > 0).then_some(held);
 	}
-	dest.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::copy(staged, dest).is_ok()
+	sc_config::os::private_dirs(std::fs::DirBuilder::new().recursive(true))
+		.create(dest.parent()?)
+		.ok()?;
+	let mut f = sc_config::os::private_file(std::fs::File::options().write(true).create(true).truncate(true))
+		.open(dest)
+		.ok()?;
+	f.write_all(&data).ok()?;
+	Some(data.len() as u64)
 }
 
 /// Whether program `bin` is in one of `path`'s folders.
@@ -1103,10 +1188,9 @@ fn on_path(path: &str, bin: &str) -> bool {
 }
 
 /// Tell the person of one opened session, by each way in `[handoff] tell`.
-async fn tell(node: &Arc<Node>, from: &str, st: &Staged, cwd: &Path, at: &str, resumed: bool) {
+async fn tell(node: &Arc<Node>, from: &str, st: &Staged, cwd: &Path, at: &str, how: &str) {
 	let cfg = node.cfg().handoff.clone();
 	let agent = one_line_name(&st.agent);
-	let how = if resumed { "resumed" } else { "new session" };
 	let notice = Notice {
 		topic: "session-moved".into(),
 		title: format!("{agent} session moved here from {from}"),

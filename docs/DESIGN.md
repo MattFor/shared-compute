@@ -2296,8 +2296,16 @@ without custody, and waits for `Opened` up to 3 s. The `Go` and what goes with i
 queue sends ahead of every frame of another kind: only the frame being written and bytes the transport already took
 go first. Staging adds a part only while the link towards the target holds at most 512 KiB, so at most about 1 MiB
 of staged parts is queued at any time; it waits up to 60 s for the link to drain and else leaves the rest for the
-next round. A relay queues kind 14 as any sealed frame. The target acts only when all of these hold; else it does
-nothing:
+next round. A relay queues kind 14 as any sealed frame.
+
+Each record goes with the transcript lines the latest round did not carry, ahead of the `Go` on the same lane: from
+what the source sent the target, or from earlier where its parts are still in the link's queue, since those would
+arrive after the `Go`. At most 1 MiB goes for all sessions together. The record then carries the bytes of whole lines
+in the source's transcript (`transcript_len`). The target places only whole lines, mode 600 in a folder of mode 700,
+as Claude Code keeps them. When it holds less than the source had, the session resumes from what arrived, and the
+record, the notice and `handoff now` say "resumed from N of M bytes".
+
+The target acts only when all of these hold; else it does nothing:
 
 - the sender is a config peer outside groups with `jobs` and no sandbox, and this node's `[handoff] enabled`;
 - `at_ms` is less than 60 s old, and `boot_ms` is the start time of the newest `State` from that node: a record from
