@@ -565,6 +565,9 @@ pub(crate) async fn deliver(
 				send(node, from, kind::HANDOFF, &have).await;
 			}
 		}
+		HandoffMsg::Part { key, .. } | HandoffMsg::End { key } if !is_key(&key) => {
+			debug!(from = %from, "refused a handoff frame: its key is no key")
+		}
 		HandoffMsg::Part {
 			key,
 			file,
@@ -574,13 +577,8 @@ pub(crate) async fn deliver(
 			let dir = root(node).join(from).join(&key);
 			if let Err(held) = take_part(&dir, file, offset, &data) {
 				debug!(from = %from, ?file, offset, held, "a staged part did not fit");
-				let folder = read_state(&dir).is_some_and(|st| local_cwd(&st).1);
-				let have = HandoffMsg::Have {
-					key,
-					transcript: held,
-					folder,
-				};
-				send(node, from, kind::HANDOFF, &have).await;
+				let st = read_state(&dir);
+				send(node, from, kind::HANDOFF, &have_of(&dir, key, st.as_ref())).await;
 			}
 		}
 		HandoffMsg::End { key } => {
@@ -624,12 +622,39 @@ fn take_state(node: &Node, from: &str, st: Staged) -> Option<HandoffMsg> {
 	std::fs::create_dir_all(&dir).ok()?;
 	let st = Staged { key: key.clone(), ..st };
 	std::fs::write(dir.join("state.json"), serde_json::to_vec(&st).ok()?).ok()?;
-	let transcript = std::fs::metadata(dir.join("transcript.jsonl")).map_or(0, |m| m.len());
-	Some(HandoffMsg::Have {
+	Some(have_of(&dir, key, Some(&st)))
+}
+
+/// What this node holds of a staged session.
+fn have_of(dir: &Path, key: String, st: Option<&Staged>) -> HandoffMsg {
+	HandoffMsg::Have {
 		key,
-		transcript,
-		folder: local_cwd(&st).1,
-	})
+		transcript: std::fs::metadata(dir.join("transcript.jsonl")).map_or(0, |m| m.len()),
+		folder: st.is_some_and(|st| local_cwd(st).1),
+	}
+}
+
+/// A session key as [`key_of`] makes it: 16 lowercase hex digits, so it names a folder below the source's.
+fn is_key(k: &str) -> bool {
+	k.len() == 16 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a `Go` acts: less than [`GO_MAX_AGE_MS`] off, from the sender's newest run, and this node stays up.
+fn go_fresh(now: u64, at_ms: u64, boot_ms: u64, newest: Option<u64>, leaving: bool) -> bool {
+	!leaving && now.abs_diff(at_ms) <= GO_MAX_AGE_MS && newest == Some(boot_ms)
+}
+
+/// Take a staged session for opening, once: its folder is renamed to `<key>.<now>` before anything starts, so a
+/// replayed `Go` finds nothing.
+fn claim(src_dir: &Path, key: &str, boot_ms: u64, now: u64) -> Option<(Staged, PathBuf)> {
+	if !is_key(key) {
+		return None;
+	}
+	let dir = src_dir.join(key);
+	let st = read_state(&dir).filter(|st| st.boot_ms == boot_ms)?;
+	let done = src_dir.join(format!("{key}.{now}"));
+	std::fs::rename(&dir, &done).ok()?;
+	Some((st, done))
 }
 
 fn read_state(dir: &Path) -> Option<Staged> {
@@ -689,31 +714,20 @@ async fn take_go(node: &Arc<Node>, from: &str, boot_ms: u64, at_ms: u64, keys: &
 	let now = now_ms();
 	let newest = lock(&node.handoff).boots.get(from).copied();
 	let leaving = lock(&node.handoff).leaving;
-	if leaving || now.abs_diff(at_ms) > GO_MAX_AGE_MS || newest != Some(boot_ms) {
+	if !go_fresh(now, at_ms, boot_ms, newest, leaving) {
 		info!(from = %from, "ignored a handoff: stale, from an earlier run of the sender, or this node is leaving");
 		return None;
 	}
 	let mut out = Vec::new();
-	for key in keys.iter().take(MAX_SESSIONS) {
-		// Keys are hex hashes; anything else names no folder.
-		if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-			continue;
-		}
-		let dir = root(node).join(from).join(key);
-		let Some(st) = read_state(&dir).filter(|st| st.boot_ms == boot_ms) else {
-			out.push(Opened {
+	for key in keys.iter().take(MAX_SESSIONS).filter(|k| is_key(k)) {
+		match claim(&root(node).join(from), key, boot_ms, now) {
+			Some((st, done)) => out.push(open(node, from, &st, &done).await),
+			None => out.push(Opened {
 				key: key.clone(),
 				at: String::new(),
 				note: "no record of it here".into(),
-			});
-			continue;
-		};
-		// Once: the folder becomes an opened one before anything starts.
-		let done = root(node).join(from).join(format!("{key}.{now}"));
-		if std::fs::rename(&dir, &done).is_err() {
-			continue;
+			}),
 		}
-		out.push(open(node, from, &st, &done).await);
 	}
 	Some(out)
 }
@@ -761,6 +775,7 @@ fn record(from: &str, st: &Staged, here: &Path, own: bool, resumed: bool, patch:
 			p.display()
 		),
 		None if !st.patch_note.is_empty() => format!("> uncommitted work: {}", q(&st.patch_note)),
+		None if st.patch_len > 0 => "> uncommitted work: there was some, but it did not arrive here".into(),
 		None => "> uncommitted work: none".into(),
 	});
 	l.push(if resumed {
@@ -983,6 +998,15 @@ mod sense {
 
 	/// Hold a delay lock on shutdowns while watching for logind's `PrepareForShutdown`; on it, move the sessions,
 	/// then end the watcher, which frees the lock.
+	/// A process group, killed when dropped.
+	struct Group(u32);
+
+	impl Drop for Group {
+		fn drop(&mut self) {
+			sc_config::os::kill_tree(self.0);
+		}
+	}
+
 	pub(super) async fn logind(node: Arc<Node>) {
 		use tokio::io::{AsyncBufReadExt, BufReader};
 		let path = node.path_env.clone();
@@ -1027,6 +1051,8 @@ mod sense {
 					continue;
 				}
 			};
+			// Declared after the child, so it drops first: a stopped daemon leaves no watcher and no lock behind.
+			let group = child.id().map(Group);
 			let Some(out) = child.stdout.take() else { return };
 			let mut lines = BufReader::new(out).lines();
 			let mut in_signal = false;
@@ -1038,9 +1064,7 @@ mod sense {
 					break;
 				}
 			}
-			if let Some(pid) = child.id() {
-				sc_config::os::kill_tree(pid);
-			}
+			drop(group);
 			let _ = child.wait().await;
 			if lock(&node.handoff).leaving {
 				return;

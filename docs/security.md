@@ -854,7 +854,8 @@ job from that node, and more:
   A group's node, an introduced node and a sandboxed peer get nothing staged and open nothing. `NodeInfo.handoff_from`
   lists the peers it takes, so a node one version older never gets kinds 13 and 14.
 - **Which paths.** A staged session's folder is `STATE/handoff/<source>/<key>`, with the key a hash this node
-  computes from agent and session id: no name another node sends becomes a path. The transcript goes where the agent
+  computes from agent and session id; a later frame's key must be 16 lowercase hex digits, or the frame is dropped:
+  no name another node sends becomes a path. The transcript goes where the agent
   reads it, a path this node derives from agent, id and the local folder, never one the source names; a file there
   that holds as much is kept. The folder is the source's folder below the home folder (only plain steps, no `..`),
   or the same absolute path, or the home folder. Nothing is written into a project's folder: the patch stays in the

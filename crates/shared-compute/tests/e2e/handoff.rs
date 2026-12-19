@@ -3,6 +3,7 @@
 //! and a record beside it. Both tmux servers are private to the test.
 
 use super::*;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 
 const ID: &str = "0e3f4c2a-1111-4222-8333-444455556666";
@@ -30,8 +31,10 @@ fn have(tool: &str, version: &str) -> bool {
 		.is_ok_and(|o| o.status.success())
 }
 
-/// A folder of links to the programs the nodes may run, and a `claude` that writes its arguments and folder to
-/// `$HOME/claude-args`. Nothing else is on the nodes' PATH, so no test daemon takes a shutdown lock of the system.
+/// A folder of links to the programs the nodes may run, a `claude` that writes its arguments and folder to
+/// `$HOME/claude-args`, and a shutdown watcher that only waits: a `systemd-inhibit` that runs its command as a child,
+/// as the real one does, and a `dbus-monitor` that sleeps. Nothing else is on the nodes' PATH, so no test daemon
+/// takes a shutdown lock of the system.
 fn bin(root: &Path) -> PathBuf {
 	let bin = root.join("bin");
 	std::fs::create_dir(&bin).unwrap();
@@ -44,14 +47,21 @@ fn bin(root: &Path) -> PathBuf {
 		};
 		std::os::unix::fs::symlink(p, bin.join(tool)).unwrap();
 	}
-	let claude = bin.join("claude");
-	std::fs::write(
-		&claude,
-		"#!/bin/sh\n{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$HOME/claude-args\"\nexec sleep 300\n",
-	)
-	.unwrap();
 	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+	for (name, text) in [
+		(
+			"claude",
+			"#!/bin/sh\n{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$HOME/claude-args\"\nexec sleep 300\n",
+		),
+		(
+			"systemd-inhibit",
+			"#!/bin/sh\nwhile case \"$1\" in --*) true ;; *) false ;; esac; do shift; done\n\"$@\" &\nwait\n",
+		),
+		("dbus-monitor", "#!/bin/sh\nsleep 300\n"),
+	] {
+		std::fs::write(bin.join(name), text).unwrap();
+		std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
 	bin
 }
 
@@ -67,7 +77,6 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 		home: root.path().join(name),
 	};
 	let (a, b) = (node("a"), node("b"));
-	let bin = bin(root.path());
 	let mut keys = Vec::new();
 	for n in [&a, &b] {
 		std::fs::create_dir(&n.home).unwrap();
@@ -75,7 +84,7 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 		let p = Paths::from_home(&n.home);
 		let mut c = Config::load(&p).unwrap();
 		c.mesh.gossip_s = 1;
-		c.env.path = bin.display().to_string();
+		c.env.path = bin(&n.home).display().to_string();
 		c.jobs.probe_tools.clear();
 		c.presence.source = "none".into();
 		c.hints.pressure = false;
@@ -173,14 +182,16 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	prompt();
 	until("a to stage the session and its transcript on b", || state().is_some());
 
-	// A stop signal while the machine runs on (a restart, `daemon --stop`) moves nothing.
+	// A stop signal while the machine runs on (a restart, `daemon --stop`) moves nothing, and leaves no watcher.
 	let boot = state().unwrap();
-	let pids = procs(&a.home);
-	assert!(!pids.is_empty());
-	for p in &pids {
+	let linux = cfg!(target_os = "linux");
+	assert!(!linux || watchers(&a.home).len() == 2, "a's shutdown watcher runs");
+	for p in procs(&a.home) {
 		let _ = Command::new("kill").args(["-TERM", &p.to_string()]).status();
 	}
-	until("a to stop", || procs(&a.home).is_empty());
+	until("a and its shutdown watcher to stop", || {
+		procs(&a.home).is_empty() && watchers(&a.home).is_empty()
+	});
 	std::thread::sleep(Duration::from_secs(2));
 	assert!(!b.path("claude-args").exists());
 	assert!(tb.run(&["list-sessions"]).is_empty());
@@ -226,4 +237,21 @@ fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() 
 	// Once per session and run.
 	let o = a.sc(&["handoff", "now"]);
 	assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+}
+
+/// The fake shutdown watcher's processes of the node at `home`, by the scripts their command lines run.
+fn watchers(home: &Path) -> Vec<u32> {
+	let names = ["systemd-inhibit", "dbus-monitor"].map(|n| home.join("bin").join(n).into_os_string().into_vec());
+	let Ok(dir) = std::fs::read_dir("/proc") else {
+		return vec![];
+	};
+	dir.flatten()
+		.filter_map(|e| {
+			let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+			let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+			cmd.split(|b| *b == 0)
+				.any(|a| names.iter().any(|n| n == a))
+				.then_some(pid)
+		})
+		.collect()
 }

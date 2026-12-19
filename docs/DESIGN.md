@@ -2232,8 +2232,9 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 
 - logind (Linux): the daemon runs `systemd-inhibit` (or `elogind-inhibit`) `--what=shutdown --mode=delay` around
   `dbus-monitor --system` for `PrepareForShutdown`. On `true` it moves the sessions, waits for the target's answer
-  (at most 3 s), then ends the child, which frees the lock. A missing tool turns this sensor off; a child that ends
-  by itself starts again after 60 s.
+  (at most 3 s), then ends the child, which frees the lock. The child runs in a process group of its own, which is
+  killed whenever the watcher ends, a daemon stop included: no watcher and no lock outlive the daemon. A missing tool
+  turns this sensor off; a child that ends by itself starts again after 60 s.
 - runit (Linux): the execute bit of the file `/etc/runit/stopit` points to, read every 100 ms while `/etc/runit`
   exists.
 - A stop signal (SIGTERM, SIGINT) moves the sessions only when the machine is going down: the runit bit is set or
@@ -2277,7 +2278,8 @@ without custody, and waits for `Opened` up to 3 s. The target acts only when all
 - the sender is a config peer outside groups with `jobs` and no sandbox, and this node's `[handoff] enabled`;
 - `at_ms` is less than 60 s old, and `boot_ms` is the start time of the newest `State` from that node: a record from
   a run before the source came back is stale;
-- it holds a `State` for the key. Once it opened a session, it deletes that key's folder, so a repeat does nothing.
+- every key is 16 lowercase hex digits (also in `Part` and `End`), and it holds a `State` for it from that run. The
+  folder is renamed to `KEY.MS` before the agent starts, so a repeat finds nothing; opened folders go after 7 days.
 
 **Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;
 when it is missing, the home folder. The command is fixed and local, with no permission flags: the target's own
@@ -2299,6 +2301,12 @@ or `.`.
 **Telling the person.** `[handoff] tell`, any of: `notice` (topic `session-moved`, route `active`), `tmux` (above),
 `push` (the `fallback` route: a push service), `session` (a message to the session address in `[handoff] session`),
 `command` (`[handoff] command` with the notice in `SC_*` variables). One per opened session, from the target.
+
+**Limits.** Claude Code's resume from a transcript copied this way was tested with a stand-in `claude`, not with
+Claude Code itself. Codex can resume too, but its sessions are not carried, so it starts fresh like the others;
+`agy` takes no first prompt and opens with none. A node with `auto_place = false` never is a target. After a move
+by battery or `handoff now` the session on the source keeps running: the person ends one of the two. A patch part
+lost with a link goes again only when the work changes; the record then says the work did not arrive.
 
 ## CLI
 

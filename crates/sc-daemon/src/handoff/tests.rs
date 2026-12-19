@@ -281,3 +281,49 @@ fn only_prepare_for_shutdown_true_from_dbus_monitor_fires() {
 		.collect();
 	assert_eq!(fired, [5]);
 }
+
+#[test]
+fn only_a_key_names_a_folder() {
+	assert!(is_key(&key_of("claude", "x")));
+	for k in [
+		"",
+		"../../../../etc",
+		"/tmp/x",
+		"0123456789ABCDEF",
+		"0123456789abcdef0",
+		"0123456789abcde/",
+	] {
+		assert!(!is_key(k), "{k}");
+	}
+}
+
+#[test]
+fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
+	let now = 1_000_000_000;
+	assert!(go_fresh(now, now - 1000, 7, Some(7), false));
+	assert!(!go_fresh(now, now - GO_MAX_AGE_MS - 1, 7, Some(7), false), "late");
+	assert!(
+		!go_fresh(now, now + GO_MAX_AGE_MS + 1, 7, Some(7), false),
+		"from the future"
+	);
+	assert!(!go_fresh(now, now, 6, Some(7), false), "an earlier run of the sender");
+	assert!(!go_fresh(now, now, 7, None, false), "nothing staged from it");
+	assert!(!go_fresh(now, now, 7, Some(7), true), "this node is leaving");
+
+	let d = tempfile::tempdir().unwrap();
+	let key = key_of("claude", "x");
+	let st = Staged {
+		key: key.clone(),
+		agent: "claude".into(),
+		id: "x".into(),
+		boot_ms: 7,
+		..Default::default()
+	};
+	std::fs::create_dir(d.path().join(&key)).unwrap();
+	std::fs::write(d.path().join(&key).join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+	assert!(claim(d.path(), &key, 6, now).is_none(), "a record of another run");
+	assert!(claim(d.path(), "../x", 7, now).is_none());
+	let (got, done) = claim(d.path(), &key, 7, now).unwrap();
+	assert_eq!((got.id.as_str(), done), ("x", d.path().join(format!("{key}.{now}"))));
+	assert!(claim(d.path(), &key, 7, now + 1).is_none(), "a replay");
+}
