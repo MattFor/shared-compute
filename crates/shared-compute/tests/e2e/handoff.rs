@@ -360,8 +360,10 @@ fn records_left_from_earlier_runs_do_not_use_up_the_session_limit() {
 }
 
 /// Kills the process groups of the given processes when dropped, so a failed check leaves none behind.
+#[cfg(target_os = "linux")]
 struct KillGroups(Vec<u32>);
 
+#[cfg(target_os = "linux")]
 impl Drop for KillGroups {
 	fn drop(&mut self) {
 		for p in &self.0 {

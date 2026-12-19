@@ -1608,6 +1608,19 @@ fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
 	assert!(q.try_push(f(1003), Class::Control, t).is_err());
 }
 
+#[tokio::test]
+async fn a_handoff_go_leaves_before_staged_parts_queued_ahead_of_it() {
+	let q = Queue::new();
+	let f = |n| encode(&Frame::Ping(n)).unwrap();
+	// A staging round fills the link with transcript parts; then the machine shuts down.
+	for i in 0..8 {
+		q.try_push(f(i), class_of(kind::HANDOFF), Tally::Other).unwrap();
+	}
+	q.try_push(f(99), class_of(kind::HANDOFF_GO), Tally::Other).unwrap();
+	let (first, _) = q.pop().await.unwrap();
+	assert_eq!(first, f(99), "the Go waits behind every staged part already queued");
+}
+
 #[test]
 fn far_paths_get_brotli_until_measured() {
 	let hint = |kind: &str, metered: bool| PathInfo {
