@@ -2272,9 +2272,12 @@ candidate target, when it changed. To the best candidate only it also sends:
   (with its time kept, so git still checks a file changed in the same second by its content) in the scratch folder
   `STATE/handoff/git.tmp`, with `GIT_OBJECT_DIRECTORY` there and the repository's own objects as alternates. The
   folder is emptied before each run, so a lock left by a run that died stops nothing. The diff ignores the
-  repository's prefix, colour, external diff and textconv settings. Each git command has 30 s, and the diff is read
-  only up to 16 MiB. A folder whose git config names a clean filter (Git LFS) is not read at all: `git add` would
-  run the filter, which may write into the repository's own store.
+  repository's prefix, colour, external diff and textconv settings. No program the repository names runs. Hooks
+  point to a folder that does not exist, and fsmonitor and the pager are off. A partial clone fetches no missing
+  object (`GIT_NO_LAZY_FETCH`, and an empty `GIT_ALLOW_PROTOCOL` for older git), so no ssh command, upload-pack or
+  credential helper starts. Each git command has 30 s, and the diff is read only up to 16 MiB. A folder whose git
+  config names a clean filter (Git LFS) is not read at all: `git add` would run the filter, which may write into the
+  repository's own store.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.

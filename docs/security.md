@@ -875,6 +875,10 @@ job from that node, and more:
   session is different: the source's transcript becomes the agent's own history, so it carries the source
   session's words and tool results as they were. tmux runs the argv with no shell. A tmux session name from the
   source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
+- **What the source runs.** Reading the uncommitted work runs only git itself. No hook, fsmonitor, pager, external
+  diff, textconv or filter of the repository runs, and a partial clone fetches nothing, so no ssh command,
+  upload-pack or credential helper starts. A folder whose config names a clean filter is not read. Nothing is
+  written into the repository: the index copy and new objects stay in the scratch folder.
 - **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
   newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
   starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,

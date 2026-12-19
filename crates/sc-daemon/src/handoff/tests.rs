@@ -667,3 +667,51 @@ fn reading_the_work_of_a_sparse_checkout_writes_nothing_and_deletes_nothing_outs
 	let c = changed(&before, &tree(&repo));
 	assert!(c.is_empty(), "a staging round wrote into the repository: {c:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_starts_no_program_the_repository_names() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let cases: [(&str, &[&str]); 6] = [
+		("fsmonitor", &["core.fsmonitor"]),
+		("pager", &["core.pager", "pager.diff"]),
+		("external-diff", &["diff.external"]),
+		("textconv", &["diff.t.textconv"]),
+		("ssh", &["core.sshCommand"]),
+		("upload-pack", &["remote.origin.uploadpack"]),
+	];
+	for (name, keys) in cases {
+		let dir = d.path().join(name);
+		std::fs::create_dir(&dir).unwrap();
+		let repo = repo_with_work(&dir);
+		let (prog, mark) = (dir.join("prog"), dir.join("ran"));
+		std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", mark.display())).unwrap();
+		std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+		for k in keys {
+			git_in(&repo, &dir, &["config", k, prog.to_str().unwrap()]);
+		}
+		if name == "textconv" {
+			std::fs::write(repo.join(".gitattributes"), "*.txt diff=t\n").unwrap();
+		}
+		if name == "ssh" || name == "upload-pack" {
+			// A partial clone without the committed a.txt: reading its change would fetch it from the remote.
+			let url = match name {
+				"ssh" => "ssh://example.invalid/r".to_string(),
+				_ => format!("file://{}", repo.display()),
+			};
+			for (k, v) in [
+				("core.repositoryformatversion", "1"),
+				("extensions.partialClone", "origin"),
+				("remote.origin.promisor", "true"),
+				("remote.origin.url", &url),
+			] {
+				git_in(&repo, &dir, &["config", k, v]);
+			}
+			// `one\n`, the committed a.txt.
+			std::fs::remove_file(repo.join(".git/objects/56/26abf0f72e58d7a153368ba57db4c673c0e171")).unwrap();
+		}
+		let _ = git_state(&repo, &dir.join("scratch"));
+		assert!(!mark.exists(), "reading the work ran the program of {keys:?}");
+	}
+}

@@ -417,18 +417,33 @@ struct Git {
 /// what a run that died left there (a lock) never stops the next.
 fn git_state(cwd: &Path, tmp: &Path) -> Git {
 	let (index_copy, objects) = (tmp.join("index"), tmp.join("objects"));
+	// A folder that never exists: no hook of the repository runs.
+	let hooks = format!("core.hooksPath={}", tmp.join("no-hooks").display());
 	let git = |args: &[&str], scratch: Option<&Path>, max: usize| {
 		let mut c = Command::new("git");
-		// No fsmonitor daemon and no prefix or colour settings of the repository's that would change the patch.
-		c.arg("-C").arg(cwd).args([
+		// No program the repository names (hooks, fsmonitor, pager), and no prefix or colour settings of the
+		// repository's that would change the patch.
+		c.arg("--no-pager").arg("-C").arg(cwd).args([
+			"-c",
+			&hooks,
 			"-c",
 			"core.fsmonitor=false",
+			"-c",
+			"gc.auto=0",
+			"-c",
+			"maintenance.auto=false",
 			"-c",
 			"diff.noprefix=false",
 			"-c",
 			"color.ui=never",
 		]);
-		c.args(args).env("GIT_OPTIONAL_LOCKS", "0");
+		// No fetch of missing objects (a partial clone), so no transport, ssh command, upload-pack or credential
+		// helper; an empty protocol list refuses every transport where git predates GIT_NO_LAZY_FETCH.
+		c.args(args)
+			.env("GIT_OPTIONAL_LOCKS", "0")
+			.env("GIT_NO_LAZY_FETCH", "1")
+			.env("GIT_ALLOW_PROTOCOL", "")
+			.env("GIT_TERMINAL_PROMPT", "0");
 		if let Some(real) = scratch {
 			c.env("GIT_INDEX_FILE", &index_copy)
 				.env("GIT_OBJECT_DIRECTORY", &objects)
@@ -488,7 +503,15 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			"--",
 			":/",
 		][..],
-		&["diff", "--name-only", "--no-relative", "-z", "HEAD"][..],
+		&[
+			"diff",
+			"--name-only",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-relative",
+			"-z",
+			"HEAD",
+		][..],
 	] {
 		let Some(list) = git(args, None, 64 << 20).filter(|l| l.len() <= 64 << 20) else {
 			out.note = "git could not list the uncommitted work".into();
