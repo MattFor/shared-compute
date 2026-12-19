@@ -2360,7 +2360,12 @@ path, and a transcript still being written while it was copied. The tests run a 
 too, but its sessions are not carried, so it starts fresh like the others; `agy` takes no first prompt and opens
 with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
 on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
-the next round; one lost with a link before a move leaves the record saying the work did not arrive.
+the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live
+session counts, headless runs (`claude -p`, an agent job) too, and opens as an interactive session on the target:
+nothing a hook reports tells a plain terminal from a headless run. A session whose hook found no agent process
+counts as live for 10 minutes after its last hook event, even when it ended. A refused or unanswered `Go` is not tried on the next candidate, since a shutdown leaves no time for
+it. A clock more than 60 s off makes every `Go` stale. After a cancelled shutdown the source stays `leaving` until
+its daemon restarts.
 
 **A terminal `poweroff` on runit** (read from Void Linux's `/etc/runit/3` and `shutdown.d/10-sv-stop.sh`, not run).
 `poweroff` goes straight to `runit-init 0`, not through elogind, so only the runit sensor sees it. Stage 3 runs
