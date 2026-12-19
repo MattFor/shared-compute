@@ -195,6 +195,46 @@ daemon's memory:
 after a restart every session counts as woken at that moment (`min_gap_s`), and the hourly and `unattended` counts
 start again. No hook and no MCP tool can change this section.
 
+## `[handoff]`
+
+Move the live agent sessions of this node to another own machine when this one shuts down, and tell the person.
+Off by default. [DESIGN.md](DESIGN.md#handoff) has the details: what counts as a shutdown, what is sent beforehand,
+how the target is chosen and what it checks.
+
+| key               | type            | default      | meaning                                                                                                                                                 |
+|-------------------|-----------------|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled`         | boolean         | `false`      | Take part: stage this node's sessions on the best own peer, move them at a shutdown, and open sessions other own nodes move here.                       |
+| `battery_percent` | integer         | `0`          | Also move the sessions when a battery discharges to this level or below (Linux), once per discharge. `0`: never. The sessions here keep running.        |
+| `tell`            | list of strings | `["notice"]` | How the person learns of a moved session, any of `notice`, `tmux`, `push`, `session`, `command` (below). Read on the node the session moves to.         |
+| `tmux_session`    | string          | `"handoff"`  | tmux session for a moved session that did not run in tmux, or for every one when `tell` lacks `tmux`. Made when missing.                                |
+| `session`         | string          | `""`         | With `session` in `tell`: the address that gets a message per moved session (`claude@laptop`, `AGENT:ID@NODE`).                                         |
+| `command`         | string          | `""`         | With `command` in `tell`: a shell command run per moved session, with the notice in the `SC_*` variables of `[notify]` (`SC_TOPIC` is `session-moved`). |
+
+What each value of `tell` does, on the node the session moves to:
+
+- `notice`: a notice by the `active` route of `[notify]`, so it shows where the person is. It names the agent, the
+  folder, the source and the tmux window (`SC_ACTION` is `tmux:SESSION:WINDOW`).
+- `tmux`: the session opens as a new window in the tmux session of the same name as on the source, made when
+  missing. Without `tmux` (and for a session that did not run in tmux) it opens in `tmux_session`. The agent always
+  runs in tmux: a moved session needs a terminal, and tmux is how the person reaches it.
+- `push`: the same notice by the `fallback` route: this node's `notify.fallback_command`, or the first node that has
+  one.
+- `session`: a message to the session address `session`, wrapped as every message is.
+- `command`: `command`, run in `sh -c` (PowerShell on Windows) with the notice in the environment.
+
+For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
+where the person is:
+
+```toml
+[handoff]
+enabled = true
+tell = ["tmux", "notice"]
+```
+
+The target needs tmux and the agent's command on `PATH`, and must list this node in its own way: a `[[peer]]` entry
+without `group`, with `jobs` in `allow` and no `sandbox`, and `[handoff] enabled`. This node must send it jobs
+(`send` has `jobs`). No hook and no MCP tool can change this section.
+
 ## `[hints]`
 
 Lines a hook adds for its agent, built from this node's own numbers. [agents.md](agents.md#pressure-hint) has the
