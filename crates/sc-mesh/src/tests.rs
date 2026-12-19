@@ -1617,8 +1617,12 @@ async fn a_handoff_go_leaves_before_staged_parts_queued_ahead_of_it() {
 		q.try_push(f(i), class_of(kind::HANDOFF), Tally::Other).unwrap();
 	}
 	q.try_push(f(99), class_of(kind::HANDOFF_GO), Tally::Other).unwrap();
+	q.try_push(f(100), class_of(kind::HANDOFF_GO), Tally::Other).unwrap();
 	let (first, _) = q.pop().await.unwrap();
 	assert_eq!(first, f(99), "the Go waits behind every staged part already queued");
+	// Frames of the Go's lane keep their own order, and the rest theirs.
+	assert_eq!(q.pop().await.unwrap().0, f(100));
+	assert_eq!(q.pop().await.unwrap().0, f(0));
 }
 
 #[test]

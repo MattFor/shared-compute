@@ -23,6 +23,10 @@ const STAGE_EVERY: Duration = Duration::from_secs(30);
 const STAGE_GAP: Duration = Duration::from_secs(10);
 /// Bytes of one part.
 const PART: usize = 512 << 10;
+/// Staging adds a part only while the link holds at most this much: a `Go` waits behind no more than that and a part.
+const STAGE_QUEUED: usize = 512 << 10;
+/// How long staging waits for a link to drain before it leaves the rest for the next round.
+const STAGE_QUEUED_WAIT: Duration = Duration::from_secs(60);
 /// Transcript bytes sent per session and round.
 const ROUND_BYTES: u64 = 8 << 20;
 /// A longer transcript is not staged.
@@ -328,9 +332,18 @@ fn transcript_tail(path: &Path, from: u64) -> Option<(u64, Vec<u8>)> {
 	Some((from, buf))
 }
 
+/// Send `data` as parts of `file` from `offset`. A part goes only while the link towards `to` holds at most
+/// [`STAGE_QUEUED`] bytes, so staging never has more than that plus one part queued ahead of a `Go`.
 async fn send_parts(node: &Node, to: &str, key: &str, file: StagedFile, offset: u64, data: &[u8]) {
 	let mut at = offset;
 	for chunk in data.chunks(PART) {
+		let end = tokio::time::Instant::now() + STAGE_QUEUED_WAIT;
+		while node.mesh.queued(to) > STAGE_QUEUED {
+			if tokio::time::Instant::now() > end || lock(&node.handoff).leaving {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
 		let m = HandoffMsg::Part {
 			key: key.into(),
 			file,

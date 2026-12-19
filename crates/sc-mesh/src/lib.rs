@@ -1172,6 +1172,9 @@ impl State {
 /// Traffic class on a link's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
+	/// Never dropped, and sent ahead of every queued frame of another class (a handoff's `Go`): only the frame being
+	/// written and bytes the transport already took go first.
+	Urgent,
 	/// Never dropped.
 	Control,
 	/// Oldest dropped first when the queue is full.
@@ -1201,9 +1204,8 @@ fn broadcast_kind(k: u16) -> bool {
 fn class_of(k: u16) -> Class {
 	match k {
 		kind::NODE_INFO | kind::HEARTBEAT => Class::Gossip,
-		kind::CHAT | kind::CHAT_RECEIPT | kind::E2E_ACK | kind::NOTICE | kind::PRESENCE_TOUCH | kind::HANDOFF_GO => {
-			Class::Control
-		}
+		kind::CHAT | kind::CHAT_RECEIPT | kind::E2E_ACK | kind::NOTICE | kind::PRESENCE_TOUCH => Class::Control,
+		kind::HANDOFF_GO => Class::Urgent,
 		_ => Class::Bulk,
 	}
 }
@@ -1263,16 +1265,21 @@ impl Queue {
 					// Nothing older to drop: the new one is the oldest gossip.
 					None => return Ok(None),
 				},
-				Class::Control if st.bytes + b.len() > QUEUE_HARD_BYTES => {
+				Class::Control | Class::Urgent if st.bytes + b.len() > QUEUE_HARD_BYTES => {
 					drop(st);
 					self.close("send queue overflow");
 					bail!("send queue overflow")
 				}
-				Class::Control => {}
+				Class::Control | Class::Urgent => {}
 			}
 		}
 		st.bytes += b.len();
-		st.items.push_back((b, class, tally));
+		// Urgent frames stay a prefix of the queue, in their own order.
+		let at = match class {
+			Class::Urgent => st.items.iter().take_while(|(_, c, _)| *c == Class::Urgent).count(),
+			_ => st.items.len(),
+		};
+		st.items.insert(at, (b, class, tally));
 		drop(st);
 		self.ready.notify_one();
 		Ok(None)
@@ -1857,6 +1864,12 @@ impl Mesh {
 	/// Whether this node may send `g` to `node` (always to itself).
 	pub fn may_send(&self, node: &str, g: Grant) -> bool {
 		node == self.me() || self.st().send_of(node).contains(&g)
+	}
+
+	/// Bytes waiting in the send queue of the first link towards `node`; 0 without a route.
+	pub fn queued(&self, node: &str) -> usize {
+		let q = self.st().queue_for(node);
+		q.map_or(0, |q| q.lock().bytes)
 	}
 
 	/// Whether `node` is reachable now: a route exists and its prekey is known, so a unicast can be sealed to it.

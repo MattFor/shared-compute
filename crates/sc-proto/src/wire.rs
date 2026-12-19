@@ -157,7 +157,9 @@ pub mod kind {
 	/// [`crate::handoff::HandoffMsg`] that stages a session, only to nodes whose `NodeInfo.handoff_from` names the
 	/// sender.
 	pub const HANDOFF: u16 = 13;
-	/// [`crate::handoff::HandoffMsg`] `Go` and `Done`: ahead of staged bytes on a link.
+	/// [`crate::handoff::HandoffMsg`] `Go`, what a move sends with it, and `Done`. The sender queues it ahead of every
+	/// frame of another kind on the link: only the frame being written and the bytes the transport already took go
+	/// first. A relay queues it as any other sealed frame.
 	pub const HANDOFF_GO: u16 = 14;
 	/// [`crate::crypto::Sealed`]: a unicast body sealed to the destination's prekey; the real kind is inside.
 	pub const SEALED: u16 = 0x8000;

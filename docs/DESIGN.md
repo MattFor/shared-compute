@@ -2289,7 +2289,12 @@ it changes). The node where the person is (the `active` route of notices) gets 8
 4 points. A node that is itself leaving refuses every handoff.
 
 **The record.** At the signal the source sets `leaving`, sends `Go { boot_ms, at_ms, keys }` to the best candidate
-without custody, and waits for `Opened` up to 3 s. The target acts only when all of these hold; else it does nothing:
+without custody, and waits for `Opened` up to 3 s. The `Go` and what goes with it travel as kind 14, which the link
+queue sends ahead of every frame of another kind: only the frame being written and bytes the transport already took
+go first. Staging adds a part only while the link towards the target holds at most 512 KiB, so at most about 1 MiB
+of staged parts is queued at any time; it waits up to 60 s for the link to drain and else leaves the rest for the
+next round. A relay queues kind 14 as any sealed frame. The target acts only when all of these hold; else it does
+nothing:
 
 - the sender is a config peer outside groups with `jobs` and no sandbox, and this node's `[handoff] enabled`;
 - `at_ms` is less than 60 s old, and `boot_ms` is the start time of the newest `State` from that node: a record from
