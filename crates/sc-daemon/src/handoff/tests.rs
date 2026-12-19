@@ -538,3 +538,132 @@ fn a_named_permission_mode_wins_and_settings_that_say_none_give_default() {
 	assert_eq!(claude_mode("settings", Some(home.path())), ("auto".into(), None));
 	assert_eq!(claude_mode("plan", Some(home.path())), ("plan".into(), None));
 }
+
+/// Every file under `dir` with its bytes.
+#[cfg(unix)]
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+	fn walk(d: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+		for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+			if e.path().is_dir() {
+				walk(&e.path(), out);
+			} else {
+				out.insert(e.path(), std::fs::read(e.path()).unwrap_or_default());
+			}
+		}
+	}
+	let mut out = BTreeMap::new();
+	walk(dir, &mut out);
+	out
+}
+
+#[cfg(unix)]
+fn git_in(repo: &Path, home: &Path, args: &[&str]) {
+	let o = Command::new("git")
+		.arg("-C")
+		.arg(repo)
+		.args([
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"-c",
+			"protocol.file.allow=always",
+		])
+		.args(args)
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.env("HOME", home)
+		.output()
+		.unwrap();
+	assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[cfg(unix)]
+fn changed(before: &BTreeMap<PathBuf, Vec<u8>>, after: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+	let mut out: Vec<PathBuf> = after
+		.iter()
+		.filter(|(p, b)| before.get(*p) != Some(*b))
+		.map(|(p, _)| p.clone())
+		.collect();
+	out.extend(before.keys().filter(|p| !after.contains_key(*p)).cloned());
+	out
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_runs_no_hook_of_the_repository() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	let mark = d.path().join("hook-ran");
+	let hook = repo.join(".git/hooks/post-index-change");
+	std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+	std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(!g.patch.is_empty(), "{}", g.note);
+	assert!(
+		!mark.exists(),
+		"a staging round ran the repository's post-index-change hook"
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_of_a_split_index_writes_nothing_into_the_git_folder() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	git_in(&repo, d.path(), &["config", "core.splitIndex", "true"]);
+	git_in(&repo, d.path(), &["update-index", "--split-index"]);
+	let before = tree(&repo.join(".git"));
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(!g.patch.is_empty(), "{}", g.note);
+	let c = changed(&before, &tree(&repo.join(".git")));
+	assert!(c.is_empty(), "a staging round wrote into the repository: {c:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_of_a_repository_with_a_submodule_writes_nothing_into_either() {
+	let d = tempfile::tempdir().unwrap();
+	let sub = d.path().join("sub");
+	std::fs::create_dir(&sub).unwrap();
+	git_in(&sub, d.path(), &["init", "-q", "-b", "main"]);
+	std::fs::write(sub.join("s.txt"), "s\n").unwrap();
+	git_in(&sub, d.path(), &["add", "s.txt"]);
+	git_in(&sub, d.path(), &["commit", "-q", "-m", "s"]);
+	let repo = repo_with_work(d.path());
+	git_in(&repo, d.path(), &["submodule", "add", "-q", sub.to_str().unwrap(), "m"]);
+	git_in(&repo, d.path(), &["commit", "-q", "-m", "m"]);
+	std::fs::write(repo.join("m/s.txt"), "changed\n").unwrap();
+	std::fs::write(repo.join("m/u.txt"), "untracked\n").unwrap();
+	let before = tree(&repo);
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(!g.patch.is_empty(), "{}", g.note);
+	let c = changed(&before, &tree(&repo));
+	assert!(c.is_empty(), "a staging round wrote into the repository: {c:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_the_work_of_a_sparse_checkout_writes_nothing_and_deletes_nothing_outside_it() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	for f in ["in/x.txt", "out/y.txt"] {
+		std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+		std::fs::write(repo.join(f), "x\n").unwrap();
+	}
+	git_in(&repo, d.path(), &["add", "in", "out"]);
+	git_in(&repo, d.path(), &["commit", "-q", "-m", "dirs"]);
+	git_in(&repo, d.path(), &["sparse-checkout", "set", "in"]);
+	assert!(!repo.join("out/y.txt").exists());
+	std::fs::write(repo.join("in/x.txt"), "changed\n").unwrap();
+	let before = tree(&repo);
+	let g = git_state(&repo, &d.path().join("scratch"));
+	assert!(!g.patch.is_empty(), "{}", g.note);
+	let p = String::from_utf8_lossy(&g.patch);
+	assert!(
+		!p.contains("out/y.txt"),
+		"the patch deletes a file outside the sparse checkout:\n{p}"
+	);
+	let c = changed(&before, &tree(&repo));
+	assert!(c.is_empty(), "a staging round wrote into the repository: {c:?}");
+}
