@@ -327,3 +327,122 @@ fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
 	assert_eq!((got.id.as_str(), done), ("x", d.path().join(format!("{key}.{now}"))));
 	assert!(claim(d.path(), &key, 7, now + 1).is_none(), "a replay");
 }
+
+/// A repository at `dir/r` with one commit, a changed tracked file and an untracked one.
+#[cfg(unix)]
+fn repo_with_work(dir: &Path) -> PathBuf {
+	let repo = dir.join("r");
+	std::fs::create_dir(&repo).unwrap();
+	let git = |args: &[&str]| {
+		let o = Command::new("git")
+			.arg("-C")
+			.arg(&repo)
+			.args(args)
+			.env("GIT_CONFIG_NOSYSTEM", "1")
+			.env("HOME", dir)
+			.output()
+			.unwrap();
+		assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+	};
+	git(&["init", "-q", "-b", "main"]);
+	std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+	git(&["add", "a.txt"]);
+	git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]);
+	std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+	std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+	repo
+}
+
+/// Every file under the repository's object store.
+#[cfg(unix)]
+fn objects(repo: &Path) -> BTreeSet<PathBuf> {
+	fn walk(d: &Path, out: &mut BTreeSet<PathBuf>) {
+		for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+			if e.path().is_dir() {
+				walk(&e.path(), out);
+			} else {
+				out.insert(e.path());
+			}
+		}
+	}
+	let mut out = BTreeSet::new();
+	walk(&repo.join(".git/objects"), &mut out);
+	out
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_the_uncommitted_work_writes_nothing_into_the_repository() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	let before = objects(&repo);
+	let g = git_state(&repo, &d.path().join("idx"));
+	assert!(!g.patch.is_empty());
+	let added: Vec<_> = objects(&repo).difference(&before).cloned().collect();
+	assert!(
+		added.is_empty(),
+		"a staging round wrote into the session's repository: {added:?}"
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_left_by_a_git_run_that_died_does_not_stop_the_patch() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	// A power cut during `git add` leaves the temporary index's lock in the state folder.
+	std::fs::write(d.path().join("idx.lock"), "").unwrap();
+	let g = git_state(&repo, &d.path().join("idx"));
+	assert!(g.note.is_empty(), "{}", g.note);
+	assert!(!g.patch.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_patch_applies_whatever_the_diff_settings_of_the_repository() {
+	let d = tempfile::tempdir().unwrap();
+	let repo = repo_with_work(d.path());
+	for (k, v) in [("color.ui", "always"), ("diff.noprefix", "true")] {
+		let o = Command::new("git")
+			.arg("-C")
+			.arg(&repo)
+			.args(["config", k, v])
+			.output()
+			.unwrap();
+		assert!(o.status.success());
+	}
+	let g = git_state(&repo, &d.path().join("idx"));
+	assert!(!g.patch.contains(&0x1b), "colour codes in the patch");
+	std::fs::write(d.path().join("p"), &g.patch).unwrap();
+	let o = Command::new("git")
+		.arg("-C")
+		.arg(&repo)
+		.args(["stash", "-u", "-q"])
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.env("HOME", d.path())
+		.output()
+		.unwrap();
+	assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+	let o = Command::new("git")
+		.arg("-C")
+		.arg(&repo)
+		.args(["apply", "--check"])
+		.arg(d.path().join("p"))
+		.output()
+		.unwrap();
+	assert!(
+		o.status.success(),
+		"the patch does not apply: {}",
+		String::from_utf8_lossy(&o.stderr)
+	);
+}
+
+#[test]
+fn a_resume_id_never_reaches_the_agent_as_an_option() {
+	// The id comes from the source's record; hex digits and `-` pass the check in `open`.
+	for id in ["-d", "-c", "--add-dir"] {
+		if let Some(argv) = sc_agents::interactive_argv("claude", Some(id), "p") {
+			assert!(!argv.iter().any(|a| a == id), "{argv:?}");
+		}
+	}
+}

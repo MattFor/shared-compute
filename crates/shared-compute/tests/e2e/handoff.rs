@@ -65,120 +65,165 @@ fn bin(root: &Path) -> PathBuf {
 	bin
 }
 
-#[test]
-fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() {
-	if !have("tmux", "-V") || !have("git", "--version") {
-		eprintln!("skipped: tmux or git is missing");
-		return;
+/// Two nodes with handoff on: `a` stages and moves, `b` takes. A session of `a` runs in tmux session `master` of a
+/// private server, in a git folder with a commit, uncommitted work and a two-line transcript.
+struct Pair {
+	a: Node,
+	b: Node,
+	ta: Tmux,
+	tb: Tmux,
+	pane: String,
+	proj: PathBuf,
+	transcript: PathBuf,
+	_root: tempfile::TempDir,
+}
+
+impl Pair {
+	/// `None` when tmux or git is missing. Starts both daemons, which stop when it drops.
+	fn new() -> Option<Self> {
+		if !have("tmux", "-V") || !have("git", "--version") {
+			eprintln!("skipped: tmux or git is missing");
+			return None;
+		}
+		let root = scratch();
+		let node = |name| Node {
+			name,
+			home: root.path().join(name),
+		};
+		let (a, b) = (node("a"), node("b"));
+		let mut keys = Vec::new();
+		for n in [&a, &b] {
+			std::fs::create_dir(&n.home).unwrap();
+			n.ok(&["init", "--name", n.name]);
+			let p = Paths::from_home(&n.home);
+			let mut c = Config::load(&p).unwrap();
+			c.mesh.gossip_s = 1;
+			c.env.path = bin(&n.home).display().to_string();
+			c.jobs.probe_tools.clear();
+			c.presence.source = "none".into();
+			c.hints.pressure = false;
+			c.handoff.enabled = true;
+			c.handoff.tell = vec!["tmux".into(), "command".into()];
+			c.handoff.command = "env | grep '^SC_' > \"$HOME/told\"".into();
+			c.save(&p).unwrap();
+			keys.push(
+				n.ok(&["join-line"])
+					.stdout
+					.split_whitespace()
+					.nth(4)
+					.unwrap()
+					.to_string(),
+			);
+		}
+		a.ok(&[
+			"peer",
+			"add",
+			"b",
+			&keys[1],
+			"--allow",
+			"message",
+			"--exec",
+			&link_command(&b),
+		]);
+		b.ok(&["peer", "add", "a", &keys[0], "--allow", "message,jobs"]);
+
+		// b's tmux server: its default one, under a private TMUX_TMPDIR.
+		let tmux_dir = root.path().join("tmux");
+		std::fs::create_dir(&tmux_dir).unwrap();
+		let uid = std::fs::metadata(root.path()).unwrap().uid();
+		let tb = Tmux(tmux_dir.join(format!("tmux-{uid}")).join("default"));
+		let ta = Tmux(root.path().join("a.sock"));
+		ta.run(&["new-session", "-d", "-s", "master", "sleep 300"]);
+		let pane = ta.run(&["display-message", "-p", "-t", "master", "#{pane_id}"]);
+		assert!(pane.starts_with('%'), "{pane:?}");
+
+		let proj = a.path("proj");
+		let transcript = sc_agents::claude_transcript(&a.home, &proj.display().to_string(), ID);
+		// Built before the daemons start: a panic from here on stops them, as the test's end does.
+		let p = Self {
+			a,
+			b,
+			ta,
+			tb,
+			pane,
+			proj,
+			transcript,
+			_root: root,
+		};
+		p.b.start_with_bus_and(&[("TMUX_TMPDIR", tmux_dir.display().to_string())]);
+		p.a.start();
+		until("a to see that b takes its sessions", || {
+			p.a.json(&["nodes"]).as_array().unwrap().iter().any(|x| {
+				x["info"]["name"] == "b"
+					&& !x["hops"].is_null()
+					&& x["info"]["handoff_from"]
+						.as_array()
+						.is_some_and(|f| f.iter().any(|y| y == "a"))
+			})
+		});
+
+		// The session's folder on a, with a commit and uncommitted work; b has the same folder.
+		std::fs::create_dir(&p.proj).unwrap();
+		std::fs::create_dir(p.b.path("proj")).unwrap();
+		let git = |args: &[&str]| {
+			let o =
+				p.a.program(Path::new("git"), args, false)
+					.current_dir(&p.proj)
+					.output()
+					.unwrap();
+			assert!(
+				o.status.success(),
+				"git {args:?}: {}",
+				String::from_utf8_lossy(&o.stderr)
+			);
+		};
+		git(&["init", "-q", "-b", "main"]);
+		std::fs::write(p.proj.join("a.txt"), "one\n").unwrap();
+		git(&["add", "a.txt"]);
+		git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]);
+		std::fs::write(p.proj.join("a.txt"), "two\n").unwrap();
+		std::fs::create_dir_all(p.transcript.parent().unwrap()).unwrap();
+		std::fs::write(&p.transcript, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+		Some(p)
 	}
-	let root = scratch();
-	let node = |name| Node {
-		name,
-		home: root.path().join(name),
-	};
-	let (a, b) = (node("a"), node("b"));
-	let mut keys = Vec::new();
-	for n in [&a, &b] {
-		std::fs::create_dir(&n.home).unwrap();
-		n.ok(&["init", "--name", n.name]);
-		let p = Paths::from_home(&n.home);
-		let mut c = Config::load(&p).unwrap();
-		c.mesh.gossip_s = 1;
-		c.env.path = bin(&n.home).display().to_string();
-		c.jobs.probe_tools.clear();
-		c.presence.source = "none".into();
-		c.hints.pressure = false;
-		c.handoff.enabled = true;
-		c.handoff.tell = vec!["tmux".into(), "command".into()];
-		c.handoff.command = "env | grep '^SC_' > \"$HOME/told\"".into();
-		c.save(&p).unwrap();
-		keys.push(
-			n.ok(&["join-line"])
-				.stdout
-				.split_whitespace()
-				.nth(4)
-				.unwrap()
-				.to_string(),
-		);
-	}
-	a.ok(&[
-		"peer",
-		"add",
-		"b",
-		&keys[1],
-		"--allow",
-		"message",
-		"--exec",
-		&link_command(&b),
-	]);
-	b.ok(&["peer", "add", "a", &keys[0], "--allow", "message,jobs"]);
 
-	// b's tmux server: its default one, under a private TMUX_TMPDIR.
-	let tmux_dir = root.path().join("tmux");
-	std::fs::create_dir(&tmux_dir).unwrap();
-	let uid = std::fs::metadata(root.path()).unwrap().uid();
-	let tb = Tmux(tmux_dir.join(format!("tmux-{uid}")).join("default"));
-	let ta = Tmux(root.path().join("a.sock"));
-	ta.run(&["new-session", "-d", "-s", "master", "sleep 300"]);
-	let pane = ta.run(&["display-message", "-p", "-t", "master", "#{pane_id}"]);
-	assert!(pane.starts_with('%'), "{pane:?}");
-
-	let _stop = Stopping(vec![&a, &b]);
-	b.start_with_bus_and(&[("TMUX_TMPDIR", tmux_dir.display().to_string())]);
-	a.start();
-	until("a to see that b takes its sessions", || {
-		a.json(&["nodes"]).as_array().unwrap().iter().any(|x| {
-			x["info"]["name"] == "b"
-				&& !x["hops"].is_null()
-				&& x["info"]["handoff_from"]
-					.as_array()
-					.is_some_and(|f| f.iter().any(|y| y == "a"))
-		})
-	});
-
-	// The session's folder on a, with a commit and uncommitted work; b has the same folder.
-	let proj = a.path("proj");
-	std::fs::create_dir(&proj).unwrap();
-	std::fs::create_dir(b.path("proj")).unwrap();
-	let git = |args: &[&str]| {
-		let o = a
-			.program(Path::new("git"), args, false)
-			.current_dir(&proj)
-			.output()
-			.unwrap();
-		assert!(
-			o.status.success(),
-			"git {args:?}: {}",
-			String::from_utf8_lossy(&o.stderr)
-		);
-	};
-	git(&["init", "-q", "-b", "main"]);
-	std::fs::write(proj.join("a.txt"), "one\n").unwrap();
-	git(&["add", "a.txt"]);
-	git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]);
-	std::fs::write(proj.join("a.txt"), "two\n").unwrap();
-	let cwd = proj.display().to_string();
-	let transcript = sc_agents::claude_transcript(&a.home, &cwd, ID);
-	std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-	std::fs::write(&transcript, "{\"n\":1}\n{\"n\":2}\n").unwrap();
-
-	// Claude Code's prompt hook, run inside a's pane.
-	let input = json!({"session_id": ID, "cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
-	let prompt = || {
-		let mut hook = a.command(&["hook", "claude", "UserPromptSubmit"], false);
-		hook.env("TMUX", format!("{},1,0", ta.0.display()))
-			.env("TMUX_PANE", &pane);
+	/// Claude Code's prompt hook, run inside a's pane.
+	fn prompt(&self) {
+		let input = json!({"session_id": ID, "cwd": self.proj.display().to_string(), "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
+		let mut hook = self.a.command(&["hook", "claude", "UserPromptSubmit"], false);
+		hook.env("TMUX", format!("{},1,0", self.ta.0.display()))
+			.env("TMUX_PANE", &self.pane);
 		let o = finish(hook, &input.to_string(), WAIT);
 		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
-	};
-	let staged = b.path("state/handoff/a");
-	let state = || {
-		let d = std::fs::read_dir(&staged).ok()?.flatten().next()?.path();
-		let st: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("state.json")).ok()?).ok()?;
+	}
+
+	/// Where b keeps what a staged.
+	fn staged(&self) -> PathBuf {
+		self.b.path("state/handoff/a")
+	}
+
+	/// The `boot_ms` of the session's record on b, once its transcript and patch are there too.
+	fn state(&self) -> Option<u64> {
+		let d = std::fs::read_dir(self.staged()).ok()?.flatten().next()?.path();
+		let st: Value = serde_json::from_slice(&std::fs::read(d.join("state.json")).ok()?).ok()?;
 		let full = std::fs::metadata(d.join("transcript.jsonl")).is_ok_and(|m| m.len() == 16)
 			&& d.join("work.patch").is_file();
 		full.then(|| st["boot_ms"].as_u64().unwrap())
-	};
+	}
+}
+
+impl Drop for Pair {
+	fn drop(&mut self) {
+		drop(Stopping(vec![&self.a, &self.b]));
+	}
+}
+
+#[test]
+fn a_session_in_tmux_opens_in_the_tmux_session_of_the_same_name_on_the_target() {
+	let Some(p) = Pair::new() else { return };
+	let (a, b, tb, staged) = (&p.a, &p.b, &p.tb, p.staged());
+	let prompt = || p.prompt();
+	let state = || p.state();
 	prompt();
 	until("a to stage the session and its transcript on b", || state().is_some());
 
@@ -254,4 +299,115 @@ fn watchers(home: &Path) -> Vec<u32> {
 				.then_some(pid)
 		})
 		.collect()
+}
+
+/// Polls `f` until it holds or `limit` passes.
+fn holds_within(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+	let end = Instant::now() + limit;
+	while Instant::now() < end {
+		if f() {
+			return true;
+		}
+		std::thread::sleep(Duration::from_millis(500));
+	}
+	f()
+}
+
+/// Folders of sessions b holds staged from a (opened ones, `KEY.MS`, left out).
+fn staged_keys(p: &Pair) -> Vec<String> {
+	std::fs::read_dir(p.staged())
+		.map(|d| {
+			d.flatten()
+				.map(|e| e.file_name().to_string_lossy().into_owned())
+				.filter(|n| !n.contains('.'))
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+#[test]
+fn records_of_sessions_that_ended_while_the_source_was_down_are_removed() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session on b", || p.state().is_some());
+	// The session ends while a's daemon is down (an update, a crash, a reboot): no `End` can go for it.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	p.a.start();
+	// Two staging rounds of the new run.
+	assert!(
+		holds_within(Duration::from_secs(70), || staged_keys(&p).is_empty()),
+		"b still holds the transcript and work of a session that ended: {:?}",
+		staged_keys(&p)
+	);
+}
+
+#[test]
+fn records_left_from_earlier_runs_do_not_use_up_the_session_limit() {
+	let Some(p) = Pair::new() else { return };
+	// What 64 sessions that ended while b was offline leave behind: an `End` without custody never arrives.
+	for i in 0..64u32 {
+		let d = p.staged().join(format!("{i:016x}"));
+		std::fs::create_dir_all(&d).unwrap();
+		std::fs::write(d.join("state.json"), r#"{"agent":"claude","id":"old","boot_ms":1}"#).unwrap();
+	}
+	p.prompt();
+	assert!(
+		holds_within(Duration::from_secs(45), || p.state().is_some()),
+		"a live session was not staged: b counts {} dead records against its limit",
+		staged_keys(&p).len()
+	);
+}
+
+/// Kills the process groups of the given processes when dropped, so a failed check leaves none behind.
+struct KillGroups(Vec<u32>);
+
+impl Drop for KillGroups {
+	fn drop(&mut self) {
+		for p in &self.0 {
+			let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+				continue;
+			};
+			// The fields after the command's closing parenthesis: state, ppid, pgrp.
+			let Some(pgrp) = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(2)) else {
+				continue;
+			};
+			let _ = Command::new("kill").args(["-9", "--", &format!("-{pgrp}")]).status();
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_killed_outright_leaves_no_shutdown_watcher() {
+	let Some(p) = Pair::new() else { return };
+	until("a's shutdown watcher to run", || watchers(&p.a.home).len() == 2);
+	let _left = KillGroups(watchers(&p.a.home));
+	// SIGKILL, an abort on panic (release builds) or the OOM killer: no destructor runs.
+	p.a.kill();
+	assert!(
+		holds_within(Duration::from_secs(10), || watchers(&p.a.home).is_empty()),
+		"the watcher of a killed daemon still runs and holds its shutdown lock: {:?}",
+		watchers(&p.a.home)
+	);
+}
+
+#[test]
+fn a_move_carries_the_transcript_lines_written_since_the_last_round() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	// The last turn before the shutdown, written after the latest staging round.
+	let mut f = std::fs::OpenOptions::new().append(true).open(&p.transcript).unwrap();
+	f.write_all(b"{\"n\":3}\n").unwrap();
+	drop(f);
+	let o = p.a.ok(&["handoff", "now"]);
+	assert!(o.stdout.contains("(resumed)"), "{}{}", o.stdout, o.stderr);
+	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj").display().to_string(), ID);
+	until("the transcript to be placed on b", || placed.is_file());
+	assert_eq!(
+		std::fs::read_to_string(placed).unwrap(),
+		std::fs::read_to_string(&p.transcript).unwrap(),
+		"the session resumed on b without its last turn"
+	);
 }
