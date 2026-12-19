@@ -14,6 +14,10 @@
   `shared-compute handoff now` and a low battery open the sessions on the other machine too, while the originals
   keep running.
 
+### Fixed
+
+- A notice forwarded to a machine shows as a popup after the person logs in again there, not only as a sound.
+
 ## [1.0.4] - 00:27 CET 14-12-2026
 
 ### Fixed
