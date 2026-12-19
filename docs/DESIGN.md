@@ -2327,6 +2327,8 @@ The target acts only when all of these hold; else it does nothing:
   a run before the source came back is stale;
 - every key is 16 lowercase hex digits (also in `Part`), and it holds a `State` for it from that run. The
   folder is renamed to `KEY.MS` before the agent starts, so a repeat finds nothing; opened folders go after 7 days.
+  Every key of a `Go` is claimed so as soon as the `Go` arrives, before any session opens: a `Part` or `Keep` that
+  comes later finds nothing of them.
 
 **Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;
 when it is missing, the home folder. The command is fixed and local. Claude Code resumes

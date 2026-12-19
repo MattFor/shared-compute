@@ -917,13 +917,16 @@ pub(crate) async fn deliver(
 				keep_only(&root(node).join(from), &keys);
 			}
 		}
-		// Opening takes seconds: not on the mesh's delivery loop.
 		HandoffMsg::Go { boot_ms, at_ms, keys } => {
+			// Claimed here, in the order frames arrive: a later part or `Keep` finds nothing of these sessions.
+			let Some(claimed) = claim_go(node, from, boot_ms, at_ms, &keys) else {
+				return;
+			};
+			// Opening takes seconds: not on the mesh's delivery loop.
 			let (node, from) = (node.clone(), from.to_string());
 			tokio::spawn(async move {
-				if let Some(opened) = take_go(&node, &from, boot_ms, at_ms, &keys).await {
-					send(&node, &from, kind::HANDOFF_GO, &HandoffMsg::Done { opened }).await;
-				}
+				let opened = open_claimed(&node, &from, claimed).await;
+				send(&node, &from, kind::HANDOFF_GO, &HandoffMsg::Done { opened }).await;
 			});
 		}
 	}
@@ -1052,18 +1055,30 @@ fn local_cwd(st: &Staged) -> (PathBuf, bool) {
 	}
 }
 
-/// Open the sessions a `Go` names, when it is current; `None` when it does nothing.
-async fn take_go(node: &Arc<Node>, from: &str, boot_ms: u64, at_ms: u64, keys: &[String]) -> Option<Vec<Opened>> {
+/// A key a `Go` named, with its record and opened folder when this node claimed it.
+type Claimed = (String, Option<(Staged, PathBuf)>);
+
+/// Claim every session a `Go` names, when it is current; `None` when it does nothing.
+fn claim_go(node: &Node, from: &str, boot_ms: u64, at_ms: u64, keys: &[String]) -> Option<Vec<Claimed>> {
 	let now = now_ms();
-	let newest = lock(&node.handoff).boots.get(from).copied();
-	let leaving = lock(&node.handoff).leaving;
+	let (newest, leaving) = {
+		let h = lock(&node.handoff);
+		(h.boots.get(from).copied(), h.leaving)
+	};
 	if !go_fresh(now, at_ms, boot_ms, newest, leaving) {
 		info!(from = %from, "ignored a handoff: stale, from an earlier run of the sender, or this node is leaving");
 		return None;
 	}
+	let dir = root(node).join(from);
+	let keys = keys.iter().take(MAX_SESSIONS).filter(|k| is_key(k));
+	Some(keys.map(|k| (k.clone(), claim(&dir, k, boot_ms, now))).collect())
+}
+
+/// Open the sessions a `Go` claimed.
+async fn open_claimed(node: &Arc<Node>, from: &str, claimed: Vec<Claimed>) -> Vec<Opened> {
 	let mut out = Vec::new();
-	for key in keys.iter().take(MAX_SESSIONS).filter(|k| is_key(k)) {
-		match claim(&root(node).join(from), key, boot_ms, now) {
+	for (key, c) in claimed {
+		match c {
 			Some((st, done)) => {
 				let o = open(node, from, &st, &done).await;
 				// The person learns of a session that did not open too; its folder stays for a week.
@@ -1073,13 +1088,13 @@ async fn take_go(node: &Arc<Node>, from: &str, boot_ms: u64, at_ms: u64, keys: &
 				out.push(o)
 			}
 			None => out.push(Opened {
-				key: key.clone(),
+				key,
 				at: String::new(),
 				note: "no record of it here".into(),
 			}),
 		}
 	}
-	Some(out)
+	out
 }
 
 /// The fixed first prompt of a moved session: it names only the source (a valid node name) and a local file.

@@ -880,9 +880,9 @@ job from that node, and more:
   upload-pack or credential helper starts. A folder whose config names a clean filter is not read. Nothing is
   written into the repository: the index copy, new objects and any split index stay in the scratch folder.
 - **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
-  newest record), and names sessions staged here. Each session opens once: its folder is renamed before the agent
-  starts, so a replay finds nothing. A node that is itself shutting down opens nothing. Frames go without custody,
-  so none is resent after a reboot.
+  newest record), and names sessions staged here. Each session opens once: its folder is renamed when the `Go`
+  arrives, before any agent starts, so a replay finds nothing and a later part or `Keep` cannot change it. A node
+  that is itself shutting down opens nothing. Frames go without custody, so none is resent after a reboot.
 - **How much.** At most 64 live sessions staged per source, 64 MiB of transcript and 16 MiB of patch each. The
   source's list of live sessions (`Keep`) removes the rest; at the limit, what its earlier runs staged makes room; a
   staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage

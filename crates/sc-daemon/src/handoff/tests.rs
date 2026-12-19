@@ -343,11 +343,19 @@ fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
 	};
 	std::fs::create_dir(d.path().join(&key)).unwrap();
 	std::fs::write(d.path().join(&key).join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+	std::fs::write(d.path().join(&key).join("transcript.jsonl"), "{\"n\":1}\n").unwrap();
 	assert!(claim(d.path(), &key, 6, now).is_none(), "a record of another run");
 	assert!(claim(d.path(), "../x", 7, now).is_none());
 	let (got, done) = claim(d.path(), &key, 7, now).unwrap();
-	assert_eq!((got.id.as_str(), done), ("x", d.path().join(format!("{key}.{now}"))));
+	assert_eq!((got.id.as_str(), &done), ("x", &d.path().join(format!("{key}.{now}"))));
 	assert!(claim(d.path(), &key, 7, now + 1).is_none(), "a replay");
+	// A part or `Keep` that arrives after the claim changes nothing of the session being opened.
+	assert_eq!(
+		take_part(&d.path().join(&key), StagedFile::Transcript, 0, b"late\n"),
+		Err(0)
+	);
+	keep_only(d.path(), &BTreeSet::new());
+	assert_eq!(std::fs::read(done.join("transcript.jsonl")).unwrap(), b"{\"n\":1}\n");
 }
 
 /// A repository at `dir/r` with one commit, a changed tracked file and an untracked one.
