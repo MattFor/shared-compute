@@ -29,6 +29,8 @@ pub struct Staged {
 	pub patch_len: u64,
 	/// Why the patch is missing although there is uncommitted work (too large, git failed).
 	pub patch_note: String,
+	/// SHA3-256 of the patch, hex: the target uses a patch only when its bytes have this hash.
+	pub patch_hash: String,
 	/// Bumped whenever this record changes.
 	pub seq: u64,
 	/// When the source's daemon started: a `Go` from an earlier run is stale.

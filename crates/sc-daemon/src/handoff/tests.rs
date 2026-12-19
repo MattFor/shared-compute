@@ -358,6 +358,24 @@ fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
 	assert_eq!(std::fs::read(done.join("transcript.jsonl")).unwrap(), b"{\"n\":1}\n");
 }
 
+#[test]
+fn only_the_patch_of_the_length_and_hash_the_record_names_is_used() {
+	let d = tempfile::tempdir().unwrap();
+	let path = d.path().join("work.patch");
+	let st = |p: &[u8]| Staged {
+		patch_len: p.len() as u64,
+		patch_hash: hex::encode(sc_proto::pq::sha3_256(p)),
+		..Default::default()
+	};
+	assert!(!patch_whole(&path, &st(b"abcdef")), "no patch here");
+	std::fs::write(&path, b"abcdef").unwrap();
+	assert!(patch_whole(&path, &st(b"abcdef")));
+	// The tail of a new patch on an old head this node no longer held: the right length, other bytes.
+	assert!(!patch_whole(&path, &st(b"abXdef")));
+	assert!(!patch_whole(&path, &st(b"abcdefg")));
+	assert!(!patch_whole(&path, &st(b"")));
+}
+
 /// A repository at `dir/r` with one commit, a changed tracked file and an untracked one.
 #[cfg(unix)]
 fn repo_with_work(dir: &Path) -> PathBuf {
@@ -453,8 +471,9 @@ fn reading_the_uncommitted_work_writes_nothing_into_the_repository() {
 fn a_lock_left_by_a_git_run_that_died_does_not_stop_the_patch() {
 	let d = tempfile::tempdir().unwrap();
 	let repo = repo_with_work(d.path());
-	// A power cut during `git add` leaves the temporary index's lock in the state folder.
-	std::fs::write(d.path().join("idx.lock"), "").unwrap();
+	// A power cut during `git add` leaves the scratch index's lock where git made it.
+	std::fs::create_dir(d.path().join("idx")).unwrap();
+	std::fs::write(d.path().join("idx/index.lock"), "").unwrap();
 	let g = git_state(&repo, &d.path().join("idx"));
 	assert!(g.note.is_empty(), "{}", g.note);
 	assert!(!g.patch.is_empty());
@@ -538,6 +557,16 @@ fn staged_sessions_go_once_unlisted_unallowed_or_old_and_opened_ones_after_a_wee
 	);
 	tidy(d.path(), &["laptop".to_string()], now + KEEP_MS + 60_000);
 	assert!(!live.exists(), "a staged session no Keep named for a week goes");
+	// A link where a source folder would be is not followed.
+	#[cfg(unix)]
+	{
+		let outside = tempfile::tempdir().unwrap();
+		let theirs = outside.path().join("a".repeat(16));
+		std::fs::create_dir(&theirs).unwrap();
+		std::os::unix::fs::symlink(outside.path(), d.path().join("desk")).unwrap();
+		tidy(d.path(), &[], now);
+		assert!(theirs.is_dir(), "tidying removed a folder through a link");
+	}
 }
 
 #[cfg(unix)]

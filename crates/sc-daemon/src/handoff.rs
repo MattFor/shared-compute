@@ -261,6 +261,7 @@ async fn stage(node: &Arc<Node>) {
 				}
 			}
 			st.patch_len = src.patch.len() as u64;
+			st.patch_hash = src.patch_hash.clone();
 			st.seq = src.state.seq;
 			if st != src.state {
 				st.seq += 1;
@@ -612,18 +613,19 @@ fn bounded(mut c: Command, max: usize) -> Option<Vec<u8>> {
 /// (the nodes that may stage here now), staged sessions that no `Keep` named for [`KEEP_MS`], and opened sessions'
 /// folders older than that.
 fn tidy(root: &Path, from: &[String], now: u64) {
-	let Ok(sources) = std::fs::read_dir(root) else { return };
-	for s in sources.flatten() {
+	// A link is never followed: what it points to is not this node's to remove.
+	let dirs = |d: &Path| {
+		let entries = std::fs::read_dir(d).into_iter().flatten().flatten();
+		entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+	};
+	for s in dirs(root) {
 		let source = s.file_name().to_string_lossy().into_owned();
 		// Only source folders: the git scratch folder has a "." in its name, which no node name has.
 		if !is_name(&source) {
 			continue;
 		}
 		let allowed = from.contains(&source);
-		let Ok(entries) = std::fs::read_dir(s.path()) else {
-			continue;
-		};
-		for e in entries.flatten() {
+		for e in dirs(&s.path()) {
 			let name = e.file_name().to_string_lossy().into_owned();
 			let old = match name.split_once('.') {
 				Some((_, ms)) => ms.parse::<u64>().is_ok_and(|ms| now.saturating_sub(ms) > KEEP_MS),
@@ -922,12 +924,19 @@ pub(crate) async fn deliver(
 			let Some(claimed) = claim_go(node, from, boot_ms, at_ms, &keys) else {
 				return;
 			};
-			// Opening takes seconds: not on the mesh's delivery loop.
+			let any = claimed.iter().any(|(_, c)| c.is_some());
 			let (node, from) = (node.clone(), from.to_string());
-			tokio::spawn(async move {
+			let open = async move {
 				let opened = open_claimed(&node, &from, claimed).await;
 				send(&node, &from, kind::HANDOFF_GO, &HandoffMsg::Done { opened }).await;
-			});
+			};
+			// Opening takes seconds: not on the mesh's delivery loop. A `Go` that claimed nothing (a replay, a
+			// flood) starts no task, so tasks are bounded by the sessions staged here.
+			if any {
+				tokio::spawn(open);
+			} else {
+				open.await;
+			}
 		}
 	}
 }
@@ -1162,6 +1171,14 @@ fn record(
 	l.join("\n") + "\n"
 }
 
+/// Whether the patch at `path` is the one the record names, by length and hash. A patch from before the work was
+/// committed, or a change spliced onto a patch this node no longer held, is not.
+fn patch_whole(path: &Path, st: &Staged) -> bool {
+	st.patch_len > 0
+		&& std::fs::metadata(path).is_ok_and(|m| m.len() == st.patch_len)
+		&& std::fs::read(path).is_ok_and(|b| hex::encode(sc_proto::pq::sha3_256(&b)) == st.patch_hash)
+}
+
 /// The permission mode a moved Claude Code session starts in, from this node's own files only, never from what the
 /// source sent: `configured` (`[handoff] claude_permission_mode`), or for `settings` the default mode in the
 /// Claude Code settings of the user at `home`, else `default`. The second value says why the settings gave none.
@@ -1203,10 +1220,8 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		.filter(|n| *n < st.transcript_len)
 		.map(|n| (n, st.transcript_len));
 	let resumed = resumed.is_some();
-	// A patch from before the work was committed stays behind: only one of the length the record names counts.
 	let patch = dir.join("work.patch");
-	let patch = (st.patch_len > 0 && std::fs::metadata(&patch).is_ok_and(|m| m.len() == st.patch_len))
-		.then_some(patch.as_path());
+	let patch = patch_whole(&patch, st).then_some(patch.as_path());
 	let rec = dir.join("record.md");
 	let mut text = record(from, st, &cwd, own, resumed, partial, patch);
 	let (mode, why) = claude_mode(&cfg.claude_permission_mode, sc_config::home_dir().ok().as_deref());

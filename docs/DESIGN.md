@@ -2266,19 +2266,20 @@ candidate target, when it changed. To the best candidate only it also sends:
 - the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed (so at most
   once a minute). A target that holds the previous patch gets only the bytes after those both share, as a part at
   that offset; an empty part cuts a shorter patch. When a patch part does not fit, the target's `Have` says so
-  (`patch_lost`) and the whole patch goes again in the next round. Nothing is
-  written into the repository. The sizes of the untracked and changed files are summed first; over 16 MiB nothing is
-  read and the record says so. Then `git add -A` and `git diff --cached --binary HEAD` run on a copy of the index
-  (with its time kept, so git still checks a file changed in the same second by its content) in the scratch folder
-  `STATE/handoff/git.tmp`, with `GIT_OBJECT_DIRECTORY` there and the repository's own objects as alternates. The
-  folder is emptied before each run, so a lock left by a run that died stops nothing. The diff ignores the
-  repository's prefix, colour, external diff and textconv settings. No program the repository names runs. Hooks
-  point to a folder that does not exist, and fsmonitor and the pager are off. A partial clone fetches no missing
-  object (`GIT_NO_LAZY_FETCH`, and an empty `GIT_ALLOW_PROTOCOL` for older git), so no ssh command, upload-pack or
-  credential helper starts. The split index and the untracked cache are off, so nothing is written beside the
-  repository's index. Each git command has 30 s, and the diff is read only up to 16 MiB. A folder whose git config
-  names a clean filter (Git LFS) is not read at all: `git add` would run the filter, which may write into the
-  repository's own store.
+  (`patch_lost`) and the whole patch goes again in the next round. The `State` names the patch's length and SHA3-256
+  hash (`patch_len`, `patch_hash`). The target uses a patch only when both match, so a change spliced onto a patch
+  it no longer held is not used. Nothing is written into the repository. The sizes of the untracked and changed
+  files are summed first; over 16 MiB nothing is read and the record says so. Then `git add -A` and
+  `git diff --cached --binary HEAD` run on a copy of the index (with its time kept, so git still checks a file
+  changed in the same second by its content) in the scratch folder `STATE/handoff/git.tmp`, with
+  `GIT_OBJECT_DIRECTORY` there and the repository's own objects as alternates. The folder is emptied before each
+  run, so a lock left by a run that died stops nothing. The diff ignores the repository's prefix, colour, external
+  diff and textconv settings. No program the repository names runs. Hooks point to a folder that does not exist,
+  and fsmonitor and the pager are off. A partial clone fetches no missing object (`GIT_NO_LAZY_FETCH`, and an empty
+  `GIT_ALLOW_PROTOCOL` for older git), so no ssh command, upload-pack or credential helper starts. The split index
+  and the untracked cache are off, so nothing is written beside the repository's index. Each git command has 30 s,
+  and the diff is read only up to 16 MiB. A folder whose git config names a clean filter (Git LFS) is not read at
+  all: `git add` would run the filter, which may write into the repository's own store.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.
@@ -2328,7 +2329,7 @@ The target acts only when all of these hold; else it does nothing:
 - every key is 16 lowercase hex digits (also in `Part`), and it holds a `State` for it from that run. The
   folder is renamed to `KEY.MS` before the agent starts, so a repeat finds nothing; opened folders go after 7 days.
   Every key of a `Go` is claimed so as soon as the `Go` arrives, before any session opens: a `Part` or `Keep` that
-  comes later finds nothing of them.
+  comes later finds nothing of them. Only a `Go` that claimed a session starts a task to open it.
 
 **Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;
 when it is missing, the home folder. The command is fixed and local. Claude Code resumes
@@ -2375,7 +2376,9 @@ session counts, headless runs (`claude -p`, an agent job) too, and opens as an i
 nothing a hook reports tells a plain terminal from a headless run. A session whose hook found no agent process
 counts as live for 10 minutes after its last hook event, even when it ended. A refused or unanswered `Go` is not
 tried on the next candidate, since a shutdown leaves no time for it. A clock more than 60 s off makes every `Go`
-stale. After a cancelled shutdown the source stays `leaving` until its daemon restarts.
+stale. A source whose clock went back between two runs looks like an earlier run: the target ignores its frames
+until the target restarts. A peer that sends a flood of `Go` frames gets one `Done` back for each. After a cancelled
+shutdown the source stays `leaving` until its daemon restarts.
 
 **A terminal `poweroff` on runit** (read from Void Linux's `/etc/runit/3` and `shutdown.d/10-sv-stop.sh`, not run).
 `poweroff` goes straight to `runit-init 0`, not through elogind, so only the runit sensor sees it. Stage 3 runs
