@@ -134,11 +134,14 @@ fn a_folder_outside_the_home_folder_or_with_parent_steps_is_not_followed() {
 		home_rel: rel.map(String::from),
 		..Default::default()
 	};
-	assert_eq!(local_cwd(&st("/", None)), (PathBuf::from("/"), true));
+	// A folder that exists and is absolute on every system.
+	let tmp = std::env::temp_dir();
+	let at = tmp.to_str().unwrap();
+	assert_eq!(local_cwd(&st(at, None)), (tmp.clone(), true));
 	assert_eq!(local_cwd(&st("relative/path", None)), (home.clone(), false));
 	assert_eq!(local_cwd(&st("/nowhere/at/all", None)), (home.clone(), false));
 	// `..` never climbs out of the home folder: the absolute path counts instead.
-	assert_eq!(local_cwd(&st("/", Some("../.."))), (PathBuf::from("/"), true));
+	assert_eq!(local_cwd(&st(at, Some("../.."))), (tmp, true));
 	assert_eq!(local_cwd(&st("/nowhere", Some("../.."))), (home, false));
 }
 
