@@ -130,8 +130,11 @@ pub fn agent_names() -> Vec<&'static str> {
 /// `None` for an agent this does not know. Antigravity takes no first prompt.
 pub fn interactive_argv(name: &str, resume: Option<&str>, prompt: &str, claude_mode: &str) -> Option<Vec<String>> {
 	let v: Vec<&str> = match (name, resume) {
-		("claude", Some(id)) => vec!["claude", "--permission-mode", claude_mode, "--resume", id, prompt],
-		("claude", None) => vec!["claude", "--permission-mode", claude_mode, prompt],
+		// An id that starts with a hex digit can never be read as an option.
+		("claude", Some(id)) if id.starts_with(|c: char| c.is_ascii_hexdigit()) => {
+			vec!["claude", "--permission-mode", claude_mode, "--resume", id, prompt]
+		}
+		("claude", _) => vec!["claude", "--permission-mode", claude_mode, prompt],
 		("codex", _) => vec!["codex", prompt],
 		("copilot", _) => vec!["copilot", "-i", prompt],
 		("cursor", _) => vec!["cursor-agent", prompt],

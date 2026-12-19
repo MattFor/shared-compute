@@ -1025,7 +1025,9 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let (cwd, own) = local_cwd(st);
 	let cwd_s = cwd.to_string_lossy().into_owned();
 	// Claude Code resumes from a transcript at the path it uses for this folder.
-	let id_ok = !st.id.is_empty() && st.id.len() <= 64 && st.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+	let id_ok = st.id.len() <= 64
+		&& st.id.starts_with(|c: char| c.is_ascii_hexdigit())
+		&& st.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
 	let staged = dir.join("transcript.jsonl");
 	let resumed = st.agent == "claude"
 		&& id_ok
