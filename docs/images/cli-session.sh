@@ -121,6 +121,24 @@ session desktop 4b1f9c2e-7a10-4d8e-9a55-0c3e2b7d1f40 /home/alice/src/app desktop
 wait "$server"
 
 sed -i '$ d' "$transcript"
-magick -background '#1e1e1e' -fill '#d4d4d4' -font DejaVu-Sans-Mono -pointsize 15 "label:@$transcript" \
-    -bordercolor '#1e1e1e' -border 20 -colorspace Gray -depth 8 -strip "$out"
+
+# Prompts green and bold, table headings blue, the rest light grey, in a terminal window with a title bar.
+sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$transcript" | sed -E \
+    -e 's|^([a-z]+)\$ (.*)$|<span foreground="#7ee787" weight="bold">\1</span><span foreground="#8a93ad">$</span> <span foreground="#ffffff" weight="bold">\2</span>|' \
+    -e 's|^([A-Z][A-Z ]*[A-Z])$|<span foreground="#7cc4ff">\1</span>|' \
+    -e '1s|^|<span font="DejaVu Sans Mono 11" foreground="#c9d1e0">|' -e '$s|$|</span>|' >"$root/markup.txt"
+magick -background '#1b1e2b' -density 96 "pango:@$root/markup.txt" "$root/text.png"
+read -r w h < <(magick identify -format '%w %h\n' "$root/text.png")
+pad=22 bar=34 m=24
+W=$((w + 2 * pad)) H=$((h + 2 * pad + bar))
+magick -size $((W + 2 * m))x$((H + 2 * m)) xc:'#2a2d35' \
+    -fill '#1b1e2b' -draw "roundrectangle $m,$m $((m + W - 1)),$((m + H - 1)) 10,10" \
+    -fill '#262a3b' -draw "roundrectangle $m,$m $((m + W - 1)),$((m + bar)) 10,10" \
+    -draw "rectangle $m,$((m + bar - 10)) $((m + W - 1)),$((m + bar))" \
+    -fill '#ff5f56' -draw "circle $((m + 20)),$((m + 17)) $((m + 26)),$((m + 17))" \
+    -fill '#ffbd2e' -draw "circle $((m + 40)),$((m + 17)) $((m + 46)),$((m + 17))" \
+    -fill '#27c93f' -draw "circle $((m + 60)),$((m + 17)) $((m + 66)),$((m + 17))" \
+    -font DejaVu-Sans-Bold -pointsize 13 -fill '#8a93ad' -annotate +$((m + 84))+$((m + 22)) \
+    'shared-compute on three nodes: desktop, laptop, server' \
+    "$root/text.png" -geometry +$((m + pad))+$((m + bar + pad)) -composite -strip "$out"
 echo "$out"
