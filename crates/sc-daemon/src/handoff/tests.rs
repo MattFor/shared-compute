@@ -922,3 +922,38 @@ fn submodules_at_odd_paths_are_left_out_and_nothing_else_is() {
 	}
 	assert!(!patch.contains("Subproject commit"), "{patch}");
 }
+
+/// A file that names a clean filter stops the read before any git command could run the filter on it: changed,
+/// or only touched (`git add` hashes it again).
+#[cfg(unix)]
+#[test]
+fn a_file_that_names_a_clean_filter_runs_no_filter() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	for touched in [false, true] {
+		let dir = d.path().join(if touched { "touched" } else { "changed" });
+		std::fs::create_dir(&dir).unwrap();
+		let repo = repo_with_work(&dir);
+		std::fs::remove_file(repo.join("new.txt")).unwrap();
+		if touched {
+			std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+		}
+		let (prog, mark) = (dir.join("prog"), dir.join("ran"));
+		std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display())).unwrap();
+		std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+		git_in(&repo, &dir, &["config", "filter.f.clean", prog.to_str().unwrap()]);
+		std::fs::write(repo.join(".git/info/attributes"), "a.txt filter=f\n").unwrap();
+		let before = objects(&repo);
+		let g = git_state(&repo, &dir.join("scratch"));
+		assert!(
+			!mark.exists(),
+			"touched {touched}: reading the work ran the clean filter"
+		);
+		assert!(
+			g.patch.is_empty() && g.note.contains("git filters"),
+			"touched {touched}: {}",
+			g.note
+		);
+		assert_eq!(objects(&repo), before);
+	}
+}

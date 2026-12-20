@@ -2281,9 +2281,10 @@ candidate target, when it changed. To the best candidate only it also sends:
   submodule, where the submodule's own config would apply: `git add` leaves submodules out, and the diffs take
   `--ignore-submodules=dirty` and `--submodule=short`. So a submodule commit moved only in its folder is not carried;
   one staged in the index is. Each git command has 30 s, and the diff is read only up to 16 MiB. The work is not read
-  at all when a file it would carry has a `filter` attribute that names a clean filter in git's config (Git LFS):
-  `git add` would run the filter, which may write into the repository's own store. A filter that no carried file
-  names does not count, so a `git lfs install` in the user's config stops nothing.
+  at all when a file of the index or an untracked file has a `filter` attribute that names a clean filter in git's
+  config (Git LFS). `git add`, or any compare that reads such a file, would run the filter, which may write into the
+  repository's own store. The check reads names and attributes only, before any other git command reads the work. A
+  filter that no file names does not count, so a `git lfs install` in the user's config stops nothing.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.

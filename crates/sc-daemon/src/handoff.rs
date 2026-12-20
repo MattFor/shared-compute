@@ -487,9 +487,64 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 		out.note = "git could not name the repository's folders".into();
 		return out;
 	};
+	// A clean filter (Git LFS) runs for a file whose `filter` attribute names it, on `git add` and on any compare
+	// that reads the file, and may write into the repository's own store. So every path of the index and every
+	// untracked one is checked first, by name only. A driver alone names no file: `git lfs install` sets one for
+	// every folder.
+	let drivers: BTreeSet<String> = text(git(
+		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+		None,
+		small,
+	))
+	.unwrap_or_default()
+	.lines()
+	.filter_map(|l| {
+		let key = l.split_whitespace().next()?.strip_prefix("filter.")?;
+		Some(key.rsplit_once('.')?.0.to_string())
+	})
+	.collect();
+	if !drivers.is_empty() {
+		let mut names = Vec::new();
+		for others in [false, true] {
+			let mut args = vec!["ls-files", "-z", "--full-name"];
+			if others {
+				args.extend(["--others", "--exclude-standard"]);
+			}
+			args.extend(["--", ":/"]);
+			let Some(list) = git(&args, None, 64 << 20).filter(|l| l.len() <= 64 << 20) else {
+				out.note = "git could not list the uncommitted work".into();
+				return out;
+			};
+			for p in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+				names.extend_from_slice(top.as_bytes());
+				names.push(b'/');
+				names.extend_from_slice(p);
+				names.push(0);
+			}
+		}
+		let list = tmp.join("names");
+		let named = std::fs::create_dir_all(tmp)
+			.and_then(|()| std::fs::write(&list, &names))
+			.ok()
+			.and_then(|()| {
+				let mut c = cmd(&["check-attr", "--stdin", "-z", "filter"], None);
+				c.stdin(std::fs::File::open(&list).ok()?);
+				bounded(c, 256 << 20)
+			});
+		let _ = std::fs::remove_dir_all(tmp);
+		let Some(named) = named else {
+			out.note = "git could not read the attributes of the folder's files".into();
+			return out;
+		};
+		// `PATH NUL filter NUL VALUE NUL` per path.
+		let uses = |v: &[u8]| drivers.contains(String::from_utf8_lossy(v).as_ref());
+		if named.split(|b| *b == 0).skip(2).step_by(3).any(uses) {
+			out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
+			return out;
+		}
+	}
 	// The files the patch would carry, summed before anything is read into objects.
 	let mut size = 0u64;
-	let mut carried = Vec::new();
 	for args in [
 		&[
 			"ls-files",
@@ -517,10 +572,6 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			return out;
 		};
 		for p in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-			carried.extend_from_slice(top.as_bytes());
-			carried.push(b'/');
-			carried.extend_from_slice(p);
-			carried.push(0);
 			let len = std::fs::symlink_metadata(Path::new(top).join(String::from_utf8_lossy(p).as_ref()));
 			size += len.map(|m| m.len()).unwrap_or(0);
 		}
@@ -531,42 +582,6 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			sc_config::text::human_bytes(size)
 		);
 		return out;
-	}
-	// A clean filter (Git LFS) runs on `git add` for a path whose `filter` attribute names it, and may write into
-	// the repository's own store. A driver alone names no path: `git lfs install` sets one for every folder.
-	let drivers: BTreeSet<String> = text(git(
-		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
-		None,
-		small,
-	))
-	.unwrap_or_default()
-	.lines()
-	.filter_map(|l| {
-		let key = l.split_whitespace().next()?.strip_prefix("filter.")?;
-		Some(key.rsplit_once('.')?.0.to_string())
-	})
-	.collect();
-	if !drivers.is_empty() && !carried.is_empty() {
-		let list = tmp.join("carried");
-		let named = std::fs::create_dir_all(tmp)
-			.and_then(|()| std::fs::write(&list, &carried))
-			.ok()
-			.and_then(|()| {
-				let mut c = cmd(&["check-attr", "--stdin", "-z", "filter"], None);
-				c.stdin(std::fs::File::open(&list).ok()?);
-				bounded(c, 64 << 20)
-			});
-		let _ = std::fs::remove_dir_all(tmp);
-		let Some(named) = named else {
-			out.note = "git could not read the attributes of the uncommitted work".into();
-			return out;
-		};
-		// `PATH NUL filter NUL VALUE NUL` per path.
-		let uses = |v: &[u8]| drivers.contains(String::from_utf8_lossy(v).as_ref());
-		if named.split(|b| *b == 0).skip(2).step_by(3).any(uses) {
-			out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
-			return out;
-		}
 	}
 	// `git add` runs git inside each submodule whose commit did not move, under the submodule's own config (its
 	// filters): submodules are left out of it. `MODE OBJECT STAGE<tab>PATH` per entry.

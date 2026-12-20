@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Reading a folder's uncommitted work for a handoff runs no clean filter (such as Git LFS). 1.0.5 could run one on a
+  changed file that names it.
+
 ## [1.0.5] - 01:21 CET 20-12-2026
 
 ### Added
