@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -12,21 +12,21 @@ repository = "https://github.com/MattFor/shared-compute"
 publish = true
 
 [workspace.dependencies]
-sc-proto = { path = "crates/sc-proto", package = "shared-compute-proto", version = "=1.0.4" }
-sc-config = { path = "crates/sc-config", package = "shared-compute-config", version = "=1.0.4" }
-sc-store = { path = "crates/sc-store", package = "shared-compute-store", version = "=1.0.4" }
-sc-transport = { path = "crates/sc-transport", package = "shared-compute-transport", version = "=1.0.4" }
-sc-caps = { path = "crates/sc-caps", package = "shared-compute-caps", version = "=1.0.4" }
-sc-agents = { path = "crates/sc-agents", package = "shared-compute-agents", version = "=1.0.4" }
-sc-jobs = { path = "crates/sc-jobs", package = "shared-compute-jobs", version = "=1.0.4" }
-sc-mesh = { path = "crates/sc-mesh", package = "shared-compute-mesh", version = "=1.0.4" }
-sc-daemon = { path = "crates/sc-daemon", package = "shared-compute-daemon", version = "=1.0.4" }
-sc-client = { path = "crates/sc-client", package = "shared-compute-client", version = "=1.0.4" }
-sc-mcp = { path = "crates/sc-mcp", package = "shared-compute-mcp", version = "=1.0.4" }
-sc-stash = { path = "crates/sc-stash", package = "shared-compute-stash", version = "=1.0.4" }
-sc-notes = { path = "crates/sc-notes", package = "shared-compute-notes", version = "=1.0.4" }
-sc-workspace = { path = "crates/sc-workspace", package = "shared-compute-workspace", version = "=1.0.4" }
-sc-tunnel = { path = "crates/sc-tunnel", package = "shared-compute-tunnel", version = "=1.0.4" }
+sc-proto = { path = "crates/sc-proto", package = "shared-compute-proto", version = "=1.0.5" }
+sc-config = { path = "crates/sc-config", package = "shared-compute-config", version = "=1.0.5" }
+sc-store = { path = "crates/sc-store", package = "shared-compute-store", version = "=1.0.5" }
+sc-transport = { path = "crates/sc-transport", package = "shared-compute-transport", version = "=1.0.5" }
+sc-caps = { path = "crates/sc-caps", package = "shared-compute-caps", version = "=1.0.5" }
+sc-agents = { path = "crates/sc-agents", package = "shared-compute-agents", version = "=1.0.5" }
+sc-jobs = { path = "crates/sc-jobs", package = "shared-compute-jobs", version = "=1.0.5" }
+sc-mesh = { path = "crates/sc-mesh", package = "shared-compute-mesh", version = "=1.0.5" }
+sc-daemon = { path = "crates/sc-daemon", package = "shared-compute-daemon", version = "=1.0.5" }
+sc-client = { path = "crates/sc-client", package = "shared-compute-client", version = "=1.0.5" }
+sc-mcp = { path = "crates/sc-mcp", package = "shared-compute-mcp", version = "=1.0.5" }
+sc-stash = { path = "crates/sc-stash", package = "shared-compute-stash", version = "=1.0.5" }
+sc-notes = { path = "crates/sc-notes", package = "shared-compute-notes", version = "=1.0.5" }
+sc-workspace = { path = "crates/sc-workspace", package = "shared-compute-workspace", version = "=1.0.5" }
+sc-tunnel = { path = "crates/sc-tunnel", package = "shared-compute-tunnel", version = "=1.0.5" }
 
 # Pure Rust only: release builds are static musl binaries linked by rust-lld, with no C cross-compiler.
 anyhow = "1"
