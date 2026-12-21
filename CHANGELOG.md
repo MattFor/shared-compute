@@ -17,6 +17,12 @@
 - The output of a job that still runs is marked as data, not instructions, like that of a finished job (MCP
   `job_result`).
 - A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
+- Workspaces: every version that a pass replaces goes into the bin, not only deleted files. A project cloned again to
+  the same path could cost the other machine its uncommitted work.
+- Workspaces: a pass between a full and an empty folder removes nothing and says so.
+- Workspaces: a new ignore rule no longer moves the file to the bin on the other machine.
+- Workspaces: a file is safely on disk before the other machine counts it as delivered, a full bin empties its oldest
+  passes, and a conflict that cannot complete no longer leaves a new copy at every pass.
 
 ## [1.0.6] - 02:20 CET 20-12-2026
 

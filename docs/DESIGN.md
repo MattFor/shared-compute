@@ -1107,7 +1107,7 @@ status says how two folders differ, a pass brings them in step once, a mirror re
 ```text
 WorkspaceFrame { pass: [u8;16], msg: WsMsg }                                 (kind 12)
 WsMsg =
-  Open { key, path, one_way }               here -> far: open the far folder of project `key` at `path`
+  Open { key, path, one_way, from_path }    here -> far: open the far folder of project `key` at `path`
   Files { files, parts, skipped, head }     far -> here: its manifest (then `parts` FilesPart), its git commit
   FilesPart { files }
   Get { paths }                             here -> far: send these files as they are now
@@ -1159,30 +1159,38 @@ Have { hash, link }                         what a path holds: content hash, or 
 
   One way, this node is the source and the far folder follows it exactly.
 
+  A file missing from a manifest is not always deleted. A pass that carries a file of ignore rules leaves the
+  removals of other files, listed, to the next pass, which has the same rules on both sides. A file that is ignored
+  here but still on disk is never removed there. A pass that would remove files while one of the two folders is
+  empty (a clone on its way, a disk that is not mounted) moves nothing and says so.
+
 - **Conflicts**: this node's version keeps the name on both sides. The far node's version gets
   `STEM.conflict-NODE-YYYYMMDD-HHMMSS.EXT` on both sides (NODE the far node, the time this node's clock), so both
   folders end equal and the next pass finds nothing new. The node that ran the pass sends a notice (topic
   `workspace-conflict`, route `active`) that names the folder and the count. `workspace status` and `workspace
   conflicts` (from a status with each online peer) list every conflict copy until a person deletes it.
-  At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass.
+  At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass. When the far node
+  does not complete a conflict, the copy that came here is deleted again: the far node still holds that version.
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
   made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
-  the next pass decides again. A removed file moves into the bin. The sender sets `Put.bin` from its base: false
-  when it believes the far version is the last one both nodes held. The far node trusts this flag, so a wrong
-  sender base can replace a far version without a bin copy. A file a two-way pass replaces, with a correct base,
-  holds an older version both sides held and is not kept. Folders a pass empties stay. A scan removes the
-  temporary files a stopped pass left: the root is held, so no pass writes them then.
+  the next pass decides again. The file and its folder are on disk before `Done`, or before this node's base counts
+  them, so a power cut brings no old version back. Each file a pass removes or replaces goes into the bin of the
+  node that held it, whatever the base says: a base can be wrong (a folder cloned again to the same path). A
+  replaced file stays in place until the new version takes over in one rename. `Put.bin` is always true and only an
+  older far node reads it. Folders a pass empties stay; one without files gives way to a file or link of its name.
+  A scan removes the temporary files a stopped pass left: the root is held, so no pass writes them then.
 - **Base**: the node that runs a pass keeps the base for each peer and pair of folders (project key, root, far
   path) in `<state>/workspace/` (where no job reaches), so two clones of one project never share one. After a pass
   it holds each path both sides held equal: found equal, or written and confirmed by
   `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
   full disk) leaves each file whole on both sides; the next pass finds what is in step and goes on. A partly sent
-  file starts again. Both nodes may run passes for one project, each with its own base: a stale base can turn a
-  copy into a conflict. An incorrect base can also cause a far version to be replaced without a bin copy because
-  the far node trusts `Put.bin`.
-- **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node, the oldest emptied
-  first. A removal or replacement that would not fit is skipped and listed, never unlinked.
+  file starts again. Both nodes may run passes for one project, each with its own base. A node that serves a pass
+  takes each file that landed or went here into its own base for the same two folders (`Open.from_path` names the
+  peer's), if it has one. It cannot know whether a file it sent landed there, so that entry stays stale: this can
+  turn a copy into a conflict, or undo a change that went back to the older version, which the bin then holds.
+- **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node. A file that does not fit
+  empties the oldest other passes first. One that still does not fit is skipped and listed, never unlinked.
 - **Who may**: both nodes grant each other `workspace` (Trust and policy), since a pass writes on both sides.
   A node serves a status, a pass or a mirror only for a config peer outside groups, without `sandbox`, whose
   `allow` has `workspace`, checked against the envelope's origin. `NodeInfo.workspace_from` names those peers; a

@@ -277,7 +277,8 @@ shared-compute workspace unmirror laptop
 The other machine names its folder by a path from its home (`--at ~/other/path` for a mirror; status and sync use
 that path too). The receiver checks the supplied key against that folder, but this does not prove the other machine
 holds the project. A pass copies what changed on one side, and moves what was deleted on one side into the other's
-bin. A file changed on both sides is kept twice: this
+bin; a version that a pass replaces goes into the bin too. When one of the two folders is empty, a pass removes
+nothing and says so. A file changed on both sides is kept twice: this
 machine's version keeps the name, the other's becomes `NAME.conflict-laptop-DATE-TIME.EXT` on both; `workspace
 conflicts` lists them until you delete them. `.git` never moves: commit on each machine, and pull as usual. Ignored
 files (`.gitignore`, `.shared-compute-ignore`) stay where they are. Caps, the bin and the hint switch:

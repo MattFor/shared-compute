@@ -293,8 +293,8 @@ each other's `allow`.
 | `max_file_mb`   | integer | `256`   | Larger files are skipped and listed, on both sides.                                                       |
 | `max_files`     | integer | `20000` | A folder with more files is refused whole.                                                                |
 | `max_total_mb`  | integer | `4096`  | A bigger folder is refused whole.                                                                         |
-| `bin_days`      | integer | `14`    | Days a removed file, or one a one-way pass replaced, stays in `workspace-bin/` in the cache folder.       |
-| `bin_mb`        | integer | `4096`  | Most the bin holds; a change whose file would not fit is skipped and listed, never deleted.               |
+| `bin_days`      | integer | `14`    | Days a file that a pass removed or replaced stays in `workspace-bin/` in the cache folder.                |
+| `bin_mb`        | integer | `4096`  | Most the bin holds; the oldest passes make room. A file that never fits stays as it is, and is listed.    |
 | `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
 | `folders`       | list    | `[]`    | Folders a project must be in, on both sides. Empty: none. `["~"]`: every folder not hidden. See below.    |
 

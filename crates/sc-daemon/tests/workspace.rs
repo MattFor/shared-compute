@@ -125,6 +125,7 @@ impl Bare {
 			key: "~/.sc-ws-none".into(),
 			path: "~/.sc-ws-none".into(),
 			one_way: false,
+			from_path: String::new(),
 		};
 		let body = to_cbor(&WorkspaceFrame { pass, msg }).unwrap();
 		self.mesh

@@ -47,6 +47,9 @@ pub enum WsMsg {
 		/// The far folder follows this one.
 		#[serde(default)]
 		one_way: bool,
+		/// The folder here, from this node's home folder: names the base the far node keeps for its own passes.
+		#[serde(default)]
+		from_path: String,
 	},
 	/// far -> here: its manifest, after its caps.
 	Files {
@@ -93,7 +96,7 @@ pub enum WsMsg {
 		/// Keep what is there under this name (a conflict).
 		#[serde(default)]
 		keep_as: Option<String>,
-		/// Move what is there into the bin first.
+		/// Move what is there into the bin first. Always sent as true: only an older far node reads it.
 		#[serde(default)]
 		bin: bool,
 	},

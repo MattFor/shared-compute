@@ -732,9 +732,9 @@ What a peer with the right can do here, by plain passes it opens:
   reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), or shared-compute's
   own folders. It cannot read, replace or remove an ignored or skipped file: only paths of the manifest this node
   sent in that pass.
-- A file it removes goes into this node's bin (`workspace.bin_days`, `bin_mb`; a full bin refuses the change).
-  The sender sets `Put.bin` from its base; it is false when the base says both nodes last held the far version.
-  This node trusts that flag. A wrong sender base can replace a file without a bin copy.
+- A file it removes or replaces goes into this node's bin (`workspace.bin_days`, `bin_mb`), whatever the peer says
+  of it. A bin without room empties its oldest passes first, so a peer that sends enough changes can push older
+  copies out. A file that never fits is not changed.
 
 The rules that hold this:
 

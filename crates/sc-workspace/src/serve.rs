@@ -2,12 +2,12 @@
 //! what the peer sends only where the target still holds what the peer expects.
 
 use crate::disk::{self, Bin, TMP};
-use crate::{GET_MAX, Hold, SERVED_MAX, Workspaces, lock, root, stamp};
+use crate::{GET_MAX, Hold, SERVED_MAX, Workspaces, lock, root, stamp, store};
 use anyhow::{Result, bail};
-use sc_config::Config;
+use sc_config::{Config, Paths};
 use sc_jobs::fsx::{self, Incoming};
 use sc_proto::{BLOB_CHUNK, FileEntry, Have, MsgId, WsMsg};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -18,9 +18,9 @@ const PUTS_MAX: usize = 64;
 
 /// What a `Put` asks for once its file arrived.
 struct Put {
+	have: Have,
 	expect: Option<Have>,
 	keep_as: Option<String>,
-	bin: bool,
 }
 
 /// A pass this node serves.
@@ -36,7 +36,19 @@ pub(crate) struct Served {
 	put_files: u64,
 	put_bytes: u64,
 	pub(crate) last: Instant,
+	/// What this pass wrote (`None`: removed), for this node's own base of the `pair`.
+	news: BTreeMap<String, Option<Have>>,
+	pair: String,
+	paths: Paths,
 	_hold: Hold,
+}
+
+impl Drop for Served {
+	fn drop(&mut self) {
+		if let Err(e) = store::served(&self.paths, &self.peer, &self.pair, &self.news) {
+			debug!("the base of a served pass: {e:#}");
+		}
+	}
 }
 
 impl Workspaces {
@@ -53,8 +65,10 @@ impl Workspaces {
 			return;
 		}
 		match msg {
-			WsMsg::Open { key, path, .. } => {
-				if let Err(e) = self.open_far(cfg, from, pass, &key, &path) {
+			WsMsg::Open {
+				key, path, from_path, ..
+			} => {
+				if let Err(e) = self.open_far(cfg, from, pass, &key, (&path, &from_path)) {
 					info!(from = %from, "refused a workspace pass: {e:#}");
 					self.send_blocking(
 						from,
@@ -91,7 +105,15 @@ impl Workspaces {
 		}
 	}
 
-	fn open_far(&self, cfg: &Config, from: &str, pass: MsgId, key: &str, path: &str) -> Result<()> {
+	/// Open the folder at `path` for `from`, whose own folder is at `from_path`.
+	fn open_far(
+		&self,
+		cfg: &Config,
+		from: &str,
+		pass: MsgId,
+		key: &str,
+		(path, from_path): (&str, &str),
+	) -> Result<()> {
 		// Counted first, so a node without the right cannot have this one answer it without bound either.
 		if !self.take_open(from) {
 			bail!("{}", self.open_limit(from))
@@ -123,6 +145,9 @@ impl Workspaces {
 					&format!("{}-{pass}", stamp()),
 					cfg.workspace.bin_mb,
 				),
+				pair: store::pair(key, &real, from_path),
+				paths: self.paths.clone(),
+				news: BTreeMap::new(),
 				root: real,
 				incoming: Incoming::with_prefix(TMP),
 				puts: HashMap::new(),
@@ -178,10 +203,12 @@ impl Served {
 				entry,
 				expect,
 				keep_as,
-				bin,
+				// What is here is kept whatever the peer's base says: a wrong base must not lose it.
+				bin: _,
 			} => {
 				let path = entry.path.clone();
-				match self.put(cfg, entry, Put { expect, keep_as, bin }) {
+				let have = Have::of(&entry);
+				match self.put(cfg, entry, Put { have, expect, keep_as }) {
 					Ok(true) => vec![(path, None)],
 					Ok(false) => Vec::new(),
 					Err(e) => vec![(path, err(e))],
@@ -196,7 +223,7 @@ impl Served {
 				Ok(None) => Vec::new(),
 				Ok(Some(a)) => {
 					let r = match self.puts.remove(&path) {
-						Some(p) => self.land(&path, &p, |_| a.place()),
+						Some(p) => self.land(&path, &p, |_| disk::place_file(a)),
 						None => Err(anyhow::anyhow!("no Put for {path}")),
 					};
 					vec![(path, r.err().and_then(err))]
@@ -210,6 +237,9 @@ impl Served {
 				let r = self
 					.covered(&path)
 					.and_then(|()| disk::remove(&self.root, &path, &expect, &mut self.bin));
+				if r.is_ok() {
+					self.news.insert(path.clone(), None);
+				}
 				vec![(path, r.err().and_then(err))]
 			}
 			_ => Vec::new(),
@@ -259,8 +289,19 @@ impl Served {
 	}
 
 	fn land(&mut self, path: &str, p: &Put, place: impl FnOnce(&std::path::Path) -> Result<()>) -> Result<()> {
-		let bin = p.bin.then_some(&mut self.bin);
-		disk::land(&self.root, path, p.expect.as_ref(), p.keep_as.as_deref(), bin, place)
+		disk::land(
+			&self.root,
+			path,
+			p.expect.as_ref(),
+			p.keep_as.as_deref(),
+			&mut self.bin,
+			place,
+		)?;
+		self.news.insert(path.into(), Some(p.have.clone()));
+		if let Some(k) = &p.keep_as {
+			self.news.insert(k.clone(), p.expect.clone());
+		}
+		Ok(())
 	}
 
 	/// Refused unless `path` is in the manifest this pass sent (never `.git`, an ignored file or a skipped one).

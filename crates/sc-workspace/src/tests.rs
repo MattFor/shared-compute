@@ -9,6 +9,7 @@ use std::fs;
 struct Two {
 	_dir: tempfile::TempDir,
 	a: Arc<Workspaces>,
+	b: Arc<Workspaces>,
 	homes: [PathBuf; 2],
 	cfg: Config,
 }
@@ -16,6 +17,11 @@ struct Two {
 impl Two {
 	/// Nodes `a` and `b`; `b` takes passes from `a` only when `may`.
 	fn new(may: bool) -> Self {
+		Self::with(may, |_| {})
+	}
+
+	/// The same; `far` changes the config `b` serves with.
+	fn with(may: bool, far: impl Fn(&mut Config)) -> Self {
 		let dir = tempfile::tempdir().unwrap();
 		let top = fs::canonicalize(dir.path()).unwrap();
 		let homes = [top.join("a"), top.join("b")];
@@ -32,7 +38,10 @@ impl Two {
 		cfg.workspace.folders = vec!["~".into()];
 		// What a sends reaches b, and the other way round.
 		for (to, from, mut rx, ok) in [(b.clone(), "a", ra, may), (a.clone(), "b", rb, true)] {
-			let cfg = cfg.clone();
+			let mut cfg = cfg.clone();
+			if from == "a" {
+				far(&mut cfg);
+			}
 			std::thread::spawn(move || {
 				while let Some((_, f)) = rx.blocking_recv() {
 					to.deliver(&cfg, from, f, ok);
@@ -42,6 +51,7 @@ impl Two {
 		Self {
 			_dir: dir,
 			a,
+			b,
 			homes,
 			cfg,
 		}
@@ -73,6 +83,50 @@ impl Two {
 			mode,
 		};
 		self.a.pass(&self.cfg, &req).await
+	}
+
+	/// Wait until the `Close` of the last pass arrived: a pass from the other side is refused until then.
+	async fn free(&self) {
+		while self.a.busy(&self.homes[0].join("proj")) || self.b.busy(&self.homes[1].join("proj")) {
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+	}
+
+	/// A pass that `b` opens, once both folders are free; they are free again after it.
+	async fn pass_from_b(&self) -> WsReportT {
+		self.free().await;
+		let folder = root::local(&self.homes[1].join("proj"), &self.homes[1], &[]).unwrap();
+		let req = Request {
+			peer: "a".into(),
+			far: "~/proj".into(),
+			folder,
+			one_way: false,
+			mode: Mode::Pass,
+		};
+		let r = self.b.pass(&self.cfg, &req).await;
+		self.free().await;
+		r
+	}
+
+	/// The versions of `name` in the bin of node `i`.
+	fn binned(&self, i: usize, name: &str) -> Vec<String> {
+		fn walk(dir: &Path, name: &str, out: &mut Vec<String>) {
+			for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+				if e.path().is_dir() {
+					walk(&e.path(), name, out);
+				} else if e.file_name() == name {
+					out.push(fs::read_to_string(e.path()).unwrap());
+				}
+			}
+		}
+		let mut out = Vec::new();
+		let node = ["sc-a", "sc-b"][i];
+		walk(
+			&self.homes[1].parent().unwrap().join(node).join("cache/workspace-bin"),
+			name,
+			&mut out,
+		);
+		out
 	}
 }
 
@@ -133,6 +187,139 @@ async fn a_pass_brings_both_folders_in_step_and_keeps_every_version() {
 	let r = t.pass(Mode::Status, false).await;
 	assert!(!r.differs(), "{r:?}");
 	assert_eq!(r.copies, vec![copy.clone()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_cloned_again_does_not_cost_the_other_side_its_work() {
+	let t = Two::new(true);
+	fs::create_dir_all(t.homes[1].join("proj")).unwrap();
+	t.write(0, "proj/f", "uncommitted work");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("uncommitted work"));
+	// Cloned again to the same path: the base still calls the work on b the last common version.
+	t.write(0, "proj/f", "as committed");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("as committed"));
+	assert_eq!(t.binned(1, "f"), ["uncommitted work"]);
+	// The same with b cloned again: this node keeps its version.
+	t.write(1, "proj/f", "cloned there");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	assert_eq!(t.read(0, "proj/f").as_deref(), Some("cloned there"));
+	assert_eq!(t.binned(0, "f"), ["as committed"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_folder_never_empties_the_other_one() {
+	let t = Two::new(true);
+	fs::create_dir_all(t.homes[1].join("proj")).unwrap();
+	t.write(0, "proj/f", "f");
+	t.write(0, "proj/d/g", "g");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	for (i, empty) in [(1, "the far folder is empty"), (0, "the folder here is empty")] {
+		let (dir, aside) = (t.homes[i].join("proj"), t.homes[i].join("aside"));
+		fs::rename(&dir, &aside).unwrap();
+		fs::create_dir(&dir).unwrap();
+		for mode in [Mode::Pass, Mode::DryRun] {
+			let r = t.pass(mode, false).await;
+			assert!(!r.done && r.error.as_ref().is_some_and(|e| e.contains(empty)), "{r:?}");
+		}
+		assert_eq!(t.read(1 - i, "proj/d/g").as_deref(), Some("g"), "side {i} was empty");
+		fs::remove_dir(&dir).unwrap();
+		fs::rename(&aside, &dir).unwrap();
+	}
+	// One way, an emptied far folder is filled again.
+	fs::remove_dir_all(t.homes[1].join("proj")).unwrap();
+	fs::create_dir(t.homes[1].join("proj")).unwrap();
+	assert!(t.pass(Mode::Pass, true).await.done);
+	assert_eq!(t.read(1, "proj/d/g").as_deref(), Some("g"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_ignore_rule_leaves_the_file_on_both_sides() {
+	let t = Two::new(true);
+	fs::create_dir_all(t.homes[1].join("proj")).unwrap();
+	for f in ["env", "log", "plain"] {
+		t.write(0, &format!("proj/{f}"), f);
+	}
+	assert!(t.pass(Mode::Pass, false).await.done);
+	// A rule made here, then one made there; each time a deleted file goes one pass later.
+	t.write(0, "proj/.gitignore", "env\n");
+	fs::remove_file(t.homes[0].join("proj/plain")).unwrap();
+	let r = t.pass(Mode::Pass, false).await;
+	assert!(r.done && r.remove_there.is_empty(), "{r:?}");
+	assert!(r.skipped.iter().any(|s| s.starts_with("plain: ")), "{r:?}");
+	assert_eq!(t.pass(Mode::Pass, false).await.remove_there, ["plain"]);
+	t.write(1, "proj/.gitignore", "env\nlog\n");
+	for _ in 0..2 {
+		let r = t.pass(Mode::Pass, false).await;
+		assert!(r.done && r.failed.is_empty() && r.remove_here.is_empty(), "{r:?}");
+	}
+	assert!(!t.pass(Mode::Status, false).await.differs());
+	// A rule that never travels: the file is still here, so nobody deleted it.
+	t.write(0, "proj/kept", "kept");
+	assert!(t.pass(Mode::Pass, false).await.done);
+	t.write(0, "proj/sub/x", "x");
+	t.write(0, "proj/.ignore", "kept\n.ignore\n");
+	for _ in 0..2 {
+		let r = t.pass(Mode::Pass, false).await;
+		assert!(r.done && r.remove_there.is_empty(), "{r:?}");
+	}
+	for i in [0, 1] {
+		for f in ["env", "log", "kept"] {
+			assert_eq!(t.read(i, &format!("proj/{f}")).as_deref(), Some(f), "side {i}");
+		}
+		assert_eq!(t.read(i, "proj/plain"), None);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_taken_back_after_a_pass_from_the_other_side_stays() {
+	let t = Two::new(true);
+	fs::create_dir_all(t.homes[1].join("proj")).unwrap();
+	for f in ["f", "gone"] {
+		t.write(0, &format!("proj/{f}"), "first");
+	}
+	assert!(t.pass(Mode::Pass, false).await.done);
+	let r = t.pass_from_b().await;
+	assert!(r.done, "b keeps a base of its own: {r:?}");
+	t.write(1, "proj/f", "second");
+	fs::remove_file(t.homes[1].join("proj/gone")).unwrap();
+	let r = t.pass_from_b().await;
+	assert!(r.done && r.failed.is_empty(), "{r:?}");
+	assert_eq!(
+		(t.read(0, "proj/f").as_deref(), t.read(0, "proj/gone")),
+		(Some("second"), None)
+	);
+	// a goes back to what its own last pass left on both sides.
+	for f in ["f", "gone"] {
+		t.write(0, &format!("proj/{f}"), "first");
+	}
+	assert!(t.pass(Mode::Pass, false).await.done);
+	for i in [0, 1] {
+		for f in ["f", "gone"] {
+			assert_eq!(
+				t.read(i, &format!("proj/{f}")).as_deref(),
+				Some("first"),
+				"{f}, side {i}"
+			);
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_that_cannot_complete_leaves_no_copies() {
+	let t = Two::with(true, |far| far.workspace.max_file_mb = 1);
+	t.write(0, "proj/f", &"a".repeat(2 << 20));
+	t.write(1, "proj/f", "b's");
+	for _ in 0..3 {
+		let r = t.pass(Mode::Pass, false).await;
+		assert_eq!((r.conflicts.len(), r.failed.len(), r.kept), (1, 1, 0), "{r:?}");
+	}
+	for i in [0, 1] {
+		let names: Vec<_> = fs::read_dir(t.homes[i].join("proj")).unwrap().flatten().collect();
+		assert_eq!(names.len(), 1, "side {i}: {names:?}");
+	}
+	assert_eq!(t.read(1, "proj/f").as_deref(), Some("b's"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -344,6 +531,7 @@ fn a_far_node_reads_removes_and_replaces_only_files_of_its_manifest() {
 			key,
 			path: "~/proj".into(),
 			one_way: false,
+			from_path: String::new(),
 		},
 	);
 	let listed: Vec<String> = match &answers()[..] {
@@ -487,6 +675,7 @@ fn losing_the_right_ends_every_served_frame_and_drops_partial_files() {
 			key,
 			path: "~/proj".into(),
 			one_way: false,
+			from_path: String::new(),
 		},
 		true,
 	);
@@ -824,6 +1013,7 @@ fn the_serving_side_refuses_folders_outside_its_list() {
 			key,
 			path: path.into(),
 			one_way: false,
+			from_path: String::new(),
 		};
 		ws.deliver(cfg, "p", WorkspaceFrame { pass, msg: open }, true);
 		rx.try_recv().unwrap().1.msg
@@ -857,6 +1047,7 @@ fn a_folder_taken_off_the_list_ends_its_open_passes() {
 		key,
 		path: "~/listed/proj".into(),
 		one_way: false,
+		from_path: String::new(),
 	};
 	assert!(matches!(ask(&folders(&["~/listed"]), open), Ok(WsMsg::Files { .. })));
 	// The list is read from the config of each frame: the same node, the list changed by a reload.
