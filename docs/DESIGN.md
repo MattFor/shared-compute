@@ -1053,8 +1053,12 @@ Digest    { notes: Vec<[u8;16]>, gone: Vec<[u8;16]>,
 
   Until the writer's newer `NodeInfo` arrives, that node takes unsigned notes under the writer's name; they stop
   showing once it does. Both cases need a relay that is an own `notes` peer, and both close within 16 to 30 minutes
-  after the writer last ran a build that did not sign. At start a node signs every note in its store that names
-  it, so a note forged under its name before it signed becomes its own.
+  after the writer last ran a build that did not sign. Neither works on a node that saw the writer sign: it keeps
+  the newest `ts_ms` of an own `notes` peer's `NodeInfo` with `notes_signed = true` (`signs` lines in
+  `notes.jsonl`, written when 10 minutes past the last one), and reads a `NodeInfo` no newer than that as signing.
+  Only a newer one switches signing off, so a peer that goes back to an older build still gets its notes through.
+  After a restart the time on disk can be 10 minutes behind. At start a node signs every note in its store that
+  names it, so a note forged under its name before it signed becomes its own.
 - **Checks**: every note from a peer must hold a text of 1 to 2048 bytes, a `project` of at most 512 bytes on one
   line with no hidden character (`sc_config::text::is_hidden`), a `node` that passes `is_name`, a session whose
   node passes it too and whose agent and id are at most 128 characters, and a `ts_ms` at most 5 minutes ahead of

@@ -339,6 +339,19 @@ impl Notes {
 		self.passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	}
 
+	/// Remember when each own `notes` peer in `nodes` last announced `notes_signed`, across restarts, and count a
+	/// peer whose `NodeInfo` here is no newer than that as signing: a relay can replay an older one. A newer
+	/// `NodeInfo` without it (the peer went back to an older build) stands.
+	pub fn recall_signers(&self, cfg: &Config, nodes: &mut [NodeStatus]) {
+		for info in nodes.iter_mut().map(|n| &mut n.info) {
+			let own = |p: &sc_config::PeerConfig| p.group.is_none() && p.may(Permission::Notes);
+			if info.ts_ms > 0 && cfg.peer(&info.name).is_some_and(own) {
+				let seen = info.notes_signed.then_some(info.ts_ms);
+				info.notes_signed |= info.ts_ms <= self.store.note_signed_at(&info.name, seen);
+			}
+		}
+	}
+
 	/// Sign the notes and removals this node wrote without a proof (before it signed), once, in batches of up to
 	/// [`PROOF_MAX_DIGESTS`]. A removal kept without a remover's name becomes this node's own first: any notes peer
 	/// may remove any note, and only a named removal reaches a node that checks proofs. Returns how many were signed.

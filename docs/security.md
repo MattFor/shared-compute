@@ -699,7 +699,8 @@ bound it:
   live heartbeat of the writer that names it. While the node runs, it works when the node sees the writer offline
   and not linked, for a `NodeInfo` it never took that is at most 16 minutes old (`mesh.offline_s` + 15 minutes).
   That node then takes unsigned notes under the writer's name until the writer's newer `NodeInfo` arrives, and
-  hides them from then on. DESIGN.md, Notes, gives the exact rules.
+  hides them from then on. A node that saw the writer sign before is safe from this: it keeps the newest time each
+  writer announced signing, and reads an older `NodeInfo` as signing. DESIGN.md, Notes, gives the exact rules.
 - Every own machine taking notes stores each note in its state folder. A secret in a note is a secret on every one
   of them; the skill and the MCP tool descriptions say so.
 - No hook and no MCP tool changes `allow`. `save_note` and `find_notes` only save and read notes, and the MCP path

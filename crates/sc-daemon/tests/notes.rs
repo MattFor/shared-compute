@@ -825,6 +825,32 @@ async fn older_node_interop_unsigned_notes_and_no_newer_fields_sent() {
 	a.stop(ta).await;
 }
 
+/// An announcement of a writer that is older than the newest one in which it signed (a relay can replay one) does not
+/// switch its signing off, also after a restart; a newer one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_announcement_does_not_switch_a_writers_signing_off() {
+	for (ahead, held) in [(true, vec![]), (false, vec!["unsigned"])] {
+		let (a, old) = (Home::new("a"), Home::new("old"));
+		a.config(vec![old.peer(&[Message, Notes], false)])
+			.save(&a.paths)
+			.unwrap();
+		// Before its restart a saw `old` sign: later or earlier than the announcement it gets now.
+		let signed = if ahead {
+			now_ms() + 3_600_000
+		} else {
+			now_ms() - 3_600_000
+		};
+		Store::open(&a.paths).unwrap().note_signed_at("old", Some(signed));
+		let ta = a.start().await;
+		let bold = Bare::start_with(&old, &a, &["a"], false, Vec::new()).await;
+		a.sees("old", Some("a")).await;
+		bold.send(&a, kind::NOTES, notes_from("old", &["unsigned"])).await;
+		assert_eq!(a.held().await, held, "ahead: {ahead}");
+		bold.mesh.shutdown().await;
+		a.stop(ta).await;
+	}
+}
+
 /// Pre-existing unsigned notes written before this change are signed once at daemon start, and reach other machines
 /// through catch-up — including upgrading a copy the peer already held unsigned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

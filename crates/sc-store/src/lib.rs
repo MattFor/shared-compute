@@ -119,7 +119,11 @@ enum NoteLine {
 	Forget(MsgId),
 	Proof(sc_proto::NoteProof),
 	ForgetProof(#[serde(with = "hex32")] ProofId),
+	Signs { node: String, ts_ms: u64 },
 }
+
+/// How far a writer's newest announcement of signing may run ahead of the one on disk ([`Store::note_signed_at`]).
+const SIGNS_EVERY_MS: u64 = 10 * 60 * 1000;
 
 /// A job as recorded on either side.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -231,6 +235,8 @@ struct Inner {
 	note_digests: HashMap<MsgId, [u8; 32]>,
 	/// The highest `NoteRecord::seq` given out.
 	note_seq: u64,
+	/// When each writer last announced that it signs its notes (its clock): the newest seen, and the one on disk.
+	note_signers: HashMap<String, (u64, u64)>,
 	files: Files,
 }
 
@@ -308,6 +314,7 @@ impl Store {
 		}
 		let mut notes = HashMap::new();
 		let mut note_proofs = HashMap::new();
+		let mut note_signers: HashMap<String, (u64, u64)> = HashMap::new();
 		for l in read_lines::<NoteLine>(&paths.notes())? {
 			match l {
 				NoteLine::Put(r) => {
@@ -324,6 +331,10 @@ impl Store {
 				NoteLine::ForgetProof(pid) => {
 					note_proofs.remove(&pid);
 				}
+				NoteLine::Signs { node, ts_ms } => {
+					let newest = note_signers.get(&node).map_or(ts_ms, |s| s.0.max(ts_ms));
+					note_signers.insert(node, (newest, newest));
+				}
 			}
 		}
 		let note_seq = notes.values().map(|r: &NoteRecord| r.seq).max().unwrap_or(0);
@@ -336,7 +347,7 @@ impl Store {
 			inbox: rewrite(&paths.inbox(), inbox.iter())?,
 			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
 			jobs: rewrite(&paths.jobs(), jobs.iter())?,
-			notes: rewrite(&paths.notes(), note_lines(&notes, &note_proofs))?,
+			notes: rewrite(&paths.notes(), note_lines(&notes, &note_proofs, &note_signers))?,
 		};
 		Ok(Self {
 			inner: Mutex::new(Inner {
@@ -349,6 +360,7 @@ impl Store {
 				note_proofs,
 				note_digests,
 				note_seq,
+				note_signers,
 				files,
 			}),
 			paths: paths.clone(),
@@ -606,6 +618,26 @@ impl Store {
 		Ok(())
 	}
 
+	/// The newest time `node` announced that it signs its notes, after taking `seen` into account (0: never). It
+	/// goes to disk when it is [`SIGNS_EVERY_MS`] past the one there.
+	pub fn note_signed_at(&self, node: &str, seen: Option<u64>) -> u64 {
+		let mut g = self.lock();
+		let inner = &mut *g;
+		let (mut newest, mut written) = inner.note_signers.get(node).copied().unwrap_or_default();
+		if let Some(ts_ms) = seen.filter(|t| *t > newest) {
+			newest = ts_ms;
+			let line = NoteLine::Signs {
+				node: node.into(),
+				ts_ms,
+			};
+			if ts_ms >= written.saturating_add(SIGNS_EVERY_MS) && append(&mut inner.files.notes, &line).is_ok() {
+				written = ts_ms;
+			}
+			inner.note_signers.insert(node.into(), (newest, written));
+		}
+		newest
+	}
+
 	/// Whether a verified writer proof with `id` is already held.
 	pub fn note_has_proof(&self, id: &ProofId) -> bool {
 		self.lock().note_proofs.contains_key(id)
@@ -665,7 +697,10 @@ impl Store {
 		inner.files.inbox = rewrite(&p.inbox(), inner.inbox.iter())?;
 		inner.files.outbox = rewrite(&p.outbox(), inner.outbox.values().map(|r| OutLine::Put(r.clone())))?;
 		inner.files.jobs = rewrite(&p.jobs(), inner.jobs.iter())?;
-		inner.files.notes = rewrite(&p.notes(), note_lines(&inner.notes, &inner.note_proofs))?;
+		inner.files.notes = rewrite(
+			&p.notes(),
+			note_lines(&inner.notes, &inner.note_proofs, &inner.note_signers),
+		)?;
 		Ok(())
 	}
 }
@@ -740,11 +775,17 @@ fn append<T: Serialize>(f: &mut File, v: &T) -> Result<()> {
 fn note_lines<'a>(
 	notes: &'a HashMap<MsgId, NoteRecord>,
 	proofs: &'a HashMap<ProofId, sc_proto::NoteProof>,
+	signers: &'a HashMap<String, (u64, u64)>,
 ) -> impl Iterator<Item = NoteLine> + 'a {
+	let signs = |(node, (newest, _)): (&String, &(u64, u64))| NoteLine::Signs {
+		node: node.clone(),
+		ts_ms: *newest,
+	};
 	notes
 		.values()
 		.map(|r| NoteLine::Put(r.clone()))
 		.chain(proofs.values().cloned().map(NoteLine::Proof))
+		.chain(signers.iter().map(signs))
 }
 
 mod b64 {
@@ -1203,6 +1244,29 @@ mod tests {
 		assert_eq!(s.note_put(rec(4)).unwrap(), 4, "numbers go on rising after a restart");
 		s.compact(7).unwrap();
 		assert_eq!(s.notes_read(|m| m.len()), 2);
+	}
+
+	#[test]
+	fn when_a_writer_last_announced_signing_survives_a_restart_and_never_goes_back() {
+		let (_d, p, s) = store();
+		let t = 1_000_000_000;
+		assert_eq!(s.note_signed_at("b", None), 0);
+		assert_eq!(s.note_signed_at("b", Some(t)), t);
+		assert_eq!(s.note_signed_at("b", Some(t - 1)), t, "an older one changes nothing");
+		assert_eq!(s.note_signed_at("b", Some(t + 1)), t + 1);
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert_eq!(s.note_signed_at("b", None), t, "written once per SIGNS_EVERY_MS");
+		assert_eq!(s.note_signed_at("b", Some(t + SIGNS_EVERY_MS)), t + SIGNS_EVERY_MS);
+		assert_eq!(
+			s.note_signed_at("b", Some(t + SIGNS_EVERY_MS + 1)),
+			t + SIGNS_EVERY_MS + 1
+		);
+		s.compact(7).unwrap();
+		drop(s);
+		let s = Store::open(&p).unwrap();
+		assert_eq!(s.note_signed_at("b", None), t + SIGNS_EVERY_MS + 1);
+		assert_eq!(s.note_signed_at("c", None), 0);
 	}
 
 	#[test]

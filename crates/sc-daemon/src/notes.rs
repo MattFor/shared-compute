@@ -37,9 +37,16 @@ fn error(e: impl std::fmt::Display) -> ApiResponse {
 	ApiResponse::Error { message: e.to_string() }
 }
 
+/// The nodes this one knows, with `notes_signed` as [`sc_notes::Notes::recall_signers`] settles it.
+fn known_nodes(node: &Node) -> Vec<NodeStatus> {
+	let mut nodes = node.nodes();
+	node.notes.recall_signers(&node.cfg(), &mut nodes);
+	nodes
+}
+
 /// Reachable targets with whether each peer's signed `NodeInfo` announces `notes_signed`.
 fn target_peers(node: &Node) -> Vec<(String, bool)> {
-	let nodes = node.nodes();
+	let nodes = known_nodes(node);
 	sc_notes::targets(&node.me, &node.cfg(), &nodes)
 		.into_iter()
 		.map(|name| {
@@ -75,7 +82,7 @@ pub(crate) fn deliver(node: &Node, from: &str, body: &[u8]) {
 		Ok(b) => b,
 		Err(e) => return debug!(from = %from, "unreadable notes: {e}"),
 	};
-	let nodes = node.nodes();
+	let nodes = known_nodes(node);
 	let writer_auth = |writer: &str| sc_notes::writer_auth(&node.me, &node.key, &cfg, &nodes, writer);
 	let per_hour = u64::from(cfg.notes.per_peer_hour);
 	let quota = || node.quotas.take(from, "notes", HOUR, (per_hour, u64::MAX), 0);
@@ -181,7 +188,7 @@ pub(crate) async fn housekeeping(node: Arc<Node>) {
 				send_notes(&node, &t, peer_signed, &d);
 			}
 		}
-		let (cfg, nodes) = (node.cfg(), node.nodes());
+		let (cfg, nodes) = (node.cfg(), known_nodes(&node));
 		let known = |p: &str| sc_notes::peer_signed(&nodes, p);
 		for (peer, d) in node
 			.notes
@@ -217,7 +224,7 @@ pub(crate) fn add(node: &Node, text: &str, cwd: Option<&str>, from: Option<Sessi
 		Ok((note, mut dropped, body)) => {
 			spread(node, &body);
 			// A note this node does not show is not printed as dropped either.
-			let nodes = node.nodes();
+			let nodes = known_nodes(node);
 			dropped.retain(|n| n.signed == Some(true) || !sc_notes::signs(&node.me, &nodes, &n.node));
 			ApiResponse::NoteSaved { note, dropped }
 		}
@@ -231,7 +238,7 @@ pub(crate) fn list(node: &Node, cwd: Option<&str>, all: bool, terms: &[String]) 
 		return error("notes are off on this node: set `enabled = true` under [notes] in the config");
 	}
 	let project = cwd.and_then(sc_notes::project_of);
-	let nodes = node.nodes();
+	let nodes = known_nodes(node);
 	ApiResponse::Notes {
 		notes: node
 			.notes
@@ -261,7 +268,7 @@ pub(crate) fn for_session(node: &Node, s: &SessionInfo) -> Vec<sc_proto::Note> {
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
-	let nodes = node.nodes();
+	let nodes = known_nodes(node);
 	match sc_notes::project_of(&s.cwd) {
 		Some(p) => node
 			.notes
