@@ -22,6 +22,8 @@
 - Jobs: a run ends with the reason when the other machine stopped its job while this one slept, or when the daemon
   there crashed. It waited until its time limit.
 - Jobs: a time limit or a cancel ends a job also while its output or its files wait on a link that does not take them.
+- Jobs: the last output of a command arrives whole on a slow link. What waited over 2 seconds was dropped, and nothing
+  said so.
 - Jobs: a file that got lost on the way back is reported. The run said nothing.
 - Jobs: a folder that became a file or a link no longer blocks every later run of the project on the other machine.
 - Jobs: an idle VM or container is not stopped while a job of its own machine runs on it, and a job that comes during

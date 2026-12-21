@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, watch};
 
 /// Largest `Output` chunk.
 pub const OUTPUT_CHUNK: usize = 64 << 10;
+/// Most output taken after a command ended: its two pipes, the chunks being read and those queued hold less.
+const DRAIN_BYTES: usize = 1 << 20;
 
 /// Why a job is being stopped from outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,18 @@ pub(crate) async fn or_kill<T>(kill: &mut KillRx, fut: impl Future<Output = T>) 
 	tokio::select! {
 		v = fut => Ok(v),
 		k = killed(kill) => Err(k),
+	}
+}
+
+/// [`or_kill`] once the command ended: the time limit is the command's, and stops nothing after it. False when a kill
+/// came first.
+async fn or_stop(kill: &mut KillRx, fut: impl Future<Output = ()>) -> bool {
+	let stop = async {
+		let _ = kill.wait_for(|k| k.is_some_and(|k| k != Kill::Timeout)).await;
+	};
+	tokio::select! {
+		() = fut => true,
+		() = stop => false,
 	}
 }
 
@@ -553,12 +567,21 @@ pub(crate) async fn run_cmd(
 	let mut stopped = None;
 	let status = loop {
 		tokio::select! {
-			// A reader that does not read must not hold back a kill: the next turn takes it.
 			Some((stream, data)) = orx.recv() => {
-				let _ = or_kill(kill, sink.send(JobMsg::Output { stream, data })).await;
+				let send = sink.send(JobMsg::Output { stream, data });
+				tokio::pin!(send);
+				// A reader that does not read must not hold back a kill: the next turn takes it.
+				let why = or_kill(kill, &mut send).await.err();
+				if why == Some(Kill::Timeout) && matches!(child.try_wait(), Ok(Some(_))) {
+					or_stop(kill, send).await;
+				}
 			}
 			st = child.wait() => break st,
 			k = killed(kill) => {
+				// The limit is the command's: one that comes after its end stops nothing.
+				if k == Kill::Timeout && let Ok(Some(st)) = child.try_wait() {
+					break Ok(st);
+				}
 				stopped = Some(k);
 				let cg_killed = cgroup.as_deref().is_some_and(os::kill_cgroup);
 				if cg_killed {
@@ -581,12 +604,23 @@ pub(crate) async fn run_cmd(
 		}
 	};
 	kill_group(pid);
-	let drain = async {
-		while let Some((stream, data)) = orx.recv().await {
-			sink.send(JobMsg::Output { stream, data }).await;
+	// The rest of the output. A process that left the group may hold the pipes open or go on writing: 2 s of waiting
+	// for more, and what the pipes and the queue can hold, are its bounds. A slow link has no part in them.
+	let (mut wait, mut left) = (Duration::from_secs(2), DRAIN_BYTES);
+	while left > 0 {
+		let t = Instant::now();
+		let Ok(Some((stream, data))) = tokio::time::timeout(wait, orx.recv()).await else {
+			break;
+		};
+		wait = wait.saturating_sub(t.elapsed());
+		left = left.saturating_sub(data.len());
+		let send = sink.send(JobMsg::Output { stream, data });
+		if stopped.is_some() {
+			let _ = tokio::time::timeout(wait, send).await;
+		} else if !or_stop(kill, send).await {
+			break;
 		}
-	};
-	let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+	}
 	for r in readers {
 		r.abort();
 	}

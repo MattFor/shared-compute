@@ -805,6 +805,41 @@ async fn a_cancel_after_a_late_limit_still_cancels() {
 	}
 }
 
+/// A command that ended in time whose output waits past the limit is not timed out, and loses none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_after_the_command_ended_costs_no_output() {
+	let home = tempfile::tempdir().unwrap();
+	let (tx, mut rx) = mpsc::channel(1);
+	let e = Executor::new(
+		Arc::new(rcfg("beta", 2)),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| true),
+		tx,
+	);
+	let s = JobSpec {
+		timeout_s: Some(3),
+		..resumable("echo a; echo b >&2; echo c")
+	};
+	deliver(&e, JobId::random(), 0, JobMsg::Submit(s));
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Started { .. }) {}
+	tokio::time::sleep(Duration::from_millis(3500)).await;
+	let sent = until_end(&mut rx).await;
+	let last = &sent.last().unwrap().1;
+	assert!(matches!(last, JobMsg::Done), "{}", crate::job_msg_name(last));
+	let bytes: usize = sent
+		.iter()
+		.map(|(_, m)| {
+			if let JobMsg::Output { data, .. } = m {
+				data.len()
+			} else {
+				0
+			}
+		})
+		.sum();
+	assert_eq!(bytes, 6);
+}
+
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
 /// folder of the results for a link out of it, and no byte from outside goes to the origin.
 #[cfg(unix)]
