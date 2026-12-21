@@ -380,7 +380,7 @@ impl Default for JobsConfig {
 			weight: 1.0,
 			probe_tools: [
 				"cargo", "rustc", "python3", "node", "bun", "deno", "go", "java", "dotnet", "gcc", "clang", "cmake",
-				"make", "docker", "podman", "ollama", "php", "uv", "curl",
+				"make", "docker", "podman", "ollama", "php", "uv", "curl", "rea",
 			]
 			.map(String::from)
 			.to_vec(),

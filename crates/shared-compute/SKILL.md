@@ -96,6 +96,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   `gpu/nvidia/rtx-4090`, `vm/windows` matches `vm/windows/11`, `vm/win` matches nothing).
 - Containers: need `container/docker` or `container/podman`, offered only where `docker info` (or `podman info`)
   works. `tool/docker` means only that the CLI is installed; the daemon may still refuse the user.
+- Reverse engineering: need `tool/rea` (REA, npm `rea-agents`). It says only that the CLI is installed: a node that
+  declares `re/ghidra` has Ghidra for it too, and `rea doctor --provider ghidra` there says whether both work.
 - The git top level of the current folder is synced, uncommitted changes included, ignored files excluded. Changed
   files come back into the tree; new, hidden (`.envrc`, `.cargo/...`) or ignored files come back only with
   `--out GLOB`, and an executable bit only where the file already had one or `--out` names it.
