@@ -516,7 +516,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   shares no presence (a group's nodes, a node without a presence source) counts as not in use. A `PresenceTouch`
   heard from a node this one sends notices to counts as for notices, and can only lower the node it names. A
   load-mode node (`Slots.auto`) with `room = 0` counts as full (`full now`, or `full now: would queue` with
-  `queue_s`); otherwise
+  `queue_s`), and one with less than `mem_mb` available likewise, unless its whole memory is less than that. Otherwise
   the note says `room for 9 more jobs` (its room, less the extra in-use reserve where it is in use, at most
   `max - busy`). Presence and `Slots.room` only ever exclude a node or lower its score; an older node's `Slots`
   reads as `auto = false` and scores as before. `--on` still decides.
@@ -524,7 +524,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   beside it (`ws/<origin>/<workspace>.manifest.json`, written by rename, where no job can reach it). It asks only
   for files it lacks or that changed, deletes files that left the manifest, and never touches anything the manifest
   never listed (build output such as `target/` survives between jobs: an incremental build stays incremental). The manifest honours `.gitignore`, `.ignore` and `.shared-compute-ignore`.
-  Hashes are SHA-256; the origin caches them by `(path, size, mtime)`.
+  Hashes are SHA-256; the origin caches them by `(path, size, mtime)`. The executor's cache of them is only a cache:
+  one it cannot write is a warning, not a failed job. A folder that is a file or a link in the new manifest goes when
+  no file is left below it; a file a job left there is in the way and fails the job. At its start a daemon removes
+  the scratch folders (`.scratch-*`) of jobs without inputs that an earlier one left.
 - **Runners**: a declared capability may carry a `runner`, a set of shell command templates that move the job into
   another environment (a VM, a container, a device) and back:
 
@@ -544,7 +547,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   template. A job whose needs match a runner capability runs through that runner; if several
   match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
   every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
-  with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
+  with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named. The idle
+  time counts from the end of the last job, one run on the node itself for its own agents too. No job runs on an
+  environment during its `stop`: one that comes then waits for its end and starts the environment again.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
   (a CPU set of its own slot; in load mode see Admission) with `taskset` where present, with `CARGO_BUILD_JOBS`,
@@ -557,7 +562,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here. A returned symlink, like a file, never replaces something that changed locally during the job. A file
+  runs here. A file that the executor announced and that did not arrive whole before `Done` is reported as skipped. A
+  returned symlink, like a file, never replaces something that changed locally during the job. A file
   that replaces one keeps that file's read and write bits; a new file gets no group or other write bit; an exec bit
   lands only where reading is allowed. A name with a control character never comes back, on any OS. One job brings
   back at most `jobs.max_download_mb` and `files.max_files` entries; files past either are skipped.
@@ -687,11 +693,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   symlinks, never followed: the executor refuses a target that is absolute or leaves the root, and never writes
   through a path whose parent is a symlink.
 - **Lifetime**: the origin sends `Heartbeat`s anyway; an executor that has had no route to a job's origin for
-  `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
+  `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, sends an `Error` that says so,
+  and forgets the job. An origin that slept in that time did not count it, and learns from the `Error`. An
   origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once,
   and ends a job still placing (its manifest can take a while to build); `jobs` lists the job `cancelled` from that
   moment, and the origin records it even when it was never placed.
-  Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
+  Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h). A kill, a cancel and the ceiling take
+  effect also while a frame of the job waits to go out, on either side.
 - **Killing**: each command of a job (runner stages too) starts with `SHARED_COMPUTE_RUN=<random>` in its
   environment and, on Linux, through `setsid`, so it leads a session of its own. A cancel, a timeout, an orphan
   kill or too many frames kills the command's process group, then every process that still carries its mark or
@@ -753,7 +761,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
     once until it takes more, and again every 5 s while nothing fills the gap and the executor is reachable (the
     `Resume` or what it brought went on a link that dropped). A frame with `seq` 0 (a refusal) always passes, and so
-    does an `Error`: it ends the job, whatever it skips.
+    does an `Error`: it ends the job, whatever it skips. A `Resume` that a later `Got` overtook asks for frames the
+    executor let go: it sends from the first one it holds.
+  - **An executor that restarts** has none of its jobs any more. When a node is reachable again, the origin sends
+    `Resume` for each job with a record that runs there: a job that is gone is refused, and so ends at the origin too.
+    A job that takes its inputs is not asked for, since a `Resume` ends it. Its next `InputsDone` gets the refusal.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
     origin checks the hash as always). Results are read again only while the job holds its workspace lock and its

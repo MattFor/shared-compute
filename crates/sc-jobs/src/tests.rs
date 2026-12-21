@@ -1358,9 +1358,13 @@ struct Here {
 #[cfg(unix)]
 impl Here {
 	fn new(n: &Net) -> Self {
+		Self::with(n, beta_with_dev())
+	}
+
+	fn with(n: &Net, beta: Config) -> Self {
 		let (tx, frames) = mpsc::channel(64);
 		let paths = Paths::from_home(&n.home.path().join("beta-origin"));
-		let origin = Arc::new(Origin::new(Arc::new(beta_with_dev()), paths, tx, Arc::new(|_| true)));
+		let origin = Arc::new(Origin::new(Arc::new(beta), paths, tx, Arc::new(|_| true)));
 		origin.set_locks(n.exec.local_locks());
 		Self {
 			origin,
@@ -1515,7 +1519,213 @@ async fn orphaned_job_is_killed() {
 	eventually("the orphan to die", || !alive(pid)).await;
 	eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
 	assert!(n.ws().exists(), "the workspace stays");
-	h.abort();
+	// The origin did not count that time itself (it slept): it hears why its job ended.
+	let r = tokio::time::timeout(Duration::from_secs(10), h).await.expect("it ends");
+	let err = r.unwrap().unwrap_err().to_string();
+	assert!(err.contains("origin unreachable for 1 s"), "{err}");
+}
+
+/// The inputs of a job that this daemon does not have (it started again meanwhile) are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn inputs_for_an_unknown_job_are_answered() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = lone_executor(home.path());
+	let job = JobId::random();
+	deliver(&e, job, 2, blob(0, 10));
+	deliver(&e, job, 3, JobMsg::InputsDone);
+	let JobMsg::Error { reason } = answer(&mut rx).await else {
+		panic!("no error")
+	};
+	assert_eq!(reason, crate::not_held(job));
+}
+
+/// A time limit ends a job whose output nobody takes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_ends_a_job_whose_output_goes_nowhere() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, _rx) = lone_executor(home.path());
+	let pid = home.path().join("pid");
+	let s = JobSpec {
+		shell: Some(format!("echo $$ > '{}'; exec yes", pid.display())),
+		no_inputs: true,
+		timeout_s: Some(1),
+		..spec(vec![])
+	};
+	deliver(&e, JobId::random(), 0, JobMsg::Submit(s));
+	let read_pid = || fs::read_to_string(&pid).ok()?.trim().parse::<u32>().ok();
+	eventually("the job to start", || read_pid().is_some()).await;
+	let pid = read_pid().unwrap();
+	eventually("the job to die", || !alive(pid)).await;
+}
+
+/// A cancel ends a job on this side while its inputs do not go out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_ends_an_upload_that_goes_nowhere() {
+	let home = tempfile::tempdir().unwrap();
+	let root = home.path().join("project");
+	fs::create_dir_all(&root).unwrap();
+	let big = fs::File::create(root.join("big")).unwrap();
+	big.set_len(16 * sc_proto::BLOB_CHUNK as u64).unwrap();
+	let (tx, mut rx) = mpsc::channel(4);
+	let o = Arc::new(Origin::new(
+		Arc::new(cfg("alpha", 0)),
+		Paths::from_home(&home.path().join("a")),
+		tx,
+		Arc::new(|_| true),
+	));
+	let req = RunRequest {
+		root: root.to_string_lossy().into(),
+		cwd: root.to_string_lossy().into(),
+		shell: Some("true".into()),
+		..Default::default()
+	};
+	let (job, o2) = (JobId::random(), o.clone());
+	let nodes = vec![status("alpha", 0, vec![]), status("beta", 1, vec![])];
+	o.begin(job, &req);
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	assert!(matches!(rx.recv().await.unwrap().1.msg, JobMsg::Submit(_)));
+	let paths = vec!["big".into()];
+	for (seq, msg) in [(0, JobMsg::Accepted { cached_files: 0 }), (1, JobMsg::Need { paths })] {
+		o.deliver("beta", JobFrame { job, seq, msg });
+	}
+	eventually("the queue to fill", || rx.len() == 4).await;
+	assert!(o.cancel(job));
+	let ended = tokio::time::timeout(Duration::from_secs(10), run)
+		.await
+		.expect("it ends");
+	assert!(ended.unwrap().unwrap_err().to_string().contains("cancelled"));
+	// The executor still hears of it once frames go out.
+	loop {
+		if matches!(answer(&mut rx).await, JobMsg::Cancel) {
+			break;
+		}
+	}
+}
+
+/// A result that a lost frame kept away is told, not left out in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_never_arrived_is_reported() {
+	let home = tempfile::tempdir().unwrap();
+	let (origin, root) = scripted(home.path(), |_| {
+		vec![
+			JobMsg::Accepted { cached_files: 0 },
+			JobMsg::Exited {
+				code: Some(0),
+				signal: None,
+				ms: 1,
+			},
+			JobMsg::Artefacts {
+				files: vec![file("lost.txt", b"hi")],
+			},
+			JobMsg::Done,
+		]
+	});
+	let req = RunRequest {
+		outputs: vec!["lost.txt".into()],
+		..Default::default()
+	};
+	let (r, evs, _) = run_scripted(&origin, &root, req).await;
+	r.unwrap();
+	assert_eq!(skipped(&evs), ["lost.txt"]);
+}
+
+/// A folder that is a file, or a link, in the next run does not stand in its way; what a job left in it does.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_became_a_file_syncs() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, "a/deep/x", "x");
+	write(&n.root, "b/y", "y");
+	n.run(n.req("true")).await.0.unwrap();
+	for d in ["a", "b"] {
+		fs::remove_dir_all(n.root.join(d)).unwrap();
+	}
+	write(&n.root, "a", "file\n");
+	std::os::unix::fs::symlink("a", n.root.join("b")).unwrap();
+	let (r, evs) = n.run(n.req("cat a b")).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(output(&evs, Stream::Stdout), "file\nfile\n");
+}
+
+/// The hash cache is only a cache: one that cannot be written costs no results.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_cache_that_cannot_be_written_costs_no_results() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	write(&n.root, "a.txt", "one\n");
+	let key = workspace_key("alpha", &n.root);
+	write(&n.ws().with_file_name(format!("{key}.hashes.jsonl")), "in/the-way", "");
+	let (r, evs) = n.run(n.req("echo two > a.txt")).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	assert_eq!(read(&n.root, "a.txt"), "two\n");
+}
+
+/// A daemon that was killed leaves the folders of its jobs without inputs: the next one removes them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_removes_scratch_folders() {
+	let home = tempfile::tempdir().unwrap();
+	let base = Paths::from_home(home.path()).workspaces().join("alpha");
+	write(&base, ".scratch-1/f", "");
+	write(&base, "0123/f", "");
+	let _e = lone_executor(home.path());
+	assert!(!base.join(".scratch-1").exists());
+	assert!(base.join("0123/f").exists(), "a workspace stays");
+}
+
+/// No job runs on an environment while its idle stop does: a job run here counts as one from another node does, and
+/// one that comes during the stop waits for its end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_stop_and_a_job_never_overlap() {
+	let mut beta = cfg("beta", 2);
+	let tmp = tempfile::tempdir().unwrap();
+	let at = |f: &str| tmp.path().join(f).to_string_lossy().into_owned();
+	let (log, up, go) = (at("log"), at("up"), at("go"));
+	beta.capabilities.push(CapabilityConfig {
+		id: "env/fake".into(),
+		probe: Some(format!("test -f {up}")),
+		runner: Some(RunnerConfig {
+			start: Some(format!("echo start >> {log}; touch {up}")),
+			run: "cd {workdir}/{cwd} && sh -c {cmd_sh}".into(),
+			stop: Some(format!("echo stop >> {log}; sleep 1; rm {up}; echo stopped >> {log}")),
+			stop_idle_min: Some(0),
+			..Default::default()
+		}),
+		..Default::default()
+	});
+	let n = net(cfg("alpha", 0), beta.clone());
+	let here = Here::with(&n, beta);
+	let lines = || {
+		fs::read_to_string(&log)
+			.unwrap_or_default()
+			.lines()
+			.map(String::from)
+			.collect::<Vec<_>>()
+	};
+	let mut req = n.req("true");
+	req.needs = vec!["env/fake".into()];
+	n.run(req.clone()).await.0.unwrap();
+	let mut slow = dev_req(
+		&n,
+		1,
+		&format!("echo job >> {log}; while [ ! -e {go} ]; do sleep 0.05; done"),
+	);
+	slow.needs = req.needs.clone();
+	let local = here.start(JobId::random(), slow);
+	eventually("the local job to run", || lines().len() == 2).await;
+	n.exec.stop_idle_runners().await;
+	assert_eq!(lines(), ["start", "job"], "in use");
+	fs::write(&go, "").unwrap();
+	local.await.unwrap().unwrap();
+	let e = n.exec.clone();
+	let stop = tokio::spawn(async move { e.stop_idle_runners().await });
+	eventually("the stop to begin", || lines().len() == 3).await;
+	let (r, evs) = n.run(req).await;
+	r.unwrap_or_else(|e| panic!("{e:#}: {evs:?}"));
+	stop.await.unwrap();
+	assert_eq!(lines(), ["start", "job", "stop", "stopped", "start"]);
 }
 
 #[cfg(unix)]

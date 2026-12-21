@@ -321,6 +321,67 @@ async fn resumes_without_progress_end_the_job_after_a_few() {
 	}
 }
 
+/// A `Resume` that a `Got` sent after it overtook starts at the first frame still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_overtaken_by_a_got_does_not_end_the_job() {
+	let (log, tx, mut rx, job, _) = small_log(1 << 30).await;
+	log.got(20);
+	assert!(log.resume(5));
+	log.serve(&tx, "alpha", job, &|_: &str| true).await.unwrap();
+	assert_eq!(rx.try_recv().unwrap().1.seq, 21);
+	while rx.try_recv().is_ok() {}
+	assert!(serve_once(&log, &tx, &mut rx, job, 201).await.is_err(), "never sent");
+}
+
+/// A daemon back after a crash knows none of its jobs: the origin asks for each one that ran there, and the refusal
+/// ends it. A job that still takes its inputs does not ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_asks_for_its_running_jobs_when_their_node_is_back() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, _paths, mut out, req) = lone_origin(home.path());
+	let mut beta = status("beta", 1, vec![]);
+	beta.info.job_resume = true;
+	let job = JobId::random();
+	let (o2, nodes) = (o.clone(), vec![status("alpha", 0, vec![]), beta]);
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	out.recv().await.unwrap();
+	let say = |seq, msg| o.deliver("beta", JobFrame { job, seq, msg });
+	say(1, JobMsg::Accepted { cached_files: 0 });
+	eventually("the job to be accepted", || {
+		o.node_up("beta");
+		o.running().iter().any(|j| j.state == "syncing")
+	})
+	.await;
+	assert!(out.try_recv().is_err(), "nothing asked while it takes its inputs");
+	say(
+		2,
+		JobMsg::Started {
+			runner: None,
+			stage: None,
+		},
+	);
+	eventually("the job to run", || o.running().iter().any(|j| j.state == "running")).await;
+	o.node_up("gamma");
+	o.node_up("beta");
+	let asked = loop {
+		match frame(&mut out).await {
+			(to, f) if matches!(f.msg, JobMsg::Got { .. }) => assert_eq!(to, "beta"),
+			(_, f) => break f.msg,
+		}
+	};
+	assert!(
+		matches!(asked, JobMsg::Resume { after: 2 }),
+		"{}",
+		crate::job_msg_name(&asked)
+	);
+	let reason = crate::not_held(job);
+	say(0, JobMsg::Error { reason });
+	let ended = tokio::time::timeout(Duration::from_secs(10), run)
+		.await
+		.expect("it ends");
+	assert!(ended.unwrap().is_err());
+}
+
 /// One `Resume` for the frames after `after`, served, and what it sent taken.
 async fn serve_once(
 	log: &crate::resume::Log,

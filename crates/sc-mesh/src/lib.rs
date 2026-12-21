@@ -665,6 +665,8 @@ impl State {
 		});
 		v.workspace_from.retain(mine);
 		v.handoff_from.retain(mine);
+		// No job of a group's node is held for it, so its origin must not count on that.
+		v.job_resume &= scope.is_none();
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}

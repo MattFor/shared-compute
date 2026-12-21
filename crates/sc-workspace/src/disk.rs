@@ -108,7 +108,7 @@ pub fn land(
 	if expect.is_none()
 		&& let Some(abs) = fsx::existing(root, rel)
 	{
-		remove_empty(&abs);
+		fsx::remove_empty(&abs);
 	}
 	if now(root, rel)?.as_ref() != expect {
 		bail!("it changed during the pass")
@@ -127,17 +127,6 @@ pub fn land(
 	place(&abs)?;
 	os::sync_dir(abs.parent().context("no folder")?)?;
 	Ok(())
-}
-
-/// Remove `dir` and the folders in it if there is no file below; a file or a link stays, and so do its folders.
-fn remove_empty(dir: &Path) {
-	if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !os::is_link(&m)) {
-		return;
-	}
-	for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-		remove_empty(&e.path());
-	}
-	let _ = fs::remove_dir(dir);
 }
 
 /// Whether a file or link is at `rel`, also one that the manifest leaves out.

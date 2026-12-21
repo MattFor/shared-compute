@@ -520,6 +520,8 @@ fn job_custody(f: &JobFrame) -> bool {
 			f.msg,
 			JobMsg::Submit(_)
 				| JobMsg::ManifestPart { .. }
+				| JobMsg::Need { .. }
+				| JobMsg::InputsDone
 				| JobMsg::Exited { .. }
 				| JobMsg::Done
 				| JobMsg::Cancel
@@ -528,6 +530,20 @@ fn job_custody(f: &JobFrame) -> bool {
 				| JobMsg::Resume { .. }
 		),
 	}
+}
+
+/// Without its `Need`, or the `InputsDone` that answers it, a job waits for its inputs until its time limit.
+#[test]
+fn what_a_job_waits_for_goes_with_custody() {
+	let f = |seq, msg| JobFrame {
+		job: sc_proto::JobId::random(),
+		seq,
+		msg,
+	};
+	assert!(job_custody(&f(3, JobMsg::Need { paths: vec![] })));
+	assert!(job_custody(&f(4, JobMsg::InputsDone)));
+	let reason = String::new();
+	assert!(!job_custody(&f(0, JobMsg::Error { reason })), "a refusal of a stranger");
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.

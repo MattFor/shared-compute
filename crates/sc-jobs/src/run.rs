@@ -553,7 +553,10 @@ pub(crate) async fn run_cmd(
 	let mut stopped = None;
 	let status = loop {
 		tokio::select! {
-			Some((stream, data)) = orx.recv() => sink.send(JobMsg::Output { stream, data }).await,
+			// A reader that does not read must not hold back a kill: the next turn takes it.
+			Some((stream, data)) = orx.recv() => {
+				let _ = or_kill(kill, sink.send(JobMsg::Output { stream, data })).await;
+			}
 			st = child.wait() => break st,
 			k = killed(kill) => {
 				stopped = Some(k);

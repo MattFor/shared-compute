@@ -202,7 +202,13 @@ fn score(
 	if let Some(m) = req.mem_mb
 		&& l.mem_avail_mb < m
 	{
-		exclude(&mut c, format!("needs {m} MB memory, {} MB available", l.mem_avail_mb));
+		let why = format!("needs {m} MB memory, {} MB available", l.mem_avail_mb);
+		// By measured room, a job that queues waits for memory too, unless the node never has as much.
+		if s.auto && req.queue_s.is_some() && m <= l.mem_total_mb {
+			c.notes.push(format!("{why}: would queue"));
+		} else {
+			exclude(&mut c, why);
+		}
 	}
 	if let Some(d) = req.disk_mb
 		&& l.disk_free_mb < d
@@ -531,6 +537,26 @@ mod tests {
 			get(&place(&all, "me", &r, 0.0, &|_| false), "full").eligible,
 			"queueing keeps a full node"
 		);
+	}
+
+	#[test]
+	fn a_queued_job_waits_for_memory_only_where_there_can_be_enough() {
+		let mut n = node("n", 8, vec![]);
+		(n.info.load.mem_total_mb, n.info.load.mem_avail_mb) = (16_000, 1_000);
+		(n.info.slots.auto, n.info.slots.room) = (true, u32::MAX);
+		let fits = |n: &NodeStatus, mem_mb, queue_s| {
+			let r = RunRequest {
+				mem_mb: Some(mem_mb),
+				queue_s,
+				..Default::default()
+			};
+			place(std::slice::from_ref(n), "me", &r, 0.0, &|_| false)[0].eligible
+		};
+		assert!(fits(&n, 8_000, Some(60)));
+		assert!(!fits(&n, 8_000, None), "it does not wait");
+		assert!(!fits(&n, 20_000, Some(60)), "never");
+		n.info.slots.auto = false;
+		assert!(!fits(&n, 8_000, Some(60)), "a node with slots refuses it");
 	}
 
 	#[test]

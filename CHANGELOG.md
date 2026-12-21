@@ -19,6 +19,14 @@
 - A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
 - The battery of a wireless mouse or headset no longer counts as the machine's own. It made a laptop on mains power
   rank lower for jobs.
+- Jobs: a run ends with the reason when the other machine stopped its job while this one slept, or when the daemon
+  there crashed. It waited until its time limit.
+- Jobs: a time limit or a cancel ends a job also while its output or its files wait on a link that does not take them.
+- Jobs: a file that got lost on the way back is reported. The run said nothing.
+- Jobs: a folder that became a file or a link no longer blocks every later run of the project on the other machine.
+- Jobs: an idle VM or container is not stopped while a job of its own machine runs on it, and a job that comes during
+  the stop starts it again.
+- Jobs: `run --queue` with `--mem` waits for memory on a machine that measures its room. It was refused.
 - Handoff: a session that changed its folder moves with its conversation. It arrived as a new session.
 - Handoff: a session that went on on both machines keeps both conversations, and its record names the second one.
   Coming back, the shorter one was overwritten.

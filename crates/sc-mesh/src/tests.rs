@@ -1963,6 +1963,7 @@ async fn group_scope_reports_its_sandbox_refusal_and_shares_requested_sessions()
 	let owner = start(&io, config);
 	let state = owner.mesh.st();
 	let info = NodeInfo {
+		job_resume: true,
 		sessions: vec![SessionInfo {
 			node: "owner".into(),
 			agent: "tester".into(),
@@ -1975,6 +1976,7 @@ async fn group_scope_reports_its_sandbox_refusal_and_shares_requested_sessions()
 	let own = state.scoped_info(&info, None);
 	assert_eq!(team.group_jobs_refused, Some(true));
 	assert_eq!(own.group_jobs_refused, None);
+	assert_eq!((team.job_resume, own.job_resume), (false, true));
 	assert_eq!(team.sessions.len(), 1);
 	assert_eq!(state.allow_of("guest").len(), 5);
 	assert_eq!(state.send_of("guest"), [Grant::Jobs, Grant::Store, Grant::Notify]);
