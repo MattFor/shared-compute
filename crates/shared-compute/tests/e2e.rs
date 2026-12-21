@@ -526,6 +526,32 @@ impl Drop for Bg {
 	}
 }
 
+/// Stops a private tmux server when the test ends, however it ends.
+#[cfg(unix)]
+struct Tmux(PathBuf);
+
+#[cfg(unix)]
+impl Tmux {
+	fn run(&self, args: &[&str]) -> String {
+		let o = Command::new("tmux").arg("-S").arg(&self.0).args(args).output().unwrap();
+		String::from_utf8_lossy(&o.stdout).trim().to_string()
+	}
+}
+
+#[cfg(unix)]
+impl Drop for Tmux {
+	fn drop(&mut self) {
+		self.run(&["kill-server"]);
+	}
+}
+
+/// What [`app_server_session`] started, stopped when the test ends.
+#[cfg(target_os = "linux")]
+struct AppServer {
+	_server: Bg,
+	_uis: Tmux,
+}
+
 struct Mesh {
 	nodes: Vec<Node>,
 	_root: tempfile::TempDir,
@@ -2387,6 +2413,7 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 		got = q(&got.display().to_string()),
 	);
 	let socket = a.path("tmux.sock").display().to_string();
+	let _stops = Tmux(a.path("tmux.sock"));
 	let tmux = |args: &[&str]| {
 		let mut all = vec!["-S", socket.as_str(), "-f", "/dev/null"];
 		all.extend(args);
@@ -2401,7 +2428,6 @@ fn a_peers_message_types_the_line_into_an_idle_codex_pane() {
 		std::fs::read_to_string(&got).is_ok_and(|s| !s.is_empty())
 	});
 	assert_eq!(std::fs::read_to_string(&got).unwrap(), sc_agents::keys::KEYS_LINE);
-	tmux(&["kill-server"]);
 }
 
 /// A stand-in Codex terminal UI (a copy of `sh` named `codex`) in a private tmux server, session `ui`: it runs the
@@ -2413,6 +2439,7 @@ struct LatePrompt {
 	go: PathBuf,
 	got: PathBuf,
 	socket: String,
+	_stops: Tmux,
 }
 
 #[cfg(target_os = "linux")]
@@ -2440,6 +2467,7 @@ impl LatePrompt {
 			go: a.path("go"),
 			got: a.path("got"),
 			socket: a.path("tmux.sock").display().to_string(),
+			_stops: Tmux(a.path("tmux.sock")),
 		};
 		let script = format!(
 			"printf 'Working\\n'; {before}: > {ready}; while [ ! -e {go} ]; do sleep 0.1; done; {after}sleep 1; \
@@ -2481,13 +2509,6 @@ impl LatePrompt {
 		self.tmux(a, &["capture-pane", "-p", "-t", "ui"])
 			.stdout
 			.contains("? for shortcuts")
-	}
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for LatePrompt {
-	fn drop(&mut self) {
-		let _ = Command::new("tmux").args(["-S", &self.socket, "kill-server"]).output();
 	}
 }
 
@@ -2550,7 +2571,7 @@ fn a_session_stopped_long_ago_gets_one_look_for_its_prompt() {
 /// own file. Then a stand-in `codex app-server` in a different folder, in a process group of its own (so it holds no
 /// terminal) and with a stale `TMUX`, runs the stop hook and `whoami`. `None` (skipped) without tmux.
 #[cfg(target_os = "linux")]
-fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, PathBuf, Bg)> {
+fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, PathBuf, AppServer)> {
 	use std::os::unix::process::CommandExt;
 	if Command::new("tmux").arg("-V").output().is_err() {
 		eprintln!("skipped: tmux is not installed");
@@ -2569,6 +2590,7 @@ fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, PathBuf, Bg)> {
 	let work = a.path("work");
 	std::fs::create_dir(&work).unwrap();
 	let socket = a.path("tmux.sock").display().to_string();
+	let uis_stop = Tmux(a.path("tmux.sock"));
 	let mut got = Vec::new();
 	for i in 0..uis {
 		got.push(a.path(&format!("got{i}")));
@@ -2629,7 +2651,11 @@ fn app_server_session(uis: usize) -> Option<(Mesh, Vec<PathBuf>, PathBuf, Bg)> {
 		.process_group(0);
 	let server = Bg(server.spawn().unwrap());
 	until("the stop hook to register the session", || a.has_session(SID));
-	Some((m, got, whoami, server))
+	let stops = AppServer {
+		_server: server,
+		_uis: uis_stop,
+	};
+	Some((m, got, whoami, stops))
 }
 
 /// `whoami` keeps the hook's folder and pane when it runs under Codex's app server.

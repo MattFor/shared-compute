@@ -10,22 +10,6 @@ const ID: &str = "0e3f4c2a-1111-4222-8333-444455556666";
 /// The tmux session the session runs in on a: a `.` in it must not read as a pane.
 const TMUX: &str = "work.main";
 
-/// Stops a private tmux server when the test ends, however it ends.
-struct Tmux(PathBuf);
-
-impl Tmux {
-	fn run(&self, args: &[&str]) -> String {
-		let o = Command::new("tmux").arg("-S").arg(&self.0).args(args).output().unwrap();
-		String::from_utf8_lossy(&o.stdout).trim().to_string()
-	}
-}
-
-impl Drop for Tmux {
-	fn drop(&mut self) {
-		self.run(&["kill-server"]);
-	}
-}
-
 fn have(tool: &str, version: &str) -> bool {
 	Command::new(tool)
 		.arg(version)
