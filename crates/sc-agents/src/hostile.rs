@@ -1,5 +1,5 @@
 use super::{
-	ProcInfo, adapters, antigravity_session, claude_session, codex_session, copilot_session, cursor_session,
+	Files, ProcInfo, adapters, antigravity_session, claude_session, codex_session, copilot_session, cursor_session,
 	vibe_session,
 };
 use sc_proto::api::Pane;
@@ -139,12 +139,12 @@ fn session_records_yaml_and_rollout_first_lines_handle_hostile_content() {
 		for bytes in rng.mutate(valid) {
 			let text = String::from_utf8_lossy(&bytes);
 			std::fs::write(path, text.as_bytes()).unwrap();
-			let _ = no_panic(|| claude_session(home, &proc));
-			let _ = no_panic(|| codex_session(home, &proc));
-			let _ = no_panic(|| copilot_session(home, &proc));
-			let _ = no_panic(|| cursor_session(home, &proc));
-			let _ = no_panic(|| vibe_session(home, &proc));
-			let _ = no_panic(|| antigravity_session(home, &proc));
+			let _ = no_panic(|| claude_session(&Files::new(home), &proc));
+			let _ = no_panic(|| codex_session(&Files::new(home), &proc));
+			let _ = no_panic(|| copilot_session(&Files::new(home), &proc));
+			let _ = no_panic(|| cursor_session(&Files::new(home), &proc));
+			let _ = no_panic(|| vibe_session(&Files::new(home), &proc));
+			let _ = no_panic(|| antigravity_session(&Files::new(home), &proc));
 			let _ = no_panic(|| super::yaml_str(&text, "id"));
 		}
 	}
@@ -153,7 +153,7 @@ fn session_records_yaml_and_rollout_first_lines_handle_hostile_content() {
 		"x".repeat(8 << 20)
 	);
 	std::fs::write(&codex_file, oversized_line).unwrap();
-	assert!(no_panic(|| codex_session(home, &proc)).is_none());
+	assert!(no_panic(|| codex_session(&Files::new(home), &proc)).is_none());
 }
 
 #[test]
