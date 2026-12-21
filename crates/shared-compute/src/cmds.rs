@@ -67,7 +67,10 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		.unwrap_or_default();
 	let mut rows = vec![
 		row(["node", &s.name]),
-		row(["key", &s.key]),
+		row([
+			"key",
+			&format!("{} (whole: `shared-compute join-line`)", out::short_key(&s.key)),
+		]),
 		row(["software", &s.software]),
 		row(["links", &list(up)]),
 		row(["down", &list(down)]),
@@ -510,7 +513,7 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 				let mode = std::fs::metadata(&idf)
 					.map(|m| sc_config::os::mode_of(&m) & 0o777)
 					.unwrap_or(0);
-				let detail = format!("{} {}", idf.display(), id.public());
+				let detail = format!("{} {}", idf.display(), out::short_key(&id.public().to_string()));
 				// Windows has no modes: the profile folder's ACL keeps the file private.
 				if !cfg!(unix) || mode & 0o077 == 0 {
 					line(true, "identity", detail);

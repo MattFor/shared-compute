@@ -917,7 +917,6 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 				};
 				let allow: Vec<String> = p.allow.iter().map(ToString::to_string).collect();
 				let send: Vec<String> = p.send.iter().map(ToString::to_string).collect();
-				let key = p.key.to_string();
 				rows.push(vec![
 					p.name.clone(),
 					p.group.clone().unwrap_or_else(|| "-".into()),
@@ -931,7 +930,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					} else {
 						p.addrs.join(",")
 					},
-					format!("{}...", &key[..key.len().min(20)]),
+					out::short_key(&p.key.to_string()),
 				]);
 			}
 			out::table(&rows);

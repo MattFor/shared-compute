@@ -2573,6 +2573,7 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
 				listen: vec!["127.0.0.1:7810".into()],
 				invites: 2,
+				key: format!("mldsa87-ed448:{}", "A".repeat(3518)),
 				links: vec![sc_proto::api::LinkStatus {
 					peer: "b".into(),
 					direction: "dialed".into(),
@@ -2609,6 +2610,10 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 	assert!(text(&o.stderr).contains("no group nope"));
 	let o = sc(f.path(), &["status"], "", &[]);
 	let out = text(&o.stdout);
+	assert!(
+		out.contains("mldsa87-ed448:AAAAAA... (whole: `shared-compute join-line`)"),
+		"{out}"
+	);
 	assert!(
 		out.lines()
 			.any(|l| l.starts_with("listen") && l.ends_with("127.0.0.1:7810")),

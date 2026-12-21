@@ -34,7 +34,6 @@ each machine's config file. The mesh has no fixed size and no central server.
   `[listen]` TCP port on a local network (see Teams).
 - No sandboxing of jobs from the owner's own machines: a peer allowed to run jobs outside a sandboxed group is
   trusted like a login (see Sandbox).
-- No waking of idle agent sessions: a message reaches a session on its next hook or `inbox` call.
 
 ## Words
 
