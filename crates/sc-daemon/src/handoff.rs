@@ -1475,15 +1475,12 @@ mod sense {
 		}
 	}
 
-	/// The lowest charge of a battery under `supply` (`/sys/class/power_supply`) that is discharging.
+	/// The lowest charge of a battery of this machine under `supply` (`/sys/class/power_supply`) that is
+	/// discharging.
 	pub(super) fn discharging(supply: &Path) -> Option<u8> {
-		let read = |p: PathBuf| std::fs::read_to_string(p).map(|s| s.trim().to_string()).ok();
-		std::fs::read_dir(supply)
-			.ok()?
-			.flatten()
-			.filter(|e| read(e.path().join("type")).as_deref() == Some("Battery"))
-			.filter(|e| read(e.path().join("status")).as_deref() == Some("Discharging"))
-			.filter_map(|e| read(e.path().join("capacity"))?.parse().ok())
+		sc_caps::discharging(supply)
+			.iter()
+			.filter_map(|p| std::fs::read_to_string(p.join("capacity")).ok()?.trim().parse().ok())
 			.min()
 	}
 

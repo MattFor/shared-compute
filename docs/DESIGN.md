@@ -2257,7 +2257,9 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - A stop signal (SIGTERM, SIGINT) moves the sessions only when the machine is going down: the runit bit is set or
   `systemctl is-system-running` prints `stopping`. Otherwise it is a plain stop.
 - Battery (Linux): every 30 s, a `Battery` under `/sys/class/power_supply` that is `Discharging` at or below
-  `[handoff] battery_percent`. It fires once per discharge, and again only after the battery stops discharging.
+  `[handoff] battery_percent`. It fires once per discharge, and again only after the battery stops discharging. A
+  battery whose `scope` is `Device` (a mouse, a headset) is not this machine's: it counts neither here nor for
+  `Load.on_battery`.
 - `shared-compute handoff now`: the person asks.
 
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the

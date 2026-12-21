@@ -275,6 +275,9 @@ fn a_discharging_battery_under_the_level_fires_once_per_discharge() {
 	put("BAT0", "Battery", "Discharging", "9");
 	put("BAT1", "Battery", "Discharging", "30");
 	assert_eq!(sense::discharging(d.path()), Some(9));
+	put("mouse", "Battery", "Discharging", "3");
+	std::fs::write(d.path().join("mouse/scope"), "Device\n").unwrap();
+	assert_eq!(sense::discharging(d.path()), Some(9), "a mouse is not this machine");
 
 	let mut armed = true;
 	assert!(!sense::battery_fires(Some(9), 0, &mut armed), "0 turns it off");

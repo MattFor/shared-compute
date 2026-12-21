@@ -17,6 +17,8 @@
 - The output of a job that still runs is marked as data, not instructions, like that of a finished job (MCP
   `job_result`).
 - A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
+- The battery of a wireless mouse or headset no longer counts as the machine's own. It made a laptop on mains power
+  rank lower for jobs.
 - Workspaces: every version that a pass replaces goes into the bin, not only deleted files. A project cloned again to
   the same path could cost the other machine its uncommitted work.
 - Workspaces: a pass between a full and an empty folder removes nothing and says so.

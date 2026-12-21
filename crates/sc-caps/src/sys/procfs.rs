@@ -49,7 +49,7 @@ impl CpuTimes {
 
 /// Any battery discharging, from `/sys/class/power_supply` (cheap: read on every sample).
 pub(crate) fn on_battery(_slow: Option<bool>) -> bool {
-	crate::on_battery(Path::new("/sys/class/power_supply"))
+	!crate::discharging(Path::new("/sys/class/power_supply")).is_empty()
 }
 
 /// `cpu/<vendor>` from `/proc/cpuinfo`.

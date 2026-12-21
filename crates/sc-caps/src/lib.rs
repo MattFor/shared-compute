@@ -414,14 +414,20 @@ fn disk_free_mb(dir: &Path) -> u64 {
 		.map_or(0, |b| b / (1024 * 1024))
 }
 
-/// Any battery discharging under `root` (`/sys/class/power_supply`).
-#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
-fn on_battery(root: &Path) -> bool {
-	let Ok(rd) = std::fs::read_dir(root) else { return false };
-	rd.flatten().any(|e| {
-		let read = |f: &str| std::fs::read_to_string(e.path().join(f)).unwrap_or_default();
-		read("type").trim() == "Battery" && read("status").trim() == "Discharging"
-	})
+/// The batteries of this machine that discharge, as folders under `root` (`/sys/class/power_supply`). The battery
+/// of a wireless mouse or a headset (`scope` is `Device`) powers only that device.
+pub fn discharging(root: &Path) -> Vec<PathBuf> {
+	let batteries = std::fs::read_dir(root)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| e.path());
+	batteries
+		.filter(|p| {
+			let is = |f: &str, v: &str| std::fs::read_to_string(p.join(f)).is_ok_and(|t| t.trim() == v);
+			is("type", "Battery") && is("status", "Discharging") && !is("scope", "Device")
+		})
+		.collect()
 }
 
 /// `DISPLAY` is local (`:N`, `:N.S`, `unix:N`) and its socket exists under `socket_dir`.

@@ -64,10 +64,15 @@ fn cpuinfo_meminfo_battery() {
 	};
 	supply("AC", "Mains", "");
 	supply("BAT0", "Battery", "Charging");
-	assert!(!on_battery(d.path()));
+	assert!(discharging(d.path()).is_empty());
 	supply("BAT0", "Battery", "Discharging");
-	assert!(on_battery(d.path()));
-	assert!(!on_battery(&d.path().join("missing")));
+	assert_eq!(discharging(d.path()), [d.path().join("BAT0")]);
+	assert!(discharging(&d.path().join("missing")).is_empty());
+	// A wireless mouse has a battery too, which says nothing of this machine.
+	supply("BAT0", "Battery", "Not charging");
+	supply("hidpp_battery_0", "Battery", "Discharging");
+	std::fs::write(d.path().join("hidpp_battery_0/scope"), "Device\n").unwrap();
+	assert!(discharging(d.path()).is_empty());
 }
 
 #[test]
