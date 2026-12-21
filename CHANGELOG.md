@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `rea` (REA) is a default job tool, so `where tool/rea` finds the machines that have it.
+- Release files have a build attestation. `gh attestation verify FILE -R MattFor/shared-compute` checks one.
+
+### Fixed
+
+- Reading a folder's uncommitted work for a handoff runs no clean filter with an unusual name either. When git cannot
+  list every filter, the work is not read.
+- Machines of a group no longer learn which of your own machines take handoffs.
+- A sender's agent name can no longer put words next to a message: the message then shows as from the machine only.
+- An old announcement, sent again, no longer lets unsigned notes in under the name of a machine that signs its notes.
+- The output of a job that still runs is marked as data, not instructions, like that of a finished job (MCP
+  `job_result`).
+- A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
+
 ## [1.0.6] - 02:20 CET 20-12-2026
 
 ### Fixed
