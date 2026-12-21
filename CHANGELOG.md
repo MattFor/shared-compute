@@ -19,6 +19,11 @@
 - A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
 - The battery of a wireless mouse or headset no longer counts as the machine's own. It made a laptop on mains power
   rank lower for jobs.
+- Handoff: a session that changed its folder moves with its conversation. It arrived as a new session.
+- Handoff: a session that went on on both machines keeps both conversations, and its record names the second one.
+  Coming back, the shorter one was overwritten.
+- Handoff: a session does not open a second time when a machine gets two stop signals, or on a machine where it still
+  runs.
 - Workspaces: every version that a pass replaces goes into the bin, not only deleted files. A project cloned again to
   the same path could cost the other machine its uncommitted work.
 - Workspaces: a pass between a full and an empty folder removes nothing and says so.

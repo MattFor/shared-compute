@@ -63,6 +63,8 @@ pub(crate) struct Handoff {
 	have: BTreeMap<(String, String), (u64, bool)>,
 	/// Keys moved in this run: never staged or moved again.
 	moved: BTreeSet<String>,
+	/// Held for a whole move: a second signal (runit's stop file and then SIGTERM) must find the first one's `moved`.
+	moving: Arc<tokio::sync::Mutex<()>>,
 	/// The `Done` a `Go` waits for.
 	waiting: Option<(String, oneshot::Sender<Vec<Opened>>)>,
 	/// The latest transcript parts sent, oldest first: node, key, offset, bytes. Those still queued when a `Go`
@@ -198,6 +200,15 @@ async fn stage(node: &Arc<Node>) {
 	let ranked = rank(node, None);
 	let home = sc_config::home_dir().ok();
 	let scratch = root(node).join("git.tmp");
+	{
+		// A node that left the ranking may have deleted what it held (handoff turned off there): it starts anew.
+		let mut h = lock(&node.handoff);
+		h.have.retain(|(n, _), _| ranked.contains(n));
+		for src in h.staged.values_mut() {
+			src.sent.retain(|n| ranked.contains(n));
+			src.patch_at.take_if(|n| !ranked.contains(n));
+		}
+	}
 	let mut keys = BTreeSet::new();
 	for s in node.sessions().into_iter().take(MAX_SESSIONS) {
 		let key = key_of(&s.agent, &s.id);
@@ -209,12 +220,12 @@ async fn stage(node: &Arc<Node>) {
 			.seen(&(s.agent.clone(), s.id.clone()))
 			.unwrap_or((None, 0));
 		let now = now_ms();
-		let fresh = lock(&node.handoff)
-			.staged
-			.get(&key)
-			.is_none_or(|x| (x.read_at_ms != at_ms || at_ms == 0) && now.saturating_sub(x.read_ms) >= READ_EVERY_MS);
+		let fresh = lock(&node.handoff).staged.get(&key).is_none_or(|x| {
+			x.state.cwd != s.cwd
+				|| (x.read_at_ms != at_ms || at_ms == 0) && now.saturating_sub(x.read_ms) >= READ_EVERY_MS
+		});
 		// Git and tmux are blocking calls: after a hook event since the last read (any time for a session no hook
-		// reports), at most once a minute.
+		// reports), at most once a minute; at once in another folder, whose work the last read does not hold.
 		let read = if fresh {
 			let (cwd, path, scratch) = (s.cwd.clone(), node.path_env.clone(), scratch.clone());
 			tokio::task::spawn_blocking(move || {
@@ -284,14 +295,18 @@ async fn stage(node: &Arc<Node>) {
 			(src.state.clone(), send_to, patch, have)
 		};
 		for n in &send_to {
-			send(node, n, kind::HANDOFF, &HandoffMsg::State(Box::new(state.clone()))).await;
+			if !send(node, n, kind::HANDOFF, &HandoffMsg::State(Box::new(state.clone()))).await
+				&& let Some(src) = lock(&node.handoff).staged.get_mut(&key)
+			{
+				src.sent.remove(n);
+			}
 		}
 		let Some(best) = ranked.first() else { continue };
 		if let Some((from, p)) = patch {
 			send_parts(node, best, &key, StagedFile::Patch, from, &p).await;
 		}
 		if let (Some(home), "claude", Some(sent)) = (home.as_ref(), s.agent.as_str(), sent) {
-			let path = sc_agents::claude_transcript(home, &s.cwd, &s.id);
+			let path = sc_agents::claude_transcript_of(home, &s.cwd, &s.id);
 			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES) {
 				send_parts(node, best, &key, StagedFile::Transcript, at, &tail).await;
 			}
@@ -771,6 +786,8 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	if !node.cfg().handoff.enabled {
 		return none("handoff is off here ([handoff] enabled)");
 	}
+	let moving = lock(&node.handoff).moving.clone();
+	let _one = moving.lock().await;
 	let Some(target) = rank(node, None).into_iter().next() else {
 		return none("no own node takes handoffs from here now");
 	};
@@ -813,7 +830,7 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 		let path = home
 			.as_ref()
 			.filter(|_| r.agent == "claude")
-			.map(|h| sc_agents::claude_transcript(h, &r.cwd, &r.id));
+			.map(|h| sc_agents::claude_transcript_of(h, &r.cwd, &r.id));
 		let len = path
 			.as_ref()
 			.and_then(|p| std::fs::metadata(p).ok())
@@ -1277,6 +1294,10 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 			note,
 		}
 	};
+	// Moved away from here by hand or on a low battery, and now back: the original still runs.
+	if node.sessions().iter().any(|s| s.agent == st.agent && s.id == st.id) {
+		return fail("this session still runs here".into());
+	}
 	let cfg = node.cfg().handoff.clone();
 	let (cwd, own) = local_cwd(st);
 	let cwd_s = cwd.to_string_lossy().into_owned();
@@ -1289,6 +1310,7 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		.then(|| sc_config::home_dir().ok())
 		.flatten()
 		.and_then(|home| place_transcript(&staged, &sc_agents::claude_transcript(&home, &cwd_s, &st.id)));
+	let (resumed, other) = resumed.map_or((None, None), |p| (Some(p.bytes), p.other));
 	// How much of the source's transcript it resumes from, when not all of it arrived.
 	let partial = resumed
 		.filter(|n| *n < st.transcript_len)
@@ -1298,6 +1320,12 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let patch = patch_whole(&patch, st).then_some(patch.as_path());
 	let rec = dir.join("record.md");
 	let mut text = record(from, st, &cwd, own, resumed, partial, patch);
+	if let Some(p) = &other {
+		text += &format!(
+			"> transcript: the session went on on both machines; the turns this one does not hold are in {}\n",
+			p.display()
+		);
+	}
 	let (mode, why) = claude_mode(&cfg.claude_permission_mode, sc_config::home_dir().ok().as_deref());
 	if st.agent == "claude" {
 		text += &match &why {
@@ -1345,6 +1373,7 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	};
 	info!(from = %from, agent = %st.agent, at = %at, resumed, "opened a moved session");
 	let how = match partial {
+		_ if other.is_some() => "resumed from one of two copies that differ; its record names the other".into(),
 		Some((n, of)) => format!("resumed from {n} of {of} bytes"),
 		None if resumed => "resumed".into(),
 		None => "new session".into(),
@@ -1364,16 +1393,35 @@ fn one_line_name(s: &str) -> String {
 		.collect()
 }
 
+/// The transcript a moved session resumes from.
+#[derive(Debug, PartialEq)]
+struct Placed {
+	bytes: u64,
+	/// The copy it does not resume from, when each of the two holds turns that the other does not.
+	other: Option<PathBuf>,
+}
+
 /// Write the whole lines of the staged transcript where the agent reads it, private to this user, unless a file
-/// there already holds as much. The bytes the agent resumes from; `None` when nothing could be placed.
-fn place_transcript(staged: &Path, dest: &Path) -> Option<u64> {
+/// there already holds as much. A shorter file there with turns of its own is copied beside the staged one first.
+/// `None` when nothing could be placed.
+fn place_transcript(staged: &Path, dest: &Path) -> Option<Placed> {
 	let mut data = std::fs::read(staged).ok()?;
 	// A part lost on the way can leave half a line at the end.
 	data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
-	let held = std::fs::metadata(dest).map_or(0, |m| m.len());
-	if held >= data.len() as u64 {
-		return (held > 0).then_some(held);
+	let held = std::fs::read(dest).unwrap_or_default();
+	if held.len() >= data.len() {
+		return (!held.is_empty()).then(|| Placed {
+			bytes: held.len() as u64,
+			other: (!held.starts_with(&data)).then(|| staged.to_path_buf()),
+		});
 	}
+	let other = if data.starts_with(&held) {
+		None
+	} else {
+		let kept = staged.with_file_name("transcript-from-here.jsonl");
+		std::fs::copy(dest, &kept).ok()?;
+		Some(kept)
+	};
 	sc_config::os::private_dirs(std::fs::DirBuilder::new().recursive(true))
 		.create(dest.parent()?)
 		.ok()?;
@@ -1381,7 +1429,10 @@ fn place_transcript(staged: &Path, dest: &Path) -> Option<u64> {
 		.open(dest)
 		.ok()?;
 	f.write_all(&data).ok()?;
-	Some(data.len() as u64)
+	Some(Placed {
+		bytes: data.len() as u64,
+		other,
+	})
 }
 
 /// Whether program `bin` is in one of `path`'s folders.

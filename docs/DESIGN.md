@@ -2263,17 +2263,21 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - `shared-compute handoff now`: the person asks.
 
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run.
+source is stopped. A second move of the same session waits for the source's next daemon run. One move runs at a
+time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
 hooks or discovery. It reads git and the tmux session name of a session after a hook event since the last read, or
-at any round for a session no hook reports, but at most once a minute per session. It sends a `State` (agent, id,
+at any round for a session no hook reports, but at most once a minute per session; at once when the session's folder
+changed. It sends a `State` (agent, id,
 name, folder, tmux session name, git head and branch, a sequence number and the daemon's start time) to every
 candidate target, when it changed. To the best candidate only it also sends:
 
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
-  never at a path a hook reported. Only bytes up to the last whole line go, appended since the last part, at most
+  never at a path a hook reported. A session that changed its folder keeps its transcript under the folder it started
+  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Only bytes up to the
+  last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
   source goes on from what the target holds, not from the start.
 - the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed (so at most
@@ -2310,6 +2314,8 @@ behind for long:
 - Each round the source sends `Keep { boot_ms, keys }`, the keys of its live sessions, to every candidate whose list
   changed, to one that came back, and to each every 10 minutes. The target deletes every other session it holds from
   that source, and marks the named ones as current. A source with no live session sends an empty list.
+- A node that is no candidate for a round may have deleted what it held. When it is one again it gets every `State`
+  and part anew, and so does a node that a `State` could not be sent to.
 - A `State` or `Keep` from an earlier run of the source than one seen already is ignored. Sessions staged by earlier
   runs stay until the newest run's `Keep`: a restarted source goes on from the transcript the target holds, since
   its new `State` for the same session takes over the folder. No `Go` opens a session before that.
@@ -2350,10 +2356,14 @@ The target acts only when all of these hold; else it does nothing:
   Every key of a `Go` is claimed so as soon as the `Go` arrives, before any session opens: a `Part` or `Keep` that
   comes later finds nothing of them. Only a `Go` that claimed a session starts a task to open it.
 
-**Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;
-when it is missing, the home folder. The command is fixed and local. Claude Code resumes
-(`claude --permission-mode MODE --resume ID`) when its transcript arrived: the target writes it at the path Claude
-Code uses for that folder, unless a file there already holds more. A fresh Claude Code session gets the same mode.
+**Opening.** A session that is still live on the target (moved from there by a battery or `handoff now`, and now
+back) does not open a second time: the `Done` says so. The folder is the same path, or the same place under the home
+folder when it was under the source's; when it is missing, the home folder. The command is fixed and local. Claude
+Code resumes (`claude --permission-mode MODE --resume ID`) when its transcript arrived: the target writes it at the
+path Claude Code uses for that folder, unless a file there already holds more. When each of the two holds turns that
+the other lacks, the session resumes from the longer one. The other stays in the record's folder (as
+`transcript-from-here.jsonl` when it was the target's), and `record.md` and the notice say so. A fresh Claude Code
+session gets the same mode.
 `MODE` comes only from the target's own files, never from the record, the transcript or a frame. It is the target's
 `[handoff] claude_permission_mode`. With `settings` (the default) it is `permissions.defaultMode` in the target
 user's Claude Code `settings.json`, read when the session opens; project and managed settings are not read. That

@@ -165,6 +165,26 @@ pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
 		.join(format!("{id}.jsonl"))
 }
 
+/// Where the transcript of session `id` is now: [`claude_transcript`], or the folder the session started in when it
+/// changed its folder since. `id` must be a plain name.
+pub fn claude_transcript_of(home: &Path, cwd: &str, id: &str) -> PathBuf {
+	let path = claude_transcript(home, cwd, id);
+	if path.is_file() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+		return path;
+	}
+	let projects = path
+		.parent()
+		.and_then(Path::parent)
+		.and_then(|p| std::fs::read_dir(p).ok());
+	projects
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| e.path().join(format!("{id}.jsonl")))
+		.find(|p| p.is_file())
+		.unwrap_or(path)
+}
+
 /// Bytes of Claude Code's settings file read at most.
 const CLAUDE_SETTINGS_MAX: u64 = 1 << 20;
 

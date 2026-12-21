@@ -191,7 +191,11 @@ fn a_transcript_is_placed_unless_the_agent_already_holds_as_much() {
 	let (staged, dest) = (d.path().join("t"), d.path().join("p/q/id.jsonl"));
 	// Half a line left by a lost part is not placed.
 	std::fs::write(&staged, "a\nb\n{\"x").unwrap();
-	assert_eq!(place_transcript(&staged, &dest), Some(4));
+	let placed = |bytes, other: Option<&Path>| {
+		let other = other.map(Path::to_path_buf);
+		Some(Placed { bytes, other })
+	};
+	assert_eq!(place_transcript(&staged, &dest), placed(4, None));
 	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\n");
 	#[cfg(unix)]
 	{
@@ -200,8 +204,16 @@ fn a_transcript_is_placed_unless_the_agent_already_holds_as_much() {
 		assert_eq!((mode(&dest), mode(dest.parent().unwrap())), (0o600, 0o700));
 	}
 	std::fs::write(&dest, "a\nb\nc\n").unwrap();
-	assert_eq!(place_transcript(&staged, &dest), Some(6));
+	assert_eq!(place_transcript(&staged, &dest), placed(6, None));
 	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\nc\n");
+	// The session went on here after it moved away: neither copy is lost, whichever is longer.
+	std::fs::write(&staged, "a\nb\nd\n").unwrap();
+	assert_eq!(place_transcript(&staged, &dest), placed(6, Some(&staged)));
+	std::fs::write(&staged, "a\nb\nd\ne\n").unwrap();
+	let kept = d.path().join("transcript-from-here.jsonl");
+	assert_eq!(place_transcript(&staged, &dest), placed(8, Some(&kept)));
+	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\nd\ne\n");
+	assert_eq!(std::fs::read(&kept).unwrap(), b"a\nb\nc\n");
 	std::fs::write(&staged, "{\"x").unwrap();
 	assert_eq!(place_transcript(&staged, &d.path().join("r/id.jsonl")), None);
 }
