@@ -64,6 +64,7 @@ pub fn node_info(info: &mut NodeInfo) {
 		&mut info.stash_from,
 		&mut info.notes_from,
 		&mut info.workspace_from,
+		&mut info.handoff_from,
 	] {
 		names.retain(|n| plain(n, 255));
 		names.truncate(MAX_NAMES);
@@ -102,9 +103,11 @@ mod tests {
 		};
 		i.notes_from.extend((0..2 * MAX_NAMES).map(|n| format!("n{n}")));
 		i.workspace_from = i.notes_from.clone();
+		i.handoff_from = i.notes_from.clone();
 		node_info(&mut i);
 		assert_eq!((i.notes_from[0].as_str(), i.notes_from.len()), ("b", MAX_NAMES));
 		assert_eq!(i.workspace_from, i.notes_from);
+		assert_eq!(i.handoff_from, i.notes_from);
 	}
 
 	#[test]
