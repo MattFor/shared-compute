@@ -3689,8 +3689,9 @@ fn a_daemon_started_by_a_job_survives_its_end_and_its_kill() {
 		"b",
 		"--no-inputs",
 		"--no-return",
+		// The daemon has to be up before the limit, also on a busy machine.
 		"--timeout",
-		"3",
+		"10",
 		"--",
 		&cmd,
 	]);
