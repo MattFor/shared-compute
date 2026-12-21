@@ -2284,7 +2284,8 @@ candidate target, when it changed. To the best candidate only it also sends:
   at all when a file of the index or an untracked file has a `filter` attribute that names a clean filter in git's
   config (Git LFS). `git add`, or any compare that reads such a file, would run the filter, which may write into the
   repository's own store. The check reads names and attributes only, before any other git command reads the work. A
-  filter that no file names does not count, so a `git lfs install` in the user's config stops nothing.
+  filter that no file names does not count, so a `git lfs install` in the user's config stops nothing. Filter names
+  are compared as bytes. When git cannot list its config, or the list is over 1 MiB, the work is not read.
 
 The target keeps these under `STATE/handoff/<source>/<key>/` (key: a hash of agent and id) and answers each `State`
 with `Have { key, transcript, folder }`: how much of the transcript it holds, and whether the folder exists there.

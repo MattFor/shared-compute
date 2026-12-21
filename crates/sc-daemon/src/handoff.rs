@@ -491,18 +491,18 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 	// that reads the file, and may write into the repository's own store. So every path of the index and every
 	// untracked one is checked first, by name only. A driver alone names no file: `git lfs install` sets one for
 	// every folder.
-	let drivers: BTreeSet<String> = text(git(
-		&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
-		None,
-		small,
-	))
-	.unwrap_or_default()
-	.lines()
-	.filter_map(|l| {
-		let key = l.split_whitespace().next()?.strip_prefix("filter.")?;
-		Some(key.rsplit_once('.')?.0.to_string())
-	})
-	.collect();
+	// Names are compared as bytes: git takes any but a newline and NUL in one.
+	let Some(keys) = git(&["config", "-z", "--name-only", "--list"], None, small).filter(|k| k.len() <= small) else {
+		out.note = "git could not list the folder's filters".into();
+		return out;
+	};
+	let drivers: BTreeSet<&[u8]> = keys
+		.split(|b| *b == 0)
+		.filter_map(|k| {
+			let k = k.strip_prefix(b"filter.")?;
+			k.strip_suffix(b".clean").or_else(|| k.strip_suffix(b".process"))
+		})
+		.collect();
 	if !drivers.is_empty() {
 		let mut names = Vec::new();
 		for others in [false, true] {
@@ -537,7 +537,7 @@ fn git_state(cwd: &Path, tmp: &Path) -> Git {
 			return out;
 		};
 		// `PATH NUL filter NUL VALUE NUL` per path.
-		let uses = |v: &[u8]| drivers.contains(String::from_utf8_lossy(v).as_ref());
+		let uses = |v: &[u8]| drivers.contains(v);
 		if named.split(|b| *b == 0).skip(2).step_by(3).any(uses) {
 			out.note = "the folder uses git filters (such as Git LFS), so its uncommitted work was not read".into();
 			return out;

@@ -923,6 +923,50 @@ fn submodules_at_odd_paths_are_left_out_and_nothing_else_is() {
 	assert!(!patch.contains("Subproject commit"), "{patch}");
 }
 
+/// A driver whose name holds a character that Rust reads as a space and git attributes do not, and one listed after
+/// more settings than are read, stop the read too.
+#[cfg(unix)]
+#[test]
+fn a_clean_filter_with_an_odd_name_or_a_long_config_runs_no_filter() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let names: [(&[u8], bool); 4] = [
+		("f\u{a0}g".as_bytes(), false),
+		(b"f\x0bg", false),
+		(b"f\xffg", false),
+		(b"f", true),
+	];
+	for (i, (name, many)) in names.into_iter().enumerate() {
+		let dir = d.path().join(i.to_string());
+		std::fs::create_dir(&dir).unwrap();
+		let repo = repo_with_work(&dir);
+		let (prog, mark) = (dir.join("prog"), dir.join("ran"));
+		std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display())).unwrap();
+		std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+		let config = repo.join(".git/config");
+		let mut text = std::fs::read(&config).unwrap();
+		if many {
+			let one = format!("[filter \"{}\"]\n\tclean = cat\n", "x".repeat(1000));
+			text.extend(one.repeat(1100).bytes());
+		}
+		let clean = format!("\"]\n\tclean = {}\n", prog.display());
+		text.extend([b"[filter \"", name, clean.as_bytes()].concat());
+		std::fs::write(&config, text).unwrap();
+		std::fs::write(repo.join(".git/info/attributes"), [b"* filter=", name, b"\n"].concat()).unwrap();
+		let g = git_state(&repo, &dir.join("scratch"));
+		let name = name.escape_ascii();
+		assert!(
+			!mark.exists(),
+			"{name} many {many}: reading the work ran the clean filter"
+		);
+		assert!(
+			g.patch.is_empty() && g.note.contains("filter"),
+			"{name} many {many}: {}",
+			g.note
+		);
+	}
+}
+
 /// A file that names a clean filter stops the read before any git command could run the filter on it: changed,
 /// or only touched (`git add` hashes it again).
 #[cfg(unix)]

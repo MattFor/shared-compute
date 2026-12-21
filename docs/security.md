@@ -877,8 +877,9 @@ job from that node, and more:
   source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
 - **What the source runs.** Reading the uncommitted work runs only git itself. No hook, fsmonitor, pager, external
   diff, textconv or filter of the repository or of a submodule runs, and a partial clone fetches nothing, so no ssh
-  command, upload-pack or credential helper starts. A folder whose config names a clean filter is not read. Nothing
-  is written into the repository: the index copy, new objects and any split index stay in the scratch folder.
+  command, upload-pack or credential helper starts. A folder with a file that names a clean filter is not read, and
+  neither is one whose filters git cannot list. Nothing is written into the repository: the index copy, new objects
+  and any split index stay in the scratch folder.
 - **When.** A `Go` acts only when it is less than 60 s old, comes from the source's current run (`boot_ms` of its
   newest record), and names sessions staged here. Each session opens once: its folder is renamed when the `Go`
   arrives, before any agent starts, so a replay finds nothing and a later part or `Keep` cannot change it. A node
