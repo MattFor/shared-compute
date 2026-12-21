@@ -4021,10 +4021,22 @@ fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
 		let c = v.as_array().unwrap().iter().find(|c| c["node"] == "b").cloned();
 		c.map(|c| c["notes"].to_string()).unwrap_or_default()
 	};
-	until("a to see b full", || notes().contains("full now"));
+	// Like `until`, but says what a still saw.
+	let sees = |want: &str| {
+		let end = Instant::now() + WAIT;
+		loop {
+			let n = notes();
+			if n.contains(want) {
+				return;
+			}
+			assert!(Instant::now() < end, "waiting for {want:?}, a still sees {n:?} on b");
+			std::thread::sleep(Duration::from_millis(200));
+		}
+	};
+	sees("full now");
 	std::fs::write(&load, full.replace("busy=4 load1=4", "busy=0 load1=0")).unwrap();
 	let t = Instant::now();
-	until("a to see room on b", || notes().contains("room for 3 more jobs"));
+	sees("room for 3 more jobs");
 	assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
 	let v = a.json(&["status"]);
 	let l = v["links"]

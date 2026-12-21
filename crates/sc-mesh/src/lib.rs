@@ -14,7 +14,7 @@ use sc_proto::sign::{decode, open};
 use sc_proto::{
 	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS,
 	MAX_FRAME, MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE,
-	Signed, kind, now_ms,
+	Signed, Slots, kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -3210,18 +3210,17 @@ impl Mesh {
 		// The runtime's clock, which tests may pause and move on.
 		let mut next_hb = tokio::time::Instant::now() + gossip(&self);
 		let mut next_info = tokio::time::Instant::now() + INFO_EVERY;
-		self.broadcast_info(&BTreeSet::new()).await;
 		// New slots (a load-mode node's room) start a heartbeat round at once and put the next one an interval later.
+		// Compared with the slots last sent, not last seen: they may change and change back while a `NodeInfo` goes out.
 		let mut hb_rx = self.inner.heartbeat.clone();
-		let (mut hb_alive, mut slots) = (true, hb_rx.borrow().slots.clone());
+		let mut hb_alive = true;
+		let mut sent = self.broadcast_info(&BTreeSet::new()).await;
 		loop {
 			let force = tokio::select! {
 				_ = stopped(&mut shutdown) => return,
 				r = hb_rx.changed(), if hb_alive => {
 					hb_alive = r.is_ok();
-					let now = hb_rx.borrow_and_update().slots.clone();
-					if now != slots {
-						slots = now;
+					if hb_rx.borrow().slots != sent {
 						next_hb = tokio::time::Instant::now();
 					}
 					continue;
@@ -3237,14 +3236,20 @@ impl Mesh {
 				}
 				_ = tokio::time::sleep_until(next_hb) => {
 					next_hb = tokio::time::Instant::now() + gossip(&self);
-					let turned = self.broadcast_heartbeat().await;
+					let (turned, slots) = self.broadcast_heartbeat().await;
+					sent = slots;
 					if turned.is_empty() {
 						continue;
 					}
 					turned
 				}
 			};
-			self.broadcast_info(&force).await;
+			let slots = self.broadcast_info(&force).await;
+			// Not every link got that `NodeInfo`: a round tells the rest.
+			if slots != sent {
+				sent = slots;
+				next_hb = tokio::time::Instant::now();
+			}
 		}
 	}
 
@@ -3258,11 +3263,12 @@ impl Mesh {
 	}
 
 	/// Sign this node's `NodeInfo` for each scope whose view changed (a new `seq`) or that is in `force` (the same
-	/// `seq`, a new time), and send it to that scope's links.
-	async fn broadcast_info(&self, force: &BTreeSet<Option<String>>) {
+	/// `seq`, a new time), and send it to that scope's links. Returns the heartbeat's slots it read.
+	async fn broadcast_info(&self, force: &BTreeSet<Option<String>>) -> Slots {
 		let mut info = self.inner.local.borrow().clone();
 		// The heartbeat's load and slots are newer than the daemon's last NodeInfo: a NodeInfo never undoes a beat.
 		let hb = self.inner.heartbeat.borrow().clone();
+		let slots = hb.slots.clone();
 		if hb != Heartbeat::default() {
 			(info.load, info.slots) = (hb.load, hb.slots);
 		}
@@ -3297,7 +3303,7 @@ impl Mesh {
 				}
 				(v.seq, v.ts_ms) = (*seq, now);
 				let env = to_cbor(&v).and_then(|b| self.inner.identity.seal(Dest::Broadcast, kind::NODE_INFO, b));
-				let Ok(env) = env else { return };
+				let Ok(env) = env else { return slots };
 				st.self_norms.insert(s.clone(), norm);
 				st.self_envs.insert(s.clone(), env.clone());
 				st.pace.entry(s.clone()).or_default().info_ms = now;
@@ -3316,13 +3322,15 @@ impl Mesh {
 				Err(e) => warn!("cannot gossip this node's info: {e}"),
 			}
 		}
+		slots
 	}
 
 	/// Each gossip interval: the signed heartbeat to every scope that needs it (DESIGN.md, Routing), and a beat on
-	/// every other link that takes beats. Returns the scopes that just came to hold a node known to take none: they
-	/// need this node's `NodeInfo` fresh at once.
-	async fn broadcast_heartbeat(&self) -> BTreeSet<Option<String>> {
+	/// every other link that takes beats. Returns the scopes that just came to hold a node known to take none (they
+	/// need this node's `NodeInfo` fresh at once), and the slots it sent.
+	async fn broadcast_heartbeat(&self) -> (BTreeSet<Option<String>>, Slots) {
 		let mut hb = self.inner.heartbeat.borrow().clone();
+		let slots = hb.slots.clone();
 		let now = now_ms();
 		let (signed, beats, turned) = {
 			let mut st = self.st();
@@ -3376,7 +3384,7 @@ impl Mesh {
 					.await;
 			}
 		}
-		turned
+		(turned, slots)
 	}
 
 	/// Outbox re-sends, offline expiry, store compaction.

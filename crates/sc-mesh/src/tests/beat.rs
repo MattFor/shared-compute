@@ -488,6 +488,38 @@ async fn new_slots_reach_a_neighbour_at_once() {
 	until("and room 0", || room(&a) == Some(0)).await;
 }
 
+/// Slots that a `NodeInfo` carried, and that change back while it goes out, still reach a neighbour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slots_that_change_back_while_a_node_info_goes_out_reach_a_neighbour() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, quick(&ia, vec![peer(&ib, &[Permission::Message])], 60, 300));
+	let b = start(&ib, quick(&ib, vec![peer(&ia, &[Permission::Message])], 60, 300));
+	link(&a, &b);
+	until("ready", || a.ready("b")).await;
+	let hb = |room| Heartbeat {
+		slots: sc_proto::Slots {
+			room,
+			..Default::default()
+		},
+		..Default::default()
+	};
+	b.hb.send_replace(hb(3));
+	for n in 0..8 {
+		let version = format!("v{n}");
+		b.hb.send_replace(hb(0));
+		b.local.send_modify(|i| i.software = version.clone());
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		b.hb.send_replace(hb(3));
+		until("a to hold the NodeInfo", || {
+			node(&a, "b").is_some_and(|i| i.software == version)
+		})
+		.await;
+		// Under the rate at which a takes beats.
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert_eq!(node(&a, "b").unwrap().slots.room, 3, "round {n}");
+	}
+}
+
 #[tokio::test]
 async fn a_node_info_dropped_before_its_introduction_is_asked_for() {
 	let (ib, ia, ic) = (ident("b"), ident("a"), ident("c"));
