@@ -70,8 +70,9 @@ fn start(a: &Node, b: &Node) {
 #[cfg(unix)]
 #[test]
 fn a_restart_keeps_replies_working_and_a_reload_says_what_waits_for_one() {
-	let root = tempfile::tempdir().unwrap();
+	let root = scratch();
 	let (a, b) = pair(root.path(), |_| ());
+	let _stop = Stopping(vec![&a, &b]);
 	start(&a, &b);
 	a.ok(&["send", "@b", "ping"]);
 	let id = std::cell::RefCell::new(String::new());
