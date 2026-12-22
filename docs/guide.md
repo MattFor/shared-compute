@@ -571,8 +571,9 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
   idle_command = "gdbus call --session -d org.gnome.Mutter.IdleMonitor -o /org/gnome/Mutter/IdleMonitor/Core -m org.gnome.Mutter.IdleMonitor.GetIdletime | sed 's/.*64 //; s/,.*//'"
   ```
 
-- **Handoff** starts by itself, at a shutdown or a low battery, only on Linux: with runit, or with logind or elogind and
-  `dbus-monitor`. The daemon's log says when a trigger is missing. `shared-compute handoff` works everywhere.
+- **Handoff** starts by itself only on Linux: at a low battery, and at a shutdown with runit, or with logind or elogind
+  and `dbus-monitor`. The daemon's log says when the shutdown trigger is missing. `shared-compute handoff` works
+  everywhere.
 
 ## Removal
 

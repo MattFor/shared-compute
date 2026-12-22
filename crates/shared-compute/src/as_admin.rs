@@ -5,7 +5,7 @@
 //! Whoever ends the job cannot reach an elevated process, so the elevated side ends the command when the pipe closes.
 
 use anyhow::{Context, Result, bail};
-use sc_config::os;
+use sc_config::{Paths, os};
 use sc_transport::local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -38,8 +38,12 @@ const EXIT: u8 = b'x';
 const FAILED: u8 = b'!';
 
 /// Run `argv` elevated and pass on its output; the exit code is the command's.
-pub(crate) async fn run(argv: Vec<String>) -> Result<i32> {
-	let at = std::env::temp_dir().join(format!("shared-compute-{}.sock", sc_proto::MsgId::random()));
+pub(crate) async fn run(paths: &Paths, argv: Vec<String>) -> Result<i32> {
+	// The file holds the pipe's secret, so it lies in a folder of this user alone.
+	std::fs::create_dir_all(&paths.state_dir)?;
+	let at = paths
+		.state_dir
+		.join(format!("admin-{}.sock", sc_proto::MsgId::random()));
 	let mut listener = local::Listener::bind(&at).context("making the pipe")?;
 	let started = async {
 		let mut ps = tokio::process::Command::new("powershell");

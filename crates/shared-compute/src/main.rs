@@ -782,7 +782,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		#[cfg(windows)]
 		Cmd::AsAdmin { serve: Some(at), .. } => return as_admin::serve(&at).await,
 		#[cfg(windows)]
-		Cmd::AsAdmin { command, .. } => return as_admin::run(command).await,
+		Cmd::AsAdmin { command, .. } => return as_admin::run(&paths, command).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon {
 			restart: true,
