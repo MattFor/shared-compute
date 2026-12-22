@@ -101,21 +101,61 @@ fn instance(fullname: &str) -> Option<&str> {
 	fullname.strip_suffix(SERVICE)?.strip_suffix('.')
 }
 
-/// Advertise this node's listener on `port`, then hand every config peer found on the local network (its name and
-/// key fingerprint matching its entry) to the mesh as a LAN address, and the records of other nodes to the mesh to
-/// match against the group members it knows (now or later).
-pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
-	let Some(d) = node.mdns() else { return };
+/// Whether this node looks for its peers on the local network: every one with `mdns`, else those of a group when it
+/// has one.
+fn wanted(cfg: &sc_config::Config) -> bool {
+	let d = &cfg.discovery;
+	d.mdns || (d.group_mdns && cfg.peers.iter().any(|p| p.group.is_some()))
+}
+
+/// What this node does on the local network now.
+#[derive(Default)]
+pub(crate) struct Lan {
+	/// The record that advertises it, and the port in it.
+	advertised: Option<(String, u16)>,
+	browsing: bool,
+}
+
+impl Lan {
+	/// Advertise the listener and look for peers as the config and the listeners say now.
+	pub fn follow(&mut self, node: &Arc<Node>) {
+		let on = wanted(&node.cfg());
+		// A listener on loopback only is no use to others.
+		let port = (node.listening().iter().find(|a| !a.ip().is_loopback()))
+			.map(SocketAddr::port)
+			.filter(|_| on);
+		if self.advertised.as_ref().map(|(_, p)| *p) != port {
+			if let (Some((name, _)), Some(d)) = (self.advertised.take(), node.mdns()) {
+				let _ = d.unregister(&name);
+			}
+			self.advertised = port.and_then(|p| Some((advertise(node, p)?, p)));
+		}
+		if on && !self.browsing {
+			self.browsing = true;
+			tokio::spawn(browse(node.clone()));
+		}
+	}
+}
+
+/// Advertise this node's listener on `port`; returns the record's name.
+fn advertise(node: &Node, port: u16) -> Option<String> {
 	let fp = fingerprint(&node.key);
 	let host = format!("{}.local.", node.me);
-	match ServiceInfo::new(SERVICE, &node.me, &host, "", port, &[("fp", fp.as_str())][..]) {
-		Ok(info) => {
-			if let Err(e) = d.register(info.enable_addr_auto()) {
-				warn!("cannot advertise this node on the local network: {e}");
-			}
-		}
-		Err(e) => warn!("cannot advertise this node on the local network: {e}"),
-	}
+	let warned = |e: &mdns_sd::Error| warn!("cannot advertise this node on the local network: {e}");
+	let info = ServiceInfo::new(SERVICE, &node.me, &host, "", port, &[("fp", fp.as_str())][..])
+		.inspect_err(warned)
+		.ok()?
+		.enable_addr_auto();
+	let name = info.get_fullname().to_string();
+	node.mdns()?.register(info).inspect_err(warned).ok()?;
+	Some(name)
+}
+
+/// Hand every config peer found on the local network (its name and key fingerprint matching its entry) to the mesh as
+/// a LAN address, and the records of other nodes to the mesh to match against the group members it knows (now or
+/// later).
+async fn browse(node: Arc<Node>) {
+	let Some(d) = node.mdns() else { return };
 	let rx = match d.browse(SERVICE) {
 		Ok(rx) => rx,
 		Err(e) => return warn!("cannot look for peers on the local network: {e}"),
@@ -130,7 +170,12 @@ pub(crate) async fn discovery(node: Arc<Node>, port: u16) {
 				};
 				let fp = s.txt_properties.get_property_val_str("fp");
 				let cfg = node.cfg();
+				if !wanted(&cfg) {
+					continue;
+				}
 				match cfg.peer(name) {
+					// The owner's own peers are looked for only with `mdns`.
+					Some(p) if p.group.is_none() && !cfg.discovery.mdns => {}
 					// A protocol 2 key never matches the v2 key's record; the handshake pins or refuses it.
 					Some(p) if p.key.is_legacy() || fp == Some(fingerprint(&p.key).as_str()) => {
 						// Anyone can send a record with a peer's public name and fp: a group peer's counts only on a

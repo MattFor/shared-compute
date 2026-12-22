@@ -1438,7 +1438,7 @@ A group's **members** are its config peers and the nodes they introduced. What a
   others as out, "not in group NAME (--group)". `nodes --group NAME` filters in the CLI. Members are the nodes this
   node scopes into the group (`NodeStatus.group`), never what a node says of itself. A group target never widens
   anything: placement still needs `send` to have `jobs` for the member.
-- **Direct links**: with `[discovery] mdns = true`, an introduced member whose mDNS record carries its key's
+- **Direct links**: with `[discovery] group_mdns` (the default) or `mdns`, an introduced member whose mDNS record carries its key's
   fingerprint is dialed at that LAN address, like a config peer without `dial` (see Discovery). Without it, members
   reach each other through the node that introduced them. The Noise handshake checks the key either way. Nodes the
   owner's own mesh introduces (outside groups) keep going through their introducer, as before.
@@ -1456,16 +1456,21 @@ source (an IPv6 source is its /64), each slot freed when its handshake ends; a c
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
 `SCJ1` is a join. `status` shows the bound addresses and the open invites.
 
+An entry `private:PORT` is that port on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces
+that are up, never an unspecified, public, loopback, link-local or CGNAT address. A wildcard entry with the same port
+covers it.
+
 Listeners are bound at start; an address the machine does not have now is skipped with a warning, other bind errors
-stop the start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
-loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
-`[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
-The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds only when nothing
-is bound: port 7810 on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces that are up
-(`sc_daemon::private_listen`), never an unspecified, public, loopback, link-local or CGNAT address; with none it
-stops and asks for `--listen ADDR`. `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a
-restart, and `invite` says so when it opened one. A reload compares `[listen]` with what is bound and asks for a
-restart only when they differ.
+stop the start. After that the daemon compares them with `[listen] tcp` and the machine's addresses every 10 s and
+after a reload (`team::follow_network`). It binds what is missing and closes what the config no longer names or what
+sits on an address that left the machine. When the machine's addresses changed, it also dials every peer without a
+link at once, LAN addresses that failed before included.
+
+`ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve loop. `addr` is an IP address and
+port (port 0: the system picks one) or `private:PORT`. It is bound first and then added to `[listen] tcp`, so the
+config never names a listener that failed. An address already bound answers `Ok`. `invite --listen` asks for
+`private:7810`; with no private address it stops and asks for `--listen ADDR`, which binds ADDR. To close a listener,
+remove it from the config and reload, as `invite` says when it opened one.
 
 ### Invite and join
 
@@ -1556,9 +1561,10 @@ and is refused with a hint to update both machines.
 
 ### Discovery
 
-With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-compute._tcp` with its name as the
-instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
-pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
+With `[discovery] mdns = true`, or while it has a peer in a group and `group_mdns` is true (the default), the daemon
+looks for peers on the local network. Without `mdns` that is the groups' machines only: the address from the day a
+machine joined does not last. With a listener that is not on loopback it also advertises `_shared-compute._tcp` with
+its name as the instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT (`mdns-sd`, pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
 connection fails; a peer without `dial` is dialed at its LAN address only. No record counts at a loopback,
 unspecified, multicast or IPv6 link-local address (IPv4-mapped ones are read as IPv4). A group peer's record counts

@@ -1287,6 +1287,36 @@ async fn a_join_goes_on_when_the_network_breaks_it() {
 	ta.await.unwrap().unwrap();
 }
 
+/// `[listen] tcp` follows a reload both ways: a new address opens, a removed one closes, without a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_opens_and_closes_listeners() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let free = async || {
+		let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		l.local_addr().unwrap().to_string()
+	};
+	let (one, two) = (free().await, free().await);
+	for want in [vec![one.clone()], vec![two.clone()], vec![]] {
+		ca.listen.tcp = want.clone();
+		ca.save(&a.paths).unwrap();
+		assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
+		until(
+			"the listeners to follow",
+			async || matches!(a.ask(ApiRequest::Status).await, ApiResponse::Status(s) if s.listen == want),
+		)
+		.await;
+		for at in [&one, &two] {
+			let open = tokio::net::TcpStream::connect(at).await.is_ok();
+			assert_eq!(open, want.contains(at), "{at} with {want:?}");
+		}
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 /// A whole team types the code at the same moment: more machines than may wait for a turn, and all of them get in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eight_machines_join_at_once() {

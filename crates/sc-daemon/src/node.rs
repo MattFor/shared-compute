@@ -89,10 +89,12 @@ pub(crate) struct Node {
 	pub quotas: Quotas,
 	/// Notify commands that may run at once.
 	pub notify_slots: Arc<tokio::sync::Semaphore>,
-	/// Addresses the TCP listeners are bound to (more once `Listen` binds one).
-	pub listen: RwLock<Vec<std::net::SocketAddr>>,
-	/// `[listen]` as the bound listeners follow it: the start's, plus each address `Listen` added.
-	pub listen_cfg: Mutex<sc_config::ListenConfig>,
+	/// The TCP listeners in use (`team::follow_network` keeps them in step with `[listen] tcp`).
+	pub listen: RwLock<Vec<crate::team::Listening>>,
+	/// Held while listeners are opened or closed.
+	pub listen_edit: tokio::sync::Mutex<()>,
+	/// The config was read again: `[listen]`, `[discovery]` and the groups may have changed.
+	pub listen_changed: Notify,
 	/// The limits every TCP listener shares.
 	pub gate: Arc<crate::team::Gate>,
 	/// Open invites by slot.
@@ -240,7 +242,8 @@ impl Node {
 
 	/// Addresses the TCP listeners are bound to now.
 	pub fn listening(&self) -> Vec<std::net::SocketAddr> {
-		self.listen.read().unwrap_or_else(|e| e.into_inner()).clone()
+		let all = self.listen.read().unwrap_or_else(|e| e.into_inner());
+		all.iter().map(|l| l.at).collect()
 	}
 
 	/// The mesh's nodes with the path facts known here laid over its measured ones.
@@ -351,7 +354,7 @@ impl Node {
 
 	/// The parts of the config file's settings, as last read, that wait for a restart.
 	fn waits_for_restart(&self) -> Vec<String> {
-		let stale = stale(&self.cfg(), &self.engines, &lock(&self.listen_cfg));
+		let stale = stale(&self.cfg(), &self.engines);
 		stale.into_iter().map(Into::into).collect()
 	}
 
@@ -1004,7 +1007,8 @@ impl Node {
 			})
 	}
 
-	/// Re-read the config: the mesh (peers, policy), probes, presence and what `NodeInfo` advertises follow it.
+	/// Re-read the config: the mesh (peers, policy), listeners, probes, presence and what `NodeInfo` advertises follow
+	/// it.
 	/// Jobs (but `jobs.admit`), stash and tunnels keep the config they started with until the daemon restarts.
 	pub fn reload(&self) -> Result<()> {
 		let cfg = Config::load(&self.paths)?;
@@ -1017,7 +1021,7 @@ impl Node {
 		}
 		// `jobs.admit` switches here; the rest of `[jobs]` is the executor's startup config.
 		self.executor.set_admit(cfg.jobs.admit);
-		let stale = stale(&cfg, &self.engines, &lock(&self.listen_cfg));
+		let stale = stale(&cfg, &self.engines);
 		if !stale.is_empty() {
 			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
 		}
@@ -1027,6 +1031,7 @@ impl Node {
 		self.ask_shell.store(true, Relaxed);
 		self.reprobe.notify_one();
 		self.republish.notify_one();
+		self.listen_changed.notify_one();
 		crate::notes::sync_all(self);
 		info!("config reloaded");
 		Ok(())
@@ -1061,9 +1066,9 @@ pub fn past_traffic(store: &Store, me: &str) -> VecDeque<TrafficEvent> {
 	events
 }
 
-/// The parts of `cfg` that differ from what jobs, stash, tunnels and listeners started with (`e`, `listen`): a
+/// The parts of `cfg` that differ from what jobs, stash, tunnels and the listeners' limits started with (`e`): a
 /// reload cannot apply them. `sc_config::settable` marks its keys from these.
-fn stale(cfg: &Config, e: &Config, listen: &sc_config::ListenConfig) -> Vec<&'static str> {
+fn stale(cfg: &Config, e: &Config) -> Vec<&'static str> {
 	// `jobs.admit` switches on a reload, and the probes read `jobs.root`.
 	let jobs = sc_config::JobsConfig {
 		admit: e.jobs.admit,
@@ -1084,27 +1089,16 @@ fn stale(cfg: &Config, e: &Config, listen: &sc_config::ListenConfig) -> Vec<&'st
 			cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
 		),
 		("[env]", cfg.env != e.env),
-		("[listen]", !same_listen(&cfg.listen, listen)),
-		("[discovery]", cfg.discovery != e.discovery),
+		(
+			"[listen] handshakes_per_minute",
+			cfg.listen.handshakes_per_minute != e.listen.handshakes_per_minute,
+		),
+		("[listen] max_pending", cfg.listen.max_pending != e.listen.max_pending),
 		("[[capability]]", cfg.capabilities != e.capabilities),
 	]
 	.into_iter()
 	.filter_map(|(name, changed)| changed.then_some(name))
 	.collect()
-}
-
-/// Whether `[listen]` in a re-read config is what the listeners run with: the same limits and the same addresses, in
-/// any order.
-fn same_listen(cfg: &sc_config::ListenConfig, running: &sc_config::ListenConfig) -> bool {
-	let set = |l: &sc_config::ListenConfig| {
-		l.tcp
-			.iter()
-			.map(|a| a.trim().to_string())
-			.collect::<std::collections::BTreeSet<_>>()
-	};
-	cfg.handshakes_per_minute == running.handshakes_per_minute
-		&& cfg.max_pending == running.max_pending
-		&& set(cfg) == set(running)
 }
 
 /// A node's `*` ("every introduced node it allows") means this node only when it knows that node through an
@@ -1241,16 +1235,14 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_listener_bound_on_demand_needs_no_restart() {
-		let l = |tcp: &[&str], max_pending| sc_config::ListenConfig {
-			tcp: tcp.iter().map(ToString::to_string).collect(),
-			max_pending,
-			..Default::default()
-		};
-		let running = l(&["127.0.0.1:7810", "0.0.0.0:7811"], 32);
-		assert!(same_listen(&l(&["0.0.0.0:7811", " 127.0.0.1:7810"], 32), &running));
-		assert!(!same_listen(&l(&["127.0.0.1:7810"], 32), &running));
-		assert!(!same_listen(&l(&["127.0.0.1:7810", "0.0.0.0:7811"], 8), &running));
+	fn only_the_limits_of_the_listeners_need_a_restart() {
+		let base = Config::default();
+		let mut changed = base.clone();
+		changed.listen.tcp = vec!["127.0.0.1:7810".into()];
+		changed.discovery.mdns = true;
+		assert!(stale(&changed, &base).is_empty());
+		changed.listen.max_pending = 8;
+		assert_eq!(stale(&changed, &base), ["[listen] max_pending"]);
 	}
 
 	/// `config set` says a key needs a restart exactly when a reload would call it stale.
@@ -1265,7 +1257,7 @@ mod tests {
 			Config::set_key(&p, k, Some(&k.other(current(&base, k.name).as_ref()))).unwrap();
 			let changed = Config::load(&p).unwrap();
 			assert_ne!(changed, base, "{}", k.name);
-			let stale = stale(&changed, &base, &base.listen);
+			let stale = stale(&changed, &base);
 			assert_eq!(!stale.is_empty(), k.restart, "{}: {stale:?}", k.name);
 			Config::set_key(&p, k, None).unwrap();
 		}
@@ -1311,23 +1303,23 @@ mod tests {
 		let mut admit_only = base.clone();
 		admit_only.jobs.admit = sc_config::Admit::Load;
 		assert!(
-			stale(&admit_only, &base, &base.listen).is_empty(),
+			stale(&admit_only, &base).is_empty(),
 			"changing only jobs.admit must not report [jobs] stale"
 		);
 		assert!(
-			stale(&base, &admit_only, &base.listen).is_empty(),
+			stale(&base, &admit_only).is_empty(),
 			"switching back to slots must not report [jobs] stale"
 		);
 		let mut root_only = base.clone();
 		root_only.jobs.root = true;
 		assert!(
-			stale(&root_only, &base, &base.listen).is_empty(),
+			stale(&root_only, &base).is_empty(),
 			"the probes read jobs.root after a reload"
 		);
 		let mut other_jobs = admit_only;
 		other_jobs.jobs.max_jobs = Some(7);
 		assert_eq!(
-			stale(&other_jobs, &base, &base.listen),
+			stale(&other_jobs, &base),
 			vec!["[jobs]"],
 			"changing another [jobs] field must report [jobs] stale"
 		);

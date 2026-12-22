@@ -1,7 +1,7 @@
 //! Team commands: invite, and group ls, show, create, set, kick, leave.
 
 use crate::out::{self, row};
-use crate::{GroupCmd, parse_grants, parse_permission, reload, unexpected};
+use crate::{GroupCmd, expect_ok, parse_grants, parse_permission, reload, unexpected};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::BoolishValueParser;
@@ -493,9 +493,14 @@ async fn after_kick(paths: &Paths, group: &str, peer: &str) {
 	}
 }
 
-/// Bind listeners for `invite --listen [ADDR]`: ADDR always; without it, only when there is none yet, port 7810 of
-/// this machine's private addresses ([`sc_daemon::private_listen`]). Says what opened, and returns it.
+/// Listen for `invite --listen [ADDR]`: on ADDR, or without it on port 7810 of this machine's private addresses,
+/// whatever network it is on ([`sc_daemon::PRIVATE_LISTEN`]). Says what opened, and returns it.
 async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
+	let addr = if addr.is_empty() {
+		sc_daemon::PRIVATE_LISTEN
+	} else {
+		addr
+	};
 	let bound = || async {
 		match connect(paths, true).await?.request(&ApiRequest::Status).await? {
 			ApiResponse::Status(s) => Ok::<_, anyhow::Error>(s.listen),
@@ -503,45 +508,15 @@ async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 		}
 	};
 	let before = bound().await?;
-	if addr.is_empty() && !before.is_empty() {
-		return Ok(Vec::new());
-	}
-	let want = if addr.is_empty() {
-		sc_daemon::private_listen()
-	} else {
-		vec![addr.to_string()]
-	};
-	if want.is_empty() {
-		bail!(
-			"this machine has no private address (10.x, 172.16-31.x, 192.168.x, fc00::/7) to listen on: name one with \
-			 `invite --listen ADDR`, such as a VPN address (never a public address)"
-		)
-	}
-	let mut failed = Vec::new();
-	for a in &want {
-		match connect(paths, true)
-			.await?
-			.request(&ApiRequest::Listen { addr: a.clone() })
-			.await?
-		{
-			ApiResponse::Ok => {}
-			ApiResponse::Error { message } => failed.push(message),
-			other => return Err(unexpected(other)),
-		}
-	}
-	if failed.len() == want.len() {
-		bail!("{}", failed.join("; "))
-	}
-	for f in &failed {
-		eprintln!("shared-compute: {f}");
-	}
-	let new: Vec<String> = bound().await?.into_iter().filter(|a| !before.contains(a)).collect();
+	let request = ApiRequest::Listen { addr: addr.into() };
+	expect_ok(connect(paths, true).await?.request(&request).await?)?;
+	let now = bound().await?;
+	let new: Vec<String> = now.iter().filter(|a| !before.contains(a)).cloned().collect();
 	if new.is_empty() {
-		eprintln!("this node listens on {} already", want.join(", "));
+		eprintln!("this node listens on {} already", now.join(", "));
 	} else {
 		eprintln!(
-			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}; to close it, remove it \
-			 there and restart the daemon",
+			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}",
 			new.join(", "),
 			paths.config_file().display()
 		);
@@ -629,7 +604,7 @@ pub async fn invite(
 	if !opened.is_empty() {
 		eprintln!(
 			"the listener on {} stays open for links and later invites; to close it, remove it from `[listen] tcp` in \
-			 {} and restart the daemon",
+			 {} and run `shared-compute daemon --reload`",
 			opened.join(", "),
 			paths.config_file().display()
 		);

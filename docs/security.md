@@ -456,9 +456,10 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
   `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
   other group limits do not grow with the number of members.
-- Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
-  that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
-  member loses its dialer and link at once.
+- Links: a member whose mDNS record carries its key's fingerprint gets a dialer to that address (at most 64 such
+  dialers, from at most 1024 records kept). The handshake checks the key; a forgotten member loses its dialer and link
+  at once. While this node has a peer in a group and listens, it tells every network it is on its name and that
+  fingerprint. `[discovery] group_mdns = false` stops both.
 
 The owner may add `jobs`, `store` or `tunnel` to `allow`. These rights let members run jobs here, keep files here,
 or open tunnels to allowed services. `send` may grant jobs, file storage and notices to group peers. `sandbox = false`

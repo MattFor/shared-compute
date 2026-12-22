@@ -51,7 +51,7 @@ mod workspace;
 
 pub use mdns::find_invite;
 use node::Node;
-pub use team::{Joined, join, private_listen};
+pub use team::{Joined, PRIVATE_LISTEN, join};
 
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
@@ -232,13 +232,10 @@ async fn serve(
 	identity: Arc<sc_proto::Identity>,
 	api: local::Listener,
 	links: local::Listener,
-	tcp: Vec<tokio::net::TcpListener>,
+	tcp: Vec<(String, tokio::net::TcpListener)>,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
-	let listen: Vec<std::net::SocketAddr> = tcp.iter().filter_map(|l| l.local_addr().ok()).collect();
 	let gate = team::Gate::new(&cfg);
-	let listen_cfg = cfg.listen.clone();
-	let mdns_on = cfg.discovery.mdns;
 	let path_env = sc_caps::resolve_path(&cfg).await;
 	let _ = sc_jobs::cleanup_leftover_containers(&paths, &path_env).await;
 	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
@@ -368,9 +365,10 @@ async fn serve(
 		stash_q,
 		quotas: Default::default(),
 		notify_slots,
-		listen: RwLock::new(listen),
-		listen_cfg: Mutex::new(listen_cfg),
-		gate: gate.clone(),
+		listen: Default::default(),
+		listen_edit: Default::default(),
+		listen_changed: Notify::new(),
+		gate,
 		invites: Default::default(),
 		mdns: Default::default(),
 	});
@@ -424,12 +422,10 @@ async fn serve(
 	});
 	tasks.spawn(accept_api(node.clone(), api));
 	tasks.spawn(accept_links(mesh.clone(), links));
-	for l in tcp {
-		tasks.spawn(team::serve(node.clone(), l, gate.clone()));
+	for (want, l) in tcp {
+		team::start(&node, want, l);
 	}
-	if let Some(port) = node.listening().first().map(|a| a.port()).filter(|_| mdns_on) {
-		tasks.spawn(mdns::discovery(node.clone(), port));
-	}
+	tasks.spawn(team::follow_network(node.clone()));
 
 	let mut stop = node.shutdown.subscribe();
 	let signalled = tokio::select! {

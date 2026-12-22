@@ -1933,6 +1933,14 @@ impl Mesh {
 		}
 	}
 
+	/// This machine moved to another network: dial every peer without a link now, at its LAN address too.
+	pub fn network_changed(&self) {
+		self.lan().failed.clear();
+		for d in self.st().dials.values() {
+			d.wake.notify_one();
+		}
+	}
+
 	/// Apply a re-read config (peers, policy) without dropping links that are still allowed.
 	pub fn reload(&self, cfg: Arc<Config>) {
 		let events = {
@@ -2161,7 +2169,11 @@ impl Mesh {
 						if t.elapsed() >= STABLE {
 							backoff.reset();
 						}
-						end
+						match (end, &spec) {
+							// Another machine may have that address today, and the peer have it back tomorrow.
+							(End::Rejected(m), DialSpec::Tcp(at)) => End::Failed(format!("{at}: {m}")),
+							(end, _) => end,
+						}
 					}
 				},
 			};
@@ -2188,7 +2200,8 @@ impl Mesh {
 			}
 			tokio::select! {
 				_ = tokio::time::sleep(backoff.next_delay()) => {}
-				_ = wake.notified() => {}
+				// Something changed: what failed before says little about the next attempts.
+				_ = wake.notified() => backoff.reset(),
 				_ = stopped(&mut shutdown) => return,
 			}
 		}

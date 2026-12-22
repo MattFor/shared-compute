@@ -99,17 +99,19 @@ shared-compute group show team               # desktop: alice and bob, online an
   use, its time (`--ttl`, 10 minutes), three wrong codes, or Ctrl-C.
 - `join` tries again for a minute when the network fails, and says why. A wrong code ends it at once. If it still
   fails, run the same line again: joining twice does no harm.
-- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`: port 7810 on each private
-  address of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`). `--listen ADDR` binds ADDR instead,
-  for any other address, such as a VPN's `100.x` address. Without `--listen`, `invite` on a machine with no
-  listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the daemon.
+- `--listen` opens a TCP listener and keeps it in `[listen] tcp` as `private:7810`: port 7810 on each private address
+  of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`), on every network it joins later too.
+  `--listen ADDR` opens ADDR instead, for any other address, such as a VPN's `100.x` address. Without `--listen`,
+  `invite` on a machine with no listener stops and says so: nothing opens a port unasked. To close it, remove it there
+  and run `shared-compute daemon --reload`.
 - Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
   (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
   names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with
   `join CODE --name NAME`, which renames a machine that has no peers yet.
   Joining again from the same machine changes nothing and takes no use.
-- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
-  `[discovery] mdns = true` they link directly on the same network.
+- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. On the same network, a
+  machine that listens is found by the others (mDNS: its name and a fingerprint of its key), so they link directly and
+  find each other again after an address changed. `[discovery] group_mdns = false` turns that off.
 
 New groups let members send messages and introduce each other. The owner may grant more rights in `allow` and `send`,
 turn off the sandbox, or share sessions. `group set` changes only the keys it names. Each machine decides for itself:
@@ -185,9 +187,8 @@ shared-compute send @group:team "build is green"   # every member, one message e
 shared-compute send claude@group:team "review #12" # their claude sessions
 ```
 
-The limits hold for all members together on your machine, however many machines they introduce. With
-`[discovery] mdns = true` on both sides, members on the same network link to each other directly; otherwise they
-reach each other through the machine that introduced them.
+The limits hold for all members together on your machine, however many machines they introduce. Members on the same network link to each other directly when one of the two listens; otherwise they reach each other
+through the machine that introduced them.
 
 ## Messaging between agents
 

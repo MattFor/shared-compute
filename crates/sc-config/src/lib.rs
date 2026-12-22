@@ -610,7 +610,8 @@ impl Default for HintsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListenConfig {
-	/// `host:port` addresses to listen on (`0.0.0.0:7810`); empty listens nowhere.
+	/// `host:port` addresses to listen on (`0.0.0.0:7810`), or `private:PORT`: that port on each private address the
+	/// machine has, on every network it joins. Empty listens nowhere.
 	pub tcp: Vec<String>,
 	/// New connections taken from one source address per minute; more are closed at once.
 	pub handshakes_per_minute: u32,
@@ -710,6 +711,9 @@ pub struct DiscoveryConfig {
 	/// Advertise the TCP listener on the local network (mDNS, name and key fingerprint only) and dial peers found
 	/// there directly, before their configured `dial`.
 	pub mdns: bool,
+	/// The same while this node has a peer in a group, and for the group's machines only, whatever `mdns` says: an
+	/// address from the day they joined does not last.
+	pub group_mdns: bool,
 	/// Advertise an open invite on the local network, so `join` finds it without `--at`.
 	pub invite_mdns: bool,
 }
@@ -718,6 +722,7 @@ impl Default for DiscoveryConfig {
 	fn default() -> Self {
 		Self {
 			mdns: false,
+			group_mdns: true,
 			invite_mdns: true,
 		}
 	}

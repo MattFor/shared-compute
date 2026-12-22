@@ -2240,7 +2240,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			message: "unexpected".into(),
 		}],
 	});
-	// The bare default depends on this machine's interfaces (`private_listen` has its own test): name an address.
+	// The bare default depends on this machine's interfaces (`targets` has its own test): name an address.
 	let o = sc(
 		f.path(),
 		&["invite", "--listen", "192.168.1.20:7810", "--uses", "2"],
@@ -2252,7 +2252,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
 	for want in [
 		"opened a TCP listener on 192.168.1.20:7810",
-		"remove it there and restart the daemon",
+		"and run `shared-compute daemon --reload`",
 		"the listener on 192.168.1.20:7810 stays open",
 		"remove it from `[listen] tcp`",
 		"for up to 2 machines, open 10m",
@@ -2277,16 +2277,16 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	);
 	assert!(matches!(seen.last(), Some(ApiRequest::Invite { group, uses: 2, .. }) if group == "team"));
 
-	// Listening already: a bare --listen opens nothing more.
+	// Listening already: a bare --listen makes sure of the private addresses, and says when nothing more opened.
 	let o = sc(f.path(), &["invite", "--listen"], "", &[]);
 	assert!(o.status.success(), "{}", text(&o.stderr));
-	let listens = f
-		.seen()
-		.iter()
-		.filter(|r| matches!(r, ApiRequest::Listen { .. }))
-		.count();
-	assert_eq!(listens, 1);
+	assert!(
+		f.seen()
+			.iter()
+			.any(|r| matches!(r, ApiRequest::Listen { addr } if addr == "private:7810"))
+	);
 	assert!(!text(&o.stderr).contains("opened a TCP listener"));
+	assert!(text(&o.stderr).contains("this node listens on 192.168.1.20:7810"));
 }
 
 #[test]

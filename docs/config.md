@@ -322,24 +322,25 @@ left the list end, and a mirror of it stops (`workspace unmirror` still removes 
 
 ## `[listen]`
 
-TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
-start: restart the daemon after changing them; an address the machine no longer has (it moved to another network) is
-skipped with a warning. `shared-compute invite --listen [ADDR]` binds one more at once and adds it to `tcp` as bound.
-When ADDR is left out and nothing listens yet, it binds port 7810 on each private IPv4 and ULA address of the
-interfaces that are up, never `0.0.0.0`. To close a listener, remove it from `tcp` and restart the daemon.
+TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. The
+daemon follows `tcp` at a reload (`shared-compute daemon --reload`), and the machine to other networks: it closes a
+listener whose address is gone and opens it again when the address is back. The other two keys need a restart.
+`shared-compute invite --listen [ADDR]` opens one more at once and adds it to `tcp`. Without ADDR it adds
+`private:7810`. To close a listener, remove it from `tcp` and reload.
 
-| key                     | type            | default | meaning                                                                                                                                        |
-|-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
-| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as a LAN address or `0.0.0.0:7810` (every interface); empty listens nowhere. Never a public address.  |
-| `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                             |
-| `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
+| key                     | type            | default | meaning                                                                                                                                                                                                                                                                                  |
+|-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as a LAN address or `0.0.0.0:7810` (every interface). `private:7810` is that port on each private address (`10.x`, `172.16-31.x`, `192.168.x`, `fc00::/7`) of the network the machine is on now. Empty listens nowhere. Never a public address. |
+| `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                                                                                                                                                                       |
+| `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4).                                                                                                                                           |
 
 ## `[discovery]`
 
-| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
-|---------------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
-| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                                         |
+| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                  |
+|---------------|---------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. |
+| `group_mdns`  | boolean | `true`  | The same while this node has a peer in a group, for the machines of its groups only, whatever `mdns` says. Machines of a team then find each other again when an address changes. `false` keeps the node quiet.                                                                                                                                                          |
+| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                          |
 
 ## `[[group]]`
 

@@ -22,6 +22,11 @@
 
 - `join` goes on when the network drops it: it tries again for a minute and finishes a join that was cut off half-way.
   A lost connection no longer counts as a wrong code, three of which close an invite.
+- Machines of a team find each other again after an address changed or a laptop moved to another network. While a
+  machine has a team and listens, it tells the local network its name and a fingerprint of its key (mDNS).
+  `[discovery] group_mdns = false` turns that off.
+- `invite --listen` works on every network the machine joins later. It listens only on private addresses, as before.
+- `[listen] tcp` and `[discovery]` follow `daemon --reload`: a listener opens and closes without a restart.
 - `join CODE --name NAME` also renames a machine that no other machine knows yet, such as one just refused for its name.
 - `status` and `doctor` show the start of a machine's key, not all 3,500 characters. `status --json` and `join-line`
   keep the whole key.
