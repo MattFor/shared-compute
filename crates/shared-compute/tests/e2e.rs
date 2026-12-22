@@ -1965,6 +1965,61 @@ impl Drop for Stopping<'_> {
 	}
 }
 
+/// Two machines that listen nowhere: the code alone joins them through a hub, with real processes. The link comes back
+/// after the hub's process was killed and started again.
+#[test]
+fn a_code_leads_through_a_hub() {
+	let root = scratch();
+	let node = |name| Node {
+		name,
+		home: root.path().join(name),
+	};
+	let (a, b) = (node("a"), node("b"));
+	for n in [&a, &b] {
+		std::fs::create_dir(&n.home).unwrap();
+	}
+	let _stop = Stopping(vec![&b, &a]);
+	let hub = |at: &str| {
+		let mut hub = Bg(a.command(&["hub", "--listen", at], false).spawn().unwrap());
+		let mut line = String::new();
+		BufReader::new(hub.0.stderr.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let at = line.trim().strip_prefix("hub: listening on ").expect(&line).to_string();
+		(hub, at)
+	};
+	let (mut first, at) = hub("127.0.0.1:0");
+	a.ok(&["init", "--name", "a"]);
+	let mut inviting = Bg(a
+		.command(&["invite", "--hub", &at, "--ttl", "2m"], true)
+		.spawn()
+		.unwrap());
+	let mut code = String::new();
+	BufReader::new(inviting.0.stdout.take().unwrap())
+		.read_line(&mut code)
+		.unwrap();
+	assert!(code.trim().ends_with(&format!("@{at}")), "{code:?}");
+	let j = finish(b.command(&["join", code.trim(), "--name", "b"], true), "", WAIT);
+	assert_eq!(j.code, Some(0), "{}{}", j.stdout, j.stderr);
+	let mut said = String::new();
+	inviting.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+	assert!(inviting.0.wait().unwrap().success(), "{said}");
+	assert!(
+		said.contains(&format!("waits at the hub {at}")) && said.contains("(from any network)"),
+		"{said}"
+	);
+	until("a and b to link", || a.links() == ["b"] && b.links() == ["a"]);
+	let status = a.json(&["status"]);
+	assert_eq!(status["listen"], json!([]), "no port was opened");
+	let addr = status["hub"]["addr"].as_str().unwrap();
+	assert!(b.ok(&["peer", "ls"]).stdout.contains(&format!("hub: {addr}")));
+	kill(first.0.id());
+	let _ = first.0.wait();
+	until("the links to break", || a.links().is_empty() && b.links().is_empty());
+	let _second = hub(&at);
+	until("the link to come back", || a.links() == ["b"] && b.links() == ["a"]);
+}
+
 /// The first run of a team: three fresh machines, five commands, no config edited by hand except a faster gossip.
 #[test]
 fn first_run_a_team_of_three_in_five_commands() {

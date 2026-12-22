@@ -30,8 +30,10 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 ## Non-goals (v1)
 
-- No public-internet exposure. Links ride on transports the operator already trusts (ssh, a private network), or a
-  `[listen]` TCP port on a local network (see Teams).
+- No public-internet exposure of a node. Links ride on transports the operator already trusts (ssh, a private
+  network), on a `[listen]` TCP port on a local network (see Teams), or through a hub, which a node only connects out
+  to (see Hub).
+- No hub of the project's own: the program names none. Somebody runs one and says so in the code or the config.
 - No sandboxing of jobs from the owner's own machines: a peer allowed to run jobs outside a sandboxed group is
   trusted like a login (see Sandbox).
 
@@ -1465,7 +1467,9 @@ Listeners are bound at start; an address the machine does not have now is skippe
 stop the start. After that the daemon compares them with `[listen] tcp` and the machine's addresses every 10 s and
 after a reload (`team::follow_network`). It binds what is missing and closes what the config no longer names or what
 sits on an address that left the machine. When the machine's addresses changed, it also dials every peer without a
-link at once, LAN addresses that failed before included.
+link at once, LAN addresses that failed before included, and probes its links: one that answers no ping within 10 s
+closes. A link is also probed when its peer's LAN address changed, and when a second link of its peer lost to it (that
+peer may have lost the first one unseen).
 
 `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve loop. `addr` is an IP address and
 port (port 0: the system picks one) or `private:PORT`. It is bound first and then added to `[listen] tcp`, so the
@@ -1475,7 +1479,7 @@ remove it from the config and reload, as `invite` says when it opened one.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--hub HOST] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
 TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
@@ -1578,11 +1582,86 @@ before its introduction still counts: one whose
 instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
 (at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
 the introducer leaves the config) loses its dialer and its link at once. A record is only a
-hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
-address its record gives next and even when the record is withdrawn and sent again (so a spoofer cannot make this
-node dial more often), and the dialer never stops. An
+hint: when a node's LAN address fails, a wrong key included, that address is skipped for 5 minutes and any other one
+of that node for 15 s, even when the record is withdrawn and sent again. So a machine that got a new address is found
+again soon, and a spoofer can make this node dial at most every 15 s. The dialer never stops. An
 address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
 mDNS that cannot start is logged, never fatal.
+
+### Hub
+
+Two machines on different networks, each behind a router or a firewall that lets nothing in, cannot reach each other.
+A **hub** is one address both can reach. Each connects out to it, and it joins the two connections. It carries the
+same bytes that a `[listen]` port would take, a join or a link handshake, so SPAKE2 and Noise run end to end: a hub
+can neither read nor forge a message, and it is no member of any mesh. What it does learn: who is joined with whom,
+when, how much, from which addresses, and the name and key of a node that waits, as a link's responder sends these
+first. Anyone who knows the node's id there can ask for it and learns that name and key too.
+
+`hub [--listen ADDR]... [--allow ID]... [--mbit N]` runs one in the foreground until Ctrl-C (`sc_transport::hub`). It
+reads no config, has no identity and writes nothing to disk. It listens on `0.0.0.0:7811` by default. A process apart
+from the daemon, so the machine that runs it needs no node, and no node ever opens a port to the internet.
+
+A node's **hub id** is an Ed25519 public key whose seed is SHAKE256 of a context, the hub's `HOST:PORT` (lower case)
+and the node's identity seed. So it stays the same as long as the identity and the hub do, and differs at every hub: a
+hub that passes on another one's challenge gains nothing, and two hubs cannot match their nodes. A **hub address** is
+`HOST:PORT/ID` with the id in hex.
+
+```text
+client -> hub   "SCH1", op (u8), what it names:
+                1 wait     id             keep this connection for whoever asks for id
+                2 number   id, wanted     hold an invite number for id (wanted: u16, 0 for any)
+                3 to       id             join me with id
+                4 to       number (u16)   join me with whoever holds that number
+1 and 2 only:   hub -> client   a nonce (32 bytes)
+                client -> hub   id's signature over "shared-compute hub v1", the op, wanted (op 2) and the nonce
+hub -> client   0 yes (op 2: then the number, u16) | 1 nobody there | 2 not allowed | 3 no room, or the number is taken
+```
+
+- **Waiting** (op 1). A node keeps two connections waiting. The hub sends a 0 byte on each every 25 s, which the node
+  returns within 10 s, else the connection is closed on both sides; that also keeps a router's mapping alive. When
+  somebody asks for the id, the hub sends a 1 on the newest one, the node returns it, and only then the asker hears
+  yes and the two are joined. So a connection that died unseen costs seconds, not the attempt. The node starts another
+  one at once. The asker waits up to 10 s for a connection that is just being replaced.
+- **Numbers** (op 2). An invite's number must be unique on the hub, so the hub gives it: a random free one from 1000
+  to 65535. Local numbers stay below 100, so the two never clash on a node. It lasts as long as that connection. A node
+  that lost it asks for the same number again, every few seconds until the invite ends. When another id got it first,
+  the invite works on the local network only and the daemon's log says so.
+- **Bounds.** 10 s to say what a client wants, 900 connections in all, 256 per source address (an IPv6 one by its /64;
+  a whole venue may share one address), 120 new requests (ops 3 and 4) per source and minute, four waiting connections
+  per id (the oldest goes), 64 joined pairs per id. A pair is closed after two minutes without a byte one way (links ping every
+  15 s). All pairs together carry at most `--mbit` (100) Mbit/s, both ways added. `--allow ID`, repeated, lets only
+  these ids wait or hold a number. Without it anybody may, two strangers can use the hub to move their own bytes, and
+  the hub says so at its start; then one id gets at most a quarter of `--mbit`. Asking is free to all: it leads nowhere
+  without an id that waits.
+
+**On the node.** `[hub] at = "HOST:PORT"` makes the daemon wait there, always. `invite --hub HOST[:PORT]` sets it
+(`ApiRequest::Hub`), after it reached the hub once, so the config never names one that failed. That is the person's
+choice, like `--listen`: no MCP tool and no `config set` changes it. A connection that somebody joined goes to the same code as
+one from a listener, with three differences:
+
+- Its source address is the hub's, so the limits per source address do not apply. At most 16 connections from the hub
+  may be unauthenticated at once.
+- An address the joiner announces is never dialed.
+- `status` shows the hub, whether the node waits there, and the last error.
+
+**Codes.** With a hub, an invite's code is `NUMBER-WORD-WORD-WORD@HOST:PORT` (the port only when it is not 7811), such
+as `48213-crystal-orbit-maple@hub.example.org`. A hub is reachable by strangers, so the code has a third word (24
+bits), and since a guess is then worth so little, 20 failed attempts close the invite instead of three. A stranger must
+find the number first: 1 in 64,536 for each of the 120 requests a minute. One who has it can still end the invite,
+with 20 wrong codes or 64 exchanges cut short. Such a code also works on the local network. When the hub does not answer four times, `invite` says so and gives a code for the local
+network, if the node has a listener.
+
+`join CODE@HOST` tries the hub, then the local network (5 s), in turn, with the retries of every join. `--at` skips
+both. A `Hello` without a sealed answer lets whoever posed as the inviter test one guess, so a joiner gives up after
+the second one, or the twentieth when the code has three words.
+
+**Links.** `Card.hub` carries a node's hub address (absent from older versions). The other side saves it as
+`dial = { hub = "HOST:PORT/ID" }`, but only when the host is one it knows already: the hub in the code or its own
+`[hub] at`. So neither side can make the other connect to a machine of its choice. A joiner that named `--at` keeps
+that address. `peer add --hub HOST:PORT/ID` writes the same dial by hand; `status` on the other machine shows its hub
+address. The machines still find each other
+on the local network first (Discovery). A `dial` through a hub is only a hint, as one over TCP is: a wrong key there
+never stops the dialer.
 
 ## Extending
 
@@ -1949,6 +2028,9 @@ folders = []                    # folders (~/x or absolute) that take part in wo
 tcp = ["0.0.0.0:7810"]          # default: none
 handshakes_per_minute = 30      # new connections from one address
 max_pending = 32                # unauthenticated connections at once
+
+[hub]
+at = "hub.example.org:7811"     # default: none; wait there for peers and joiners on other networks
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
@@ -2511,9 +2593,11 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,no
                    allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--hub HOST[:PORT]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
+shared-compute hub [--listen ADDR]... [--allow ID]... [--mbit N]   a meeting point for nodes on different networks (see
+                                                   Hub); no config, runs until Ctrl-C
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL

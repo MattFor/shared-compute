@@ -12,7 +12,8 @@ use sc_config::{Config, DialSpec, GroupConfig, Paths, PeerConfig, is_name};
 use sc_mesh::invite::{self, Card, Msg, NoInvite, WrongCode};
 use sc_proto::PublicKey;
 use sc_proto::api::{GroupMember, GroupStatus};
-use sc_transport::Backoff;
+use sc_transport::hub::{self, HubAddr};
+use sc_transport::{Backoff, source};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -31,16 +32,21 @@ const FIRST_BYTES: Duration = Duration::from_secs(3);
 const JOIN_HELLO: Duration = Duration::from_secs(10);
 /// A whole join exchange.
 const JOIN_TIME: Duration = Duration::from_secs(30);
-/// Failed attempts (a wrong code, a refused name or key) that close an invite: each one tests something.
-const MAX_FAILURES: u32 = 3;
+/// Failed attempts (a wrong code, a refused name or key) that close an invite: each one tests something. With a third
+/// word in the code a guess is worth 256 times less, and strangers can try: they must not end the invite so easily.
+fn max_failures(words: usize) -> u32 {
+	if words >= invite::HUB_WORDS { 20 } else { 3 }
+}
 /// Exchanges cut short that close an invite: they test no code, so a bad network may cost many, but not for ever.
 const MAX_CUTS: u32 = 64;
 /// How long an invite that ended still answers the machines it admitted: one that missed `Done` joins again.
 const AGAIN: Duration = Duration::from_secs(120);
 /// How often `join` sends its `Hello` without a sealed answer before it gives up, however the connection ended: each
 /// one lets a machine that poses as the inviter test a guess at the code. An inviter up to 1.0.6 also hangs up on a
-/// wrong code without a word, and three of those close its invite.
-const UNANSWERED: u32 = 2;
+/// wrong code without a word, and three of those close its invite; its codes have two words.
+fn max_unanswered(words: usize) -> u32 {
+	if words >= invite::HUB_WORDS { 20 } else { 2 }
+}
 /// How long `join` starts new attempts while the network fails, and its first and longest pause between two.
 const PATIENCE: Duration = Duration::from_secs(60);
 const PAUSE: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
@@ -48,6 +54,8 @@ const PAUSE: (Duration, Duration) = (Duration::from_millis(500), Duration::from_
 const TTL_RANGE: (u64, u64) = (10, 24 * 3600);
 /// How long `join` looks for the inviter on the local network.
 const FIND_WAIT: Duration = Duration::from_secs(20);
+/// The same when the code names a hub that did not lead to it.
+const FIND_WAIT_HUB: Duration = Duration::from_secs(5);
 /// Most machines one invite admits.
 pub(crate) const MAX_USES: u32 = 32;
 /// How often a joiner waiting for its turn looks again.
@@ -85,6 +93,8 @@ pub(crate) struct OpenInvite {
 	/// Machines that may still join.
 	left: u32,
 	failures: u32,
+	/// How many of those close it.
+	max_failures: u32,
 	/// Exchanges cut short.
 	cuts: u32,
 	/// When it ended. For [`AGAIN`] after that it admits nobody new, but a machine it admitted may join again.
@@ -135,17 +145,6 @@ impl Drop for Slot {
 				held.remove(&self.source);
 			}
 		}
-	}
-}
-
-/// What a connection from `ip` counts against: its address; for IPv6 its /64, which one host can fill.
-fn source(ip: IpAddr) -> IpAddr {
-	match ip.to_canonical() {
-		IpAddr::V6(v6) => {
-			let s = v6.segments();
-			IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
-		}
-		v4 => v4,
 	}
 }
 
@@ -318,12 +317,13 @@ async fn relisten(node: &Arc<Node>, own: &[IpAddr], loud: bool) {
 /// machine is on, and dial the peers again at once when it moved to another one.
 pub(crate) async fn follow_network(node: Arc<Node>) {
 	let (mut last, mut lan) = (own_addrs(), crate::mdns::Lan::default());
-	let mut loud = true;
+	let (mut loud, mut place) = (true, None);
 	loop {
 		let own = own_addrs();
 		let moved = own != last;
 		relisten(&node, &own, loud || moved).await;
 		lan.follow(&node);
+		crate::hub::follow(&node, &mut place, moved);
 		if moved {
 			debug!("this machine's addresses changed: dialing the peers without a link");
 			node.mesh.network_changed();
@@ -351,26 +351,31 @@ pub(crate) async fn serve(node: Arc<Node>, l: TcpListener, gate: Arc<Gate>) {
 			continue;
 		};
 		let _ = s.set_nodelay(true);
-		let node = node.clone();
-		tokio::spawn(async move {
-			match tokio::time::timeout(FIRST_BYTES, first_bytes(&s)).await {
-				Ok(Some(head)) if head == invite::MAGIC => {
-					if let Err(e) = tokio::time::timeout(JOIN_TIME, joiner_in(&node, s, from))
-						.await
-						.unwrap_or_else(|_| Err(anyhow!("timed out")))
-					{
-						info!(from = %from, "join refused: {e:#}");
-					}
-					drop(slot);
-				}
-				Ok(Some(_)) => {
-					let (r, w) = s.into_split();
-					let conn = sc_transport::from_halves(Box::new(r), Box::new(w), &format!("tcp {from}"));
-					node.mesh.accept_pending(conn, slot);
-				}
-				_ => debug!(from = %from, "closed a connection that sent nothing"),
+		tokio::spawn(incoming(node.clone(), s, Some(from), slot));
+	}
+}
+
+/// Take a link or a join on `s`, holding `slot` while it is unauthenticated. `from`: the other machine's address;
+/// `None` when a hub joined the two, as the address is the hub's then.
+pub(crate) async fn incoming(node: Arc<Node>, s: TcpStream, from: Option<SocketAddr>, slot: impl Send + 'static) {
+	let who = from.map_or_else(|| "the hub".to_string(), |a| a.to_string());
+	match tokio::time::timeout(FIRST_BYTES, first_bytes(&s)).await {
+		Ok(Some(head)) if head == invite::MAGIC => {
+			if let Err(e) = tokio::time::timeout(JOIN_TIME, joiner_in(&node, s, from))
+				.await
+				.unwrap_or_else(|_| Err(anyhow!("timed out")))
+			{
+				info!(from = %who, "join refused: {e:#}");
 			}
-		});
+			drop(slot);
+		}
+		Ok(Some(_)) => {
+			let (r, w) = s.into_split();
+			let label = from.map_or_else(|| "hub".to_string(), |a| format!("tcp {a}"));
+			let conn = sc_transport::from_halves(Box::new(r), Box::new(w), &label);
+			node.mesh.accept_pending(conn, slot);
+		}
+		_ => debug!(from = %who, "closed a connection that sent nothing"),
 	}
 }
 
@@ -394,7 +399,7 @@ enum Cost {
 	Free,
 	/// One of [`MAX_CUTS`]: it ended early, and nobody learnt whether a code, a name or a key is right.
 	Cut,
-	/// One of [`MAX_FAILURES`].
+	/// One of [`max_failures`].
 	Guess,
 }
 
@@ -459,7 +464,7 @@ async fn turn(invites: &Mutex<HashMap<u16, OpenInvite>>, slot: u16) -> Result<St
 }
 
 /// One join on the inviter's side. Several joiners of one invite take turns.
-async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()> {
+async fn joiner_in(node: &Node, mut s: TcpStream, from: Option<SocketAddr>) -> Result<()> {
 	let (slot, theirs) = tokio::time::timeout(JOIN_HELLO, invite::opening(&mut s))
 		.await
 		.map_err(|_| anyhow!("no join message within {} s", JOIN_HELLO.as_secs()))??;
@@ -490,7 +495,7 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		Ok(Ok((mut ch, Err(e)))) if e.is::<WrongCode>() => {
 			busy.cost = Cost::Guess;
 			ch.deny().await?;
-			bail!("wrong code from {from}")
+			bail!("a wrong code")
 		}
 		Ok(Ok((_, Err(e)))) | Ok(Err(e)) => return Err(e),
 		Err(_) => bail!("no word within {} s", JOIN_HELLO.as_secs()),
@@ -521,9 +526,10 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 		}
 		Ok(_) => {}
 	}
-	let mine = node
+	let mut mine = node
 		.mesh
 		.join_card(&ch, node.listening().first().map(ToString::to_string));
+	mine.hub = crate::hub::addr(node);
 	ch.send(&Msg::Welcome {
 		card: mine,
 		group: group.clone(),
@@ -555,10 +561,14 @@ async fn joiner_in(node: &Node, mut s: TcpStream, from: SocketAddr) -> Result<()
 						.then(|| format!("{} is in config.toml already, not loaded yet", card.name))
 						.or_else(|| clash(c, &known, &card.name, &key, &group))
 				};
-				let tcp = card.tcp.as_deref().and_then(|t| dial_addr(t, from.ip()));
+				let own_hub = crate::hub::at(&node.cfg()).and_then(Result::ok);
+				let dial = hub_dial(&card, own_hub.as_slice()).or_else(|| {
+					let tcp = card.tcp.as_deref()?;
+					dial_addr(tcp, from?.ip()).map(DialSpec::Tcp)
+				});
 				let saving =
 					|e: anyhow::Error| ("the inviter could not save the peer", format!("saving the peer: {e:#}"));
-				match member(&node.paths, &group, &card.name, key.clone(), tcp)
+				match member(&node.paths, &group, &card.name, key.clone(), dial)
 					.and_then(|peer| Config::add_peer_unless(&node.paths, &peer, refuse))
 				{
 					Ok(Some(why)) => Err((REFUSED, why)),
@@ -617,8 +627,8 @@ fn fail(node: &Node, slot: u16, cost: Cost) {
 	let why = match (lock(&node.invites).get_mut(&slot), cost) {
 		(Some(i), Cost::Guess) => {
 			i.failures += 1;
-			(i.failures >= MAX_FAILURES)
-				.then(|| format!("{MAX_FAILURES} failed attempts (wrong codes, refused names or keys)"))
+			(i.failures >= i.max_failures)
+				.then(|| format!("{} failed attempts (wrong codes, refused names or keys)", i.failures))
 		}
 		(Some(i), Cost::Cut) => {
 			i.cuts += 1;
@@ -693,7 +703,7 @@ fn check_joiner(node: &Node, card: &Card, group: &str) -> Result<(PublicKey, boo
 }
 
 /// A peer entry for `name` in `group`, with the group's rights.
-fn member(paths: &Paths, group: &str, name: &str, key: PublicKey, tcp: Option<String>) -> Result<PeerConfig> {
+fn member(paths: &Paths, group: &str, name: &str, key: PublicKey, dial: Option<DialSpec>) -> Result<PeerConfig> {
 	let g = Config::load(paths)?
 		.group(group)
 		.cloned()
@@ -702,9 +712,16 @@ fn member(paths: &Paths, group: &str, name: &str, key: PublicKey, tcp: Option<St
 		group: Some(group.into()),
 		allow: g.allow,
 		send: g.send,
-		dial: tcp.map(DialSpec::Tcp),
+		dial,
 		..PeerConfig::new(name, key)
 	})
+}
+
+/// The dial through the hub that `card` announces, but only at one of `hubs`: a card must not make this node connect to
+/// a machine of its sender's choice.
+fn hub_dial(card: &Card, hubs: &[String]) -> Option<DialSpec> {
+	let to: HubAddr = card.hub.as_deref()?.parse().ok()?;
+	hubs.contains(&to.at).then(|| DialSpec::Hub(to.to_string()))
 }
 
 /// Where to dial a listener the joiner announced as `tcp`, its join having come from `ip`: always `ip`, with the
@@ -734,18 +751,32 @@ fn close(node: &Node, slot: u16, why: Option<String>) {
 	}
 }
 
-/// Open an invite into `group` (made with the defaults when missing) for `uses` machines. Returns its slot, code
-/// and events. It goes on the local network only when `advertise` and `[discovery] invite_mdns` both say so.
-pub(crate) fn open(node: &Node, group: &str, uses: u32, advertise: bool) -> Result<(u16, String, Events)> {
+/// Whether invite `slot` still answers anyone.
+pub(crate) fn answers(node: &Node, slot: u16) -> bool {
+	lock(&node.invites).get(&slot).is_some_and(OpenInvite::answers)
+}
+
+/// Open an invite into `group` (made with the defaults when missing) for `uses` machines, under `number` when a hub
+/// gave one. Returns its slot, code and events. It goes on the local network only when `advertise` and `[discovery]
+/// invite_mdns` both say so.
+pub(crate) fn open(
+	node: &Node,
+	group: &str,
+	uses: u32,
+	advertise: bool,
+	number: Option<u16>,
+) -> Result<(u16, String, Events)> {
 	if !(1..=MAX_USES).contains(&uses) {
 		bail!("an invite admits 1 to {MAX_USES} machines, not {uses}")
 	}
-	let Some(port) = node.listening().first().map(SocketAddr::port) else {
+	let port = node.listening().first().map(SocketAddr::port);
+	if port.is_none() && number.is_none() {
 		bail!(
 			"this node has no TCP listener for joiners to reach: `shared-compute invite --listen` opens one (on port \
-			 7810 of this machine's private addresses unless it names another address)"
+			 7810 of this machine's private addresses unless it names another address). For machines on other \
+			 networks: `invite --hub HOST`"
 		)
-	};
+	}
 	if !is_name(group) {
 		bail!("group name {group:?} must be lowercase kebab-case")
 	}
@@ -758,8 +789,12 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32, advertise: bool) -> Resu
 	}
 	let mut all = lock(&node.invites);
 	all.retain(|_, i| i.answers());
-	let mut slot = 0;
+	// A hub's numbers and the local ones never overlap.
+	let mut slot = number.filter(|n| !all.contains_key(n)).unwrap_or(0);
 	for _ in 0..64 {
+		if number.is_some() {
+			break;
+		}
 		let mut b = [0u8; 2];
 		getrandom::getrandom(&mut b).map_err(|e| anyhow!("no randomness: {e}"))?;
 		let s = 1 + u16::from_be_bytes(b) % 99;
@@ -771,11 +806,15 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32, advertise: bool) -> Resu
 	if slot == 0 {
 		bail!("too many open invites")
 	}
-	let code = invite::new_code(slot)?;
-	let mdns = (advertise && node.cfg().discovery.invite_mdns)
-		.then(|| node.mdns())
-		.flatten()
-		.and_then(|d| crate::mdns::advertise_invite(d, &node.me, slot, port));
+	let words = if number.is_some() {
+		invite::HUB_WORDS
+	} else {
+		invite::LOCAL_WORDS
+	};
+	let code = invite::new_code(slot, words)?;
+	let mdns = port
+		.filter(|_| advertise && node.cfg().discovery.invite_mdns)
+		.and_then(|port| crate::mdns::advertise_invite(node.mdns()?, &node.me, slot, port));
 	let (tx, rx) = mpsc::channel(uses as usize + 8);
 	all.insert(
 		slot,
@@ -784,6 +823,7 @@ pub(crate) fn open(node: &Node, group: &str, uses: u32, advertise: bool) -> Resu
 			group: group.into(),
 			left: uses,
 			failures: 0,
+			max_failures: max_failures(words),
 			cuts: 0,
 			over: None,
 			busy: false,
@@ -865,7 +905,7 @@ pub(crate) async fn listen(node: &Arc<Node>, addr: &str) -> Result<()> {
 }
 
 /// Run `task` until it ends or the daemon stops.
-fn until_shutdown(
+pub(crate) fn until_shutdown(
 	node: &Node,
 	task: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> tokio::task::AbortHandle {
@@ -979,7 +1019,7 @@ pub struct Joined {
 }
 
 /// Join an invite. A machine with no config yet is set up first (named `name`, else after its host name). The
-/// inviter is found at `at` (`host:port`) or on the local network, the code is checked by SPAKE2, and each side adds
+/// inviter is found at `at` (`host:port`), or through the hub in the code and on the local network, in turn. The code is checked by SPAKE2, and each side adds
 /// the other as a peer in a group of its own choosing, with that group's rights. Here that is `group` (an existing
 /// group only when named here), else a new group named after the inviter; a new group gets the defaults. The
 /// inviter's name for its group is only shown. A repeated join (each already a peer of the other's group) changes
@@ -993,7 +1033,7 @@ pub async fn join(
 	group: Option<&str>,
 	say: &dyn Fn(&str),
 ) -> Result<Joined> {
-	let (slot, code) = invite::parse_code(code)?;
+	let code = invite::parse_code(code)?;
 	if let Some(g) = group.filter(|g| !is_name(g)) {
 		bail!("group name {g:?} must be lowercase kebab-case")
 	}
@@ -1034,28 +1074,60 @@ pub async fn join(
 		},
 		Err(_) => Vec::new(),
 	};
+	let own_hub = crate::hub::at(&cfg).and_then(Result::ok);
 	let mine = Mine {
 		cfg: &cfg,
 		known: &known,
 		group,
+		id: &id,
+		tcp,
+		hub: own_hub.as_ref().map(|at| {
+			let (at, id) = (at.clone(), id.hub_key(at).id());
+			HubAddr { at, id }.to_string()
+		}),
+		// `--at` names the way to go.
+		hubs: if at.is_some() {
+			Vec::new()
+		} else {
+			own_hub.iter().chain(&code.hub).cloned().collect()
+		},
 	};
 	let (mut addrs, mut unanswered) = (Vec::new(), 0);
 	persist(PATIENCE, Backoff::new(PAUSE.0, PAUSE.1), say, async || {
-		match at {
-			Some(a) => addrs = vec![a.to_string()],
-			None => match crate::mdns::find_invite(slot, FIND_WAIT).await {
-				Ok(found) => addrs = found.iter().map(ToString::to_string).collect(),
-				Err(e) if addrs.is_empty() => return Err(e),
-				Err(_) => {}
-			},
-		}
-		let (s, seen) = reach(&addrs).await?;
-		let exchange = joiner_out(paths, &mine, s, &code, (&id, tcp.clone()), seen, &mut unanswered);
+		let through = match (at, &code.hub) {
+			(None, Some(h)) => Some(hub::ask(h, hub::To::Number(code.slot)).await),
+			_ => None,
+		};
+		let (s, seen) = match (through, at) {
+			(Some(Ok(s)), _) => (s, None),
+			(through, at) => {
+				let wait = if through.is_some() { FIND_WAIT_HUB } else { FIND_WAIT };
+				let direct = async {
+					match at {
+						Some(a) => addrs = vec![a.to_string()],
+						None => match crate::mdns::find_invite(code.slot, wait).await {
+							Ok(found) => addrs = found.iter().map(ToString::to_string).collect(),
+							Err(e) if addrs.is_empty() => return Err(e),
+							Err(_) => {}
+						},
+					}
+					reach(&addrs).await
+				};
+				match (direct.await, through) {
+					(Ok((s, seen)), _) => (s, Some(seen)),
+					(Err(_), Some(Err(e))) => {
+						return Err(anyhow!("{e}, and the invite is not on the local network").context(Lost));
+					}
+					(Err(e), _) => return Err(e),
+				}
+			}
+		};
+		let exchange = joiner_out(paths, &mine, s, &code.secret, seen, &mut unanswered);
 		let done = tokio::time::timeout(JOIN_TIME, exchange)
 			.await
 			.unwrap_or_else(|_| Err(anyhow!("the join timed out").context(Lost)));
 		match done {
-			Err(e) if e.is::<Lost>() && unanswered >= UNANSWERED => {
+			Err(e) if e.is::<Lost>() && unanswered >= max_unanswered(code.words) => {
 				bail!(
 					"the code is wrong, or the connection broke at the wrong moment: check the code and join again ({e:#})"
 				)
@@ -1071,6 +1143,13 @@ struct Mine<'a> {
 	cfg: &'a Config,
 	known: &'a [(String, Vec<u8>)],
 	group: Option<&'a str>,
+	id: &'a sc_proto::Identity,
+	/// Its listener, for its card.
+	tcp: Option<String>,
+	/// Where it waits at its own hub, for its card.
+	hub: Option<String>,
+	/// The hubs through which it may dial the inviter.
+	hubs: Vec<String>,
 }
 
 /// The network failed a join, not its code or its names: another attempt may work.
@@ -1145,15 +1224,16 @@ async fn joiner_out(
 	mine: &Mine<'_>,
 	s: TcpStream,
 	code: &str,
-	(id, tcp): (&sc_proto::Identity, Option<String>),
-	seen: SocketAddr,
+	seen: Option<SocketAddr>,
 	unanswered: &mut u32,
 ) -> Result<Joined> {
 	let cfg = mine.cfg;
 	let mut ch = invite::join(s, code).await.map_err(lost)?;
 	// Counted before it leaves: the caller's time limit may end this at any point.
 	*unanswered += 1;
-	ch.send(&Msg::Hello(Card::signed(id, tcp, &ch))).await.map_err(lost)?;
+	let mut card = Card::signed(mine.id, mine.tcp.clone(), &ch);
+	card.hub = mine.hub.clone();
+	ch.send(&Msg::Hello(card)).await.map_err(lost)?;
 	let answer = match ch.recv().await {
 		Err(e) if e.is::<WrongCode>() => bail!("the code is wrong"),
 		answer => answer.map_err(lost)?,
@@ -1205,7 +1285,9 @@ async fn joiner_out(
 			..Default::default()
 		};
 		Config::ensure_group(paths, &new)?;
-		let peer = member(paths, &group, &theirs.name, key, Some(seen.to_string()))?;
+		// Through the hub it is reachable from every network; at home the two find each other on the local one first.
+		let dial = hub_dial(&theirs, &mine.hubs).or_else(|| seen.map(|a| DialSpec::Tcp(a.to_string())));
+		let peer = member(paths, &group, &theirs.name, key, dial)?;
 		Config::upsert_peer(paths, &peer)?;
 	}
 	Ok(Joined {
@@ -1231,6 +1313,7 @@ mod tests {
 			group: "team".into(),
 			left: 1,
 			failures: 0,
+			max_failures: 3,
 			cuts: 0,
 			over: None,
 			busy: true,
@@ -1258,6 +1341,24 @@ mod tests {
 			assert_eq!(w.await.unwrap().unwrap(), "7-a-b");
 		}
 		assert_eq!(lock(invites)[&7].waiting, 0);
+	}
+
+	/// A card leads to its sender only through a hub this node uses itself.
+	#[test]
+	fn a_card_names_no_hub_of_its_own() {
+		let to = format!("hub.example.org:7811/{}", "07".repeat(32));
+		let card = |hub: &str| Card {
+			name: "b".into(),
+			key: vec![],
+			tcp: None,
+			hub: Some(hub.into()),
+			sig: vec![],
+		};
+		let mine = ["hub.example.org:7811".to_string()];
+		assert_eq!(hub_dial(&card(&to), &mine), Some(DialSpec::Hub(to.clone())));
+		assert_eq!(hub_dial(&card(&to), &[]), None);
+		assert_eq!(hub_dial(&card(&to.replace("hub.", "other.")), &mine), None);
+		assert_eq!(hub_dial(&card("hub.example.org:7811"), &mine), None, "no id");
 	}
 
 	/// Only a lost connection is worth another attempt, and only while the patience lasts.

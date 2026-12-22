@@ -49,28 +49,56 @@ pub const WORDS: [&str; 256] = [
 	"spiral",
 ];
 
-/// A new code for rendezvous slot `slot`, such as `7-crystal-orbit`.
-pub fn new_code(slot: u16) -> Result<String> {
-	let mut b = [0u8; 2];
+/// Words in a code for the local network.
+pub const LOCAL_WORDS: usize = 2;
+/// Words in a code that strangers can try through a hub.
+pub const HUB_WORDS: usize = 3;
+
+/// A new code of `words` words for rendezvous slot `slot`, such as `7-crystal-orbit`.
+pub fn new_code(slot: u16, words: usize) -> Result<String> {
+	let mut b = vec![0u8; words];
 	getrandom::getrandom(&mut b).map_err(|e| anyhow!("no randomness: {e}"))?;
-	Ok(format!(
-		"{slot}-{}-{}",
-		WORDS[usize::from(b[0])],
-		WORDS[usize::from(b[1])]
-	))
+	let words = b.iter().map(|b| WORDS[usize::from(*b)]);
+	Ok([slot.to_string().as_str()]
+		.into_iter()
+		.chain(words)
+		.collect::<Vec<_>>()
+		.join("-"))
 }
 
-/// A code's slot and its canonical form (lowercase, words joined by `-`; spaces work too).
-pub fn parse_code(s: &str) -> Result<(u16, String)> {
-	let lower = s.trim().to_lowercase();
+/// An invite code as a person types it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Code {
+	/// Its number.
+	pub slot: u16,
+	/// What both sides hash: the number and the words, lowercase and joined by `-`.
+	pub secret: String,
+	/// How many words it has.
+	pub words: usize,
+	/// The hub (`HOST:PORT`) that leads to the inviter, after an `@`.
+	pub hub: Option<String>,
+}
+
+/// Read a code: `7-crystal-orbit`, or `48213-crystal-orbit-maple@hub.example.org`. Spaces work in place of `-`.
+pub fn parse_code(s: &str) -> Result<Code> {
+	let (code, hub) = match s.split_once('@') {
+		Some((code, hub)) => (code, Some(sc_transport::hub::address(hub)?)),
+		None => (s, None),
+	};
+	let lower = code.trim().to_lowercase();
 	let mut parts = lower.split(['-', ' ']).filter(|p| !p.is_empty());
 	let slot = parts.next().and_then(|p| p.parse::<u16>().ok());
 	let words: Vec<&str> = parts.collect();
 	match slot {
-		Some(slot) if words.len() == 2 && words.iter().all(|w| WORDS.contains(w)) => {
-			Ok((slot, format!("{slot}-{}-{}", words[0], words[1])))
+		Some(slot) if [LOCAL_WORDS, HUB_WORDS].contains(&words.len()) && words.iter().all(|w| WORDS.contains(w)) => {
+			Ok(Code {
+				slot,
+				secret: format!("{slot}-{}", words.join("-")),
+				words: words.len(),
+				hub,
+			})
 		}
-		_ => bail!("{s:?} is not an invite code like 7-crystal-orbit"),
+		_ => bail!("{s:?} is not an invite code like 7-crystal-orbit or 48213-crystal-orbit-maple@hub.example.org"),
 	}
 }
 
@@ -84,6 +112,9 @@ pub struct Card {
 	pub key: Vec<u8>,
 	/// Its TCP listener (`host:port`; an unspecified host means "the address you reached me from"), if it has one.
 	pub tcp: Option<String>,
+	/// Where it waits at a hub (`HOST:PORT/ID`), if it does. Older versions send none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub hub: Option<String>,
 	/// `key`'s signature over this exchange's transcript, the sender's side, `name` and `key` ([`Card::signed`]):
 	/// proof that the sender holds the key. Cards from older versions have none, and are refused.
 	#[serde(default, with = "serde_bytes")]
@@ -110,6 +141,7 @@ impl Card {
 			name: id.name.clone(),
 			key,
 			tcp,
+			hub: None,
 			sig,
 		}
 	}
@@ -261,7 +293,7 @@ fn spake(code: &str) -> (Spake2<Ed25519Group>, Vec<u8>) {
 
 /// The joiner's side: send the magic, the slot and our SPAKE2 message, read the inviter's.
 pub async fn join<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, code: &str) -> Result<Channel<S>> {
-	let (slot, code) = parse_code(code)?;
+	let Code { slot, secret: code, .. } = parse_code(code)?;
 	let (state, mine) = spake(&code);
 	s.write_all(&MAGIC).await?;
 	write_msg(&mut s, &[&slot.to_be_bytes()[..], &mine].concat()).await?;
@@ -327,15 +359,30 @@ mod tests {
 		let set: std::collections::BTreeSet<&str> = WORDS.iter().copied().collect();
 		assert_eq!(set.len(), 256, "the words are distinct");
 		assert!(WORDS.iter().all(|w| w.chars().all(|c| c.is_ascii_lowercase())));
-		let c = new_code(7).unwrap();
-		assert_eq!(parse_code(&c).unwrap(), (7, c.clone()));
-		assert_eq!(parse_code(" 7 Crystal orbit ").unwrap(), (7, "7-crystal-orbit".into()));
+		for words in [LOCAL_WORDS, HUB_WORDS] {
+			let secret = new_code(7, words).unwrap();
+			let c = parse_code(&secret).unwrap();
+			let want = Code {
+				slot: 7,
+				secret,
+				words,
+				hub: None,
+			};
+			assert_eq!(c, want);
+		}
+		assert_eq!(parse_code(" 7 Crystal orbit ").unwrap().secret, "7-crystal-orbit");
+		let c = parse_code("48213-Crystal-orbit-maple@Hub.example.org").unwrap();
+		assert_eq!((c.slot, c.secret.as_str()), (48213, "48213-crystal-orbit-maple"));
+		assert_eq!(c.hub.as_deref(), Some("hub.example.org:7811"));
 		for bad in [
 			"",
 			"7",
 			"7-crystal",
 			"x-crystal-orbit",
-			"7-crystal-orbit-oak",
+			"7-crystal-orbit-oak-fig",
+			"7-crystal-orbit@",
+			"7-crystal-orbit@hub/x",
+			"@hub.example.org",
 			"7-crystal-nope",
 			"70000-oak-fig",
 		] {
@@ -355,6 +402,7 @@ mod tests {
 			name: "beta".into(),
 			key: vec![9; 2649],
 			tcp: None,
+			hub: None,
 			sig: Vec::new(),
 		});
 		let mut j = join(b, joiner_code).await.unwrap();
@@ -440,9 +488,14 @@ mod tests {
 		let inviter = tokio::spawn(async move { accept(a, |_| Some("7-crystal-orbit".to_string())).await.unwrap() });
 		let _j2 = join(b, "7-crystal-orbit").await.unwrap();
 		assert_eq!(card.proven_key(&inviter.await.unwrap()), None, "replayed");
+		let hub = sc_transport::hub::HubAddr {
+			at: sc_transport::hub::address(&format!("{}:65535", "h".repeat(200))).unwrap(),
+			id: [7; 32],
+		};
 		let welcome = Msg::Welcome {
 			card: Card {
 				name: "x".repeat(64),
+				hub: Some(hub.to_string()),
 				..card
 			},
 			group: "g".repeat(64),

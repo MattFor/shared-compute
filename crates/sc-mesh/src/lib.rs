@@ -35,6 +35,8 @@ pub const QUEUE_BYTES: usize = 16 << 20;
 const QUEUE_HARD_BYTES: usize = 4 * QUEUE_BYTES;
 const PING_EVERY: Duration = Duration::from_secs(15);
 const SILENCE_MS: u64 = 45_000;
+/// How long a link that may be dead (this machine changed networks, or its peer opened another one) has to answer.
+const PROBE: Duration = Duration::from_secs(10);
 const HANDSHAKE: Duration = Duration::from_secs(20);
 /// The same for a connection from a listener open to the network: nobody known holds it yet.
 const PENDING_HANDSHAKE: Duration = Duration::from_secs(10);
@@ -89,6 +91,8 @@ const MAX_INTROS_GROUP: usize = 128;
 const MAX_INTROS_OWNER: usize = 256;
 /// A LAN address that failed is skipped this long (the configured dial is used meanwhile).
 const LAN_RETRY: Duration = Duration::from_secs(300);
+/// How soon after a failure a peer's next LAN address may be tried: anybody can send records with many of them.
+const LAN_PAUSE: Duration = Duration::from_secs(15);
 /// Most mDNS records of nodes that are not config peers kept for matching against introduced group members.
 pub const MAX_LAN_RECORDS: usize = 1024;
 /// Most introduced group members dialed at a LAN address at once: their names and keys come from group peers.
@@ -173,8 +177,8 @@ struct Lan {
 	members: BTreeMap<String, LanRecord>,
 	/// The members whose record matched their key at the last sync, with their address.
 	matched: BTreeMap<String, String>,
-	/// When a peer's LAN address last failed.
-	failed: BTreeMap<String, Instant>,
+	/// The LAN address of a peer that failed last, and when.
+	failed: BTreeMap<String, (String, Instant)>,
 }
 
 /// An mDNS record of a node that is not a config peer: its listener's `host:port` and the key fingerprint it
@@ -261,6 +265,8 @@ struct Link {
 	dialer: String,
 	since_ms: u64,
 	queue: Arc<Queue>,
+	/// Says that it may be dead ([`keepalive`]).
+	probe: Arc<Notify>,
 	stats: Arc<link::Stats>,
 	/// The peer advertised [`FEATURE_BEAT`] in its handshake.
 	beat: bool,
@@ -1389,18 +1395,34 @@ async fn write_loop(
 	let _ = w.shutdown().await;
 }
 
-/// Ping at once (for a first round-trip time), then every `PING_EVERY`; drop a link silent for `SILENCE_MS`.
-async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>) {
+/// Ping at once (for a first round-trip time), then every `PING_EVERY`; drop a link silent for `SILENCE_MS`, or for
+/// `PROBE` after `probe` said that it may be dead.
+async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>, probe: Arc<Notify>) {
+	let mut probed = false;
 	loop {
+		let pinged = now_ms();
 		// Pings carry their send time; the `Pong` echo gives the round trip.
 		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Control, Tally::Other)
 			.is_err()
 		{
 			return;
 		}
-		tokio::time::sleep(PING_EVERY).await;
+		let was_probed = std::mem::take(&mut probed);
+		if was_probed {
+			tokio::time::sleep(PROBE).await;
+		} else {
+			tokio::select! {
+				() = tokio::time::sleep(PING_EVERY) => {}
+				() = probe.notified() => {
+					probed = true;
+					continue;
+				}
+			}
+		}
+		let heard = last_rx.load(Ordering::Relaxed);
+		let silent = now_ms().saturating_sub(heard) > SILENCE_MS || (was_probed && heard < pinged);
 		// A reader blocked on a full queue elsewhere is not hearing its peer; that is not the peer's silence.
-		if !busy.load(Ordering::Relaxed) && now_ms().saturating_sub(last_rx.load(Ordering::Relaxed)) > SILENCE_MS {
+		if !busy.load(Ordering::Relaxed) && silent {
 			q.close("silent");
 			return;
 		}
@@ -1863,6 +1885,11 @@ impl Mesh {
 		self.st().scope_of(node).map(String::from)
 	}
 
+	/// This node's key at the hub `at` (DESIGN.md, Hub).
+	pub fn hub_key(&self, at: &str) -> sc_proto::sign::HubKey {
+		self.inner.identity.hub_key(at)
+	}
+
 	/// This node's card for the join exchange on `ch`, signed for it ([`invite::Card::signed`]).
 	pub fn join_card<S>(&self, ch: &invite::Channel<S>, tcp: Option<String>) -> invite::Card {
 		invite::Card::signed(&self.inner.identity, tcp, ch)
@@ -1933,12 +1960,13 @@ impl Mesh {
 		}
 	}
 
-	/// This machine moved to another network: dial every peer without a link now, at its LAN address too.
+	/// This machine moved to another network: see which links still work, and dial every peer without one now, at its
+	/// LAN address too.
 	pub fn network_changed(&self) {
 		self.lan().failed.clear();
-		for d in self.st().dials.values() {
-			d.wake.notify_one();
-		}
+		let st = self.st();
+		st.links.values().for_each(|l| l.probe.notify_one());
+		st.dials.values().for_each(|d| d.wake.notify_one());
 	}
 
 	/// Apply a re-read config (peers, policy) without dropping links that are still allowed.
@@ -1987,7 +2015,7 @@ impl Mesh {
 				.map(|(n, _)| n.clone())
 				.collect();
 			// By time only: a record withdrawn and sent again is still skipped.
-			lan.failed.retain(|_, t| t.elapsed() < LAN_RETRY);
+			lan.failed.retain(|_, (_, t)| t.elapsed() < LAN_RETRY);
 			lan.addrs = addrs;
 			changed
 		};
@@ -2008,14 +2036,15 @@ impl Mesh {
 				.filter(|(n, r)| lan.members.get(*n) != Some(*r))
 				.map(|(n, _)| n.clone())
 				.collect();
-			lan.failed.retain(|_, t| t.elapsed() < LAN_RETRY);
+			lan.failed.retain(|_, (_, t)| t.elapsed() < LAN_RETRY);
 			lan.members = records;
 			changed
 		};
 		self.lan_changed(changed);
 	}
 
-	/// Sync the dialers after a LAN change and wake those of the `changed` names.
+	/// Sync the dialers after a LAN change and wake those of the `changed` names. A link to one of them may be dead: it
+	/// has another address now.
 	fn lan_changed(&self, changed: Vec<String>) {
 		let mut st = self.st();
 		self.sync_dialers(&mut st);
@@ -2023,6 +2052,7 @@ impl Mesh {
 			if let Some(d) = st.dials.get(&n) {
 				d.wake.notify_one();
 			}
+			(st.links.values().filter(|l| l.peer == n)).for_each(|l| l.probe.notify_one());
 		}
 	}
 
@@ -2030,14 +2060,16 @@ impl Mesh {
 		self.inner.lan.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// `peer`'s LAN address, unless it failed within [`LAN_RETRY`].
-	fn lan_addr(&self, peer: &str) -> Option<String> {
+	/// `peer`'s LAN address (`IP:PORT`), unless it failed within [`LAN_RETRY`], or another one within [`LAN_PAUSE`].
+	pub fn lan_addr(&self, peer: &str) -> Option<String> {
 		let lan = self.lan();
-		let failed = lan.failed.get(peer).is_some_and(|t| t.elapsed() < LAN_RETRY);
+		let failed = |a: &String| {
+			(lan.failed.get(peer)).is_some_and(|(f, t)| t.elapsed() < if f == a { LAN_RETRY } else { LAN_PAUSE })
+		};
 		lan.addrs
 			.get(peer)
 			.or_else(|| lan.matched.get(peer))
-			.filter(|_| !failed)
+			.filter(|a| !failed(a))
 			.cloned()
 	}
 
@@ -2145,14 +2177,15 @@ impl Mesh {
 							End::Unknown(m) => Some(End::Failed(format!("{addr} (found on the local network): {m}"))),
 							// What the LAN says is a hint: a wrong key or a failure there never stops the dial.
 							End::Rejected(m) | End::Failed(m) => {
-								self.lan().failed.insert(name.clone(), Instant::now());
+								let at = (addr.clone(), Instant::now());
+								self.lan().failed.insert(name.clone(), at);
 								Some(End::Failed(format!("{addr} (found on the local network): {m}")))
 							}
 						}
 					}
 					Err(e) => {
 						debug!(peer = %name, "local network dial failed: {e}");
-						self.lan().failed.insert(name.clone(), Instant::now());
+						self.lan().failed.insert(name.clone(), (addr, Instant::now()));
 						spec.is_none().then(|| End::Failed(e.to_string()))
 					}
 				};
@@ -2171,7 +2204,9 @@ impl Mesh {
 						}
 						match (end, &spec) {
 							// Another machine may have that address today, and the peer have it back tomorrow.
-							(End::Rejected(m), DialSpec::Tcp(at)) => End::Failed(format!("{at}: {m}")),
+							(End::Rejected(m), DialSpec::Tcp(at) | DialSpec::Hub(at)) => {
+								End::Failed(format!("{at}: {m}"))
+							}
 							(end, _) => end,
 						}
 					}
@@ -2492,6 +2527,7 @@ impl Mesh {
 
 		let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
 		let queue = Queue::new();
+		let probe = Arc::new(Notify::new());
 		let stats = Arc::new(link::Stats::default());
 		let noise = Arc::new(noise);
 		let dialer = if dialed { self.me().to_string() } else { peer.clone() };
@@ -2503,11 +2539,15 @@ impl Mesh {
 				.links
 				.iter()
 				.find(|(_, l)| l.peer == peer)
-				.map(|(i, l)| (*i, l.dialer.clone()));
+				.map(|(i, l)| (*i, l.dialer.clone(), l.probe.clone()));
 			// Both ends apply the same rule, so they keep the same link.
-			let lose = old.as_ref().is_some_and(|(_, d)| *d == winner && dialer != winner);
-			if !lose {
-				if let Some((i, _)) = old
+			let lose = (old.as_ref()).filter(|(_, d, _)| *d == winner && dialer != winner);
+			if let Some((_, _, probe)) = lose {
+				// The peer may have lost that link without a word reaching this side.
+				probe.notify_one();
+				None
+			} else {
+				if let Some((i, ..)) = old
 					&& let Some(l) = st.links.remove(&i)
 				{
 					st.wanted.retain(|(link, _), _| *link != i);
@@ -2522,6 +2562,7 @@ impl Mesh {
 						dialer,
 						since_ms,
 						queue: queue.clone(),
+						probe: probe.clone(),
 						stats: stats.clone(),
 						beat,
 					},
@@ -2568,8 +2609,6 @@ impl Mesh {
 					}
 				}
 				Some(st.recompute(self.me()))
-			} else {
-				None
 			}
 		};
 		let Some(events) = admitted else {
@@ -2591,7 +2630,7 @@ impl Mesh {
 		self.emit(events).await;
 		let last_rx = Arc::new(AtomicU64::new(now_ms()));
 		let busy = Arc::new(AtomicBool::new(false));
-		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone()));
+		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone(), probe));
 		let mut closed = queue.closed.subscribe();
 		let mut shutdown = self.inner.shutdown.subscribe();
 		// NodeInfo bytes this link's peer got on request in the current minute.

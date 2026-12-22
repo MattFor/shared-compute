@@ -18,6 +18,8 @@ pub const LEGACY_PREFIX: &str = "ed25519:";
 pub const MIGRATION_CONTEXT: &[u8] = b"shared-compute migrate to v2";
 const MLDSA_SEED_INFO: &[u8] = b"shared-compute identity v2 ML-DSA-87";
 const ED448_SEED_INFO: &[u8] = b"shared-compute identity v2 Ed448";
+/// Before the hub's address and the identity seed: the seed of a [`HubKey`].
+const HUB_SEED_INFO: &[u8] = b"shared-compute hub id v1";
 
 /// A node's public identity key: the composite key (`mldsa87-ed448:BASE64`, 2649 bytes), or a protocol 2 ed25519
 /// key (`ed25519:BASE64`, 32 bytes) from a config written before v2. A protocol 2 key verifies nothing but its
@@ -71,6 +73,26 @@ impl PublicKey {
 		vk.verify_strict(&migration_message(&self.0, &new.0), &sig)
 			.map_err(|_| anyhow!("bad statement"))
 	}
+}
+
+/// A node's key at one hub: its public half is the node's id there, and proves nothing about the node elsewhere.
+pub struct HubKey(SigningKey);
+
+impl HubKey {
+	/// The id.
+	pub fn id(&self) -> [u8; 32] {
+		self.0.verifying_key().to_bytes()
+	}
+
+	/// Sign what the hub asked for.
+	pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+		self.0.sign(msg).to_bytes()
+	}
+}
+
+/// Whether `sig` is hub id `id`'s signature over `msg`.
+pub fn hub_verify(id: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+	VerifyingKey::from_bytes(id).is_ok_and(|k| k.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
 }
 
 fn migration_message(old: &[u8], new: &[u8]) -> Vec<u8> {
@@ -187,6 +209,15 @@ impl Identity {
 			.sign(&migration_message(&old, &self.public.0))
 			.to_bytes()
 			.to_vec()
+	}
+
+	/// This node's key at the hub `at` (`HOST:PORT`; DESIGN.md, Hub). Every hub sees another one.
+	pub fn hub_key(&self, at: &str) -> HubKey {
+		HubKey(SigningKey::from_bytes(&pq::shake256(&[
+			HUB_SEED_INFO,
+			at.as_bytes(),
+			&self.seed,
+		])))
 	}
 
 	/// Sign raw bytes (composite, empty context).

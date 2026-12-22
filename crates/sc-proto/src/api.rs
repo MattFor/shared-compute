@@ -242,6 +242,12 @@ pub enum ApiRequest {
 	},
 	/// Every group with its rights, limits and members (config peers and the nodes they introduced).
 	Groups,
+	/// Wait at the hub `at` from now on and keep it in `[hub] at`, once it let this node wait there. Answers `Ok`;
+	/// `Status` shows it.
+	Hub {
+		/// `HOST[:PORT]`.
+		at: String,
+	},
 	/// Bind a TCP listener on `addr` now and keep it in `[listen] tcp`. Answers `Ok`; `Status` shows it.
 	Listen {
 		/// `host:port`.
@@ -425,10 +431,13 @@ pub enum ApiResponse {
 	},
 	/// `Invite`: the code to give the joiner.
 	Invited {
-		/// `7-crystal-orbit`.
+		/// `7-crystal-orbit`, or `48213-crystal-orbit-maple@hub.example.org` when the hub leads here too.
 		code: String,
 		/// This node's TCP listeners (`join --at` takes one, with a real address for an unspecified host).
 		listen: Vec<String>,
+		/// Why the code does not lead through the hub in `[hub] at`.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		hub_error: Option<String>,
 	},
 	/// `Invite`: who joined (now a peer in the group).
 	Joined {
@@ -567,6 +576,9 @@ pub struct StatusInfo {
 	pub path_env: String,
 	/// Addresses the TCP listeners are bound to (with the port the system chose for port 0).
 	pub listen: Vec<String>,
+	/// The hub this node waits at.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub hub: Option<HubStatus>,
 	/// Open invites.
 	pub invites: u32,
 	/// The pressure hint, when it applies now (DESIGN.md, Agents, Pressure hint).
@@ -587,6 +599,19 @@ pub struct StatusInfo {
 	/// Parts of the config that the daemon read again and applies only after a restart.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub restart_for: Vec<String>,
+}
+
+/// Whether peers on other networks can reach this node through its hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubStatus {
+	/// `HOST:PORT/ID`: what a peer dials.
+	pub addr: String,
+	/// It waits there now.
+	pub waiting: bool,
+	/// Why the last attempt failed.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error: Option<String>,
 }
 
 fn one() -> u32 {

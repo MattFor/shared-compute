@@ -4,6 +4,10 @@
 
 ### Added
 
+- Machines on different networks join with one code: `invite --hub HOST` prints one like
+  `48213-crystal-orbit-maple@hub.example.org`. Somebody runs `shared-compute hub` on a machine with an address on the
+  internet; nobody else opens a port. The hub cannot read what it carries. Older versions cannot use such a code, and
+  1.0.6 does not start with a config that names a hub in a `dial`.
 - Agents set up machines by themselves: `where` names a machine that lacks only a tool, a job installs it there, and the
   machine offers it as soon as the job ends. `find_environment` (MCP) lists it as `missing`, and the skill says how.
 - Machines say what an agent needs to set them up: `caps` lists each package manager with its install command
@@ -25,7 +29,10 @@
 - Machines of a team find each other again after an address changed or a laptop moved to another network. While a
   machine has a team and listens, it tells the local network its name and a fingerprint of its key (mDNS).
   `[discovery] group_mdns = false` turns that off.
-- `invite --listen` works on every network the machine joins later. It listens only on private addresses, as before.
+- A laptop that changes networks has its links back in seconds, not after a minute.
+- `invite --listen` works on every network the machine joins later, so port 7810 is open there too. It listens only on
+  private addresses, as before. `invite --listen ADDR` opens one address only. 1.0.6 does not start with the entry it
+  writes (`private:7810` in `[listen] tcp`).
 - `[listen] tcp` and `[discovery]` follow `daemon --reload`: a listener opens and closes without a restart.
 - `join CODE --name NAME` also renames a machine that no other machine knows yet, such as one just refused for its name.
 - `status` and `doctor` show the start of a machine's key, not all 3,500 characters. `status --json` and `join-line`

@@ -86,6 +86,14 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		]),
 		row(["invites", &format!("{} open", s.invites)]),
 	];
+	if let Some(h) = &s.hub {
+		let state = match &h.error {
+			_ if h.waiting => "waiting there".to_string(),
+			Some(e) => format!("not there: {e}"),
+			None => "connecting".into(),
+		};
+		rows.push(row(["hub", &format!("{} ({state})", h.addr)]));
+	}
 	if !widened.is_empty() {
 		rows.push(row(["widened groups", &widened]));
 	}

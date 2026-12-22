@@ -1678,6 +1678,7 @@ version = "1.0.6"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
+ "hex",
  "rustix",
  "sha2 0.10.9",
  "shared-compute-config",

@@ -95,6 +95,8 @@ pub(crate) struct Node {
 	pub listen_edit: tokio::sync::Mutex<()>,
 	/// The config was read again: `[listen]`, `[discovery]` and the groups may have changed.
 	pub listen_changed: Notify,
+	/// This node's place at the hub in `[hub] at` (`hub::follow` keeps it).
+	pub hub: Mutex<crate::hub::State>,
 	/// The limits every TCP listener shares.
 	pub gate: Arc<crate::team::Gate>,
 	/// Open invites by slot.
@@ -283,6 +285,17 @@ impl Node {
 			for p in &self.cfg().peers {
 				if let Some(addr) = peer_addr(p) {
 					hints.insert(p.name.clone(), sc_caps::classify_path(&addr, None).await);
+				} else if matches!(p.dial, Some(DialSpec::Hub(_))) {
+					// On the local network the two link directly.
+					let lan = (self.mesh.lan_addr(&p.name)).and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+					let path = match lan {
+						Some(a) => sc_caps::classify_path(&a.ip().to_string(), None).await,
+						None => PathInfo {
+							kind: "relayed".into(),
+							..Default::default()
+						},
+					};
+					hints.insert(p.name.clone(), path);
 				}
 			}
 			*lock(&self.hints) = hints;
@@ -380,6 +393,7 @@ impl Node {
 			down,
 			running_jobs: self.executor.running().len() as u32,
 			outbox: self.store.outbox_len() as u32,
+			hub: crate::hub::status(self),
 			invites: lock(&self.invites).values().filter(|i| i.is_open()).count() as u32,
 			paths,
 			path_env: self.path_env(),

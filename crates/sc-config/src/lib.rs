@@ -208,6 +208,8 @@ pub struct Config {
 	pub handoff: HandoffConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
+	/// The hub where peers on other networks reach this node.
+	pub hub: HubConfig,
 	/// Finding peers on the local network.
 	pub discovery: DiscoveryConfig,
 	/// Groups of peers that see only each other (teams, hackathons).
@@ -627,6 +629,14 @@ impl Default for ListenConfig {
 			max_pending: 32,
 		}
 	}
+}
+
+/// `[hub]`: a meeting point on the internet, for peers on other networks (DESIGN.md, Hub).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubConfig {
+	/// `HOST:PORT` of the hub this node waits at; empty: none.
+	pub at: String,
 }
 
 /// `[notes]` (DESIGN.md, Notes). The caps above [`NOTES_CAP_MAX`] count as it, so a digest fits in one frame.
@@ -1083,6 +1093,8 @@ pub enum DialSpec {
 	Tcp(String),
 	/// A unix socket speaking frames directly.
 	Unix(String),
+	/// `HOST:PORT/ID`: through a hub where the peer waits under that id (DESIGN.md, Hub).
+	Hub(String),
 }
 
 /// `[[capability]]`.
@@ -1330,6 +1342,11 @@ impl Config {
 	/// Name this node `name`, keeping the rest of the file. Only for a node no other one knows yet.
 	pub fn rename(paths: &Paths, name: &str) -> Result<()> {
 		edit::rename(&paths.config_file(), name)
+	}
+
+	/// Set `[hub] at`, keeping the rest of the file.
+	pub fn set_hub(paths: &Paths, at: &str) -> Result<()> {
+		edit::set_key(&paths.config_file(), "hub.at", Some(at.into())).map(|_| ())
 	}
 
 	/// Add `addr` to `[listen] tcp` unless it is there, keeping the rest of the file. Returns whether it was added.

@@ -773,7 +773,7 @@ async fn flaky(to: String, cuts: Vec<usize>) -> String {
 
 /// The same slot with other words.
 fn wrong(code: &str) -> String {
-	let (slot, _) = sc_mesh::invite::parse_code(code).unwrap();
+	let slot = sc_mesh::invite::parse_code(code).unwrap().slot;
 	let other = format!("{slot}-acorn-amber");
 	if other == code {
 		format!("{slot}-acorn-apple")
@@ -1137,6 +1137,7 @@ async fn a_repeated_join_proves_the_key() {
 		name: "b".into(),
 		key: b.key.as_bytes().to_vec(),
 		tcp: None,
+		hub: None,
 		sig: vec![7; 4741],
 	};
 	ch.send(&sc_mesh::invite::Msg::Hello(posing)).await.unwrap();
@@ -1352,6 +1353,13 @@ async fn eight_machines_join_at_once() {
 	let ta = a.start().await;
 	let at = listening(&a).await;
 	let (code, _waiting) = invite_for(&a, "team", 8).await;
+	eight_join(&a, code, Some(at)).await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// Eight machines join `a` with `code` at the same moment, and all of them get in.
+async fn eight_join(a: &Home, code: String, at: Option<String>) {
 	let mut joins = tokio::task::JoinSet::new();
 	for name in ["b", "c", "d", "e", "f", "g", "h", "i"] {
 		let (code, at) = (code.clone(), at.clone());
@@ -1359,7 +1367,7 @@ async fn eight_machines_join_at_once() {
 			let h = Home::new(name);
 			h.config(vec![]).save(&h.paths).unwrap();
 			tokio::runtime::Handle::current()
-				.block_on(join(&h.paths, &code, Some(&at), None, None))
+				.block_on(join(&h.paths, &code, at.as_deref(), None, None))
 				.map(|_| ())
 		});
 	}
@@ -1367,8 +1375,196 @@ async fn eight_machines_join_at_once() {
 		r.unwrap().unwrap();
 	}
 	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 8);
+}
+
+/// A hub in a runtime of its own, so that dropping it kills every connection as the end of its process would.
+struct Hub(Option<tokio::runtime::Runtime>);
+
+impl Hub {
+	async fn start(at: &str) -> (Self, String) {
+		let l = std::net::TcpListener::bind(at).unwrap();
+		l.set_nonblocking(true).unwrap();
+		let at = l.local_addr().unwrap().to_string();
+		let rt = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		rt.spawn(async move {
+			let l = tokio::net::TcpListener::from_std(l).unwrap();
+			sc_transport::hub::serve(vec![l], vec![], 1000).await;
+		});
+		(Self(Some(rt)), at)
+	}
+}
+
+impl Drop for Hub {
+	fn drop(&mut self) {
+		if let Some(rt) = self.0.take() {
+			rt.shutdown_background();
+		}
+	}
+}
+
+/// The hub in `h`'s status.
+async fn hub_of(h: &Home) -> Option<sc_proto::api::HubStatus> {
+	match h.ask(ApiRequest::Status).await {
+		ApiResponse::Status(s) => s.hub,
+		other => panic!("{other:?}"),
+	}
+}
+
+async fn links(h: &Home) -> usize {
+	match h.ask(ApiRequest::Status).await {
+		ApiResponse::Status(s) => s.links.len(),
+		other => panic!("{other:?}"),
+	}
+}
+
+/// Two machines that nobody can connect to, as behind two routers: neither listens. The code alone joins them, their
+/// link goes through the hub, and it comes back after the hub was away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_code_with_a_hub_joins_machines_that_do_not_listen() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	for h in [&a, &b] {
+		h.config(vec![]).save(&h.paths).unwrap();
+	}
+	let ta = a.start().await;
+	// A hub that does not answer is not kept.
+	let dead = ApiRequest::Hub {
+		at: "127.0.0.1:1".into(),
+	};
+	assert!(matches!(a.ask(dead).await, ApiResponse::Error { message } if message.contains("no answer from the hub")));
+	assert_eq!(hub_of(&a).await, None);
+	let (hub, at) = Hub::start("127.0.0.1:0").await;
+	assert!(matches!(
+		a.ask(ApiRequest::Hub { at: at.clone() }).await,
+		ApiResponse::Ok
+	));
+	until("a to wait at the hub", async || {
+		hub_of(&a).await.is_some_and(|h| h.waiting)
+	})
+	.await;
+	let (code, mut waiting) = invite(&a, "team").await;
+	assert!(code.ends_with(&format!("@{at}")), "{code}");
+	let e = join(&b.paths, &format!("{}@{at}", wrong_three(&code)), None, None, None).await;
+	assert_eq!(e.unwrap_err().to_string(), "the code is wrong");
+	let j = join(&b.paths, &code, None, None, None).await.unwrap();
+	assert_eq!(j.peer, "a");
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "b"));
+	let dial = |h: &Home, peer: &str| Config::load(&h.paths).unwrap().peer(peer).unwrap().dial.clone();
+	let to_a = DialSpec::Hub(hub_of(&a).await.unwrap().addr);
+	assert_eq!(dial(&b, "a"), Some(to_a), "b dials a through the hub");
+	assert_eq!(dial(&a, "b"), None, "b waits nowhere, so a does not dial");
+	let tb = b.start().await;
+	sees(&a, "b", |_| true).await;
+	sees(&b, "a", |_| true).await;
+	drop(hub);
+	until("both links to break", async || links(&a).await + links(&b).await == 0).await;
+	assert!(hub_of(&a).await.is_some_and(|h| h.error.is_some() || !h.waiting));
+	let (_hub, _) = Hub::start(&at).await;
+	until("the link to come back", async || {
+		links(&a).await == 1 && links(&b).await == 1
+	})
+	.await;
+	for (h, t) in [(&a, ta), (&b, tb)] {
+		h.ask(ApiRequest::Shutdown).await;
+		t.await.unwrap().unwrap();
+	}
+}
+
+/// `code`'s number with three other words.
+fn wrong_three(code: &str) -> String {
+	let c = sc_mesh::invite::parse_code(code).unwrap();
+	let other = format!("{}-acorn-amber-anchor", c.slot);
+	assert_ne!(other, c.secret);
+	other
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_machines_join_through_a_hub_at_once() {
+	let a = Home::new("a");
+	let (_hub, at) = Hub::start("127.0.0.1:0").await;
+	let mut ca = a.config(vec![]);
+	ca.hub.at = at;
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let (code, _waiting) = invite_for(&a, "team", 8).await;
+	eight_join(&a, code, None).await;
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
+}
+
+/// The way to the hub breaks again and again, for the inviter and the joiner alike, at any point of what they say:
+/// the first connections end after a few bytes, each a little later than the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_through_a_hub_survives_a_bad_line() {
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	let (_hub, to) = Hub::start("127.0.0.1:0").await;
+	let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let at = l.local_addr().unwrap().to_string();
+	tokio::spawn(async move {
+		let mut lives = [10, 33, 34, 40, 34, 60, 34, 90, 200, 34, 4000, 34, 8000].into_iter();
+		while let Ok((mut near, _)) = l.accept().await {
+			let (mut far, life) = (tokio::net::TcpStream::connect(&to).await.unwrap(), lives.next());
+			tokio::spawn(async move {
+				let Some(life) = life else {
+					let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+					return;
+				};
+				let ((mut nr, mut nw), (fr, mut fw)) = (near.split(), far.split());
+				let mut down = fr.take(life);
+				tokio::select! {
+					_ = tokio::io::copy(&mut down, &mut nw) => {}
+					_ = tokio::io::copy(&mut nr, &mut fw) => {}
+				}
+			});
+		}
+	});
+	for h in [&a, &b] {
+		let mut c = h.config(vec![]);
+		if h.name == "a" {
+			c.hub.at = at.clone();
+		}
+		c.save(&h.paths).unwrap();
+	}
+	let ta = a.start().await;
+	until("a to wait at the hub", async || {
+		hub_of(&a).await.is_some_and(|h| h.waiting)
+	})
+	.await;
+	// The number too may need several attempts: whoever invites asks again.
+	let mut got = None;
+	until("an invite with a number at the hub", async || {
+		let (code, c) = invite_or_not(&a).await;
+		if code.contains('@') {
+			got = Some((code, c));
+		}
+		got.is_some()
+	})
+	.await;
+	let (code, _waiting) = got.unwrap();
+	let j = join(&b.paths, &code, None, None, None).await.unwrap();
+	assert_eq!(j.peer, "a");
+	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 1);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// An invite's code, or nothing when the daemon could not open one.
+async fn invite_or_not(h: &Home) -> (String, Client) {
+	let mut c = Client::connect(&h.paths, false, Duration::ZERO).await.unwrap();
+	let req = ApiRequest::Invite {
+		group: "team".into(),
+		ttl_s: 120,
+		uses: 1,
+		no_mdns: true,
+	};
+	c.start(&req).await.unwrap();
+	match c.next().await.unwrap() {
+		Some(ApiResponse::Invited { code, .. }) => (code, c),
+		_ => (String::new(), c),
+	}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -40,6 +40,7 @@ use tracing::{debug, info, warn};
 mod api;
 mod handoff;
 mod hint;
+mod hub;
 mod mdns;
 mod node;
 mod notes;
@@ -368,6 +369,7 @@ async fn serve(
 		listen: Default::default(),
 		listen_edit: Default::default(),
 		listen_changed: Notify::new(),
+		hub: Default::default(),
 		gate,
 		invites: Default::default(),
 		mdns: Default::default(),

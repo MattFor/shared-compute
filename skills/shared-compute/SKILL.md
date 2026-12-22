@@ -218,8 +218,8 @@ a member too. Through MCP, give `group` to `send_message`, `list_sessions`, `fin
 filter only narrows: a member still runs your job only when this node may send it jobs, and its own limits apply.
 
 Everything else about teams changes who is trusted or opens a port: run it only when the user asks for that exact
-step, and hand an invite code only to the user. That covers `invite` (with or without `--listen`), `join CODE`, and
-`group create`, `group set`, `group kick` and `group leave`.
+step, and hand an invite code only to the user. That covers `invite` (with `--listen`, `--hub` or neither), `hub`,
+`join CODE`, and `group create`, `group set`, `group kick` and `group leave`.
 
 ## When a node is offline
 

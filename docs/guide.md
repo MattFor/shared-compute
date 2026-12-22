@@ -94,8 +94,8 @@ shared-compute join 7-crystal-orbit          # bob: the same code, its second us
 shared-compute group show team               # desktop: alice and bob, online and linked
 ```
 
-- `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
-  works from another network too). It reports each machine that joins and the uses left. It closes after its last
+- `invite` prints the code, then one `join` line per address of the machine, such as `join CODE --at 192.168.1.20:7810`
+  for a network without mDNS. It reports each machine that joins and the uses left. It closes after its last
   use, its time (`--ttl`, 10 minutes), three wrong codes, or Ctrl-C.
 - `join` tries again for a minute when the network fails, and says why. A wrong code ends it at once. If it still
   fails, run the same line again: joining twice does no harm.
@@ -130,6 +130,32 @@ For `alice` and `bob` to run jobs on each other as well, each adds
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
 it introduced, and keeps that key out of the group (`deny`); `group leave team` removes the group with all its peers.
 Every `[[group]]` key: [config.md](config.md).
+
+### Machines on different networks
+
+A code normally works on one network. When friends sit at home, on a phone hotspot or behind a router they do not
+control, two things help:
+
+- **A VPN you share already** (such as Tailscale or WireGuard): `invite --listen ADDR` with the VPN's address, then
+  `join CODE --at ADDR:7810`.
+- **A hub**: one machine with an address on the internet, such as a small server. Nobody else opens a port.
+
+```sh
+shared-compute hub                                                   # server: runs until Ctrl-C, needs no config
+shared-compute invite --hub hub.example.org --uses 2                 # desktop: prints 48213-crystal-orbit-maple@hub.example.org
+shared-compute join 48213-crystal-orbit-maple@hub.example.org        # alice, on any network
+```
+
+- The server needs TCP port 7811 open to the internet (`--listen ADDR` for another one; then name it: `--hub HOST:PORT`).
+  To keep it running, start it as a service.
+- `desktop` stays at the hub from then on, so links return after a reboot, a new address or a change of network. `status`
+  shows the hub. To leave it, remove `[hub]` from `config.toml` and run `shared-compute daemon --reload`.
+- Machines on the same network still link directly. The hub carries only what has no shorter way.
+- The hub cannot read or change anything, but it sees who talks to whom, when and how much. Use one that you or a friend
+  runs. `--allow ID` lets only the named machines wait there: a machine that is refused prints its ID.
+- A hub carries 100 Mbit/s in all, and without `--allow` at most a quarter of it for one machine. `--mbit N` changes that.
+- For your own machines, without a group: `peer add NAME KEY --hub ADDRESS`, with the hub address that `status` shows on
+  the other machine.
 
 ### Sharing compute in a team
 

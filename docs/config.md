@@ -334,6 +334,16 @@ listener whose address is gone and opens it again when the address is back. The 
 | `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                                                                                                                                                                       |
 | `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4).                                                                                                                                           |
 
+## `[hub]`
+
+A hub is one address on the internet where machines on different networks meet. Somebody runs `shared-compute hub`
+there. [guide.md](guide.md#machines-on-different-networks) shows how, [security.md](security.md#through-a-hub) what a
+hub can see. The daemon follows a change at a reload.
+
+| key  | type   | default | meaning                                                                                                                                                                            |
+|------|--------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `at` | string | `""`    | `HOST` or `HOST:PORT` (7811 when left out) of the hub where this node waits for peers and joiners. Empty: none. `shared-compute invite --hub HOST` sets it; `config set` does not. |
+
 ## `[discovery]`
 
 | key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                  |
@@ -409,12 +419,13 @@ One table per known node.
 
 `dial` takes exactly one of:
 
-| form                    | meaning                                                                                                                                  |
-|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `{ ssh = "COMMAND" }`   | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`.                                 |
-| `{ exec = "COMMAND" }`  | Any local command whose stdin and stdout are the link (wrappers, tests).                                                                 |
-| `{ tcp = "HOST:PORT" }` | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
-| `{ unix = "PATH" }`     | Frames straight over a unix socket.                                                                                                      |
+| form                       | meaning                                                                                                                                  |
+|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `{ ssh = "COMMAND" }`      | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`.                                 |
+| `{ exec = "COMMAND" }`     | Any local command whose stdin and stdout are the link (wrappers, tests).                                                                 |
+| `{ tcp = "HOST:PORT" }`    | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
+| `{ unix = "PATH" }`        | Frames straight over a unix socket.                                                                                                      |
+| `{ hub = "HOST:PORT/ID" }` | Through a [hub](#hub) where the peer waits; `shared-compute status` on the peer shows this address. A join through a hub writes it.      |
 
 `ssh` and `exec` are split with shell rules and run directly, not through a shell. Templates may use `{self}` (this
 node's name), `{peer}` (the peer's name) and `{config}` (this node's config folder).

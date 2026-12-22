@@ -90,6 +90,7 @@ fn peer_table(p: &PeerConfig, group: Option<&GroupConfig>) -> Table {
 			crate::DialSpec::Exec(s) => ("exec", s),
 			crate::DialSpec::Tcp(s) => ("tcp", s),
 			crate::DialSpec::Unix(s) => ("unix", s),
+			crate::DialSpec::Hub(s) => ("hub", s),
 		};
 		let mut it = toml_edit::InlineTable::new();
 		it.insert(k, v.as_str().into());

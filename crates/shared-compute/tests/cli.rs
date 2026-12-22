@@ -2225,6 +2225,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			ApiResponse::Invited {
 				code: "7-crystal-orbit".into(),
 				listen: vec!["192.168.1.20:7810".into(), "100.64.0.9:7810".into()],
+				hub_error: None,
 			},
 			ApiResponse::Joined {
 				name: "b".into(),
@@ -2300,6 +2301,7 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 			ApiResponse::Invited {
 				code: "3-amber-delta".into(),
 				listen: vec![],
+				hub_error: None,
 			},
 			ApiResponse::Error {
 				message: "the invite expired".into(),
@@ -2346,6 +2348,57 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 	let o = sc(f.path(), &["invite", "--group", "Bad Name", "--listen"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert!(f.seen().iter().all(|r| !matches!(r, ApiRequest::Listen { .. })));
+}
+
+/// `--hub` is asked for first. A hub that is away costs the way to other networks, said in words, not the invite.
+#[test]
+fn invite_says_which_networks_its_code_works_on() {
+	let hub = Arc::new(Mutex::new(true));
+	let up = hub.clone();
+	let f = fake("", move |req| match req {
+		ApiRequest::Hub { at } if at == "gone.example.org" => vec![ApiResponse::Error {
+			message: "no answer from the hub gone.example.org:7811: timed out".into(),
+		}],
+		ApiRequest::Invite { .. } if *up.lock().unwrap() => vec![
+			ApiResponse::Invited {
+				code: "48213-crystal-orbit-maple@hub.example.org".into(),
+				listen: vec![],
+				hub_error: None,
+			},
+			ApiResponse::End,
+		],
+		ApiRequest::Invite { .. } => vec![
+			ApiResponse::Invited {
+				code: "7-crystal-orbit".into(),
+				listen: vec!["192.168.1.20:7810".into()],
+				hub_error: Some("no answer from the hub hub.example.org:7811: timed out".into()),
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Ok],
+	});
+	let o = sc(f.path(), &["invite", "--hub", "hub.example.org"], "", &[]);
+	assert_eq!(text(&o.stdout).trim(), "48213-crystal-orbit-maple@hub.example.org");
+	let err = text(&o.stderr);
+	assert!(
+		err.contains("waits at the hub hub.example.org:7811 from now on"),
+		"{err}"
+	);
+	assert!(
+		err.contains("join 48213-crystal-orbit-maple@hub.example.org   (from any network)") && !err.contains("--at"),
+		"{err}"
+	);
+	assert!(matches!(&f.seen()[0], ApiRequest::Hub { at } if at == "hub.example.org"));
+	*hub.lock().unwrap() = false;
+	let err = text(&sc(f.path(), &["invite"], "", &[]).stderr);
+	assert!(
+		err.contains("timed out: this code works on the local network only") && !err.contains("any network"),
+		"{err}"
+	);
+	let before = f.seen().len();
+	let o = sc(f.path(), &["invite", "--hub", "gone.example.org"], "", &[]);
+	assert_eq!((o.status.code(), text(&o.stdout).as_str()), (Some(1), ""));
+	assert_eq!(f.seen().len(), before + 1, "no invite without the hub that was named");
 }
 
 #[test]
