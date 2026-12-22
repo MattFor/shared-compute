@@ -377,7 +377,7 @@ impl Node {
 			down,
 			running_jobs: self.executor.running().len() as u32,
 			outbox: self.store.outbox_len() as u32,
-			invites: lock(&self.invites).len() as u32,
+			invites: lock(&self.invites).values().filter(|i| i.is_open()).count() as u32,
 			paths,
 			path_env: self.path_env(),
 			listen: self.listening().iter().map(ToString::to_string).collect(),

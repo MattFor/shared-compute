@@ -496,8 +496,10 @@ The listener:
 - Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default) and closes after its
   last use (`--uses`, 1 by default, at most 32) or after three failed attempts in all (a wrong code, a refused name
-  or key, or an exchange that stops before the joiner confirms, so nobody can hold the invite by starting exchanges
-  and going quiet). It runs
+  or key). An exchange that stops early tests no code, because the inviter seals nothing until the joiner proved it.
+  64 of those close the invite too, so nobody can hold it for ever by starting exchanges and going quiet (10 s each).
+  For two minutes after its end an invite still answers the machines it admitted, which prove their key as always, and
+  refuses everyone else. It runs
   one exchange at a time: other joiners wait their turn within the 30 s a join may take, each holding one of the
   pending slots above, so parallel guesses never get more than three answers. At most 4 joiners wait for one invite;
   a fifth is hung up on at once and frees its slot. The cost of that bound: anyone who reaches the listener can close

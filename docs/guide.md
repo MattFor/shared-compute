@@ -96,14 +96,17 @@ shared-compute group show team               # desktop: alice and bob, online an
 
 - `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
   works from another network too). It reports each machine that joins and the uses left. It closes after its last
-  use, its time (`--ttl`, 10 minutes), three failed attempts, or Ctrl-C.
+  use, its time (`--ttl`, 10 minutes), three wrong codes, or Ctrl-C.
+- `join` tries again for a minute when the network fails, and says why. A wrong code ends it at once. If it still
+  fails, run the same line again: joining twice does no harm.
 - `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`: port 7810 on each private
   address of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`). `--listen ADDR` binds ADDR instead,
   for any other address, such as a VPN's `100.x` address. Without `--listen`, `invite` on a machine with no
   listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the daemon.
 - Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
   (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
-  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with `--name`.
+  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with
+  `join CODE --name NAME`, which renames a machine that has no peers yet.
   Joining again from the same machine changes nothing and takes no use.
 - `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
   `[discovery] mdns = true` they link directly on the same network.

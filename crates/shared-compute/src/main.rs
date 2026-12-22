@@ -675,7 +675,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			no_mdns,
 		} => return team::invite(&paths, group, ttl, uses, listen, no_mdns).await,
 		Cmd::Join { code, at, name, group } => {
-			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
+			let say = |m: &str| eprintln!("shared-compute: {m}");
+			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref(), &say).await?;
 			let cfg = Config::load(&paths)?;
 			let g = cfg.group(&j.group).context("the group vanished")?;
 			let list = |v: Vec<String>| if v.is_empty() { "nothing".into() } else { v.join(",") };

@@ -718,6 +718,59 @@ async fn ended(c: &mut Client) -> ApiResponse {
 	tokio::time::timeout(WAIT, c.next()).await.unwrap().unwrap().unwrap()
 }
 
+/// `sc_daemon::join`, saying nothing about its attempts.
+async fn join(
+	paths: &Paths,
+	code: &str,
+	at: Option<&str>,
+	name: Option<&str>,
+	group: Option<&str>,
+) -> anyhow::Result<sc_daemon::Joined> {
+	sc_daemon::join(paths, code, at, name, group, &|_| {}).await
+}
+
+/// A bad network in front of the listener at `to`: its first connections break, each after that many messages from
+/// the inviter (0: before the first), and later ones pass whole.
+async fn flaky(to: String, cuts: Vec<usize>) -> String {
+	let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let at = l.local_addr().unwrap().to_string();
+	tokio::spawn(async move {
+		let mut cuts = cuts.into_iter();
+		while let Ok((mut near, _)) = l.accept().await {
+			let (mut far, cut) = (tokio::net::TcpStream::connect(&to).await.unwrap(), cuts.next());
+			tokio::spawn(async move {
+				let Some(cut) = cut else {
+					let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+					return;
+				};
+				let ((mut nr, mut nw), (mut fr, mut fw)) = (near.split(), far.split());
+				let down = async {
+					for passed in 0.. {
+						let mut msg = vec![0; 4];
+						fr.read_exact(&mut msg).await?;
+						let n = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+						msg.resize(4 + n, 0);
+						fr.read_exact(&mut msg[4..]).await?;
+						if passed == cut {
+							break;
+						}
+						nw.write_all(&msg).await?;
+					}
+					std::io::Result::Ok(())
+				};
+				tokio::select! {
+					_ = down => {}
+					_ = async {
+						let _ = tokio::io::copy(&mut nr, &mut fw).await;
+						std::future::pending::<()>().await;
+					} => {}
+				}
+			});
+		}
+	});
+	at
+}
+
 /// The same slot with other words.
 fn wrong(code: &str) -> String {
 	let (slot, _) = sc_mesh::invite::parse_code(code).unwrap();
@@ -774,23 +827,36 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	let at = listening(&a).await;
 
 	let (code, mut waiting) = invite(&a, "team").await;
-	let err = sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let err = join(&b.paths, &wrong(&code), Some(&at), None, None).await.unwrap_err();
 	assert!(err.to_string().contains("code is wrong"), "{err:#}");
 	// A name already taken in a's mesh is refused, and nothing is saved on either side.
 	let imposter = Home::new("c");
 	imposter.config(vec![]).save(&imposter.paths).unwrap();
-	let err = sc_daemon::join(&imposter.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let err = join(&imposter.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert!(format!("{err:#}").contains("--name"), "{err:#}");
 	assert!(Config::load(&imposter.paths).unwrap().peers.is_empty());
+	// As the refusal says, it may take another name while nobody knows it, whatever comes of that attempt.
+	assert!(join(&imposter.paths, "1-acorn", None, Some("d"), None).await.is_err());
+	assert_eq!(
+		Config::load(&imposter.paths).unwrap().name,
+		"c",
+		"a code that is none changes nothing"
+	);
+	let gone = tokio::net::TcpListener::bind("127.0.0.1:0")
+		.await
+		.unwrap()
+		.local_addr()
+		.unwrap()
+		.to_string();
+	let _ = tokio::time::timeout(
+		Duration::from_secs(1),
+		join(&imposter.paths, &code, Some(&gone), Some("d"), None),
+	)
+	.await;
+	assert_eq!(Config::load(&imposter.paths).unwrap().name, "d");
 	// One of a's own machines joining by mistake keeps both entries as they were.
 	let (before_a, before_c) = (Config::load(&a.paths).unwrap(), Config::load(&c.paths).unwrap());
-	let err = sc_daemon::join(&c.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let err = join(&c.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
 	assert_eq!(Config::load(&c.paths).unwrap(), before_c);
@@ -799,18 +865,18 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Error { .. }));
 
 	let (code, mut waiting) = invite(&a, "team").await;
-	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	let joined = join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	assert_eq!(
 		(joined.peer.as_str(), joined.group.as_str(), joined.suggested.as_str()),
 		("a", "a", "team"),
 		"b names its own group, never merging a into its team"
 	);
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, .. } if name == "b"));
-	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let late = Home::new("late");
+	late.config(vec![]).save(&late.paths).unwrap();
+	let err = join(&late.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert!(
-		err.to_string().contains("no open invite"),
+		err.to_string().contains("the invite is closed"),
 		"an invite is single-use: {err:#}"
 	);
 	for (h, other, group) in [(&a, "b", "team"), (&b, "a", "a")] {
@@ -947,9 +1013,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 	assert_eq!(left, ["team"]);
 	// Into an existing group only when b names it.
 	let (code, _waiting) = invite(&a, "team").await;
-	let joined = sc_daemon::join(&b.paths, &code, Some(&at), None, Some("team"))
-		.await
-		.unwrap();
+	let joined = join(&b.paths, &code, Some(&at), None, Some("team")).await.unwrap();
 	assert_eq!(joined.group, "team");
 	assert_eq!(
 		Config::load(&b.paths).unwrap().peer("a").unwrap().group.as_deref(),
@@ -1088,7 +1152,7 @@ async fn a_repeated_join_proves_the_key() {
 		other => panic!("{other:?}"),
 	}
 	let (code, _waiting) = invite(&a, "team").await;
-	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	let kept = Config::load(&a.paths).unwrap();
 	assert!(kept.peers.len() == 1 && kept.peer("b").is_some_and(|p| p.key == b.key));
 	a.ask(ApiRequest::Shutdown).await;
@@ -1111,8 +1175,8 @@ async fn two_invites_never_save_one_name() {
 	}
 	let ((c1, _w1), (c2, _w2)) = (invite(&a, "red").await, invite(&a, "blue").await);
 	let (r1, r2) = tokio::join!(
-		sc_daemon::join(&one.paths, &c1, Some(&at), None, None),
-		sc_daemon::join(&two.paths, &c2, Some(&at), None, None)
+		join(&one.paths, &c1, Some(&at), None, None),
+		join(&two.paths, &c2, Some(&at), None, None)
 	);
 	assert!(r1.is_ok() != r2.is_ok(), "exactly one: {r1:?} {r2:?}");
 	let saved = Config::load(&a.paths).unwrap();
@@ -1139,9 +1203,7 @@ async fn a_join_never_overwrites_a_peer_the_daemon_has_not_loaded_yet() {
 	Config::upsert_peer(&a.paths, &PeerConfig::new("b", own.clone())).unwrap();
 	let b = Home::new("b");
 	b.config(vec![]).save(&b.paths).unwrap();
-	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let err = join(&b.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert!(format!("{err:#}").contains("cannot join here"), "{err:#}");
 	let p = Config::load(&a.paths).unwrap().peer("b").cloned().unwrap();
 	assert_eq!((p.key, p.group), (own, None), "the owner's entry stays");
@@ -1163,13 +1225,93 @@ async fn a_member_kicked_on_disk_is_not_written_back_by_a_join() {
 	let b = Home::new("b");
 	b.config(vec![]).save(&b.paths).unwrap();
 	// The inviter reloads before it answers, so b is loaded once this returns.
-	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	Config::kick(&a.paths, "team", "b").unwrap();
-	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await;
+	let again = join(&b.paths, &code, Some(&at), None, None).await;
 	assert!(
 		Config::load(&a.paths).unwrap().peer("b").is_none(),
 		"the kick stays on disk ({again:?})"
 	);
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// A join whose connection breaks at every stage goes on until it is done, and none of that costs the invite one of
+/// its three wrong codes. The last break loses `Done`: the inviter saved the joiner, and the next attempt completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_goes_on_when_the_network_breaks_it() {
+	let (a, b, c) = (Home::new("a"), Home::new("b"), Home::new("c"));
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	for h in [&b, &c] {
+		h.config(vec![]).save(&h.paths).unwrap();
+	}
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, mut waiting) = invite_for(&a, "team", 2).await;
+	let bad = flaky(at.clone(), vec![0, 0, 0, 1, 2]).await;
+	let j = join(&b.paths, &code, Some(&bad), None, None).await.unwrap();
+	assert_eq!(
+		(j.peer.as_str(), j.again),
+		("a", false),
+		"new to b, whatever a saved before"
+	);
+	assert!(
+		Config::load(&b.paths)
+			.unwrap()
+			.peer("a")
+			.is_some_and(|p| p.key == a.key)
+	);
+	assert!(
+		Config::load(&a.paths)
+			.unwrap()
+			.peer("b")
+			.is_some_and(|p| p.key == b.key)
+	);
+	for _ in 0..2 {
+		assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 1 } if name == "b"));
+	}
+	// Two wrong codes still leave it open, so the five breaks were not counted as such.
+	for _ in 0..2 {
+		let e = join(&c.paths, &wrong(&code), Some(&at), None, None).await.unwrap_err();
+		assert_eq!(e.to_string(), "the code is wrong");
+	}
+	// The last use, with its `Done` lost: the invite is over, but still answers the machine it admitted.
+	let bad = flaky(at.clone(), vec![2]).await;
+	join(&c.paths, &code, Some(&bad), None, None).await.unwrap();
+	assert!(Config::load(&c.paths).unwrap().peer("a").is_some());
+	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 2);
+	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "c"));
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// A whole team types the code at the same moment: more machines than may wait for a turn, and all of them get in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_machines_join_at_once() {
+	let a = Home::new("a");
+	let mut ca = a.config(vec![]);
+	ca.listen.tcp = vec!["127.0.0.1:0".into()];
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let at = listening(&a).await;
+	let (code, _waiting) = invite_for(&a, "team", 8).await;
+	let mut joins = tokio::task::JoinSet::new();
+	for name in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+		let (code, at) = (code.clone(), at.clone());
+		joins.spawn_blocking(move || {
+			let h = Home::new(name);
+			h.config(vec![]).save(&h.paths).unwrap();
+			tokio::runtime::Handle::current()
+				.block_on(join(&h.paths, &code, Some(&at), None, None))
+				.map(|_| ())
+		});
+	}
+	while let Some(r) = joins.join_next().await {
+		r.unwrap().unwrap();
+	}
+	assert_eq!(Config::load(&a.paths).unwrap().peers.len(), 8);
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
 }
@@ -1189,20 +1331,12 @@ async fn refused_joins_look_alike_and_count_as_failures() {
 	let twin = Home::new("zed");
 	std::fs::copy(c.paths.identity_file(), twin.paths.identity_file()).unwrap();
 	twin.config(vec![]).save(&twin.paths).unwrap();
-	let e1 = sc_daemon::join(&taken.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
-	let e2 = sc_daemon::join(&twin.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let e1 = join(&taken.paths, &code, Some(&at), None, None).await.unwrap_err();
+	let e2 = join(&twin.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert_eq!(format!("{e1:#}"), format!("{e2:#}"), "one answer for both");
 	assert!(format!("{e1:#}").contains("cannot join here"), "{e1:#}");
 	// Two refusals and one wrong code are the three failed attempts that close it.
-	assert!(
-		sc_daemon::join(&taken.paths, &wrong(&code), Some(&at), None, None)
-			.await
-			.is_err()
-	);
+	assert!(join(&taken.paths, &wrong(&code), Some(&at), None, None).await.is_err());
 	match ended(&mut waiting).await {
 		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
 		other => panic!("{other:?}"),
@@ -1216,35 +1350,31 @@ async fn three_wrong_codes_close_an_invite_and_the_listener_limits_each_address(
 	let (a, b) = (Home::new("a"), Home::new("b"));
 	let mut ca = a.config(vec![]);
 	ca.listen.tcp = vec!["127.0.0.1:0".into()];
-	ca.listen.handshakes_per_minute = 6;
+	ca.listen.handshakes_per_minute = 7;
 	ca.save(&a.paths).unwrap();
 	b.config(vec![]).save(&b.paths).unwrap();
 	let ta = a.start().await;
 	let at = listening(&a).await;
 	let (code, mut waiting) = invite(&a, "team").await;
-	// Someone who sends a valid first message and then nothing holds the invite only briefly, and that counts.
+	// Someone who sends a valid first message and then nothing holds the invite only briefly, and tested no code.
 	let s = tokio::net::TcpStream::connect(&at).await.unwrap();
 	let mut stalled = sc_mesh::invite::join(s, &wrong(&code)).await.unwrap();
 	assert!(stalled.recv().await.is_err(), "the inviter hangs up");
 	tokio::time::sleep(Duration::from_millis(300)).await;
-	for _ in 0..2 {
-		assert!(
-			sc_daemon::join(&b.paths, &wrong(&code), Some(&at), None, None)
-				.await
-				.is_err()
-		);
+	for _ in 0..3 {
+		assert!(join(&b.paths, &wrong(&code), Some(&at), None, None).await.is_err());
 	}
 	match ended(&mut waiting).await {
 		ApiResponse::Error { message } => assert!(message.contains("3 failed attempts"), "{message}"),
 		other => panic!("{other:?}"),
 	}
 	assert!(
-		sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.is_err(),
+		join(&b.paths, &code, Some(&at), None, None).await.is_err(),
 		"closed for good"
 	);
 	assert!(Config::load(&a.paths).unwrap().peers.is_empty() && Config::load(&b.paths).unwrap().peers.is_empty());
 
-	// Four joins used four of the six connections a minute 127.0.0.1 may open; the seventh is closed at once.
+	// Five joins used five of the seven connections a minute 127.0.0.1 may open; the eighth is closed at once.
 	let mut open = Vec::new();
 	for _ in 0..2 {
 		open.push(tokio::net::TcpStream::connect(&at).await.unwrap());
@@ -1275,11 +1405,11 @@ async fn parallel_wrong_codes_wait_their_turn_and_still_close_the_invite_at_thre
 	let bad = wrong(&code);
 	// Five guesses at once: the listener admits four from one address, they take turns, and three failures close it.
 	let (r1, r2, r3, r4, r5) = tokio::join!(
-		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
-		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
-		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
-		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
-		sc_daemon::join(&b.paths, &bad, Some(&at), None, None),
+		join(&b.paths, &bad, Some(&at), None, None),
+		join(&b.paths, &bad, Some(&at), None, None),
+		join(&b.paths, &bad, Some(&at), None, None),
+		join(&b.paths, &bad, Some(&at), None, None),
+		join(&b.paths, &bad, Some(&at), None, None),
 	);
 	let errors: Vec<String> = [r1, r2, r3, r4, r5]
 		.into_iter()
@@ -1294,9 +1424,7 @@ async fn parallel_wrong_codes_wait_their_turn_and_still_close_the_invite_at_thre
 	}
 	let end = tokio::time::timeout(WAIT, waiting.next()).await.unwrap().unwrap();
 	assert!(end.is_none(), "{end:?}");
-	let err = sc_daemon::join(&b.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
+	let err = join(&b.paths, &code, Some(&at), None, None).await.unwrap_err();
 	assert!(format!("{err:#}").contains("no open invite"), "{err:#}");
 	assert!(Config::load(&a.paths).unwrap().peers.is_empty() && Config::load(&b.paths).unwrap().peers.is_empty());
 	a.ask(ApiRequest::Shutdown).await;
@@ -1337,8 +1465,8 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 	assert_eq!(invites().await, 1);
 	// Two machines at once: the second waits for the first exchange instead of being turned away.
 	let (jb, jc) = tokio::join!(
-		sc_daemon::join(&b.paths, &code, Some(&at), None, None),
-		sc_daemon::join(&c.paths, &code, Some(&at), None, None),
+		join(&b.paths, &code, Some(&at), None, None),
+		join(&c.paths, &code, Some(&at), None, None),
 	);
 	assert_eq!(
 		(jb.unwrap().group, jc.unwrap().group),
@@ -1365,7 +1493,7 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 	assert!(matches!(a.ask(ApiRequest::Reload).await, ApiResponse::Ok));
 	let (before_a, before_b) = (Config::load(&a.paths).unwrap(), Config::load(&b.paths).unwrap());
 	// As a person would run it: no --group, so b finds a in the group it is in already.
-	let again = sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	let again = join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	assert!(again.again && again.group == "a", "{}", again.group);
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 1 } if name == "b"));
 	assert_eq!(Config::load(&a.paths).unwrap(), before_a);
@@ -1373,17 +1501,15 @@ async fn an_invite_for_several_machines_takes_them_in_turn_and_kick_removes_one(
 	assert_eq!(before_a.peer("b").unwrap().allow, [Message]);
 
 	// The last use closes the invite: no error, just the end.
-	sc_daemon::join(&d.paths, &code, Some(&at), None, None).await.unwrap();
+	join(&d.paths, &code, Some(&at), None, None).await.unwrap();
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "d"));
 	let end = tokio::time::timeout(WAIT, waiting.next()).await.unwrap().unwrap();
 	assert!(end.is_none(), "{end:?}");
 	assert_eq!(invites().await, 0);
 	let late = Home::new("e");
 	late.config(vec![]).save(&late.paths).unwrap();
-	let err = sc_daemon::join(&late.paths, &code, Some(&at), None, None)
-		.await
-		.unwrap_err();
-	assert!(err.to_string().contains("no open invite"), "{err:#}");
+	let err = join(&late.paths, &code, Some(&at), None, None).await.unwrap_err();
+	assert!(err.to_string().contains("the invite is closed"), "{err:#}");
 
 	// a lists its group's members with what each may do; b sees a, and c through a's introduction.
 	for h in [&b, &c] {
@@ -1504,7 +1630,7 @@ async fn a_listener_opens_on_demand_and_stays_after_a_restart() {
 	assert_eq!(Config::load(&a.paths).unwrap().listen.tcp.len(), 1);
 
 	let (code, mut waiting) = invite(&a, "team").await;
-	sc_daemon::join(&b.paths, &code, Some(&at), None, None).await.unwrap();
+	join(&b.paths, &code, Some(&at), None, None).await.unwrap();
 	assert!(matches!(ended(&mut waiting).await, ApiResponse::Joined { name, left: 0 } if name == "b"));
 	// A restart binds the same address again.
 	assert!(matches!(a.ask(ApiRequest::Shutdown).await, ApiResponse::Ok));

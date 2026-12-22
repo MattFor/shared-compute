@@ -1474,7 +1474,8 @@ restart only when they differ.
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
 TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
 need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
-32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
+32), its time (10 s to 24 h), three failed attempts in all (not per joiner), 64 exchanges cut short, or when the
+`invite` command ends. For two minutes after that it still answers the machines it admitted, and nobody else. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
 
@@ -1508,15 +1509,23 @@ without a valid one, so a card proves its key for this exchange and this side on
 key can pass for it, and a card does not carry over to another exchange. A card from an older version has no `sig`
 and is refused with a hint to update both machines.
 
-- The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
-  side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
-  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
+- The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt, answers with an empty
+  message and hangs up, neither side having sent anything about itself, and the invite counts a failed attempt. An
+  empty message in place of the inviter's SPAKE2 message says that no invite has that number. One exchange runs per
+  invite at a time: the inviter
   answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
   turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. At most 4 wait: the
   inviter hangs up on a fifth at once, which frees its slot. So parallel guesses
-  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. An exchange that ends
-  before the joiner's `Confirm` counts as a failure too, a refusal or a joiner that proved the code and then stops
-  talking included; the joiner has 10 s after `Welcome` to confirm.
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. The joiner has 10 s to
+  prove the code (a `Hello` that decrypts) and 10 s after `Welcome` to confirm. An exchange that ends early tests no
+  code, as the inviter seals nothing before `Hello` decrypts. So it counts apart, as one of the 64 cut short, and a
+  bad network does not use up the three attempts.
+- **Retries**: `join` tries again for a minute while only the network fails (no route, a lost connection, a time
+  limit, an inviter that hangs up because four joiners wait already), after 0.5 s, then twice as long up to 5 s. It
+  looks for the inviter again each time. A wrong code, an unknown number and a refusal end it at once. When the
+  joiner's `Confirm` arrived and `Done` got lost, the next attempt is a repeated join on the inviter's side, which
+  works after the invite's last use too (the two minutes above). An inviter up to 1.0.6 hangs up on a wrong code
+  without a word, so a connection that closes after `Hello` is retried once only.
 - One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
   node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
   aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group

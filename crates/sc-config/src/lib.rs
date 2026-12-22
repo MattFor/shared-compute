@@ -1322,6 +1322,11 @@ impl Config {
 		edit::kick(&paths.config_file(), group, peer)
 	}
 
+	/// Name this node `name`, keeping the rest of the file. Only for a node no other one knows yet.
+	pub fn rename(paths: &Paths, name: &str) -> Result<()> {
+		edit::rename(&paths.config_file(), name)
+	}
+
 	/// Add `addr` to `[listen] tcp` unless it is there, keeping the rest of the file. Returns whether it was added.
 	pub fn add_listen(paths: &Paths, addr: &str) -> Result<bool> {
 		edit::add_listen(&paths.config_file(), addr)

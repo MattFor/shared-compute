@@ -147,17 +147,16 @@ pub enum Msg {
 	Done,
 }
 
-/// The inviter could not decrypt the joiner's first message: the codes differ.
-#[derive(Debug)]
+/// The codes differ: the inviter could not decrypt the joiner's first message, or says so to the joiner
+/// ([`Channel::deny`]).
+#[derive(Debug, thiserror::Error)]
+#[error("the code does not match")]
 pub struct WrongCode;
 
-impl std::fmt::Display for WrongCode {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("the code does not match")
-	}
-}
-
-impl std::error::Error for WrongCode {}
+/// The inviter says it has no open invite with the code's number ([`no_invite`]).
+#[derive(Debug, thiserror::Error)]
+#[error("the inviter has no open invite with this number")]
+pub struct NoInvite;
 
 async fn write_msg<S: AsyncWrite + Unpin>(s: &mut S, b: &[u8]) -> Result<()> {
 	let n = u32::try_from(b.len())
@@ -238,7 +237,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
 		write_msg(&mut self.s, &ct).await
 	}
 
-	/// The next message. A message that does not decrypt is a [`WrongCode`] error.
+	/// Tell the joiner its code is wrong: an empty message, in the clear, as the two sides share no key. It says what
+	/// hanging up said too, but a joiner can tell it from a lost connection, which it may retry.
+	pub async fn deny(&mut self) -> Result<()> {
+		write_msg(&mut self.s, &[]).await
+	}
+
+	/// The next message. A message that does not decrypt, an empty one included, is a [`WrongCode`] error.
 	pub async fn recv(&mut self) -> Result<Msg> {
 		let ct = read_msg(&mut self.s).await?;
 		let plain = self
@@ -262,7 +267,10 @@ pub async fn join<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, code: &str) -> Re
 	write_msg(&mut s, &[&slot.to_be_bytes()[..], &mine].concat()).await?;
 	let theirs = read_msg(&mut s)
 		.await
-		.context("the inviter has no open invite with this number")?;
+		.context("the inviter hung up: no open invite with this number, or too many machines joining at once")?;
+	if theirs.is_empty() {
+		return Err(NoInvite.into());
+	}
 	let key = state
 		.finish(&theirs)
 		.map_err(|_| anyhow!("the inviter's answer is malformed"))?;
@@ -290,6 +298,11 @@ pub async fn opening<S: AsyncRead + Unpin>(s: &mut S) -> Result<(u16, Vec<u8>)> 
 	let first = read_msg(s).await?;
 	let (slot, theirs) = first.split_first_chunk::<2>().context("no slot")?;
 	Ok((u16::from_be_bytes(*slot), theirs.to_vec()))
+}
+
+/// The inviter's side instead of [`answer`]: there is no open invite with that number.
+pub async fn no_invite<S: AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
+	write_msg(s, &[]).await
 }
 
 /// The inviter's side, second part: answer the joiner's SPAKE2 message `theirs` for `slot` under `code`.
@@ -362,6 +375,29 @@ mod tests {
 		let none = tokio::spawn(async move { accept(a, |_| None).await.err() });
 		assert!(join(b, "8-crystal-orbit").await.is_err(), "no invite in that slot");
 		assert!(none.await.unwrap().is_some());
+	}
+
+	/// What the inviter says about a code or a number is no lost connection, which a joiner may retry.
+	#[tokio::test]
+	async fn a_joiner_tells_a_wrong_code_from_a_lost_connection() {
+		let (a, b) = tokio::io::duplex(1 << 16);
+		let inviter = tokio::spawn(async move {
+			let mut c = accept(a, |_| Some("7-crystal-orbit".to_string())).await.unwrap();
+			assert!(c.recv().await.unwrap_err().is::<WrongCode>());
+			c.deny().await.unwrap();
+		});
+		let mut j = join(b, "7-crystal-otter").await.unwrap();
+		j.send(&Msg::Confirm).await.unwrap();
+		assert!(j.recv().await.unwrap_err().is::<WrongCode>());
+		inviter.await.unwrap();
+		assert!(!j.recv().await.unwrap_err().is::<WrongCode>(), "a lost connection");
+		let (mut a, b) = tokio::io::duplex(1 << 16);
+		let none = tokio::spawn(async move {
+			opening(&mut a).await.unwrap();
+			no_invite(&mut a).await.unwrap();
+		});
+		assert!(join(b, "8-crystal-orbit").await.err().unwrap().is::<NoInvite>());
+		none.await.unwrap();
 	}
 
 	/// F11. A card proves its key for one exchange and one side only, and the largest `Welcome` fits a message.

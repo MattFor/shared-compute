@@ -20,6 +20,9 @@
 
 ### Changed
 
+- `join` goes on when the network drops it: it tries again for a minute and finishes a join that was cut off half-way.
+  A lost connection no longer counts as a wrong code, three of which close an invite.
+- `join CODE --name NAME` also renames a machine that no other machine knows yet, such as one just refused for its name.
 - `status` and `doctor` show the start of a machine's key, not all 3,500 characters. `status --json` and `join-line`
   keep the whole key.
 - `daemon --reload`, `config set`, `status` and `doctor` name the settings that wait for a restart of the daemon.

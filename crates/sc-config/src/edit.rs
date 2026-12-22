@@ -392,6 +392,14 @@ fn write_loading(f: &Path, doc: &DocumentMut) -> Result<()> {
 	write(f, doc)
 }
 
+pub(crate) fn rename(f: &Path, name: &str) -> Result<()> {
+	locked(f, || {
+		let mut doc = read(f)?;
+		doc["name"] = value(name);
+		write_loading(f, &doc)
+	})
+}
+
 pub(crate) fn set_key(f: &Path, key: &str, v: Option<toml_edit::Value>) -> Result<bool> {
 	let (section, name) = key.split_once('.').context("a key is SECTION.KEY")?;
 	locked(f, || {
