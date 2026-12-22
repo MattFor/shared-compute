@@ -168,6 +168,8 @@ impl Sandbox {
 					w.push("--share-net".into());
 				}
 				w.extend(["--die-with-parent".into(), "--new-session".into()]);
+				// Nothing to drop unless the daemon runs as root: bubblewrap then keeps them in its namespace.
+				w.extend(["--cap-drop".into(), "ALL".into()]);
 				let binds: Vec<PathBuf> = self
 					.cfg
 					.ro_binds
