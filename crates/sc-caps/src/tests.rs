@@ -312,7 +312,7 @@ async fn explicit_path_wins() {
 
 /// An X server that takes a connection and never answers (stuck, or grabbed by another client), and a display or bus
 /// with a full queue, cost a sample a moment. The daemon waited for them without end, at its start too.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_silent_display_or_bus_holds_nothing_up() {
 	use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, connect, listen, socket};
