@@ -527,21 +527,30 @@ fn kill_group(pid: Option<u32>) {
 	}
 }
 
-/// Stop what a killed job still runs as root in its process group (`sudo -n`), which only root may signal: asked to
-/// end first, since it may be a package manager, and killed [`ROOT_END`] later. False when it still runs: sudo does not
-/// allow `kill`.
+/// Stop what a job still runs as root in its process group (`sudo -n`) after [`kill_group`]: only root may signal it.
+/// It is asked to end first, since it may be a package manager, and killed [`ROOT_END`] later. Where sudo does not allow
+/// `kill` it runs on, and the job's output says so.
 #[cfg(unix)]
-async fn end_root(pid: u32) -> bool {
+async fn end_root(pid: Option<u32>, sink: &mut Sink) {
+	let Some(pid) = pid else { return };
+	let foreign = || os::group_is_foreign(pid) == Some(true);
+	// While a process of this user is on its way out, the group does not count as root's.
+	let own = async {
+		while os::group_is_foreign(pid) == Some(false) {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	};
+	let _ = tokio::time::timeout(Duration::from_secs(1), own).await;
 	for signal in ["TERM", "KILL"] {
-		if !os::group_is_foreign(pid) {
-			return true;
+		if !foreign() {
+			return;
 		}
 		let mut kill = Command::new("sudo");
 		kill.args(["-n", "kill", "-s", signal, "--", &format!("-{pid}")]);
 		kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 		let refused = tokio::time::timeout(ROOT_END, async {
 			let sent = kill.status().await.is_ok_and(|s| s.success());
-			while sent && os::group_is_foreign(pid) {
+			while sent && foreign() {
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
 			!sent
@@ -551,7 +560,14 @@ async fn end_root(pid: u32) -> bool {
 			break;
 		}
 	}
-	!os::group_is_foreign(pid)
+	if foreign() {
+		tracing::warn!("an ended job still runs a command as root (process group {pid})");
+		let note = sink.send(JobMsg::Output {
+			stream: Stream::Stderr,
+			data: b"shared-compute: a command of this job still runs as root: sudo allows no kill here\n".to_vec(),
+		});
+		let _ = tokio::time::timeout(Duration::from_secs(1), note).await;
+	}
 }
 
 fn reader<R: AsyncRead + Unpin + Send + 'static>(
@@ -631,21 +647,20 @@ pub(crate) async fn run_cmd(
 					}
 				}
 				#[cfg(unix)]
-				if let Some(p) = pid {
-					// The job's own processes go first: while one is left, the group does not count as root's.
+				{
+					// `sudo` itself may be the child, so its end is not waited for without a limit.
 					let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-					if !end_root(p).await {
-						tracing::warn!("a killed job still runs a command as root (process group {p})");
-						let data = b"shared-compute: a command of this job still runs as root: sudo allows no kill here\n";
-						let note = sink.send(JobMsg::Output { stream: Stream::Stderr, data: data.to_vec() });
-						let _ = tokio::time::timeout(Duration::from_secs(1), note).await;
-					}
+					end_root(pid, sink).await;
 				}
 				break child.wait().await;
 			}
 		}
 	};
 	kill_group(pid);
+	#[cfg(unix)]
+	if stopped.is_none() {
+		end_root(pid, sink).await;
+	}
 	// The rest of the output. A process that left the group may hold the pipes open or go on writing: 2 s of waiting
 	// for more, and what the pipes and the queue can hold, are its bounds. A slow link has no part in them.
 	let (mut wait, mut left) = (Duration::from_secs(2), DRAIN_BYTES);
@@ -666,7 +681,9 @@ pub(crate) async fn run_cmd(
 	for r in readers {
 		r.abort();
 	}
-	if let Some(k) = stopped {
+	// A kill after the command's end counts too, since output may be missing; the time limit does not.
+	let after = kill.borrow().filter(|k| *k != Kill::Timeout);
+	if let Some(k) = stopped.or(after) {
 		return Err(Stop::Kill(k));
 	}
 	let st = status.map_err(|e| Stop::Fail(format!("waiting for the command: {e}")))?;

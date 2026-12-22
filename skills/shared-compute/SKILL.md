@@ -134,7 +134,8 @@ room.
 4. Tell the user what you installed, where, and how to remove it. Save it as a note:
    `shared-compute note add --global "TEXT"`.
 
-- Only the user's own machines, never a group's. Do not upgrade, replace or remove what is there for your task.
+- Only the user's own machines, never a group's. Ask the user before you set up a machine that takes only jobs that name
+  it (`where` says so): it is small or not always on. Do not upgrade, replace or remove what is there for your task.
 - A sandboxed job cannot set anything up: its home folder is empty and goes with it. Ask the user.
 - The same works inside a VM: `run --needs vm/windows --no-inputs --no-return -- winget install ...`.
 

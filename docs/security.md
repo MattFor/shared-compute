@@ -290,10 +290,10 @@ default) only makes the node offer that as `root/sudo`, with the commands. Only 
   sandbox here or comes from a group's node, and a group never sees which machines offer root.
 - A rule that names a few commands is as wide as they are. A package manager, an editor or a shell script the user may
   write is all of root.
-- A cancel, a time limit and the orphan kill stop the job's commands that run as root in its process group: SIGTERM,
-  then SIGKILL after 5 s, through `sudo -n kill` (at once where the job has a cgroup of its own). Where the rules do not
-  allow `kill`, such a command runs to its end after the job, and the job's output and the log say so. One that left the
-  process group is not found without the cgroup.
+- What a job runs as root in its process group ends with the job: at its normal end, a cancel, a time limit and the
+  orphan kill. It gets SIGTERM, then SIGKILL after 5 s, through `sudo -n kill` (a kill of a job with a cgroup of its own
+  is immediate). Where the rules do not allow `kill`, such a command runs to its end after the job, and the job's output
+  and the log say so. One that left the process group is not found without the cgroup.
 
 ## Sandboxed jobs
 

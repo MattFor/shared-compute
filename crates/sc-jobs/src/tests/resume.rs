@@ -840,6 +840,35 @@ async fn a_limit_after_the_command_ended_costs_no_output() {
 	assert_eq!(bytes, 6);
 }
 
+/// The last output of a command waits for a link that takes nothing only as long as the origin is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_origin_ends_a_job_whose_last_output_waits() {
+	let home = tempfile::tempdir().unwrap();
+	let (tx, mut rx) = mpsc::channel(1);
+	let here = Arc::new(AtomicBool::new(true));
+	let mut c = rcfg("beta", 2);
+	c.jobs.orphan_grace_s = 1;
+	let seen = here.clone();
+	let e = Executor::new(
+		Arc::new(c),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(move |_| seen.load(Ordering::SeqCst)),
+		tx,
+	);
+	let s = resumable("echo a; echo b >&2; echo c");
+	deliver(&e, JobId::random(), 0, JobMsg::Submit(s));
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Started { .. }) {}
+	tokio::time::sleep(Duration::from_millis(2500)).await;
+	assert_eq!(state(&e), ["running"], "its output waits");
+	here.store(false, Ordering::SeqCst);
+	tokio::time::sleep(Duration::from_millis(2500)).await;
+	match until_end(&mut rx).await.pop().unwrap().1 {
+		JobMsg::Error { reason } => assert!(reason.contains("unreachable"), "{reason}"),
+		m => panic!("{}", crate::job_msg_name(&m)),
+	}
+}
+
 /// A replay reads the results only while the job holds its workspace: after the hold, a later job there swaps a
 /// folder of the results for a link out of it, and no byte from outside goes to the origin.
 #[cfg(unix)]

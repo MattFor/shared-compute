@@ -409,7 +409,8 @@ shared-compute run --needs tool/cargo -- cargo test
 `~/.local/bin` and `~/.cargo/bin` are on the `PATH` of every job, also when they did not exist at the daemon's start
 (unless `env.path` is set). A program of `jobs.probe_tools` is offered as `tool/NAME` as soon as the job that installed
 it ends. The skill tells agents to do this by themselves on your own machines: in the home folder, with a report of
-what they installed. A sandboxed job cannot, and a group's machine is never named.
+what they installed. A sandboxed job cannot. `where` never names a group's machine, nor one that takes only jobs that
+name it (`auto_place = false`).
 
 ### Root
 
@@ -432,8 +433,8 @@ shared-compute run --needs root/sudo --on server --no-inputs --no-return -- sudo
 ```
 
 The rule is sudo's, so it holds for every program of that user, not only for jobs. A rule for the package manager alone
-is no smaller: a package runs its scripts as root. Give a machine that you do not trust that far `sandbox = true` in its
-`[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
+prevents mistakes, not an attack: a package runs its scripts as root. Give a machine that you do not trust that far
+`sandbox = true` in its `[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
 
 ## Coding agents on other machines
 

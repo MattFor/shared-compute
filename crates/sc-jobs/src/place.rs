@@ -76,11 +76,14 @@ pub fn place_with(
 	out
 }
 
-/// The `tool/...` needs that another own node `n` lacks, when it would take `req` with them once a run names it. None for a
-/// job in a sandbox or a runner's environment: neither sees what is installed on the node.
+/// The `tool/...` needs that another own node `n` lacks, when it would take `req` with them. None for a job in a
+/// sandbox or a runner's environment: neither sees what is installed on the node.
 fn installable(n: &NodeStatus, me: &str, req: &RunRequest, needs: &[Requirement]) -> Vec<String> {
 	let name = &n.info.name;
-	if name == me || req.sandbox || n.group.is_some() || req.on.as_ref().is_some_and(|on| on != name) {
+	let named = req.on.as_ref() == Some(name);
+	// A node that takes only jobs that name it is not offered for setting up either.
+	let open = named || (req.on.is_none() && n.info.auto_place);
+	if name == me || req.sandbox || n.group.is_some() || !open {
 		return Vec::new();
 	}
 	let (lacks, rest): (Vec<_>, Vec<_>) = needs
@@ -582,31 +585,34 @@ mod tests {
 		);
 	}
 
-	/// A node that lacks only tools is named with them, also one that takes jobs only with `--on`. One that would not
-	/// take the job anyway, another person's, and a job that would not see the tool are not.
+	/// A node that lacks only tools is named with them. One that would not take the job anyway, another person's, one
+	/// that takes only jobs that name it, and a job that would not see the tool are not.
 	#[test]
 	fn a_node_that_lacks_only_a_tool_says_which() {
 		let cap = |id: &str| Capability {
 			id: id.into(),
 			..Default::default()
 		};
-		let mut bare = node("bare", 8, vec![cap("os/linux")]);
-		bare.info.auto_place = false;
+		let bare = node("bare", 8, vec![cap("os/linux")]);
+		let mut asked = bare.clone();
+		(asked.info.name, asked.info.auto_place) = ("asked".into(), false);
 		let mut off = bare.clone();
 		(off.info.name, off.online) = ("off".into(), false);
 		let mut team = bare.clone();
 		(team.info.name, team.group) = ("team".into(), Some("team".into()));
 		let nodes = [
 			node("me", 8, vec![cap("os/linux")]),
+			asked,
 			bare,
 			off,
 			team,
 			node("full", 8, vec![cap("os/linux"), cap("tool/cargo")]),
 		];
-		let missing = |needs: &[&str], sandbox| {
+		let missing_on = |needs: &[&str], sandbox, on: Option<&str>| {
 			let r = RunRequest {
 				needs: needs.iter().map(|s| s.to_string()).collect(),
 				sandbox,
+				on: on.map(Into::into),
 				..Default::default()
 			};
 			let mut v: Vec<_> = place(&nodes, "me", &r, 0.0, &|_| false)
@@ -617,8 +623,13 @@ mod tests {
 			v.sort();
 			v
 		};
+		let missing = |needs: &[&str], sandbox| missing_on(needs, sandbox, None);
 		let s = |a: &str, b: &str| (a.to_string(), b.to_string());
 		assert_eq!(missing(&["os/linux", "tool/cargo"], false), [s("bare", "tool/cargo")]);
+		assert_eq!(
+			missing_on(&["tool/cargo"], false, Some("asked")),
+			[s("asked", "tool/cargo")]
+		);
 		assert_eq!(
 			missing(&["tool/cargo:version>=2", "tool/zig"], false),
 			[

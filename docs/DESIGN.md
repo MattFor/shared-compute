@@ -896,8 +896,8 @@ machines the operator does not control (group peers); the owner's own machines k
 ### Setting up a machine, and root
 
 - **Missing tools**: `Candidate.missing` holds the `tool/...` needs that a node lacks, when it would take the job with
-  them once a run names it (`--on`). The CLI prints it below the table, on stderr, with where the job goes now. Never for
-  this node, a group's node, a sandboxed job or a runner's environment. It is a hint for the agent, which installs with
+  them. The CLI prints it below the table, on stderr, with where the job goes now. Never for this node, a group's node, a
+  sandboxed job, a runner's environment, or a node with `jobs.auto_place = false` that the request does not name. It is a hint for the agent, which installs with
   a plain job (the skill's Setting up a machine); the daemon installs nothing.
 - **Offered at once**: after each job the node looks for the `jobs.probe_tools` it does not offer on the job `PATH`, and
   runs the version command of those it finds. Nothing else is probed: declared probes may be slow. The full probe
@@ -907,9 +907,9 @@ machines the operator does not control (group peers); the owner's own machines k
   there is no field for root in `JobSpec`, so nothing an origin sends asks for more than the system's rules give. The
   executor refuses a job that needs `root/...` when it is sandboxed or a group's, and `NodeInfo` for a group leaves
   `root/...` out. `docs/security.md`, Root, has what this does and does not protect.
-- **Killing**: only root may signal what a job runs as root. After the usual kill, while the process group holds only
-  such processes, the executor runs `sudo -n kill` on it: TERM, and KILL 5 s later. When sudo refuses, the job ends at
-  once with a line on its stderr that the command still runs.
+- **Killing**: only root may signal what a job runs as root. When a job ends or is killed, and its process group then
+  holds only such processes, the executor runs `sudo -n kill` on it: TERM, and KILL 5 s later. When sudo refuses, the job
+  ends at once with a line on its stderr that the command still runs.
 
 ### Stash
 

@@ -1509,6 +1509,50 @@ async fn cancel_kills_the_whole_process_group() {
 	eventually("the executor to forget the job", || n.exec.running().is_empty()).await;
 }
 
+/// What a job runs as root ends with the job: at its time limit, at a cancel, also when it ignores SIGTERM, and when
+/// it stayed in the background after the job's end. Runs where sudo asks for no password, as on a CI runner.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_command_ends_with_its_job() {
+	let mut sudo = std::process::Command::new("sudo");
+	if !sudo
+		.args(["-n", "-k", "true"])
+		.output()
+		.is_ok_and(|o| o.status.success())
+	{
+		return eprintln!("skipped: sudo asks for a password here");
+	}
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let root = "sudo -n sh -c 'echo $$; exec sleep 300'";
+	let stubborn = "sudo -n sh -c 'trap \"\" TERM; echo $$; exec sleep 300'";
+	for (script, limit, cancel) in [
+		(root.to_string(), Some(2), false),
+		(format!("{root}; true"), None, true),
+		(format!("{stubborn}; true"), None, true),
+		(format!("{root} & sleep 1"), None, false),
+	] {
+		let mut req = n.req(&script);
+		req.timeout_s = limit;
+		let (h, mut rx) = n.start(req);
+		let (job, pid) = job_and_pid(&mut rx).await;
+		assert!(alive(pid), "{script}");
+		if cancel {
+			assert!(n.origin.cancel(job));
+		}
+		let r = tokio::time::timeout(Duration::from_secs(20), h).await.expect("it ends");
+		assert_eq!(r.unwrap().is_ok(), limit.is_none() && !cancel, "{script}");
+		// Longer than the time it gets after SIGTERM.
+		let dead = async {
+			while alive(pid) {
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+		};
+		tokio::time::timeout(Duration::from_secs(15), dead)
+			.await
+			.expect(&script);
+	}
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn orphaned_job_is_killed() {
