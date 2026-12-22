@@ -2214,6 +2214,10 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			..Default::default()
 		})],
 		ApiRequest::Listen { addr } => {
+			// `private:PORT` stands for addresses; this machine has one, which it listens on already.
+			if addr.starts_with("private:") {
+				return vec![ApiResponse::Ok];
+			}
 			l.lock().unwrap().push(addr.clone());
 			vec![ApiResponse::Ok]
 		}

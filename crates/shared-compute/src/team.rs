@@ -603,9 +603,14 @@ pub async fn invite(
 	}
 	if !opened.is_empty() {
 		eprintln!(
-			"the listener on {} stays open for links and later invites; to close it, remove it from `[listen] tcp` in \
-			 {} and run `shared-compute daemon --reload`",
+			"the listener on {} stays open for links and later invites{}; to close it, remove it from `[listen] tcp` \
+			 in {} and run `shared-compute daemon --reload`",
 			opened.join(", "),
+			if listen_at.is_some_and(|a| a.is_empty()) {
+				", on every network this machine joins (`invite --listen ADDR` names one address)"
+			} else {
+				""
+			},
 			paths.config_file().display()
 		);
 	}

@@ -89,7 +89,8 @@ identity. A side accepts the link only when the other's key is known (a
 configured peer, or introduced), the signature verifies, and the name a transport claims (`link --from NAME`)
 matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A dialer
 whose key contradicts what the far side knows stops dialing that peer until its config changes or
-`shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side; a
+`shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side. Over
+TCP it goes on with backoff: another machine may have the peer's address today. A
 key the far side merely does not know yet (an introduction still on its way) is retried with backoff. The verdict
 "contradicts" goes only to a dialer the far side can place: one whose key it knows (under another name, whatever
 name it claims) or one a transport named (`link --from NAME`). A key it does not know, on a `[listen]` port, hears
@@ -483,8 +484,9 @@ The listener:
 
 - Nothing listens by default. `invite --listen` opens a port only when the person asks, says which, and keeps it in
   `[listen] tcp`: it stays open after the invite ends, and across restarts, until removed there. It takes mesh links
-  as well as joins, so anyone who can reach it can try the handshake below. Without an address it binds port 7810 on
-  the machine's private IPv4 and ULA addresses only, never `0.0.0.0`. Bind a LAN or private-network address, never a
+  as well as joins, so anyone who can reach it can try the handshake below. Without an address it listens on port 7810
+  of the machine's private IPv4 and ULA addresses only, never `0.0.0.0`, but on **every** network the machine joins
+  later: a café's Wi-Fi too. `invite` says so. Name an address (`--listen ADDR`) for one network only, and never a
   public one.
 
 - In a Noise `XXpsk3` handshake the responder sends its name and key before the dialer has proven anything, so anyone

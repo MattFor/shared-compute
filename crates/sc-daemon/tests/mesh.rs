@@ -1287,6 +1287,31 @@ async fn a_join_goes_on_when_the_network_breaks_it() {
 	ta.await.unwrap().unwrap();
 }
 
+/// Whoever poses as the inviter can test one guess at the code against each `Hello`. A joiner sends two at most
+/// while it gets no answer, however the connection ends: reset here, with the `Hello` unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_false_inviter_gets_two_guesses() {
+	let b = Home::new("b");
+	b.config(vec![]).save(&b.paths).unwrap();
+	let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let at = l.local_addr().unwrap().to_string();
+	let seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+	let count = seen.clone();
+	tokio::spawn(async move {
+		while let Ok((s, _)) = l.accept().await {
+			let guess = sc_mesh::invite::accept(s, |_| Some("7-acorn-amber".into())).await;
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			drop(guess);
+		}
+	});
+	let e = join(&b.paths, "7-crystal-orbit", Some(&at), None, None)
+		.await
+		.unwrap_err();
+	assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 2, "{e:#}");
+	assert!(e.to_string().contains("the code is wrong, or"), "{e:#}");
+}
+
 /// `[listen] tcp` follows a reload both ways: a new address opens, a removed one closes, without a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_opens_and_closes_listeners() {

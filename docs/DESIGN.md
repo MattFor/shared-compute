@@ -141,7 +141,8 @@ signature verifies, and its name matches the key and the name the transport clai
 
 The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses (a bad binding, or a name
 and key that contradict what it knows), `Close { reason: "unknown" }` refuses a key it does not know yet; an initiator
-that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth` stops dialing that peer until
+that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth` over `ssh`, `exec` or
+`unix` stops dialing that peer until
 its config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key can trip fail2ban or
 `MaxAuthTries` on the far side); one refused as `unknown` retries with backoff, since its introduction may still be on
 its way. A live link to a node that stops being known closes the same two ways.
@@ -1529,8 +1530,9 @@ and is refused with a hint to update both machines.
   limit, an inviter that hangs up because four joiners wait already), after 0.5 s, then twice as long up to 5 s. It
   looks for the inviter again each time. A wrong code, an unknown number and a refusal end it at once. When the
   joiner's `Confirm` arrived and `Done` got lost, the next attempt is a repeated join on the inviter's side, which
-  works after the invite's last use too (the two minutes above). An inviter up to 1.0.6 hangs up on a wrong code
-  without a word, so a connection that closes after `Hello` is retried once only.
+  works after the invite's last use too (the two minutes above). After the second `Hello` that got no sealed answer,
+  however its connection ended, `join` gives up: each one lets a machine that poses as the inviter (a false mDNS
+  record) test one guess at the code. An inviter up to 1.0.6 also hangs up on a wrong code without a word.
 - One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
   node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
   aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group

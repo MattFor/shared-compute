@@ -37,6 +37,10 @@ const MAX_FAILURES: u32 = 3;
 const MAX_CUTS: u32 = 64;
 /// How long an invite that ended still answers the machines it admitted: one that missed `Done` joins again.
 const AGAIN: Duration = Duration::from_secs(120);
+/// How often `join` sends its `Hello` without a sealed answer before it gives up, however the connection ended: each
+/// one lets a machine that poses as the inviter test a guess at the code. An inviter up to 1.0.6 also hangs up on a
+/// wrong code without a word, and three of those close its invite.
+const UNANSWERED: u32 = 2;
 /// How long `join` starts new attempts while the network fails, and its first and longest pause between two.
 const PATIENCE: Duration = Duration::from_secs(60);
 const PAUSE: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(5));
@@ -1035,7 +1039,7 @@ pub async fn join(
 		known: &known,
 		group,
 	};
-	let (mut addrs, mut hung_up) = (Vec::new(), 0);
+	let (mut addrs, mut unanswered) = (Vec::new(), 0);
 	persist(PATIENCE, Backoff::new(PAUSE.0, PAUSE.1), say, async || {
 		match at {
 			Some(a) => addrs = vec![a.to_string()],
@@ -1046,10 +1050,18 @@ pub async fn join(
 			},
 		}
 		let (s, seen) = reach(&addrs).await?;
-		let exchange = joiner_out(paths, &mine, s, &code, (&id, tcp.clone()), seen, &mut hung_up);
-		tokio::time::timeout(JOIN_TIME, exchange)
+		let exchange = joiner_out(paths, &mine, s, &code, (&id, tcp.clone()), seen, &mut unanswered);
+		let done = tokio::time::timeout(JOIN_TIME, exchange)
 			.await
-			.map_err(|_| anyhow!("the join timed out").context(Lost))?
+			.unwrap_or_else(|_| Err(anyhow!("the join timed out").context(Lost)));
+		match done {
+			Err(e) if e.is::<Lost>() && unanswered >= UNANSWERED => {
+				bail!(
+					"the code is wrong, or the connection broke at the wrong moment: check the code and join again ({e:#})"
+				)
+			}
+			done => done,
+		}
 	})
 	.await
 }
@@ -1135,25 +1147,23 @@ async fn joiner_out(
 	code: &str,
 	(id, tcp): (&sc_proto::Identity, Option<String>),
 	seen: SocketAddr,
-	hung_up: &mut u32,
+	unanswered: &mut u32,
 ) -> Result<Joined> {
 	let cfg = mine.cfg;
 	let mut ch = invite::join(s, code).await.map_err(lost)?;
+	// Counted before it leaves: the caller's time limit may end this at any point.
+	*unanswered += 1;
 	ch.send(&Msg::Hello(Card::signed(id, tcp, &ch))).await.map_err(lost)?;
-	let (theirs, suggested) = match ch.recv().await {
-		Ok(Msg::Welcome { card, group }) => (card, group),
-		Ok(Msg::Refused { reason }) => return Err(refusal("the inviter", &reason)),
-		Ok(_) => bail!("unexpected answer from the inviter"),
+	let answer = match ch.recv().await {
 		Err(e) if e.is::<WrongCode>() => bail!("the code is wrong"),
-		Err(e) => {
-			// Up to 1.0.6 an inviter hangs up on a wrong code without a word, and three of those close its invite.
-			let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
-			*hung_up += u32::from(e.downcast_ref().is_some_and(eof));
-			if *hung_up > 1 {
-				bail!("the code is wrong, or the invite was closed or expired")
-			}
-			return Err(lost(e));
-		}
+		answer => answer.map_err(lost)?,
+	};
+	// It could seal this, so it knows the code.
+	*unanswered = 0;
+	let (theirs, suggested) = match answer {
+		Msg::Welcome { card, group } => (card, group),
+		Msg::Refused { reason } => return Err(refusal("the inviter", &reason)),
+		_ => bail!("unexpected answer from the inviter"),
 	};
 	let Some(key) = theirs.proven_key(&ch) else {
 		ch.send(&Msg::Refused {
