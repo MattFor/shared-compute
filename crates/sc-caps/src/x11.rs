@@ -1,16 +1,83 @@
 //! The X server: idle time (screensaver extension) and the focused window's class, through the pure-Rust
 //! `x11rb`.
 
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
+use rustix::net::SocketAddrUnix;
+use std::io;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
-use x11rb::reexports::x11rb_protocol::{parse_display::parse_display, xauth::Family};
-use x11rb::rust_connection::{DefaultStream, RustConnection};
+use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
+use x11rb::reexports::x11rb_protocol::xauth::Family;
+use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
+use x11rb::utils::RawFdContainer;
+
+/// Longest single wait for the X server.
+const WAIT: Duration = Duration::from_secs(1);
+
+/// An X stream that gives up after [`WAIT`]. A stuck server, or one another client grabbed, takes connections and
+/// answers nothing, and the caller holds the lock of the prober.
+struct Limited(DefaultStream);
+
+impl Stream for Limited {
+	fn poll(&self, mode: PollMode) -> io::Result<()> {
+		let mut want = PollFlags::empty();
+		want.set(PollFlags::IN, mode.readable());
+		want.set(PollFlags::OUT, mode.writable());
+		let limit = Timespec::try_from(WAIT).map_err(io::Error::other)?;
+		loop {
+			match rustix::event::poll(&mut [PollFd::new(&self.0, want)], Some(&limit)) {
+				Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+				Ok(_) => return Ok(()),
+				Err(Errno::INTR) => {}
+				Err(e) => return Err(e.into()),
+			}
+		}
+	}
+
+	fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+		self.0.read(buf, fds)
+	}
+
+	fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+		self.0.write(buf, fds)
+	}
+}
+
+/// [`DefaultStream::connect`] that does not wait without end; the peer's address for its cookie comes with it.
+pub(crate) fn connect(addr: &ConnectAddress<'_>) -> io::Result<(DefaultStream, (Family, Vec<u8>))> {
+	match addr {
+		ConnectAddress::Hostname(host, port) => {
+			let mut last = io::ErrorKind::NotFound.into();
+			for a in (*host, *port).to_socket_addrs()? {
+				match TcpStream::connect_timeout(&a, WAIT) {
+					Ok(s) => return DefaultStream::from_tcp_stream(s),
+					Err(e) => last = e,
+				}
+			}
+			Err(last)
+		}
+		ConnectAddress::Socket(path) => {
+			#[cfg(any(target_os = "linux", target_os = "android"))]
+			if let Ok(s) = SocketAddrUnix::new_abstract_name(path.as_bytes())
+				.map_err(Into::into)
+				.and_then(|a| crate::presence::connect_now(&a))
+			{
+				return DefaultStream::from_unix_stream(s);
+			}
+			DefaultStream::from_unix_stream(crate::presence::connect_now(&SocketAddrUnix::new(path)?)?)
+		}
+		_ => Err(io::ErrorKind::Unsupported.into()),
+	}
+}
 
 /// One X connection, kept between calls.
 pub(crate) struct X11 {
-	conn: RustConnection,
+	conn: RustConnection<Limited>,
 	root: u32,
 	active_window: u32,
 }
@@ -20,14 +87,12 @@ impl X11 {
 	pub(crate) fn open(display: &str, xauthority: Option<&Path>) -> Option<Self> {
 		let parsed = parse_display(Some(display)).ok()?;
 		let screen = usize::from(parsed.screen);
-		let (stream, (family, address)) = parsed
-			.connect_instruction()
-			.find_map(|addr| DefaultStream::connect(&addr).ok())?;
+		let (stream, (family, address)) = parsed.connect_instruction().find_map(|addr| connect(&addr).ok())?;
 		let (name, data) = xauthority
 			.and_then(|f| std::fs::read(f).ok())
 			.and_then(|b| xauth_cookie(&b, family, &address, parsed.display))
 			.unwrap_or_default();
-		let conn = RustConnection::connect_to_stream_with_auth_info(stream, screen, name, data).ok()?;
+		let conn = RustConnection::connect_to_stream_with_auth_info(Limited(stream), screen, name, data).ok()?;
 		let root = conn.setup().roots.get(screen)?.root;
 		let active_window = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
 		Some(Self {

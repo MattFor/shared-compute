@@ -2,7 +2,7 @@
 
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
-use crate::place::{declared, own_device, runner_for};
+use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::Log;
 use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
 use crate::sandbox::{self, Mode, Sandbox};
@@ -26,6 +26,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 /// How often an executor checks that a job's origin is still reachable.
 const POLL: Duration = Duration::from_millis(250);
+/// The folder of a job without inputs starts with this, beside its origin's workspaces.
+const SCRATCH: &str = ".scratch-";
 /// Paths per `Need` and entries per `Artefacts` frame are cut to about this many bytes.
 const BATCH_BYTES: usize = 256 << 10;
 /// The rest of a manifest follows its `Submit` at once; a job still missing parts after this is refused.
@@ -51,7 +53,8 @@ struct Shared {
 	/// Slots mode's ceiling (unset `max_jobs`: 2), the semaphore's size, whatever `admit` says.
 	slots_max: u32,
 	paths: Paths,
-	path_env: String,
+	/// The job `PATH`; the daemon looks it up again now and then.
+	path_env: Mutex<Arc<str>>,
 	reachable: Reachable,
 	tx: FrameTx,
 	slots: Arc<Semaphore>,
@@ -65,6 +68,8 @@ struct Shared {
 	/// Woken when room may have appeared (load mode): a job ended or a reading arrived.
 	room_free: Notify,
 	clock: Mutex<Clock>,
+	/// Woken when any job ended: it may have installed a tool.
+	ended: Notify,
 	/// Kept results being written: [`kept_room`] counts them until their `meta.json` exists.
 	keeping: Mutex<Vec<Keeping>>,
 	/// Delegated Linux cgroup v2 setup probed once at daemon start (`None` when unavailable).
@@ -80,7 +85,7 @@ struct State {
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 	workspaces: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
-	runners: HashMap<String, RunnerUse>,
+	runners: HashMap<String, Arc<RunnerUse>>,
 	/// Jobs of each group holding one of its `max_jobs` slots here.
 	groups: HashMap<String, u32>,
 	/// Load mode: the newest reading of this machine and when it came.
@@ -125,10 +130,24 @@ struct Entry {
 	log: Option<Arc<Log>>,
 }
 
+/// A runner's jobs hold `lock` for reading, its idle stop for writing: no job runs on a VM that goes down.
 #[derive(Default)]
 struct RunnerUse {
-	busy: u32,
-	last: Option<Instant>,
+	lock: Arc<tokio::sync::RwLock<()>>,
+	/// When its last job ended; `None`: not used since it was stopped.
+	last: Mutex<Option<Instant>>,
+}
+
+/// A job uses this runner until this is dropped.
+pub(crate) struct RunnerInUse(
+	Arc<RunnerUse>,
+	#[expect(dead_code)] tokio::sync::OwnedRwLockReadGuard<()>,
+);
+
+impl Drop for RunnerInUse {
+	fn drop(&mut self) {
+		*lock(&self.0.last) = Some(Instant::now());
+	}
 }
 
 enum End {
@@ -149,10 +168,11 @@ impl From<Kill> for End {
 }
 
 fn fail(e: impl std::fmt::Display) -> End {
-	End::Stop(Stop::Fail(e.to_string()))
+	End::Stop(Stop::Fail(format!("{e:#}")))
 }
 
-/// This node's exclusive locks, shared with the jobs [`crate::Origin`] runs here for its own asker.
+/// The executor's side of the jobs that [`crate::Origin`] runs here for its own asker: the exclusive locks, the
+/// runners in use, the job `PATH`, and the word that a job ended.
 #[derive(Clone)]
 pub struct LocalLocks(Arc<Shared>);
 
@@ -175,6 +195,20 @@ impl LocalLocks {
 	pub(crate) async fn take(&self, ids: &[String]) -> Guards {
 		lock_exclusive(&self.0, ids).await
 	}
+
+	/// Use runner `id`, once an idle stop of it has ended.
+	pub(crate) async fn use_runner(&self, id: &str) -> RunnerInUse {
+		self.0.use_runner(id).await
+	}
+
+	pub(crate) fn path(&self) -> Arc<str> {
+		self.0.path()
+	}
+
+	/// A job that ran here ended ([`Executor::job_ended`]).
+	pub(crate) fn job_ended(&self) {
+		self.0.ended.notify_one();
+	}
 }
 
 impl Executor {
@@ -195,13 +229,14 @@ impl Executor {
 		let slots_max = in_mode(Admit::Slots).ceiling(run::ncpus());
 		let max = slots_max as usize;
 		let pins = run::ncpus() as usize;
+		clear_scratch(&cfg.workdir(&paths));
 		Self {
 			s: Arc::new(Shared {
 				load_jobs: in_mode(Admit::Load),
 				slots_max,
 				cfg,
 				paths,
-				path_env,
+				path_env: Mutex::new(path_env.into()),
 				reachable,
 				tx,
 				slots: Arc::new(Semaphore::new(max)),
@@ -216,6 +251,7 @@ impl Executor {
 				load: AtomicBool::new(load),
 				room_free: Notify::new(),
 				clock: Mutex::new(Arc::new(Instant::now)),
+				ended: Notify::new(),
 				keeping: Mutex::default(),
 				cgroup_kill: Mutex::new(None),
 			}),
@@ -258,6 +294,16 @@ impl Executor {
 	/// daemon's own [`Executor::check`] checks needs).
 	pub fn set_caps(&self, caps: Vec<Capability>) {
 		*lock(&self.s.caps) = Some(caps);
+	}
+
+	/// The `PATH` of the jobs that start from now on.
+	pub fn set_path(&self, path_env: &str) {
+		*lock(&self.s.path_env) = path_env.into();
+	}
+
+	/// Wait until a job ended here since the last call.
+	pub async fn job_ended(&self) {
+		self.s.ended.notified().await;
 	}
 
 	/// Current slots, for `NodeInfo` and heartbeats. In load mode `room` leaves out the room kept for a person at
@@ -393,6 +439,13 @@ impl Executor {
 						set_kill(&e.kill, Kill::Overflow);
 					}
 				}
+				// This daemon started again while the job took its inputs: its origin now waits for a job that is gone.
+				(None, JobMsg::InputsDone) => {
+					let msg = JobMsg::Error {
+						reason: crate::not_held(job),
+					};
+					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
+				}
 				(None, _) => tracing::debug!("dropping a frame for unknown job {job:?} from {origin}"),
 			},
 		}
@@ -465,9 +518,10 @@ impl Executor {
 	}
 
 	/// Run `stop` for runner capabilities idle longer than their `stop_idle_min`; the daemon calls it every minute.
+	/// A job that comes for a runner during its `stop` waits until that ended.
 	pub async fn stop_idle_runners(&self) {
-		let due: Vec<(String, String)> = {
-			let mut st = lock(&self.s.st);
+		let due: Vec<_> = {
+			let st = lock(&self.s.st);
 			self.s
 				.cfg
 				.capabilities
@@ -475,18 +529,20 @@ impl Executor {
 				.filter_map(|c| {
 					let r = c.runner.as_ref()?;
 					let (stop, min) = (r.stop.clone()?, r.stop_idle_min?);
-					let u = st.runners.get_mut(&c.id)?;
-					let idle = u.busy == 0 && u.last.is_some_and(|t| t.elapsed() >= Duration::from_secs(min * 60));
+					let u = st.runners.get(&c.id)?;
+					let unused = u.lock.clone().try_write_owned().ok()?;
+					let mut last = lock(&u.last);
+					let idle = last.is_some_and(|t| t.elapsed() >= Duration::from_secs(min * 60));
 					idle.then(|| {
-						u.last = None;
-						(c.id.clone(), stop)
+						*last = None;
+						(c.id.clone(), stop, unused)
 					})
 				})
 				.collect()
 		};
-		let env = BTreeMap::new();
+		let (env, path_env) = (BTreeMap::new(), self.s.path());
 		let launch = Launch {
-			path_env: &self.s.path_env,
+			path_env: &path_env,
 			nice: self.s.cfg.jobs.nice,
 			cpus: None,
 			jobs: 1,
@@ -496,7 +552,7 @@ impl Executor {
 		};
 		let dir = self.s.cfg.workdir(&self.s.paths);
 		let _ = fs::create_dir_all(&dir);
-		for (id, stop) in due {
+		for (id, stop, _unused) in due {
 			if !run::run_plain(&launch, &stop, &dir).await {
 				tracing::warn!("stop for {id} failed");
 			}
@@ -505,6 +561,16 @@ impl Executor {
 }
 
 impl Shared {
+	fn path(&self) -> Arc<str> {
+		lock(&self.path_env).clone()
+	}
+
+	async fn use_runner(&self, id: &str) -> RunnerInUse {
+		let u = lock(&self.st).runners.entry(id.into()).or_default().clone();
+		let held = u.lock.clone().read_owned().await;
+		RunnerInUse(u, held)
+	}
+
 	fn check(
 		&self,
 		origin: &str,
@@ -539,11 +605,14 @@ impl Shared {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
 		let runner = runner_for(&self.cfg, &needs);
-		let mode = sandbox::mode(&self.cfg, &self.path_env, caps, spec.sandbox || group_sandbox, runner)?;
+		let mode = sandbox::mode(&self.cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
 		let sandboxed = !matches!(mode, Mode::Plain);
+		if asks_root(&needs) && (sandboxed || group.is_some()) {
+			return Err(crate::NO_ROOT.into());
+		}
 		let own = !sandboxed && self.device(caps, &needs).is_some();
 		let locks = self.exclusive_locks(caps, &needs, load);
 		let need_mem = if own {
@@ -1076,10 +1145,10 @@ async fn job_task(
 		}
 		Err(End::Rejected(reason)) => sink.send(JobMsg::Rejected { reason }).await,
 		Err(End::Stop(Stop::Kill(Kill::Orphan))) => {
-			tracing::info!(
-				"job {job:?} from {origin}: origin unreachable for {} s, killed",
-				grace.as_secs()
-			)
+			let why = format!("origin unreachable for {} s, killed", grace.as_secs());
+			tracing::info!("job {job:?} from {origin}: {why}");
+			// It arrives once the link is back: an origin that slept has not counted this time itself.
+			sink.send(JobMsg::Error { reason: why }).await
 		}
 		Err(End::Stop(Stop::Kill(Kill::Cancel))) => {
 			sink.send(JobMsg::Error {
@@ -1116,6 +1185,7 @@ async fn job_task(
 		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
 	}
 	lock(&s.st).jobs.remove(&job);
+	s.ended.notify_one();
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
 		l.close();
@@ -1485,9 +1555,10 @@ async fn run_job<'a>(
 	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
 	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
 	let runner = runner_for(&s.cfg, &needs);
+	let path_env = s.path();
 	let mode = sandbox::mode(
 		&s.cfg,
-		&s.path_env,
+		&path_env,
 		caps.as_deref(),
 		spec.sandbox || group.is_some_and(|g| g.sandbox),
 		runner,
@@ -1541,10 +1612,8 @@ async fn run_job<'a>(
 
 	let base = s.cfg.workdir(&s.paths).join(origin);
 	let (root, scratch) = if spec.no_inputs {
-		(
-			base.join(format!(".scratch-{job}")),
-			Scratch(Some(base.join(format!(".scratch-{job}")))),
-		)
+		let dir = base.join(format!("{SCRATCH}{job}"));
+		(dir.clone(), Scratch(Some(dir)))
 	} else {
 		(base.join(&spec.workspace), Scratch(None))
 	};
@@ -1586,7 +1655,7 @@ async fn run_job<'a>(
 	};
 	let j = Job {
 		launch: Launch {
-			path_env: &s.path_env,
+			path_env: &path_env,
 			nice: s.cfg.jobs.nice,
 			cpus: Some(cpus),
 			jobs: n,
@@ -1605,20 +1674,16 @@ async fn run_job<'a>(
 		name: slug(origin, &spec.workspace, job),
 		runner,
 	};
-	if let Some(c) = runner {
-		lock(&s.st).runners.entry(c.id.clone()).or_default().busy += 1;
-	}
+	let in_use = match runner {
+		Some(c) => Some(or_kill(&mut kill, s.use_runner(&c.id)).await?),
+		None => None,
+	};
 	if let NodeSlot::Room(r) = &node_slot {
 		r.started();
 	}
 	let cg = lock(&s.cgroup_kill).clone();
 	let r = run::execute_with(&j, sink, &mut kill, cg.as_ref()).await;
-	if let Some(c) = runner
-		&& let Some(u) = lock(&s.st).runners.get_mut(&c.id)
-	{
-		u.busy -= 1;
-		u.last = Some(Instant::now());
-	}
+	drop(in_use);
 	drop(exclusive_guards);
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
@@ -1643,7 +1708,10 @@ async fn run_job<'a>(
 			.map_err(fail)?
 			.map_err(|e| fail(format!("collecting results: {e:#}")))?
 	};
-	hashes.save(&root).map_err(fail)?;
+	// Only a cache: a full disk must not cost a finished job its results.
+	if let Err(e) = hashes.save(&root) {
+		tracing::warn!("job {job:?}: the hash cache was not written: {e:#}");
+	}
 	// Dropped before `ws` on every way out: results are read again only under the workspace lock, processes dead.
 	let results = if spec.keep_remote {
 		let entry = keep(s, &asker, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
@@ -1743,7 +1811,12 @@ async fn sync_in(
 	let (mut cached, mut no_links) = (0, 0);
 	for e in &spec.manifest {
 		let abs = fsx::prepare(root, &e.path).map_err(fail)?;
-		let meta = fs::symlink_metadata(&abs).ok();
+		let mut meta = fs::symlink_metadata(&abs).ok();
+		// A folder whose files all went, and that is a file or a link now.
+		if meta.as_ref().is_some_and(fs::Metadata::is_dir) {
+			fsx::remove_empty(&abs);
+			meta = fs::symlink_metadata(&abs).ok();
+		}
 		if e.link.is_some() && !os::SYMLINKS {
 			no_links += 1;
 			continue;
@@ -2016,9 +2089,14 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 		k.push((id.clone(), asker.group.map(|g| g.name.clone()), bytes));
 		Kept(&s.keeping, id.clone())
 	};
-	let item = dir.join(origin).join(&id);
-	let fdir = item.join("files");
-	for d in [&fdir, &item, &dir.join(origin), &dir] {
+	// Under a name the stash clears at start until it is whole, and removed on any error before that.
+	let (item, partial) = (
+		dir.join(origin).join(&id),
+		dir.join(origin).join(format!(".partial-{id}")),
+	);
+	let mut unfinished = Scratch(Some(partial.clone()));
+	let fdir = partial.join("files");
+	for d in [&fdir, &partial, &dir.join(origin), &dir] {
 		fsx::private_dir(d)?;
 	}
 	for e in files {
@@ -2050,6 +2128,19 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 	if let Some(g) = asker.group {
 		meta["group"] = g.name.as_str().into();
 	}
-	fs::write(item.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+	fs::write(partial.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+	fs::rename(&partial, &item)?;
+	unfinished.0 = None;
 	Ok(entry)
+}
+
+/// Remove the scratch folders under `workdir` of jobs that a daemon before this one left when it was killed: no
+/// job of this one runs yet, and `workspace_max_gb` does not count them.
+fn clear_scratch(workdir: &Path) {
+	let dirs = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
+	for e in dirs(workdir).flat_map(|o| dirs(&o.path())) {
+		if e.file_name().to_string_lossy().starts_with(SCRATCH) {
+			let _ = fs::remove_dir_all(e.path());
+		}
+	}
 }

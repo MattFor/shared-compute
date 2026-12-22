@@ -191,7 +191,11 @@ fn a_transcript_is_placed_unless_the_agent_already_holds_as_much() {
 	let (staged, dest) = (d.path().join("t"), d.path().join("p/q/id.jsonl"));
 	// Half a line left by a lost part is not placed.
 	std::fs::write(&staged, "a\nb\n{\"x").unwrap();
-	assert_eq!(place_transcript(&staged, &dest), Some(4));
+	let placed = |bytes, other: Option<&Path>| {
+		let other = other.map(Path::to_path_buf);
+		Some(Placed { bytes, other })
+	};
+	assert_eq!(place_transcript(&staged, &dest), placed(4, None));
 	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\n");
 	#[cfg(unix)]
 	{
@@ -200,8 +204,16 @@ fn a_transcript_is_placed_unless_the_agent_already_holds_as_much() {
 		assert_eq!((mode(&dest), mode(dest.parent().unwrap())), (0o600, 0o700));
 	}
 	std::fs::write(&dest, "a\nb\nc\n").unwrap();
-	assert_eq!(place_transcript(&staged, &dest), Some(6));
+	assert_eq!(place_transcript(&staged, &dest), placed(6, None));
 	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\nc\n");
+	// The session went on here after it moved away: neither copy is lost, whichever is longer.
+	std::fs::write(&staged, "a\nb\nd\n").unwrap();
+	assert_eq!(place_transcript(&staged, &dest), placed(6, Some(&staged)));
+	std::fs::write(&staged, "a\nb\nd\ne\n").unwrap();
+	let kept = d.path().join("transcript-from-here.jsonl");
+	assert_eq!(place_transcript(&staged, &dest), placed(8, Some(&kept)));
+	assert_eq!(std::fs::read(&dest).unwrap(), b"a\nb\nd\ne\n");
+	assert_eq!(std::fs::read(&kept).unwrap(), b"a\nb\nc\n");
 	std::fs::write(&staged, "{\"x").unwrap();
 	assert_eq!(place_transcript(&staged, &d.path().join("r/id.jsonl")), None);
 }
@@ -275,6 +287,9 @@ fn a_discharging_battery_under_the_level_fires_once_per_discharge() {
 	put("BAT0", "Battery", "Discharging", "9");
 	put("BAT1", "Battery", "Discharging", "30");
 	assert_eq!(sense::discharging(d.path()), Some(9));
+	put("mouse", "Battery", "Discharging", "3");
+	std::fs::write(d.path().join("mouse/scope"), "Device\n").unwrap();
+	assert_eq!(sense::discharging(d.path()), Some(9), "a mouse is not this machine");
 
 	let mut armed = true;
 	assert!(!sense::battery_fires(Some(9), 0, &mut armed), "0 turns it off");

@@ -8,7 +8,29 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// `pair` names the two folders: project key, the root here and the far path.
+/// The name of two folders: the project key, the root here and the far path. One base per pair: two clones of one
+/// project on a node never share one.
+pub fn pair(key: &str, root: &Path, far: &str) -> String {
+	format!("{key}\n{}\n{far}", root.display())
+}
+
+/// Take into the base of `peer` and `pair` what a pass opened by `peer` left equal on both sides: a path's new
+/// version, or `None` once it is removed. Without this the next pass from here would take an old version for the
+/// last common one. Nothing when this node keeps no base for them.
+pub fn served(paths: &Paths, peer: &str, pair: &str, news: &BTreeMap<String, Option<Have>>) -> Result<()> {
+	if news.is_empty() || !base_file(paths, peer, pair).exists() {
+		return Ok(());
+	}
+	let mut b = base(paths, peer, pair);
+	for (p, h) in news {
+		match h {
+			Some(h) => b.insert(p.clone(), h.clone()),
+			None => b.remove(p),
+		};
+	}
+	save_base(paths, peer, pair, &b)
+}
+
 fn base_file(paths: &Paths, peer: &str, pair: &str) -> PathBuf {
 	let key = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(pair))[..16];
 	paths.workspace_bases().join(format!("{peer}-{key}.json"))

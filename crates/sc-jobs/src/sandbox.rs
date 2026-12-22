@@ -168,6 +168,10 @@ impl Sandbox {
 					w.push("--share-net".into());
 				}
 				w.extend(["--die-with-parent".into(), "--new-session".into()]);
+				// bubblewrap drops them itself, except for root.
+				if os::is_root() {
+					w.extend(["--cap-drop".into(), "ALL".into()]);
+				}
 				let binds: Vec<PathBuf> = self
 					.cfg
 					.ro_binds

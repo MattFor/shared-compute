@@ -14,21 +14,19 @@ pub type Base = BTreeMap<String, Have>;
 /// One operation of a pass. `expect` is what the target must hold just before the write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-	/// Copy the far file here.
+	/// Copy the far file here; what is here goes into this node's bin first.
 	Pull {
 		/// The far file.
 		entry: FileEntry,
 		/// What is here now.
 		expect: Option<Have>,
 	},
-	/// Copy this file there; `bin`: what is there goes into the far bin first.
+	/// Copy this file there; what is there goes into the far bin first.
 	Push {
 		/// This file.
 		entry: FileEntry,
 		/// What is there now.
 		expect: Option<Have>,
-		/// Keep what is there in the bin.
-		bin: bool,
 	},
 	/// Move the file here into this node's bin.
 	RemoveHere {
@@ -101,7 +99,6 @@ pub fn plan(
 		let op = match (le, re) {
 			(Some(e), _) if one_way => Op::Push {
 				entry: e.clone(),
-				bin: r.is_some() && r.as_ref() != b,
 				expect: r,
 			},
 			(None, Some(_)) if one_way => Op::RemoveThere {
@@ -124,7 +121,6 @@ pub fn plan(
 				Some(e) => Op::Push {
 					entry: e.clone(),
 					expect: r,
-					bin: false,
 				},
 				None => Op::RemoveThere {
 					path: path.clone(),
@@ -139,7 +135,6 @@ pub fn plan(
 			(Some(e), None) => Op::Push {
 				entry: e.clone(),
 				expect: None,
-				bin: false,
 			},
 			(Some(h), Some(t)) => {
 				let n = name(path);
@@ -163,7 +158,27 @@ pub fn plan(
 		};
 		p.ops.push(op);
 	}
+	// A file that one side's new rule hides looks deleted there: only the next pass, with the same rules on both
+	// sides, can tell.
+	if p.ops.iter().any(|op| holds_rules(op.path())) {
+		let Plan { ops, skipped } = &mut p;
+		ops.retain(|op| match op {
+			Op::RemoveHere { path, .. } | Op::RemoveThere { path, .. } if !holds_rules(path) => {
+				skipped.push(format!(
+					"{path}: the ignore rules change in this pass, so the next pass decides"
+				));
+				false
+			}
+			_ => true,
+		});
+	}
 	p
+}
+
+/// Whether `path` is a file of ignore rules.
+fn holds_rules(path: &str) -> bool {
+	let name = path.rsplit('/').next().unwrap_or(path);
+	[".gitignore", ".ignore", sc_jobs::manifest::IGNORE_FILE].contains(&name)
 }
 
 /// The base after a pass: each path both sides held equal, found equal or written by an operation in `done` (paths

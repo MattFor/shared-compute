@@ -133,6 +133,11 @@ pub(crate) fn default_dirs(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// `[presence] source` when the config names none.
 pub const PRESENCE_SOURCE: &str = if cfg!(target_os = "macos") { "ioreg" } else { "x11" };
 
+/// Whether this process runs as root.
+pub fn is_root() -> bool {
+	rustix::process::geteuid().is_root()
+}
+
 /// The OS host name.
 pub fn hostname() -> String {
 	rustix::system::uname().nodename().to_string_lossy().into_owned()
@@ -195,6 +200,15 @@ pub(crate) fn in_session(p: &sysinfo::Process, leader: sysinfo::Pid) -> bool {
 pub fn kill_tree(pid: u32) {
 	if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
 		let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
+	}
+}
+
+/// Whether group `pid` holds only processes that this user may not signal: what a job started as root. `None` when it
+/// is empty.
+pub fn group_is_foreign(pid: u32) -> Option<bool> {
+	match rustix::process::test_kill_process_group(rustix::process::Pid::from_raw(pid as i32)?) {
+		Ok(()) => Some(false),
+		Err(e) => (e == rustix::io::Errno::PERM).then_some(true),
 	}
 }
 

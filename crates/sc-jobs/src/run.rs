@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, watch};
 
 /// Largest `Output` chunk.
 pub const OUTPUT_CHUNK: usize = 64 << 10;
+/// Most output taken after a command ended: its two pipes, the chunks being read and those queued hold less.
+const DRAIN_BYTES: usize = 1 << 20;
 
 /// Why a job is being stopped from outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,18 @@ pub(crate) async fn or_kill<T>(kill: &mut KillRx, fut: impl Future<Output = T>) 
 	tokio::select! {
 		v = fut => Ok(v),
 		k = killed(kill) => Err(k),
+	}
+}
+
+/// [`or_kill`] once the command ended: the time limit is the command's, and stops nothing after it. False when a kill
+/// came first.
+async fn or_stop(kill: &mut KillRx, fut: impl Future<Output = ()>) -> bool {
+	let stop = async {
+		let _ = kill.wait_for(|k| k.is_some_and(|k| k != Kill::Timeout)).await;
+	};
+	tokio::select! {
+		() = fut => true,
+		() = stop => false,
 	}
 }
 
@@ -296,9 +310,21 @@ pub(crate) fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
 	os::which(prog, path_env)
 }
 
+/// The file that `prog` starts on Windows, whose own search finds only `.exe` files: npm's programs are `.cmd` files.
+/// `sh`, which starts coding agents, is rarely on `PATH` but always comes with Git. `None` leaves it to the system.
+fn windows_program(path_env: &str, prog: &str) -> Option<PathBuf> {
+	which(path_env, prog).or_else(|| {
+		let near = which(path_env, "git").and_then(|g| Some(g.parent()?.parent()?.join(r"bin\sh.exe")));
+		let usual = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\sh.exe"));
+		(prog == "sh")
+			.then(|| near.into_iter().chain(usual).find(|p| p.is_file()))
+			.flatten()
+	})
+}
+
 /// Words that run shell text given after them, or `None` for `cmd`, which takes the text as written (see
 /// `os::shell`). Unix always uses `sh`; on Windows `jobs.shell` decides (`auto` is `cmd`).
-fn shell_words(kind: JobShell, path_env: &str) -> Option<Vec<String>> {
+fn shell_words(kind: JobShell) -> Option<Vec<String>> {
 	let words = |w: &[&str]| Some(w.iter().map(|s| s.to_string()).collect());
 	if cfg!(unix) {
 		return words(&["sh", "-c"]);
@@ -306,14 +332,7 @@ fn shell_words(kind: JobShell, path_env: &str) -> Option<Vec<String>> {
 	match kind {
 		JobShell::Auto | JobShell::Cmd => None,
 		JobShell::Powershell => words(&["powershell", "-NoProfile", "-NonInteractive", "-Command"]),
-		JobShell::Sh => {
-			let git = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\sh.exe"));
-			let sh = which(path_env, "sh").or(git.filter(|p| p.is_file()));
-			Some(vec![
-				sh.map_or_else(|| "sh".into(), |p| p.to_string_lossy().into_owned()),
-				"-c".into(),
-			])
-		}
+		JobShell::Sh => words(&["sh", "-c"]),
 	}
 }
 
@@ -333,7 +352,7 @@ pub(crate) struct Launch<'a> {
 impl Launch<'_> {
 	/// The job's shell text: `sh -c TEXT` on Unix (through `command_in_cgroup`), on Windows what `jobs.shell` says.
 	pub fn shell_in_cgroup(&self, text: &str, dir: &Path, cg: Option<&os::CgroupKill>) -> (Command, Option<PathBuf>) {
-		match shell_words(self.shell, self.path_env) {
+		match shell_words(self.shell) {
 			Some(mut w) => {
 				w.push(text.into());
 				self.command_in_cgroup(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir, cg)
@@ -469,7 +488,8 @@ impl Launch<'_> {
 		let cmd = match self.sandbox {
 			None => {
 				all.extend(words.iter().map(|w| w.to_string()));
-				let mut c = std::process::Command::new(&all[0]);
+				let found = windows_program(self.path_env, &all[0]).filter(|_| cfg!(windows));
+				let mut c = std::process::Command::new(found.as_deref().unwrap_or(Path::new(&all[0])));
 				c.args(&all[1..]);
 				let mut cmd = self.plain(c, dir, setsid.is_some());
 				if scope_dir.is_some() {
@@ -503,9 +523,66 @@ impl Launch<'_> {
 	}
 }
 
+/// How long a killed job's root processes have to end, after each signal.
+#[cfg(unix)]
+const ROOT_END: Duration = Duration::from_secs(5);
+
 fn kill_group(pid: Option<u32>) {
 	if let Some(p) = pid {
 		os::kill_tree(p);
+	}
+}
+
+/// Stop what a job still runs as root in its process group (through sudo or doas) after [`kill_group`]: only root may
+/// signal it. It is asked to end first, since it may be a package manager, and killed [`ROOT_END`] later. Where neither
+/// allows `kill` it runs on, and the job's output says so.
+#[cfg(unix)]
+async fn end_root(pid: Option<u32>, sink: &mut Sink) {
+	let Some(pid) = pid else { return };
+	let foreign = || os::group_is_foreign(pid) == Some(true);
+	// While a process of this user is on its way out, the group does not count as root's.
+	let own = async {
+		while os::group_is_foreign(pid) == Some(false) {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	};
+	let _ = tokio::time::timeout(Duration::from_secs(1), own).await;
+	if !foreign() {
+		return;
+	}
+	let kill = async |by: &str, args: &[&str]| {
+		let mut c = Command::new(by);
+		c.args(["-n", "kill"]).args(args).kill_on_drop(true);
+		c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+		let done = tokio::time::timeout(ROOT_END, c.status()).await;
+		done.is_ok_and(|r| r.is_ok_and(|s| s.success()))
+	};
+	let mut by = None;
+	for b in ["sudo", "doas"] {
+		if by.is_none() && kill(b, &["-l"]).await {
+			by = Some(b);
+		}
+	}
+	for (by, signal) in by.into_iter().flat_map(|b| [(b, "TERM"), (b, "KILL")]) {
+		// The exit code says little: BusyBox sends the signal and fails over the `--`, without which some versions of
+		// procps read `-123` as `-1`, every process.
+		kill(by, &["-s", signal, "--", &format!("-{pid}")]).await;
+		let gone = async {
+			while foreign() {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		};
+		if tokio::time::timeout(ROOT_END, gone).await.is_ok() {
+			return;
+		}
+	}
+	if foreign() {
+		tracing::warn!("an ended job still runs a command as root (process group {pid})");
+		let note = sink.send(JobMsg::Output {
+			stream: Stream::Stderr,
+			data: b"shared-compute: a command of this job still runs as root: no rule allows kill here\n".to_vec(),
+		});
+		let _ = tokio::time::timeout(Duration::from_secs(1), note).await;
 	}
 }
 
@@ -553,9 +630,21 @@ pub(crate) async fn run_cmd(
 	let mut stopped = None;
 	let status = loop {
 		tokio::select! {
-			Some((stream, data)) = orx.recv() => sink.send(JobMsg::Output { stream, data }).await,
+			Some((stream, data)) = orx.recv() => {
+				let send = sink.send(JobMsg::Output { stream, data });
+				tokio::pin!(send);
+				// A reader that does not read must not hold back a kill: the next turn takes it.
+				let why = or_kill(kill, &mut send).await.err();
+				if why == Some(Kill::Timeout) && matches!(child.try_wait(), Ok(Some(_))) {
+					or_stop(kill, send).await;
+				}
+			}
 			st = child.wait() => break st,
 			k = killed(kill) => {
+				// The limit is the command's: one that comes after its end stops nothing.
+				if k == Kill::Timeout && let Ok(Some(st)) = child.try_wait() {
+					break Ok(st);
+				}
 				stopped = Some(k);
 				let cg_killed = cgroup.as_deref().is_some_and(os::kill_cgroup);
 				if cg_killed {
@@ -573,21 +662,44 @@ pub(crate) async fn run_cmd(
 						tracing::info!("killed {n} processes that had left the job's process group");
 					}
 				}
+				#[cfg(unix)]
+				{
+					// `sudo` itself may be the child, so its end is not waited for without a limit.
+					let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+					end_root(pid, sink).await;
+				}
 				break child.wait().await;
 			}
 		}
 	};
 	kill_group(pid);
-	let drain = async {
-		while let Some((stream, data)) = orx.recv().await {
-			sink.send(JobMsg::Output { stream, data }).await;
+	#[cfg(unix)]
+	if stopped.is_none() {
+		end_root(pid, sink).await;
+	}
+	// The rest of the output. A process that left the group may hold the pipes open or go on writing: 2 s of waiting
+	// for more, and what the pipes and the queue can hold, are its bounds. A slow link has no part in them.
+	let (mut wait, mut left) = (Duration::from_secs(2), DRAIN_BYTES);
+	while left > 0 {
+		let t = Instant::now();
+		let Ok(Some((stream, data))) = tokio::time::timeout(wait, orx.recv()).await else {
+			break;
+		};
+		wait = wait.saturating_sub(t.elapsed());
+		left = left.saturating_sub(data.len());
+		let send = sink.send(JobMsg::Output { stream, data });
+		if stopped.is_some() {
+			let _ = tokio::time::timeout(wait, send).await;
+		} else if !or_stop(kill, send).await {
+			break;
 		}
-	};
-	let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+	}
 	for r in readers {
 		r.abort();
 	}
-	if let Some(k) = stopped {
+	// A kill after the command's end counts too, since output may be missing; the time limit does not.
+	let after = kill.borrow().filter(|k| *k != Kill::Timeout);
+	if let Some(k) = stopped.or(after) {
 		return Err(Stop::Kill(k));
 	}
 	let st = status.map_err(|e| Stop::Fail(format!("waiting for the command: {e}")))?;

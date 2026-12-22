@@ -694,7 +694,7 @@ async fn keys(node: &Arc<Node>, key: &Key, line: &'static str, planned: Instant)
 	};
 	let a = sc_agents::adapter(&key.0).ok_or("no such agent")?;
 	let marker = a.prompt_marker().ok_or("no prompt marker")?;
-	let path = node.path_env.clone();
+	let path = node.path_env();
 	let (node, key) = (Arc::clone(node), key.clone());
 	// An agent may draw its prompt only after its stop hook: look again until SETTLE after the stop event.
 	let again = move || {

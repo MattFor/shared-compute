@@ -1,7 +1,7 @@
 //! Team commands: invite, and group ls, show, create, set, kick, leave.
 
 use crate::out::{self, row};
-use crate::{GroupCmd, parse_grants, parse_permission, reload, unexpected};
+use crate::{GroupCmd, expect_ok, parse_grants, parse_permission, reload, unexpected};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use clap::builder::BoolishValueParser;
@@ -493,9 +493,14 @@ async fn after_kick(paths: &Paths, group: &str, peer: &str) {
 	}
 }
 
-/// Bind listeners for `invite --listen [ADDR]`: ADDR always; without it, only when there is none yet, port 7810 of
-/// this machine's private addresses ([`sc_daemon::private_listen`]). Says what opened, and returns it.
+/// Listen for `invite --listen [ADDR]`: on ADDR, or without it on port 7810 of this machine's private addresses,
+/// whatever network it is on ([`sc_daemon::PRIVATE_LISTEN`]). Says what opened, and returns it.
 async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
+	let addr = if addr.is_empty() {
+		sc_daemon::PRIVATE_LISTEN
+	} else {
+		addr
+	};
 	let bound = || async {
 		match connect(paths, true).await?.request(&ApiRequest::Status).await? {
 			ApiResponse::Status(s) => Ok::<_, anyhow::Error>(s.listen),
@@ -503,50 +508,59 @@ async fn listen(paths: &Paths, addr: &str) -> Result<Vec<String>> {
 		}
 	};
 	let before = bound().await?;
-	if addr.is_empty() && !before.is_empty() {
-		return Ok(Vec::new());
-	}
-	let want = if addr.is_empty() {
-		sc_daemon::private_listen()
-	} else {
-		vec![addr.to_string()]
-	};
-	if want.is_empty() {
-		bail!(
-			"this machine has no private address (10.x, 172.16-31.x, 192.168.x, fc00::/7) to listen on: name one with \
-			 `invite --listen ADDR`, such as a VPN address (never a public address)"
-		)
-	}
-	let mut failed = Vec::new();
-	for a in &want {
-		match connect(paths, true)
-			.await?
-			.request(&ApiRequest::Listen { addr: a.clone() })
-			.await?
-		{
-			ApiResponse::Ok => {}
-			ApiResponse::Error { message } => failed.push(message),
-			other => return Err(unexpected(other)),
-		}
-	}
-	if failed.len() == want.len() {
-		bail!("{}", failed.join("; "))
-	}
-	for f in &failed {
-		eprintln!("shared-compute: {f}");
-	}
-	let new: Vec<String> = bound().await?.into_iter().filter(|a| !before.contains(a)).collect();
+	let request = ApiRequest::Listen { addr: addr.into() };
+	expect_ok(connect(paths, true).await?.request(&request).await?)?;
+	let now = bound().await?;
+	let new: Vec<String> = now.iter().filter(|a| !before.contains(a)).cloned().collect();
 	if new.is_empty() {
-		eprintln!("this node listens on {} already", want.join(", "));
+		eprintln!("this node listens on {} already", now.join(", "));
 	} else {
 		eprintln!(
-			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}; to close it, remove it \
-			 there and restart the daemon",
+			"opened a TCP listener on {} for links and joins, kept in `[listen] tcp` in {}",
 			new.join(", "),
 			paths.config_file().display()
 		);
 	}
 	Ok(new)
+}
+
+/// `invite --hub`: wait at the hub `at` from now on, and say so.
+async fn choose_hub(paths: &Paths, at: &str) -> Result<()> {
+	let request = ApiRequest::Hub { at: at.into() };
+	expect_ok(connect(paths, true).await?.request(&request).await?)?;
+	eprintln!(
+		"this node waits at the hub {} from now on, for links and later invites; to leave it, remove `[hub]` from {} \
+		 and run `shared-compute daemon --reload`",
+		sc_transport::hub::address(at)?,
+		paths.config_file().display()
+	);
+	Ok(())
+}
+
+/// `hub`: be a meeting point for nodes on different networks, until the process ends (DESIGN.md, Hub).
+pub async fn hub(listen: Vec<std::net::SocketAddr>, allow: &[String], mbit: u32) -> Result<i32> {
+	let allow: Vec<[u8; 32]> = (allow.iter())
+		.map(|a| sc_transport::hub::parse_id(a.rsplit('/').next().unwrap_or(a)))
+		.collect::<Result<_>>()?;
+	let mut listeners = Vec::new();
+	for a in listen {
+		let l = tokio::net::TcpListener::bind(a)
+			.await
+			.with_context(|| format!("listening on {a}"))?;
+		eprintln!("hub: listening on {}", l.local_addr()?);
+		listeners.push(l);
+	}
+	eprintln!(
+		"hub: {}; all together get {mbit} Mbit/s. A machine uses it with `shared-compute invite --hub HOST`, HOST \
+		 being this machine's address or name on the internet. Ctrl-C ends it.",
+		if allow.is_empty() {
+			"anyone may meet here (`--allow ID` lets only some nodes wait)".to_string()
+		} else {
+			format!("only {} nodes may wait here", allow.len())
+		}
+	);
+	sc_transport::hub::serve(listeners, allow, mbit).await;
+	Ok(0)
 }
 
 /// `invite`: the code alone on stdout, then the join lines and each joiner on stderr. Exit 0 when a machine joined.
@@ -555,7 +569,7 @@ pub async fn invite(
 	group: String,
 	ttl_s: u64,
 	uses: u32,
-	listen_at: Option<String>,
+	(listen_at, hub_at): (Option<String>, Option<String>),
 	no_mdns: bool,
 ) -> Result<i32> {
 	if !is_name(&group) {
@@ -565,6 +579,9 @@ pub async fn invite(
 		Some(addr) => listen(paths, addr).await?,
 		None => Vec::new(),
 	};
+	if let Some(at) = &hub_at {
+		choose_hub(paths, at).await?;
+	}
 	let mut c = connect(paths, true).await?;
 	c.start(&ApiRequest::Invite {
 		group: group.clone(),
@@ -574,8 +591,16 @@ pub async fn invite(
 	})
 	.await?;
 	match c.next().await? {
-		Some(ApiResponse::Invited { code, listen }) => {
+		Some(ApiResponse::Invited {
+			code,
+			listen,
+			hub_error,
+		}) => {
 			println!("{code}");
+			if let Some(e) = hub_error {
+				eprintln!("shared-compute: {e}: this code works on the local network only");
+			}
+			let anywhere = code.contains('@');
 			let machines = if uses == 1 {
 				"one machine".to_string()
 			} else {
@@ -583,13 +608,15 @@ pub async fn invite(
 			};
 			let mdns = !no_mdns && sc_config::Config::load(paths).is_ok_and(|c| c.discovery.invite_mdns);
 			let mut lines = Vec::new();
-			if mdns {
+			if anywhere {
+				lines.push(format!("  shared-compute join {code}   (from any network)"));
+			} else if mdns {
 				lines.push(format!(
 					"  shared-compute join {code}   (finds this node on the local network)"
 				));
 			}
 			lines.extend(listen.iter().map(|a| format!("  shared-compute join {code} --at {a}")));
-			if listen.is_empty() {
+			if listen.is_empty() && !anywhere {
 				lines.push(format!(
 					"  shared-compute join {code} --at HOST:PORT   (HOST: an address of this machine the joiner can \
 					 reach; PORT: see `shared-compute status`)"
@@ -628,9 +655,14 @@ pub async fn invite(
 	}
 	if !opened.is_empty() {
 		eprintln!(
-			"the listener on {} stays open for links and later invites; to close it, remove it from `[listen] tcp` in \
-			 {} and restart the daemon",
+			"the listener on {} stays open for links and later invites{}; to close it, remove it from `[listen] tcp` \
+			 in {} and run `shared-compute daemon --reload`",
 			opened.join(", "),
+			if listen_at.is_some_and(|a| a.is_empty()) {
+				", on every network this machine joins (`invite --listen ADDR` names one address)"
+			} else {
+				""
+			},
 			paths.config_file().display()
 		);
 	}

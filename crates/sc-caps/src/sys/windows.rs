@@ -62,9 +62,25 @@ pub(crate) fn idle_ms(_path_env: &str) -> Option<u64> {
 	None
 }
 
-/// None: Windows has no login shell to ask.
-pub(crate) async fn login_path() -> Option<String> {
+/// Nothing: installers add their folder to the `PATH` in the registry.
+pub(crate) const BINS: &[&str] = &[];
+
+/// None: Windows has no login shell.
+pub(crate) async fn login_shell() -> Option<String> {
 	None
+}
+
+/// The `PATH` a new logon would get, from the registry: the machine's, then the user's. The daemon's own is as old as
+/// the daemon.
+pub(crate) async fn login_path() -> Option<String> {
+	let own = std::env::var("PATH").unwrap_or_default();
+	let ps = crate::which("powershell", &own).unwrap_or_else(|| "powershell.exe".into());
+	let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+		'Machine', 'User' | ForEach-Object { [Environment]::GetEnvironmentVariable('Path', $_) }";
+	let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+	let o = crate::run(&ps, &args, None, &[]).await.filter(|o| o.ok)?;
+	let path: Vec<&str> = o.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+	(!path.is_empty()).then(|| path.join(";"))
 }
 
 /// None: a Windows desktop session needs no variables passed on.

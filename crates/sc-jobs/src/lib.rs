@@ -32,6 +32,9 @@ pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 pub use sandbox::{cleanup_leftover_containers, node_tag};
 
+/// Why a job that needs root is refused.
+pub(crate) const NO_ROOT: &str = "a sandboxed job or one of a group's node gets no root";
+
 /// Why a group job is refused when this node never sandboxes jobs.
 pub const GROUP_SANDBOX_REFUSAL: &str = "this job comes from a group member, so this group's jobs must run in a sandbox; the refusing node has [jobs] sandbox = \"never\". Set [jobs] sandbox = \"group\" or this group's sandbox = false there.";
 

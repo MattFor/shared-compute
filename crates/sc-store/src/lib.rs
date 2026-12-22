@@ -44,6 +44,14 @@ pub struct InboxRecord {
 	pub group: Option<String>,
 }
 
+/// A line of `inbox.jsonl`: a message, or that a session read one (the text is not written again).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum InboxLine {
+	Message(Box<InboxRecord>),
+	Read { read: MsgId, by: SessionAddr },
+}
+
 /// An envelope this node originated and keeps until the destination acknowledges it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutboxRecord {
@@ -288,12 +296,22 @@ impl Store {
 		}
 		let mut inbox: Vec<InboxRecord> = Vec::new();
 		let mut at: HashMap<MsgId, usize> = HashMap::new();
-		for r in read_lines::<InboxRecord>(&paths.inbox())? {
-			match at.get(&r.item.id) {
-				Some(&i) => inbox[i] = r,
-				None => {
-					at.insert(r.item.id, inbox.len());
-					inbox.push(r);
+		for l in read_lines::<InboxLine>(&paths.inbox())? {
+			match l {
+				// Older versions wrote the whole message again for each reader.
+				InboxLine::Message(r) => match at.get(&r.item.id) {
+					Some(&i) => inbox[i] = *r,
+					None => {
+						at.insert(r.item.id, inbox.len());
+						inbox.push(*r);
+					}
+				},
+				InboxLine::Read { read, by } => {
+					if let Some(&i) = at.get(&read)
+						&& !inbox[i].read_by.contains(&by)
+					{
+						inbox[i].read_by.push(by);
+					}
 				}
 			}
 		}
@@ -463,6 +481,11 @@ impl Store {
 			.count()
 	}
 
+	/// Every message kept here, oldest first.
+	pub fn inbox_all(&self) -> Vec<InboxRecord> {
+		self.lock().inbox.to_vec()
+	}
+
 	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
 	pub fn inbox_for(&self, session: &sc_proto::SessionInfo, include_read: bool) -> Vec<InboxItem> {
 		let addr = addr_of(session);
@@ -497,7 +520,11 @@ impl Store {
 			.filter(|r| ids.contains(&r.item.id) && !r.read_by.contains(session))
 		{
 			r.read_by.push(session.clone());
-			append(&mut inner.files.inbox, &*r)?;
+			let line = InboxLine::Read {
+				read: r.item.id,
+				by: session.clone(),
+			};
+			append(&mut inner.files.inbox, &line)?;
 		}
 		Ok(())
 	}
@@ -1097,6 +1124,12 @@ mod tests {
 		s.inbox_mark_read(&[to_me.id, all.id], &addr_of(&me)).unwrap();
 		assert!(s.inbox_for(&me, false).is_empty());
 		assert_eq!(s.inbox_for(&other, false).len(), 1, "read state is per session");
+		let file = std::fs::read_to_string(p.inbox()).unwrap();
+		assert_eq!(
+			file.matches("for claude").count(),
+			1,
+			"a reader does not write the text again"
+		);
 		drop(s);
 		let s = Store::open(&p).unwrap();
 		let got = s.inbox_for(&me, true);

@@ -1,10 +1,12 @@
 //! How links are made: a byte stream to a peer. The mesh does the handshake on top.
 
 use sc_config::DialSpec;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+pub mod hub;
 pub mod local;
 
 /// Read half of a connection.
@@ -119,6 +121,12 @@ pub async fn dial(spec: &DialSpec, vars: &[(&str, &str)]) -> Result<Conn, DialEr
 			let (r, w) = s.into_split();
 			Ok(from_halves(Box::new(r), Box::new(w), &format!("tcp {peer}")))
 		}
+		DialSpec::Hub(t) => {
+			let to: hub::HubAddr = t.trim().parse().map_err(|e| DialError::Other(format!("{e:#}")))?;
+			let s = (hub::ask(&to.at, hub::To::Id(to.id)).await).map_err(|e| DialError::Unreachable(e.to_string()))?;
+			let (r, w) = s.into_split();
+			Ok(from_halves(Box::new(r), Box::new(w), &format!("hub {peer}")))
+		}
 		DialSpec::Unix(t) => {
 			let path = sc_config::expand_home(&sc_config::fill(t.trim(), vars));
 			let s = connect(&path.display().to_string(), local::connect(&path)).await?;
@@ -226,6 +234,17 @@ pub fn from_halves(reader: BoxRead, writer: BoxWrite, label: &str) -> Conn {
 		label: label.into(),
 		child: None,
 		stderr_tail: Default::default(),
+	}
+}
+
+/// What a connection from `ip` counts against: its address; for IPv6 its /64, which one host can fill.
+pub fn source(ip: IpAddr) -> IpAddr {
+	match ip.to_canonical() {
+		IpAddr::V6(v6) => {
+			let s = v6.segments();
+			IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
+		}
+		v4 => v4,
 	}
 }
 

@@ -6,6 +6,7 @@
 use sc_proto::api::{Activity, InboxItem, Pane};
 use sc_proto::{SessionInfo, now_ms};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
 
@@ -45,7 +46,8 @@ pub trait AgentAdapter: Send + Sync {
 		None
 	}
 
-	/// Whether `p` is one of this agent's processes (default: one of its names is in `process_names`).
+	/// Whether `p` is one of this agent's processes (default: one of its names is in `process_names`). Only `names`
+	/// and `cmdline` of `p` are sure to be set: the rest is read of the processes this accepts.
 	fn owns(&self, p: &ProcInfo) -> bool {
 		p.names.iter().any(|n| self.process_names().contains(&n.as_str()))
 	}
@@ -60,6 +62,11 @@ pub trait AgentAdapter: Send + Sync {
 	/// The session run by process `p` (default: `session_of(p.pid, p.cwd)`).
 	fn session_of_proc(&self, p: &ProcInfo, home: &Path) -> Option<SessionInfo> {
 		self.session_of(p.pid, &p.cwd, home)
+	}
+
+	/// [`AgentAdapter::session_of_proc`] in a look at many processes: `files` keeps what it read of the home folder.
+	fn session_in(&self, p: &ProcInfo, files: &Files) -> Option<SessionInfo> {
+		self.session_of_proc(p, files.home)
 	}
 
 	/// Hook events fired when the user submits a prompt (not registered by `hook_events`).
@@ -158,6 +165,26 @@ pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
 		.join(format!("{id}.jsonl"))
 }
 
+/// Where the transcript of session `id` is now: [`claude_transcript`], or the folder the session started in when it
+/// changed its folder since. `id` must be a plain name.
+pub fn claude_transcript_of(home: &Path, cwd: &str, id: &str) -> PathBuf {
+	let path = claude_transcript(home, cwd, id);
+	if path.is_file() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+		return path;
+	}
+	let projects = path
+		.parent()
+		.and_then(Path::parent)
+		.and_then(|p| std::fs::read_dir(p).ok());
+	projects
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|e| e.path().join(format!("{id}.jsonl")))
+		.find(|p| p.is_file())
+		.unwrap_or(path)
+}
+
 /// Bytes of Claude Code's settings file read at most.
 const CLAUDE_SETTINGS_MAX: u64 = 1 << 20;
 
@@ -254,10 +281,11 @@ pub fn discover_all(home: &Path) -> Vec<SessionInfo> {
 }
 
 fn discover_all_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
-	let mine = my_procs(procs);
+	let mine = my_procs(procs, &|p| adapters.iter().any(|a| a.owns(p)));
+	let files = Files::new(home);
 	adapters
 		.iter()
-		.flat_map(|a| sessions_among(a.as_ref(), home, &mine))
+		.flat_map(|a| sessions_among(a.as_ref(), &files, &mine))
 		.collect()
 }
 
@@ -386,8 +414,8 @@ pub(crate) fn terminal_ui(a: &dyn AgentAdapter, procs: &dyn Procs, cwd: &Path) -
 	let mut found: Vec<(u64, u32)> = procs
 		.pids()
 		.into_iter()
-		.filter_map(|pid| procs.read(pid))
-		.filter(|p| p.user.as_ref() == Some(&me) && p.cwd == cwd && a.owns(p) && !a.hosts_clients(p))
+		.filter_map(|pid| procs.read_if(pid, &|p| a.owns(p) && !a.hosts_clients(p)))
+		.filter(|p| p.user.as_ref() == Some(&me) && p.cwd == cwd)
 		.filter_map(|p| Some((p.terminal?, p.pid)))
 		.collect();
 	found.sort_unstable();
@@ -480,6 +508,10 @@ pub(crate) trait Procs {
 	fn pids(&self) -> Vec<u32>;
 	/// One process.
 	fn read(&self, pid: u32) -> Option<ProcInfo>;
+	/// One process, when `want` accepts its `names` and `cmdline`.
+	fn read_if(&self, pid: u32, want: &dyn Fn(&ProcInfo) -> bool) -> Option<ProcInfo> {
+		self.read(pid).filter(|p| want(p))
+	}
 	/// `key` from the environment process `pid` started with.
 	fn env_var(&self, pid: u32, key: &str) -> Option<String>;
 	/// The user this process runs as, as [`ProcInfo::user`] gives it.
@@ -496,6 +528,13 @@ impl Procs for ProcFs<'_> {
 	}
 	fn read(&self, pid: u32) -> Option<ProcInfo> {
 		ProcInfo::read(self.0, pid)
+	}
+	fn read_if(&self, pid: u32, want: &dyn Fn(&ProcInfo) -> bool) -> Option<ProcInfo> {
+		if !want(&ProcInfo::named(self.0, pid)) {
+			return None;
+		}
+		// Again: it may have started another program between the two reads.
+		self.read(pid).filter(|p| want(p))
 	}
 	fn env_var(&self, pid: u32, key: &str) -> Option<String> {
 		environ_var(self.0, pid, key)
@@ -579,6 +618,28 @@ pub struct ProcInfo {
 }
 
 impl ProcInfo {
+	/// Only the `names` and `cmdline` of process `pid`: two files of the five that [`ProcInfo::read`] needs, and not
+	/// the costly ones.
+	fn named(root: &Path, pid: u32) -> Self {
+		let dir = root.join(pid.to_string());
+		let argv: Vec<String> = std::fs::read(dir.join("cmdline"))
+			.unwrap_or_default()
+			.split(|b| *b == 0)
+			.filter(|a| !a.is_empty())
+			.map(|a| String::from_utf8_lossy(a).into_owned())
+			.collect();
+		let comm = std::fs::read_to_string(dir.join("comm"))
+			.ok()
+			.map(|c| c.trim().to_string());
+		Self {
+			root: root.to_path_buf(),
+			pid,
+			names: names_of(comm, &argv),
+			cmdline: argv.join(" "),
+			..Self::default()
+		}
+	}
+
 	/// Read process `pid` from the proc file system at `root`.
 	pub fn read(root: &Path, pid: u32) -> Option<Self> {
 		let dir = root.join(pid.to_string());
@@ -594,26 +655,13 @@ impl ProcInfo {
 			.get(19)
 			.and_then(|t| t.parse::<u64>().ok())
 			.and_then(|t| Some(boot_ms(root)? + t * 10));
-		let argv: Vec<String> = std::fs::read(dir.join("cmdline"))
-			.unwrap_or_default()
-			.split(|b| *b == 0)
-			.filter(|a| !a.is_empty())
-			.map(|a| String::from_utf8_lossy(a).into_owned())
-			.collect();
-		let comm = std::fs::read_to_string(dir.join("comm"))
-			.ok()
-			.map(|c| c.trim().to_string());
-		let names = names_of(comm, &argv);
 		Some(Self {
-			root: root.to_path_buf(),
-			pid,
 			ppid,
-			names,
-			cmdline: argv.join(" "),
 			cwd: std::fs::read_link(dir.join("cwd")).unwrap_or_default(),
 			started_ms,
 			user: uid_of(&dir),
 			terminal,
+			..Self::named(root, pid)
 		})
 	}
 }
@@ -666,26 +714,26 @@ fn environ_var(root: &Path, pid: u32, key: &str) -> Option<String> {
 	})
 }
 
-/// The live processes that run as this user (another user's agents are not this node's to announce, and their
-/// session files are not in this home): one read of the process table.
-fn my_procs(procs: &dyn Procs) -> Vec<ProcInfo> {
+/// The live processes that `want` accepts ([`AgentAdapter::owns`]) and that run as this user (another user's agents
+/// are not this node's to announce, and their session files are not in this home): one read of the process table.
+fn my_procs(procs: &dyn Procs, want: &dyn Fn(&ProcInfo) -> bool) -> Vec<ProcInfo> {
 	let Some(me) = procs.me() else {
 		return Vec::new();
 	};
 	procs
 		.pids()
 		.into_iter()
-		.filter_map(|pid| procs.read(pid))
+		.filter_map(|pid| procs.read_if(pid, want))
 		.filter(|p| p.user.as_ref() == Some(&me))
 		.collect()
 }
 
 /// Sessions of the processes among `mine` that `a` owns; each session id once.
-fn sessions_among(a: &dyn AgentAdapter, home: &Path, mine: &[ProcInfo]) -> Vec<SessionInfo> {
+fn sessions_among(a: &dyn AgentAdapter, files: &Files, mine: &[ProcInfo]) -> Vec<SessionInfo> {
 	let mut out: Vec<SessionInfo> = Vec::new();
 	for p in mine {
 		if a.owns(p)
-			&& let Some(s) = a.session_of_proc(p, home)
+			&& let Some(s) = a.session_in(p, files)
 			&& !out.iter().any(|x| x.id == s.id)
 		{
 			out.push(s);
@@ -696,7 +744,7 @@ fn sessions_among(a: &dyn AgentAdapter, home: &Path, mine: &[ProcInfo]) -> Vec<S
 
 /// Sessions of the live processes `a` owns that run as this user; each session id once.
 fn discover_in(a: &dyn AgentAdapter, home: &Path, procs: &dyn Procs) -> Vec<SessionInfo> {
-	sessions_among(a, home, &my_procs(procs))
+	sessions_among(a, &Files::new(home), &my_procs(procs, &|p| a.owns(p)))
 }
 
 fn whoami_in(adapters: &[Box<dyn AgentAdapter>], home: &Path, procs: &dyn Procs, start: u32) -> Option<SessionInfo> {
@@ -744,7 +792,32 @@ enum Out {
 	InjectSteps,
 }
 
+/// The session files of one home folder, each read once. An agent's files are the same for all its processes, and a
+/// machine can run many of them: a look at the process table must not cost processes times files. It lives for one
+/// look, so the next one sees new sessions.
+pub struct Files<'a> {
+	home: &'a Path,
+	codex: OnceCell<Vec<Rollout>>,
+	copilot: OnceCell<Vec<CopilotFolder>>,
+	cursor: OnceCell<Vec<(u64, Found)>>,
+	antigravity: OnceCell<Vec<Found>>,
+}
+
+impl<'a> Files<'a> {
+	/// Nothing read yet.
+	pub fn new(home: &'a Path) -> Self {
+		Self {
+			home,
+			codex: OnceCell::new(),
+			copilot: OnceCell::new(),
+			cursor: OnceCell::new(),
+			antigravity: OnceCell::new(),
+		}
+	}
+}
+
 /// What a session file says about one session.
+#[derive(Clone)]
 struct Found {
 	id: String,
 	cwd: Option<String>,
@@ -774,7 +847,7 @@ struct Agent {
 	wake: &'static [&'static str],
 	/// The empty-prompt marker for `keys` (only one verified on a live session).
 	marker: Option<&'static str>,
-	find: fn(&Path, &ProcInfo) -> Option<Found>,
+	find: fn(&Files, &ProcInfo) -> Option<Found>,
 }
 
 fn builtin() -> Vec<Agent> {
@@ -982,7 +1055,11 @@ impl AgentAdapter for Agent {
 	}
 
 	fn session_of_proc(&self, p: &ProcInfo, home: &Path) -> Option<SessionInfo> {
-		let f = (self.find)(home, p)?;
+		self.session_in(p, &Files::new(home))
+	}
+
+	fn session_in(&self, p: &ProcInfo, files: &Files) -> Option<SessionInfo> {
+		let f = (self.find)(files, p)?;
 		Some(SessionInfo {
 			agent: self.name.into(),
 			id: f.id,
@@ -1034,8 +1111,8 @@ fn file_name(p: &Path) -> String {
 }
 
 /// Claude Code: `sessions/<pid>.json` with `sessionId`, `cwd`, `startedAt`.
-fn claude_session(home: &Path, p: &ProcInfo) -> Option<Found> {
-	let f = agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
+fn claude_session(files: &Files, p: &ProcInfo) -> Option<Found> {
+	let f = agent_dir(files.home, "CLAUDE_CONFIG_DIR", ".claude")
 		.join("sessions")
 		.join(format!("{}.json", p.pid));
 	let v = read_json(&f)?;
@@ -1046,12 +1123,28 @@ fn claude_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 	})
 }
 
-/// Codex: the newest `sessions/YYYY/MM/DD/rollout-*.jsonl` whose first line (`session_meta`) has this cwd.
-fn codex_session(home: &Path, p: &ProcInfo) -> Option<Found> {
-	// The app server hosts many threads at once; whoami takes the thread from CODEX_THREAD_ID instead.
-	if p.cmdline.contains("app-server") {
-		return None;
-	}
+/// A Codex session file; its first line is read when a process asks for it.
+struct Rollout {
+	path: PathBuf,
+	head: OnceCell<Option<Found>>,
+}
+
+/// The first line (`session_meta`) of the rollout at `path`.
+fn rollout_head(path: &Path) -> Option<Found> {
+	let mut line = String::new();
+	std::io::BufReader::new(std::fs::File::open(path).ok()?.take(8 << 20))
+		.read_line(&mut line)
+		.ok()?;
+	let v: Value = serde_json::from_str(&line).ok()?;
+	Some(Found {
+		id: str_at(&v, "/payload/id")?,
+		cwd: Some(str_at(&v, "/payload/cwd")?),
+		started_ms: None,
+	})
+}
+
+/// The 64 newest `sessions/YYYY/MM/DD/rollout-*.jsonl`, newest first.
+fn rollouts(home: &Path) -> Vec<Rollout> {
 	fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 		for e in entries(dir) {
 			if e.is_dir() && depth > 0 {
@@ -1065,20 +1158,26 @@ fn codex_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 	walk(&agent_dir(home, "CODEX_HOME", ".codex").join("sessions"), 3, &mut files);
 	let mut files: Vec<(u64, PathBuf)> = files.into_iter().map(|f| (mtime_ms(&f), f)).collect();
 	files.sort_by_key(|f| std::cmp::Reverse(f.0));
+	files.truncate(64);
+	let rollout = |(_, path)| Rollout {
+		path,
+		head: OnceCell::new(),
+	};
+	files.into_iter().map(rollout).collect()
+}
+
+/// Codex: the newest rollout whose first line has this cwd.
+fn codex_session(files: &Files, p: &ProcInfo) -> Option<Found> {
+	// The app server hosts many threads at once; whoami takes the thread from CODEX_THREAD_ID instead.
+	if p.cmdline.contains("app-server") {
+		return None;
+	}
 	let cwd = path_str(&p.cwd);
-	files.iter().take(64).find_map(|(_, f)| {
-		let mut line = String::new();
-		std::io::BufReader::new(std::fs::File::open(f).ok()?.take(8 << 20))
-			.read_line(&mut line)
-			.ok()?;
-		let v: Value = serde_json::from_str(&line).ok()?;
-		(str_at(&v, "/payload/cwd")? == cwd).then_some(())?;
-		Some(Found {
-			id: str_at(&v, "/payload/id")?,
-			cwd: Some(cwd.clone()),
-			started_ms: None,
-		})
-	})
+	let all = files.codex.get_or_init(|| rollouts(files.home));
+	all.iter()
+		.filter_map(|r| r.head.get_or_init(|| rollout_head(&r.path)).as_ref())
+		.find(|f| f.cwd.as_deref() == Some(cwd.as_str()))
+		.cloned()
 }
 
 /// A top-level `key: value` from a simple YAML file, quotes removed.
@@ -1094,41 +1193,50 @@ fn yaml_str(text: &str, key: &str) -> Option<String> {
 	(!unquoted.is_empty()).then(|| unquoted.to_string())
 }
 
-/// Copilot: `session-state/<id>/` holding `inuse.<pid>.lock`, else the newest one whose `workspace.yaml` has
-/// this cwd.
-fn copilot_session(home: &Path, p: &ProcInfo) -> Option<Found> {
-	let cwd = path_str(&p.cwd);
-	let pid = p.pid.to_string();
-	let mut newest: Option<(u64, Found)> = None;
-	for dir in entries(&agent_dir(home, "COPILOT_HOME", ".copilot").join("session-state")) {
-		let ws = dir.join("workspace.yaml");
-		let Ok(text) = std::fs::read_to_string(&ws) else {
-			continue;
-		};
-		let found = Found {
-			id: yaml_str(&text, "id").unwrap_or_else(|| file_name(&dir)),
-			cwd: yaml_str(&text, "cwd"),
-			started_ms: None,
-		};
-		let locked = entries(&dir).any(|f| {
-			let n = file_name(&f);
-			n.starts_with("inuse.") && n.split('.').any(|part| part == pid)
-		});
-		if locked {
-			return Some(found);
-		}
-		let m = mtime_ms(&ws);
-		if found.cwd.as_deref() == Some(cwd.as_str()) && newest.as_ref().is_none_or(|(n, _)| m > *n) {
-			newest = Some((m, found));
-		}
-	}
-	newest.map(|(_, f)| f)
+/// A Copilot `session-state/<id>/`: its session, the time of its `workspace.yaml` and its `inuse.*` lock files.
+struct CopilotFolder {
+	found: Found,
+	at_ms: u64,
+	locks: Vec<String>,
 }
 
-/// Cursor: the newest `chats/<md5 of cwd>/<chat id>/meta.json` with this cwd, under `$CURSOR_CONFIG_DIR`,
-/// `$XDG_CONFIG_HOME/cursor` or `~/.cursor` (older versions).
-fn cursor_session(home: &Path, p: &ProcInfo) -> Option<Found> {
+fn copilot_folders(home: &Path) -> Vec<CopilotFolder> {
+	entries(&agent_dir(home, "COPILOT_HOME", ".copilot").join("session-state"))
+		.filter_map(|dir| {
+			let ws = dir.join("workspace.yaml");
+			let text = std::fs::read_to_string(&ws).ok()?;
+			Some(CopilotFolder {
+				found: Found {
+					id: yaml_str(&text, "id").unwrap_or_else(|| file_name(&dir)),
+					cwd: yaml_str(&text, "cwd"),
+					started_ms: None,
+				},
+				at_ms: mtime_ms(&ws),
+				locks: entries(&dir)
+					.map(|f| file_name(&f))
+					.filter(|n| n.starts_with("inuse."))
+					.collect(),
+			})
+		})
+		.collect()
+}
+
+/// Copilot: `session-state/<id>/` holding `inuse.<pid>.lock`, else the newest one whose `workspace.yaml` has
+/// this cwd.
+fn copilot_session(files: &Files, p: &ProcInfo) -> Option<Found> {
 	let cwd = path_str(&p.cwd);
+	let pid = p.pid.to_string();
+	let all = files.copilot.get_or_init(|| copilot_folders(files.home));
+	let held = |f: &&CopilotFolder| f.locks.iter().any(|n| n.split('.').any(|part| part == pid));
+	let here = |f: &&CopilotFolder| f.found.cwd.as_deref() == Some(cwd.as_str());
+	all.iter()
+		.find(held)
+		.or_else(|| all.iter().filter(here).rev().max_by_key(|f| f.at_ms))
+		.map(|f| f.found.clone())
+}
+
+/// Every chat with a `meta.json` that names a cwd, and when it was last used.
+fn cursor_chats(home: &Path) -> Vec<(u64, Found)> {
 	let mut roots = vec![
 		agent_dir(home, "CURSOR_CONFIG_DIR", ".cursor").join("chats"),
 		agent_dir(home, "XDG_CONFIG_HOME", ".config").join("cursor/chats"),
@@ -1136,37 +1244,43 @@ fn cursor_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 	];
 	roots.sort();
 	roots.dedup();
-	let mut newest: Option<(u64, Found)> = None;
-	for chat in roots.iter().flat_map(|r| entries(r)).flat_map(|h| entries(&h)) {
-		let Some(v) = read_json(&chat.join("meta.json")) else {
-			continue;
-		};
-		if str_at(&v, "/cwd").as_deref() != Some(cwd.as_str()) {
-			continue;
-		}
-		let m = v
-			.get("updatedAtMs")
-			.and_then(Value::as_u64)
-			.unwrap_or_else(|| mtime_ms(&chat.join("meta.json")));
-		if newest.as_ref().is_none_or(|(n, _)| m > *n) {
-			let started_ms = v.get("createdAtMs").and_then(Value::as_u64);
-			newest = Some((
-				m,
-				Found {
-					id: file_name(&chat),
-					cwd: Some(cwd.clone()),
-					started_ms,
-				},
-			));
-		}
-	}
-	newest.map(|(_, f)| f)
+	roots
+		.iter()
+		.flat_map(|r| entries(r))
+		.flat_map(|h| entries(&h))
+		.filter_map(|chat| {
+			let meta = chat.join("meta.json");
+			let v = read_json(&meta)?;
+			let at_ms = v
+				.get("updatedAtMs")
+				.and_then(Value::as_u64)
+				.unwrap_or_else(|| mtime_ms(&meta));
+			let found = Found {
+				id: file_name(&chat),
+				cwd: Some(str_at(&v, "/cwd")?),
+				started_ms: v.get("createdAtMs").and_then(Value::as_u64),
+			};
+			Some((at_ms, found))
+		})
+		.collect()
+}
+
+/// Cursor: the newest `chats/<md5 of cwd>/<chat id>/meta.json` with this cwd, under `$CURSOR_CONFIG_DIR`,
+/// `$XDG_CONFIG_HOME/cursor` or `~/.cursor` (older versions).
+fn cursor_session(files: &Files, p: &ProcInfo) -> Option<Found> {
+	let cwd = path_str(&p.cwd);
+	let all = files.cursor.get_or_init(|| cursor_chats(files.home));
+	all.iter()
+		.filter(|(_, f)| f.cwd.as_deref() == Some(cwd.as_str()))
+		.rev()
+		.max_by_key(|(at, _)| *at)
+		.map(|(_, f)| f.clone())
 }
 
 /// Vibe: the lease `logs/session/active/<id>.lock.json` naming this process, with the cwd from
 /// `logs/session/unified/<id>/meta.json`.
-fn vibe_session(home: &Path, p: &ProcInfo) -> Option<Found> {
-	let root = agent_dir(home, "VIBE_HOME", ".vibe").join("logs/session");
+fn vibe_session(files: &Files, p: &ProcInfo) -> Option<Found> {
+	let root = agent_dir(files.home, "VIBE_HOME", ".vibe").join("logs/session");
 	let mut leases: Vec<(String, String)> = entries(&root.join("active"))
 		.filter(|f| file_name(f).ends_with(".lock.json"))
 		.filter_map(|f| read_json(&f))
@@ -1189,10 +1303,28 @@ fn vibe_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 	})
 }
 
+/// The prompts in the tail of Antigravity's `history.jsonl` (it grows with every prompt), newest first.
+fn antigravity_history(base: &Path) -> Option<Vec<Found>> {
+	let mut f = std::fs::File::open(base.join("history.jsonl")).ok()?;
+	let len = f.metadata().ok()?.len();
+	f.seek(std::io::SeekFrom::Start(len.saturating_sub(256 << 10))).ok()?;
+	let mut buf = Vec::new();
+	f.read_to_end(&mut buf).ok()?;
+	let prompt = |l: &str| {
+		let v: Value = serde_json::from_str(l).ok()?;
+		Some(Found {
+			id: str_at(&v, "/conversationId")?,
+			cwd: Some(str_at(&v, "/workspace")?),
+			started_ms: None,
+		})
+	};
+	Some(String::from_utf8_lossy(&buf).lines().rev().filter_map(prompt).collect())
+}
+
 /// Antigravity: the conversation whose presence lock or database the process holds open, else the newest
 /// prompt from its cwd in `history.jsonl`.
-fn antigravity_session(home: &Path, p: &ProcInfo) -> Option<Found> {
-	let base = home.join(".gemini/antigravity-cli");
+fn antigravity_session(files: &Files, p: &ProcInfo) -> Option<Found> {
+	let base = files.home.join(".gemini/antigravity-cli");
 	let fds = p.root.join(p.pid.to_string()).join("fd");
 	let held = entries(&fds).filter(|_| p.root.is_absolute()).find_map(|fd| {
 		let target = std::fs::read_link(fd).ok()?;
@@ -1207,22 +1339,14 @@ fn antigravity_session(home: &Path, p: &ProcInfo) -> Option<Found> {
 			started_ms: None,
 		});
 	}
-	// Only the tail: the file grows with every prompt.
-	let mut f = std::fs::File::open(base.join("history.jsonl")).ok()?;
-	let len = f.metadata().ok()?.len();
-	f.seek(std::io::SeekFrom::Start(len.saturating_sub(256 << 10))).ok()?;
-	let mut buf = Vec::new();
-	f.read_to_end(&mut buf).ok()?;
 	let cwd = path_str(&p.cwd);
-	String::from_utf8_lossy(&buf).lines().rev().find_map(|l| {
-		let v: Value = serde_json::from_str(l).ok()?;
-		(str_at(&v, "/workspace")? == cwd).then_some(())?;
-		Some(Found {
-			id: str_at(&v, "/conversationId")?,
-			cwd: Some(cwd.clone()),
-			started_ms: None,
-		})
-	})
+	let history = || antigravity_history(&base).unwrap_or_default();
+	files
+		.antigravity
+		.get_or_init(history)
+		.iter()
+		.find(|f| f.cwd.as_deref() == Some(cwd.as_str()))
+		.cloned()
 }
 
 #[cfg(test)]

@@ -57,7 +57,8 @@ jobs:
         run: |
           # Staged outside dist: only archives go up.
           mkdir -p dist "$RUNNER_TEMP/$PACKAGE"
-          cp "target/$TARGET/release/shared-compute" LICENSE README.md "$RUNNER_TEMP/$PACKAGE/"
+          cp -R "target/$TARGET/release/shared-compute" LICENSE README.md packaging "$RUNNER_TEMP/$PACKAGE/"
+          mkdir "$RUNNER_TEMP/$PACKAGE/scripts" && cp scripts/install "$RUNNER_TEMP/$PACKAGE/scripts/"
           tar -czf "dist/$PACKAGE.tar.gz" -C "$RUNNER_TEMP" "$PACKAGE"
 
       - name: Archive
@@ -66,7 +67,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Compress-Archive `
-            -Path "target/$env:TARGET/release/shared-compute.exe", LICENSE, README.md `
+            -Path "target/$env:TARGET/release/shared-compute.exe", LICENSE, README.md, packaging/windows/register-task.ps1 `
             -DestinationPath "dist/$env:PACKAGE.zip"
 
       - name: Upload archive

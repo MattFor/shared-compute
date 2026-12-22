@@ -67,7 +67,10 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		.unwrap_or_default();
 	let mut rows = vec![
 		row(["node", &s.name]),
-		row(["key", &s.key]),
+		row([
+			"key",
+			&format!("{} (whole: `shared-compute join-line`)", out::short_key(&s.key)),
+		]),
 		row(["software", &s.software]),
 		row(["links", &list(up)]),
 		row(["down", &list(down)]),
@@ -83,6 +86,14 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		]),
 		row(["invites", &format!("{} open", s.invites)]),
 	];
+	if let Some(h) = &s.hub {
+		let state = match &h.error {
+			_ if h.waiting => "waiting there".to_string(),
+			Some(e) => format!("not there: {e}"),
+			None => "connecting".into(),
+		};
+		rows.push(row(["hub", &format!("{} ({state})", h.addr)]));
+	}
 	if !widened.is_empty() {
 		rows.push(row(["widened groups", &widened]));
 	}
@@ -91,6 +102,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	}
 	if let Some(reason) = &s.last_handoff_refusal {
 		rows.push(row(["recent handoff refusal", reason]));
+	}
+	if let Some(line) = restart_line(&s) {
+		rows.push(row(["config", &line]));
 	}
 	out::table(&rows);
 	if let Some(h) = &s.hint {
@@ -250,6 +264,19 @@ pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32
 			rows.push(vec![c.node.clone(), "out".into(), String::new(), c.notes.join("; ")]);
 		}
 		out::table(&rows);
+		// On stderr: the table on stdout stays as scripts know it.
+		match cands.iter().find(|c| c.eligible) {
+			Some(c) => eprintln!("A job with these needs goes to {} now.", c.node),
+			None => eprintln!("No machine takes a job with these needs now."),
+		}
+		for c in cands.iter().filter(|c| !c.missing.is_empty()) {
+			eprintln!(
+				"{0} lacks only {1}. An agent can install it there: shared-compute run --on {0} --no-inputs --no-return \
+				 -- COMMAND (see `shared-compute skill`, Setting up a machine).",
+				c.node,
+				c.missing.join(", ")
+			);
+		}
 	}
 	Ok(if cands.iter().any(|c| c.eligible) { 0 } else { 1 })
 }
@@ -308,6 +335,12 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 	Ok(0)
 }
 
+/// What to do when the daemon read settings that it applies only at its start.
+pub fn restart_line(s: &sc_proto::api::StatusInfo) -> Option<String> {
+	let parts = s.restart_for.join(", ");
+	(!parts.is_empty()).then(|| format!("{parts} changed: run `shared-compute daemon --restart` to apply it"))
+}
+
 pub async fn inbox(paths: &Paths, ack: bool, wait: Option<u64>, session: Option<String>, json: bool) -> Result<()> {
 	let mut c = connect(paths, true).await?;
 	let session: Option<SessionAddr> = match session {
@@ -328,7 +361,7 @@ pub async fn inbox(paths: &Paths, ack: bool, wait: Option<u64>, session: Option<
 		return out::json(&messages);
 	}
 	if messages.is_empty() {
-		out::note("no messages");
+		out::note("no unread messages (--wait SECS waits for one)");
 	}
 	let shown: Vec<String> = messages.iter().map(sc_mcp::show_message).collect();
 	if !shown.is_empty() {
@@ -510,7 +543,7 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 				let mode = std::fs::metadata(&idf)
 					.map(|m| sc_config::os::mode_of(&m) & 0o777)
 					.unwrap_or(0);
-				let detail = format!("{} {}", idf.display(), id.public());
+				let detail = format!("{} {}", idf.display(), out::short_key(&id.public().to_string()));
 				// Windows has no modes: the profile folder's ACL keeps the file private.
 				if !cfg!(unix) || mode & 0o077 == 0 {
 					line(true, "identity", detail);
@@ -545,6 +578,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 	line(true, "daemon", format!("{} as node {}", st.software, st.name));
 	if let Some(reason) = &st.last_group_refusal {
 		println!("WARN  group job {reason}");
+	}
+	if let Some(l) = restart_line(&st) {
+		println!("WARN  config: {l}");
 	}
 	if let Some(reason) = &st.last_handoff_refusal {
 		println!("WARN  handoff {reason}");

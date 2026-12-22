@@ -443,13 +443,9 @@ async fn a_waiting_job_at_the_head_reports_zero_room_and_refuses_plain_check_bef
 		mem_mb: Some(2_500),
 		..blocking(&n, &stop2)
 	});
-	eventually("wide job queued", || in_state(n.exec.running(), "queued") == 1).await;
-
-	assert_eq!(
-		n.exec.slots().room,
-		0,
-		"waiting head job must make slots() advertise room = 0"
-	);
+	// It counts as waiting a moment after it shows as queued.
+	eventually("the wide job at the head to leave no room", || n.exec.slots().room == 0).await;
+	assert_eq!(in_state(n.exec.running(), "queued"), 1);
 	let e = n
 		.exec
 		.check("alpha", &spec(vec![]), &caps)

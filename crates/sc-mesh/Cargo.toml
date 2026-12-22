@@ -17,6 +17,7 @@ sc-proto.workspace = true
 sc-config.workspace = true
 sc-store.workspace = true
 sc-transport.workspace = true
+thiserror.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

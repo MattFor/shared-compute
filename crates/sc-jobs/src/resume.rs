@@ -298,8 +298,9 @@ impl Log {
 	/// frame is taken and paid for as it goes, so over the job's life replays send at most `free` ([`REPLAY_FREE`])
 	/// plus twice the bytes of the frames the origin acknowledged (`Got`), each with its envelope; the frame past
 	/// that ends the job, and so does a replay past [`STUCK`] without progress. An honest origin acknowledges what a
-	/// replay brings, so a link that drops often does not end a long job. An error says why the job cannot be taken
-	/// up: those bounds, frames it no longer holds, or results it cannot read again.
+	/// replay brings, so a link that drops often does not end a long job. A `Resume` can come after a `Got` that was
+	/// sent later: the replay then starts at the first frame held. An error says why the job cannot be taken up:
+	/// those bounds, frames it never sent, or results it cannot read again.
 	#[cfg(all(test, unix))]
 	pub(crate) async fn replay(
 		&self,
@@ -322,7 +323,7 @@ impl Log {
 		after: u32,
 		reachable: &(dyn Fn(&str) -> bool + Send + Sync),
 	) -> Result<(), String> {
-		{
+		let after = {
 			let mut st = lock(&self.st);
 			if st.closed {
 				return Err("it ended".into());
@@ -331,16 +332,18 @@ impl Log {
 				return Err(format!("it kept no frames past {} MiB", FRAME_BYTES >> 20));
 			}
 			let first = st.items.front().map_or(st.last + 1, |i| i.0);
-			if after > st.last || after.saturating_add(1) < first {
+			if after > st.last {
 				return Err(format!(
 					"asked for the frames after {after}, but this node holds {first} to {}",
 					st.last
 				));
 			}
+			let after = after.max(first.saturating_sub(1));
 			if after > st.top {
 				(st.top, st.stuck) = (after, 0);
 			}
-		}
+			after
+		};
 		let mut at = after;
 		loop {
 			if !reachable(dest) {

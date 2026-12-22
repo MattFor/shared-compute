@@ -1,11 +1,12 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install shared-compute into ~/.local/bin, create this node's identity and config, and print its join line.
-# Usage: scripts/install [BINARY] [--name NAME] [--autostart desktop|systemd|runit]
-# Without BINARY it builds one with cargo. --autostart runit needs SVDIR (the user's runit service directory).
-set -euo pipefail
+# Usage: scripts/install [BINARY] [--name NAME] [--autostart desktop|systemd|launchd|runit|cron]
+# Without BINARY it builds one with cargo. --autostart runit needs SVDIR (the user's runit service directory);
+# cron works with any init system (OpenRC, dinit, s6 and so on).
+set -eu
 
 usage() {
-    sed -n '3,4s/^# //p' "$0"
+    sed -n '3,5s/^# //p' "$0"
 }
 
 die() {
@@ -15,7 +16,7 @@ die() {
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bin='' name='' autostart=''
-while (($#)); do
+while [ $# -gt 0 ]; do
     case $1 in
         --name)
             name=${2:?--name needs a value}
@@ -38,18 +39,24 @@ while (($#)); do
 done
 
 case $autostart in
-    '' | desktop | systemd) ;;
-    runit) [[ -n ${SVDIR:-} ]] || die "set SVDIR to your runit user service directory" ;;
-    *) die "--autostart takes desktop, systemd or runit" ;;
+    '' | desktop) ;;
+    systemd) command -v systemctl >/dev/null || die "no systemd here: use --autostart cron" ;;
+    launchd) [ "$(uname -s)" = Darwin ] || die "launchd is for macOS" ;;
+    runit) [ -n "${SVDIR:-}" ] || die "set SVDIR to your runit user service directory" ;;
+    cron) command -v crontab >/dev/null || die "no crontab here: install a cron daemon" ;;
+    *) die "--autostart takes desktop, systemd, launchd, runit or cron" ;;
 esac
 
-if [[ -z $bin ]]; then
+if [ -z "$bin" ]; then
     (cd "$repo" && cargo build --locked --release -p shared-compute)
     target=${CARGO_TARGET_DIR:-target}
-    [[ $target == /* ]] || target=$repo/$target
+    case $target in
+        /*) ;;
+        *) target=$repo/$target ;;
+    esac
     bin=$target/release/shared-compute
 fi
-[[ -x $bin ]] || die "$bin is not an executable"
+[ -x "$bin" ] || die "$bin is not an executable"
 
 dest=$HOME/.local/bin/shared-compute
 mkdir -p "${dest%/*}"
@@ -58,7 +65,7 @@ install -m 755 "$bin" "$dest.new"
 mv -f "$dest.new" "$dest"
 
 # init prints the join line.
-if [[ -n $name ]]; then
+if [ -n "$name" ]; then
     "$dest" init --name "$name"
 else
     "$dest" init
@@ -77,9 +84,23 @@ case $autostart in
         systemctl --user daemon-reload
         systemctl --user enable --now shared-compute.service
         ;;
+    launchd)
+        plist=$HOME/Library/LaunchAgents/shared-compute.plist
+        mkdir -p "${plist%/*}"
+        sed "s|BINARY|$dest|" "$repo/packaging/launchd/shared-compute.plist" >"$plist"
+        launchctl bootout "gui/$(id -u)/shared-compute" 2>/dev/null || true
+        launchctl bootstrap "gui/$(id -u)" "$plist"
+        ;;
     runit)
         mkdir -p "$SVDIR/shared-compute"
         install -m 755 "$repo/packaging/runit/run" "$SVDIR/shared-compute/run"
+        ;;
+    cron)
+        # The user's other lines stay; an earlier line of this script goes.
+        lines=$(crontab -l 2>/dev/null | grep -v '# shared-compute$' || true)
+        printf '%s\n' ${lines:+"$lines"} "@reboot '$dest' daemon --detach # shared-compute" | crontab -
+        pgrep -x 'cron|crond|cronie|fcron|dcron' >/dev/null ||
+            echo "install: no cron daemon runs here: enable one, or the daemon does not start at boot" >&2
         ;;
 esac
 

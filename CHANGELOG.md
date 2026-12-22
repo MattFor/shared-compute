@@ -4,11 +4,54 @@
 
 ### Added
 
+- Machines on different networks join with one code: `invite --hub HOST` prints one like
+  `48213-crystal-orbit-maple@hub.example.org`. Somebody runs `shared-compute hub` on a machine with an address on the
+  internet; nobody else opens a port. The hub cannot read what it carries. Older versions cannot use such a code, and
+  1.0.6 does not start with a config that names a hub in a `dial`.
+- Agents set up machines by themselves: `where` names a machine that lacks only a tool, a job installs it there, and the
+  machine offers it as soon as the job ends. `find_environment` (MCP) lists it as `missing`, and the skill says how.
+- Machines say what an agent needs to set them up: `caps` lists each package manager with its install command
+  (`pkg/NAME`), and on Linux the distribution and C library.
+- Root for jobs, where you allow it, on Linux, macOS and Windows: `shared-compute allow-root` prints the steps for your
+  system (sudo, doas or a scheduled task). The machine then offers `root/METHOD`. Off by default; agents cannot turn it
+  on. A cancel and the time limit stop such commands too.
+- `shared-compute as-admin COMMAND` (Windows) runs a command as administrator without a prompt, once you allowed it.
+- `scripts/install` needs no bash, comes with the release archives, and starts the daemon with launchd or cron too
+  (`--autostart launchd`, `cron`), so it works with any init system.
+- `where` and `run --dry-run` end with the machine the job goes to now.
 - `rea` (REA) is a default job tool, so `where tool/rea` finds the machines that have it.
 - Release files have a build attestation. `gh attestation verify FILE -R MattFor/shared-compute` checks one.
 
+### Changed
+
+- `join` goes on when the network drops it: it tries again for a minute and finishes a join that was cut off half-way.
+  A lost connection no longer counts as a wrong code, three of which close an invite.
+- Machines of a team find each other again after an address changed or a laptop moved to another network. While a
+  machine has a team and listens, it tells the local network its name and a fingerprint of its key (mDNS).
+  `[discovery] group_mdns = false` turns that off.
+- A laptop that changes networks has its links back in seconds, not after a minute.
+- `invite --listen` works on every network the machine joins later, so port 7810 is open there too. It listens only on
+  private addresses, as before. `invite --listen ADDR` opens one address only. 1.0.6 does not start with the entry it
+  writes (`private:7810` in `[listen] tcp`).
+- `[listen] tcp` and `[discovery]` follow `daemon --reload`: a listener opens and closes without a restart.
+- `join CODE --name NAME` also renames a machine that no other machine knows yet, such as one just refused for its name.
+- `status` and `doctor` show the start of a machine's key, not all 3,500 characters. `status --json` and `join-line`
+  keep the whole key.
+- `daemon --reload`, `config set`, `status` and `doctor` name the settings that wait for a restart of the daemon.
+- The daemon uses far less CPU on a machine with many agent sessions: it reads each session file once per look.
+- The inbox file stays small: that a session read a message no longer writes the message again.
+
 ### Fixed
 
+- Programs installed while the daemon runs are found without a restart, on Windows too: jobs get a fresh `PATH`.
+- Jobs also look for `python`, `git`, `swift` and `pwsh`. A config from an older version keeps its own list: delete its
+  `probe_tools` line to get the new one.
+- Windows: jobs start programs that are `.cmd` files, such as those of npm, and find the `sh` of Git.
+- Windows no longer offers `python` when it is only the Microsoft Store's placeholder, nor macOS `gcc` when it is clang.
+- Sandboxed jobs can read the program stores of NixOS and Guix.
+- `send --reply ID` also answers a message that came before the daemon restarted.
+- The daemon no longer freezes, or hangs at its start, while the X server or the session bus does not answer. It waits a
+  second at most.
 - Reading a folder's uncommitted work for a handoff runs no clean filter with an unusual name either. When git cannot
   list every filter, the work is not read.
 - Machines of a group no longer learn which of your own machines take handoffs.
@@ -17,6 +60,29 @@
 - The output of a job that still runs is marked as data, not instructions, like that of a finished job (MCP
   `job_result`).
 - A neighbour hears at once that a machine has room again, also when the room changed twice in a short time.
+- The battery of a wireless mouse or headset no longer counts as the machine's own. It made a laptop on mains power
+  rank lower for jobs.
+- Jobs: a run ends with the reason when the other machine stopped its job while this one slept, or when the daemon
+  there crashed. It waited until its time limit.
+- Jobs: a time limit or a cancel ends a job also while its output or its files wait on a link that does not take them.
+- Jobs: the last output of a command arrives whole on a slow link. What waited over 2 seconds was dropped, and nothing
+  said so. A cancel during that wait counts as a cancel.
+- Jobs: a file that got lost on the way back is reported. The run said nothing.
+- Jobs: a folder that became a file or a link no longer blocks every later run of the project on the other machine.
+- Jobs: an idle VM or container is not stopped while a job of its own machine runs on it, and a job that comes during
+  the stop starts it again.
+- Jobs: `run --queue` with `--mem` waits for memory on a machine that measures its room. It was refused.
+- Handoff: a session that changed its folder moves with its conversation. It arrived as a new session.
+- Handoff: a session that went on on both machines keeps both conversations, and its record names the second one.
+  Coming back, the shorter one was overwritten.
+- Handoff: a session does not open a second time when a machine gets two stop signals, or on a machine where it still
+  runs.
+- Workspaces: every version that a pass replaces goes into the bin, not only deleted files. A project cloned again to
+  the same path could cost the other machine its uncommitted work.
+- Workspaces: a pass between a full and an empty folder removes nothing and says so.
+- Workspaces: a new ignore rule no longer moves the file to the bin on the other machine.
+- Workspaces: a file is safely on disk before the other machine counts it as delivered, a full bin empties its oldest
+  passes, and a conflict that cannot complete no longer leaves a new copy at every pass.
 
 ## [1.0.6] - 02:20 CET 20-12-2026
 

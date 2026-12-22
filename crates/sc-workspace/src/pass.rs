@@ -149,6 +149,7 @@ impl Workspaces {
 			key: req.folder.key.clone(),
 			path: req.far.clone(),
 			one_way: req.one_way,
+			from_path: req.folder.rel.clone(),
 		};
 		self.send(&req.peer, id, open).await;
 		let (files, far_skipped, head) = far_files(&mut rx).await?;
@@ -161,12 +162,11 @@ impl Workspaces {
 			.chain(unlinked)
 			.chain(far_skipped.into_iter().filter(|p| fsx::check_rel(p).is_ok()))
 			.collect();
-		// One base per folder pair: two clones of one project on a node never share one.
-		let pair = format!("{}\n{}\n{}", req.folder.key, root.display(), req.far);
+		let pair = store::pair(&req.folder.key, root, &req.far);
 		let base = store::base(&self.paths, &req.peer, &pair);
 		let stamp = stamp();
 		let name = |p: &str| conflict_name(p, &req.peer, &stamp);
-		let p = plan(
+		let mut p = plan(
 			&base,
 			&here,
 			&there,
@@ -175,8 +175,21 @@ impl Workspaces {
 			cfg.workspace.conflicts_max as usize,
 			&name,
 		);
+		leave_ignored(&mut p, root);
 		report(rep, &p, &skip);
 		rep.copies = here.keys().filter(|k| is_conflict_copy(k)).cloned().collect();
+		if req.mode == Mode::Status {
+			return Ok(());
+		}
+		// A clone still on its way or a disk that is not mounted looks like a folder whose files were all deleted.
+		let removes = |o: &Op| matches!(o, Op::RemoveHere { .. } | Op::RemoveThere { .. });
+		if (here.is_empty() || there.is_empty()) && p.ops.iter().any(removes) {
+			let (empty, other) = match here.is_empty() {
+				true => ("the folder here", format!("{}'s", req.peer)),
+				false => ("the far folder", "the one here".to_string()),
+			};
+			bail!("{empty} is empty, so a pass would empty {other} too: nothing moved. If you want that, empty both")
+		}
 		if req.mode != Mode::Pass {
 			return Ok(());
 		}
@@ -243,7 +256,7 @@ impl Workspaces {
 			let src = op.path().to_string();
 			if let Some(t) = &target.link {
 				let r = fsx::check_link(&target.path, t).and_then(|()| {
-					disk::land(root, &target.path, expect.as_ref(), None, None, |a| {
+					disk::land(root, &target.path, expect.as_ref(), None, bin, |a| {
 						disk::place_link(a, t)
 					})
 				});
@@ -288,7 +301,7 @@ impl Workspaces {
 							Ok(None) => continue,
 							Ok(Some(a)) => {
 								let expect = want.get(&path).and_then(|w| w.1.clone());
-								disk::land(root, &target, expect.as_ref(), None, None, |_| a.place())
+								disk::land(root, &target, expect.as_ref(), None, bin, |_| disk::place_file(a))
 							}
 							Err(e) => Err(e),
 						};
@@ -325,13 +338,13 @@ impl Workspaces {
 				break;
 			}
 			let (entry, msg) = match op {
-				Op::Push { entry, expect, bin } => (
+				Op::Push { entry, expect } => (
 					entry,
 					WsMsg::Put {
 						entry: entry.clone(),
 						expect: expect.clone(),
 						keep_as: None,
-						bin: *bin,
+						bin: true,
 					},
 				),
 				Op::Conflict { here, there, name } if landed.contains(&here.path) => (
@@ -364,6 +377,17 @@ impl Workspaces {
 			open = settle(rx, &mut pending, &mut done, &mut failed).await;
 		}
 		failed.extend(pending.into_iter().map(|p| format!("{p}: no answer from {peer}")));
+		// The far node still holds its version of a conflict that did not complete: without this, a conflict that
+		// fails at every pass would leave one more copy each time.
+		for op in ops {
+			if let Op::Conflict { here, there, name } = op
+				&& !done.contains(&here.path)
+				&& disk::now(root, name).is_ok_and(|h| h.as_ref() == Some(&Have::of(there)))
+				&& let Some(copy) = fsx::existing(root, name)
+			{
+				let _ = std::fs::remove_file(copy);
+			}
+		}
 		failed.sort();
 		rep.failed = failed;
 		done
@@ -455,6 +479,18 @@ fn check_far(files: Vec<FileEntry>) -> Result<(Vec<FileEntry>, Vec<String>)> {
 		ok.push(f);
 	}
 	Ok((ok, unlinked))
+}
+
+/// Take out of `p` each far removal whose file is still here: an ignore rule hides it, nobody deleted it.
+fn leave_ignored(p: &mut Plan, root: &Path) {
+	let Plan { ops, skipped } = p;
+	ops.retain(|op| match op {
+		Op::RemoveThere { path, .. } if disk::holds(root, path) => {
+			skipped.push(format!("{path}: ignored here, left alone there"));
+			false
+		}
+		_ => true,
+	});
 }
 
 /// What a plan does, by kind, and what it leaves alone.

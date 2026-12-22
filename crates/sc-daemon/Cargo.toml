@@ -17,6 +17,7 @@ sc-proto.workspace = true
 sc-config.workspace = true
 sc-store.workspace = true
 sc-transport.workspace = true
+thiserror.workspace = true
 sc-caps.workspace = true
 sc-agents.workspace = true
 sc-jobs.workspace = true

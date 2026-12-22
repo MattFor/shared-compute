@@ -20,12 +20,13 @@ thiserror.workspace = true
 tokio.workspace = true
 shlex.workspace = true
 tracing.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-getrandom.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

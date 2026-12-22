@@ -9,6 +9,9 @@ use sc_proto::{ChatTarget, Notice, SessionAddr};
 use std::path::{Path, PathBuf};
 
 mod agents;
+mod allow_root;
+#[cfg(windows)]
+mod as_admin;
 #[cfg(test)]
 mod cli_doc;
 mod cmds;
@@ -56,17 +59,21 @@ enum Cmd {
 		/// How many machines may join with it (1 to 32).
 		#[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=32))]
 		uses: u32,
-		/// Open a TCP listener first when there is none (ADDR; default: port 7810 of this machine's private
-		/// addresses, 10.x, 172.16-31.x, 192.168.x and fc00::/7), and keep it in `[listen]`.
+		/// Open a TCP listener first (ADDR; default: port 7810 of this machine's private addresses, 10.x,
+		/// 172.16-31.x, 192.168.x and fc00::/7, on every network it joins), and keep it in `[listen]`.
 		#[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "")]
 		listen: Option<String>,
+		/// Let machines on other networks join: wait at this hub (somebody runs `shared-compute hub` there), and
+		/// keep it in `[hub]`.
+		#[arg(long, value_name = "HOST[:PORT]")]
+		hub: Option<String>,
 		/// Do not advertise the invite on the local network: joiners then need `join --at HOST:PORT`.
 		#[arg(long)]
 		no_mdns: bool,
 	},
 	/// Join a group with a code from `invite` (sets this machine up first when it has no config).
 	Join {
-		/// The code, such as 7-crystal-orbit.
+		/// The code, such as 7-crystal-orbit or 48213-crystal-orbit-maple@hub.example.org.
 		code: String,
 		/// The inviter's listener, when it cannot be found on the local network.
 		#[arg(long, value_name = "HOST:PORT")]
@@ -78,6 +85,19 @@ enum Cmd {
 		/// inviter).
 		#[arg(long)]
 		group: Option<String>,
+	},
+	/// Run a hub: one address on the internet where nodes on different networks meet. It joins their connections and
+	/// can read nothing. It needs no config and runs until Ctrl-C.
+	Hub {
+		/// Where to listen (repeatable).
+		#[arg(long, value_name = "ADDR", default_value = "0.0.0.0:7811")]
+		listen: Vec<std::net::SocketAddr>,
+		/// Let only this node wait here (its id at this hub, which it is told when it is refused; repeatable).
+		#[arg(long, value_name = "ID")]
+		allow: Vec<String>,
+		/// Mbit/s for all connections together.
+		#[arg(long, value_name = "N", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+		mbit: u32,
 	},
 	/// Groups of peers that see only each other and this node.
 	#[command(subcommand)]
@@ -260,6 +280,18 @@ enum Cmd {
 	},
 	/// Check config, keys, daemon, links, probes, presence and agent hooks.
 	Doctor,
+	/// Print what you, the owner of this machine, do to let jobs use root (administrator) here; change nothing.
+	AllowRoot,
+	/// Run a command as an administrator without a UAC prompt, once the owner did what `allow-root` says.
+	#[cfg(windows)]
+	AsAdmin {
+		/// Internal: the elevated side, started by the scheduled task.
+		#[arg(long, hide = true, conflicts_with = "command")]
+		serve: Option<PathBuf>,
+		/// The command.
+		#[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+		command: Vec<String>,
+	},
 	/// Run the node daemon.
 	Daemon {
 		/// Stay attached (default).
@@ -414,9 +446,21 @@ struct DialArgs {
 	/// Dial a unix socket.
 	#[arg(long, value_name = "PATH")]
 	unix: Option<String>,
+	/// Meet it at a hub where it waits (`shared-compute status` there shows the address).
+	#[arg(long, value_name = "HOST:PORT/ID", value_parser = hub_addr)]
+	hub: Option<String>,
+}
+
+fn hub_addr(s: &str) -> Result<String> {
+	Ok(s.parse::<sc_transport::hub::HubAddr>()?.to_string())
 }
 
 #[derive(Debug, Args)]
+#[command(
+	after_help = "Examples:\n  shared-compute send claude@server \"The build is green.\"\n  \
+	shared-compute send --reply ID \"Done.\"\n  \
+	shared-compute send @laptop \"The log is attached.\" --attach build.log"
+)]
 struct SendArgs {
 	/// Answer this message: its sender is the target, and every word is text.
 	#[arg(long, value_name = "ID")]
@@ -652,10 +696,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			ttl,
 			uses,
 			listen,
+			hub,
 			no_mdns,
-		} => return team::invite(&paths, group, ttl, uses, listen, no_mdns).await,
+		} => return team::invite(&paths, group, ttl, uses, (listen, hub), no_mdns).await,
+		Cmd::Hub { listen, allow, mbit } => return team::hub(listen, &allow, mbit).await,
 		Cmd::Join { code, at, name, group } => {
-			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref()).await?;
+			let say = |m: &str| eprintln!("shared-compute: {m}");
+			let j = sc_daemon::join(&paths, &code, at.as_deref(), name.as_deref(), group.as_deref(), &say).await?;
 			let cfg = Config::load(&paths)?;
 			let g = cfg.group(&j.group).context("the group vanished")?;
 			let list = |v: Vec<String>| if v.is_empty() { "nothing".into() } else { v.join(",") };
@@ -758,6 +805,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
+		Cmd::AllowRoot => return allow_root::run(&paths),
+		#[cfg(windows)]
+		Cmd::AsAdmin { serve: Some(at), .. } => return as_admin::serve(&at).await,
+		#[cfg(windows)]
+		Cmd::AsAdmin { command, .. } => return as_admin::run(&paths, command).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon {
 			restart: true,
@@ -806,7 +858,15 @@ fn expect_ok(r: ApiResponse) -> Result<()> {
 async fn reload(paths: &Paths) -> bool {
 	let (msg, done) = match connect(paths, false).await {
 		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
-			Ok(ApiResponse::Ok) => ("the daemon re-read the config".to_string(), true),
+			Ok(ApiResponse::Ok) => {
+				let mut msg = "the daemon re-read the config".to_string();
+				if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await
+					&& let Some(l) = cmds::restart_line(&s)
+				{
+					msg.push_str(&format!("; {l}"));
+				}
+				(msg, true)
+			}
 			Ok(other) => (format!("the daemon did not reload: {:#}", unexpected(other)), false),
 			Err(e) => (format!("the daemon did not reload: {e:#}"), false),
 		},
@@ -860,7 +920,8 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 			let dial = (d.ssh.map(DialSpec::Ssh))
 				.or(d.exec.map(DialSpec::Exec))
 				.or(d.tcp.map(DialSpec::Tcp))
-				.or(d.unix.map(DialSpec::Unix));
+				.or(d.unix.map(DialSpec::Unix))
+				.or(d.hub.map(DialSpec::Hub));
 			let key = a.key.parse().with_context(|| format!("key {:?}", a.key))?;
 			let p = PeerConfig {
 				name: a.name.clone(),
@@ -914,10 +975,10 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					Some(DialSpec::Exec(s)) => format!("exec: {s}"),
 					Some(DialSpec::Tcp(s)) => format!("tcp: {s}"),
 					Some(DialSpec::Unix(s)) => format!("unix: {s}"),
+					Some(DialSpec::Hub(s)) => format!("hub: {s}"),
 				};
 				let allow: Vec<String> = p.allow.iter().map(ToString::to_string).collect();
 				let send: Vec<String> = p.send.iter().map(ToString::to_string).collect();
-				let key = p.key.to_string();
 				rows.push(vec![
 					p.name.clone(),
 					p.group.clone().unwrap_or_else(|| "-".into()),
@@ -931,7 +992,7 @@ async fn peer(paths: &Paths, cmd: PeerCmd) -> Result<i32> {
 					} else {
 						p.addrs.join(",")
 					},
-					format!("{}...", &key[..key.len().min(20)]),
+					out::short_key(&p.key.to_string()),
 				]);
 			}
 			out::table(&rows);

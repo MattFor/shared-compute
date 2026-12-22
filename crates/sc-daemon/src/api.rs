@@ -141,6 +141,10 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::Groups => ApiResponse::Groups {
 			groups: crate::team::groups(node),
 		},
+		ApiRequest::Hub { at } => match crate::hub::choose(node, &at).await {
+			Ok(()) => ApiResponse::Ok,
+			Err(e) => error(format!("{e:#}")),
+		},
 		ApiRequest::Listen { addr } => match crate::team::listen(node, &addr).await {
 			Ok(_) => ApiResponse::Ok,
 			Err(e) => error(format!("{e:#}")),
@@ -398,12 +402,33 @@ async fn invite(
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
 	use crate::team::{self, Event};
-	let (slot, code, mut events) = match team::open(node, &group, uses, !no_mdns) {
+	let (number, hub_error) = match crate::hub::number(node).await {
+		Ok(n) => (n, None),
+		Err(e) => (None, Some(e.to_string())),
+	};
+	let opened = team::open(node, &group, uses, !no_mdns, number.as_ref().map(|n| n.0));
+	let (slot, code, mut events) = match opened {
 		Ok(x) => x,
-		Err(e) => return send(w, &error(format!("{e:#}"))).await,
+		Err(e) => {
+			let hub = hub_error.map(|h| format!("{h}\n")).unwrap_or_default();
+			return send(w, &error(format!("{hub}{e:#}"))).await;
+		}
+	};
+	let code = match number {
+		Some((_, held)) => {
+			let code = format!("{code}@{}", held.short());
+			crate::hub::hold(node, slot, held);
+			code
+		}
+		None => code,
 	};
 	let listen = team::reachable_at(&node.listening());
-	if let Err(e) = send(w, &ApiResponse::Invited { code, listen }).await {
+	let invited = ApiResponse::Invited {
+		code,
+		listen,
+		hub_error,
+	};
+	if let Err(e) = send(w, &invited).await {
 		team::withdraw(node, slot, "the client went away");
 		return Err(e);
 	}

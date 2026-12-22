@@ -47,10 +47,9 @@ fn every_row_of_the_table() {
 		entry: entry("f", n).unwrap(),
 		expect: h(expect),
 	};
-	let push = |n: u8, expect: u8, bin: bool| Op::Push {
+	let push = |n: u8, expect: u8| Op::Push {
 		entry: entry("f", n).unwrap(),
 		expect: h(expect),
-		bin,
 	};
 	let rm_here = |n: u8| Op::RemoveHere {
 		path: "f".into(),
@@ -71,19 +70,9 @@ fn every_row_of_the_table() {
 		("equal on both, whatever the base", (1, 2, 2), None, None),
 		("new on both, equal", (0, 2, 2), None, None),
 		("deleted on both", (1, 0, 0), None, None),
-		(
-			"changed here only",
-			(1, 2, 1),
-			Some(push(2, 1, false)),
-			Some(push(2, 1, false)),
-		),
-		(
-			"changed there only",
-			(1, 1, 2),
-			Some(pull(2, 1)),
-			Some(push(1, 2, true)),
-		),
-		("new here", (0, 2, 0), Some(push(2, 0, false)), Some(push(2, 0, false))),
+		("changed here only", (1, 2, 1), Some(push(2, 1)), Some(push(2, 1))),
+		("changed there only", (1, 1, 2), Some(pull(2, 1)), Some(push(1, 2))),
+		("new here", (0, 2, 0), Some(push(2, 0)), Some(push(2, 0))),
 		("new there", (0, 0, 2), Some(pull(2, 0)), Some(rm_there(2))),
 		(
 			"deleted here, unchanged there",
@@ -95,7 +84,7 @@ fn every_row_of_the_table() {
 			"deleted there, unchanged here",
 			(1, 1, 0),
 			Some(rm_here(1)),
-			Some(push(1, 0, false)),
+			Some(push(1, 0)),
 		),
 		(
 			"deleted here, changed there",
@@ -106,20 +95,15 @@ fn every_row_of_the_table() {
 		(
 			"changed here, deleted there",
 			(1, 2, 0),
-			Some(push(2, 0, false)),
-			Some(push(2, 0, false)),
+			Some(push(2, 0)),
+			Some(push(2, 0)),
 		),
-		(
-			"changed on both",
-			(1, 2, 3),
-			Some(conflict(2, 3)),
-			Some(push(2, 3, true)),
-		),
+		("changed on both", (1, 2, 3), Some(conflict(2, 3)), Some(push(2, 3))),
 		(
 			"new on both, different",
 			(0, 2, 3),
 			Some(conflict(2, 3)),
-			Some(push(2, 3, true)),
+			Some(push(2, 3)),
 		),
 	];
 	for (what, (b, l, r), two, one) in rows {
@@ -253,45 +237,22 @@ impl World {
 
 	/// Apply `op`; false when a target no longer holds what it expects.
 	fn apply(&mut self, op: &Op) -> bool {
-		fn put(
-			m: &mut BTreeMap<String, Have>,
-			p: &str,
-			expect: &Option<Have>,
-			h: Have,
-			bins: &mut Vec<Have>,
-			bin: bool,
-		) -> bool {
+		fn put(m: &mut BTreeMap<String, Have>, p: &str, expect: &Option<Have>, h: Have, bins: &mut Vec<Have>) -> bool {
 			if m.get(p) != expect.as_ref() {
 				return false;
 			}
-			if let Some(old) = m.insert(p.into(), h).filter(|_| bin) {
-				bins.push(old);
-			}
+			bins.extend(m.insert(p.into(), h));
 			true
 		}
 		// A copy reads its source again and sends it only while it holds what the plan saw.
 		match op {
 			Op::Pull { entry, expect } => {
 				self.there.get(&entry.path) == Some(&Have::of(entry))
-					&& put(
-						&mut self.here,
-						&entry.path,
-						expect,
-						Have::of(entry),
-						&mut self.bins,
-						false,
-					)
+					&& put(&mut self.here, &entry.path, expect, Have::of(entry), &mut self.bins)
 			}
-			Op::Push { entry, expect, bin } => {
+			Op::Push { entry, expect } => {
 				self.here.get(&entry.path) == Some(&Have::of(entry))
-					&& put(
-						&mut self.there,
-						&entry.path,
-						expect,
-						Have::of(entry),
-						&mut self.bins,
-						*bin,
-					)
+					&& put(&mut self.there, &entry.path, expect, Have::of(entry), &mut self.bins)
 			}
 			Op::RemoveHere { path, expect } | Op::RemoveThere { path, expect } => {
 				let m = if matches!(op, Op::RemoveHere { .. }) {
@@ -353,8 +314,8 @@ fn have(n: u8) -> Have {
 }
 
 /// Every combination of base, here and there for two paths, with a pass that stops before its first operation
-/// or after it, and an edit made during it: work is never lost (every version that is not its path's base
-/// survives on a side or in a bin), and further passes bring both sides in step.
+/// or after it, and an edit made during it: work is never lost (every version survives on a side or in a bin, also
+/// one that a wrong base calls the last common one), and further passes bring both sides in step.
 #[test]
 fn a_pass_never_loses_work_and_resumes() {
 	let states = [0u8, 1, 2, 3];
@@ -389,17 +350,10 @@ fn a_pass_never_loses_work_and_resumes() {
 						w.here.insert("x".into(), edited.clone());
 					}
 				};
-				// What the sides hold once the person's edit replaced its old version, less what both sides
-				// held in common when the pass began (its base, or a version on both).
+				// What the sides hold once the person's edit replaced its old version.
 				let mut seen = w.clone();
 				touch(&mut seen);
-				let common = |p: &String, h: &Have| {
-					b.get(p) == Some(h) || (w.here.get(p) == Some(h) && w.there.get(p) == Some(h))
-				};
-				let mut keep: Vec<Have> = Vec::new();
-				for m in [&seen.here, &seen.there] {
-					keep.extend(m.iter().filter(|(p, h)| !common(p, h)).map(|(_, h)| h.clone()));
-				}
+				let keep: Vec<Have> = seen.here.values().chain(seen.there.values()).cloned().collect();
 				let mut base = w.pass(&b, one_way, stop, &touch);
 				for _ in 0..3 {
 					base = w.pass(&base, one_way, 0, &|_| {});

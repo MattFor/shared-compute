@@ -6,6 +6,25 @@ use crate::{bump_count, cap, slug};
 use sc_proto::Capability;
 use serde_json::Value;
 
+/// Fill `os/linux` from an `os-release` file and the start of `/bin/sh`, whose ELF header names the C library's loader.
+pub(crate) fn linux_details(release: &str, sh: &[u8], c: &mut Capability) {
+	let value = |key: &str| {
+		let v = release.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
+		let v = v.trim().trim_matches(['"', '\'']);
+		(!v.is_empty()).then(|| v.to_lowercase())
+	};
+	c.version = value("VERSION_ID");
+	for (attr, key) in [("distro", "ID"), ("like", "ID_LIKE")] {
+		c.attrs.extend(value(key).map(|v| (attr.to_string(), v)));
+	}
+	let names = |loader: &str| sh.windows(loader.len()).any(|w| w == loader.as_bytes());
+	let libc = [("musl", "ld-musl"), ("glibc", "ld-linux")]
+		.into_iter()
+		.find(|(_, l)| names(l));
+	c.attrs
+		.extend(libc.map(|(name, _)| ("libc".to_string(), name.to_string())));
+}
+
 /// `cpu/<vendor>` from a CPU vendor id (`GenuineIntel`, `AuthenticAMD`, `Apple`), the core count and the model.
 pub(crate) fn cpu_cap(vendor_id: &str, cores: usize, model: &str) -> Capability {
 	let vendor = match vendor_id {

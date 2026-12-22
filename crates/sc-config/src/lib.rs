@@ -208,6 +208,8 @@ pub struct Config {
 	pub handoff: HandoffConfig,
 	/// TCP listeners for raw mesh links and invite joins.
 	pub listen: ListenConfig,
+	/// The hub where peers on other networks reach this node.
+	pub hub: HubConfig,
 	/// Finding peers on the local network.
 	pub discovery: DiscoveryConfig,
 	/// Groups of peers that see only each other (teams, hackathons).
@@ -321,6 +323,9 @@ pub struct JobsConfig {
 	/// Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node; `run_agent`
 	/// never does.
 	pub mcp_here: bool,
+	/// Offer `root/METHOD` where a job can run commands as root (Windows: as administrator) without a question
+	/// (DESIGN.md, Root). The system's own rules allow it, not this key.
+	pub root: bool,
 }
 
 /// `[jobs] admit`: how a node decides it can start one more job.
@@ -379,8 +384,8 @@ impl Default for JobsConfig {
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,
 			probe_tools: [
-				"cargo", "rustc", "python3", "node", "bun", "deno", "go", "java", "dotnet", "gcc", "clang", "cmake",
-				"make", "docker", "podman", "ollama", "php", "uv", "curl", "rea",
+				"cargo", "rustc", "python3", "python", "node", "bun", "deno", "go", "java", "dotnet", "gcc", "clang",
+				"swift", "cmake", "make", "git", "pwsh", "docker", "podman", "ollama", "php", "uv", "curl", "rea",
 			]
 			.map(String::from)
 			.to_vec(),
@@ -390,6 +395,7 @@ impl Default for JobsConfig {
 			min_mem_mb: 0,
 			max_load: 0.0,
 			mcp_here: false,
+			root: false,
 		}
 	}
 }
@@ -606,7 +612,8 @@ impl Default for HintsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListenConfig {
-	/// `host:port` addresses to listen on (`0.0.0.0:7810`); empty listens nowhere.
+	/// `host:port` addresses to listen on (`0.0.0.0:7810`), or `private:PORT`: that port on each private address the
+	/// machine has, on every network it joins. Empty listens nowhere.
 	pub tcp: Vec<String>,
 	/// New connections taken from one source address per minute; more are closed at once.
 	pub handshakes_per_minute: u32,
@@ -622,6 +629,14 @@ impl Default for ListenConfig {
 			max_pending: 32,
 		}
 	}
+}
+
+/// `[hub]`: a meeting point on the internet, for peers on other networks (DESIGN.md, Hub).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubConfig {
+	/// `HOST:PORT` of the hub this node waits at; empty: none.
+	pub at: String,
 }
 
 /// `[notes]` (DESIGN.md, Notes). The caps above [`NOTES_CAP_MAX`] count as it, so a digest fits in one frame.
@@ -706,6 +721,9 @@ pub struct DiscoveryConfig {
 	/// Advertise the TCP listener on the local network (mDNS, name and key fingerprint only) and dial peers found
 	/// there directly, before their configured `dial`.
 	pub mdns: bool,
+	/// The same while this node has a peer in a group, and for the group's machines only, whatever `mdns` says: an
+	/// address from the day they joined does not last.
+	pub group_mdns: bool,
 	/// Advertise an open invite on the local network, so `join` finds it without `--at`.
 	pub invite_mdns: bool,
 }
@@ -714,6 +732,7 @@ impl Default for DiscoveryConfig {
 	fn default() -> Self {
 		Self {
 			mdns: false,
+			group_mdns: true,
 			invite_mdns: true,
 		}
 	}
@@ -1074,6 +1093,8 @@ pub enum DialSpec {
 	Tcp(String),
 	/// A unix socket speaking frames directly.
 	Unix(String),
+	/// `HOST:PORT/ID`: through a hub where the peer waits under that id (DESIGN.md, Hub).
+	Hub(String),
 }
 
 /// `[[capability]]`.
@@ -1316,6 +1337,16 @@ impl Config {
 	/// Remove peer `peer` of group `group` with its key (`group kick`); refuses a peer of another group or of none.
 	pub fn kick(paths: &Paths, group: &str, peer: &str) -> Result<()> {
 		edit::kick(&paths.config_file(), group, peer)
+	}
+
+	/// Name this node `name`, keeping the rest of the file. Only for a node no other one knows yet.
+	pub fn rename(paths: &Paths, name: &str) -> Result<()> {
+		edit::rename(&paths.config_file(), name)
+	}
+
+	/// Set `[hub] at`, keeping the rest of the file.
+	pub fn set_hub(paths: &Paths, at: &str) -> Result<()> {
+		edit::set_key(&paths.config_file(), "hub.at", Some(at.into())).map(|_| ())
 	}
 
 	/// Add `addr` to `[listen] tcp` unless it is there, keeping the rest of the file. Returns whether it was added.

@@ -98,6 +98,17 @@ pub fn make_dir(root: &Path, rel: &str) -> Result<PathBuf> {
 	dirs(root, &parts, true)?.context("folder vanished")
 }
 
+/// Remove `dir` and the folders in it if there is no file below; a file or a link stays, and so do its folders.
+pub fn remove_empty(dir: &Path) {
+	if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !os::is_link(&m)) {
+		return;
+	}
+	for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+		remove_empty(&e.path());
+	}
+	let _ = fs::remove_dir(dir);
+}
+
 /// Make folder `p` (and missing parents) mode 700, and make it 700 if it was there already.
 pub fn private_dir(p: &Path) -> io::Result<()> {
 	os::private_dirs(fs::DirBuilder::new().recursive(true)).create(p)?;
@@ -283,6 +294,13 @@ impl Incoming {
 	/// Files still expected.
 	pub fn pending(&self) -> usize {
 		self.want.len()
+	}
+
+	/// The paths of the files still expected, in order.
+	pub fn missing(&self) -> Vec<String> {
+		let mut v: Vec<String> = self.want.keys().cloned().collect();
+		v.sort();
+		v
 	}
 
 	/// Take one chunk for a file under `root`. Returns the file once its last chunk arrived and checked out.

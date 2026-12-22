@@ -30,11 +30,12 @@ each machine's config file. The mesh has no fixed size and no central server.
 
 ## Non-goals (v1)
 
-- No public-internet exposure. Links ride on transports the operator already trusts (ssh, a private network), or a
-  `[listen]` TCP port on a local network (see Teams).
+- No public-internet exposure of a node. Links ride on transports the operator already trusts (ssh, a private
+  network), on a `[listen]` TCP port on a local network (see Teams), or through a hub, which a node only connects out
+  to (see Hub).
+- No hub of the project's own: the program names none. Somebody runs one and says so in the code or the config.
 - No sandboxing of jobs from the owner's own machines: a peer allowed to run jobs outside a sandboxed group is
   trusted like a login (see Sandbox).
-- No waking of idle agent sessions: a message reaches a session on its next hook or `inbox` call.
 
 ## Words
 
@@ -142,7 +143,8 @@ signature verifies, and its name matches the key and the name the transport clai
 
 The responder's first frame is its verdict: `Ping` accepts, `Close { reason: "auth" }` refuses (a bad binding, or a name
 and key that contradict what it knows), `Close { reason: "unknown" }` refuses a key it does not know yet; an initiator
-that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth` stops dialing that peer until
+that refuses the responder just hangs up, telling it nothing. A dialer refused with `auth` over `ssh`, `exec` or
+`unix` stops dialing that peer until
 its config changes or `shared-compute peer retry NAME` (a retry loop with a wrong key can trip fail2ban or
 `MaxAuthTries` on the far side); one refused as `unknown` retries with backoff, since its introduction may still be on
 its way. A live link to a node that stops being known closes the same two ways.
@@ -517,7 +519,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   shares no presence (a group's nodes, a node without a presence source) counts as not in use. A `PresenceTouch`
   heard from a node this one sends notices to counts as for notices, and can only lower the node it names. A
   load-mode node (`Slots.auto`) with `room = 0` counts as full (`full now`, or `full now: would queue` with
-  `queue_s`); otherwise
+  `queue_s`), and one with less than `mem_mb` available likewise, unless its whole memory is less than that. Otherwise
   the note says `room for 9 more jobs` (its room, less the extra in-use reserve where it is in use, at most
   `max - busy`). Presence and `Slots.room` only ever exclude a node or lower its score; an older node's `Slots`
   reads as `auto = false` and scores as before. `--on` still decides.
@@ -525,7 +527,10 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   beside it (`ws/<origin>/<workspace>.manifest.json`, written by rename, where no job can reach it). It asks only
   for files it lacks or that changed, deletes files that left the manifest, and never touches anything the manifest
   never listed (build output such as `target/` survives between jobs: an incremental build stays incremental). The manifest honours `.gitignore`, `.ignore` and `.shared-compute-ignore`.
-  Hashes are SHA-256; the origin caches them by `(path, size, mtime)`.
+  Hashes are SHA-256; the origin caches them by `(path, size, mtime)`. The executor's cache of them is only a cache:
+  one it cannot write is a warning, not a failed job. A folder that is a file or a link in the new manifest goes when
+  no file is left below it; a file a job left there is in the way and fails the job. At its start a daemon removes
+  the scratch folders (`.scratch-*`) of jobs without inputs that an earlier one left.
 - **Runners**: a declared capability may carry a `runner`, a set of shell command templates that move the job into
   another environment (a VM, a container, a device) and back:
 
@@ -545,7 +550,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   template. A job whose needs match a runner capability runs through that runner; if several
   match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
   every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
-  with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named.
+  with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named. The idle
+  time counts from the end of the last job, one run on the node itself for its own agents too. No job runs on an
+  environment during its `stop`: one that comes then waits for its end and starts the environment again.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
   (a CPU set of its own slot; in load mode see Admission) with `taskset` where present, with `CARGO_BUILD_JOBS`,
@@ -558,7 +565,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here. A returned symlink, like a file, never replaces something that changed locally during the job. A file
+  runs here. A file that the executor announced and that did not arrive whole before `Done` is reported as skipped. A
+  returned symlink, like a file, never replaces something that changed locally during the job. A file
   that replaces one keeps that file's read and write bits; a new file gets no group or other write bit; an exec bit
   lands only where reading is allowed. A name with a control character never comes back, on any OS. One job brings
   back at most `jobs.max_download_mb` and `files.max_files` entries; files past either are skipped.
@@ -688,11 +696,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   symlinks, never followed: the executor refuses a target that is absolute or leaves the root, and never writes
   through a path whose parent is a symlink.
 - **Lifetime**: the origin sends `Heartbeat`s anyway; an executor that has had no route to a job's origin for
-  `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, and forgets the job. An
+  `jobs.orphan_grace_s` (60) kills the job's whole process group, keeps the workspace, sends an `Error` that says so,
+  and forgets the job. An origin that slept in that time did not count it, and learns from the `Error`. An
   origin that loses its route to the executor for the same time reports the job failed. `Cancel` kills at once,
   and ends a job still placing (its manifest can take a while to build); `jobs` lists the job `cancelled` from that
   moment, and the origin records it even when it was never placed.
-  Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h).
+  Every job has a hard ceiling, `timeout_s` or `jobs.max_runtime_s` (6 h). A kill, a cancel and the ceiling take
+  effect also while a frame of the job waits to go out, on either side.
 - **Killing**: each command of a job (runner stages too) starts with `SHARED_COMPUTE_RUN=<random>` in its
   environment and, on Linux, through `setsid`, so it leads a session of its own. A cancel, a timeout, an orphan
   kill or too many frames kills the command's process group, then every process that still carries its mark or
@@ -754,7 +764,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
     once until it takes more, and again every 5 s while nothing fills the gap and the executor is reachable (the
     `Resume` or what it brought went on a link that dropped). A frame with `seq` 0 (a refusal) always passes, and so
-    does an `Error`: it ends the job, whatever it skips.
+    does an `Error`: it ends the job, whatever it skips. A `Resume` that a later `Got` overtook asks for frames the
+    executor let go: it sends from the first one it holds.
+  - **An executor that restarts** has none of its jobs any more. When a node is reachable again, the origin sends
+    `Resume` for each job with a record that runs there: a job that is gone is refused, and so ends at the origin too.
+    A job that takes its inputs is not asked for, since a `Resume` ends it. Its next `InputsDone` gets the refusal.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
     origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
@@ -881,6 +895,45 @@ machines the operator does not control (group peers); the owner's own machines k
   process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
   bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, bounded by the container's own
   `--timeout` and removed at the next daemon start if still present.
+
+### Setting up a machine, and root
+
+- **Missing tools**: `Candidate.missing` holds the `tool/...` needs that a node lacks, when it would take the job with
+  them. The CLI prints it below the table, on stderr, with where the job goes now. Never for this node, a group's node, a
+  sandboxed job, a runner's environment, or a node with `jobs.auto_place = false` that the request does not name. It is a hint for the agent, which installs with
+  a plain job (the skill's Setting up a machine); the daemon installs nothing.
+- **Package managers**: `pkg/NAME` for each known one on the job `PATH`, with the command that installs without a
+  question (`install`) and whether it takes root (`root` = `yes` or `no`). `os/linux` has `distro`, `like` (the families
+  in `os-release`) and `libc` (`glibc` or `musl`). An agent reads these with `caps NODE`; nothing in the mesh assumes a
+  distribution or picks a package manager.
+- **Offered at once**: after each job the node looks for the `jobs.probe_tools` and package managers it does not offer
+  on the job `PATH`, and runs the version command of the tools it finds. Nothing else is probed: declared probes may be
+  slow. The full probe stays at every 5 minutes.
+- **Root**: with `[jobs] root = true` (person-only) the probe offers `root/METHOD`. Its `run` attribute is what to type
+  before a command:
+
+  | method   | system       | `run`                                               | offered when                                                   |
+  |----------|--------------|-----------------------------------------------------|----------------------------------------------------------------|
+  | `direct` | all          | empty: each job is root (Windows: elevated) already | the daemon's user is root (Windows: its token is elevated)     |
+  | `sudo`   | Linux, macOS | `sudo -n`                                           | `sudo -n -k -l` lists `NOPASSWD:`, or `sudo -n -k true` works  |
+  | `doas`   | Linux, macOS | `doas -n`                                           | `doas -n true` works, or `--version` of a package manager does |
+  | `task`   | Windows      | `shared-compute as-admin`                           | the owner's task `shared-compute-root` exists, highest rights  |
+
+  Without one it is `Down`, and `where` names `shared-compute allow-root`, which prints the owner's steps for that
+  system and changes nothing. A probe never causes a password question or a UAC prompt. There is no field for root in
+  `JobSpec`, so nothing an origin sends asks for more than the system's rules give. The executor refuses a job that needs
+  `root/...` when it is sandboxed or a group's, and `NodeInfo` for a group leaves `root/...` out. `docs/security.md`,
+  Root, has what this does and does not protect.
+
+- **`as-admin` (Windows)**: the job's process listens on a private pipe and starts the task (`RunEx`, constraints
+  ignored, since a task else waits on battery power). The task runs `as-admin --serve PIPE` elevated. That side connects
+  back, reads the command, folder and environment, runs it, and sends frames of output and the exit code. It is not the
+  other way round, because an ordinary process may not write to an elevated one's pipe. For the same reason the daemon
+  itself must not run elevated: the CLI and the agents could not reach it. Standard input is closed.
+- **Killing**: only root may signal what a job runs as root. When a job ends or is killed, and its process group then
+  holds only such processes, the executor runs `kill` on it through `sudo -n` or `doas -n`: TERM, and KILL 5 s later.
+  When both refuse, the job ends at once with a line on its stderr that the command still runs. On Windows the elevated
+  side of `as-admin` ends the command's process tree when its pipe closes.
 
 ### Stash
 
@@ -1108,7 +1161,7 @@ status says how two folders differ, a pass brings them in step once, a mirror re
 ```text
 WorkspaceFrame { pass: [u8;16], msg: WsMsg }                                 (kind 12)
 WsMsg =
-  Open { key, path, one_way }               here -> far: open the far folder of project `key` at `path`
+  Open { key, path, one_way, from_path }    here -> far: open the far folder of project `key` at `path`
   Files { files, parts, skipped, head }     far -> here: its manifest (then `parts` FilesPart), its git commit
   FilesPart { files }
   Get { paths }                             here -> far: send these files as they are now
@@ -1160,30 +1213,38 @@ Have { hash, link }                         what a path holds: content hash, or 
 
   One way, this node is the source and the far folder follows it exactly.
 
+  A file missing from a manifest is not always deleted. A pass that carries a file of ignore rules leaves the
+  removals of other files, listed, to the next pass, which has the same rules on both sides. A file that is ignored
+  here but still on disk is never removed there. A pass that would remove files while one of the two folders is
+  empty (a clone on its way, a disk that is not mounted) moves nothing and says so.
+
 - **Conflicts**: this node's version keeps the name on both sides. The far node's version gets
   `STEM.conflict-NODE-YYYYMMDD-HHMMSS.EXT` on both sides (NODE the far node, the time this node's clock), so both
   folders end equal and the next pass finds nothing new. The node that ran the pass sends a notice (topic
   `workspace-conflict`, route `active`) that names the folder and the count. `workspace status` and `workspace
   conflicts` (from a status with each online peer) list every conflict copy until a person deletes it.
-  At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass.
+  At most `workspace.conflicts_max` conflicts per pass; the rest wait, listed, for the next pass. When the far node
+  does not complete a conflict, the copy that came here is deleted again: the far node still holds that version.
 - **Writes**: a file arrives in a temporary file beside its target, is checked against its announced size and hash,
   and is renamed into place only when the target still holds `expect` (a check just before the rename; an edit
   made in between, which takes microseconds, is the only window). Otherwise the file is skipped and listed, and
-  the next pass decides again. A removed file moves into the bin. The sender sets `Put.bin` from its base: false
-  when it believes the far version is the last one both nodes held. The far node trusts this flag, so a wrong
-  sender base can replace a far version without a bin copy. A file a two-way pass replaces, with a correct base,
-  holds an older version both sides held and is not kept. Folders a pass empties stay. A scan removes the
-  temporary files a stopped pass left: the root is held, so no pass writes them then.
+  the next pass decides again. The file and its folder are on disk before `Done`, or before this node's base counts
+  them, so a power cut brings no old version back. Each file a pass removes or replaces goes into the bin of the
+  node that held it, whatever the base says: a base can be wrong (a folder cloned again to the same path). A
+  replaced file stays in place until the new version takes over in one rename. `Put.bin` is always true and only an
+  older far node reads it. Folders a pass empties stay; one without files gives way to a file or link of its name.
+  A scan removes the temporary files a stopped pass left: the root is held, so no pass writes them then.
 - **Base**: the node that runs a pass keeps the base for each peer and pair of folders (project key, root, far
   path) in `<state>/workspace/` (where no job reaches), so two clones of one project never share one. After a pass
   it holds each path both sides held equal: found equal, or written and confirmed by
   `Done`. A path whose operation failed keeps its old entry. A pass that stops half-way (a kill, a lost link, a
   full disk) leaves each file whole on both sides; the next pass finds what is in step and goes on. A partly sent
-  file starts again. Both nodes may run passes for one project, each with its own base: a stale base can turn a
-  copy into a conflict. An incorrect base can also cause a far version to be replaced without a bin copy because
-  the far node trusts `Put.bin`.
-- **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node, the oldest emptied
-  first. A removal or replacement that would not fit is skipped and listed, never unlinked.
+  file starts again. Both nodes may run passes for one project, each with its own base. A node that serves a pass
+  takes each file that landed or went here into its own base for the same two folders (`Open.from_path` names the
+  peer's), if it has one. It cannot know whether a file it sent landed there, so that entry stays stale: this can
+  turn a copy into a conflict, or undo a change that went back to the older version, which the bin then holds.
+- **Bin**: kept `workspace.bin_days` (14), at most `workspace.bin_mb` (4096) on each node. A file that does not fit
+  empties the oldest other passes first. One that still does not fit is skipped and listed, never unlinked.
 - **Who may**: both nodes grant each other `workspace` (Trust and policy), since a pass writes on both sides.
   A node serves a status, a pass or a mirror only for a config peer outside groups, without `sandbox`, whose
   `allow` has `workspace`, checked against the envelope's origin. `NodeInfo.workspace_from` names those peers; a
@@ -1267,10 +1328,11 @@ messages kept, so a peer allowed only `message` cannot fill memory or disk.
 ### Traffic
 
 Every daemon keeps the last 1000 chat messages it sent or delivered (in memory, with ids, sender session, target,
-sessions reached from `ChatReceipt`s, sessions that read it, a 120-character preview). `Traffic` returns them, so a
-dashboard on any node can draw who talks to whom across machines; combining the `Traffic` of several nodes is safe
-because ids are unique. The MCP tool `send_message` names its arguments `to` and `message`, the names dashboards
-already read from agents' message tool calls.
+sessions reached from `ChatReceipt`s, sessions that read it, a 120-character preview). At its start it takes the kept
+inbox messages of other nodes into that list, so an older message can still be answered by its id. `Traffic` returns
+them, so a dashboard on any node can draw who talks to whom across machines; combining the `Traffic` of several nodes
+is safe because ids are unique. The MCP tool `send_message` names its arguments `to` and `message`, the names
+dashboards already read from agents' message tool calls.
 
 ## Teams
 
@@ -1379,7 +1441,7 @@ A group's **members** are its config peers and the nodes they introduced. What a
   others as out, "not in group NAME (--group)". `nodes --group NAME` filters in the CLI. Members are the nodes this
   node scopes into the group (`NodeStatus.group`), never what a node says of itself. A group target never widens
   anything: placement still needs `send` to have `jobs` for the member.
-- **Direct links**: with `[discovery] mdns = true`, an introduced member whose mDNS record carries its key's
+- **Direct links**: with `[discovery] group_mdns` (the default) or `mdns`, an introduced member whose mDNS record carries its key's
   fingerprint is dialed at that LAN address, like a config peer without `dial` (see Discovery). Without it, members
   reach each other through the node that introduced them. The Noise handshake checks the key either way. Nodes the
   owner's own mesh introduces (outside groups) keep going through their introducer, as before.
@@ -1397,25 +1459,33 @@ source (an IPv6 source is its /64), each slot freed when its handshake ends; a c
 within 3 s is closed, and one whose handshake is not done within 10 s (20 s for other links). One that opens with
 `SCJ1` is a join. `status` shows the bound addresses and the open invites.
 
+An entry `private:PORT` is that port on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces
+that are up, never an unspecified, public, loopback, link-local or CGNAT address. A wildcard entry with the same port
+covers it.
+
 Listeners are bound at start; an address the machine does not have now is skipped with a warning, other bind errors
-stop the start. `ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve
-loop. `addr` is an IP address and port (port 0: the system picks one). It is bound first and then added to
-`[listen] tcp` as bound, so the config never names a listener that failed. An address already bound answers `Ok`.
-The first listener starts mDNS discovery when `[discovery] mdns = true`. `invite --listen` binds only when nothing
-is bound: port 7810 on each private IPv4 (RFC 1918) and ULA (`fc00::/7`) address of the interfaces that are up
-(`sc_daemon::private_listen`), never an unspecified, public, loopback, link-local or CGNAT address; with none it
-stops and asks for `--listen ADDR`. `invite --listen ADDR` binds ADDR. Removing a listener needs a config edit and a
-restart, and `invite` says so when it opened one. A reload compares `[listen]` with what is bound and asks for a
-restart only when they differ.
+stop the start. After that the daemon compares them with `[listen] tcp` and the machine's addresses every 10 s and
+after a reload (`team::follow_network`). It binds what is missing and closes what the config no longer names or what
+sits on an address that left the machine. When the machine's addresses changed, it also dials every peer without a
+link at once, LAN addresses that failed before included, and probes its links: one that answers no ping within 10 s
+closes. A link is also probed when its peer's LAN address changed, and when a second link of its peer lost to it (that
+peer may have lost the first one unseen).
+
+`ApiRequest::Listen { addr }` binds one more at once, with the same limits and serve loop. `addr` is an IP address and
+port (port 0: the system picks one) or `private:PORT`. It is bound first and then added to `[listen] tcp`, so the
+config never names a listener that failed. An address already bound answers `Ok`. `invite --listen` asks for
+`private:7810`; with no private address it stops and asks for `--listen ADDR`, which binds ADDR. To close a listener,
+remove it from the config and reload, as `invite` says when it opened one.
 
 ### Invite and join
 
-`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
+`invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--hub HOST] [--no-mdns]` asks the daemon (`ApiRequest::Invite`) for a code
 `SLOT-WORD-WORD`, such as `7-crystal-orbit`: a random slot from 1 to 99 among this daemon's open invites, and two
 words from a fixed list of 256 (16 bits). The invite is advertised on the local network by mDNS (`NAME invite SLOT`,
 TXT `invite=SLOT`) whatever `[discovery] mdns` says, unless `--no-mdns` or `[discovery] invite_mdns = false` (joiners then
 need `join --at`), and closes after its last joiner (`uses`, 1 by default, at most
-32), its time (10 s to 24 h), three failed attempts in all (not per joiner), or when the `invite` command ends. A
+32), its time (10 s to 24 h), three failed attempts in all (not per joiner), 64 exchanges cut short, or when the
+`invite` command ends. For two minutes after that it still answers the machines it admitted, and nobody else. A
 group the config lacks is made with the defaults above. Without a TCP listener the request fails and names
 `invite --listen`, which opens one first (see Listener): opening a port is the person's choice, never a default.
 
@@ -1449,15 +1519,24 @@ without a valid one, so a card proves its key for this exchange and this side on
 key can pass for it, and a card does not carry over to another exchange. A card from an older version has no `sig`
 and is refused with a hint to update both machines.
 
-- The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt and hangs up, neither
-  side having sent anything about itself, and the invite counts a failure; so does an exchange that has not proven
-  the code (a `Hello` that decrypts) within 10 s, or ends before. One exchange runs per invite at a time: the inviter
+- The joiner speaks first under the derived key. With a wrong code the inviter cannot decrypt, answers with an empty
+  message and hangs up, neither side having sent anything about itself, and the invite counts a failed attempt. An
+  empty message in place of the inviter's SPAKE2 message says that no invite has that number. One exchange runs per
+  invite at a time: the inviter
   answers a joiner's SPAKE2 message only when no other exchange of that invite runs. Other joiners wait for their
   turn within the 30 s a join may take, keeping their listener slot; waiting costs no attempt. At most 4 wait: the
   inviter hangs up on a fifth at once, which frees its slot. So parallel guesses
-  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. An exchange that ends
-  before the joiner's `Confirm` counts as a failure too, a refusal or a joiner that proved the code and then stops
-  talking included; the joiner has 10 s after `Welcome` to confirm.
+  cannot outrun the count, and each guess is one connection (rate-limited) at 1 in 65,536. The joiner has 10 s to
+  prove the code (a `Hello` that decrypts) and 10 s after `Welcome` to confirm. An exchange that ends early tests no
+  code, as the inviter seals nothing before `Hello` decrypts. So it counts apart, as one of the 64 cut short, and a
+  bad network does not use up the three attempts.
+- **Retries**: `join` tries again for a minute while only the network fails (no route, a lost connection, a time
+  limit, an inviter that hangs up because four joiners wait already), after 0.5 s, then twice as long up to 5 s. It
+  looks for the inviter again each time. A wrong code, an unknown number and a refusal end it at once. When the
+  joiner's `Confirm` arrived and `Done` got lost, the next attempt is a repeated join on the inviter's side, which
+  works after the invite's last use too (the two minutes above). After the second `Hello` that got no sealed answer,
+  however its connection ended, `join` gives up: each one lets a machine that poses as the inviter (a false mDNS
+  record) test one guess at the code. An inviter up to 1.0.6 also hangs up on a wrong code without a word.
 - One key holds a name in the inviter's whole mesh. A name that is this node, a peer with another key, or a known
   node with another key is `Refused`: the name is bound to the key in every handshake, so there are no per-group
   aliases. A join never rewrites an existing entry: a node already known here, as a peer outside the invite's group
@@ -1488,9 +1567,10 @@ and is refused with a hint to update both machines.
 
 ### Discovery
 
-With `[discovery] mdns = true` and a listener, the daemon advertises `_shared-compute._tcp` with its name as the
-instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT, and browses for others (`mdns-sd`,
-pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
+With `[discovery] mdns = true`, or while it has a peer in a group and `group_mdns` is true (the default), the daemon
+looks for peers on the local network. Without `mdns` that is the groups' machines only: the address from the day a
+machine joined does not last. With a listener that is not on loopback it also advertises `_shared-compute._tcp` with
+its name as the instance and `fp` (the first 8 bytes of the SHA3-256 of its key, in hex) in TXT (`mdns-sd`, pure Rust, on its own thread). A record whose instance is a config peer and whose `fp` matches that peer's key gives
 the peer a LAN address: its dialer tries `tcp` there first and falls back to the configured `dial` at once when the
 connection fails; a peer without `dial` is dialed at its LAN address only. No record counts at a loopback,
 unspecified, multicast or IPv6 link-local address (IPv4-mapped ones are read as IPv4). A group peer's record counts
@@ -1502,11 +1582,86 @@ before its introduction still counts: one whose
 instance is a node introduced into a group and whose `fp` matches its key gives that member a dialer at the address
 (at most 64 such dialers). A member that is forgotten (its introducer stops listing it and the 10 minutes pass, or
 the introducer leaves the config) loses its dialer and its link at once. A record is only a
-hint: when a node's LAN address fails, a wrong key included, that node's LAN entry is skipped for 5 minutes, whatever
-address its record gives next and even when the record is withdrawn and sent again (so a spoofer cannot make this
-node dial more often), and the dialer never stops. An
+hint: when a node's LAN address fails, a wrong key included, that address is skipped for 5 minutes and any other one
+of that node for 15 s, even when the record is withdrawn and sent again. So a machine that got a new address is found
+again soon, and a spoofer can make this node dial at most every 15 s. The dialer never stops. An
 address where the right node answers that it does not know this one yet is kept and retried with the usual backoff.
 mDNS that cannot start is logged, never fatal.
+
+### Hub
+
+Two machines on different networks, each behind a router or a firewall that lets nothing in, cannot reach each other.
+A **hub** is one address both can reach. Each connects out to it, and it joins the two connections. It carries the
+same bytes that a `[listen]` port would take, a join or a link handshake, so SPAKE2 and Noise run end to end: a hub
+can neither read nor forge a message, and it is no member of any mesh. What it does learn: who is joined with whom,
+when, how much, from which addresses, and the name and key of a node that waits, as a link's responder sends these
+first. Anyone who knows the node's id there can ask for it and learns that name and key too.
+
+`hub [--listen ADDR]... [--allow ID]... [--mbit N]` runs one in the foreground until Ctrl-C (`sc_transport::hub`). It
+reads no config, has no identity and writes nothing to disk. It listens on `0.0.0.0:7811` by default. A process apart
+from the daemon, so the machine that runs it needs no node, and no node ever opens a port to the internet.
+
+A node's **hub id** is an Ed25519 public key whose seed is SHAKE256 of a context, the hub's `HOST:PORT` (lower case)
+and the node's identity seed. So it stays the same as long as the identity and the hub do, and differs at every hub: a
+hub that passes on another one's challenge gains nothing, and two hubs cannot match their nodes. A **hub address** is
+`HOST:PORT/ID` with the id in hex.
+
+```text
+client -> hub   "SCH1", op (u8), what it names:
+                1 wait     id             keep this connection for whoever asks for id
+                2 number   id, wanted     hold an invite number for id (wanted: u16, 0 for any)
+                3 to       id             join me with id
+                4 to       number (u16)   join me with whoever holds that number
+1 and 2 only:   hub -> client   a nonce (32 bytes)
+                client -> hub   id's signature over "shared-compute hub v1", the op, wanted (op 2) and the nonce
+hub -> client   0 yes (op 2: then the number, u16) | 1 nobody there | 2 not allowed | 3 no room, or the number is taken
+```
+
+- **Waiting** (op 1). A node keeps two connections waiting. The hub sends a 0 byte on each every 25 s, which the node
+  returns within 10 s, else the connection is closed on both sides; that also keeps a router's mapping alive. When
+  somebody asks for the id, the hub sends a 1 on the newest one, the node returns it, and only then the asker hears
+  yes and the two are joined. So a connection that died unseen costs seconds, not the attempt. The node starts another
+  one at once. The asker waits up to 10 s for a connection that is just being replaced.
+- **Numbers** (op 2). An invite's number must be unique on the hub, so the hub gives it: a random free one from 1000
+  to 65535. Local numbers stay below 100, so the two never clash on a node. It lasts as long as that connection. A node
+  that lost it asks for the same number again, every few seconds until the invite ends. When another id got it first,
+  the invite works on the local network only and the daemon's log says so.
+- **Bounds.** 10 s to say what a client wants, 900 connections in all, 256 per source address (an IPv6 one by its /64;
+  a whole venue may share one address), 120 new requests (ops 3 and 4) per source and minute, four waiting connections
+  per id (the oldest goes), 64 joined pairs per id. A pair is closed after two minutes without a byte one way (links ping every
+  15 s). All pairs together carry at most `--mbit` (100) Mbit/s, both ways added. `--allow ID`, repeated, lets only
+  these ids wait or hold a number. Without it anybody may, two strangers can use the hub to move their own bytes, and
+  the hub says so at its start; then one id gets at most a quarter of `--mbit`. Asking is free to all: it leads nowhere
+  without an id that waits.
+
+**On the node.** `[hub] at = "HOST:PORT"` makes the daemon wait there, always. `invite --hub HOST[:PORT]` sets it
+(`ApiRequest::Hub`), after it reached the hub (up to four tries), so the config never names one that failed. That is the person's
+choice, like `--listen`: no MCP tool and no `config set` changes it. A connection that somebody joined goes to the same code as
+one from a listener, with three differences:
+
+- Its source address is the hub's, so the limits per source address do not apply. At most 16 connections from the hub
+  may be unauthenticated at once.
+- An address the joiner announces is never dialed.
+- `status` shows the hub, whether the node waits there, and the last error.
+
+**Codes.** With a hub, an invite's code is `NUMBER-WORD-WORD-WORD@HOST:PORT` (the port only when it is not 7811), such
+as `48213-crystal-orbit-maple@hub.example.org`. A hub is reachable by strangers, so the code has a third word (24
+bits), and since a guess is then worth so little, 20 failed attempts close the invite instead of three. A stranger must
+find the number first: 1 in 64,536 for each of the 120 requests a minute. One who has it can still end the invite,
+with 20 wrong codes or 64 exchanges cut short. Such a code also works on the local network. When the hub does not answer four times, `invite` says so and gives a code for the local
+network, if the node has a listener.
+
+`join CODE@HOST` tries the hub, then the local network (5 s), in turn, with the retries of every join. `--at` skips
+both. A `Hello` without a sealed answer lets whoever posed as the inviter test one guess, so a joiner gives up after
+the second one, or the twentieth when the code has three words.
+
+**Links.** `Card.hub` carries a node's hub address (absent from older versions). The other side saves it as
+`dial = { hub = "HOST:PORT/ID" }`, but only when the host is one it knows already: the hub in the code or its own
+`[hub] at`. So neither side can make the other connect to a machine of its choice. A joiner that named `--at` keeps
+that address. `peer add --hub HOST:PORT/ID` writes the same dial by hand; `status` on the other machine shows its hub
+address. The machines still find each other
+on the local network first (Discovery). A `dial` through a hub is only a hint, as one over TCP is: a wrong key there
+never stops the dialer.
 
 ## Extending
 
@@ -1678,15 +1833,26 @@ Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of its
 its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.
 
 `daemon --reload` sends `Reload` to the running daemon without stopping jobs, and starts none when none is running.
+`StatusInfo.restart_for` names the parts of the file that the daemon read and applies only after a restart; the CLI
+prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
 previous config. `config get` shows which keys need `--restart`.
 
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
-`PATH`. At start it builds one `PATH` for probes and jobs: `env.path` from the config if set, else the user's login
-shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout; Windows has none), plus `~/.local/bin` and `~/.cargo/bin` when
-they exist, plus its own `PATH`. `doctor` prints it.
+`PATH`. It builds one `PATH` for probes and jobs: `env.path` from the config if set, else these in order:
+
+1. The login shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout). Without `SHELL` it takes the shell from
+   `/etc/passwd`, on macOS from the directory service. On Windows: the machine's and the user's `PATH` in the registry.
+2. The folders of common installers, there or not, since a job may make them later: `~/.local/bin`, `~/.cargo/bin`,
+   `~/go/bin`, `~/.bun/bin`, `~/.deno/bin`, `~/.nix-profile/bin`, and per system Homebrew, MacPorts, Nix and snap.
+3. The daemon's own.
+
+It does so at the start and at `daemon --reload`. A login shell runs the user's whole profile, so nothing asks it on a
+timer. Windows reads its registry at each full probe and after each job too, because an installer there adds its own
+folder to `PATH`. A shell that gives no answer (`nologin`) is replaced by `sh`; when nothing answers, the old `PATH`
+stays. A job keeps the `PATH` it started with. `doctor` prints it.
 
 ### Platforms
 
@@ -1726,7 +1892,7 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
   own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
 - Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
-  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.root`, `jobs.workdir`, `jobs.shell`,
   `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
   wake sessions), and every key that names a node, a command or
   an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
@@ -1774,6 +1940,7 @@ orphan_grace_s = 60
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
+root = false                    # offer root/METHOD where a job can get root (Setting up a machine, and root)
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
 sandbox = "group"               # never, always: which jobs run in a sandbox
@@ -1861,6 +2028,9 @@ folders = []                    # folders (~/x or absolute) that take part in wo
 tcp = ["0.0.0.0:7810"]          # default: none
 handshakes_per_minute = 30      # new connections from one address
 max_pending = 32                # unauthenticated connections at once
+
+[hub]
+at = "hub.example.org:7811"     # default: none; wait there for peers and joiners on other networks
 
 [discovery]
 mdns = false                    # advertise the listener, dial peers found on the LAN first
@@ -2250,21 +2420,27 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - A stop signal (SIGTERM, SIGINT) moves the sessions only when the machine is going down: the runit bit is set or
   `systemctl is-system-running` prints `stopping`. Otherwise it is a plain stop.
 - Battery (Linux): every 30 s, a `Battery` under `/sys/class/power_supply` that is `Discharging` at or below
-  `[handoff] battery_percent`. It fires once per discharge, and again only after the battery stops discharging.
+  `[handoff] battery_percent`. It fires once per discharge, and again only after the battery stops discharging. A
+  battery whose `scope` is `Device` (a mouse, a headset) is not this machine's: it counts neither here nor for
+  `Load.on_battery`.
 - `shared-compute handoff now`: the person asks.
 
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run.
+source is stopped. A second move of the same session waits for the source's next daemon run. One move runs at a
+time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
 hooks or discovery. It reads git and the tmux session name of a session after a hook event since the last read, or
-at any round for a session no hook reports, but at most once a minute per session. It sends a `State` (agent, id,
+at any round for a session no hook reports, but at most once a minute per session; at once when the session's folder
+changed. It sends a `State` (agent, id,
 name, folder, tmux session name, git head and branch, a sequence number and the daemon's start time) to every
 candidate target, when it changed. To the best candidate only it also sends:
 
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
-  never at a path a hook reported. Only bytes up to the last whole line go, appended since the last part, at most
+  never at a path a hook reported. A session that changed its folder keeps its transcript under the folder it started
+  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Only bytes up to the
+  last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
   source goes on from what the target holds, not from the start.
 - the uncommitted work, as one binary patch against `HEAD` with untracked files, when the patch changed (so at most
@@ -2301,6 +2477,8 @@ behind for long:
 - Each round the source sends `Keep { boot_ms, keys }`, the keys of its live sessions, to every candidate whose list
   changed, to one that came back, and to each every 10 minutes. The target deletes every other session it holds from
   that source, and marks the named ones as current. A source with no live session sends an empty list.
+- A node that is no candidate for a round may have deleted what it held. When it is one again it gets every `State`
+  and part anew, and so does a node that a `State` could not be sent to.
 - A `State` or `Keep` from an earlier run of the source than one seen already is ignored. Sessions staged by earlier
   runs stay until the newest run's `Keep`: a restarted source goes on from the transcript the target holds, since
   its new `State` for the same session takes over the folder. No `Go` opens a session before that.
@@ -2341,10 +2519,14 @@ The target acts only when all of these hold; else it does nothing:
   Every key of a `Go` is claimed so as soon as the `Go` arrives, before any session opens: a `Part` or `Keep` that
   comes later finds nothing of them. Only a `Go` that claimed a session starts a task to open it.
 
-**Opening.** The folder is the same path, or the same place under the home folder when it was under the source's;
-when it is missing, the home folder. The command is fixed and local. Claude Code resumes
-(`claude --permission-mode MODE --resume ID`) when its transcript arrived: the target writes it at the path Claude
-Code uses for that folder, unless a file there already holds more. A fresh Claude Code session gets the same mode.
+**Opening.** A session that is still live on the target (moved from there by a battery or `handoff now`, and now
+back) does not open a second time: the `Done` says so. The folder is the same path, or the same place under the home
+folder when it was under the source's; when it is missing, the home folder. The command is fixed and local. Claude
+Code resumes (`claude --permission-mode MODE --resume ID`) when its transcript arrived: the target writes it at the
+path Claude Code uses for that folder, unless a file there already holds more. When each of the two holds turns that
+the other lacks, the session resumes from the longer one. The other stays in the record's folder (as
+`transcript-from-here.jsonl` when it was the target's), and `record.md` and the notice say so. A fresh Claude Code
+session gets the same mode.
 `MODE` comes only from the target's own files, never from the record, the transcript or a frame. It is the target's
 `[handoff] claude_permission_mode`. With `settings` (the default) it is `permissions.defaultMode` in the target
 user's Claude Code `settings.json`, read when the session opens; project and managed settings are not read. That
@@ -2411,9 +2593,11 @@ shared-compute peer add NAME KEY [--allow message,jobs,introduce,store,tunnel,no
                    allow NAME +RIGHT|-RIGHT... | rm NAME | ls | retry NAME
 shared-compute join-line                           prints `shared-compute peer add NAME mldsa87-ed448:KEY`, ready to
                                                    paste on another node (add --allow and a dial option there)
-shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--no-mdns]
+shared-compute invite [--group NAME] [--ttl 10m] [--uses N] [--listen [ADDR]] [--hub HOST[:PORT]] [--no-mdns]
                                                    prints a code into group NAME (default team) for N machines, waits
 shared-compute join CODE [--at HOST:PORT] [--name NAME] [--group NAME]   joins with a code (sets a new machine up first)
+shared-compute hub [--listen ADDR]... [--allow ID]... [--mbit N]   a meeting point for nodes on different networks (see
+                                                   Hub); no config, runs until Ctrl-C
 shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
@@ -2464,6 +2648,9 @@ shared-compute daemon [--foreground | --detach | --stop | --restart | --reload] 
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
+shared-compute allow-root                          print the owner's steps to let jobs use root here; changes nothing
+shared-compute as-admin COMMAND...                 Windows: run it as administrator through the owner's task
+                                                   (`--serve PIPE`, hidden: the elevated side)
 ```
 
 ## Tests

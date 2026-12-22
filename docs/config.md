@@ -56,11 +56,14 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 | `workspace_max_gb`    | integer         | `50`      | After each job, workspaces beyond this total size are removed, least recently used first; never one in use.                                                                                                                                                                                                                                                                       |
 | `sandbox`             | string          | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer with `sandbox = true` or whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error.             |
 | `mcp_here`            | boolean         | `false`   | Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node. With `false` placement leaves this node out of them and `on` naming it is refused, so a model cannot run commands here through the daemon, outside its own client's permission prompts. `run_agent` never runs on its own node.                                                     |
+| `root`                | boolean         | `false`   | Offer `root/METHOD` where a job can run commands as root (Windows: as administrator) without a question ([guide.md](guide.md#root)). It allows nothing by itself: the rule that `shared-compute allow-root` describes does. Never for a sandboxed job or one from a group. Only a person changes it, in this file.                                                                |
 | `shell`               | string          | `"auto"`  | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
-`clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`, `rea`. Setting it replaces the whole
-list; keep `curl` in it, or `fetch` finds no node.
+`clang`, `swift`, `cmake`, `make`, `git`, `pwsh`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`, `rea`, and
+`python` (the name on Windows). Setting it replaces the whole list; keep `curl` in it, or `fetch` finds no node. Package
+managers are found without it, as `pkg/NAME`. `init` writes the list into the file, so a config from an older version
+keeps its shorter one: delete the line to get the default.
 
 ## `[sandbox]`
 
@@ -293,8 +296,8 @@ each other's `allow`.
 | `max_file_mb`   | integer | `256`   | Larger files are skipped and listed, on both sides.                                                       |
 | `max_files`     | integer | `20000` | A folder with more files is refused whole.                                                                |
 | `max_total_mb`  | integer | `4096`  | A bigger folder is refused whole.                                                                         |
-| `bin_days`      | integer | `14`    | Days a removed file, or one a one-way pass replaced, stays in `workspace-bin/` in the cache folder.       |
-| `bin_mb`        | integer | `4096`  | Most the bin holds; a change whose file would not fit is skipped and listed, never deleted.               |
+| `bin_days`      | integer | `14`    | Days a file that a pass removed or replaced stays in `workspace-bin/` in the cache folder.                |
+| `bin_mb`        | integer | `4096`  | Most the bin holds; the oldest passes make room. A file that never fits stays as it is, and is listed.    |
 | `conflicts_max` | integer | `100`   | Conflicts one pass keeps twice; the rest wait, listed, for the next pass.                                 |
 | `folders`       | list    | `[]`    | Folders a project must be in, on both sides. Empty: none. `["~"]`: every folder not hidden. See below.    |
 
@@ -313,30 +316,41 @@ left the list end, and a mirror of it stops (`workspace unmirror` still removes 
 
 ## `[env]`
 
-| key    | type   | default | meaning                                                                                                                                                                                       |
-|--------|--------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `path` | string | `""`    | `PATH` for probes and jobs; empty means the login shell's `PATH` (Unix; the daemon's own on Windows) plus `~/.local/bin` and `~/.cargo/bin`. Folders are separated by `:`, on Windows by `;`. |
+| key    | type   | default | meaning                                                                                                                                                                                                                   |
+|--------|--------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `path` | string | `""`    | `PATH` for probes and jobs; empty means the login shell's `PATH` (Windows: the registry's) plus the folders of common installers, looked up again while the daemon runs. Folders are separated by `:`, on Windows by `;`. |
 
 ## `[listen]`
 
-TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. Read at
-start: restart the daemon after changing them; an address the machine no longer has (it moved to another network) is
-skipped with a warning. `shared-compute invite --listen [ADDR]` binds one more at once and adds it to `tcp` as bound.
-When ADDR is left out and nothing listens yet, it binds port 7810 on each private IPv4 and ULA address of the
-interfaces that are up, never `0.0.0.0`. To close a listener, remove it from `tcp` and restart the daemon.
+TCP ports that take mesh links (the same encrypted, authenticated handshake as every link) and invite joins. The
+daemon follows `tcp` at a reload (`shared-compute daemon --reload`), and the machine to other networks: it closes a
+listener whose address is gone and opens it again when the address is back. The other two keys need a restart.
+`shared-compute invite --listen [ADDR]` opens one more at once and adds it to `tcp`. Without ADDR it adds
+`private:7810`. To close a listener, remove it from `tcp` and reload.
 
-| key                     | type            | default | meaning                                                                                                                                        |
-|-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------|
-| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as a LAN address or `0.0.0.0:7810` (every interface); empty listens nowhere. Never a public address.  |
-| `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                             |
-| `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4). |
+| key                     | type            | default | meaning                                                                                                                                                                                                                                                                                  |
+|-------------------------|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `tcp`                   | list of strings | `[]`    | `host:port` addresses to listen on, such as a LAN address or `0.0.0.0:7810` (every interface). `private:7810` is that port on each private address (`10.x`, `172.16-31.x`, `192.168.x`, `fc00::/7`) of the network the machine is on now. Empty listens nowhere. Never a public address. |
+| `handshakes_per_minute` | integer         | `30`    | New connections taken from one source address per minute; more are closed at once.                                                                                                                                                                                                       |
+| `max_pending`           | integer         | `32`    | Connections that have not finished their handshake at once, from all addresses together (one source, an IPv6 one by its /64, holds at most 4).                                                                                                                                           |
+
+## `[hub]`
+
+A hub is one address on the internet where machines on different networks meet. Somebody runs `shared-compute hub`
+there. [guide.md](guide.md#machines-on-different-networks) shows how, [security.md](security.md#through-a-hub) what a
+hub can see. The daemon follows a change at a reload.
+
+| key  | type   | default | meaning                                                                                                                                                                            |
+|------|--------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `at` | string | `""`    | `HOST` or `HOST:PORT` (7811 when left out) of the hub where this node waits for peers and joiners. Empty: none. `shared-compute invite --hub HOST` sets it; `config set` does not. |
 
 ## `[discovery]`
 
-| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                                 |
-|---------------|---------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. Read at start. |
-| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                                         |
+| key           | type    | default | meaning                                                                                                                                                                                                                                                                                                                                                                  |
+|---------------|---------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `mdns`        | boolean | `false` | Advertise the first `[listen]` port on the local network (mDNS, `_shared-compute._tcp`: this node's name and a fingerprint of its key, nothing else) and dial peers found there directly, before their own `dial`, falling back to it when that fails; nodes introduced into a group are dialed at their address too, once their record's fingerprint matches their key. |
+| `group_mdns`  | boolean | `true`  | The same while this node has a peer in a group, for the machines of its groups only, whatever `mdns` says. Machines of a team then find each other again when an address changes. `false` keeps the node quiet.                                                                                                                                                          |
+| `invite_mdns` | boolean | `true`  | Advertise an open invite on the local network while it lasts, whatever `mdns` says, so `join` can find it. `false` (or `invite --no-mdns`, for one invite) keeps it off: the joiner runs `join --at HOST:PORT`.                                                                                                                                                          |
 
 ## `[[group]]`
 
@@ -405,12 +419,13 @@ One table per known node.
 
 `dial` takes exactly one of:
 
-| form                    | meaning                                                                                                                                  |
-|-------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `{ ssh = "COMMAND" }`   | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`.                                 |
-| `{ exec = "COMMAND" }`  | Any local command whose stdin and stdout are the link (wrappers, tests).                                                                 |
-| `{ tcp = "HOST:PORT" }` | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
-| `{ unix = "PATH" }`     | Frames straight over a unix socket.                                                                                                      |
+| form                       | meaning                                                                                                                                  |
+|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `{ ssh = "COMMAND" }`      | A command line whose stdin and stdout are the link, usually `ssh ... shared-compute link --from {self}`.                                 |
+| `{ exec = "COMMAND" }`     | Any local command whose stdin and stdout are the link (wrappers, tests).                                                                 |
+| `{ tcp = "HOST:PORT" }`    | Straight over TCP to the peer's `[listen]` port (the link is encrypted and authenticated like any other), on a local or private network. |
+| `{ unix = "PATH" }`        | Frames straight over a unix socket.                                                                                                      |
+| `{ hub = "HOST:PORT/ID" }` | Through a [hub](#hub) where the peer waits; `shared-compute status` on the peer shows this address. A join through a hub writes it.      |
 
 `ssh` and `exec` are split with shell rules and run directly, not through a shell. Templates may use `{self}` (this
 node's name), `{peer}` (the peer's name) and `{config}` (this node's config folder).

@@ -88,6 +88,11 @@ impl Default for SandboxConfig {
 				"/etc/profile.d",
 				"/etc/resolv.conf",
 				"/etc/ssl",
+				// NixOS and Guix keep every program here.
+				"/etc/static",
+				"/gnu/store",
+				"/nix/store",
+				"/run/current-system",
 			]
 			.map(String::from)
 			.to_vec(),

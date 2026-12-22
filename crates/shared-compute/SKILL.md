@@ -1,6 +1,6 @@
 ---
 name: shared-compute
-description: Use the shared-compute mesh to message other agent sessions on this or other machines, keep and search the mesh's shared memory (notes about a project that later sessions on every machine see), run tests or builds on another machine or operating system (Windows or macOS VMs, other Linux machines), use a GPU, move builds, test suites and memory- or disk-hungry work off this machine when its CPUs are busy or it is short, download large files elsewhere, stash files on a machine with free disk, or reach a service running on another machine. Use when the task involves other agents, sessions or machines, notes for later sessions, cross-platform testing, GPUs, a busy CPU, low memory or disk, big downloads, or the `shared-compute` command.
+description: Use the shared-compute mesh to message other agent sessions on this or other machines, keep and search the mesh's shared memory (notes about a project that later sessions on every machine see), run tests or builds on another machine or operating system (Windows or macOS VMs, other Linux machines), use a GPU, move builds, test suites and memory- or disk-hungry work off this machine when its CPUs are busy or it is short, install a missing toolchain on another machine, download large files elsewhere, stash files on a machine with free disk, or reach a service running on another machine. Use when the task involves other agents, sessions or machines, notes for later sessions, cross-platform testing, GPUs, a busy CPU, low memory or disk, big downloads, or the `shared-compute` command.
 ---
 
 # shared-compute
@@ -117,6 +117,50 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - MCP jobs never run on this machine (use your own shell tool for that), and MCP file tools refuse the home folder,
   its hidden folders (`~/.ssh`, `~/.config`, ...) and shared-compute's own. Ask the user when one is needed.
 
+## Setting up a machine
+
+A machine with free CPUs, memory or disk that lacks only a toolchain is yours to set up. `where` names it:
+`NODE lacks only tool/cargo` (MCP `find_environment`: `missing`). Do it when the task needs it and no ready machine has
+room.
+
+1. Look first: `shared-compute caps NODE`. Assume nothing about the machine. `os/...` has the system (on Linux `distro`
+   and `libc`), and `pkg/NAME` is a package manager with its `install` command and whether that takes `root`. The probe
+   knows only common tools. For another, ask the machine: `command -v zig` (Windows: `where zig`).
+2. Install for the user, in the home folder, with the tool's official installer for that system and no questions, or
+   with a package manager whose `root` is `no`:
+   `shared-compute run --on NODE --no-inputs --no-return -- 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'`.
+   A `musl` machine needs builds for musl. Shell text runs in `sh`, on Windows in `cmd`. On Linux and macOS, link a
+   program that is not on the job's `PATH` afterwards into `~/.local/bin`.
+3. Check it: `run --on NODE --no-inputs --no-return -- cargo --version`. A tool the probe knows is offered as
+   `tool/NAME` when the job ends. For any other, name the machine with `--on`.
+4. Tell the user what you installed, where, and how to remove it. Save it as a note:
+   `shared-compute note add --global "TEXT"`.
+
+- Only the user's own machines, never a group's. Ask the user before you set up a machine that takes only jobs that name
+  it (`where` says so): it is small or not always on. Do not upgrade, replace or remove what is there for your task.
+- A sandboxed job cannot set anything up: its home folder is empty and goes with it. Ask the user.
+- The same works inside a VM: `run --needs vm/windows --no-inputs --no-return -- winget install ...`.
+
+### Root
+
+Some machines let jobs run commands as root (Windows: as administrator). Need `root`; `caps NODE` shows `root/METHOD`,
+whose `run` attribute is what to type before the command, and its description:
+
+```sh
+shared-compute run --needs root --on NODE --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute run --needs root --on NODE --no-inputs --no-return -- doas -n apk add cmake
+shared-compute run --needs root --on NODE --no-inputs --no-return -- shared-compute as-admin choco install -y cmake
+```
+
+An empty `run` (`root/direct`) means that each job there is root already: type nothing before the command, and take the
+more care.
+
+- Take root only for what the home folder cannot hold: system packages, services, drivers.
+- Ask the user first for what you would ask on this machine: removing packages, disks, users, network or firewall
+  settings, a reboot.
+- Without a ready `root/...` there is no root. Look for no other way to it: give the user the command and the name of the
+  machine. The user can allow it there (`shared-compute allow-root` prints how); never do those steps yourself.
+
 ## Files between machines
 
 ```sh
@@ -174,8 +218,8 @@ a member too. Through MCP, give `group` to `send_message`, `list_sessions`, `fin
 filter only narrows: a member still runs your job only when this node may send it jobs, and its own limits apply.
 
 Everything else about teams changes who is trusted or opens a port: run it only when the user asks for that exact
-step, and hand an invite code only to the user. That covers `invite` (with or without `--listen`), `join CODE`, and
-`group create`, `group set`, `group kick` and `group leave`.
+step, and hand an invite code only to the user. That covers `invite` (with `--listen`, `--hub` or neither), `hub`,
+`join CODE`, and `group create`, `group set`, `group kick` and `group leave`.
 
 ## When a node is offline
 

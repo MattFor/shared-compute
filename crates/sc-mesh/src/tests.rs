@@ -1962,7 +1962,13 @@ async fn group_scope_reports_its_sandbox_refusal_and_shares_requested_sessions()
 	}];
 	let owner = start(&io, config);
 	let state = owner.mesh.st();
+	let cap = |id: &str| sc_proto::Capability {
+		id: id.into(),
+		..Default::default()
+	};
 	let info = NodeInfo {
+		job_resume: true,
+		caps: vec![cap("os/linux"), cap("root/sudo")],
 		sessions: vec![SessionInfo {
 			node: "owner".into(),
 			agent: "tester".into(),
@@ -1975,6 +1981,8 @@ async fn group_scope_reports_its_sandbox_refusal_and_shares_requested_sessions()
 	let own = state.scoped_info(&info, None);
 	assert_eq!(team.group_jobs_refused, Some(true));
 	assert_eq!(own.group_jobs_refused, None);
+	assert_eq!((team.job_resume, own.job_resume), (false, true));
+	assert_eq!((team.caps.len(), own.caps.len()), (1, 2), "a group never sees root");
 	assert_eq!(team.sessions.len(), 1);
 	assert_eq!(state.allow_of("guest").len(), 5);
 	assert_eq!(state.send_of("guest"), [Grant::Jobs, Grant::Store, Grant::Notify]);
@@ -2479,3 +2487,45 @@ async fn introduced_nodes_outside_groups_get_no_lan_dialer() {
 mod beat;
 mod idle;
 mod teams;
+
+/// A failure counts against the address that failed: a peer that got another one is dialed there soon.
+#[tokio::test]
+async fn a_failed_lan_address_does_not_hide_the_next_one() {
+	let (ia, ib) = (ident("a"), ident("b"));
+	let a = start(&ia, cfg(&ia, vec![peer(&ib, &[Permission::Message])]));
+	let at = |ip: &str| BTreeMap::from([("b".to_string(), format!("{ip}:9"))]);
+	let failed = |ago: Duration| {
+		let when = Instant::now().checked_sub(ago).unwrap();
+		a.mesh
+			.lan()
+			.failed
+			.insert("b".into(), ("127.0.0.1:9".to_string(), when));
+	};
+	a.mesh.set_lan_addrs(at("127.0.0.1"));
+	failed(LAN_PAUSE * 2);
+	assert_eq!(a.mesh.lan_addr("b"), None, "the one that failed");
+	a.mesh.lan().addrs = at("127.0.0.2");
+	assert_eq!(a.mesh.lan_addr("b").as_deref(), Some("127.0.0.2:9"));
+	failed(Duration::ZERO);
+	assert_eq!(a.mesh.lan_addr("b"), None, "a flood of records costs no flood of dials");
+}
+
+/// A link that may be dead has ten seconds to answer, not the usual silence; one that answers stays.
+#[tokio::test]
+async fn a_probed_link_that_stays_silent_closes() {
+	let link = |answers: bool| async move {
+		let (q, probe) = (Queue::new(), Arc::new(Notify::new()));
+		let last_rx = Arc::new(AtomicU64::new(now_ms() - 1000));
+		probe.notify_one();
+		let ka = tokio::spawn(keepalive(q.clone(), last_rx.clone(), Arc::default(), probe));
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		if answers {
+			last_rx.store(now_ms(), Ordering::Relaxed);
+		}
+		tokio::time::sleep(PROBE).await;
+		ka.abort();
+		q.closed.borrow().clone()
+	};
+	let (dead, alive) = tokio::join!(link(false), link(true));
+	assert_eq!((dead.as_deref(), alive), (Some("silent"), None));
+}

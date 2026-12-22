@@ -182,6 +182,11 @@ pub(crate) fn default_dirs(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// `[presence] source` when the config names none: idle time needs the Win32 API, which this code does not call.
 pub const PRESENCE_SOURCE: &str = "none";
 
+/// Never: nothing here asks for it (an elevated token is read by the root probe).
+pub fn is_root() -> bool {
+	false
+}
+
 /// The computer name.
 pub fn hostname() -> String {
 	std::env::var("COMPUTERNAME").unwrap_or_default()

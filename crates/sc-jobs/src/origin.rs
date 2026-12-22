@@ -1,6 +1,6 @@
 //! The origin: jobs this node asked for, wherever they run.
 
-use crate::executor::{Guards, LocalLocks};
+use crate::executor::{Guards, LocalLocks, RunnerInUse};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
@@ -9,7 +9,7 @@ use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
-use sc_config::{Config, Paths};
+use sc_config::{CapabilityConfig, Config, Paths};
 use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
@@ -497,6 +497,18 @@ impl Origin {
 		Ok(self.s.prepare(req, nodes).await?.cands)
 	}
 
+	/// `node` is reachable again, perhaps as a new run of its daemon that knows none of its jobs: each job with a
+	/// record that runs there asks for its frames, so one that is gone ends here too. A job that still takes its
+	/// inputs does not ask, since that ends it (DESIGN.md, Jobs, Restarts).
+	pub fn node_up(&self, node: &str) {
+		let jobs = lock(&self.s.jobs);
+		for (job, e) in jobs.iter().filter(|(_, e)| e.executor == node && e.next > 0) {
+			if ["running", "exited"].contains(&e.summary.state.as_str()) {
+				self.s.ask(node, *job, e.next - 1);
+			}
+		}
+	}
+
 	/// A frame for one of this node's jobs arrived from `executor`. A job with a record takes its frames in the
 	/// executor's order only: a repeat goes, a gap asks for the frames again (DESIGN.md, Jobs, Restarts).
 	pub fn deliver(&self, executor: &str, frame: JobFrame) {
@@ -758,9 +770,15 @@ impl Shared {
 		bail!("every node refused the job ({})", refused.join("; "))
 	}
 
+	/// The `PATH` the probes used: a service manager gives the daemon a shorter one.
+	fn path(&self) -> Arc<str> {
+		let locks = lock(&self.locks).clone();
+		locks.map_or_else(|| std::env::var("PATH").unwrap_or_default().into(), |l| l.path())
+	}
+
 	/// Run on this node, in place in the cwd: no sync, no artefacts.
 	async fn run_here(&self, ctx: &Ctx<'_>, spec: &JobSpec) -> Result<()> {
-		let path_env = std::env::var("PATH").unwrap_or_default();
+		let path_env = self.path();
 		let needs: Vec<Requirement> = spec
 			.needs
 			.iter()
@@ -826,12 +844,15 @@ impl Shared {
 			node: me,
 		};
 		let cg = lock(&self.cgroup_kill).clone();
-		let r = match self.take_locks(ctx, &needs, &mut kill).await {
+		let r = match self.take_locks(ctx, &needs, runner, &mut kill).await {
 			// Held until the processes have ended.
 			Ok(_held) => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
 			Err(k) => Err(Stop::Kill(k)),
 		};
 		timer.abort();
+		if let Some(l) = &*lock(&self.locks) {
+			l.job_ended();
+		}
 		match r {
 			Ok(()) => Ok(()),
 			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {limit} s"),
@@ -840,23 +861,35 @@ impl Shared {
 		}
 	}
 
-	/// The `exclusive` locks of a job run here, as for a job from another node. The wait ends on a kill (cancel,
-	/// time limit, shutdown).
-	async fn take_locks(&self, ctx: &Ctx<'_>, needs: &[Requirement], kill: &mut KillRx) -> Result<Guards, Kill> {
+	/// The `exclusive` locks of a job run here, and its runner, as for a job from another node. The wait ends on a
+	/// kill (cancel, time limit, shutdown).
+	async fn take_locks(
+		&self,
+		ctx: &Ctx<'_>,
+		needs: &[Requirement],
+		runner: Option<&CapabilityConfig>,
+		kill: &mut KillRx,
+	) -> Result<(Guards, Option<RunnerInUse>), Kill> {
 		let Some(locks) = lock(&self.locks).clone() else {
-			return Ok(Vec::new());
+			return Ok((Vec::new(), None));
 		};
 		let ids = locks.ids(needs);
-		let busy = match locks.try_take(&ids) {
-			Ok(g) => return Ok(g),
-			Err(id) => id,
+		let held = match locks.try_take(&ids) {
+			Ok(g) => g,
+			Err(busy) => {
+				tracing::info!("job {:?} waits for {busy} here", ctx.job);
+				self.update(ctx.job, |e| e.summary.state = "queued".into());
+				let _ = run::or_kill(kill, ctx.events.send(JobEvent::Queued { ahead: 0 })).await?;
+				let held = run::or_kill(kill, locks.take(&ids)).await?;
+				self.update(ctx.job, |e| e.summary.state = "running".into());
+				held
+			}
 		};
-		tracing::info!("job {:?} waits for {busy} here", ctx.job);
-		self.update(ctx.job, |e| e.summary.state = "queued".into());
-		let _ = ctx.events.send(JobEvent::Queued { ahead: 0 }).await;
-		let held = run::or_kill(kill, locks.take(&ids)).await?;
-		self.update(ctx.job, |e| e.summary.state = "running".into());
-		Ok(held)
+		let runner = match runner {
+			Some(c) => Some(run::or_kill(kill, locks.use_runner(&c.id)).await?),
+			None => None,
+		};
+		Ok((held, runner))
 	}
 
 	/// Wake the best node that would be eligible if it were online and has a `wake` command, and wait for it.
@@ -888,7 +921,7 @@ impl Shared {
 		};
 		tracing::info!("waking {} for a job", best.node);
 		let env = Default::default();
-		let path_env = std::env::var("PATH").unwrap_or_default();
+		let path_env = self.path();
 		let launch = Launch {
 			path_env: &path_env,
 			nice: 0,
@@ -1057,7 +1090,9 @@ impl Shared {
 						)
 						.await?;
 						for e in files {
-							if let Err(err) = run::send_file(sink, &ctx.root, &e.path, e.size).await {
+							let sent = run::or_kill(&mut kill, run::send_file(sink, &ctx.root, &e.path, e.size));
+							let Ok(sent) = sent.await else { bail!("killed") };
+							if let Err(err) = sent {
 								sink.send(JobMsg::Cancel).await;
 								bail!("sending {}: {err}", e.path)
 							}
@@ -1197,6 +1232,11 @@ impl Shared {
 						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
 					}
 					JobMsg::Done => {
+						// Without a record nothing shows that a link lost them.
+						for path in inc.missing() {
+							let reason = "it never arrived".into();
+							pass(events, &mut kill, JobEvent::Skipped { path, reason }).await?;
+						}
 						// Its `Got` waits until the client has the end: the executor holds the job until then.
 						if let Some(a) = &acks {
 							lock(&self.ends).insert(ctx.job, (node.to_string(), a.taken));
@@ -1219,7 +1259,16 @@ impl Shared {
 		let k = *kill.borrow();
 		match (r, k) {
 			(Err(_), Some(k)) => {
-				sink.send(JobMsg::Cancel).await;
+				let cancel = JobFrame {
+					job: ctx.job,
+					seq: 0,
+					msg: JobMsg::Cancel,
+				};
+				// Frames that do not go out must not hold back the end here as well.
+				if let Err(mpsc::error::TrySendError::Full(f)) = self.tx.try_send((node.into(), cancel)) {
+					let tx = self.tx.clone();
+					tokio::spawn(async move { tx.send(f).await });
+				}
 				match k {
 					Kill::Overflow => bail!(
 						"job stopped: {node} sent more than this node holds for one job ({} MiB waiting); it sent too \

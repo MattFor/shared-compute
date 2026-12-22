@@ -49,7 +49,7 @@ impl CpuTimes {
 
 /// Any battery discharging, from `/sys/class/power_supply` (cheap: read on every sample).
 pub(crate) fn on_battery(_slow: Option<bool>) -> bool {
-	crate::on_battery(Path::new("/sys/class/power_supply"))
+	!crate::discharging(Path::new("/sys/class/power_supply")).is_empty()
 }
 
 /// `cpu/<vendor>` from `/proc/cpuinfo`.
@@ -57,8 +57,20 @@ pub(crate) fn cpu() -> Option<Capability> {
 	crate::parse_cpuinfo(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default())
 }
 
-/// Nothing to add to `os/linux`.
-pub(crate) fn os_details(_c: &mut Capability) {}
+/// The distribution's version, and `distro`, `like` (what it derives from) and `libc` (`glibc`, `musl`): what decides
+/// which packages and binaries fit.
+pub(crate) fn os_details(c: &mut Capability) {
+	let release = ["/etc/os-release", "/usr/lib/os-release"]
+		.iter()
+		.find_map(|p| std::fs::read_to_string(p).ok())
+		.unwrap_or_default();
+	let mut sh = Vec::new();
+	if let Ok(f) = std::fs::File::open("/bin/sh") {
+		use std::io::Read;
+		let _ = f.take(8 << 10).read_to_end(&mut sh);
+	}
+	crate::parse::linux_details(&release, &sh, c);
+}
 
 /// AMD, Intel (and NVIDIA without `nvidia-smi`) GPUs from `/sys/class/drm`, named by `rocm-smi` when it is there.
 pub(crate) async fn slow(path_env: &str, have_nvidia: bool) -> Slow {
@@ -78,6 +90,21 @@ pub(crate) async fn slow(path_env: &str, have_nvidia: bool) -> Slow {
 /// No idle source but X11 and a command here.
 pub(crate) fn idle_ms(_path_env: &str) -> Option<u64> {
 	None
+}
+
+/// Homebrew on Linux, a multi-user Nix and snap.
+pub(crate) const BINS: &[&str] = &[
+	"/home/linuxbrew/.linuxbrew/bin",
+	"/nix/var/nix/profiles/default/bin",
+	"/snap/bin",
+];
+
+/// This user's login shell in `/etc/passwd`: few service managers set `SHELL`.
+pub(crate) async fn login_shell() -> Option<String> {
+	let uid = rustix::process::getuid().as_raw().to_string();
+	let users = std::fs::read_to_string("/etc/passwd").ok()?;
+	let me = users.lines().find(|l| l.split(':').nth(2) == Some(&uid))?;
+	me.rsplit(':').next().map(str::to_string)
 }
 
 /// The login shell's `PATH` (`$SHELL -lc`, 5 s at most).

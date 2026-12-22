@@ -16,22 +16,22 @@ Requirements:
 
 `scripts/install` builds the binary (or takes one: `scripts/install PATH`), puts it in `~/.local/bin`, creates this
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
-`--autostart` takes `desktop`, `systemd` or `runit`. Without the script: `cargo install --locked shared-compute` from
+`--autostart` takes `desktop`, `systemd`, `runit`, `launchd` (macOS) or `cron`, which works with every other init system
+(OpenRC, dinit, s6) and on a server where nobody logs in. Without the script: `cargo install --locked shared-compute` from
 crates.io (`cargo binstall shared-compute` takes the release binary), or `cargo install --locked --path
 crates/shared-compute` from a checkout, then `shared-compute init`.
 
 Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
-Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
-static. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive: it holds one folder with
-the same name. Install the binary from that folder with
-`mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
-`shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
+Choose the archive for your OS and architecture. Linux binaries are static, so they run on every distribution, musl
+ones too. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive, and in its folder run
+`scripts/install ./shared-compute`, with the options above. On Windows, put `shared-compute.exe` in a directory on
+`PATH` and run `shared-compute init`.
 
 On macOS and Windows: `cargo install --locked shared-compute` (the binary lands in `~/.cargo/bin`),
 then `shared-compute init`. To start the daemon at login, macOS uses the launchd agent in
 [packaging/launchd](../packaging/launchd), Windows the scheduled task that
-[packaging/windows/register-task.ps1](../packaging/windows/register-task.ps1) registers. Without autostart the CLI
-starts the daemon the first time it is needed.
+[register-task.ps1](../packaging/windows/register-task.ps1) registers (also in the release archive). Without autostart
+the CLI starts the daemon the first time it is needed.
 
 ## Joining machines
 
@@ -94,19 +94,24 @@ shared-compute join 7-crystal-orbit          # bob: the same code, its second us
 shared-compute group show team               # desktop: alice and bob, online and linked
 ```
 
-- `invite` prints the code, then one `join` line per address of the machine (`join CODE --at 192.168.1.20:7810`
-  works from another network too). It reports each machine that joins and the uses left. It closes after its last
-  use, its time (`--ttl`, 10 minutes), three failed attempts, or Ctrl-C.
-- `--listen` opens a TCP listener when there is none and keeps it in `[listen] tcp`: port 7810 on each private
-  address of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`). `--listen ADDR` binds ADDR instead,
-  for any other address, such as a VPN's `100.x` address. Without `--listen`, `invite` on a machine with no
-  listener stops and says so: nothing opens a port unasked. To close it, remove it there and restart the daemon.
+- `invite` prints the code, then one `join` line per address of the machine, such as `join CODE --at 192.168.1.20:7810`
+  for a network without mDNS. It reports each machine that joins and the uses left. It closes after its last
+  use, its time (`--ttl`, 10 minutes), three wrong codes, or Ctrl-C.
+- `join` tries again for a minute when the network fails, and says why. A wrong code ends it at once. If it still
+  fails, run the same line again: joining twice does no harm.
+- `--listen` opens a TCP listener and keeps it in `[listen] tcp` as `private:7810`: port 7810 on each private address
+  of the machine (`10.x`, `172.16-31.x`, `192.168.x`, IPv6 `fc00::/7`), on every network it joins later too.
+  `--listen ADDR` opens ADDR instead, for any other address, such as a VPN's `100.x` address. Without `--listen`,
+  `invite` on a machine with no listener stops and says so: nothing opens a port unasked. To close it, remove it there
+  and run `shared-compute daemon --reload`.
 - Both sides check the code without sending it (SPAKE2) and add each other as peers. On `desktop` they go into `team`
   (`invite --group NAME` picks another). Each joiner puts `desktop` in a new group named after it, or in the one it
-  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with `--name`.
+  names with `join --group NAME`. A name already taken in the inviter's mesh is refused: join again with
+  `join CODE --name NAME`, which renames a machine that has no peers yet.
   Joining again from the same machine changes nothing and takes no use.
-- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. With
-  `[discovery] mdns = true` they link directly on the same network.
+- `alice` and `bob` learn of each other through `desktop`'s introduction and talk through it. On the same network, a
+  machine that listens is found by the others (mDNS: its name and a fingerprint of its key), so they link directly and
+  find each other again after an address changed. `[discovery] group_mdns = false` turns that off.
 
 New groups let members send messages and introduce each other. The owner may grant more rights in `allow` and `send`,
 turn off the sandbox, or share sessions. `group set` changes only the keys it names. Each machine decides for itself:
@@ -125,6 +130,35 @@ For `alice` and `bob` to run jobs on each other as well, each adds
 and limits. `nodes --group team` keeps only its members. `group kick team bob` removes one peer, its key and the nodes
 it introduced, and keeps that key out of the group (`deny`); `group leave team` removes the group with all its peers.
 Every `[[group]]` key: [config.md](config.md).
+
+### Machines on different networks
+
+A code normally works on one network. When friends sit at home, on a phone hotspot or behind a router they do not
+control, two things help:
+
+- **A VPN you share already** (such as Tailscale or WireGuard): `invite --listen ADDR` with the VPN's address, then
+  `join CODE --at ADDR:7810`.
+- **A hub**: one machine with an address on the internet, such as a small server. Nobody else opens a port.
+
+```sh
+shared-compute hub                                                   # server: runs until Ctrl-C, needs no config
+shared-compute invite --hub hub.example.org --uses 2                 # desktop: prints 48213-crystal-orbit-maple@hub.example.org
+shared-compute join 48213-crystal-orbit-maple@hub.example.org        # alice, on any network
+```
+
+- The server needs TCP port 7811 open to the internet (`--listen ADDR` for another one; then name it: `--hub HOST:PORT`).
+  Some event and campus networks let only web ports out: forward port 443 of the server to 7811 and name it:
+  `--hub HOST:443`. (On Linux only root may listen on 443 itself.) To keep the hub running, start it as a service.
+- One machine can have 64 links through a hub, so a team can have about 60 members. They can all be behind one internet
+  address, such as an event's Wi-Fi.
+- `desktop` stays at the hub from then on, so links return after a reboot, a new address or a change of network. `status`
+  shows the hub. To leave it, remove `[hub]` from `config.toml` and run `shared-compute daemon --reload`.
+- Machines on the same network still link directly. The hub carries only what has no shorter way.
+- The hub cannot read or change anything, but it sees who talks to whom, when and how much. Use one that you or a friend
+  runs. `--allow ID` lets only the named machines wait there: a machine that is refused prints its ID.
+- A hub carries 100 Mbit/s in all, and without `--allow` at most a quarter of it for one machine. `--mbit N` changes that.
+- For your own machines, without a group: `peer add NAME KEY --hub ADDRESS`, with the hub address that `status` shows on
+  the other machine.
 
 ### Sharing compute in a team
 
@@ -182,9 +216,8 @@ shared-compute send @group:team "build is green"   # every member, one message e
 shared-compute send claude@group:team "review #12" # their claude sessions
 ```
 
-The limits hold for all members together on your machine, however many machines they introduce. With
-`[discovery] mdns = true` on both sides, members on the same network link to each other directly; otherwise they
-reach each other through the machine that introduced them.
+The limits hold for all members together on your machine, however many machines they introduce. Members on the same network link to each other directly when one of the two listens; otherwise they reach each other
+through the machine that introduced them.
 
 ## Messaging between agents
 
@@ -277,7 +310,8 @@ shared-compute workspace unmirror laptop
 The other machine names its folder by a path from its home (`--at ~/other/path` for a mirror; status and sync use
 that path too). The receiver checks the supplied key against that folder, but this does not prove the other machine
 holds the project. A pass copies what changed on one side, and moves what was deleted on one side into the other's
-bin. A file changed on both sides is kept twice: this
+bin; a version that a pass replaces goes into the bin too. When one of the two folders is empty, a pass removes
+nothing and says so. A file changed on both sides is kept twice: this
 machine's version keeps the name, the other's becomes `NAME.conflict-laptop-DATE-TIME.EXT` on both; `workspace
 conflicts` lists them until you delete them. `.git` never moves: commit on each machine, and pull as usual. Ignored
 files (`.gitignore`, `.shared-compute-ignore`) stay where they are. Caps, the bin and the hint switch:
@@ -394,6 +428,55 @@ every 15 minutes per session and per subagent. `shared-compute status` shows the
 then go there with `shared-compute run --no-return -- cargo test`, or `--out 'target/release/*'` for build output.
 The line appears only when this machine has no room for another job (or is short of memory or disk) and `where`
 ranks another machine above it. `[hints] pressure = false` turns it off.
+
+## Setting up a machine
+
+A machine that lacks only a toolchain is named by `where`, and a job can install it there:
+
+```sh
+shared-compute where tool/cargo          # server lacks only tool/cargo. ...
+shared-compute run --on server --no-inputs --no-return -- 'curl -sSf https://sh.rustup.rs | sh -s -- -y'
+shared-compute run --needs tool/cargo -- cargo test
+```
+
+This works on Linux, macOS and Windows. `shared-compute caps server` tells an agent what it needs to know first: the
+system, on Linux the distribution and C library, and each package manager as `pkg/NAME` with its install command.
+
+The folders of common installers (`~/.local/bin`, `~/.cargo/bin`, Homebrew and others) are on the `PATH` of every job,
+unless `env.path` is set. On Windows a job gets the `PATH` that a new logon would get. A program of `jobs.probe_tools`
+is offered as `tool/NAME` as soon as the job that installed it ends. The skill tells agents to do this by themselves on
+your own machines: in the home folder, with a report of what they installed. A sandboxed job cannot. `where` never
+names a group's machine, nor one that takes only jobs that name it (`auto_place = false`).
+
+### Root
+
+A job runs as the daemon's user. It gets root (on Windows: an administrator's rights) only where you allow it. On that
+machine, run:
+
+```sh
+shared-compute allow-root
+```
+
+It prints the steps for that system and changes nothing: a rule for sudo or doas on Linux and macOS, a scheduled task on
+Windows, then `root = true` under `[jobs]` in `config.toml`. Agents cannot set that key. The machine then offers
+`root/METHOD`, and says what an agent types before a command:
+
+```sh
+shared-compute where root
+shared-compute run --needs root --on server --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute run --needs root --on laptop --no-inputs --no-return -- doas -n apk add cmake
+shared-compute run --needs root --on desktop --no-inputs --no-return -- shared-compute as-admin choco install -y cmake
+```
+
+On Windows the task runs only while you are logged on. The machine offers `root/task` before that too, and such a job
+then fails after 30 s.
+
+The rule is the system's, so it holds for every program of that user, not only for jobs. A rule for the package manager
+alone prevents mistakes, not an attack: a package runs its scripts as root. Give a machine that you do not trust that
+far `sandbox = true` in its `[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
+
+Do not run the daemon itself as root or as administrator to get the same. Each job is then root, and on Windows your own
+programs can no longer reach the daemon.
 
 ## Coding agents on other machines
 
@@ -517,14 +600,24 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
 - **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery
   and the OS version are found on both. Windows has no load average: its share of busy CPU time stands in. The kind
   of network link (cable, Wi-Fi, cellular) is only known on Linux.
-- **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`.
+- **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`. A Wayland session
+  tells no idle time to other programs either, so set `source = "command"` there. On GNOME:
+
+  ```toml
+  idle_command = "gdbus call --session -d org.gnome.Mutter.IdleMonitor -o /org/gnome/Mutter/IdleMonitor/Core -m org.gnome.Mutter.IdleMonitor.GetIdletime | sed 's/.*64 //; s/,.*//'"
+  ```
+
+- **Handoff** starts by itself only on Linux: at a low battery, and at a shutdown with runit, or with logind or elogind
+  and `dbus-monitor`. The daemon's log says when the shutdown trigger is missing. `shared-compute handoff` works
+  everywhere.
 
 ## Removal
 
 1. Bring back what you stashed elsewhere (`shared-compute stash ls`, then `stash get ID --delete-remote`), and let
    other machines take back what they stashed here.
 2. Stop the daemon and its autostart: `systemctl --user disable --now shared-compute`, or delete
-   `~/.config/autostart/shared-compute.desktop` or the runit service folder, then `pkill -f 'shared-compute daemon'`.
+   `~/.config/autostart/shared-compute.desktop`, the runit service folder or the `# shared-compute` line in
+   `crontab -e`, then `shared-compute daemon --stop`.
    On macOS `launchctl bootout gui/$(id -u)/shared-compute` and delete the plist; on Windows
    `Unregister-ScheduledTask shared-compute` and `shared-compute daemon --stop`.
 3. Remove the hooks and MCP entries `shared-compute integrate` added to each agent's settings (or the Claude Code

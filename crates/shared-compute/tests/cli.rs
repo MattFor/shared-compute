@@ -2214,6 +2214,10 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			..Default::default()
 		})],
 		ApiRequest::Listen { addr } => {
+			// `private:PORT` stands for addresses; this machine has one, which it listens on already.
+			if addr.starts_with("private:") {
+				return vec![ApiResponse::Ok];
+			}
 			l.lock().unwrap().push(addr.clone());
 			vec![ApiResponse::Ok]
 		}
@@ -2221,6 +2225,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			ApiResponse::Invited {
 				code: "7-crystal-orbit".into(),
 				listen: vec!["192.168.1.20:7810".into(), "100.64.0.9:7810".into()],
+				hub_error: None,
 			},
 			ApiResponse::Joined {
 				name: "b".into(),
@@ -2240,7 +2245,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 			message: "unexpected".into(),
 		}],
 	});
-	// The bare default depends on this machine's interfaces (`private_listen` has its own test): name an address.
+	// The bare default depends on this machine's interfaces (`targets` has its own test): name an address.
 	let o = sc(
 		f.path(),
 		&["invite", "--listen", "192.168.1.20:7810", "--uses", "2"],
@@ -2252,7 +2257,7 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	assert_eq!(text(&o.stdout), "7-crystal-orbit\n");
 	for want in [
 		"opened a TCP listener on 192.168.1.20:7810",
-		"remove it there and restart the daemon",
+		"and run `shared-compute daemon --reload`",
 		"the listener on 192.168.1.20:7810 stays open",
 		"remove it from `[listen] tcp`",
 		"for up to 2 machines, open 10m",
@@ -2277,16 +2282,16 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	);
 	assert!(matches!(seen.last(), Some(ApiRequest::Invite { group, uses: 2, .. }) if group == "team"));
 
-	// Listening already: a bare --listen opens nothing more.
+	// Listening already: a bare --listen makes sure of the private addresses, and says when nothing more opened.
 	let o = sc(f.path(), &["invite", "--listen"], "", &[]);
 	assert!(o.status.success(), "{}", text(&o.stderr));
-	let listens = f
-		.seen()
-		.iter()
-		.filter(|r| matches!(r, ApiRequest::Listen { .. }))
-		.count();
-	assert_eq!(listens, 1);
+	assert!(
+		f.seen()
+			.iter()
+			.any(|r| matches!(r, ApiRequest::Listen { addr } if addr == "private:7810"))
+	);
 	assert!(!text(&o.stderr).contains("opened a TCP listener"));
+	assert!(text(&o.stderr).contains("this node listens on 192.168.1.20:7810"));
 }
 
 #[test]
@@ -2296,6 +2301,7 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 			ApiResponse::Invited {
 				code: "3-amber-delta".into(),
 				listen: vec![],
+				hub_error: None,
 			},
 			ApiResponse::Error {
 				message: "the invite expired".into(),
@@ -2342,6 +2348,57 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 	let o = sc(f.path(), &["invite", "--group", "Bad Name", "--listen"], "", &[]);
 	assert_eq!(o.status.code(), Some(1));
 	assert!(f.seen().iter().all(|r| !matches!(r, ApiRequest::Listen { .. })));
+}
+
+/// `--hub` is asked for first. A hub that is away costs the way to other networks, said in words, not the invite.
+#[test]
+fn invite_says_which_networks_its_code_works_on() {
+	let hub = Arc::new(Mutex::new(true));
+	let up = hub.clone();
+	let f = fake("", move |req| match req {
+		ApiRequest::Hub { at } if at == "gone.example.org" => vec![ApiResponse::Error {
+			message: "no answer from the hub gone.example.org:7811: timed out".into(),
+		}],
+		ApiRequest::Invite { .. } if *up.lock().unwrap() => vec![
+			ApiResponse::Invited {
+				code: "48213-crystal-orbit-maple@hub.example.org".into(),
+				listen: vec![],
+				hub_error: None,
+			},
+			ApiResponse::End,
+		],
+		ApiRequest::Invite { .. } => vec![
+			ApiResponse::Invited {
+				code: "7-crystal-orbit".into(),
+				listen: vec!["192.168.1.20:7810".into()],
+				hub_error: Some("no answer from the hub hub.example.org:7811: timed out".into()),
+			},
+			ApiResponse::End,
+		],
+		_ => vec![ApiResponse::Ok],
+	});
+	let o = sc(f.path(), &["invite", "--hub", "hub.example.org"], "", &[]);
+	assert_eq!(text(&o.stdout).trim(), "48213-crystal-orbit-maple@hub.example.org");
+	let err = text(&o.stderr);
+	assert!(
+		err.contains("waits at the hub hub.example.org:7811 from now on"),
+		"{err}"
+	);
+	assert!(
+		err.contains("join 48213-crystal-orbit-maple@hub.example.org   (from any network)") && !err.contains("--at"),
+		"{err}"
+	);
+	assert!(matches!(&f.seen()[0], ApiRequest::Hub { at } if at == "hub.example.org"));
+	*hub.lock().unwrap() = false;
+	let err = text(&sc(f.path(), &["invite"], "", &[]).stderr);
+	assert!(
+		err.contains("timed out: this code works on the local network only") && !err.contains("any network"),
+		"{err}"
+	);
+	let before = f.seen().len();
+	let o = sc(f.path(), &["invite", "--hub", "gone.example.org"], "", &[]);
+	assert_eq!((o.status.code(), text(&o.stdout).as_str()), (Some(1), ""));
+	assert_eq!(f.seen().len(), before + 1, "no invite without the hub that was named");
 }
 
 #[test]
@@ -2573,6 +2630,7 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
 				listen: vec!["127.0.0.1:7810".into()],
 				invites: 2,
+				key: format!("mldsa87-ed448:{}", "A".repeat(3518)),
 				links: vec![sc_proto::api::LinkStatus {
 					peer: "b".into(),
 					direction: "dialed".into(),
@@ -2609,6 +2667,10 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 	assert!(text(&o.stderr).contains("no group nope"));
 	let o = sc(f.path(), &["status"], "", &[]);
 	let out = text(&o.stdout);
+	assert!(
+		out.contains("mldsa87-ed448:AAAAAA... (whole: `shared-compute join-line`)"),
+		"{out}"
+	);
 	assert!(
 		out.lines()
 			.any(|l| l.starts_with("listen") && l.ends_with("127.0.0.1:7810")),

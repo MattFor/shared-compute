@@ -16,12 +16,6 @@
 		<string>daemon</string>
 		<string>--foreground</string>
 	</array>
-	<!-- The daemon asks the login shell for PATH (Homebrew, toolchains); launchd sets no SHELL. -->
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>SHELL</key>
-		<string>/bin/zsh</string>
-	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<!-- Restart after a crash, not after a clean exit (another daemon already holding the lock exits cleanly). -->

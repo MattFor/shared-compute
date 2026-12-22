@@ -211,7 +211,7 @@ pub(crate) fn spawn_command(node: &Node, cmd: String, from: &str, n: Notice) {
 	// Values travel only in the environment, never in the command text; NUL cannot be in either.
 	let clean = |s: &str| s.replace('\0', "");
 	let mut env: Vec<(String, String)> = node.desktop_now().into_iter().collect();
-	env.push(("PATH".into(), node.path_env.clone()));
+	env.push(("PATH".into(), node.path_env()));
 	for (k, v) in [
 		("SC_TOPIC", n.topic.as_str()),
 		("SC_TITLE", &n.title),

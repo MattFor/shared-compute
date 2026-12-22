@@ -219,6 +219,77 @@ fn discover_all_reads_the_process_table_once() {
 	assert_eq!(table.1.get(), 3);
 }
 
+/// One look at the process table reads an agent's session files once, however many of its processes run; the next
+/// look reads them again.
+#[cfg(unix)]
+#[test]
+fn one_look_reads_the_session_files_once() {
+	let f = Fake::new();
+	f.file(
+		".codex/sessions/2026/01/02/rollout-a.jsonl",
+		"{\"type\":\"session_meta\",\"payload\":{\"id\":\"x-1\",\"cwd\":\"/work\"}}\n",
+	);
+	f.file(".copilot/session-state/k-1/workspace.yaml", "id: k-1\ncwd: /work\n");
+	f.file(".cursor/chats/h/u-1/meta.json", r#"{"cwd":"/work","updatedAtMs":1}"#);
+	f.file(
+		".gemini/antigravity-cli/history.jsonl",
+		r#"{"conversationId":"g-1","workspace":"/work"}"#,
+	);
+	let files = Files::new(&f.home);
+	let agents = [
+		("codex", "codex", "x-1"),
+		("copilot", "copilot", "k-1"),
+		("cursor", "cursor-agent", "u-1"),
+		("antigravity", "agy", "g-1"),
+	];
+	let id = |agent: &str, name: &str, pid: u32, files: &Files| {
+		let p = ProcInfo {
+			pid,
+			names: vec![name.into()],
+			cwd: "/work".into(),
+			..Default::default()
+		};
+		get(agent).session_in(&p, files).map(|s| s.id)
+	};
+	for (agent, name, want) in agents {
+		assert_eq!(id(agent, name, 10, &files).as_deref(), Some(want));
+	}
+	std::fs::remove_dir_all(&f.home).unwrap();
+	for (agent, name, want) in agents {
+		assert_eq!(
+			id(agent, name, 11, &files).as_deref(),
+			Some(want),
+			"{agent} read its files again"
+		);
+		assert_eq!(
+			id(agent, name, 11, &Files::new(&f.home)),
+			None,
+			"{agent} kept an old look"
+		);
+	}
+}
+
+/// A look at the process table judges a process by its names and command line before it reads the rest.
+#[cfg(unix)]
+#[test]
+fn a_process_no_agent_owns_is_not_read_whole() {
+	let f = Fake::new();
+	f.process(10, 1, "node", &["node", "/opt/bin/codex"], "/work", &[]);
+	let table = ProcFs(&f.proc);
+	let seen = std::cell::RefCell::new(Vec::new());
+	let look = |want: bool| {
+		table.read_if(10, &|p| {
+			seen.borrow_mut().push((p.names.clone(), p.user.clone()));
+			want
+		})
+	};
+	assert!(look(false).is_none());
+	let names: Vec<String> = ["node", "codex", "node"].map(String::from).to_vec();
+	assert_eq!(*seen.borrow(), [(names, None)]);
+	let p = look(true).unwrap();
+	assert_eq!((p.cwd.as_path(), p.user.as_deref()), (Path::new("/work"), Some("1000")));
+}
+
 /// A fake `/proc` with processes and a fake home with agent session files.
 // A fake `/proc` needs symlinks (`cwd`): Unix only.
 #[cfg(unix)]

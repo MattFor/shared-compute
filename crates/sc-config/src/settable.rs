@@ -137,6 +137,7 @@ pub fn key(name: &str) -> Result<&'static Key> {
 			"the person changes groups with `shared-compute group create`, `group set`, `group kick` and `group leave`"
 		}
 		"listen" | "discovery" => "the person opens listeners with `shared-compute invite --listen`, or in config.toml",
+		"hub" => "the person chooses a hub with `shared-compute invite --hub HOST`, or in config.toml",
 		_ if name == "name" || section == "capability" || current(&Config::default(), name).is_some() => {
 			"only the person changes it, in config.toml"
 		}
@@ -383,11 +384,13 @@ mod tests {
 			("peer.allow", "peer allow"),
 			("group.allow", "group set"),
 			("listen.tcp", "invite --listen"),
+			("hub.at", "invite --hub"),
 			("discovery.mdns", "invite --listen"),
 			("name", "only the person"),
 			("policy.introduced_allow", "only the person"),
 			("jobs.sandbox", "only the person"),
 			("jobs.mcp_here", "only the person"),
+			("jobs.root", "only the person"),
 			("jobs.workdir", "only the person"),
 			("tunnel.allow", "only the person"),
 			("stash.dir", "only the person"),

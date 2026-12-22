@@ -89,7 +89,8 @@ identity. A side accepts the link only when the other's key is known (a
 configured peer, or introduced), the signature verifies, and the name a transport claims (`link --from NAME`)
 matches the key. The responder answers with its verdict; a dialer that refuses the responder just hangs up. A dialer
 whose key contradicts what the far side knows stops dialing that peer until its config changes or
-`shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side; a
+`shared-compute peer retry NAME`, so a wrong key cannot keep tripping fail2ban or `MaxAuthTries` on the far side. Over
+TCP it goes on with backoff: another machine may have the peer's address today. A
 key the far side merely does not know yet (an introduction still on its way) is retried with backoff. The verdict
 "contradicts" goes only to a dialer the far side can place: one whose key it knows (under another name, whatever
 name it claims) or one a transport named (`link --from NAME`). A key it does not know, on a `[listen]` port, hears
@@ -277,6 +278,32 @@ software version 64. Each list of node names keeps 1024 plain names of at most 2
 at most 64 bytes, and prekeys 4. A chat's sending session is dropped unless its agent, id and node are plain and within
 the same limits.
 
+## Root
+
+shared-compute needs no root, keeps no password, asks for none and sends none. What a job can do as root (on Windows: as
+administrator) is what the executing machine lets the daemon's user do without a question: through a rule for sudo or
+doas, or on Windows the scheduled task `shared-compute-root`. You make that rule yourself; `shared-compute allow-root`
+only prints how. `[jobs] root = true` (off by default) makes the node offer it as `root/METHOD`. Only a person sets it,
+in the file.
+
+- The key is no barrier. With such a rule, every unsandboxed job can use it, with the key off too: jobs of each peer
+  with `jobs`, of the nodes it introduced, and of a group with `sandbox = false`. Without a rule no job gets root,
+  unless the daemon itself runs as root.
+- The rule holds for every program of that user, not only for jobs. On Windows this means that any of your programs can
+  run a command as administrator with no UAC prompt, by starting the task.
+- A daemon that runs as root (on Windows: elevated) makes every unsandboxed job root, whatever the key says. Its
+  sandboxed jobs have no capabilities, but they read the read-only folders of the sandbox as root, private keys in
+  `/etc/ssl` and `/etc/pki` included. Run the daemon as an ordinary user.
+- A sandboxed job never gets root through a rule: `no_new_privs` stops sudo and doas. A job that names `root/...` is
+  refused when it runs in a sandbox here or comes from a group's node, and a group never sees which machines offer root.
+- A rule that names a few commands is as wide as they are. A package manager, an editor or a shell script the user may
+  write is all of root.
+- What a job runs as root in its process group ends with the job: at its normal end, a cancel, a time limit and the
+  orphan kill. It gets SIGTERM, then SIGKILL after 5 s, through `kill` as root (a kill of a job with a cgroup of its own
+  is immediate). Where the rules do not allow `kill`, such a command runs to its end after the job, and the job's output
+  and the log say so. One that left the process group is not found without the cgroup. On Windows the elevated side ends
+  the command's process tree as soon as the job's process is gone.
+
 ## Sandboxed jobs
 
 Jobs from group peers whose group has `sandbox = true`, peers with `sandbox = true`, nodes either of them introduced,
@@ -430,9 +457,10 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
   `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
   other group limits do not grow with the number of members.
-- Links: with `[discovery] mdns = true`, a member whose mDNS record carries its key's fingerprint gets a dialer to
-  that address (at most 64 such dialers, from at most 1024 records kept). The handshake checks the key; a forgotten
-  member loses its dialer and link at once.
+- Links: a member whose mDNS record carries its key's fingerprint gets a dialer to that address (at most 64 such
+  dialers, from at most 1024 records kept). The handshake checks the key; a forgotten member loses its dialer and link
+  at once. While this node has a peer in a group and listens, it tells every network it is on its name and that
+  fingerprint. `[discovery] group_mdns = false` stops both.
 
 The owner may add `jobs`, `store` or `tunnel` to `allow`. These rights let members run jobs here, keep files here,
 or open tunnels to allowed services. `send` may grant jobs, file storage and notices to group peers. `sandbox = false`
@@ -456,8 +484,9 @@ The listener:
 
 - Nothing listens by default. `invite --listen` opens a port only when the person asks, says which, and keeps it in
   `[listen] tcp`: it stays open after the invite ends, and across restarts, until removed there. It takes mesh links
-  as well as joins, so anyone who can reach it can try the handshake below. Without an address it binds port 7810 on
-  the machine's private IPv4 and ULA addresses only, never `0.0.0.0`. Bind a LAN or private-network address, never a
+  as well as joins, so anyone who can reach it can try the handshake below. Without an address it listens on port 7810
+  of the machine's private IPv4 and ULA addresses only, never `0.0.0.0`, but on **every** network the machine joins
+  later: a café's Wi-Fi too. `invite` says so. Name an address (`--listen ADDR`) for one network only, and never a
   public one.
 
 - In a Noise `XXpsk3` handshake the responder sends its name and key before the dialer has proven anything, so anyone
@@ -470,8 +499,10 @@ The listener:
 - Invite codes (`7-crystal-orbit`) carry 16 bits and are worth one guess per connection: SPAKE2 lets nobody test a
   code offline, even watching the exchange. An invite lasts its `--ttl` (10 minutes by default) and closes after its
   last use (`--uses`, 1 by default, at most 32) or after three failed attempts in all (a wrong code, a refused name
-  or key, or an exchange that stops before the joiner confirms, so nobody can hold the invite by starting exchanges
-  and going quiet). It runs
+  or key). An exchange that stops early tests no code, because the inviter seals nothing until the joiner proved it.
+  64 of those close the invite too, so nobody can hold it for ever by starting exchanges and going quiet (10 s each).
+  For two minutes after its end an invite still answers the machines it admitted, which prove their key as always, and
+  refuses everyone else. It runs
   one exchange at a time: other joiners wait their turn within the 30 s a join may take, each holding one of the
   pending slots above, so parallel guesses never get more than three answers. At most 4 joiners wait for one invite;
   a fifth is hung up on at once and frees its slot. The cost of that bound: anyone who reaches the listener can close
@@ -493,8 +524,8 @@ The listener:
   be that address or unspecified; only its port is taken), so a joiner cannot make it connect to another machine.
   It can still name any port on its own address.
 - mDNS records only ever add a first address to try for a configured peer, or for a node introduced into a group,
-  checked against its key fingerprint; a spoofed record costs one failed dial and that node's LAN address is skipped
-  for 5 minutes, whatever address its records give and however often they are withdrawn and sent again. A group
+  checked against its key fingerprint; a spoofed record costs one failed dial. That address is then skipped for 5
+  minutes and any other one of that node for 15 s, however often records are withdrawn and sent again. A group
   peer's or member's record counts only at an address on a local network (private, shared, link-local, unique local,
   or the network of an interface here), and no record at a loopback, unspecified or multicast address. The fingerprint is public, so it only picks whom to dial: the handshake checks the
   key itself.
@@ -532,7 +563,38 @@ Links are encrypted whatever carries them, but something still has to decide who
 private networks already authenticate machines and users, log access and work through NAT and firewalls the
 operator has set up; shared-compute reuses that instead of opening a port of its own. A `[listen]` port is for a local
 or private network (a hackathon's Wi-Fi, a VPN), where its rate limits and the handshake are the only gate; prefer
-`ssh` everywhere else.
+`ssh` everywhere else, or a hub where neither machine can reach the other.
+
+## Through a hub
+
+A hub (`shared-compute hub`) joins two connections and copies bytes between them. A node only connects out to it.
+Nothing uses a hub until a person names one: with `invite --hub`, in `[hub]`, in a `dial`, or by typing a code that
+carries one. No MCP tool can, and the program knows no hub of its own.
+
+What a hub, and whoever controls it, cannot do: read, change or forge a message, a file or a job, join a group, or learn
+a code. Joins run SPAKE2 and links run the usual handshake end to end, so it is in the place of any router on the way.
+
+What it can do:
+
+- See which ids and addresses meet, when, and how many bytes they exchange.
+- Learn the name and key of a node that waits there. The responder of a link sends these first, so anybody who knows the
+  node's id at that hub learns them too. The id is told to joiners and peers only, and is another one at every hub.
+- Cut or slow connections.
+- Pose as the inviter. Each `Hello` then tests one guess at the code. `join` sends at most 20 with a code of three words
+  (24 bits), so the chance is about one in 800,000.
+
+What strangers can do at an open hub (one without `--allow`):
+
+- Look for invite numbers. Each address gets 120 requests a minute for 64,536 numbers. Who hits an open one has a guess
+  in 16.7 million at its code; the invite closes after 20 wrong ones. So they can end an invite, never join it. Make a new
+  one then.
+- Use it to move bytes of their own, up to a quarter of `--mbit` for each id. With `--allow` only the named ids can.
+- Fill it: it takes 900 connections, 256 from one address. Links that exist go on, new ones must wait. `--allow` does not
+  prevent this.
+
+A node takes at most 16 connections from the hub at once that did not prove who they are. The limits per address of
+`[listen]` do not apply to them, as all come from the hub. An address that a machine announces through a hub is never
+dialed.
 
 ## A restricted ssh key for links
 
@@ -732,9 +794,9 @@ What a peer with the right can do here, by plain passes it opens:
   reach the home folder itself, a top-level hidden folder (`~/.ssh`, `~/.config`, `~/.local`), or shared-compute's
   own folders. It cannot read, replace or remove an ignored or skipped file: only paths of the manifest this node
   sent in that pass.
-- A file it removes goes into this node's bin (`workspace.bin_days`, `bin_mb`; a full bin refuses the change).
-  The sender sets `Put.bin` from its base; it is false when the base says both nodes last held the far version.
-  This node trusts that flag. A wrong sender base can replace a file without a bin copy.
+- A file it removes or replaces goes into this node's bin (`workspace.bin_days`, `bin_mb`), whatever the peer says
+  of it. A bin without room empties its oldest passes first, so a peer that sends enough changes can push older
+  copies out. A file that never fits is not changed.
 
 The rules that hold this:
 

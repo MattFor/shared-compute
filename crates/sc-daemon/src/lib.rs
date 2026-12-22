@@ -40,6 +40,7 @@ use tracing::{debug, info, warn};
 mod api;
 mod handoff;
 mod hint;
+mod hub;
 mod mdns;
 mod node;
 mod notes;
@@ -51,7 +52,7 @@ mod workspace;
 
 pub use mdns::find_invite;
 use node::Node;
-pub use team::{Joined, join, private_listen};
+pub use team::{Joined, PRIVATE_LISTEN, join};
 
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
@@ -232,13 +233,10 @@ async fn serve(
 	identity: Arc<sc_proto::Identity>,
 	api: local::Listener,
 	links: local::Listener,
-	tcp: Vec<tokio::net::TcpListener>,
+	tcp: Vec<(String, tokio::net::TcpListener)>,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
-	let listen: Vec<std::net::SocketAddr> = tcp.iter().filter_map(|l| l.local_addr().ok()).collect();
 	let gate = team::Gate::new(&cfg);
-	let listen_cfg = cfg.listen.clone();
-	let mdns_on = cfg.discovery.mdns;
 	let path_env = sc_caps::resolve_path(&cfg).await;
 	let _ = sc_jobs::cleanup_leftover_containers(&paths, &path_env).await;
 	let desktop = tokio::task::spawn_blocking(sc_caps::find_desktop_env)
@@ -316,6 +314,7 @@ async fn serve(
 		Ok(n) => info!(count = n, "signed existing notes"),
 		Err(e) => warn!("signing existing notes failed: {e:#}"),
 	}
+	let past_traffic = node::past_traffic(&store, &cfg.name);
 	let (mesh, mut events) = Mesh::start(
 		cfg.clone(),
 		paths.clone(),
@@ -337,7 +336,7 @@ async fn serve(
 		paths,
 		engines: cfg.clone(),
 		cfg: RwLock::new(cfg),
-		path_env,
+		path: Mutex::new(path_env),
 		store,
 		mesh: mesh.clone(),
 		executor,
@@ -354,7 +353,7 @@ async fn serve(
 		wake: Mutex::new(wake::Wake::started()),
 		handoff: Mutex::new(handoff::Handoff::started()),
 		touches: Default::default(),
-		traffic: Default::default(),
+		traffic: Mutex::new(past_traffic),
 		group_refusal: Default::default(),
 		hints: Default::default(),
 		inbox_seq: inbox_seq.clone(),
@@ -362,13 +361,16 @@ async fn serve(
 		heartbeat: hb_tx,
 		republish: Notify::new(),
 		reprobe: Notify::new(),
+		ask_shell: false.into(),
 		shutdown: watch::channel(false).0,
 		stash_q,
 		quotas: Default::default(),
 		notify_slots,
-		listen: RwLock::new(listen),
-		listen_cfg: Mutex::new(listen_cfg),
-		gate: gate.clone(),
+		listen: Default::default(),
+		listen_edit: Default::default(),
+		listen_changed: Notify::new(),
+		hub: Default::default(),
+		gate,
 		invites: Default::default(),
 		mdns: Default::default(),
 	});
@@ -422,12 +424,10 @@ async fn serve(
 	});
 	tasks.spawn(accept_api(node.clone(), api));
 	tasks.spawn(accept_links(mesh.clone(), links));
-	for l in tcp {
-		tasks.spawn(team::serve(node.clone(), l, gate.clone()));
+	for (want, l) in tcp {
+		team::start(&node, want, l);
 	}
-	if let Some(port) = node.listening().first().map(|a| a.port()).filter(|_| mdns_on) {
-		tasks.spawn(mdns::discovery(node.clone(), port));
-	}
+	tasks.spawn(team::follow_network(node.clone()));
 
 	let mut stop = node.shutdown.subscribe();
 	let signalled = tokio::select! {
@@ -520,6 +520,8 @@ fn job_custody(f: &JobFrame) -> bool {
 			f.msg,
 			JobMsg::Submit(_)
 				| JobMsg::ManifestPart { .. }
+				| JobMsg::Need { .. }
+				| JobMsg::InputsDone
 				| JobMsg::Exited { .. }
 				| JobMsg::Done
 				| JobMsg::Cancel
@@ -528,6 +530,20 @@ fn job_custody(f: &JobFrame) -> bool {
 				| JobMsg::Resume { .. }
 		),
 	}
+}
+
+/// Without its `Need`, or the `InputsDone` that answers it, a job waits for its inputs until its time limit.
+#[test]
+fn what_a_job_waits_for_goes_with_custody() {
+	let f = |seq, msg| JobFrame {
+		job: sc_proto::JobId::random(),
+		seq,
+		msg,
+	};
+	assert!(job_custody(&f(3, JobMsg::Need { paths: vec![] })));
+	assert!(job_custody(&f(4, JobMsg::InputsDone)));
+	let reason = String::new();
+	assert!(!job_custody(&f(0, JobMsg::Error { reason })), "a refusal of a stranger");
 }
 
 /// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.

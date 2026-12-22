@@ -50,6 +50,11 @@ fn render(rows: &[Vec<String>]) -> String {
 	s
 }
 
+/// The start of a public key, to tell keys apart at a glance: a whole one is 3532 characters.
+pub fn short_key(key: &str) -> String {
+	format!("{}...", key.get(..20).unwrap_or(key))
+}
+
 /// Print `v` as pretty JSON.
 pub fn json(v: &impl serde::Serialize) -> anyhow::Result<()> {
 	println!("{}", serde_json::to_string_pretty(v)?);

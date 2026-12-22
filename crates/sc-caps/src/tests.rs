@@ -64,10 +64,15 @@ fn cpuinfo_meminfo_battery() {
 	};
 	supply("AC", "Mains", "");
 	supply("BAT0", "Battery", "Charging");
-	assert!(!on_battery(d.path()));
+	assert!(discharging(d.path()).is_empty());
 	supply("BAT0", "Battery", "Discharging");
-	assert!(on_battery(d.path()));
-	assert!(!on_battery(&d.path().join("missing")));
+	assert_eq!(discharging(d.path()), [d.path().join("BAT0")]);
+	assert!(discharging(&d.path().join("missing")).is_empty());
+	// A wireless mouse has a battery too, which says nothing of this machine.
+	supply("BAT0", "Battery", "Not charging");
+	supply("hidpp_battery_0", "Battery", "Discharging");
+	std::fs::write(d.path().join("hidpp_battery_0/scope"), "Device\n").unwrap();
+	assert!(discharging(d.path()).is_empty());
 }
 
 #[test]
@@ -86,11 +91,169 @@ fn os_display_path() {
 	assert!(!x11_socket_exists(Some("remote-host:1"), d.path()));
 	assert!(!x11_socket_exists(None, d.path()));
 
-	std::fs::create_dir_all(d.path().join(".local/bin")).unwrap();
-	let local = d.path().join(".local/bin").to_string_lossy().into_owned();
-	let merged = merge_path(Some("/usr/bin:/bin"), Some(d.path()), &format!("/bin:{local}:/opt/x"));
-	assert_eq!(merged, format!("/usr/bin:/bin:{local}:/opt/x"));
-	assert_eq!(merge_path(None, None, "/a::/a"), "/a");
+	// Neither folder exists yet: a tool installed later is found all the same.
+	let home = HOME_BINS.map(|p| d.path().join(p).to_string_lossy().into_owned());
+	let merged = merge_path(
+		Some("/usr/bin:/bin"),
+		Some(d.path()),
+		&format!("/bin:{}:/opt/x", home[0]),
+	);
+	let (home, system) = (home.join(":"), sys::BINS.join(":"));
+	assert_eq!(merged, format!("/usr/bin:/bin:{home}:{system}:/opt/x"));
+	assert_eq!(merge_path(None, None, "/a::/a"), format!("{system}:/a"));
+}
+
+/// A service account has a login shell that only says no; its words are not taken for a `PATH`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_that_refuses_gives_no_path() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let no = d.path().join("nologin");
+	std::fs::write(&no, "#!/bin/sh\necho This account is not available.\nexit 1\n").unwrap();
+	std::fs::set_permissions(&no, std::fs::Permissions::from_mode(0o755)).unwrap();
+	assert_eq!(shell_path(Some(no)).await, None);
+	assert_eq!(shell_path(None).await, None);
+	assert!(
+		shell_path(Some(sh("/usr/bin:/bin")))
+			.await
+			.is_some_and(|p| p.contains("/bin"))
+	);
+}
+
+/// An agent sees what installs here and how; `yum` that is only dnf's other name is left out.
+#[cfg(unix)]
+#[tokio::test]
+async fn package_managers_come_with_their_install_command() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	for p in ["dnf", "yum", "brew"] {
+		std::fs::write(d.path().join(p), "#!/bin/sh\nexit 9\n").unwrap();
+		std::fs::set_permissions(d.path().join(p), std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+	let path = d.path().to_string_lossy().into_owned();
+	let found = package_managers(&path);
+	let shown: Vec<_> = found
+		.iter()
+		.map(|c| (c.id.as_str(), c.attrs["install"].as_str(), c.attrs["root"].as_str()))
+		.collect();
+	let (dnf, brew) = ("dnf install -y NAME", "brew install NAME");
+	assert_eq!(shown, [("pkg/dnf", dnf, "yes"), ("pkg/brew", brew, "no")]);
+	// One that a job installs is offered when the job ends, once.
+	let new = new_tools(&[], &path, &found[..1]).await;
+	assert_eq!(new.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["pkg/brew"]);
+}
+
+/// Whatever the machine has, agents get the words to type, or what the owner does.
+#[cfg(unix)]
+#[tokio::test]
+async fn root_is_offered_only_when_asked_for_and_says_what_to_type() {
+	if rustix::process::geteuid().is_root() {
+		return;
+	}
+	let (home, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let put = |name: &str, body: &str| {
+		let p = bin.path().join(name);
+		std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+		sc_config::set_mode(&p, 0o755).unwrap();
+	};
+	let root = async |on: bool| {
+		let mut cfg = Config::default();
+		cfg.jobs.root = on;
+		cfg.jobs.probe_tools.clear();
+		let mut p = Prober::new(&cfg, &Paths::from_home(home.path()), &bin.path().to_string_lossy());
+		let c = p.refresh().await.into_iter().find(|c| c.id.starts_with("root/"));
+		c.map(|c| {
+			(
+				c.id.clone(),
+				c.state,
+				c.attrs.get("run").cloned().unwrap_or_default(),
+				c.description,
+			)
+		})
+	};
+	let list = |rules: &str| format!("case \"$*\" in '-n -k -l') printf '{rules}';; *) exit 1;; esac");
+	put(
+		"sudo",
+		&list("User dev may run:\\n    (ALL : ALL) ALL\\n    (root) NOPASSWD: /usr/bin/apt-get, /usr/bin/true\\n"),
+	);
+	assert_eq!(root(false).await, None, "off by default");
+	let (id, state, run, what) = root(true).await.unwrap();
+	assert_eq!(
+		(id.as_str(), state, run.as_str()),
+		("root/sudo", CapState::Ready, "sudo -n")
+	);
+	assert!(what.ends_with("allowed: /usr/bin/apt-get, /usr/bin/true"), "{what}");
+	// A password is asked for, every rule wants one, or the rule is for another user.
+	for rules in ["", "    (ALL : ALL) ALL\\n", "    (bob) NOPASSWD: ALL\\n"] {
+		put("sudo", &list(rules));
+		let (_, state, _, what) = root(true).await.unwrap();
+		assert_eq!(state, CapState::Down, "{rules}");
+		assert!(what.contains("allow-root"), "{what}");
+	}
+	// A sudo that lists its rules in another way (sudo-rs, `!authenticate`) is asked to run something.
+	put("sudo", "case \"$*\" in '-n -k true') ;; *) exit 1;; esac");
+	assert_eq!(root(true).await.unwrap().1, CapState::Ready);
+	// doas, with a rule for everything and with one for the package manager alone.
+	std::fs::remove_file(bin.path().join("sudo")).unwrap();
+	put("doas", "[ \"$*\" = '-n true' ]");
+	let (id, state, run, _) = root(true).await.unwrap();
+	assert_eq!(
+		(id.as_str(), state, run.as_str()),
+		("root/doas", CapState::Ready, "doas -n")
+	);
+	put("apk", "exit 0");
+	put("doas", "[ \"$2\" = apk ]");
+	assert!(root(true).await.unwrap().3.ends_with("allowed: apk"));
+	put("doas", "exit 1");
+	assert_eq!(root(true).await.unwrap().1, CapState::Down);
+}
+
+#[test]
+fn linux_says_its_distribution_and_c_library() {
+	let read = |release: &str, sh: &[u8]| {
+		let mut c = cap("os/linux", "");
+		crate::parse::linux_details(release, sh, &mut c);
+		let get = |k: &str| c.attrs.get(k).cloned().unwrap_or_default();
+		(
+			c.version.clone().unwrap_or_default(),
+			get("distro"),
+			get("like"),
+			get("libc"),
+		)
+	};
+	let own = |a: &str, b: &str, c: &str, d: &str| (a.to_string(), b.to_string(), c.to_string(), d.to_string());
+	assert_eq!(
+		read(
+			"NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
+			b"\x7fELF..\0/lib64/ld-linux-x86-64.so.2\0"
+		),
+		own("24.04", "ubuntu", "debian", "glibc")
+	);
+	assert_eq!(
+		read(
+			"ID='alpine'\nVERSION_ID=3.25\n",
+			b"\x7fELF\0/lib/ld-musl-aarch64.so.1\0"
+		),
+		own("3.25", "alpine", "", "musl")
+	);
+	assert_eq!(read("", b""), own("", "", "", ""));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_tools_that_are_new_on_the_path_are_probed() {
+	let bin = tempfile::tempdir().unwrap();
+	let path = bin.path().to_string_lossy().into_owned();
+	let tools = ["old", "new", "absent"].map(String::from);
+	for t in ["old", "new"] {
+		let p = bin.path().join(t);
+		std::fs::write(&p, "#!/bin/sh\necho 1.2.3\n").unwrap();
+		sc_config::set_mode(&p, 0o755).unwrap();
+	}
+	let new = new_tools(&tools, &path, &[cap("tool/old", "")]).await;
+	assert_eq!(new.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["tool/new"]);
+	assert_eq!(new[0].version.as_deref(), Some("1.2.3"));
 }
 
 #[test]
@@ -251,6 +414,41 @@ async fn explicit_path_wins() {
 		..Default::default()
 	};
 	assert_eq!(resolve_path(&cfg).await, "/only/this");
+}
+
+/// An X server that takes a connection and never answers (stuck, or grabbed by another client), and a display or bus
+/// with a full queue, cost a sample a moment. The daemon waited for them without end, at its start too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_silent_display_or_bus_holds_nothing_up() {
+	use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, connect, listen, socket};
+	// Display N of a host is TCP port 6000 + N.
+	let (n, _silent) = (300..400)
+		.find_map(|n| Some((n, std::net::TcpListener::bind(("127.0.0.1", 6000 + n)).ok()?)))
+		.unwrap();
+	let d = tempfile::tempdir().unwrap();
+	let full = d.path().join("full");
+	let addr = SocketAddrUnix::new(&full).unwrap();
+	let new = || socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+	let full_socket = new();
+	bind(&full_socket, &addr).unwrap();
+	listen(&full_socket, 0).unwrap();
+	let waiting = new();
+	connect(&waiting, &addr).unwrap();
+	let full = full.to_str().unwrap().to_string();
+	let bus = format!("unix:path={full}");
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let mut p = Prober::new(&Config::default(), &Paths::from_home(Path::new("/nonexistent")), "");
+		p.set_desktop_env(BTreeMap::from([("DISPLAY".into(), format!("127.0.0.1:{n}"))]));
+		tx.send(p.x11_presence() == (None, None)).unwrap();
+		tx.send(!presence::bus_live(&bus)).unwrap();
+		let display = x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress::Socket(full);
+		tx.send(x11::connect(&display).is_err()).unwrap();
+	});
+	for what in ["silent display", "full bus", "full display"] {
+		assert_eq!(rx.recv_timeout(Duration::from_secs(8)), Ok(true), "{what}");
+	}
 }
 
 #[test]

@@ -195,8 +195,13 @@ impl Pair {
 
 	/// Claude Code's prompt hook, run inside a's pane.
 	fn prompt(&self) {
-		let input = json!({"session_id": ID, "cwd": self.proj.display().to_string(), "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
-		let mut hook = self.a.command(&["hook", "claude", "UserPromptSubmit"], false);
+		self.prompt_in(&self.a, &self.proj);
+	}
+
+	/// The same for the session on `node`, working in `cwd`.
+	fn prompt_in(&self, node: &Node, cwd: &Path) {
+		let input = json!({"session_id": ID, "cwd": cwd.display().to_string(), "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
+		let mut hook = node.command(&["hook", "claude", "UserPromptSubmit"], false);
 		hook.env("TMUX", format!("{},1,0", self.ta.0.display()))
 			.env("TMUX_PANE", &self.pane);
 		let o = finish(hook, &input.to_string(), WAIT);
@@ -469,6 +474,112 @@ fn a_move_carries_the_transcript_lines_written_since_the_last_round() {
 	let done = std::fs::read_dir(p.staged()).unwrap().flatten().next().unwrap().path();
 	let record = std::fs::read_to_string(done.join("record.md")).unwrap();
 	assert!(record.contains("> permission mode here: default, since"), "{record}");
+}
+
+#[test]
+fn a_session_that_changed_its_folder_moves_with_all_its_turns() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	// Claude Code keeps the transcript under the folder the session started in.
+	for n in [&p.a, &p.b] {
+		std::fs::create_dir(n.path("proj/sub")).unwrap();
+	}
+	p.prompt_in(&p.a, &p.proj.join("sub"));
+	let staged_cwd = || {
+		let d = std::fs::read_dir(p.staged()).ok()?.flatten().next()?.path();
+		let st: Value = serde_json::from_slice(&std::fs::read(d.join("state.json")).ok()?).ok()?;
+		st["cwd"].as_str().map(String::from)
+	};
+	until("a to stage the new folder", || {
+		staged_cwd().is_some_and(|c| c.ends_with("/sub"))
+	});
+	let mut f = std::fs::OpenOptions::new().append(true).open(&p.transcript).unwrap();
+	f.write_all(b"{\"n\":3}\n").unwrap();
+	drop(f);
+	let o = p.a.ok(&["handoff", "now"]);
+	assert!(o.stdout.contains("(resumed)"), "{}{}", o.stdout, o.stderr);
+	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj/sub").display().to_string(), ID);
+	assert_eq!(
+		std::fs::read_to_string(placed).unwrap(),
+		std::fs::read_to_string(&p.transcript).unwrap()
+	);
+}
+
+#[test]
+fn two_moves_at_once_open_a_session_once() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	let now = || p.a.sc(&["handoff", "now"]);
+	let (x, y) = std::thread::scope(|s| {
+		let (x, y) = (s.spawn(now), s.spawn(now));
+		(x.join().unwrap(), y.join().unwrap())
+	});
+	let text = |o: &Out| format!("{}{}", o.stdout, o.stderr);
+	let (moved, not) = if x.code == Some(0) { (x, y) } else { (y, x) };
+	assert!(moved.stdout.contains("(resumed)"), "{}", text(&moved));
+	assert!(
+		text(&not).contains("no live session here is staged and not moved yet"),
+		"{}",
+		text(&not)
+	);
+}
+
+#[test]
+fn a_session_that_still_runs_on_the_target_does_not_open_twice() {
+	let Some(p) = Pair::new() else { return };
+	// It moved from b to a by hand before, so b's own still runs.
+	p.prompt_in(&p.b, &p.b.path("proj"));
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	let o = p.a.sc(&["handoff", "now"]);
+	assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+	assert!(
+		o.stdout.contains("this session still runs here"),
+		"{}{}",
+		o.stdout,
+		o.stderr
+	);
+	assert!(!p.b.path("claude-args").exists(), "b opened it a second time");
+}
+
+#[test]
+fn a_target_that_dropped_the_records_gets_them_again() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	until("a to stage the session and its transcript on b", || p.state().is_some());
+	let takes = |want: bool| {
+		let paths = Paths::from_home(&p.b.home);
+		let mut c = Config::load(&paths).unwrap();
+		c.handoff.enabled = want;
+		c.save(&paths).unwrap();
+		p.b.ok(&["daemon", "--reload"]);
+		let sees = || {
+			p.a.json(&["nodes"]).as_array().unwrap().iter().any(|x| {
+				x["info"]["name"] == "b"
+					&& x["info"]["handoff_from"]
+						.as_array()
+						.is_some_and(|f| f.iter().any(|y| y == "a"))
+			})
+		};
+		until("a to learn what b takes", || sees() == want);
+	};
+	takes(false);
+	assert!(
+		holds_within(Duration::from_secs(40), || staged_keys(&p).is_empty()),
+		"b keeps records while handoff is off"
+	);
+	// A round of a while b takes nothing: a hook event brings it within 10 s.
+	p.prompt();
+	std::thread::sleep(Duration::from_secs(12));
+	takes(true);
+	p.prompt();
+	assert!(
+		holds_within(Duration::from_secs(40), || p.state().is_some()),
+		"a believes that b still holds the idle session: {:?}",
+		staged_keys(&p)
+	);
 }
 
 #[test]
