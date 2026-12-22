@@ -147,7 +147,8 @@ shared-compute join 48213-crystal-orbit-maple@hub.example.org        # alice, on
 ```
 
 - The server needs TCP port 7811 open to the internet (`--listen ADDR` for another one; then name it: `--hub HOST:PORT`).
-  To keep it running, start it as a service.
+  Some event and campus networks let only web ports out: `hub --listen 0.0.0.0:443` helps there. To keep it running,
+  start it as a service.
 - `desktop` stays at the hub from then on, so links return after a reboot, a new address or a change of network. `status`
   shows the hub. To leave it, remove `[hub]` from `config.toml` and run `shared-compute daemon --reload`.
 - Machines on the same network still link directly. The hub carries only what has no shorter way.

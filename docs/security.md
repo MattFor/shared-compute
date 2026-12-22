@@ -589,6 +589,8 @@ What strangers can do at an open hub (one without `--allow`):
   in 16.7 million at its code; the invite closes after 20 wrong ones. So they can end an invite, never join it. Make a new
   one then.
 - Use it to move bytes of their own, up to a quarter of `--mbit` for each id. With `--allow` only the named ids can.
+- Fill it: it takes 900 connections, 256 from one address. Links that exist go on, new ones must wait. `--allow` does not
+  prevent this.
 
 A node takes at most 16 connections from the hub at once that did not prove who they are. The limits per address of
 `[listen]` do not apply to them, as all come from the hub. An address that a machine announces through a hub is never

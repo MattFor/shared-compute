@@ -45,6 +45,8 @@ const SILENCE: Duration = Duration::from_secs(40);
 const JOIN_WAIT: Duration = Duration::from_secs(5);
 /// How long somebody who asks waits for the node to come back.
 const ASK_WAIT: Duration = Duration::from_secs(10);
+/// How long one address of a hub has to take a connection.
+const CONNECT_WAIT: Duration = Duration::from_secs(4);
 /// How long a client has to say what it wants, and a hub to answer.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// A joined pair without a byte one way for this long is closed (links ping every 15 s).
@@ -155,9 +157,23 @@ async fn in_time<T>(at: &str, wait: Duration, f: impl Future<Output = Result<T, 
 		.unwrap_or_else(|_| Err(HubError::Unreachable(at.into(), "timed out".into())))
 }
 
+/// Connect to the first address of `at` that answers. A name often has an IPv6 address too, on a network that drops
+/// IPv6 without a word: it must not use up the whole time.
+async fn connect(at: &str) -> std::io::Result<TcpStream> {
+	let mut why = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+	for a in tokio::net::lookup_host(at).await? {
+		match timeout(CONNECT_WAIT, TcpStream::connect(a)).await {
+			Ok(Ok(s)) => return Ok(s),
+			Ok(Err(e)) => why = e,
+			Err(_) => why = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{a} timed out")),
+		}
+	}
+	Err(why)
+}
+
 /// Connect and say what this side wants.
 async fn open(at: &str, op: u8, what: &[u8]) -> Result<TcpStream, HubError> {
-	let mut s = TcpStream::connect(at).await.map_err(gone(at))?;
+	let mut s = connect(at).await.map_err(gone(at))?;
 	let _ = s.set_nodelay(true);
 	s.write_all(&[&MAGIC[..], &[op], what].concat())
 		.await
