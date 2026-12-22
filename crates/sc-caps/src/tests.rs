@@ -310,6 +310,41 @@ async fn explicit_path_wins() {
 	assert_eq!(resolve_path(&cfg).await, "/only/this");
 }
 
+/// An X server that takes a connection and never answers (stuck, or grabbed by another client), and a display or bus
+/// with a full queue, cost a sample a moment. The daemon waited for them without end, at its start too.
+#[cfg(unix)]
+#[test]
+fn a_silent_display_or_bus_holds_nothing_up() {
+	use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, connect, listen, socket};
+	// Display N of a host is TCP port 6000 + N.
+	let (n, _silent) = (300..400)
+		.find_map(|n| Some((n, std::net::TcpListener::bind(("127.0.0.1", 6000 + n)).ok()?)))
+		.unwrap();
+	let d = tempfile::tempdir().unwrap();
+	let full = d.path().join("full");
+	let addr = SocketAddrUnix::new(&full).unwrap();
+	let new = || socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+	let full_socket = new();
+	bind(&full_socket, &addr).unwrap();
+	listen(&full_socket, 0).unwrap();
+	let waiting = new();
+	connect(&waiting, &addr).unwrap();
+	let full = full.to_str().unwrap().to_string();
+	let bus = format!("unix:path={full}");
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let mut p = Prober::new(&Config::default(), &Paths::from_home(Path::new("/nonexistent")), "");
+		p.set_desktop_env(BTreeMap::from([("DISPLAY".into(), format!("127.0.0.1:{n}"))]));
+		tx.send(p.x11_presence() == (None, None)).unwrap();
+		tx.send(!presence::bus_live(&bus)).unwrap();
+		let display = x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress::Socket(full);
+		tx.send(x11::connect(&display).is_err()).unwrap();
+	});
+	for what in ["silent display", "full bus", "full display"] {
+		assert_eq!(rx.recv_timeout(Duration::from_secs(8)), Ok(true), "{what}");
+	}
+}
+
 #[test]
 fn desktop_env_parsing() {
 	let env = b"HOME=/h\0DISPLAY=:1\0XAUTHORITY=/run/x/auth\0LANG=C\0DBUS_SESSION_BUS_ADDRESS=unix:path=/run/b\0";

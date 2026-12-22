@@ -50,7 +50,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ignore = "0.4"
 globset = "0.4"
 shlex = "1"
-rustix = { version = "1", features = ["process", "fs", "system"] }
+rustix = { version = "1", features = ["process", "fs", "system", "net", "event"] }
 tempfile = "3"
 x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
 # Local time for message stamps; `clock` reads the tz database in pure Rust (no C).

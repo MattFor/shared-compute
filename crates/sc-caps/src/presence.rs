@@ -44,7 +44,20 @@ pub(crate) fn bus_live(addr: &str) -> bool {
 
 #[cfg(unix)]
 fn socket_answers(p: &std::path::Path) -> bool {
-	std::os::unix::net::UnixStream::connect(p).is_ok()
+	rustix::net::SocketAddrUnix::new(p).is_ok_and(|a| connect_now(&a).is_ok())
+}
+
+/// Connect to a Unix socket without waiting: a server that takes no connections any more has a full queue, and a
+/// plain connect waits there without end.
+#[cfg(unix)]
+pub(crate) fn connect_now(addr: &rustix::net::SocketAddrUnix) -> std::io::Result<std::os::unix::net::UnixStream> {
+	use rustix::net::{AddressFamily, SocketType, connect, socket};
+	let s = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+	rustix::io::fcntl_setfd(&s, rustix::io::FdFlags::CLOEXEC)?;
+	let s = std::os::unix::net::UnixStream::from(s);
+	s.set_nonblocking(true)?;
+	connect(&s, addr)?;
+	Ok(s)
 }
 
 #[cfg(not(unix))]

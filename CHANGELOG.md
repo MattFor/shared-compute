@@ -24,6 +24,8 @@
 ### Fixed
 
 - `send --reply ID` also answers a message that came before the daemon restarted.
+- The daemon no longer freezes, or hangs at its start, while the X server or the session bus does not answer. It waits a
+  second at most.
 - Reading a folder's uncommitted work for a handoff runs no clean filter with an unusual name either. When git cannot
   list every filter, the work is not read.
 - Machines of a group no longer learn which of your own machines take handoffs.
@@ -38,7 +40,7 @@
   there crashed. It waited until its time limit.
 - Jobs: a time limit or a cancel ends a job also while its output or its files wait on a link that does not take them.
 - Jobs: the last output of a command arrives whole on a slow link. What waited over 2 seconds was dropped, and nothing
-  said so.
+  said so. A cancel during that wait counts as a cancel.
 - Jobs: a file that got lost on the way back is reported. The run said nothing.
 - Jobs: a folder that became a file or a link no longer blocks every later run of the project on the other machine.
 - Jobs: an idle VM or container is not stopped while a job of its own machine runs on it, and a job that comes during
