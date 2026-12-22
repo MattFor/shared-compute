@@ -1,7 +1,7 @@
 {
   "name": "shared-compute",
   "displayName": "Shared Compute",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "description": "Message agent sessions on your other machines and run jobs where the environment fits: another OS, a GPU, more memory or disk. Brings the shared-compute skill, MCP server and hooks; needs the shared-compute binary on PATH.",
   "author": {
     "name": "MattFor",
