@@ -103,6 +103,24 @@ fn os_display_path() {
 	assert_eq!(merge_path(None, None, "/a::/a"), format!("{system}:/a"));
 }
 
+/// A service account has a login shell that only says no; its words are not taken for a `PATH`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_that_refuses_gives_no_path() {
+	use std::os::unix::fs::PermissionsExt;
+	let d = tempfile::tempdir().unwrap();
+	let no = d.path().join("nologin");
+	std::fs::write(&no, "#!/bin/sh\necho This account is not available.\nexit 1\n").unwrap();
+	std::fs::set_permissions(&no, std::fs::Permissions::from_mode(0o755)).unwrap();
+	assert_eq!(shell_path(Some(no)).await, None);
+	assert_eq!(shell_path(None).await, None);
+	assert!(
+		shell_path(Some(sh("/usr/bin:/bin")))
+			.await
+			.is_some_and(|p| p.contains("/bin"))
+	);
+}
+
 /// An agent sees what installs here and how; `yum` that is only dnf's other name is left out.
 #[cfg(unix)]
 #[tokio::test]

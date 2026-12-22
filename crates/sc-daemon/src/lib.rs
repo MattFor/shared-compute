@@ -363,6 +363,7 @@ async fn serve(
 		heartbeat: hb_tx,
 		republish: Notify::new(),
 		reprobe: Notify::new(),
+		ask_shell: false.into(),
 		shutdown: watch::channel(false).0,
 		stash_q,
 		quotas: Default::default(),

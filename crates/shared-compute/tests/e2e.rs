@@ -1724,6 +1724,9 @@ fn help_lists_every_design_command() {
 			.filter(|w| w.chars().any(|c| c.is_ascii_lowercase()))
 			.collect();
 		let Some(&first) = words.first() else { continue };
+		if first == "as-admin" && !cfg!(windows) {
+			continue;
+		}
 		assert!(top.iter().any(|t| t == first), "`{first}` missing from --help: {top:?}");
 		for w in &words[1..] {
 			// Later alternatives are commands too, or subcommands of the first (peer, stash).

@@ -1753,9 +1753,10 @@ The daemon may start from a desktop session, an ssh forced command or a service 
    `~/go/bin`, `~/.bun/bin`, `~/.deno/bin`, `~/.nix-profile/bin`, and per system Homebrew, MacPorts, Nix and snap.
 3. The daemon's own.
 
-It does so at the start and at each full probe, on Windows also after each job, because an installer there adds its own
-folder to `PATH`. When the shell or the registry does not answer, the old `PATH` stays. Jobs that run take the new one
-only when they start. `doctor` prints it.
+It does so at the start and at `daemon --reload`. A login shell runs the user's whole profile, so nothing asks it on a
+timer. Windows reads its registry at each full probe and after each job too, because an installer there adds its own
+folder to `PATH`. A shell that gives no answer (`nologin`) is replaced by `sh`; when nothing answers, the old `PATH`
+stays. A job keeps the `PATH` it started with. `doctor` prints it.
 
 ### Platforms
 

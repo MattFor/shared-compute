@@ -29,9 +29,11 @@
 ### Fixed
 
 - Programs installed while the daemon runs are found without a restart, on Windows too: jobs get a fresh `PATH`.
-- Windows: jobs start programs that are `.cmd` files, such as those of npm, and `agent --on` finds the `sh` of Git.
+- Jobs also look for `python`, `git`, `swift` and `pwsh`. A config from an older version keeps its own list: delete its
+  `probe_tools` line to get the new one.
+- Windows: jobs start programs that are `.cmd` files, such as those of npm, and find the `sh` of Git.
 - Windows no longer offers `python` when it is only the Microsoft Store's placeholder, nor macOS `gcc` when it is clang.
-- Sandboxed jobs find their programs on NixOS and Guix.
+- Sandboxed jobs can read the program stores of NixOS and Guix.
 - `send --reply ID` also answers a message that came before the daemon restarted.
 - The daemon no longer freezes, or hangs at its start, while the X server or the session bus does not answer. It waits a
   second at most.

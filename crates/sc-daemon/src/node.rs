@@ -18,6 +18,7 @@ use sc_store::{InboxRecord, Store};
 use sc_tunnel::Tunnels;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
@@ -79,6 +80,8 @@ pub(crate) struct Node {
 	pub heartbeat: watch::Sender<Heartbeat>,
 	pub republish: Notify,
 	pub reprobe: Notify,
+	/// The next probe asks the login shell for its `PATH` again.
+	pub ask_shell: std::sync::atomic::AtomicBool,
 	pub shutdown: watch::Sender<bool>,
 	/// Stash frames for the stash worker, with the live `[[group]]` entry of their origin's group.
 	pub stash_q: mpsc::Sender<(String, StashFrame, Option<sc_config::GroupConfig>)>,
@@ -523,7 +526,10 @@ impl Node {
 
 	/// Re-run every probe with the current config, `PATH` and desktop, then swap the prober in.
 	pub async fn reprobe_now(&self) {
-		self.refresh_path().await;
+		// Reading the registry runs nothing; a login shell runs the user's profile, so Unix asks it at a reload only.
+		if cfg!(windows) || self.ask_shell.swap(false, Relaxed) {
+			self.refresh_path().await;
+		}
 		// Runners belong to the executor, which keeps its startup config: advertise only what it can run.
 		let cfg = Config {
 			capabilities: self.engines.capabilities.clone(),
@@ -1018,6 +1024,7 @@ impl Node {
 		let cfg = Arc::new(cfg);
 		self.mesh.reload(cfg.clone());
 		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+		self.ask_shell.store(true, Relaxed);
 		self.reprobe.notify_one();
 		self.republish.notify_one();
 		crate::notes::sync_all(self);

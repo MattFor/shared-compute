@@ -435,6 +435,9 @@ shared-compute run --needs root --on laptop --no-inputs --no-return -- doas -n a
 shared-compute run --needs root --on desktop --no-inputs --no-return -- shared-compute as-admin choco install -y cmake
 ```
 
+On Windows the task runs only while you are logged on. The machine offers `root/task` before that too, and such a job
+then fails after 30 s.
+
 The rule is the system's, so it holds for every program of that user, not only for jobs. A rule for the package manager
 alone prevents mistakes, not an attack: a package runs its scripts as root. Give a machine that you do not trust that
 far `sandbox = true` in its `[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).

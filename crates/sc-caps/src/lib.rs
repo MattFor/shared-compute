@@ -245,7 +245,8 @@ pub async fn resolve_path(cfg: &Config) -> String {
 	}
 }
 
-/// [`resolve_path`] again while the daemon runs, since what somebody installs may change it. `None` when the config
+/// [`resolve_path`] again while the daemon runs, since what somebody installs may change it. On Unix it starts the
+/// login shell with the user's own profile, so it is for a request of a person, not for a timer. `None` when the config
 /// sets it, or when the login shell (the registry on Windows) does not say it: the old one then stays.
 pub async fn fresh_path(cfg: &Config) -> Option<String> {
 	if !cfg.env.path.is_empty() {
@@ -269,11 +270,20 @@ pub(crate) async fn login_shell_path() -> Option<String> {
 	let shell = match set {
 		Some(s) => Some(s),
 		None => sys::login_shell().await.filter(|s| !s.is_empty()),
+	};
+	// A service account's shell (`nologin`) says nothing, and some shells know no `-lc`: `sh` then does.
+	if let Some(p) = shell_path(shell.map(PathBuf::from)).await {
+		return Some(p);
 	}
-	.map_or_else(|| sh(&std::env::var("PATH").unwrap_or_default()), PathBuf::from);
+	shell_path(Some(sh(&std::env::var("PATH").unwrap_or_default()))).await
+}
+
+/// The `PATH` that `shell` has as a login shell.
+#[cfg_attr(windows, allow(dead_code))]
+async fn shell_path(shell: Option<PathBuf>) -> Option<String> {
 	// The marker skips anything a login profile prints before the PATH.
 	let script = "printf '\\n__sc_path__=%s' \"$PATH\"";
-	run(&shell, &["-lc", script], None, &[]).await.and_then(|o| {
+	run(&shell?, &["-lc", script], None, &[]).await.and_then(|o| {
 		o.stdout
 			.rsplit_once("__sc_path__=")
 			.map(|(_, p)| p.trim_end().to_string())

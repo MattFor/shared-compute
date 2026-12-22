@@ -6,7 +6,7 @@ use sc_proto::Capability;
 
 /// `root/direct`, `root/sudo` or `root/doas`, whichever works first; else `Down`, with what the owner does.
 pub(crate) async fn root(path_env: &str) -> Capability {
-	if rustix::process::geteuid().is_root() {
+	if sc_config::os::is_root() {
 		return root_as("direct", "", "every job runs as root already");
 	}
 	let has = |p: &str| which(p, path_env);

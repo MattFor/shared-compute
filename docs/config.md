@@ -62,7 +62,8 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
 `clang`, `swift`, `cmake`, `make`, `git`, `pwsh`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`, `rea`, and
 `python` (the name on Windows). Setting it replaces the whole list; keep `curl` in it, or `fetch` finds no node. Package
-managers are found without it, as `pkg/NAME`.
+managers are found without it, as `pkg/NAME`. `init` writes the list into the file, so a config from an older version
+keeps its shorter one: delete the line to get the default.
 
 ## `[sandbox]`
 

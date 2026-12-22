@@ -133,6 +133,11 @@ pub(crate) fn default_dirs(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// `[presence] source` when the config names none.
 pub const PRESENCE_SOURCE: &str = if cfg!(target_os = "macos") { "ioreg" } else { "x11" };
 
+/// Whether this process runs as root.
+pub fn is_root() -> bool {
+	rustix::process::geteuid().is_root()
+}
+
 /// The OS host name.
 pub fn hostname() -> String {
 	rustix::system::uname().nodename().to_string_lossy().into_owned()
