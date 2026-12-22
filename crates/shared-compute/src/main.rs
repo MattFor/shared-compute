@@ -654,12 +654,31 @@ fn main() {
 		}
 		default_hook(info);
 	}));
+	// Windows gives the first thread 1 MB of stack, less than a debug build needs here.
+	let done = std::thread::Builder::new()
+		.name("main".into())
+		.stack_size(8 << 20)
+		.spawn(command);
+	match done.map(|t| t.join()) {
+		// Threads still blocked end with the process.
+		Ok(Ok(code)) => std::process::exit(code),
+		// It panicked, and the hook above said why.
+		Ok(Err(_)) => std::process::exit(101),
+		Err(e) => {
+			eprintln!("shared-compute: starting a thread: {e}");
+			std::process::exit(1)
+		}
+	}
+}
+
+/// Parse the command line and run it. Returns the exit code.
+fn command() -> i32 {
 	let cli = Cli::parse();
 	if matches!(cli.cmd, Cmd::Daemon { detached: true, .. }) {
 		sc_config::os::detach_session();
 	}
 	let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build();
-	let code = match rt.map_err(anyhow::Error::from).and_then(|rt| {
+	match rt.map_err(anyhow::Error::from).and_then(|rt| {
 		let r = rt.block_on(dispatch(cli));
 		// Dropping the runtime waits without end for blocking work: a stdin read (link, mcp) would hold the exit.
 		rt.shutdown_timeout(std::time::Duration::from_secs(2));
@@ -670,9 +689,7 @@ fn main() {
 			eprintln!("shared-compute: {e:#}");
 			1
 		}
-	};
-	// Threads still blocked end with the process.
-	std::process::exit(code);
+	}
 }
 
 async fn dispatch(cli: Cli) -> Result<i32> {

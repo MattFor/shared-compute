@@ -2350,6 +2350,32 @@ fn invite_without_a_joiner_fails_and_never_binds_unasked() {
 	assert!(f.seen().iter().all(|r| !matches!(r, ApiRequest::Listen { .. })));
 }
 
+/// Windows gives a program's first thread 1 MB of stack, and frames are larger there: half of it must do.
+#[cfg(unix)]
+#[test]
+fn commands_run_with_a_small_first_stack() {
+	let h = home("");
+	for args in [&["config", "show"][..], &["invite"], &["send", "@beta", "hi"]] {
+		let o = Command::new("sh")
+			.args([
+				"-c",
+				"ulimit -s 512; exec \"$0\" \"$@\"",
+				env!("CARGO_BIN_EXE_shared-compute"),
+			])
+			.args(args)
+			.env("SHARED_COMPUTE_HOME", h.path())
+			.env("SHARED_COMPUTE_NO_AUTOSTART", "1")
+			.output()
+			.unwrap();
+		assert!(
+			o.status.code().is_some(),
+			"{args:?}: {:?} {}",
+			o.status,
+			text(&o.stderr)
+		);
+	}
+}
+
 /// `--hub` is asked for first. A hub that is away costs the way to other networks, said in words, not the invite.
 #[test]
 fn invite_says_which_networks_its_code_works_on() {
