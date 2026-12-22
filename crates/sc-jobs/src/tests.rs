@@ -1992,7 +1992,9 @@ async fn check_refuses_what_it_cannot_run() {
 	// Only Linux runs sandboxed jobs at all.
 	if cfg!(target_os = "linux") {
 		let boxed = JobSpec { sandbox: true, ..root };
-		assert_eq!(e.check("alpha", &boxed, &caps), Err(crate::NO_ROOT.into()));
+		let why = e.check("alpha", &boxed, &caps).unwrap_err();
+		// A machine without bwrap or podman refuses it for that first.
+		assert!(why == crate::NO_ROOT || why.contains("no working sandbox"), "{why}");
 	}
 	assert_eq!(e.slots().max, 2);
 }
