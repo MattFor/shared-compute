@@ -1635,7 +1635,7 @@ hub -> client   0 yes (op 2: then the number, u16) | 1 nobody there | 2 not allo
   without an id that waits.
 
 **On the node.** `[hub] at = "HOST:PORT"` makes the daemon wait there, always. `invite --hub HOST[:PORT]` sets it
-(`ApiRequest::Hub`), after it reached the hub (four tries), so the config never names one that failed. That is the person's
+(`ApiRequest::Hub`), after it reached the hub (up to four tries), so the config never names one that failed. That is the person's
 choice, like `--listen`: no MCP tool and no `config set` changes it. A connection that somebody joined goes to the same code as
 one from a listener, with three differences:
 

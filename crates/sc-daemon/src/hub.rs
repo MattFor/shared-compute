@@ -27,6 +27,7 @@ const NUMBER_AGAIN: Duration = Duration::from_secs(3);
 
 /// How often `invite` asks a hub while the connection breaks: for a place there, then for the invite's number.
 const TRIES: u32 = 4;
+const SILENT: Duration = Duration::from_secs(8);
 
 /// How the waiting goes now.
 #[derive(Default)]
@@ -166,11 +167,13 @@ pub(crate) async fn choose(node: &Arc<Node>, at: &str) -> Result<()> {
 	node.reload()
 }
 
-/// Ask a hub up to [`TRIES`] times while the connection breaks.
+/// Ask a hub up to [`TRIES`] times while the connection breaks. One that says nothing for [`SILENT`] is not asked again:
+/// somebody waits for the answer.
 async fn tried<T, F: Future<Output = Result<T, HubError>>>(ask: impl Fn() -> F) -> Result<T, HubError> {
+	let since = Instant::now();
 	for _ in 1..TRIES {
 		match ask().await {
-			Err(HubError::Unreachable(..)) => tokio::time::sleep(PAUSE.0).await,
+			Err(HubError::Unreachable(..)) if since.elapsed() < SILENT => tokio::time::sleep(PAUSE.0).await,
 			done => return done,
 		}
 	}

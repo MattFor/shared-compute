@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::debug;
 
@@ -45,8 +46,9 @@ const SILENCE: Duration = Duration::from_secs(40);
 const JOIN_WAIT: Duration = Duration::from_secs(5);
 /// How long somebody who asks waits for the node to come back.
 const ASK_WAIT: Duration = Duration::from_secs(10);
-/// How long one address of a hub has to take a connection.
-const CONNECT_WAIT: Duration = Duration::from_secs(4);
+/// How long after one address of a hub the next one is tried too, and how many are.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
+const MAX_ADDRESSES: u32 = 8;
 /// How long a client has to say what it wants, and a hub to answer.
 const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// A joined pair without a byte one way for this long is closed (links ping every 15 s).
@@ -157,15 +159,22 @@ async fn in_time<T>(at: &str, wait: Duration, f: impl Future<Output = Result<T, 
 		.unwrap_or_else(|_| Err(HubError::Unreachable(at.into(), "timed out".into())))
 }
 
-/// Connect to the first address of `at` that answers. A name often has an IPv6 address too, on a network that drops
-/// IPv6 without a word: it must not use up the whole time.
+/// Connect to the address of `at` that answers first. A name often has an IPv6 address too, on a network that drops
+/// IPv6 without a word: the next address does not wait for it.
 async fn connect(at: &str) -> std::io::Result<TcpStream> {
+	let mut tries = JoinSet::new();
+	for (i, a) in (0..MAX_ADDRESSES).zip(tokio::net::lookup_host(at).await?) {
+		tries.spawn(async move {
+			sleep(NEXT_ADDRESS * i).await;
+			TcpStream::connect(a).await
+		});
+	}
 	let mut why = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
-	for a in tokio::net::lookup_host(at).await? {
-		match timeout(CONNECT_WAIT, TcpStream::connect(a)).await {
+	while let Some(done) = tries.join_next().await {
+		match done {
 			Ok(Ok(s)) => return Ok(s),
 			Ok(Err(e)) => why = e,
-			Err(_) => why = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{a} timed out")),
+			Err(_) => {}
 		}
 	}
 	Err(why)
@@ -343,7 +352,7 @@ pub async fn serve(listeners: Vec<TcpListener>, allow: Vec<Id>, mbit: u32) {
 		sources: Mutex::default(),
 		pairs: Mutex::default(),
 	});
-	let mut all = tokio::task::JoinSet::new();
+	let mut all = JoinSet::new();
 	for l in listeners {
 		all.spawn(accept(hub.clone(), l));
 	}

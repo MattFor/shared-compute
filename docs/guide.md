@@ -147,8 +147,10 @@ shared-compute join 48213-crystal-orbit-maple@hub.example.org        # alice, on
 ```
 
 - The server needs TCP port 7811 open to the internet (`--listen ADDR` for another one; then name it: `--hub HOST:PORT`).
-  Some event and campus networks let only web ports out: `hub --listen 0.0.0.0:443` helps there. To keep it running,
-  start it as a service.
+  Some event and campus networks let only web ports out: forward port 443 of the server to 7811 and name it:
+  `--hub HOST:443`. (On Linux only root may listen on 443 itself.) To keep the hub running, start it as a service.
+- One machine can have 64 links through a hub, so a team can have about 60 members. They can all be behind one internet
+  address, such as an event's Wi-Fi.
 - `desktop` stays at the hub from then on, so links return after a reboot, a new address or a change of network. `status`
   shows the hub. To leave it, remove `[hub]` from `config.toml` and run `shared-compute daemon --reload`.
 - Machines on the same network still link directly. The hub carries only what has no shorter way.
