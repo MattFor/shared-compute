@@ -321,8 +321,8 @@ pub struct JobsConfig {
 	/// Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node; `run_agent`
 	/// never does.
 	pub mcp_here: bool,
-	/// Offer `root/sudo` where `sudo -n` runs commands as root without a password (DESIGN.md, Root). The system's own
-	/// sudo rules allow it, not this key.
+	/// Offer `root/METHOD` where a job can run commands as root (Windows: as administrator) without a question
+	/// (DESIGN.md, Root). The system's own rules allow it, not this key.
 	pub root: bool,
 }
 
@@ -382,8 +382,8 @@ impl Default for JobsConfig {
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,
 			probe_tools: [
-				"cargo", "rustc", "python3", "node", "bun", "deno", "go", "java", "dotnet", "gcc", "clang", "cmake",
-				"make", "docker", "podman", "ollama", "php", "uv", "curl", "rea",
+				"cargo", "rustc", "python3", "python", "node", "bun", "deno", "go", "java", "dotnet", "gcc", "clang",
+				"swift", "cmake", "make", "git", "pwsh", "docker", "podman", "ollama", "php", "uv", "curl", "rea",
 			]
 			.map(String::from)
 			.to_vec(),

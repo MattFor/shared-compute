@@ -6,9 +6,14 @@
 
 - Agents set up machines by themselves: `where` names a machine that lacks only a tool, a job installs it there, and the
   machine offers it as soon as the job ends. `find_environment` (MCP) lists it as `missing`, and the skill says how.
-- Root for jobs, where you allow it: with `[jobs] root = true` and a sudo rule without a password a machine offers
-  `root/sudo`, and jobs there call `sudo -n`. Off by default; agents cannot turn it on. A cancel and the time limit stop
-  such commands too.
+- Machines say what an agent needs to set them up: `caps` lists each package manager with its install command
+  (`pkg/NAME`), and on Linux the distribution and C library.
+- Root for jobs, where you allow it, on Linux, macOS and Windows: `shared-compute allow-root` prints the steps for your
+  system (sudo, doas or a scheduled task). The machine then offers `root/METHOD`. Off by default; agents cannot turn it
+  on. A cancel and the time limit stop such commands too.
+- `shared-compute as-admin COMMAND` (Windows) runs a command as administrator without a prompt, once you allowed it.
+- `scripts/install` needs no bash, comes with the release archives, and starts the daemon with launchd or cron too
+  (`--autostart launchd`, `cron`), so it works with any init system.
 - `where` and `run --dry-run` end with the machine the job goes to now.
 - `rea` (REA) is a default job tool, so `where tool/rea` finds the machines that have it.
 - Release files have a build attestation. `gh attestation verify FILE -R MattFor/shared-compute` checks one.
@@ -23,6 +28,10 @@
 
 ### Fixed
 
+- Programs installed while the daemon runs are found without a restart, on Windows too: jobs get a fresh `PATH`.
+- Windows: jobs start programs that are `.cmd` files, such as those of npm, and `agent --on` finds the `sh` of Git.
+- Windows no longer offers `python` when it is only the Microsoft Store's placeholder, nor macOS `gcc` when it is clang.
+- Sandboxed jobs find their programs on NixOS and Guix.
 - `send --reply ID` also answers a message that came before the daemon restarted.
 - The daemon no longer freezes, or hangs at its start, while the X server or the session bus does not answer. It waits a
   second at most.

@@ -59,6 +59,23 @@ pub(crate) fn idle_ms(path_env: &str) -> Option<u64> {
 	crate::parse::ioreg_idle_ms(&out)
 }
 
+/// Homebrew on Apple silicon and on Intel, and MacPorts.
+pub(crate) const BINS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+/// This user's login shell in the directory service: launchd sets no `SHELL`.
+pub(crate) async fn login_shell() -> Option<String> {
+	let home = sc_config::home_dir().ok()?;
+	let user = format!("/Users/{}", home.file_name()?.to_str()?);
+	let o = crate::run(
+		Path::new("/usr/bin/dscl"),
+		&[".", "-read", &user, "UserShell"],
+		None,
+		&[],
+	)
+	.await?;
+	o.stdout.trim().strip_prefix("UserShell: ").map(str::to_string)
+}
+
 /// The login shell's `PATH` (`$SHELL -lc`, 5 s at most).
 pub(crate) async fn login_path() -> Option<String> {
 	crate::login_shell_path().await

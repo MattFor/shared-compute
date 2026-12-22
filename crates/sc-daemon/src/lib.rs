@@ -338,7 +338,7 @@ async fn serve(
 		paths,
 		engines: cfg.clone(),
 		cfg: RwLock::new(cfg),
-		path_env,
+		path: Mutex::new(path_env),
 		store,
 		mesh: mesh.clone(),
 		executor,

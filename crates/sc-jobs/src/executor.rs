@@ -53,7 +53,8 @@ struct Shared {
 	/// Slots mode's ceiling (unset `max_jobs`: 2), the semaphore's size, whatever `admit` says.
 	slots_max: u32,
 	paths: Paths,
-	path_env: String,
+	/// The job `PATH`; the daemon looks it up again now and then.
+	path_env: Mutex<Arc<str>>,
 	reachable: Reachable,
 	tx: FrameTx,
 	slots: Arc<Semaphore>,
@@ -170,7 +171,8 @@ fn fail(e: impl std::fmt::Display) -> End {
 	End::Stop(Stop::Fail(format!("{e:#}")))
 }
 
-/// This node's exclusive locks, shared with the jobs [`crate::Origin`] runs here for its own asker.
+/// The executor's side of the jobs that [`crate::Origin`] runs here for its own asker: the exclusive locks, the
+/// runners in use, the job `PATH`, and the word that a job ended.
 #[derive(Clone)]
 pub struct LocalLocks(Arc<Shared>);
 
@@ -197,6 +199,15 @@ impl LocalLocks {
 	/// Use runner `id`, once an idle stop of it has ended.
 	pub(crate) async fn use_runner(&self, id: &str) -> RunnerInUse {
 		self.0.use_runner(id).await
+	}
+
+	pub(crate) fn path(&self) -> Arc<str> {
+		self.0.path()
+	}
+
+	/// A job that ran here ended ([`Executor::job_ended`]).
+	pub(crate) fn job_ended(&self) {
+		self.0.ended.notify_one();
 	}
 }
 
@@ -225,7 +236,7 @@ impl Executor {
 				slots_max,
 				cfg,
 				paths,
-				path_env,
+				path_env: Mutex::new(path_env.into()),
 				reachable,
 				tx,
 				slots: Arc::new(Semaphore::new(max)),
@@ -283,6 +294,11 @@ impl Executor {
 	/// daemon's own [`Executor::check`] checks needs).
 	pub fn set_caps(&self, caps: Vec<Capability>) {
 		*lock(&self.s.caps) = Some(caps);
+	}
+
+	/// The `PATH` of the jobs that start from now on.
+	pub fn set_path(&self, path_env: &str) {
+		*lock(&self.s.path_env) = path_env.into();
 	}
 
 	/// Wait until a job ended here since the last call.
@@ -524,9 +540,9 @@ impl Executor {
 				})
 				.collect()
 		};
-		let env = BTreeMap::new();
+		let (env, path_env) = (BTreeMap::new(), self.s.path());
 		let launch = Launch {
-			path_env: &self.s.path_env,
+			path_env: &path_env,
 			nice: self.s.cfg.jobs.nice,
 			cpus: None,
 			jobs: 1,
@@ -545,6 +561,10 @@ impl Executor {
 }
 
 impl Shared {
+	fn path(&self) -> Arc<str> {
+		lock(&self.path_env).clone()
+	}
+
 	async fn use_runner(&self, id: &str) -> RunnerInUse {
 		let u = lock(&self.st).runners.entry(id.into()).or_default().clone();
 		let held = u.lock.clone().read_owned().await;
@@ -585,7 +605,7 @@ impl Shared {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
 		let runner = runner_for(&self.cfg, &needs);
-		let mode = sandbox::mode(&self.cfg, &self.path_env, caps, spec.sandbox || group_sandbox, runner)?;
+		let mode = sandbox::mode(&self.cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
@@ -1535,9 +1555,10 @@ async fn run_job<'a>(
 	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
 	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
 	let runner = runner_for(&s.cfg, &needs);
+	let path_env = s.path();
 	let mode = sandbox::mode(
 		&s.cfg,
-		&s.path_env,
+		&path_env,
 		caps.as_deref(),
 		spec.sandbox || group.is_some_and(|g| g.sandbox),
 		runner,
@@ -1634,7 +1655,7 @@ async fn run_job<'a>(
 	};
 	let j = Job {
 		launch: Launch {
-			path_env: &s.path_env,
+			path_env: &path_env,
 			nice: s.cfg.jobs.nice,
 			cpus: Some(cpus),
 			jobs: n,

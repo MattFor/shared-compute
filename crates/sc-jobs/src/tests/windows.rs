@@ -60,6 +60,31 @@ async fn argv_jobs_and_artefacts_with_slashes() {
 	assert_eq!(returned, ["keep.txt", "out/sub/app.txt"], "paths travel with /");
 }
 
+/// npm installs `.cmd` files, and coding agents start through `sh`, which only Git brings.
+#[tokio::test(flavor = "multi_thread")]
+async fn argv_jobs_start_cmd_files_and_the_sh_of_git() {
+	let tools = tempfile::tempdir().unwrap();
+	std::fs::write(tools.path().join("npm-like.cmd"), "@echo ran with %1 and %~2\r\n").unwrap();
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let path = format!("{};{}", tools.path().display(), std::env::var("PATH").unwrap());
+	n.exec.set_path(&path);
+	let run = async |argv: &[&str]| {
+		let mut req = n.req("");
+		req.shell = None;
+		req.argv = argv.iter().map(|s| s.to_string()).collect();
+		let (r, evs) = n.run(req).await;
+		r.unwrap();
+		(exit_code(&evs), output(&evs, Stream::Stdout).trim().to_string())
+	};
+	let (code, out) = run(&["npm-like", "one", "two words"]).await;
+	assert_eq!((code, out.as_str()), (Some(0), "ran with one and two words"));
+	if !path.to_lowercase().contains(r"\git\") {
+		return eprintln!("skipped: no Git here");
+	}
+	let (code, out) = run(&["sh", "-c", "echo $1", "sh", "a \"b\""]).await;
+	assert_eq!((code, out.as_str()), (Some(0), "a \"b\""));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn powershell_and_sh_when_asked() {
 	let n = net(cfg("alpha", 0), shell_cfg(JobShell::Powershell));

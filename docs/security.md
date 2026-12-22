@@ -279,21 +279,29 @@ the same limits.
 
 ## Root
 
-shared-compute never runs as root, keeps no password, asks for none and sends none. What a job can do as root is what
-the sudo rules of the executing machine let the daemon's user do without a password. `[jobs] root = true` (off by
-default) only makes the node offer that as `root/sudo`, with the commands. Only a person sets it, in the file.
+shared-compute needs no root, keeps no password, asks for none and sends none. What a job can do as root (on Windows: as
+administrator) is what the executing machine lets the daemon's user do without a question: through a rule for sudo or
+doas, or on Windows the scheduled task `shared-compute-root`. You make that rule yourself; `shared-compute allow-root`
+only prints how. `[jobs] root = true` (off by default) makes the node offer it as `root/METHOD`. Only a person sets it,
+in the file.
 
-- The key is no barrier. With a `NOPASSWD` rule, every unsandboxed job can call `sudo -n`, with the key off too: jobs of
-  each peer with `jobs`, of the nodes it introduced, and of a group with `sandbox = false`. Without such a rule no job
-  gets root.
-- A sandboxed job never gets root: `no_new_privs` stops sudo. A job that names `root/...` is refused when it runs in a
-  sandbox here or comes from a group's node, and a group never sees which machines offer root.
+- The key is no barrier. With such a rule, every unsandboxed job can use it, with the key off too: jobs of each peer
+  with `jobs`, of the nodes it introduced, and of a group with `sandbox = false`. Without a rule no job gets root,
+  unless the daemon itself runs as root.
+- The rule holds for every program of that user, not only for jobs. On Windows this means that any of your programs can
+  run a command as administrator with no UAC prompt, by starting the task.
+- A daemon that runs as root (on Windows: elevated) makes every unsandboxed job root, whatever the key says. Its
+  sandboxed jobs have no capabilities, but they read the read-only folders of the sandbox as root, private keys in
+  `/etc/ssl` and `/etc/pki` included. Run the daemon as an ordinary user.
+- A sandboxed job never gets root through a rule: `no_new_privs` stops sudo and doas. A job that names `root/...` is
+  refused when it runs in a sandbox here or comes from a group's node, and a group never sees which machines offer root.
 - A rule that names a few commands is as wide as they are. A package manager, an editor or a shell script the user may
   write is all of root.
 - What a job runs as root in its process group ends with the job: at its normal end, a cancel, a time limit and the
-  orphan kill. It gets SIGTERM, then SIGKILL after 5 s, through `sudo -n kill` (a kill of a job with a cgroup of its own
+  orphan kill. It gets SIGTERM, then SIGKILL after 5 s, through `kill` as root (a kill of a job with a cgroup of its own
   is immediate). Where the rules do not allow `kill`, such a command runs to its end after the job, and the job's output
-  and the log say so. One that left the process group is not found without the cgroup.
+  and the log say so. One that left the process group is not found without the cgroup. On Windows the elevated side ends
+  the command's process tree as soon as the job's process is gone.
 
 ## Sandboxed jobs
 

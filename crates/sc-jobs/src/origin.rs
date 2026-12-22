@@ -770,9 +770,15 @@ impl Shared {
 		bail!("every node refused the job ({})", refused.join("; "))
 	}
 
+	/// The `PATH` the probes used: a service manager gives the daemon a shorter one.
+	fn path(&self) -> Arc<str> {
+		let locks = lock(&self.locks).clone();
+		locks.map_or_else(|| std::env::var("PATH").unwrap_or_default().into(), |l| l.path())
+	}
+
 	/// Run on this node, in place in the cwd: no sync, no artefacts.
 	async fn run_here(&self, ctx: &Ctx<'_>, spec: &JobSpec) -> Result<()> {
-		let path_env = std::env::var("PATH").unwrap_or_default();
+		let path_env = self.path();
 		let needs: Vec<Requirement> = spec
 			.needs
 			.iter()
@@ -844,6 +850,9 @@ impl Shared {
 			Err(k) => Err(Stop::Kill(k)),
 		};
 		timer.abort();
+		if let Some(l) = &*lock(&self.locks) {
+			l.job_ended();
+		}
 		match r {
 			Ok(()) => Ok(()),
 			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {limit} s"),
@@ -912,7 +921,7 @@ impl Shared {
 		};
 		tracing::info!("waking {} for a job", best.node);
 		let env = Default::default();
-		let path_env = std::env::var("PATH").unwrap_or_default();
+		let path_env = self.path();
 		let launch = Launch {
 			path_env: &path_env,
 			nice: 0,

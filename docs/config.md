@@ -56,12 +56,13 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 | `workspace_max_gb`    | integer         | `50`      | After each job, workspaces beyond this total size are removed, least recently used first; never one in use.                                                                                                                                                                                                                                                                       |
 | `sandbox`             | string          | `"group"` | Which jobs run in a sandbox (how: [`[sandbox]`](#sandbox)): `group` (jobs flagged `sandbox`: from a peer with `sandbox = true` or whose group sandboxes, or asked for by their origin), `always` (every job, this node's own in-place runs included), `never` (no sandbox: unflagged jobs run plainly, flagged ones are refused). An unknown value is a config error.             |
 | `mcp_here`            | boolean         | `false`   | Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node. With `false` placement leaves this node out of them and `on` naming it is refused, so a model cannot run commands here through the daemon, outside its own client's permission prompts. `run_agent` never runs on its own node.                                                     |
-| `root`                | boolean         | `false`   | Offer `root/sudo` where sudo lets this user run commands as root without a password ([guide.md](guide.md#root)). It allows nothing by itself: the sudo rules of this machine do. Never for a sandboxed job or one from a group. Only a person changes it, in this file.                                                                                                           |
+| `root`                | boolean         | `false`   | Offer `root/METHOD` where a job can run commands as root (Windows: as administrator) without a question ([guide.md](guide.md#root)). It allows nothing by itself: the rule that `shared-compute allow-root` describes does. Never for a sandboxed job or one from a group. Only a person changes it, in this file.                                                                |
 | `shell`               | string          | `"auto"`  | What runs a job given as shell text on Windows: `auto` or `cmd` (`cmd /D /S /C`, the text as written), `powershell` (`powershell -NoProfile -NonInteractive -Command`), `sh` (a `sh` on `PATH`, else Git for Windows' `C:\Program Files\Git\bin\sh.exe`). On Unix shell text always runs with `sh -c`. Jobs given as a command line (`run -- PROG ARGS`) run directly everywhere. |
 
 `probe_tools` defaults to `cargo`, `rustc`, `python3`, `node`, `bun`, `deno`, `go`, `java`, `dotnet`, `gcc`,
-`clang`, `cmake`, `make`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`, `rea`. Setting it replaces the whole
-list; keep `curl` in it, or `fetch` finds no node.
+`clang`, `swift`, `cmake`, `make`, `git`, `pwsh`, `docker`, `podman`, `ollama`, `php`, `uv`, `curl`, `rea`, and
+`python` (the name on Windows). Setting it replaces the whole list; keep `curl` in it, or `fetch` finds no node. Package
+managers are found without it, as `pkg/NAME`.
 
 ## `[sandbox]`
 
@@ -314,9 +315,9 @@ left the list end, and a mirror of it stops (`workspace unmirror` still removes 
 
 ## `[env]`
 
-| key    | type   | default | meaning                                                                                                                                                                                       |
-|--------|--------|---------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `path` | string | `""`    | `PATH` for probes and jobs; empty means the login shell's `PATH` (Unix; the daemon's own on Windows) plus `~/.local/bin` and `~/.cargo/bin`. Folders are separated by `:`, on Windows by `;`. |
+| key    | type   | default | meaning                                                                                                                                                                                                                   |
+|--------|--------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `path` | string | `""`    | `PATH` for probes and jobs; empty means the login shell's `PATH` (Windows: the registry's) plus the folders of common installers, looked up again while the daemon runs. Folders are separated by `:`, on Windows by `;`. |
 
 ## `[listen]`
 

@@ -9,6 +9,9 @@ use sc_proto::{ChatTarget, Notice, SessionAddr};
 use std::path::{Path, PathBuf};
 
 mod agents;
+mod allow_root;
+#[cfg(windows)]
+mod as_admin;
 #[cfg(test)]
 mod cli_doc;
 mod cmds;
@@ -260,6 +263,18 @@ enum Cmd {
 	},
 	/// Check config, keys, daemon, links, probes, presence and agent hooks.
 	Doctor,
+	/// Print what you, the owner of this machine, do to let jobs use root (administrator) here; change nothing.
+	AllowRoot,
+	/// Run a command as an administrator without a UAC prompt, once the owner did what `allow-root` says.
+	#[cfg(windows)]
+	AsAdmin {
+		/// Internal: the elevated side, started by the scheduled task.
+		#[arg(long, hide = true, conflicts_with = "command")]
+		serve: Option<PathBuf>,
+		/// The command.
+		#[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+		command: Vec<String>,
+	},
 	/// Run the node daemon.
 	Daemon {
 		/// Stay attached (default).
@@ -763,6 +778,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Skill { install, force } => return agents::skill(&paths, install, force),
 		Cmd::Doctor => return cmds::doctor(&paths).await,
+		Cmd::AllowRoot => return allow_root::run(&paths),
+		#[cfg(windows)]
+		Cmd::AsAdmin { serve: Some(at), .. } => return as_admin::serve(&at).await,
+		#[cfg(windows)]
+		Cmd::AsAdmin { command, .. } => return as_admin::run(command).await,
 		Cmd::Daemon { stop: true, .. } => stop_daemon(&paths).await?,
 		Cmd::Daemon {
 			restart: true,

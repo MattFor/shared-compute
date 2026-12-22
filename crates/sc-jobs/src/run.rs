@@ -310,9 +310,21 @@ pub(crate) fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
 	os::which(prog, path_env)
 }
 
+/// The file that `prog` starts on Windows, whose own search finds only `.exe` files: npm's programs are `.cmd` files.
+/// `sh`, which starts coding agents, is rarely on `PATH` but always comes with Git. `None` leaves it to the system.
+fn windows_program(path_env: &str, prog: &str) -> Option<PathBuf> {
+	which(path_env, prog).or_else(|| {
+		let near = which(path_env, "git").and_then(|g| Some(g.parent()?.parent()?.join(r"bin\sh.exe")));
+		let usual = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\sh.exe"));
+		(prog == "sh")
+			.then(|| near.into_iter().chain(usual).find(|p| p.is_file()))
+			.flatten()
+	})
+}
+
 /// Words that run shell text given after them, or `None` for `cmd`, which takes the text as written (see
 /// `os::shell`). Unix always uses `sh`; on Windows `jobs.shell` decides (`auto` is `cmd`).
-fn shell_words(kind: JobShell, path_env: &str) -> Option<Vec<String>> {
+fn shell_words(kind: JobShell) -> Option<Vec<String>> {
 	let words = |w: &[&str]| Some(w.iter().map(|s| s.to_string()).collect());
 	if cfg!(unix) {
 		return words(&["sh", "-c"]);
@@ -320,14 +332,7 @@ fn shell_words(kind: JobShell, path_env: &str) -> Option<Vec<String>> {
 	match kind {
 		JobShell::Auto | JobShell::Cmd => None,
 		JobShell::Powershell => words(&["powershell", "-NoProfile", "-NonInteractive", "-Command"]),
-		JobShell::Sh => {
-			let git = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\bin\sh.exe"));
-			let sh = which(path_env, "sh").or(git.filter(|p| p.is_file()));
-			Some(vec![
-				sh.map_or_else(|| "sh".into(), |p| p.to_string_lossy().into_owned()),
-				"-c".into(),
-			])
-		}
+		JobShell::Sh => words(&["sh", "-c"]),
 	}
 }
 
@@ -347,7 +352,7 @@ pub(crate) struct Launch<'a> {
 impl Launch<'_> {
 	/// The job's shell text: `sh -c TEXT` on Unix (through `command_in_cgroup`), on Windows what `jobs.shell` says.
 	pub fn shell_in_cgroup(&self, text: &str, dir: &Path, cg: Option<&os::CgroupKill>) -> (Command, Option<PathBuf>) {
-		match shell_words(self.shell, self.path_env) {
+		match shell_words(self.shell) {
 			Some(mut w) => {
 				w.push(text.into());
 				self.command_in_cgroup(&w.iter().map(String::as_str).collect::<Vec<_>>(), dir, cg)
@@ -483,7 +488,8 @@ impl Launch<'_> {
 		let cmd = match self.sandbox {
 			None => {
 				all.extend(words.iter().map(|w| w.to_string()));
-				let mut c = std::process::Command::new(&all[0]);
+				let found = windows_program(self.path_env, &all[0]).filter(|_| cfg!(windows));
+				let mut c = std::process::Command::new(found.as_deref().unwrap_or(Path::new(&all[0])));
 				c.args(&all[1..]);
 				let mut cmd = self.plain(c, dir, setsid.is_some());
 				if scope_dir.is_some() {
@@ -527,9 +533,9 @@ fn kill_group(pid: Option<u32>) {
 	}
 }
 
-/// Stop what a job still runs as root in its process group (`sudo -n`) after [`kill_group`]: only root may signal it.
-/// It is asked to end first, since it may be a package manager, and killed [`ROOT_END`] later. Where sudo does not allow
-/// `kill` it runs on, and the job's output says so.
+/// Stop what a job still runs as root in its process group (through sudo or doas) after [`kill_group`]: only root may
+/// signal it. It is asked to end first, since it may be a package manager, and killed [`ROOT_END`] later. Where neither
+/// allows `kill` it runs on, and the job's output says so.
 #[cfg(unix)]
 async fn end_root(pid: Option<u32>, sink: &mut Sink) {
 	let Some(pid) = pid else { return };
@@ -541,30 +547,40 @@ async fn end_root(pid: Option<u32>, sink: &mut Sink) {
 		}
 	};
 	let _ = tokio::time::timeout(Duration::from_secs(1), own).await;
-	for signal in ["TERM", "KILL"] {
-		if !foreign() {
-			return;
+	if !foreign() {
+		return;
+	}
+	let kill = async |by: &str, args: &[&str]| {
+		let mut c = Command::new(by);
+		c.args(["-n", "kill"]).args(args).kill_on_drop(true);
+		c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+		let done = tokio::time::timeout(ROOT_END, c.status()).await;
+		done.is_ok_and(|r| r.is_ok_and(|s| s.success()))
+	};
+	let mut by = None;
+	for b in ["sudo", "doas"] {
+		if by.is_none() && kill(b, &["-l"]).await {
+			by = Some(b);
 		}
-		let mut kill = Command::new("sudo");
-		kill.args(["-n", "kill", "-s", signal, "--", &format!("-{pid}")]);
-		kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-		let refused = tokio::time::timeout(ROOT_END, async {
-			let sent = kill.status().await.is_ok_and(|s| s.success());
-			while sent && foreign() {
+	}
+	for (by, signal) in by.into_iter().flat_map(|b| [(b, "TERM"), (b, "KILL")]) {
+		// The exit code says little: BusyBox sends the signal and fails over the `--`, without which some versions of
+		// procps read `-123` as `-1`, every process.
+		kill(by, &["-s", signal, "--", &format!("-{pid}")]).await;
+		let gone = async {
+			while foreign() {
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
-			!sent
-		})
-		.await;
-		if refused == Ok(true) {
-			break;
+		};
+		if tokio::time::timeout(ROOT_END, gone).await.is_ok() {
+			return;
 		}
 	}
 	if foreign() {
 		tracing::warn!("an ended job still runs a command as root (process group {pid})");
 		let note = sink.send(JobMsg::Output {
 			stream: Stream::Stderr,
-			data: b"shared-compute: a command of this job still runs as root: sudo allows no kill here\n".to_vec(),
+			data: b"shared-compute: a command of this job still runs as root: no rule allows kill here\n".to_vec(),
 		});
 		let _ = tokio::time::timeout(Duration::from_secs(1), note).await;
 	}

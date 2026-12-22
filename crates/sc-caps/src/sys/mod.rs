@@ -12,7 +12,15 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+#[cfg(unix)]
+#[path = "root_unix.rs"]
+mod root;
+#[cfg(windows)]
+#[path = "root_windows.rs"]
+mod root;
+
 pub(crate) use imp::*;
+pub(crate) use root::root;
 
 #[cfg(any(target_os = "macos", windows))]
 mod shared;

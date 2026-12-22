@@ -77,15 +77,17 @@ impl Prober {
 		for tool in self.cfg.jobs.probe_tools.clone() {
 			set.spawn(tool_cap(path.clone(), tool));
 		}
+		let packages = package_managers(&path);
 		for engine in ["docker", "podman"] {
 			set.spawn(container_cap(path.clone(), engine));
 		}
 		set.spawn(ollama_caps(path.clone()));
-		if self.cfg.jobs.root && cfg!(unix) {
-			set.spawn(root_cap(path.clone()));
+		if self.cfg.jobs.root {
+			let path = path.clone();
+			set.spawn(async move { vec![sys::root(&path).await] });
 		}
 		set.spawn(sandbox_caps(self.cfg.sandbox.clone(), path.clone()));
-		let mut caps = Vec::new();
+		let mut caps = packages;
 		while let Some(r) = set.join_next().await {
 			caps.extend(r.unwrap_or_default());
 		}
@@ -236,11 +238,25 @@ pub fn hostname() -> String {
 
 /// The PATH for probes and jobs (see DESIGN.md, PATH).
 pub async fn resolve_path(cfg: &Config) -> String {
-	if !cfg.env.path.is_empty() {
-		return cfg.env.path.clone();
+	match fresh_path(cfg).await {
+		Some(p) => p,
+		None if !cfg.env.path.is_empty() => cfg.env.path.clone(),
+		None => with_own_path(None),
 	}
+}
+
+/// [`resolve_path`] again while the daemon runs, since what somebody installs may change it. `None` when the config
+/// sets it, or when the login shell (the registry on Windows) does not say it: the old one then stays.
+pub async fn fresh_path(cfg: &Config) -> Option<String> {
+	if !cfg.env.path.is_empty() {
+		return None;
+	}
+	sys::login_path().await.map(|p| with_own_path(Some(&p)))
+}
+
+fn with_own_path(login: Option<&str>) -> String {
 	merge_path(
-		sys::login_path().await.as_deref(),
+		login,
 		sc_config::home_dir().ok().as_deref(),
 		&std::env::var("PATH").unwrap_or_default(),
 	)
@@ -249,10 +265,12 @@ pub async fn resolve_path(cfg: &Config) -> String {
 /// The user's login shell's PATH (`$SHELL -lc`), on Unix.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) async fn login_shell_path() -> Option<String> {
-	let shell = std::env::var("SHELL")
-		.ok()
-		.filter(|s| !s.is_empty())
-		.map_or_else(|| sh(&std::env::var("PATH").unwrap_or_default()), PathBuf::from);
+	let set = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+	let shell = match set {
+		Some(s) => Some(s),
+		None => sys::login_shell().await.filter(|s| !s.is_empty()),
+	}
+	.map_or_else(|| sh(&std::env::var("PATH").unwrap_or_default()), PathBuf::from);
 	// The marker skips anything a login profile prints before the PATH.
 	let script = "printf '\\n__sc_path__=%s' \"$PATH\"";
 	run(&shell, &["-lc", script], None, &[]).await.and_then(|o| {
@@ -262,13 +280,24 @@ pub(crate) async fn login_shell_path() -> Option<String> {
 	})
 }
 
-/// The login shell's PATH, then `~/.local/bin` and `~/.cargo/bin`, then our own; no repeats. The two need not exist
-/// yet: a job may install the first tool there while the daemon runs.
+/// Where installers put programs in the home folder, whatever the system.
+const HOME_BINS: [&str; 6] = [
+	".local/bin",
+	".cargo/bin",
+	"go/bin",
+	".bun/bin",
+	".deno/bin",
+	".nix-profile/bin",
+];
+
+/// The login shell's PATH, then [`HOME_BINS`] and [`sys::BINS`], then our own; no repeats. The added ones need not
+/// exist yet: a job may install the first tool there while the daemon runs.
 fn merge_path(login: Option<&str>, home: Option<&Path>, own: &str) -> String {
 	let extra: Vec<String> = home
 		.into_iter()
-		.flat_map(|h| [h.join(".local").join("bin"), h.join(".cargo").join("bin")])
+		.flat_map(|h| HOME_BINS.map(|b| os::join_rel(h, b)))
 		.map(|d| d.to_string_lossy().into_owned())
+		.chain(sys::BINS.iter().map(|b| b.to_string()))
 		.collect();
 	let mut out: Vec<&str> = Vec::new();
 	for d in login
@@ -619,9 +648,14 @@ async fn tool_cap(path_env: String, name: String) -> Vec<Capability> {
 	};
 	let mut c = cap(&format!("tool/{}", slug(&name)), &name);
 	let out = run(&prog, &[arg], Some(&path_env), &[]).await;
-	// macOS ships stubs in /usr/bin (java, and python3 or git without the command line tools) that only say how to
-	// install the real tool: there a tool counts only when its version command succeeds.
-	if cfg!(target_os = "macos") && !out.as_ref().is_some_and(|o| o.ok) {
+	// macOS ships stubs in /usr/bin (java, and python3 or git without the command line tools) and Windows has some of
+	// the Store (python, python3) that only say how to install the real tool: there one whose version command fails
+	// does not count. One that is only slow (python3's first start on a busy Mac) does.
+	if cfg!(any(target_os = "macos", windows)) && out.as_ref().is_some_and(|o| !o.ok) {
+		return vec![];
+	}
+	// macOS calls clang gcc too.
+	if name == "gcc" && out.as_ref().is_some_and(|o| o.stdout.contains("clang")) {
 		return vec![];
 	}
 	if let Some(o) = out {
@@ -632,10 +666,61 @@ async fn tool_cap(path_env: String, name: String) -> Vec<Capability> {
 	vec![c]
 }
 
-/// The `tool/NAME` of each of `tools` that is on `path_env` and not in `have`: what a job installed since the last
-/// probe. It runs nothing when there are none.
+/// Package managers: the program, how it installs without a question, and whether that takes root.
+const PACKAGE_MANAGERS: [(&str, &str, bool); 19] = [
+	("apt-get", "apt-get install -y NAME", true),
+	("dnf", "dnf install -y NAME", true),
+	("yum", "yum install -y NAME", true),
+	("rpm-ostree", "rpm-ostree install -y --apply-live NAME", true),
+	("zypper", "zypper --non-interactive install NAME", true),
+	("pacman", "pacman -S --needed --noconfirm NAME", true),
+	("apk", "apk add NAME", true),
+	("xbps-install", "xbps-install -y NAME", true),
+	("emerge", "emerge --ask=n NAME", true),
+	("eopkg", "eopkg install -y NAME", true),
+	("opkg", "opkg install NAME", true),
+	("snap", "snap install NAME", true),
+	(
+		"nix",
+		"nix --extra-experimental-features 'nix-command flakes' profile install nixpkgs#NAME",
+		false,
+	),
+	("guix", "guix install NAME", false),
+	("brew", "brew install NAME", false),
+	("port", "port -N install NAME", true),
+	(
+		"winget",
+		"winget install --exact --id NAME --silent --disable-interactivity --accept-package-agreements \
+		 --accept-source-agreements",
+		false,
+	),
+	("scoop", "scoop install NAME", false),
+	("choco", "choco install -y NAME", true),
+];
+
+/// `pkg/NAME` for each package manager on `path_env`, with the command that installs (`install`) and whether it takes
+/// root (`root`). Nothing is run.
+fn package_managers(path_env: &str) -> Vec<Capability> {
+	let has = |p: &str| which(p, path_env).is_some();
+	PACKAGE_MANAGERS
+		.iter()
+		// Fedora keeps `yum` as another name of dnf.
+		.filter(|(p, ..)| has(p) && !(*p == "yum" && has("dnf")))
+		.map(|(p, install, root)| {
+			let who = if *root { " as root" } else { "" };
+			let mut c = cap(&format!("pkg/{p}"), &format!("installs with `{install}`{who}"));
+			c.attrs.insert("install".into(), (*install).into());
+			c.attrs.insert("root".into(), if *root { "yes" } else { "no" }.into());
+			c
+		})
+		.collect()
+}
+
+/// What a job installed since the last probe: the `tool/NAME` of each of `tools`, and each `pkg/NAME`, that is on
+/// `path_env` and not in `have`. It runs nothing when there are none.
 pub async fn new_tools(tools: &[String], path_env: &str, have: &[Capability]) -> Vec<Capability> {
-	let mut new = Vec::new();
+	let mut new = package_managers(path_env);
+	new.retain(|p| !have.iter().any(|c| c.id == p.id));
 	for t in tools {
 		let id = format!("tool/{}", slug(t));
 		if !have.iter().any(|c| c.id == id) {
@@ -645,28 +730,32 @@ pub async fn new_tools(tools: &[String], path_env: &str, have: &[Capability]) ->
 	new
 }
 
-/// `root/sudo` with the commands sudo runs as root without a password; `Down`, with what to do, when there are none.
-/// `-k` leaves out a password somebody typed a moment ago.
-async fn root_cap(path_env: String) -> Vec<Capability> {
-	let listed = match which("sudo", &path_env) {
-		Some(sudo) => run(&sudo, &["-n", "-k", "-l"], Some(&path_env), &[]).await,
-		None => None,
+/// The scheduled task that runs a job's command as an administrator on Windows (`shared-compute allow-root`).
+pub const ROOT_TASK: &str = "shared-compute-root";
+
+/// `root/METHOD`, ready: `words` go before a command that needs root (attribute `run`).
+fn root_as(method: &str, words: &str, what: &str) -> Capability {
+	let how = match words {
+		"" => "type the command as it is".to_string(),
+		w => format!("type `{w}` before the command"),
 	};
-	let commands = listed
-		.filter(|o| o.ok)
-		.map(|o| passwordless(&o.stdout))
-		.unwrap_or_default();
-	let mut c = cap("root/sudo", "");
-	if commands.is_empty() {
-		c.state = CapState::Down;
-		c.description = "sudo runs nothing here without a password: add a NOPASSWD rule for this user".into();
-	} else {
-		c.description = format!("sudo -n as root: {commands}");
-	}
-	vec![c]
+	let mut c = cap(&format!("root/{method}"), &format!("{how}; {what}"));
+	c.attrs.insert("run".into(), words.into());
+	c
+}
+
+/// `root/METHOD`, down: the owner has not allowed it on this machine yet.
+fn root_down(method: &str) -> Capability {
+	let mut c = cap(
+		&format!("root/{method}"),
+		"not allowed yet: the owner follows `shared-compute allow-root` on that machine",
+	);
+	c.state = CapState::Down;
+	c
 }
 
 /// The commands behind `(root) NOPASSWD:` or `(ALL...) NOPASSWD:` in what `sudo -l` prints, cut to 150 characters.
+#[cfg_attr(windows, allow(dead_code))]
 fn passwordless(list: &str) -> String {
 	let rules: Vec<&str> = list
 		.lines()

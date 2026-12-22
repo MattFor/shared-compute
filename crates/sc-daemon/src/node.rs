@@ -45,7 +45,8 @@ pub(crate) struct Node {
 	pub cfg: RwLock<Arc<Config>>,
 	/// The config jobs, stash and tunnels started with (they keep it until a restart).
 	pub engines: Arc<Config>,
-	pub path_env: String,
+	/// The job `PATH`, looked up again at each probe (see [`Node::path_env`]).
+	pub path: Mutex<String>,
 	pub store: Arc<Store>,
 	pub mesh: Mesh,
 	pub executor: Executor,
@@ -375,7 +376,7 @@ impl Node {
 			outbox: self.store.outbox_len() as u32,
 			invites: lock(&self.invites).len() as u32,
 			paths,
-			path_env: self.path_env.clone(),
+			path_env: self.path_env(),
 			listen: self.listening().iter().map(ToString::to_string).collect(),
 			hint: crate::hint::line(self),
 			wake_off: lock(&self.wake).foreground_line(),
@@ -508,14 +509,27 @@ impl Node {
 			.collect()
 	}
 
-	/// Re-run every probe with the current config and desktop, then swap the prober in.
+	/// The `PATH` that probes, jobs and notify commands get now.
+	pub fn path_env(&self) -> String {
+		lock(&self.path).clone()
+	}
+
+	async fn refresh_path(&self) {
+		if let Some(p) = sc_caps::fresh_path(&self.cfg()).await {
+			self.executor.set_path(&p);
+			*lock(&self.path) = p;
+		}
+	}
+
+	/// Re-run every probe with the current config, `PATH` and desktop, then swap the prober in.
 	pub async fn reprobe_now(&self) {
+		self.refresh_path().await;
 		// Runners belong to the executor, which keeps its startup config: advertise only what it can run.
 		let cfg = Config {
 			capabilities: self.engines.capabilities.clone(),
 			..(*self.cfg()).clone()
 		};
-		let mut p = Prober::new(&cfg, &self.paths, &self.path_env);
+		let mut p = Prober::new(&cfg, &self.paths, &self.path_env());
 		p.set_desktop_env(lock(&self.desktop).clone());
 		let caps = p.refresh().await;
 		self.executor.set_caps(caps.clone());
@@ -544,9 +558,13 @@ impl Node {
 	}
 
 	async fn offer_new_tools(&self) {
+		// A Windows installer adds its own folder to `PATH`; elsewhere most land in one that is on it already.
+		if cfg!(windows) {
+			self.refresh_path().await;
+		}
 		let mut caps = self.caps();
 		let tools = self.cfg().jobs.probe_tools.clone();
-		let new = sc_caps::new_tools(&tools, &self.path_env, &caps).await;
+		let new = sc_caps::new_tools(&tools, &self.path_env(), &caps).await;
 		if new.is_empty() {
 			return;
 		}

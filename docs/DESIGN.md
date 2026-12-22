@@ -899,17 +899,38 @@ machines the operator does not control (group peers); the owner's own machines k
   them. The CLI prints it below the table, on stderr, with where the job goes now. Never for this node, a group's node, a
   sandboxed job, a runner's environment, or a node with `jobs.auto_place = false` that the request does not name. It is a hint for the agent, which installs with
   a plain job (the skill's Setting up a machine); the daemon installs nothing.
-- **Offered at once**: after each job the node looks for the `jobs.probe_tools` it does not offer on the job `PATH`, and
-  runs the version command of those it finds. Nothing else is probed: declared probes may be slow. The full probe
-  stays at every 5 minutes.
-- **Root**: with `[jobs] root = true` (person-only) the probe runs `sudo -n -k -l` and offers `root/sudo`, described by
-  the commands behind `NOPASSWD:`. Without one it is `Down`, and `where` says what to do. The job itself calls `sudo -n`:
-  there is no field for root in `JobSpec`, so nothing an origin sends asks for more than the system's rules give. The
-  executor refuses a job that needs `root/...` when it is sandboxed or a group's, and `NodeInfo` for a group leaves
-  `root/...` out. `docs/security.md`, Root, has what this does and does not protect.
+- **Package managers**: `pkg/NAME` for each known one on the job `PATH`, with the command that installs without a
+  question (`install`) and whether it takes root (`root` = `yes` or `no`). `os/linux` has `distro`, `like` (the families
+  in `os-release`) and `libc` (`glibc` or `musl`). An agent reads these with `caps NODE`; nothing in the mesh assumes a
+  distribution or picks a package manager.
+- **Offered at once**: after each job the node looks for the `jobs.probe_tools` and package managers it does not offer
+  on the job `PATH`, and runs the version command of the tools it finds. Nothing else is probed: declared probes may be
+  slow. The full probe stays at every 5 minutes.
+- **Root**: with `[jobs] root = true` (person-only) the probe offers `root/METHOD`. Its `run` attribute is what to type
+  before a command:
+
+  | method   | system       | `run`                                               | offered when                                                   |
+  |----------|--------------|-----------------------------------------------------|----------------------------------------------------------------|
+  | `direct` | all          | empty: each job is root (Windows: elevated) already | the daemon's user is root (Windows: its token is elevated)     |
+  | `sudo`   | Linux, macOS | `sudo -n`                                           | `sudo -n -k -l` lists `NOPASSWD:`, or `sudo -n -k true` works  |
+  | `doas`   | Linux, macOS | `doas -n`                                           | `doas -n true` works, or `--version` of a package manager does |
+  | `task`   | Windows      | `shared-compute as-admin`                           | the owner's task `shared-compute-root` exists, highest rights  |
+
+  Without one it is `Down`, and `where` names `shared-compute allow-root`, which prints the owner's steps for that
+  system and changes nothing. A probe never causes a password question or a UAC prompt. There is no field for root in
+  `JobSpec`, so nothing an origin sends asks for more than the system's rules give. The executor refuses a job that needs
+  `root/...` when it is sandboxed or a group's, and `NodeInfo` for a group leaves `root/...` out. `docs/security.md`,
+  Root, has what this does and does not protect.
+
+- **`as-admin` (Windows)**: the job's process listens on a private pipe and starts the task (`RunEx`, constraints
+  ignored, since a task else waits on battery power). The task runs `as-admin --serve PIPE` elevated. That side connects
+  back, reads the command, folder and environment, runs it, and sends frames of output and the exit code. It is not the
+  other way round, because an ordinary process may not write to an elevated one's pipe. For the same reason the daemon
+  itself must not run elevated: the CLI and the agents could not reach it. Standard input is closed.
 - **Killing**: only root may signal what a job runs as root. When a job ends or is killed, and its process group then
-  holds only such processes, the executor runs `sudo -n kill` on it: TERM, and KILL 5 s later. When sudo refuses, the job
-  ends at once with a line on its stderr that the command still runs.
+  holds only such processes, the executor runs `kill` on it through `sudo -n` or `doas -n`: TERM, and KILL 5 s later.
+  When both refuse, the job ends at once with a line on its stderr that the command still runs. On Windows the elevated
+  side of `as-admin` ends the command's process tree when its pipe closes.
 
 ### Stash
 
@@ -1724,9 +1745,17 @@ previous config. `config get` shows which keys need `--restart`.
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
-`PATH`. At start it builds one `PATH` for probes and jobs: `env.path` from the config if set, else the user's login
-shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout; Windows has none), plus `~/.local/bin` and `~/.cargo/bin`
-(there or not: a job may make them later), plus its own `PATH`. `doctor` prints it.
+`PATH`. It builds one `PATH` for probes and jobs: `env.path` from the config if set, else these in order:
+
+1. The login shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout). Without `SHELL` it takes the shell from
+   `/etc/passwd`, on macOS from the directory service. On Windows: the machine's and the user's `PATH` in the registry.
+2. The folders of common installers, there or not, since a job may make them later: `~/.local/bin`, `~/.cargo/bin`,
+   `~/go/bin`, `~/.bun/bin`, `~/.deno/bin`, `~/.nix-profile/bin`, and per system Homebrew, MacPorts, Nix and snap.
+3. The daemon's own.
+
+It does so at the start and at each full probe, on Windows also after each job, because an installer there adds its own
+folder to `PATH`. When the shell or the registry does not answer, the old `PATH` stays. Jobs that run take the new one
+only when they start. `doctor` prints it.
 
 ### Platforms
 
@@ -1814,7 +1843,7 @@ orphan_grace_s = 60
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
-root = false                    # offer root/sudo where sudo -n works (Setting up a machine, and root)
+root = false                    # offer root/METHOD where a job can get root (Setting up a machine, and root)
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
 sandbox = "group"               # never, always: which jobs run in a sandbox
@@ -2517,6 +2546,9 @@ shared-compute daemon [--foreground | --detach | --stop | --restart | --reload] 
 shared-compute hook AGENT EVENT+wait               a native wake waiter, run by the agent's background hook
 shared-compute traffic [--since SECS]              recent messages sent or delivered here
 shared-compute doctor                              config, keys, links, probes, socket, agent hooks and MCP
+shared-compute allow-root                          print the owner's steps to let jobs use root here; changes nothing
+shared-compute as-admin COMMAND...                 Windows: run it as administrator through the owner's task
+                                                   (`--serve PIPE`, hidden: the elevated side)
 ```
 
 ## Tests

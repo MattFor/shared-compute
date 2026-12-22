@@ -244,7 +244,8 @@ fn skipped(evs: &[JobEvent]) -> Vec<String> {
 async fn eventually(what: &str, f: impl Fn() -> bool) {
 	let t = Instant::now();
 	while !f() {
-		assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+		// The end of a killed job alone may take 4 s and some sweeps over every process.
+		assert!(t.elapsed() < Duration::from_secs(15), "timed out waiting for {what}");
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
 }
@@ -1514,19 +1515,18 @@ async fn cancel_kills_the_whole_process_group() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_root_command_ends_with_its_job() {
-	let mut sudo = std::process::Command::new("sudo");
-	if !sudo
-		.args(["-n", "-k", "true"])
-		.output()
-		.is_ok_and(|o| o.status.success())
-	{
-		return eprintln!("skipped: sudo asks for a password here");
-	}
+	let works = |by: &&str| {
+		let mut c = std::process::Command::new(by);
+		c.args(["-n", "true"]).output().is_ok_and(|o| o.status.success())
+	};
+	let Some(by) = ["sudo", "doas"].into_iter().find(works) else {
+		return eprintln!("skipped: sudo and doas ask for a password here");
+	};
 	let n = net(cfg("alpha", 0), cfg("beta", 2));
-	let root = "sudo -n sh -c 'echo $$; exec sleep 300'";
-	let stubborn = "sudo -n sh -c 'trap \"\" TERM; echo $$; exec sleep 300'";
+	let root = format!("{by} -n sh -c 'echo $$; exec sleep 300'");
+	let stubborn = format!("{by} -n sh -c 'trap \"\" TERM; echo $$; exec sleep 300'");
 	for (script, limit, cancel) in [
-		(root.to_string(), Some(2), false),
+		(root.clone(), Some(2), false),
 		(format!("{root}; true"), None, true),
 		(format!("{stubborn}; true"), None, true),
 		(format!("{root} & sleep 1"), None, false),
@@ -1989,8 +1989,8 @@ async fn check_refuses_what_it_cannot_run() {
 	assert_eq!(e.check("alpha", &root, &caps), Ok(()));
 	let from_group = e.check_group("alpha", &root, &caps, Some(&team(|_| ())));
 	assert_eq!(from_group, Err(crate::NO_ROOT.into()));
-	// Windows runs no sandboxed jobs at all.
-	if cfg!(unix) {
+	// Only Linux runs sandboxed jobs at all.
+	if cfg!(target_os = "linux") {
 		let boxed = JobSpec { sandbox: true, ..root };
 		assert_eq!(e.check("alpha", &boxed, &caps), Err(crate::NO_ROOT.into()));
 	}

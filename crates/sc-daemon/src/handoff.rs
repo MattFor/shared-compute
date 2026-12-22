@@ -177,6 +177,10 @@ pub(crate) async fn task(node: Arc<Node>) {
 		tokio::spawn(sense::battery(node.clone()));
 		tokio::spawn(sense::logind(node.clone()));
 	}
+	#[cfg(not(target_os = "linux"))]
+	if node.cfg().handoff.enabled {
+		tracing::info!("no shutdown or battery trigger on this system: `shared-compute handoff` moves sessions");
+	}
 	let poke = lock(&node.handoff).poke.clone();
 	loop {
 		let cfg = node.cfg();
@@ -227,7 +231,7 @@ async fn stage(node: &Arc<Node>) {
 		// Git and tmux are blocking calls: after a hook event since the last read (any time for a session no hook
 		// reports), at most once a minute; at once in another folder, whose work the last read does not hold.
 		let read = if fresh {
-			let (cwd, path, scratch) = (s.cwd.clone(), node.path_env.clone(), scratch.clone());
+			let (cwd, path, scratch) = (s.cwd.clone(), node.path_env(), scratch.clone());
 			tokio::task::spawn_blocking(move || {
 				let tmux = pane.and_then(|p| sc_agents::keys::session_of(&p, &path));
 				(tmux, git_state(Path::new(&cwd), &scratch))
@@ -1349,7 +1353,7 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 			one_line_name(&st.agent)
 		));
 	};
-	if !on_path(&node.path_env, &argv[0]) {
+	if !on_path(&node.path_env(), &argv[0]) {
 		return fail(format!("{} is not on PATH here", argv[0]));
 	}
 	let tmux = if cfg.tell.iter().any(|t| t == "tmux") {
@@ -1363,7 +1367,7 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		.filter(char::is_ascii_alphanumeric)
 		.collect();
 	let window = format!("{}-{short}", one_line_name(&st.agent));
-	let path = node.path_env.clone();
+	let path = node.path_env();
 	let (t, w) = (tmux.clone(), window.clone());
 	let at = tokio::task::spawn_blocking(move || sc_agents::keys::open_window(&path, &t, &cwd_s, &w, &argv)).await;
 	let at = match at {
@@ -1437,7 +1441,7 @@ fn place_transcript(staged: &Path, dest: &Path) -> Option<Placed> {
 
 /// Whether program `bin` is in one of `path`'s folders.
 fn on_path(path: &str, bin: &str) -> bool {
-	std::env::split_paths(path).any(|d| d.join(bin).is_file())
+	sc_config::os::which(bin, path).is_some()
 }
 
 /// Tell the person of one opened session, by each way in `[handoff] tell`; with no `at`, that it did not open
@@ -1585,16 +1589,17 @@ mod sense {
 
 	pub(super) async fn logind(node: Arc<Node>) {
 		use tokio::io::{AsyncBufReadExt, BufReader};
-		let path = node.path_env.clone();
+		let path = node.path_env();
 		let Some(inhibit) = ["systemd-inhibit", "elogind-inhibit"]
 			.into_iter()
 			.find(|b| on_path(&path, b))
+			.filter(|_| on_path(&path, "dbus-monitor"))
 		else {
+			if node.cfg().handoff.enabled {
+				tracing::info!("no shutdown trigger: needs systemd-inhibit or elogind-inhibit, and dbus-monitor");
+			}
 			return;
 		};
-		if !on_path(&path, "dbus-monitor") {
-			return;
-		}
 		loop {
 			if !node.cfg().handoff.enabled {
 				tokio::time::sleep(LOGIND_RETRY).await;

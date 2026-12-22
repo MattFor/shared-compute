@@ -103,7 +103,7 @@ fn a_job_installs_a_tool_and_the_machine_offers_it_at_once() {
 	let root = scratch();
 	let (a, b) = pair(root.path(), |c| {
 		c.env.path = String::new();
-		c.jobs.probe_tools = vec!["sc-tool".into()];
+		c.jobs.probe_tools = vec!["sc-tool".into(), "sc-own".into()];
 	});
 	let _stop = Stopping(vec![&a, &b]);
 	start(&a, &b);
@@ -128,6 +128,14 @@ fn a_job_installs_a_tool_and_the_machine_offers_it_at_once() {
 	]);
 	assert_eq!((o.code, o.stdout.as_str()), (Some(0), "1.0\n"), "{}", o.stderr);
 	assert!(find().stderr.contains("goes to b now"));
+
+	// The same for a job that b runs on itself, which finds the tool on its `PATH` too.
+	let copy = "cp ~/.local/bin/sc-tool ~/.local/bin/sc-own && sc-own";
+	let o = b.sc(&["run", "--on", "b", "--no-inputs", "--no-return", "--", copy]);
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), "1.0\n"), "{}", o.stderr);
+	until("b to offer its own tool", || {
+		a.sc(&["where", "tool/sc-own"]).code == Some(0)
+	});
 }
 
 #[cfg(unix)]

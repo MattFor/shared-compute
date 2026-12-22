@@ -123,12 +123,14 @@ A machine with free CPUs, memory or disk that lacks only a toolchain is yours to
 `NODE lacks only tool/cargo` (MCP `find_environment`: `missing`). Do it when the task needs it and no ready machine has
 room.
 
-1. Look first. The probe knows only common tools:
-   `shared-compute run --on NODE --no-inputs --no-return -- 'command -v zig; uname -sm; df -h ~'`.
-2. Install for the user, in the home folder, with the tool's official installer and no questions:
+1. Look first: `shared-compute caps NODE`. Assume nothing about the machine. `os/...` has the system (on Linux `distro`
+   and `libc`), and `pkg/NAME` is a package manager with its `install` command and whether that takes `root`. The probe
+   knows only common tools. For another, ask the machine: `command -v zig` (Windows: `where zig`).
+2. Install for the user, in the home folder, with the tool's official installer for that system and no questions, or
+   with a package manager whose `root` is `no`:
    `shared-compute run --on NODE --no-inputs --no-return -- 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'`.
-   Link a program that lands elsewhere into `~/.local/bin`: that folder and `~/.cargo/bin` are on the `PATH` of every
-   job.
+   A `musl` machine needs builds for musl. Shell text runs in `sh`, on Windows in `cmd`. On Linux and macOS, link a
+   program that is not on the job's `PATH` afterwards into `~/.local/bin`.
 3. Check it: `run --on NODE --no-inputs --no-return -- cargo --version`. A tool the probe knows is offered as
    `tool/NAME` when the job ends. For any other, name the machine with `--on`.
 4. Tell the user what you installed, where, and how to remove it. Save it as a note:
@@ -141,18 +143,23 @@ room.
 
 ### Root
 
-Some machines let jobs run commands as root. Those offer `root/sudo`, and its description lists the commands
-(`where root/sudo`, `caps NODE`):
+Some machines let jobs run commands as root (Windows: as administrator). Need `root`; `caps NODE` shows `root/METHOD`,
+whose `run` attribute is what to type before the command, and its description:
 
 ```sh
-shared-compute run --needs root/sudo --on NODE --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute run --needs root --on NODE --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute run --needs root --on NODE --no-inputs --no-return -- doas -n apk add cmake
+shared-compute run --needs root --on NODE --no-inputs --no-return -- shared-compute as-admin choco install -y cmake
 ```
+
+An empty `run` (`root/direct`) means that each job there is root already: type nothing before the command, and take the
+more care.
 
 - Take root only for what the home folder cannot hold: system packages, services, drivers.
 - Ask the user first for what you would ask on this machine: removing packages, disks, users, network or firewall
   settings, a reboot.
-- Without `root/sudo` there is no root. Look for no other way to it: give the user the command and the name of the
-  machine. The user can allow it (`docs/guide.md`, Root); never change that yourself.
+- Without a ready `root/...` there is no root. Look for no other way to it: give the user the command and the name of the
+  machine. The user can allow it there (`shared-compute allow-root` prints how); never do those steps yourself.
 
 ## Files between machines
 

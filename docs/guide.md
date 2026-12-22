@@ -16,22 +16,22 @@ Requirements:
 
 `scripts/install` builds the binary (or takes one: `scripts/install PATH`), puts it in `~/.local/bin`, creates this
 node's identity and config, and prints its join line. `--name NAME` names the node (default: the host name);
-`--autostart` takes `desktop`, `systemd` or `runit`. Without the script: `cargo install --locked shared-compute` from
+`--autostart` takes `desktop`, `systemd`, `runit`, `launchd` (macOS) or `cron`, which works with every other init system
+(OpenRC, dinit, s6) and on a server where nobody logs in. Without the script: `cargo install --locked shared-compute` from
 crates.io (`cargo binstall shared-compute` takes the release binary), or `cargo install --locked --path
 crates/shared-compute` from a checkout, then `shared-compute init`.
 
 Prebuilt binaries are available from [GitHub Releases](https://github.com/MattFor/shared-compute/releases/latest).
-Choose the archive for your OS and architecture; each archive has the binary, licence and README. Linux binaries are
-static. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive: it holds one folder with
-the same name. Install the binary from that folder with
-`mkdir -p ~/.local/bin && install -m 755 shared-compute ~/.local/bin/shared-compute`. On Windows, put
-`shared-compute.exe` in a directory on `PATH`. Then run `shared-compute init`.
+Choose the archive for your OS and architecture. Linux binaries are static, so they run on every distribution, musl
+ones too. Releases also include a `SHA256SUMS` file. On Linux or macOS, unpack the archive, and in its folder run
+`scripts/install ./shared-compute`, with the options above. On Windows, put `shared-compute.exe` in a directory on
+`PATH` and run `shared-compute init`.
 
 On macOS and Windows: `cargo install --locked shared-compute` (the binary lands in `~/.cargo/bin`),
 then `shared-compute init`. To start the daemon at login, macOS uses the launchd agent in
 [packaging/launchd](../packaging/launchd), Windows the scheduled task that
-[packaging/windows/register-task.ps1](../packaging/windows/register-task.ps1) registers. Without autostart the CLI
-starts the daemon the first time it is needed.
+[register-task.ps1](../packaging/windows/register-task.ps1) registers (also in the release archive). Without autostart
+the CLI starts the daemon the first time it is needed.
 
 ## Joining machines
 
@@ -406,35 +406,41 @@ shared-compute run --on server --no-inputs --no-return -- 'curl -sSf https://sh.
 shared-compute run --needs tool/cargo -- cargo test
 ```
 
-`~/.local/bin` and `~/.cargo/bin` are on the `PATH` of every job, also when they did not exist at the daemon's start
-(unless `env.path` is set). A program of `jobs.probe_tools` is offered as `tool/NAME` as soon as the job that installed
-it ends. The skill tells agents to do this by themselves on your own machines: in the home folder, with a report of
-what they installed. A sandboxed job cannot. `where` never names a group's machine, nor one that takes only jobs that
-name it (`auto_place = false`).
+This works on Linux, macOS and Windows. `shared-compute caps server` tells an agent what it needs to know first: the
+system, on Linux the distribution and C library, and each package manager as `pkg/NAME` with its install command.
+
+The folders of common installers (`~/.local/bin`, `~/.cargo/bin`, Homebrew and others) are on the `PATH` of every job,
+unless `env.path` is set. On Windows a job gets the `PATH` that a new logon would get. A program of `jobs.probe_tools`
+is offered as `tool/NAME` as soon as the job that installed it ends. The skill tells agents to do this by themselves on
+your own machines: in the home folder, with a report of what they installed. A sandboxed job cannot. `where` never
+names a group's machine, nor one that takes only jobs that name it (`auto_place = false`).
 
 ### Root
 
-A job runs as the daemon's user. It gets root only where you allow it, on that machine:
-
-1. Give the user a sudo rule without a password, with `sudo visudo -f /etc/sudoers.d/shared-compute`:
-
-   ```text
-   alice ALL=(root) NOPASSWD: ALL
-   ```
-
-2. Set `root = true` under `[jobs]` in that machine's `config.toml`, then run `shared-compute daemon --reload`. Agents
-   cannot set it.
-
-The machine now offers `root/sudo`, with the commands that the rule allows:
+A job runs as the daemon's user. It gets root (on Windows: an administrator's rights) only where you allow it. On that
+machine, run:
 
 ```sh
-shared-compute where root/sudo
-shared-compute run --needs root/sudo --on server --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute allow-root
 ```
 
-The rule is sudo's, so it holds for every program of that user, not only for jobs. A rule for the package manager alone
-prevents mistakes, not an attack: a package runs its scripts as root. Give a machine that you do not trust that far
-`sandbox = true` in its `[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
+It prints the steps for that system and changes nothing: a rule for sudo or doas on Linux and macOS, a scheduled task on
+Windows, then `root = true` under `[jobs]` in `config.toml`. Agents cannot set that key. The machine then offers
+`root/METHOD`, and says what an agent types before a command:
+
+```sh
+shared-compute where root
+shared-compute run --needs root --on server --no-inputs --no-return -- sudo -n apt-get install -y cmake
+shared-compute run --needs root --on laptop --no-inputs --no-return -- doas -n apk add cmake
+shared-compute run --needs root --on desktop --no-inputs --no-return -- shared-compute as-admin choco install -y cmake
+```
+
+The rule is the system's, so it holds for every program of that user, not only for jobs. A rule for the package manager
+alone prevents mistakes, not an attack: a package runs its scripts as root. Give a machine that you do not trust that
+far `sandbox = true` in its `[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
+
+Do not run the daemon itself as root or as administrator to get the same. Each job is then root, and on Windows your own
+programs can no longer reach the daemon.
 
 ## Coding agents on other machines
 
@@ -558,14 +564,23 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
 - **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery
   and the OS version are found on both. Windows has no load average: its share of busy CPU time stands in. The kind
   of network link (cable, Wi-Fi, cellular) is only known on Linux.
-- **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`.
+- **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`. A Wayland session
+  tells no idle time to other programs either, so set `source = "command"` there. On GNOME:
+
+  ```toml
+  idle_command = "gdbus call --session -d org.gnome.Mutter.IdleMonitor -o /org/gnome/Mutter/IdleMonitor/Core -m org.gnome.Mutter.IdleMonitor.GetIdletime | sed 's/.*64 //; s/,.*//'"
+  ```
+
+- **Handoff** starts by itself, at a shutdown or a low battery, only on Linux: with runit, or with logind or elogind and
+  `dbus-monitor`. The daemon's log says when a trigger is missing. `shared-compute handoff` works everywhere.
 
 ## Removal
 
 1. Bring back what you stashed elsewhere (`shared-compute stash ls`, then `stash get ID --delete-remote`), and let
    other machines take back what they stashed here.
 2. Stop the daemon and its autostart: `systemctl --user disable --now shared-compute`, or delete
-   `~/.config/autostart/shared-compute.desktop` or the runit service folder, then `pkill -f 'shared-compute daemon'`.
+   `~/.config/autostart/shared-compute.desktop`, the runit service folder or the `# shared-compute` line in
+   `crontab -e`, then `shared-compute daemon --stop`.
    On macOS `launchctl bootout gui/$(id -u)/shared-compute` and delete the plist; on Windows
    `Unregister-ScheduledTask shared-compute` and `shared-compute daemon --stop`.
 3. Remove the hooks and MCP entries `shared-compute integrate` added to each agent's settings (or the Claude Code
