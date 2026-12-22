@@ -25,8 +25,8 @@ const STABLE: Duration = Duration::from_secs(30);
 /// How often a node asks again for an invite's number that it lost, and looks whether the invite still needs it.
 const NUMBER_AGAIN: Duration = Duration::from_secs(3);
 
-/// How often a new invite asks for its number while the connection breaks, before its code is for the local network.
-const NUMBER_TRIES: u32 = 4;
+/// How often `invite` asks a hub while the connection breaks: for a place there, then for the invite's number.
+const TRIES: u32 = 4;
 
 /// How the waiting goes now.
 #[derive(Default)]
@@ -160,9 +160,21 @@ async fn wait(node: Arc<Node>, at: String, pending: Arc<Semaphore>) {
 /// does not answer or does not let this node wait.
 pub(crate) async fn choose(node: &Arc<Node>, at: &str) -> Result<()> {
 	let at = hub::address(at)?;
-	hub::wait(&at, &node.mesh.hub_key(&at)).await?;
+	let key = node.mesh.hub_key(&at);
+	tried(|| hub::wait(&at, &key)).await?;
 	Config::set_hub(&node.paths, &at)?;
 	node.reload()
+}
+
+/// Ask a hub up to [`TRIES`] times while the connection breaks.
+async fn tried<T, F: Future<Output = Result<T, HubError>>>(ask: impl Fn() -> F) -> Result<T, HubError> {
+	for _ in 1..TRIES {
+		match ask().await {
+			Err(HubError::Unreachable(..)) => tokio::time::sleep(PAUSE.0).await,
+			done => return done,
+		}
+	}
+	ask().await
 }
 
 /// An invite's number at the hub, held.
@@ -182,15 +194,9 @@ impl Number {
 pub(crate) async fn number(node: &Node) -> Result<Option<(u16, Number)>> {
 	let Some(at) = at(&node.cfg()) else { return Ok(None) };
 	let at = at?;
-	let mut tries = 0;
-	loop {
-		tries += 1;
-		match hub::number(&at, &node.mesh.hub_key(&at), 0).await {
-			Ok((n, held)) => return Ok(Some((n, Number { at, held }))),
-			Err(HubError::Unreachable(..)) if tries < NUMBER_TRIES => tokio::time::sleep(PAUSE.0).await,
-			Err(e) => return Err(e.into()),
-		}
-	}
+	let key = node.mesh.hub_key(&at);
+	let (n, held) = tried(|| hub::number(&at, &key, 0)).await?;
+	Ok(Some((n, Number { at, held })))
 }
 
 /// Hold invite `slot`'s number at the hub while the invite answers anyone, through every loss of the connection.
