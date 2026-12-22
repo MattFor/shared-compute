@@ -1304,10 +1304,11 @@ messages kept, so a peer allowed only `message` cannot fill memory or disk.
 ### Traffic
 
 Every daemon keeps the last 1000 chat messages it sent or delivered (in memory, with ids, sender session, target,
-sessions reached from `ChatReceipt`s, sessions that read it, a 120-character preview). `Traffic` returns them, so a
-dashboard on any node can draw who talks to whom across machines; combining the `Traffic` of several nodes is safe
-because ids are unique. The MCP tool `send_message` names its arguments `to` and `message`, the names dashboards
-already read from agents' message tool calls.
+sessions reached from `ChatReceipt`s, sessions that read it, a 120-character preview). At its start it takes the kept
+inbox messages of other nodes into that list, so an older message can still be answered by its id. `Traffic` returns
+them, so a dashboard on any node can draw who talks to whom across machines; combining the `Traffic` of several nodes
+is safe because ids are unique. The MCP tool `send_message` names its arguments `to` and `message`, the names
+dashboards already read from agents' message tool calls.
 
 ## Teams
 
@@ -1715,6 +1716,8 @@ Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of its
 its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.
 
 `daemon --reload` sends `Reload` to the running daemon without stopping jobs, and starts none when none is running.
+`StatusInfo.restart_for` names the parts of the file that the daemon read and applies only after a restart; the CLI
+prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
 previous config. `config get` shows which keys need `--restart`.
 

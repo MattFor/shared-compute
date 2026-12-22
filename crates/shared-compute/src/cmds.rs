@@ -95,6 +95,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	if let Some(reason) = &s.last_handoff_refusal {
 		rows.push(row(["recent handoff refusal", reason]));
 	}
+	if let Some(line) = restart_line(&s) {
+		rows.push(row(["config", &line]));
+	}
 	out::table(&rows);
 	if let Some(h) = &s.hint {
 		println!("\n{h}");
@@ -324,6 +327,12 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 	Ok(0)
 }
 
+/// What to do when the daemon read settings that it applies only at its start.
+pub fn restart_line(s: &sc_proto::api::StatusInfo) -> Option<String> {
+	let parts = s.restart_for.join(", ");
+	(!parts.is_empty()).then(|| format!("{parts} changed: run `shared-compute daemon --restart` to apply it"))
+}
+
 pub async fn inbox(paths: &Paths, ack: bool, wait: Option<u64>, session: Option<String>, json: bool) -> Result<()> {
 	let mut c = connect(paths, true).await?;
 	let session: Option<SessionAddr> = match session {
@@ -344,7 +353,7 @@ pub async fn inbox(paths: &Paths, ack: bool, wait: Option<u64>, session: Option<
 		return out::json(&messages);
 	}
 	if messages.is_empty() {
-		out::note("no messages");
+		out::note("no unread messages (--wait SECS waits for one)");
 	}
 	let shown: Vec<String> = messages.iter().map(sc_mcp::show_message).collect();
 	if !shown.is_empty() {
@@ -561,6 +570,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 	line(true, "daemon", format!("{} as node {}", st.software, st.name));
 	if let Some(reason) = &st.last_group_refusal {
 		println!("WARN  group job {reason}");
+	}
+	if let Some(l) = restart_line(&st) {
+		println!("WARN  config: {l}");
 	}
 	if let Some(reason) = &st.last_handoff_refusal {
 		println!("WARN  handoff {reason}");

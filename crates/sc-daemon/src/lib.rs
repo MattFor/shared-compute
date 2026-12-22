@@ -316,6 +316,7 @@ async fn serve(
 		Ok(n) => info!(count = n, "signed existing notes"),
 		Err(e) => warn!("signing existing notes failed: {e:#}"),
 	}
+	let past_traffic = node::past_traffic(&store, &cfg.name);
 	let (mesh, mut events) = Mesh::start(
 		cfg.clone(),
 		paths.clone(),
@@ -354,7 +355,7 @@ async fn serve(
 		wake: Mutex::new(wake::Wake::started()),
 		handoff: Mutex::new(handoff::Handoff::started()),
 		touches: Default::default(),
-		traffic: Default::default(),
+		traffic: Mutex::new(past_traffic),
 		group_refusal: Default::default(),
 		hints: Default::default(),
 		inbox_seq: inbox_seq.clone(),

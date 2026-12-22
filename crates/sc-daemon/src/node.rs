@@ -345,6 +345,12 @@ impl Node {
 		out
 	}
 
+	/// The parts of the config file's settings, as last read, that wait for a restart.
+	fn waits_for_restart(&self) -> Vec<String> {
+		let stale = stale(&self.cfg(), &self.engines, &lock(&self.listen_cfg));
+		stale.into_iter().map(Into::into).collect()
+	}
+
 	pub fn status(&self) -> StatusInfo {
 		let (links, down) = self.mesh.links();
 		let last_group_refusal = lock(&self.group_refusal)
@@ -376,6 +382,7 @@ impl Node {
 			last_group_refusal,
 			last_handoff_refusal: crate::handoff::refusal(self),
 			cgroup_kills: self.executor.cgroup_kills(),
+			restart_for: self.waits_for_restart(),
 		}
 	}
 
@@ -879,24 +886,14 @@ impl Node {
 			arrived_ms: now_ms(),
 			group: self.mesh.group_of(from),
 		};
+		let event = in_event(&rec, matched.clone());
 		if let Err(e) = self.store.inbox_add(rec) {
 			warn!("could not keep a message: {e:#}");
 			return;
 		}
 		self.inbox_seq.send_modify(|n| *n += 1);
 		if from != self.me {
-			self.traffic_push(TrafficEvent {
-				id,
-				ts_ms: chat.ts_ms,
-				direction: "in".into(),
-				from_node: from.into(),
-				from_session,
-				target: chat.target,
-				delivered: matched.clone(),
-				read: Vec::new(),
-				preview: sc_config::text::one_line(&chat.text, 120),
-				reply_to: chat.reply_to,
-			});
+			self.traffic_push(event);
 		}
 		for s in matched {
 			self.receipt(from, id, s, ReceiptState::Delivered);
@@ -1011,12 +1008,41 @@ impl Node {
 	}
 }
 
+/// A message that came from another node, as `traffic` shows it.
+fn in_event(r: &InboxRecord, delivered: Vec<SessionAddr>) -> TrafficEvent {
+	TrafficEvent {
+		id: r.item.id,
+		ts_ms: r.item.ts_ms,
+		direction: "in".into(),
+		from_node: r.item.from_node.clone(),
+		from_session: r.item.from_session.clone(),
+		target: r.target.clone(),
+		delivered,
+		read: r.read_by.clone(),
+		preview: sc_config::text::one_line(&r.item.text, 120),
+		reply_to: r.item.reply_to,
+	}
+}
+
+/// The kept messages from other nodes as traffic: one from before a restart can still be answered by its id.
+pub fn past_traffic(store: &Store, me: &str) -> VecDeque<TrafficEvent> {
+	let kept = store.inbox_all();
+	let from_others = kept.iter().rev().filter(|r| r.item.from_node != me);
+	let mut events: VecDeque<_> = from_others
+		.take(TRAFFIC_KEEP)
+		.map(|r| in_event(r, r.read_by.clone()))
+		.collect();
+	events.make_contiguous().reverse();
+	events
+}
+
 /// The parts of `cfg` that differ from what jobs, stash, tunnels and listeners started with (`e`, `listen`): a
 /// reload cannot apply them. `sc_config::settable` marks its keys from these.
 fn stale(cfg: &Config, e: &Config, listen: &sc_config::ListenConfig) -> Vec<&'static str> {
-	// `jobs.admit` switches on a reload.
+	// `jobs.admit` switches on a reload, and the probes read `jobs.root`.
 	let jobs = sc_config::JobsConfig {
 		admit: e.jobs.admit,
+		root: e.jobs.root,
 		..cfg.jobs.clone()
 	};
 	[
@@ -1221,6 +1247,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_message_from_before_a_restart_is_in_the_traffic() {
+		let d = tempfile::tempdir().unwrap();
+		let store = Store::open(&Paths::from_home(d.path())).unwrap();
+		let ids: Vec<MsgId> = ["beta", "me", "beta"]
+			.into_iter()
+			.map(|from| {
+				let item = InboxItem {
+					id: MsgId::random(),
+					from_node: from.into(),
+					from_session: None,
+					text: "hello".into(),
+					ts_ms: 1,
+					reply_to: None,
+					read: false,
+					attachments: vec![],
+				};
+				let id = item.id;
+				let rec = InboxRecord {
+					item,
+					target: Default::default(),
+					read_by: vec![],
+					arrived_ms: now_ms(),
+					group: None,
+				};
+				store.inbox_add(rec).unwrap();
+				id
+			})
+			.collect();
+		let past = past_traffic(&store, "me");
+		assert_eq!(past.iter().map(|e| e.id).collect::<Vec<_>>(), [ids[0], ids[2]]);
+		assert!(past.iter().all(|e| e.direction == "in" && e.preview == "hello"));
+	}
+
+	#[test]
 	fn reload_stale_ignores_jobs_admit_and_flags_other_jobs_fields() {
 		let base = Config::default();
 		let mut admit_only = base.clone();
@@ -1232,6 +1292,12 @@ mod tests {
 		assert!(
 			stale(&base, &admit_only, &base.listen).is_empty(),
 			"switching back to slots must not report [jobs] stale"
+		);
+		let mut root_only = base.clone();
+		root_only.jobs.root = true;
+		assert!(
+			stale(&root_only, &base, &base.listen).is_empty(),
+			"the probes read jobs.root after a reload"
 		);
 		let mut other_jobs = admit_only;
 		other_jobs.jobs.max_jobs = Some(7);

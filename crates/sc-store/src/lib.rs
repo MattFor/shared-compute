@@ -481,6 +481,11 @@ impl Store {
 			.count()
 	}
 
+	/// Every message kept here, oldest first.
+	pub fn inbox_all(&self) -> Vec<InboxRecord> {
+		self.lock().inbox.to_vec()
+	}
+
 	/// Messages for `session` (matching its target), oldest first; unread only unless `include_read`.
 	pub fn inbox_for(&self, session: &sc_proto::SessionInfo, include_read: bool) -> Vec<InboxItem> {
 		let addr = addr_of(session);

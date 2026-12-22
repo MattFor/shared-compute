@@ -13,8 +13,17 @@
 - `rea` (REA) is a default job tool, so `where tool/rea` finds the machines that have it.
 - Release files have a build attestation. `gh attestation verify FILE -R MattFor/shared-compute` checks one.
 
+### Changed
+
+- `status` and `doctor` show the start of a machine's key, not all 3,500 characters. `status --json` and `join-line`
+  keep the whole key.
+- `daemon --reload`, `config set`, `status` and `doctor` name the settings that wait for a restart of the daemon.
+- The daemon uses far less CPU on a machine with many agent sessions: it reads each session file once per look.
+- The inbox file stays small: that a session read a message no longer writes the message again.
+
 ### Fixed
 
+- `send --reply ID` also answers a message that came before the daemon restarted.
 - Reading a folder's uncommitted work for a handoff runs no clean filter with an unusual name either. When git cannot
   list every filter, the work is not read.
 - Machines of a group no longer learn which of your own machines take handoffs.

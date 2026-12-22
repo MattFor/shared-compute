@@ -417,6 +417,11 @@ struct DialArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(
+	after_help = "Examples:\n  shared-compute send claude@server \"The build is green.\"\n  \
+	shared-compute send --reply ID \"Done.\"\n  \
+	shared-compute send @laptop \"The log is attached.\" --attach build.log"
+)]
 struct SendArgs {
 	/// Answer this message: its sender is the target, and every word is text.
 	#[arg(long, value_name = "ID")]
@@ -806,7 +811,15 @@ fn expect_ok(r: ApiResponse) -> Result<()> {
 async fn reload(paths: &Paths) -> bool {
 	let (msg, done) = match connect(paths, false).await {
 		Ok(mut c) => match c.request(&ApiRequest::Reload).await {
-			Ok(ApiResponse::Ok) => ("the daemon re-read the config".to_string(), true),
+			Ok(ApiResponse::Ok) => {
+				let mut msg = "the daemon re-read the config".to_string();
+				if let Ok(ApiResponse::Status(s)) = c.request(&ApiRequest::Status).await
+					&& let Some(l) = cmds::restart_line(&s)
+				{
+					msg.push_str(&format!("; {l}"));
+				}
+				(msg, true)
+			}
 			Ok(other) => (format!("the daemon did not reload: {:#}", unexpected(other)), false),
 			Err(e) => (format!("the daemon did not reload: {e:#}"), false),
 		},

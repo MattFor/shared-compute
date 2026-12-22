@@ -584,6 +584,9 @@ pub struct StatusInfo {
 	/// Whether non-podman jobs run in per-job cgroups killed through `cgroup.kill`.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cgroup_kills: bool,
+	/// Parts of the config that the daemon read again and applies only after a restart.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub restart_for: Vec<String>,
 }
 
 fn one() -> u32 {

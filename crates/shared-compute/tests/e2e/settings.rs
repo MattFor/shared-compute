@@ -65,6 +65,35 @@ fn start(a: &Node, b: &Node) {
 	});
 }
 
+/// A message can be answered by its id after the daemon that received it was restarted, and a reload names what
+/// still waits for a restart.
+#[cfg(unix)]
+#[test]
+fn a_restart_keeps_replies_working_and_a_reload_says_what_waits_for_one() {
+	let root = tempfile::tempdir().unwrap();
+	let (a, b) = pair(root.path(), |_| ());
+	start(&a, &b);
+	a.ok(&["send", "@b", "ping"]);
+	let id = std::cell::RefCell::new(String::new());
+	until("the message to arrive", || {
+		let m: serde_json::Value = serde_json::from_str(&b.sc(&["inbox", "--json"]).stdout).unwrap_or_default();
+		*id.borrow_mut() = m[0]["id"].as_str().unwrap_or_default().to_string();
+		!id.borrow().is_empty()
+	});
+	b.ok(&["daemon", "--restart"]);
+	let o = b.sc(&["send", "--reply", &id.borrow(), "pong"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	until("the answer", || a.sc(&["inbox"]).stdout.contains("pong"));
+
+	let o = b.sc(&["config", "set", "jobs.max_jobs", "3"]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	let o = b.sc(&["daemon", "--reload"]);
+	assert!(o.stderr.contains("[jobs] changed"), "{}", o.stderr);
+	assert!(b.sc(&["status"]).stdout.contains("[jobs] changed"));
+	b.ok(&["daemon", "--restart"]);
+	assert!(!b.sc(&["status"]).stdout.contains("[jobs] changed"));
+}
+
 /// A machine without a tool is named by `where`; a job installs it in the home folder, in a folder that did not exist
 /// when the daemon started, and the machine offers it as soon as that job ends.
 #[cfg(unix)]
