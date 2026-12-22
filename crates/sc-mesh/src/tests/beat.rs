@@ -346,6 +346,8 @@ async fn a_beat_flood_is_taken_twice_a_second_after_a_burst() {
 	let a = start(&ia, quick(&ia, vec![peer(&ir, &[Permission::Message])], 1, 60));
 	let mut r = Raw::connect_with(&ir, &a, &[FEATURE_BEAT]).await;
 	let t0 = now_ms();
+	// On a busy machine 200 beats take longer than one refill: the limiter's clock stands still for them.
+	tokio::time::pause();
 	for cpus in 1..=200 {
 		let load = sc_proto::Load {
 			cpus,
