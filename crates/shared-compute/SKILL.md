@@ -1,6 +1,6 @@
 ---
 name: shared-compute
-description: Use the shared-compute mesh to message other agent sessions on this or other machines, keep and search the mesh's shared memory (notes about a project that later sessions on every machine see), run tests or builds on another machine or operating system (Windows or macOS VMs, other Linux machines), use a GPU, move builds, test suites and memory- or disk-hungry work off this machine when its CPUs are busy or it is short, download large files elsewhere, stash files on a machine with free disk, or reach a service running on another machine. Use when the task involves other agents, sessions or machines, notes for later sessions, cross-platform testing, GPUs, a busy CPU, low memory or disk, big downloads, or the `shared-compute` command.
+description: Use the shared-compute mesh to message other agent sessions on this or other machines, keep and search the mesh's shared memory (notes about a project that later sessions on every machine see), run tests or builds on another machine or operating system (Windows or macOS VMs, other Linux machines), use a GPU, move builds, test suites and memory- or disk-hungry work off this machine when its CPUs are busy or it is short, install a missing toolchain on another machine, download large files elsewhere, stash files on a machine with free disk, or reach a service running on another machine. Use when the task involves other agents, sessions or machines, notes for later sessions, cross-platform testing, GPUs, a busy CPU, low memory or disk, big downloads, or the `shared-compute` command.
 ---
 
 # shared-compute
@@ -116,6 +116,42 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   without an id lists the jobs.
 - MCP jobs never run on this machine (use your own shell tool for that), and MCP file tools refuse the home folder,
   its hidden folders (`~/.ssh`, `~/.config`, ...) and shared-compute's own. Ask the user when one is needed.
+
+## Setting up a machine
+
+A machine with free CPUs, memory or disk that lacks only a toolchain is yours to set up. `where` names it:
+`NODE lacks only tool/cargo` (MCP `find_environment`: `missing`). Do it when the task needs it and no ready machine has
+room.
+
+1. Look first. The probe knows only common tools:
+   `shared-compute run --on NODE --no-inputs --no-return -- 'command -v zig; uname -sm; df -h ~'`.
+2. Install for the user, in the home folder, with the tool's official installer and no questions:
+   `shared-compute run --on NODE --no-inputs --no-return -- 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'`.
+   Link a program that lands elsewhere into `~/.local/bin`: that folder and `~/.cargo/bin` are on the `PATH` of every
+   job.
+3. Check it: `run --on NODE --no-inputs --no-return -- cargo --version`. A tool the probe knows is offered as
+   `tool/NAME` when the job ends. For any other, name the machine with `--on`.
+4. Tell the user what you installed, where, and how to remove it. Save it as a note:
+   `shared-compute note add --global "TEXT"`.
+
+- Only the user's own machines, never a group's. Do not upgrade, replace or remove what is there for your task.
+- A sandboxed job cannot set anything up: its home folder is empty and goes with it. Ask the user.
+- The same works inside a VM: `run --needs vm/windows --no-inputs --no-return -- winget install ...`.
+
+### Root
+
+Some machines let jobs run commands as root. Those offer `root/sudo`, and its description lists the commands
+(`where root/sudo`, `caps NODE`):
+
+```sh
+shared-compute run --needs root/sudo --on NODE --no-inputs --no-return -- sudo -n apt-get install -y cmake
+```
+
+- Take root only for what the home folder cannot hold: system packages, services, drivers.
+- Ask the user first for what you would ask on this machine: removing packages, disks, users, network or firewall
+  settings, a reboot.
+- Without `root/sudo` there is no root. Look for no other way to it: give the user the command and the name of the
+  machine. The user can allow it (`docs/guide.md`, Root); never change that yourself.
 
 ## Files between machines
 

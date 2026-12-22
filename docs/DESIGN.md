@@ -893,6 +893,24 @@ machines the operator does not control (group peers); the owner's own machines k
   bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, bounded by the container's own
   `--timeout` and removed at the next daemon start if still present.
 
+### Setting up a machine, and root
+
+- **Missing tools**: `Candidate.missing` holds the `tool/...` needs that a node lacks, when it would take the job with
+  them once a run names it (`--on`). The CLI prints it below the table, on stderr, with where the job goes now. Never for
+  this node, a group's node, a sandboxed job or a runner's environment. It is a hint for the agent, which installs with
+  a plain job (the skill's Setting up a machine); the daemon installs nothing.
+- **Offered at once**: after each job the node looks for the `jobs.probe_tools` it does not offer on the job `PATH`, and
+  runs the version command of those it finds. Nothing else is probed: declared probes may be slow. The full probe
+  stays at every 5 minutes.
+- **Root**: with `[jobs] root = true` (person-only) the probe runs `sudo -n -k -l` and offers `root/sudo`, described by
+  the commands behind `NOPASSWD:`. Without one it is `Down`, and `where` says what to do. The job itself calls `sudo -n`:
+  there is no field for root in `JobSpec`, so nothing an origin sends asks for more than the system's rules give. The
+  executor refuses a job that needs `root/...` when it is sandboxed or a group's, and `NodeInfo` for a group leaves
+  `root/...` out. `docs/security.md`, Root, has what this does and does not protect.
+- **Killing**: only root may signal what a job runs as root. After the usual kill, while the process group holds only
+  such processes, the executor runs `sudo -n kill` on it: TERM, and KILL 5 s later. When sudo refuses, the job ends at
+  once with a line on its stderr that the command still runs.
+
 ### Stash
 
 `StashFrame { item, seq, msg }` (kind 7). The origin offers the files with hashes (`Offer { name, files, total, drop,
@@ -1704,8 +1722,8 @@ previous config. `config get` shows which keys need `--restart`.
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
 `PATH`. At start it builds one `PATH` for probes and jobs: `env.path` from the config if set, else the user's login
-shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout; Windows has none), plus `~/.local/bin` and `~/.cargo/bin` when
-they exist, plus its own `PATH`. `doctor` prints it.
+shell's (`$SHELL -lc 'printf %s "$PATH"'`, 5 s timeout; Windows has none), plus `~/.local/bin` and `~/.cargo/bin`
+(there or not: a job may make them later), plus its own `PATH`. `doctor` prints it.
 
 ### Platforms
 
@@ -1745,7 +1763,7 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   a folder list. A value that turns a protection off is outside the bounds, unless the docs give it a meaning of its
   own. `docs/config.md`, Settings on the go, lists the same keys; a test holds the two together.
 - Never in the table: `name`, `[[peer]]`, `[[group]]`, `[listen]`, `[discovery]`, `[policy]`, `[sandbox]`, `[env]`,
-  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.workdir`, `jobs.shell`,
+  `[daemon]`, `[mesh]`, `[[capability]]`, `jobs.sandbox`, `jobs.mcp_here`, `jobs.root`, `jobs.workdir`, `jobs.shell`,
   `jobs.probe_tools`, `stash.dir`, `tunnel.allow`, `wake.from_groups`, `wake.native`, `wake.keys` (they let messages
   wake sessions), and every key that names a node, a command or
   an address. A key outside the table is refused in one line that names what changes it: `peer`, `group`, `invite`,
@@ -1793,6 +1811,7 @@ orphan_grace_s = 60
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
+root = false                    # offer root/sudo where sudo -n works (Setting up a machine, and root)
 workspace_max_gb = 50
 probe_tools = ["cargo", "rustc", "python3", "node", "go", "java", "gcc", "clang", "cmake", "docker", "podman"]
 sandbox = "group"               # never, always: which jobs run in a sandbox

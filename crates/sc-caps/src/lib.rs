@@ -81,6 +81,9 @@ impl Prober {
 			set.spawn(container_cap(path.clone(), engine));
 		}
 		set.spawn(ollama_caps(path.clone()));
+		if self.cfg.jobs.root && cfg!(unix) {
+			set.spawn(root_cap(path.clone()));
+		}
 		set.spawn(sandbox_caps(self.cfg.sandbox.clone(), path.clone()));
 		let mut caps = Vec::new();
 		while let Some(r) = set.join_next().await {
@@ -259,12 +262,12 @@ pub(crate) async fn login_shell_path() -> Option<String> {
 	})
 }
 
-/// The login shell's PATH, then `~/.local/bin` and `~/.cargo/bin` when they exist, then our own; no repeats.
+/// The login shell's PATH, then `~/.local/bin` and `~/.cargo/bin`, then our own; no repeats. The two need not exist
+/// yet: a job may install the first tool there while the daemon runs.
 fn merge_path(login: Option<&str>, home: Option<&Path>, own: &str) -> String {
 	let extra: Vec<String> = home
 		.into_iter()
 		.flat_map(|h| [h.join(".local").join("bin"), h.join(".cargo").join("bin")])
-		.filter(|d| d.is_dir())
 		.map(|d| d.to_string_lossy().into_owned())
 		.collect();
 	let mut out: Vec<&str> = Vec::new();
@@ -627,6 +630,50 @@ async fn tool_cap(path_env: String, name: String) -> Vec<Capability> {
 		c.version = text.lines().find(|l| !l.trim().is_empty()).and_then(first_version);
 	}
 	vec![c]
+}
+
+/// The `tool/NAME` of each of `tools` that is on `path_env` and not in `have`: what a job installed since the last
+/// probe. It runs nothing when there are none.
+pub async fn new_tools(tools: &[String], path_env: &str, have: &[Capability]) -> Vec<Capability> {
+	let mut new = Vec::new();
+	for t in tools {
+		let id = format!("tool/{}", slug(t));
+		if !have.iter().any(|c| c.id == id) {
+			new.extend(tool_cap(path_env.into(), t.clone()).await);
+		}
+	}
+	new
+}
+
+/// `root/sudo` with the commands sudo runs as root without a password; `Down`, with what to do, when there are none.
+/// `-k` leaves out a password somebody typed a moment ago.
+async fn root_cap(path_env: String) -> Vec<Capability> {
+	let listed = match which("sudo", &path_env) {
+		Some(sudo) => run(&sudo, &["-n", "-k", "-l"], Some(&path_env), &[]).await,
+		None => None,
+	};
+	let commands = listed
+		.filter(|o| o.ok)
+		.map(|o| passwordless(&o.stdout))
+		.unwrap_or_default();
+	let mut c = cap("root/sudo", "");
+	if commands.is_empty() {
+		c.state = CapState::Down;
+		c.description = "sudo runs nothing here without a password: add a NOPASSWD rule for this user".into();
+	} else {
+		c.description = format!("sudo -n as root: {commands}");
+	}
+	vec![c]
+}
+
+/// The commands behind `NOPASSWD:` in what `sudo -l` prints, cut to 150 characters.
+fn passwordless(list: &str) -> String {
+	let rules: Vec<&str> = list
+		.lines()
+		.filter_map(|l| l.split_once("NOPASSWD:"))
+		.map(|(_, commands)| commands.trim())
+		.collect();
+	rules.join(", ").chars().take(150).collect()
 }
 
 /// `container/<engine>` when `<engine> info` succeeds.

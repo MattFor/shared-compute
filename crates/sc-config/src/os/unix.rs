@@ -198,6 +198,16 @@ pub fn kill_tree(pid: u32) {
 	}
 }
 
+/// Whether group `pid` holds only processes that this user may not signal: what a job started as root.
+pub fn group_is_foreign(pid: u32) -> bool {
+	rustix::process::Pid::from_raw(pid as i32).is_some_and(|p| {
+		matches!(
+			rustix::process::test_kill_process_group(p),
+			Err(rustix::io::Errno::PERM)
+		)
+	})
+}
+
 /// Whether a process with this id exists.
 pub fn pid_alive(pid: u32) -> bool {
 	if cfg!(target_os = "linux") {

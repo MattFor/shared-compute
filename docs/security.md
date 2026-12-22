@@ -277,6 +277,24 @@ software version 64. Each list of node names keeps 1024 plain names of at most 2
 at most 64 bytes, and prekeys 4. A chat's sending session is dropped unless its agent, id and node are plain and within
 the same limits.
 
+## Root
+
+shared-compute never runs as root, keeps no password, asks for none and sends none. What a job can do as root is what
+the sudo rules of the executing machine let the daemon's user do without a password. `[jobs] root = true` (off by
+default) only makes the node offer that as `root/sudo`, with the commands. Only a person sets it, in the file.
+
+- The key is no barrier. With a `NOPASSWD` rule, every unsandboxed job can call `sudo -n`, with the key off too: jobs of
+  each peer with `jobs`, of the nodes it introduced, and of a group with `sandbox = false`. Without such a rule no job
+  gets root.
+- A sandboxed job never gets root: `no_new_privs` stops sudo. A job that names `root/...` is refused when it runs in a
+  sandbox here or comes from a group's node, and a group never sees which machines offer root.
+- A rule that names a few commands is as wide as they are. A package manager, an editor or a shell script the user may
+  write is all of root.
+- A cancel, a time limit and the orphan kill stop the job's commands that run as root in its process group: SIGTERM,
+  then SIGKILL after 5 s, through `sudo -n kill` (at once where the job has a cgroup of its own). Where the rules do not
+  allow `kill`, such a command runs to its end after the job, and the job's output and the log say so. One that left the
+  process group is not found without the cgroup.
+
 ## Sandboxed jobs
 
 Jobs from group peers whose group has `sandbox = true`, peers with `sandbox = true`, nodes either of them introduced,

@@ -321,6 +321,9 @@ pub struct JobsConfig {
 	/// Whether jobs that MCP tools start (`run_job`, `fetch_url`, `pull_path`) may run on this node; `run_agent`
 	/// never does.
 	pub mcp_here: bool,
+	/// Offer `root/sudo` where `sudo -n` runs commands as root without a password (DESIGN.md, Root). The system's own
+	/// sudo rules allow it, not this key.
+	pub root: bool,
 }
 
 /// `[jobs] admit`: how a node decides it can start one more job.
@@ -390,6 +393,7 @@ impl Default for JobsConfig {
 			min_mem_mb: 0,
 			max_load: 0.0,
 			mcp_here: false,
+			root: false,
 		}
 	}
 }

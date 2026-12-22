@@ -396,6 +396,45 @@ then go there with `shared-compute run --no-return -- cargo test`, or `--out 'ta
 The line appears only when this machine has no room for another job (or is short of memory or disk) and `where`
 ranks another machine above it. `[hints] pressure = false` turns it off.
 
+## Setting up a machine
+
+A machine that lacks only a toolchain is named by `where`, and a job can install it there:
+
+```sh
+shared-compute where tool/cargo          # server lacks only tool/cargo. ...
+shared-compute run --on server --no-inputs --no-return -- 'curl -sSf https://sh.rustup.rs | sh -s -- -y'
+shared-compute run --needs tool/cargo -- cargo test
+```
+
+`~/.local/bin` and `~/.cargo/bin` are on the `PATH` of every job, also when they did not exist at the daemon's start
+(unless `env.path` is set). A program of `jobs.probe_tools` is offered as `tool/NAME` as soon as the job that installed
+it ends. The skill tells agents to do this by themselves on your own machines: in the home folder, with a report of
+what they installed. A sandboxed job cannot, and a group's machine is never named.
+
+### Root
+
+A job runs as the daemon's user. It gets root only where you allow it, on that machine:
+
+1. Give the user a sudo rule without a password, with `sudo visudo -f /etc/sudoers.d/shared-compute`:
+
+   ```text
+   alice ALL=(root) NOPASSWD: ALL
+   ```
+
+2. Set `root = true` under `[jobs]` in that machine's `config.toml`, then run `shared-compute daemon --reload`. Agents
+   cannot set it.
+
+The machine now offers `root/sudo`, with the commands that the rule allows:
+
+```sh
+shared-compute where root/sudo
+shared-compute run --needs root/sudo --on server --no-inputs --no-return -- sudo -n apt-get install -y cmake
+```
+
+The rule is sudo's, so it holds for every program of that user, not only for jobs. A rule for the package manager alone
+is no smaller: a package runs its scripts as root. Give a machine that you do not trust that far `sandbox = true` in its
+`[[peer]]` entry: a sandboxed job never gets root ([security.md](security.md#root)).
+
 ## Coding agents on other machines
 
 ```sh

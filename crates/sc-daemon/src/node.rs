@@ -519,14 +519,34 @@ impl Node {
 	}
 
 	/// Probes every 5 minutes and on request (reload, a desktop session appeared). The first run is done at start.
+	/// A tool that a job installed is offered as soon as the job ends.
 	pub async fn probe_loop(self: Arc<Self>) {
+		let mut next = Instant::now() + PROBE_EVERY;
 		loop {
 			tokio::select! {
 				_ = self.reprobe.notified() => {}
-				_ = tokio::time::sleep(PROBE_EVERY) => {}
+				_ = tokio::time::sleep_until(next.into()) => {}
+				_ = self.executor.job_ended() => {
+					self.offer_new_tools().await;
+					continue;
+				}
 			}
 			self.reprobe_now().await;
+			next = Instant::now() + PROBE_EVERY;
 		}
+	}
+
+	async fn offer_new_tools(&self) {
+		let mut caps = self.caps();
+		let tools = self.cfg().jobs.probe_tools.clone();
+		let new = sc_caps::new_tools(&tools, &self.path_env, &caps).await;
+		if new.is_empty() {
+			return;
+		}
+		caps.extend(new);
+		self.executor.set_caps(caps.clone());
+		*lock(&self.caps) = caps;
+		self.republish.notify_one();
 	}
 
 	/// Look for a desktop session every minute while the stored one has no live session bus: the daemon may start

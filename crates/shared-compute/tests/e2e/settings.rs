@@ -3,13 +3,12 @@
 
 use super::*;
 
+/// Own nodes a and b, where a may run jobs on b. `tweak` changes b's config. Not started: see [`start`].
 #[cfg(unix)]
-#[test]
-fn a_job_on_another_own_machine_changes_a_setting_there() {
-	let root = scratch();
+fn pair(root: &Path, tweak: impl Fn(&mut Config)) -> (Node, Node) {
 	let node = |name| Node {
 		name,
-		home: root.path().join(name),
+		home: root.join(name),
 	};
 	let (a, b) = (node("a"), node("b"));
 	let mut keys = Vec::new();
@@ -23,6 +22,9 @@ fn a_job_on_another_own_machine_changes_a_setting_there() {
 		c.jobs.probe_tools.clear();
 		c.presence.source = "none".into();
 		c.hints.pressure = false;
+		if n.name == "b" {
+			tweak(&mut c);
+		}
 		c.save(&p).unwrap();
 		keys.push(
 			n.ok(&["join-line"])
@@ -44,7 +46,12 @@ fn a_job_on_another_own_machine_changes_a_setting_there() {
 		&link_command(&b),
 	]);
 	b.ok(&["peer", "add", "a", &keys[0], "--allow", "message,jobs"]);
-	let _stop = Stopping(vec![&a, &b]);
+	(a, b)
+}
+
+/// Start a [`pair`], until a sees that b takes its jobs.
+#[cfg(unix)]
+fn start(a: &Node, b: &Node) {
 	b.start();
 	a.start();
 	until("a to see b take its jobs", || {
@@ -56,6 +63,50 @@ fn a_job_on_another_own_machine_changes_a_setting_there() {
 					.is_some_and(|f| f.iter().any(|y| y == "a"))
 		})
 	});
+}
+
+/// A machine without a tool is named by `where`; a job installs it in the home folder, in a folder that did not exist
+/// when the daemon started, and the machine offers it as soon as that job ends.
+#[cfg(unix)]
+#[test]
+fn a_job_installs_a_tool_and_the_machine_offers_it_at_once() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |c| {
+		c.env.path = String::new();
+		c.jobs.probe_tools = vec!["sc-tool".into()];
+	});
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	let find = || a.sc(&["where", "tool/sc-tool"]);
+	let o = find();
+	assert_eq!(o.code, Some(1), "{}", o.stdout);
+	assert!(o.stderr.contains("b lacks only tool/sc-tool."), "{}", o.stderr);
+	let install =
+		"mkdir -p ~/.local/bin && cd ~/.local/bin && printf '#!/bin/sh\\necho 1.0\\n' > sc-tool && chmod +x sc-tool";
+	let o = a.sc(&["run", "--on", "b", "--no-inputs", "--no-return", "--", install]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	// A full probe is 5 minutes away.
+	until("b to offer the tool", || find().code == Some(0));
+	let o = a.sc(&[
+		"run",
+		"--needs",
+		"tool/sc-tool",
+		"--no-inputs",
+		"--no-return",
+		"--",
+		"sc-tool",
+	]);
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), "1.0\n"), "{}", o.stderr);
+	assert!(find().stderr.contains("goes to b now"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_on_another_own_machine_changes_a_setting_there() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |_| ());
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
 	// The job's HOME is b's; this test's nodes keep their folders there too.
 	let script = format!(
 		"SHARED_COMPUTE_HOME=\"$HOME\" exec {} config set limits.chat_per_hour 123",

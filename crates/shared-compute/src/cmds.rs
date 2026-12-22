@@ -253,6 +253,19 @@ pub async fn placement(paths: &Paths, req: ApiRequest, json: bool) -> Result<i32
 			rows.push(vec![c.node.clone(), "out".into(), String::new(), c.notes.join("; ")]);
 		}
 		out::table(&rows);
+		// On stderr: the table on stdout stays as scripts know it.
+		match cands.iter().find(|c| c.eligible) {
+			Some(c) => eprintln!("A job with these needs goes to {} now.", c.node),
+			None => eprintln!("No machine takes a job with these needs now."),
+		}
+		for c in cands.iter().filter(|c| !c.missing.is_empty()) {
+			eprintln!(
+				"{0} lacks only {1}. An agent can install it there: shared-compute run --on {0} --no-inputs --no-return \
+				 -- COMMAND (see `shared-compute skill`, Setting up a machine).",
+				c.node,
+				c.missing.join(", ")
+			);
+		}
 	}
 	Ok(if cands.iter().any(|c| c.eligible) { 0 } else { 1 })
 }

@@ -91,11 +91,62 @@ fn os_display_path() {
 	assert!(!x11_socket_exists(Some("remote-host:1"), d.path()));
 	assert!(!x11_socket_exists(None, d.path()));
 
-	std::fs::create_dir_all(d.path().join(".local/bin")).unwrap();
-	let local = d.path().join(".local/bin").to_string_lossy().into_owned();
+	// Neither folder exists yet: a tool installed later is found all the same.
+	let [local, cargo] = [".local/bin", ".cargo/bin"].map(|p| d.path().join(p).to_string_lossy().into_owned());
 	let merged = merge_path(Some("/usr/bin:/bin"), Some(d.path()), &format!("/bin:{local}:/opt/x"));
-	assert_eq!(merged, format!("/usr/bin:/bin:{local}:/opt/x"));
+	assert_eq!(merged, format!("/usr/bin:/bin:{local}:{cargo}:/opt/x"));
 	assert_eq!(merge_path(None, None, "/a::/a"), "/a");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_is_offered_only_when_asked_for_and_says_what_sudo_allows() {
+	let (home, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let sudo = |body: &str| {
+		let p = bin.path().join("sudo");
+		std::fs::write(&p, format!("#!/bin/sh\n[ \"$*\" = '-n -k -l' ] || exit 9\n{body}\n")).unwrap();
+		sc_config::set_mode(&p, 0o755).unwrap();
+	};
+	let root = async |on: bool| {
+		let mut cfg = Config::default();
+		cfg.jobs.root = on;
+		cfg.jobs.probe_tools.clear();
+		let mut p = Prober::new(&cfg, &Paths::from_home(home.path()), &bin.path().to_string_lossy());
+		p.refresh().await.into_iter().find(|c| c.id == "root/sudo")
+	};
+	sudo("printf 'User dev may run:\\n    (ALL : ALL) ALL\\n    (root) NOPASSWD: /usr/bin/apt-get, /usr/bin/true\\n'");
+	assert_eq!(root(false).await, None, "off by default");
+	let c = root(true).await.unwrap();
+	assert_eq!(
+		(c.state, c.description.as_str()),
+		(CapState::Ready, "sudo -n as root: /usr/bin/apt-get, /usr/bin/true")
+	);
+	// A password is asked for, or every rule wants one.
+	for body in [
+		"echo 'a password is required' >&2; exit 1",
+		"echo '    (ALL : ALL) ALL'",
+	] {
+		sudo(body);
+		let c = root(true).await.unwrap();
+		assert_eq!(c.state, CapState::Down);
+		assert!(c.description.contains("NOPASSWD"), "{}", c.description);
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_tools_that_are_new_on_the_path_are_probed() {
+	let bin = tempfile::tempdir().unwrap();
+	let path = bin.path().to_string_lossy().into_owned();
+	let tools = ["old", "new", "absent"].map(String::from);
+	for t in ["old", "new"] {
+		let p = bin.path().join(t);
+		std::fs::write(&p, "#!/bin/sh\necho 1.2.3\n").unwrap();
+		sc_config::set_mode(&p, 0o755).unwrap();
+	}
+	let new = new_tools(&tools, &path, &[cap("tool/old", "")]).await;
+	assert_eq!(new.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["tool/new"]);
+	assert_eq!(new[0].version.as_deref(), Some("1.2.3"));
 }
 
 #[test]

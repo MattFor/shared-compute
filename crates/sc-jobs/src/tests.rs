@@ -1934,6 +1934,22 @@ async fn check_refuses_what_it_cannot_run() {
 		..s.clone()
 	};
 	assert!(e.check("alpha", &nothing, &[]).is_err());
+	let caps = ["root/sudo", "sandbox/bwrap"].map(|id| sc_proto::Capability {
+		id: id.into(),
+		..Default::default()
+	});
+	let root = JobSpec {
+		needs: vec!["root/sudo".into()],
+		..s.clone()
+	};
+	assert_eq!(e.check("alpha", &root, &caps), Ok(()));
+	let from_group = e.check_group("alpha", &root, &caps, Some(&team(|_| ())));
+	assert_eq!(from_group, Err(crate::NO_ROOT.into()));
+	// Windows runs no sandboxed jobs at all.
+	if cfg!(unix) {
+		let boxed = JobSpec { sandbox: true, ..root };
+		assert_eq!(e.check("alpha", &boxed, &caps), Err(crate::NO_ROOT.into()));
+	}
 	assert_eq!(e.slots().max, 2);
 }
 

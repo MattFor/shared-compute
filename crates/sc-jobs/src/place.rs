@@ -58,7 +58,13 @@ pub fn place_with(
 				cached,
 				in_use: in_use(&n.info.name),
 			};
-			score(n, self_name, req, needs.as_deref(), transfer_mb, &seen)
+			let mut c = score(n, self_name, req, needs.as_deref(), transfer_mb, &seen);
+			if !c.eligible
+				&& let Ok(needs) = &needs
+			{
+				c.missing = installable(n, self_name, req, needs);
+			}
+			c
 		})
 		.collect();
 	out.sort_by(|a, b| {
@@ -68,6 +74,38 @@ pub fn place_with(
 			.then(a.node.cmp(&b.node))
 	});
 	out
+}
+
+/// The `tool/...` needs that another own node `n` lacks, when it would take `req` with them once a run names it. None for a
+/// job in a sandbox or a runner's environment: neither sees what is installed on the node.
+fn installable(n: &NodeStatus, me: &str, req: &RunRequest, needs: &[Requirement]) -> Vec<String> {
+	let name = &n.info.name;
+	if name == me || req.sandbox || n.group.is_some() || req.on.as_ref().is_some_and(|on| on != name) {
+		return Vec::new();
+	}
+	let (lacks, rest): (Vec<_>, Vec<_>) = needs
+		.iter()
+		.cloned()
+		.partition(|r| r.segments[0] == "tool" && !n.info.caps.iter().any(|c| r.matches(c)));
+	let named = RunRequest {
+		on: Some(name.clone()),
+		..req.clone()
+	};
+	let seen = Seen {
+		cached: &|_| false,
+		in_use: false,
+	};
+	let c = score(n, me, &named, Ok(&rest), 0.0, &seen);
+	if c.eligible && c.runner.is_none() {
+		lacks.iter().map(ToString::to_string).collect()
+	} else {
+		Vec::new()
+	}
+}
+
+/// Whether `needs` ask for root. Only a job of an own node that runs outside a sandbox gets it.
+pub(crate) fn asks_root(needs: &[Requirement]) -> bool {
+	needs.iter().any(|r| r.segments[0] == "root")
 }
 
 /// What this node knows of a candidate beyond its own word: whether it holds the workspace, and whether a person is
@@ -114,7 +152,9 @@ fn score(
 			for r in needs {
 				let matching: Vec<&Capability> = i.caps.iter().filter(|cap| r.matches(cap)).collect();
 				if matching.is_empty() {
-					exclude(&mut c, format!("lacks {r}"));
+					let down = i.caps.iter().find(|cap| r.matches_id(cap));
+					let why = down.map(|cap| format!(" (down: {})", cap.description));
+					exclude(&mut c, format!("lacks {r}{}", why.unwrap_or_default()));
 				} else if matching.iter().all(|cap| cap.state == CapState::Startable) {
 					score -= 20.0;
 					c.notes.push(format!("{r} must be started first -20"));
@@ -122,6 +162,9 @@ fn score(
 			}
 			let runner = best_runner(&i.caps, needs);
 			c.runner = runner.map(|cap| cap.id.clone());
+			if req.sandbox && asks_root(needs) {
+				exclude(&mut c, crate::NO_ROOT.into());
+			}
 			// A sandboxed job needs a sandbox there, or a runner that is one.
 			if req.sandbox {
 				match runner {
@@ -537,6 +580,88 @@ mod tests {
 			get(&place(&all, "me", &r, 0.0, &|_| false), "full").eligible,
 			"queueing keeps a full node"
 		);
+	}
+
+	/// A node that lacks only tools is named with them, also one that takes jobs only with `--on`. One that would not
+	/// take the job anyway, another person's, and a job that would not see the tool are not.
+	#[test]
+	fn a_node_that_lacks_only_a_tool_says_which() {
+		let cap = |id: &str| Capability {
+			id: id.into(),
+			..Default::default()
+		};
+		let mut bare = node("bare", 8, vec![cap("os/linux")]);
+		bare.info.auto_place = false;
+		let mut off = bare.clone();
+		(off.info.name, off.online) = ("off".into(), false);
+		let mut team = bare.clone();
+		(team.info.name, team.group) = ("team".into(), Some("team".into()));
+		let nodes = [
+			node("me", 8, vec![cap("os/linux")]),
+			bare,
+			off,
+			team,
+			node("full", 8, vec![cap("os/linux"), cap("tool/cargo")]),
+		];
+		let missing = |needs: &[&str], sandbox| {
+			let r = RunRequest {
+				needs: needs.iter().map(|s| s.to_string()).collect(),
+				sandbox,
+				..Default::default()
+			};
+			let mut v: Vec<_> = place(&nodes, "me", &r, 0.0, &|_| false)
+				.into_iter()
+				.filter(|c| !c.missing.is_empty())
+				.map(|c| (c.node, c.missing.join(" ")))
+				.collect();
+			v.sort();
+			v
+		};
+		let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+		assert_eq!(missing(&["os/linux", "tool/cargo"], false), [s("bare", "tool/cargo")]);
+		assert_eq!(
+			missing(&["tool/cargo:version>=2", "tool/zig"], false),
+			[
+				s("bare", "tool/cargo:version>=2 tool/zig"),
+				s("full", "tool/cargo:version>=2 tool/zig")
+			]
+		);
+		assert!(missing(&["os/windows", "tool/cargo"], false).is_empty());
+		assert!(missing(&["tool/cargo"], true).is_empty(), "a sandbox does not see it");
+	}
+
+	/// Root is one more capability; a node that could offer it says what is missing, and a sandboxed job gets none.
+	#[test]
+	fn root_goes_to_a_node_that_offers_it_and_never_to_a_sandboxed_job() {
+		let cap = |id: &str, state| Capability {
+			id: id.into(),
+			state,
+			description: "add a rule".into(),
+			..Default::default()
+		};
+		let nodes = [
+			node(
+				"yes",
+				8,
+				vec![cap("root/sudo", CapState::Ready), cap("sandbox/bwrap", CapState::Ready)],
+			),
+			node("no", 8, vec![cap("root/sudo", CapState::Down)]),
+		];
+		let mut r = RunRequest {
+			needs: vec!["root/sudo".into()],
+			..Default::default()
+		};
+		let c = place(&nodes, "me", &r, 0.0, &|_| false);
+		assert!(get(&c, "yes").eligible && !get(&c, "no").eligible);
+		assert!(
+			get(&c, "no")
+				.notes
+				.iter()
+				.any(|n| n == "lacks root/sudo (down: add a rule)")
+		);
+		r.sandbox = true;
+		let c = place(&nodes, "me", &r, 0.0, &|_| false);
+		assert!(get(&c, "yes").notes.iter().any(|n| n == crate::NO_ROOT), "{c:?}");
 	}
 
 	#[test]

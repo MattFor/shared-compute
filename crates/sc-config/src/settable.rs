@@ -388,6 +388,7 @@ mod tests {
 			("policy.introduced_allow", "only the person"),
 			("jobs.sandbox", "only the person"),
 			("jobs.mcp_here", "only the person"),
+			("jobs.root", "only the person"),
 			("jobs.workdir", "only the person"),
 			("tunnel.allow", "only the person"),
 			("stash.dir", "only the person"),

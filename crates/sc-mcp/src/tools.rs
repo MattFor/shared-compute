@@ -120,7 +120,8 @@ pub(crate) fn list() -> Value {
 		tool("find_environment", "Find a machine for a job", read, false,
 			"Rank machines for a job's needs, with scores and why the others are out. Needs are capability ids \
 			matched by whole segments from the left (os/linux, gpu/nvidia, tool/cargo, vm/windows) and may test \
-			attributes (tool/python3:version>=3.12). Use before run_job.",
+			attributes (tool/python3:version>=3.12). Use before run_job. A machine with `missing` lacks only those tools: \
+			you may install them there with run_job, in its home folder. root/sudo marks machines where `sudo -n` works.",
 			json!({
 				"needs": strings("Requirements; empty lists every machine that takes jobs."),
 				"group": string("Only the machines of this group (see list_groups); the others show as out."),

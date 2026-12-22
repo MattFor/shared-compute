@@ -816,6 +816,10 @@ pub struct Candidate {
 	pub notes: Vec<String>,
 	/// False when excluded (shown with `notes` saying why).
 	pub eligible: bool,
+	/// The `tool/...` needs it lacks, when it would take the job with them once a run names it: an agent can install
+	/// them there. Only another own node (outside groups).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub missing: Vec<String>,
 }
 
 /// What `shared-compute run` asks for.

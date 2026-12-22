@@ -517,10 +517,41 @@ impl Launch<'_> {
 	}
 }
 
+/// How long a killed job's root processes have to end, after each signal.
+#[cfg(unix)]
+const ROOT_END: Duration = Duration::from_secs(5);
+
 fn kill_group(pid: Option<u32>) {
 	if let Some(p) = pid {
 		os::kill_tree(p);
 	}
+}
+
+/// Stop what a killed job still runs as root in its process group (`sudo -n`), which only root may signal: asked to
+/// end first, since it may be a package manager, and killed [`ROOT_END`] later. False when it still runs: sudo does not
+/// allow `kill`.
+#[cfg(unix)]
+async fn end_root(pid: u32) -> bool {
+	for signal in ["TERM", "KILL"] {
+		if !os::group_is_foreign(pid) {
+			return true;
+		}
+		let mut kill = Command::new("sudo");
+		kill.args(["-n", "kill", "-s", signal, "--", &format!("-{pid}")]);
+		kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+		let refused = tokio::time::timeout(ROOT_END, async {
+			let sent = kill.status().await.is_ok_and(|s| s.success());
+			while sent && os::group_is_foreign(pid) {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			!sent
+		})
+		.await;
+		if refused == Ok(true) {
+			break;
+		}
+	}
+	!os::group_is_foreign(pid)
 }
 
 fn reader<R: AsyncRead + Unpin + Send + 'static>(
@@ -597,6 +628,17 @@ pub(crate) async fn run_cmd(
 					let n = tokio::task::spawn_blocking(move || os::kill_marked(p, &mark)).await.unwrap_or(0);
 					if n > 0 {
 						tracing::info!("killed {n} processes that had left the job's process group");
+					}
+				}
+				#[cfg(unix)]
+				if let Some(p) = pid {
+					// The job's own processes go first: while one is left, the group does not count as root's.
+					let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+					if !end_root(p).await {
+						tracing::warn!("a killed job still runs a command as root (process group {p})");
+						let data = b"shared-compute: a command of this job still runs as root: sudo allows no kill here\n";
+						let note = sink.send(JobMsg::Output { stream: Stream::Stderr, data: data.to_vec() });
+						let _ = tokio::time::timeout(Duration::from_secs(1), note).await;
 					}
 				}
 				break child.wait().await;

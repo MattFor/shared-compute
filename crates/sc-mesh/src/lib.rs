@@ -667,6 +667,10 @@ impl State {
 		v.handoff_from.retain(mine);
 		// No job of a group's node is held for it, so its origin must not count on that.
 		v.job_resume &= scope.is_none();
+		if scope.is_some() {
+			// Root is for the person's own nodes, and no other's business.
+			v.caps.retain(|c| !c.id.starts_with("root/"));
+		}
 		if scope.is_some_and(|g| self.cfg.group(g).is_none_or(|g| !g.share_sessions)) {
 			v.sessions.clear();
 		}

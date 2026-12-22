@@ -2,7 +2,7 @@
 
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
-use crate::place::{declared, own_device, runner_for};
+use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::Log;
 use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
 use crate::sandbox::{self, Mode, Sandbox};
@@ -67,6 +67,8 @@ struct Shared {
 	/// Woken when room may have appeared (load mode): a job ended or a reading arrived.
 	room_free: Notify,
 	clock: Mutex<Clock>,
+	/// Woken when any job ended: it may have installed a tool.
+	ended: Notify,
 	/// Kept results being written: [`kept_room`] counts them until their `meta.json` exists.
 	keeping: Mutex<Vec<Keeping>>,
 	/// Delegated Linux cgroup v2 setup probed once at daemon start (`None` when unavailable).
@@ -238,6 +240,7 @@ impl Executor {
 				load: AtomicBool::new(load),
 				room_free: Notify::new(),
 				clock: Mutex::new(Arc::new(Instant::now)),
+				ended: Notify::new(),
 				keeping: Mutex::default(),
 				cgroup_kill: Mutex::new(None),
 			}),
@@ -280,6 +283,11 @@ impl Executor {
 	/// daemon's own [`Executor::check`] checks needs).
 	pub fn set_caps(&self, caps: Vec<Capability>) {
 		*lock(&self.s.caps) = Some(caps);
+	}
+
+	/// Wait until a job ended here since the last call.
+	pub async fn job_ended(&self) {
+		self.s.ended.notified().await;
 	}
 
 	/// Current slots, for `NodeInfo` and heartbeats. In load mode `room` leaves out the room kept for a person at
@@ -582,6 +590,9 @@ impl Shared {
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
 		let sandboxed = !matches!(mode, Mode::Plain);
+		if asks_root(&needs) && (sandboxed || group.is_some()) {
+			return Err(crate::NO_ROOT.into());
+		}
 		let own = !sandboxed && self.device(caps, &needs).is_some();
 		let locks = self.exclusive_locks(caps, &needs, load);
 		let need_mem = if own {
@@ -1154,6 +1165,7 @@ async fn job_task(
 		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
 	}
 	lock(&s.st).jobs.remove(&job);
+	s.ended.notify_one();
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
 		l.close();

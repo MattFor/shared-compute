@@ -4,6 +4,12 @@
 
 ### Added
 
+- Agents set up machines by themselves: `where` names a machine that lacks only a tool, a job installs it there, and the
+  machine offers it as soon as the job ends. `find_environment` (MCP) lists it as `missing`, and the skill says how.
+- Root for jobs, where you allow it: with `[jobs] root = true` and a sudo rule without a password a machine offers
+  `root/sudo`, and jobs there call `sudo -n`. Off by default; agents cannot turn it on. A cancel and the time limit stop
+  such commands too.
+- `where` and `run --dry-run` end with the machine the job goes to now.
 - `rea` (REA) is a default job tool, so `where tool/rea` finds the machines that have it.
 - Release files have a build attestation. `gh attestation verify FILE -R MattFor/shared-compute` checks one.
 

@@ -112,9 +112,9 @@ them (`release.yml`, trusted publishing). [docs/DESIGN.md](docs/DESIGN.md) has t
 
 [HOOKS.md]: crates/sc-agents/HOOKS.md
 
-The skill text lives once, in `skills/shared-compute/SKILL.md`: the binary embeds it (`shared-compute skill`) and
-the Claude Code plugin ships it. The plugin's hooks (`hooks/hooks.json`) must stay equal to what
-`integrate claude` prints; a test checks this.
+The skill text lives in `skills/shared-compute/SKILL.md`, which the Claude Code plugin ships, and in an equal copy in
+`crates/shared-compute/`, which the binary embeds (`shared-compute skill`): change both, a test compares them. The
+plugin's hooks (`hooks/hooks.json`) must stay equal to what `integrate claude` prints; a test checks this.
 
 ### Rules that are easy to break
 
