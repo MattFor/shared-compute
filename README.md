@@ -6,7 +6,7 @@
 
 Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best suited environment.
 
-![A terminal session against three scratch nodes on one machine: agent sessions on desktop, laptop and server, a cargo test placed on laptop, and a message that server's session reads](docs/images/cli-session.png)
+![shared-compute on three scratch nodes: the agent sessions on desktop, laptop and server with where a cargo job fits, the tests run on laptop, a message that server's session reads, and a file stashed on server and brought back](docs/images/cli-session.png)
 
 ## Features
 
