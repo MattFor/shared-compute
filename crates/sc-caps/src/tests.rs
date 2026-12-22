@@ -123,6 +123,7 @@ async fn root_is_offered_only_when_asked_for_and_says_what_sudo_allows() {
 	);
 	// A password is asked for, or every rule wants one.
 	for body in [
+		"printf '    (bob) NOPASSWD: ALL\\n'",
 		"echo 'a password is required' >&2; exit 1",
 		"echo '    (ALL : ALL) ALL'",
 	] {

@@ -666,11 +666,12 @@ async fn root_cap(path_env: String) -> Vec<Capability> {
 	vec![c]
 }
 
-/// The commands behind `NOPASSWD:` in what `sudo -l` prints, cut to 150 characters.
+/// The commands behind `(root) NOPASSWD:` or `(ALL...) NOPASSWD:` in what `sudo -l` prints, cut to 150 characters.
 fn passwordless(list: &str) -> String {
 	let rules: Vec<&str> = list
 		.lines()
 		.filter_map(|l| l.split_once("NOPASSWD:"))
+		.filter(|(user, _)| ["(root", "(ALL"].iter().any(|u| user.trim_start().starts_with(u)))
 		.map(|(_, commands)| commands.trim())
 		.collect();
 	rules.join(", ").chars().take(150).collect()
