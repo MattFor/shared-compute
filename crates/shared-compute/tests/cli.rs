@@ -761,6 +761,93 @@ fn a_prompt_hook_tells_a_persons_prompt_from_a_wake() {
 	}
 }
 
+/// A tmux server on a private socket, stopped when the test ends.
+#[cfg(unix)]
+struct Tmux(PathBuf);
+
+#[cfg(unix)]
+impl Tmux {
+	fn run(&self, args: &[&str]) -> String {
+		let mut c = Command::new("tmux");
+		let o = c
+			.arg("-S")
+			.arg(&self.0)
+			.args(["-f", "/dev/null"])
+			.args(args)
+			.env_remove("TMUX");
+		text(&o.output().unwrap().stdout).trim().to_string()
+	}
+}
+
+#[cfg(unix)]
+impl Drop for Tmux {
+	fn drop(&mut self) {
+		self.run(&["kill-server"]);
+	}
+}
+
+/// A prompt says a person is there only with a key pressed in a terminal that shows the session, and then where
+/// that terminal is. A schedule, a script that types into the pane and a task's report press none. Skipped without
+/// tmux.
+#[cfg(unix)]
+#[test]
+fn a_prompt_counts_only_where_a_person_typed() {
+	if Command::new("tmux").arg("-V").output().is_err() {
+		eprintln!("skipped: tmux is not installed");
+		return;
+	}
+	let f = fake("", |_| vec![ApiResponse::Ok]);
+	let (session, terminal) = (Tmux(f.path().join("s.sock")), Tmux(f.path().join("t.sock")));
+	let pane = session.run(&["new-session", "-d", "-P", "-F", "#{pane_id}", "cat"]);
+	let tmux = format!("{},1,0", session.0.display());
+	let touches = |prompt: &str| {
+		let input =
+			json!({"session_id": "sess-t", "cwd": "/w", "hook_event_name": "UserPromptSubmit", "prompt": prompt});
+		let env = [("TMUX", tmux.as_str()), ("TMUX_PANE", pane.as_str())];
+		let args = ["hook", "claude", "UserPromptSubmit"];
+		assert!(sc(f.path(), &args, &input.to_string(), &env).status.success());
+		let seen = f.seen().into_iter();
+		seen.filter_map(|r| match r {
+			ApiRequest::Touch { client_ip, age_ms } => Some((client_ip, age_ms)),
+			_ => None,
+		})
+		.collect::<Vec<_>>()
+	};
+	assert_eq!(touches("hourly report"), [], "nothing shows the session");
+
+	// A second tmux is the terminal, opened over ssh.
+	let attach = format!(
+		"env -u TMUX SSH_CONNECTION='192.0.2.7 50000 192.0.2.1 22' tmux -S '{}' attach",
+		session.0.display()
+	);
+	terminal.run(&["new-session", "-d", &attach]);
+	let keyed = || {
+		let c = session.run(&["list-clients", "-F", "#{client_activity} #{client_created}"]);
+		c.split_once(' ').map(|(key, attached)| key > attached)
+	};
+	let until = |want: Option<bool>| {
+		let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		while keyed() != want {
+			assert!(std::time::Instant::now() < end, "the client never got to {want:?}");
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+	};
+	until(Some(false));
+	// tmux keeps both times in whole seconds.
+	std::thread::sleep(std::time::Duration::from_millis(1100));
+	session.run(&["send-keys", "-t", &pane, "x"]);
+	assert_eq!(touches("hourly report"), [], "a program typed it");
+
+	terminal.run(&["send-keys", "x"]);
+	until(Some(true));
+	assert_eq!(touches("<task-notification>\ndone"), [], "a task's report");
+	let seen = touches("fix the build");
+	assert!(
+		matches!(&seen[..], [(Some(ip), age)] if ip == "192.0.2.7" && *age < 60_000),
+		"{seen:?}"
+	);
+}
+
 /// `fetch` without `--on` leaves this machine out while another can take the download, and says so when none can.
 #[test]
 fn fetch_runs_here_only_when_no_other_machine_can() {
@@ -876,8 +963,7 @@ fn hook_delivers_messages_and_never_fails() {
 		_ => vec![ApiResponse::Ok],
 	});
 	let input = r#"{"session_id":"sess-1","cwd":"/work/proj","hook_event_name":"UserPromptSubmit"}"#;
-	let env = [("SSH_CONNECTION", "192.0.2.7 50000 192.0.2.1 22")];
-	let o = sc(f.path(), &["hook", "claude", "UserPromptSubmit"], input, &env);
+	let o = sc(f.path(), &["hook", "claude", "UserPromptSubmit"], input, &[]);
 	assert!(o.status.success());
 	let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("{}", text(&o.stdout)));
 	assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
@@ -892,17 +978,13 @@ fn hook_delivers_messages_and_never_fails() {
 			if session.id == "sess-1" && session.hooks),
 		"{seen:?}"
 	);
-	assert!(
-		matches!(&seen[1], ApiRequest::Touch { client_ip: Some(ip) } if ip == "192.0.2.7"),
-		"{seen:?}"
-	);
 	let want = SessionAddr {
 		node: "alpha".into(),
 		agent: "claude".into(),
 		id: "sess-1".into(),
 	};
 	assert!(
-		matches!(&seen[2], ApiRequest::Inbox { session: Some(s), ack: true, .. } if *s == want),
+		matches!(&seen[1], ApiRequest::Inbox { session: Some(s), ack: true, .. } if *s == want),
 		"{seen:?}"
 	);
 

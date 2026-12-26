@@ -142,17 +142,22 @@ impl Prober {
 	/// Who is at this machine now, for choosing where notices go. Cheap; called every heartbeat.
 	pub fn presence(&self) -> Presence {
 		let p = &self.cfg.presence;
-		let (idle_ms, focus) = match p.source.as_str() {
-			"x11" => self.x11_presence(),
-			"ioreg" => (sys::idle_ms(&self.path_env), None),
-			"command" => (
-				presence::idle_from_command(&p.idle_command, &self.path_env, &self.desktop),
-				None,
-			),
-			_ => (None, None),
+		let other = |idle_ms| (idle_ms, false, None);
+		let (idle_ms, real_input, focus) = match p.source.as_str() {
+			"x11" => self
+				.x11_presence()
+				.map_or(other(None), |s| (s.idle_ms, s.real_input, s.focus)),
+			"ioreg" => other(sys::idle_ms(&self.path_env)),
+			"command" => other(presence::idle_from_command(
+				&p.idle_command,
+				&self.path_env,
+				&self.desktop,
+			)),
+			_ => other(None),
 		};
 		Presence {
 			idle_ms,
+			real_input,
 			remote_viewer: presence::is_remote_viewer(focus.as_deref(), &p.remote_clients),
 			focus,
 			can_notify: !self.cfg.notify.command.is_empty(),
@@ -178,10 +183,8 @@ impl Prober {
 			.filter(|v| !v.is_empty())
 	}
 
-	fn x11_presence(&self) -> (Option<u64>, Option<String>) {
-		let Some(display) = self.desktop_var("DISPLAY") else {
-			return (None, None);
-		};
+	fn x11_presence(&self) -> Option<x11::Seen> {
+		let display = self.desktop_var("DISPLAY")?;
 		let xauth = self.desktop_var("XAUTHORITY").map(PathBuf::from).or_else(|| {
 			let home = sc_config::home_dir().ok()?;
 			Some(home.join(".Xauthority"))
@@ -192,13 +195,12 @@ impl Prober {
 			if x.is_none() {
 				*x = x11::X11::open(&display, xauth.as_deref());
 			}
-			match x.as_ref().map(x11::X11::query) {
-				Some(Some((idle, focus))) => return (Some(idle), focus),
-				Some(None) => *x = None,
-				None => break,
+			match x.as_mut()?.query() {
+				Some(seen) => return Some(seen),
+				None => *x = None,
 			}
 		}
-		(None, None)
+		None
 	}
 
 	/// OS (with its version where the OS says), architecture, CPU and display: read on every call.

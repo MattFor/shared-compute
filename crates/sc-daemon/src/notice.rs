@@ -11,7 +11,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tracing::{debug, warn};
 
-/// Signs this close together count as a tie, settled by remote viewer, priority and name.
+/// Signs this close together count as a tie: a remote viewer settles it. Else no node is the active one, and only
+/// a notice with no fallback goes by priority and name.
 const TIE_MS: u64 = 10_000;
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 
@@ -87,11 +88,25 @@ fn granted_only(rep: Vec<(String, Presence, bool)>, may: impl Fn(&str) -> bool) 
 		.collect()
 }
 
-/// The node a notice would go to now.
+/// The node a person is at now, as far as the signs agree.
 pub(crate) fn active(node: &Node, report: &[(String, Presence, bool)]) -> Option<String> {
-	ranked(report, node.cfg().presence.active_s.saturating_mul(1000))
-		.into_iter()
-		.next()
+	person_at(report, node.cfg().presence.active_s.saturating_mul(1000))
+}
+
+/// The first of [`ranked`], unless another node's sign is as good: a person is at one machine at a time.
+fn person_at(nodes: &[(String, Presence, bool)], active_ms: u64) -> Option<String> {
+	let best = ranked(nodes, active_ms);
+	let sign = |name: &String| {
+		let (_, p, _) = nodes.iter().find(|(n, ..)| n == name)?;
+		Some((p.freshest_ms()?, p.remote_viewer))
+	};
+	let first = sign(best.first()?)?;
+	let tie = best
+		.iter()
+		.skip(1)
+		.filter_map(sign)
+		.any(|(age, viewer)| age.abs_diff(first.0) <= TIE_MS && viewer == first.1);
+	(!tie).then(|| best[0].clone())
 }
 
 /// Route a notice (`active`, `all`, `fallback` or a node name); returns where it went.
@@ -113,6 +128,12 @@ pub(crate) async fn notify(node: &Node, mut notice: Notice, route: Option<String
 			Ok(shown)
 		}
 		"active" => {
+			if active(node, &rep).is_none() {
+				let shown = fallback(node, &rep, notice.clone()).await?;
+				if !shown.is_empty() {
+					return Ok(shown);
+				}
+			}
 			for n in ranked(&rep, node.cfg().presence.active_s.saturating_mul(1000)) {
 				if send(node, &n, &notice, false).await {
 					return Ok(vec![n]);
@@ -296,9 +317,10 @@ fn same_addr(a: &str, b: &str) -> bool {
 	}
 }
 
-/// A person typed a prompt here, or (when `client_ip` is one of a peer's `addrs`) at that peer over ssh.
-pub(crate) async fn touch(node: &Node, client_ip: Option<String>) {
-	let now = now_ms();
+/// A person typed `age_ms` ago here, or (when `client_ip` is one of a peer's `addrs`) at that peer over ssh. An
+/// address of no peer is a machine outside this mesh: no node is touched.
+pub(crate) async fn touch(node: &Node, client_ip: Option<String>, age_ms: u64) {
+	let ts_ms = now_ms().saturating_sub(age_ms);
 	let ip = client_ip.as_deref().map(str::trim).filter(|s| !s.is_empty());
 	let peer = ip.and_then(|ip| {
 		node.cfg()
@@ -307,10 +329,13 @@ pub(crate) async fn touch(node: &Node, client_ip: Option<String>) {
 			.find(|p| p.addrs.iter().any(|a| same_addr(a, ip)))
 			.map(|p| p.name.clone())
 	});
-	let at = peer.clone().unwrap_or_else(|| node.me.clone());
-	lock(&node.touches).insert(at, now);
+	let here = |ip: &str| ip.parse::<IpAddr>().is_ok_and(|i| i.to_canonical().is_loopback());
+	if peer.is_none() && ip.is_some_and(|ip| !here(ip)) {
+		return;
+	}
+	node.touched(peer.clone().unwrap_or_else(|| node.me.clone()), ts_ms);
 	if let Some(p) = peer
-		&& let Ok(b) = to_cbor(&PresenceTouch { node: p, ts_ms: now })
+		&& let Ok(b) = to_cbor(&PresenceTouch { node: p, ts_ms })
 	{
 		let _ = node.mesh.send(Dest::Broadcast, kind::PRESENCE_TOUCH, b, false).await;
 	}
@@ -346,6 +371,28 @@ mod tests {
 		let mut quiet = p(Some(1), None, false, 0);
 		quiet.can_notify = false;
 		assert!(ranked(&[n("x", quiet, true)], 300_000).is_empty());
+	}
+
+	#[test]
+	fn a_person_is_at_one_node_or_nowhere_known() {
+		let n = |name: &str, pr: Presence| (name.to_string(), pr, true);
+		let at = |a: Presence, b: Presence| person_at(&[n("desktop", a), n("laptop", b)], 300_000);
+		let here = || p(Some(0), None, false, 5);
+		let measured = Presence {
+			real_input: true,
+			..p(Some(5_425_000), Some(3_000), false, 10)
+		};
+		assert_eq!(
+			at(measured.clone(), here()).as_deref(),
+			Some("laptop"),
+			"an automatic prompt"
+		);
+		assert_eq!(at(measured, p(Some(400_000), None, false, 5)), None, "both old");
+		let fresh = || p(Some(2_000), None, false, 10);
+		assert_eq!(at(fresh(), here()), None, "both in use: priority is no proof");
+		let viewer = p(Some(4_000), None, true, 0);
+		assert_eq!(at(fresh(), viewer).as_deref(), Some("laptop"), "it shows the other one");
+		assert_eq!(at(p(Some(20_000), None, false, 10), here()).as_deref(), Some("laptop"));
 	}
 
 	#[test]

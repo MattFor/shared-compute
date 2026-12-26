@@ -714,10 +714,29 @@ fn only_a_prompt_a_person_typed_counts_as_one() {
 		!p("<task-notification>\nshared-compute woke this session"),
 		"a native wake"
 	);
+	assert!(!p("<agent-message from=\"a1\">\ndone"), "a subagent's report");
+	assert!(!p("Another Claude session sent a message:\nhi"), "another session");
 	for l in keys::LINES {
 		assert!(!p(l) && !p(&format!("{l}\n")), "a keys wake");
 	}
 	assert!(!p("  ") && !person_prompt(&json!({})), "no prompt");
+}
+
+/// A run without a terminal (`claude -p` in a job, an SDK) says nothing of a person, whatever its prompt.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn nobody_typed_to_a_session_without_a_terminal() {
+	let mut run = std::process::Command::new("sleep")
+		.arg("30")
+		.stdin(std::process::Stdio::null())
+		.spawn()
+		.unwrap();
+	assert_eq!(last_key(Some(run.id()), None), None);
+	assert_eq!(last_key(None, None), None, "no agent process found");
+	let gone = Pane::from_env("/nonexistent/tmux,1,0", "%0").unwrap();
+	assert_eq!(last_key(Some(run.id()), Some(&gone)), None, "no tmux server");
+	run.kill().unwrap();
+	run.wait().unwrap();
 }
 
 #[test]

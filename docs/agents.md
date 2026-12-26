@@ -123,7 +123,7 @@ shared-compute inbox --ack                  # --session AGENT:ID reads another s
 shared-compute push NODE PATH...            # files into NODE's received folder
 shared-compute pull NODE PATH [DEST]        # a file or folder from NODE (a job there: needs `jobs`)
 shared-compute notify "title" "body"        # a notice on the machine the user sits at
-shared-compute presence --active            # `here`, the active node's name, or nothing
+shared-compute presence --active            # `here`, the active node's name, or nothing (nobody, or not certain)
 shared-compute note add "fact"              # a note for this folder's project (--global: the whole mesh)
 shared-compute note find TERM...            # notes of every project holding every term
 ```

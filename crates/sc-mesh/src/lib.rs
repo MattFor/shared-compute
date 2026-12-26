@@ -282,6 +282,8 @@ struct Node {
 	pending: Option<(NodeInfo, Envelope, u64, MsgId)>,
 	hb: Option<Heartbeat>,
 	hb_ts: u64,
+	/// When `hb` came, by the local clock.
+	hb_at: u64,
 	/// The newest signed heartbeat taken: what decides whether one is relayed (a beat never is).
 	signed_hb_ts: u64,
 	/// Its envelope, replayed to new neighbours of a scope that takes beats.
@@ -307,6 +309,7 @@ impl Node {
 			pending: None,
 			hb: None,
 			hb_ts: 0,
+			hb_at: 0,
 			signed_hb_ts: 0,
 			hb_env: None,
 			links: Vec::new(),
@@ -352,6 +355,7 @@ impl Node {
 		}
 		if ts > self.hb_ts || back {
 			(self.hb, self.hb_ts) = (Some(hb), ts);
+			self.hb_at = now.min(ts.saturating_add(MAX_SKEW_MS));
 		}
 		let seq = self.hb.as_ref().map(|h| h.seq);
 		match self.pending.take() {
@@ -1841,7 +1845,8 @@ impl Mesh {
 		*self.inner.hints.lock().unwrap_or_else(|e| e.into_inner()) = hints;
 	}
 
-	/// Every known node's latest presence (from its heartbeat) and whether it is online; this node first.
+	/// Every known node's latest presence (from its heartbeat, its ages counted on since that came) and whether it is
+	/// online; this node first.
 	pub fn presence(&self) -> Vec<(String, Presence, bool)> {
 		let mine = self.inner.heartbeat.borrow().presence.clone();
 		let st = self.st();
@@ -1849,10 +1854,14 @@ impl Mesh {
 		let mut out = vec![(self.me().to_string(), mine, true)];
 		for name in self.known_names(&st) {
 			let node = st.nodes.get(&name);
-			let p = node
+			let mut p = node
 				.and_then(|n| n.hb.as_ref())
 				.map(|h| h.presence.clone())
 				.unwrap_or_default();
+			let since = node.map_or(0, |n| now.saturating_sub(n.hb_at));
+			for age in [&mut p.idle_ms, &mut p.prompt_age_ms].into_iter().flatten() {
+				*age = age.saturating_add(since);
+			}
 			let online = node.is_some_and(|n| st.online(&name, n, now));
 			out.push((name, p, online));
 		}

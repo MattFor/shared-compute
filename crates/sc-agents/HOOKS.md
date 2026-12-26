@@ -65,6 +65,13 @@ marker gone: all three markers vanish once the composer holds text (measured).
   ran in the background. A session with one short background agent showed `idle`. A background hook otherwise
   shows `idle`, or `shell` when the turn left a background command running. A `SessionStart` hook never blocks
   the prompt.
+- **Who wrote a prompt.** Claude Code 2.1.358 runs `UserPromptSubmit` for its own prompts too, and the input has no
+  field for the source (measured: `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`,
+  `hook_event_name`, `prompt`). The transcript has one (`origin.kind`, `promptSource`), but it is written after the hook
+  runs. Read there: a task's report starts with `<task-notification>`, a subagent's with `<agent-message`, another
+  session's with `Another Claude session sent a message:`; a scheduled prompt has no mark. The inputs of Codex, Copilot
+  and Cursor have no such field either (their sections below). So presence asks the session's terminal
+  (`last_key`), and `person_prompt` knows only these marks.
 - **Wakes in a row.** A rewake fires `UserPromptSubmit`, and its `prompt` starts with `<task-notification>`; a
   person's prompt does not (measured). So the prompt hook tells the daemon whether a person prompted the session,
   and `[wake] unattended` counts the wakes since. Antigravity has no prompt event, so its count never starts again

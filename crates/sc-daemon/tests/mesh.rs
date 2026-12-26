@@ -653,6 +653,27 @@ async fn three_nodes_end_to_end() {
 	};
 	let b_seen = nodes.iter().find(|(n, ..)| n == "b").map(|(_, p, _)| p.prompt_age_ms);
 	assert_eq!(b_seen, Some(None), "a took d's word that someone typed at b");
+
+	// A prompt marks the machine it was typed at, with the time of the key.
+	let typed = async |client_ip: Option<&str>, age_ms| {
+		let client_ip = client_ip.map(String::from);
+		a.ask(ApiRequest::Touch { client_ip, age_ms }).await;
+		let ApiResponse::PresenceReport { nodes, .. } = a.ask(ApiRequest::Presence).await else {
+			panic!("no presence report")
+		};
+		nodes[0].1.prompt_age_ms
+	};
+	assert_eq!(
+		typed(Some("203.0.113.9"), 0).await,
+		None,
+		"from a machine outside the mesh"
+	);
+	let minute = 60_000..90_000;
+	assert!(typed(None, 60_000).await.is_some_and(|age| minute.contains(&age)));
+	assert!(
+		typed(None, 600_000).await.is_some_and(|age| minute.contains(&age)),
+		"an older key undid a newer one"
+	);
 	dm.shutdown().await;
 
 	for (h, t) in [(&a, ta), (&b, tb), (&c, tc)] {

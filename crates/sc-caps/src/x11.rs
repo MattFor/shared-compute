@@ -1,5 +1,5 @@
-//! The X server: idle time (screensaver extension) and the focused window's class, through the pure-Rust
-//! `x11rb`.
+//! The X server: idle time (a counter for each input device, else the screensaver extension) and the focused
+//! window's class, through the pure-Rust `x11rb`.
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
@@ -7,9 +7,11 @@ use rustix::net::SocketAddrUnix;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
+use x11rb::protocol::sync::ConnectionExt as _;
+use x11rb::protocol::xinput::{ConnectionExt as _, Device, DeviceType};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
 use x11rb::reexports::x11rb_protocol::xauth::Family;
@@ -18,6 +20,9 @@ use x11rb::utils::RawFdContainer;
 
 /// Longest single wait for the X server.
 const WAIT: Duration = Duration::from_secs(1);
+
+/// Idle times this close were set by one event (they are read one after the other).
+const SAME_MS: u64 = 50;
 
 /// An X stream that gives up after [`WAIT`]. A stuck server, or one another client grabbed, takes connections and
 /// answers nothing, and the caller holds the lock of the prober.
@@ -80,6 +85,18 @@ pub(crate) struct X11 {
 	conn: RustConnection<Limited>,
 	root: u32,
 	active_window: u32,
+	/// When `query` last ran, and a person's idle time then.
+	last: Option<(Instant, u64)>,
+}
+
+/// What one look at the X server says.
+pub(crate) struct Seen {
+	/// Milliseconds since the last input.
+	pub idle_ms: Option<u64>,
+	/// It is a person's: from this machine's own devices, without input that programs inject.
+	pub real_input: bool,
+	/// The focused window's class.
+	pub focus: Option<String>,
 }
 
 impl X11 {
@@ -95,23 +112,79 @@ impl X11 {
 		let conn = RustConnection::connect_to_stream_with_auth_info(Limited(stream), screen, name, data).ok()?;
 		let root = conn.setup().roots.get(screen)?.root;
 		let active_window = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+		// Both extensions want this first; a server without them shows in `devices`.
+		let _ = conn.sync_initialize(3, 1).map(|c| c.reply());
+		let _ = conn.xinput_xi_query_version(2, 0).map(|c| c.reply());
 		Some(Self {
 			conn,
 			root,
 			active_window,
+			last: None,
 		})
 	}
 
-	/// `(ms since the last input, focused window class)`; `None` when the connection failed.
-	pub(crate) fn query(&self) -> Option<(u64, Option<String>)> {
-		let idle = self
+	/// The idle time and focused window now; `None` when the connection failed.
+	pub(crate) fn query(&mut self) -> Option<Seen> {
+		let any = self
 			.conn
 			.screensaver_query_info(self.root)
 			.ok()?
 			.reply()
 			.ok()?
 			.ms_since_user_input;
-		Some((u64::from(idle), self.focus()))
+		let focus = self.focus();
+		let Some(devices) = self.devices() else {
+			return Some(Seen {
+				idle_ms: Some(any.into()),
+				real_input: false,
+				focus,
+			});
+		};
+		let before = self.last.map(|(at, idle)| idle + at.elapsed().as_millis() as u64);
+		let idle_ms = person_idle(&devices, before);
+		self.last = idle_ms.map(|i| (Instant::now(), i));
+		Some(Seen {
+			idle_ms,
+			real_input: idle_ms.is_some(),
+			focus,
+		})
+	}
+
+	/// Each input device: whether it is this machine's own (not XTEST, which programs inject input through), and its
+	/// idle time. `None` when the server does not say, or is Xwayland, which sees only the input of X programs.
+	fn devices(&self) -> Option<Vec<(bool, u64)>> {
+		let c = &self.conn;
+		let (counters, list) = (
+			c.sync_list_system_counters().ok()?,
+			c.xinput_xi_query_device(u16::from(Device::ALL)).ok()?,
+		);
+		let (counters, list) = (counters.reply().ok()?.counters, list.reply().ok()?.infos);
+		if list.iter().any(|d| d.name.starts_with(b"xwayland-")) {
+			return None;
+		}
+		let asked: Vec<_> = counters
+			.iter()
+			.filter_map(|k| {
+				let id: u16 = std::str::from_utf8(&k.name)
+					.ok()?
+					.strip_prefix("DEVICEIDLETIME ")?
+					.trim()
+					.parse()
+					.ok()?;
+				let d = list.iter().find(|d| d.deviceid == id)?;
+				let slave = matches!(d.type_, DeviceType::SLAVE_POINTER | DeviceType::SLAVE_KEYBOARD);
+				let own = !d.name.windows(6).any(|w| w == b"XTEST ");
+				slave.then(|| Some((own, c.sync_query_counter(k.counter).ok()?)))?
+			})
+			.collect();
+		let idles: Vec<_> = asked
+			.into_iter()
+			.filter_map(|(own, k)| {
+				let v = k.reply().ok()?.counter_value;
+				Some((own, u64::try_from(v.hi).ok()? << 32 | u64::from(v.lo)))
+			})
+			.collect();
+		(!idles.is_empty()).then_some(idles)
 	}
 
 	fn focus(&self) -> Option<String> {
@@ -129,6 +202,15 @@ impl X11 {
 			.ok()?;
 		wm_class(&class.value)
 	}
+}
+
+/// A person's idle time from the `(own, idle)` times of the devices and the answer `before` (aged to now). A program
+/// that resets the screen saver sets the idle time of every device at once (measured), so devices that share one had
+/// no input then, and the answer before stands.
+pub(crate) fn person_idle(devices: &[(bool, u64)], before: Option<u64>) -> Option<u64> {
+	let own = || devices.iter().filter(|d| d.0).map(|d| d.1);
+	let alone = |idle: &u64| devices.iter().filter(|d| d.1.abs_diff(*idle) <= SAME_MS).count() == 1;
+	own().filter(alone).chain(before).min().or_else(|| own().min())
 }
 
 /// The class half of `WM_CLASS` (`instance\0class\0`), lowercased.

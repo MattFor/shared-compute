@@ -170,6 +170,24 @@ pub fn session_of(pane: &Pane, path: &str) -> Option<String> {
 	Some(out.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// How long ago (ms) a person last pressed a key in a tmux client that shows `pane`'s session, and that client's
+/// process. Keys a program types (`send-keys`) are no client's, and a client with none since it attached is left out.
+pub(crate) fn client_key(pane: &Pane, path: &str) -> Option<(u64, u32)> {
+	const FMT: &str = "#{client_activity} #{client_created} #{client_pid}";
+	let out = sys::tmux(pane, path, &["list-clients", "-t", &pane.pane, "-F", FMT]).ok()?;
+	newest_key(&out, sc_proto::now_ms())
+}
+
+fn newest_key(clients: &str, now_ms: u64) -> Option<(u64, u32)> {
+	let client = |l: &str| {
+		let mut f = l.split(' ').map(|n| n.parse::<u64>().ok());
+		let (key_s, attached_s, pid) = (f.next()??, f.next()??, f.next()??);
+		let age = now_ms.saturating_sub(key_s.saturating_mul(1000));
+		(key_s > attached_s).then_some((age, u32::try_from(pid).ok()?))
+	};
+	clients.lines().filter_map(client).min()
+}
+
 /// Run `argv` (no shell) in a new window named `name` of tmux session `session` on this user's default server, in
 /// folder `cwd`, without selecting it; the session is made when missing. Returns `SESSION:WINDOW`.
 pub fn open_window(path: &str, session: &str, cwd: &str, name: &str, argv: &[String]) -> Result<String, String> {
@@ -363,6 +381,14 @@ mod marker_tests {
 			),
 			"the marker is back"
 		);
+	}
+
+	#[test]
+	fn the_newest_key_of_the_clients_counts() {
+		let clients = "1000 900 11\n1060 900 12\n1099 1099 13\nnonsense\n";
+		assert_eq!(newest_key(clients, 1_100_000), Some((40_000, 12)), "13 only attached");
+		assert_eq!(newest_key("1099 1099 13\n", 1_100_000), None);
+		assert_eq!(newest_key("", 1_100_000), None);
 	}
 
 	#[test]

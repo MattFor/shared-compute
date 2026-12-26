@@ -76,7 +76,9 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		.ok()?;
 	// Only events that can carry text ask for the pressure hint (and so use its slot).
 	let shows = has(a.hook_events(), event);
-	let prompt = has(a.prompt_events(), event);
+	// Said by the prompt's text; when and where they typed, by the session's terminal.
+	let person = has(a.prompt_events(), event) && sc_agents::person_prompt(input);
+	let typed = person.then(|| sc_agents::last_key(pid, pane.as_ref())).flatten();
 	let (hint, notes, workspace) = match c
 		.request(&ApiRequest::Register {
 			session: session.clone(),
@@ -84,7 +86,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			pane,
 			hint: shows.then(|| sc_agents::subagent(input).unwrap_or_default()),
 			// One bit, never the prompt.
-			person: prompt && sc_agents::person_prompt(input),
+			person,
 			notes: shows,
 			reason,
 		})
@@ -95,11 +97,8 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 		ApiResponse::Registered { hint, notes, workspace } => (hint, notes, workspace),
 		_ => (None, Vec::new(), Vec::new()),
 	};
-	if prompt {
-		let client_ip = ["SSH_CONNECTION", "SSH_CLIENT"]
-			.iter()
-			.find_map(|k| std::env::var(k).ok()?.split_whitespace().next().map(String::from));
-		let _ = c.request(&ApiRequest::Touch { client_ip }).await;
+	if let Some((age_ms, client_ip)) = typed {
+		let _ = c.request(&ApiRequest::Touch { client_ip, age_ms }).await;
 	}
 	let node = match &cfg {
 		Some(cfg) => cfg.name.clone(),

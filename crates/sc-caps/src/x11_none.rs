@@ -12,7 +12,14 @@ impl X11 {
 	}
 
 	/// Never called: `open` gives no connection.
-	pub(crate) fn query(&self) -> Option<(u64, Option<String>)> {
+	pub(crate) fn query(&mut self) -> Option<Seen> {
 		None
 	}
+}
+
+/// Never made here.
+pub(crate) struct Seen {
+	pub idle_ms: Option<u64>,
+	pub real_input: bool,
+	pub focus: Option<String>,
 }

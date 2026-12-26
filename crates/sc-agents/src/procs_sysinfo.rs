@@ -34,6 +34,11 @@ pub(crate) fn all() -> Box<dyn Procs> {
 /// sysinfo does not say which process holds a terminal: [`ProcInfo::terminal`] is always `None` here.
 pub(crate) const TERMINALS: bool = false;
 
+/// Nor when a key was read: a prompt counts as typed now, unless `-p` shows a headless run.
+pub(crate) fn terminal_age(p: &ProcInfo) -> Option<u64> {
+	(!crate::claude_headless(p.pid)).then_some(0)
+}
+
 /// The process table, read one process at a time (`whoami` walks a few parents and needs nothing else).
 pub(crate) fn some() -> Box<dyn Procs> {
 	Box::new(Table {

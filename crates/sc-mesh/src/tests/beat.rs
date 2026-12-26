@@ -448,7 +448,7 @@ async fn a_far_node_hears_a_heartbeat_slowly_but_a_presence_change_at_once() {
 			.find(|p| p.0 == "a")
 			.and_then(|p| p.1.idle_ms)
 	};
-	until("c sees a", || c.ready("a") && idle_of(&c) == Some(1000)).await;
+	until("c sees a", || c.ready("a") && idle_of(&c) >= Some(1000)).await;
 	let count = |b: &T| {
 		let l = b.mesh.links().0.into_iter().find(|l| l.peer == "c").unwrap();
 		l.sent.get("heartbeat").map_or(0, |c| c.frames)
@@ -464,7 +464,7 @@ async fn a_far_node_hears_a_heartbeat_slowly_but_a_presence_change_at_once() {
 	assert!(online(&c, "a"));
 	// Nobody active at a any more: c hears it at a's next tick.
 	a.hb.send_replace(active(10_000_000));
-	until("c sees a idle", || idle_of(&c) == Some(10_000_000)).await;
+	until("c sees a idle", || idle_of(&c) >= Some(10_000_000)).await;
 }
 
 #[tokio::test]

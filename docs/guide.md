@@ -560,7 +560,8 @@ shared-compute presence --active         # just `here`, the active machine's nam
 ```
 
 A notice goes to the machine with the freshest keyboard input or typed prompt, among those with `notify.command`
-set. With nobody around, a `notify.fallback_command` (a push service) runs instead. `--route all|NODE` overrides.
+set. Input and prompts of agents do not count. With nobody around, or two machines in use at the same moment, a
+`notify.fallback_command` (a push service) runs instead. `--route all|NODE` overrides.
 
 ## Agent integration
 

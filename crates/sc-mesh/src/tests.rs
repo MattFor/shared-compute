@@ -1693,17 +1693,23 @@ async fn heartbeats_merge_load_links_and_presence() {
 		..Default::default()
 	});
 	link(&a, &b);
+	let seen = || a.mesh.presence().into_iter().find(|(n, ..)| n == "b").unwrap();
 	until("a has b's heartbeat", || {
-		a.mesh
-			.presence()
-			.iter()
-			.any(|(n, p, on)| n == "b" && *p == presence && *on)
+		let (_, p, on) = seen();
+		p.can_notify && p.idle_ms >= Some(5) && on
 	})
 	.await;
 	let nb = a.mesh.nodes().into_iter().find(|n| n.info.name == "b").unwrap();
 	assert_eq!((nb.info.load.cpus, nb.info.links), (8, vec!["a".to_string()]));
 	assert_eq!(b.mesh.presence()[0], ("b".to_string(), presence, true));
 	assert_eq!(a.mesh.net_info(), [("b".to_string(), net)], "the far end's uplink");
+	b.mesh.shutdown().await;
+	let left = seen().1.idle_ms.unwrap();
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(
+		seen().1.idle_ms.unwrap() >= left + 300,
+		"an old heartbeat's ages count on"
+	);
 }
 
 #[tokio::test]

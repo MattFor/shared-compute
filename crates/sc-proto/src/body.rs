@@ -144,8 +144,12 @@ pub struct PathInfo {
 pub struct Presence {
 	/// Milliseconds since the last keyboard or mouse input on this node's display, when known.
 	pub idle_ms: Option<u64>,
-	/// Milliseconds since a person last typed a prompt to an agent at this node (locally, or in a session on
-	/// another node reached from here over ssh), when known.
+	/// `idle_ms` is from this node's own keyboards and mice, without input that programs inject. Every key a person
+	/// types here counts in it, so a prompt is no newer sign of one.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub real_input: bool,
+	/// Milliseconds since a person last typed to an agent at this node (locally, or in a session on another node
+	/// reached from here over ssh), when known.
 	pub prompt_age_ms: Option<u64>,
 	/// Window class of the focused window (a remote-desktop client here means the person is here, not at the
 	/// machine it shows).
@@ -164,9 +168,11 @@ pub struct Presence {
 }
 
 impl Presence {
-	/// Milliseconds since the freshest sign of a person here (input or a typed prompt), when there is one.
+	/// Milliseconds since the freshest sign of a person here (input, or a typed prompt where input is not measured at
+	/// the devices), when there is one.
 	pub fn freshest_ms(&self) -> Option<u64> {
-		self.idle_ms.into_iter().chain(self.prompt_age_ms).min()
+		let prompt = self.prompt_age_ms.filter(|_| !self.real_input);
+		self.idle_ms.into_iter().chain(prompt).min()
 	}
 
 	/// A person was active here within `active_ms`: the one test notice routing (`active`) and placement ("in
@@ -521,5 +527,13 @@ mod tests {
 		assert!(p(Some(900_000), Some(1_000)).active_within(300_000));
 		assert!(!p(Some(300_000), None).active_within(300_000));
 		assert_eq!(p(Some(5), Some(7)).freshest_ms(), Some(5));
+		let measured = Presence {
+			real_input: true,
+			..p(Some(900_000), Some(1_000))
+		};
+		assert!(
+			!measured.active_within(300_000),
+			"a prompt nobody typed at the keyboard"
+		);
 	}
 }

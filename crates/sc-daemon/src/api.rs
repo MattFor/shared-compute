@@ -338,8 +338,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			Ok(shown_on) => ApiResponse::Notified { shown_on },
 			Err(e) => error(format!("{e:#}")),
 		},
-		ApiRequest::Touch { client_ip } => {
-			notice::touch(node, client_ip).await;
+		ApiRequest::Touch { client_ip, age_ms } => {
+			notice::touch(node, client_ip, age_ms).await;
 			ApiResponse::Ok
 		}
 		ApiRequest::Presence => {

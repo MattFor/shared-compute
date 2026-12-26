@@ -353,13 +353,41 @@ fn claude_record(pid: u32, home: &Path) -> PathBuf {
 		.join(format!("{pid}.json"))
 }
 
-/// Whether a prompt event's `input` holds a prompt a person typed: not a native wake's (Claude Code starts those
-/// with `<task-notification>`, measured) and not one of the fixed lines `keys` types.
+/// How Claude Code starts the prompts it submits by itself (measured): a task or a native wake reports, another
+/// agent sends a message. A scheduled prompt has no mark, and no agent's hook input says who wrote a prompt: see
+/// [`last_key`].
+const AUTOMATIC: [&str; 3] = [
+	"<task-notification>",
+	"<agent-message",
+	"Another Claude session sent a message:",
+];
+
+/// Whether a prompt event's `input` may hold a prompt a person typed: it has none of the [`AUTOMATIC`] marks and is
+/// not one of the fixed lines `keys` types.
 pub fn person_prompt(input: &Value) -> bool {
 	input.get("prompt").and_then(Value::as_str).is_some_and(|p| {
 		let p = p.trim();
-		!p.is_empty() && !p.starts_with("<task-notification>") && !keys::LINES.contains(&p)
+		!p.is_empty() && !AUTOMATIC.iter().any(|a| p.starts_with(a)) && !keys::LINES.contains(&p)
 	})
+}
+
+/// How long ago (ms) a person last pressed a key in the terminal of a session, and the address of the ssh connection
+/// they typed over. The session is agent process `pid`, in tmux pane `pane`: there the keys and the connection are
+/// those of the tmux client, not of whoever started the agent. `None` when nobody typed there: no client, no
+/// terminal (a headless run).
+pub fn last_key(pid: Option<u32>, pane: Option<&Pane>) -> Option<(u64, Option<String>)> {
+	let ssh = |var: &dyn Fn(&str) -> Option<String>| {
+		["SSH_CONNECTION", "SSH_CLIENT"]
+			.iter()
+			.find_map(|k| var(k)?.split_whitespace().next().map(String::from))
+	};
+	if let Some(pane) = pane {
+		let (age, client) = keys::client_key(pane, &std::env::var("PATH").ok()?)?;
+		let procs = procs::some();
+		return Some((age, ssh(&|k| procs.env_var(client, k))));
+	}
+	let age = procs::terminal_age(&process(pid?)?)?;
+	Some((age, ssh(&|k| std::env::var(k).ok())))
 }
 
 /// Whether process `pid` (gone counts) was started with `-p` or `--print`: a quick check before the session
@@ -555,7 +583,8 @@ fn uid_of(dir: &Path) -> Option<String> {
 #[cfg(not(any(target_os = "macos", windows)))]
 mod procs {
 	//! Linux and Android: `/proc`.
-	use super::{ProcFs, Procs};
+	use super::{ProcFs, ProcInfo, Procs};
+	use std::os::unix::fs::MetadataExt;
 	use std::path::Path;
 
 	/// The whole process table.
@@ -570,6 +599,14 @@ mod procs {
 
 	/// It says which process holds a terminal in the foreground ([`super::ProcInfo::terminal`]).
 	pub(crate) const TERMINALS: bool = true;
+
+	/// How long ago (ms) `p` last read a key from its terminal: its stdin's access time, which the kernel keeps to
+	/// 8 s for a terminal (`w` shows it as idle).
+	pub(crate) fn terminal_age(p: &ProcInfo) -> Option<u64> {
+		let stdin = std::fs::metadata(p.root.join(p.pid.to_string()).join("fd/0")).ok()?;
+		(p.terminal == Some(stdin.rdev())).then_some(())?;
+		Some(stdin.accessed().ok()?.elapsed().unwrap_or_default().as_millis() as u64)
+	}
 }
 
 #[cfg(any(target_os = "macos", windows))]

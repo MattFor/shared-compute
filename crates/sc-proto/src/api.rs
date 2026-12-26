@@ -206,12 +206,15 @@ pub enum ApiRequest {
 		#[serde(default)]
 		route: Option<String>,
 	},
-	/// A person just typed a prompt in this session (hooks): marks this node active, or the node the session's
-	/// ssh connection comes from (`client_ip`, matched against peers' `addrs`).
+	/// A person typed a prompt in this session (hooks): marks this node active, or the node the ssh connection they
+	/// typed over comes from (`client_ip`, matched against peers' `addrs`; an unknown address marks none).
 	Touch {
-		/// Address the session's ssh connection comes from, if any.
+		/// Address the ssh connection comes from, if any.
 		#[serde(default)]
 		client_ip: Option<String>,
+		/// Milliseconds since their last key.
+		#[serde(default)]
+		age_ms: u64,
 	},
 	/// Where a notice would go now, and why (for `doctor` and tests).
 	Presence,

@@ -452,6 +452,13 @@ impl Node {
 		}
 	}
 
+	/// A person typed at node `name` at `ts_ms`; only a newer time than the one held counts.
+	pub fn touched(&self, name: String, ts_ms: u64) {
+		let mut t = lock(&self.touches);
+		let at = t.entry(name).or_default();
+		*at = ts_ms.min(now_ms()).max(*at);
+	}
+
 	/// Publish a fresh heartbeat; returns whether this node's uplink is metered.
 	pub async fn beat(&self) -> bool {
 		let Some(mut hb) = sample(&self.prober, self.cfg(), self.executor.slots()).await else {
@@ -777,7 +784,7 @@ impl Node {
 				if let Ok(t) = from_cbor::<PresenceTouch>(&body)
 					&& (t.node == self.me || self.mesh.nodes().iter().any(|n| n.info.name == t.node))
 				{
-					lock(&self.touches).insert(t.node, now_ms());
+					self.touched(t.node, t.ts_ms);
 				}
 			}
 			_ => debug!(from = %from, kind, "ignored a delivery"),

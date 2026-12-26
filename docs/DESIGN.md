@@ -1290,23 +1290,39 @@ Have { hash, link }                         what a path holds: content hash, or 
 ### Presence and notices
 
 Each node puts a `Presence` in its heartbeat: milliseconds since the last keyboard or mouse input on its display
-(`presence.source = "x11"`: the X screensaver extension through the pure-Rust `x11rb`; or `command`), the focused
-window's class, whether that is a remote-desktop client (`presence.remote_clients`), whether it shows notices
-(`notify.command` set), and a tie-break `priority`. The daemon adds `prompt_age_ms`: hooks call `Touch` whenever a
-person types a prompt; when the session's ssh connection comes from another node (its client address is in that
-peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits there. A
-node takes a `PresenceTouch` only from nodes it sends notices to (`send` has `notify`), since it steers where they go.
+(`presence.source = "x11"`, through the pure-Rust `x11rb`; or `command`), the focused window's class, whether that is
+a remote-desktop client (`presence.remote_clients`), whether it shows notices (`notify.command` set), and a tie-break
+`priority`. Presence follows a person, and agents type and click too:
+
+- **Input.** The X server keeps an idle time for each input device (the `DEVICEIDLETIME` counters of its SYNC
+  extension). `x11` takes the least one of the machine's own devices and leaves out the XTEST devices, which programs
+  inject input through; then `real_input` is set. A reset of the screen saver sets all of them at once, so devices
+  that share an idle time had no input, and the last answer stands. Under Xwayland, or without these counters, it is
+  the screensaver extension's idle time, with `real_input` unset.
+- **Prompts.** No agent's hook input says who wrote a prompt. So a prompt hook calls `Touch` only when the text has no
+  mark of an automatic prompt and a person's key reached the session's terminal, with the age of that key: the newest
+  `client_activity` of the tmux clients that show the session (keys from `send-keys` are no client's), else the access
+  time of the agent's terminal. No client and no terminal: no touch. macOS and Windows do not show a process's
+  terminal, so outside tmux a prompt there counts as typed now, unless the agent runs with `-p`. The daemon keeps the
+  newest key as `prompt_age_ms`. With `real_input` it is only shown: a key typed at the machine is in `idle_ms`.
+- **Place.** When the ssh connection of that tmux client (or of the agent) comes from another node (its client address
+  is in that peer's `addrs`), the touch is broadcast as `PresenceTouch` for that node instead, because the person sits
+  there. An address of no peer touches no node. A node takes a `PresenceTouch` only from nodes it sends notices to
+  (`send` has `notify`), since it steers where they go.
+- **Age.** Both ages of another node count on from the moment its heartbeat came.
+
 The same test of "a person is active here" also keeps jobs off a machine in use (Jobs: Admission, In use and room).
 
 `Notify { notice, route }` picks where the notice is shown:
 Only nodes this node may send notices to (`send` has `notify`) count: another node's `can_notify`, `can_fallback`,
 idle time and priority are ignored otherwise, and a named route must be one of them.
 
-- `active` (default): among online nodes with `can_notify`, those whose freshest sign (`idle_ms` or
-  `prompt_age_ms`) is younger than `presence.active_s`; the freshest wins; within 10 s of each other a
-  `remote_viewer` node beats the one it is viewing, then higher `priority`, then name. The notice is sent there
-  (kind 9, no custody: a late notice is noise); if that node is unreachable the next one is tried. With no active
-  node, the origin runs its own `notify.fallback_command` (a push service) when it has one, else sends the notice
+- `active` (default): among online nodes with `can_notify`, those whose freshest sign (`idle_ms`, or `prompt_age_ms`
+  without `real_input`) is younger than `presence.active_s`; the freshest wins; within 10 s of each other a
+  `remote_viewer` node beats the one it is viewing. Any other two that close leave no active node, since a person is at
+  one machine: then, and only when no fallback command takes the notice, higher `priority` and then name decide. The
+  notice is sent there (kind 9, no custody: a late notice is noise); if that node is unreachable the next one is tried.
+  With no active node, the origin runs its own `notify.fallback_command` (a push service) when it has one, else sends the notice
   with `fallback: true` in its body to the first reachable node with `can_fallback` (by priority, then name), which
   runs its `fallback_command`; with none, nothing is shown. Older nodes read the body as a plain `Notice`.
 - `all`: every node with `can_notify`. A node name: that node.
@@ -1727,7 +1743,7 @@ ApiRequest =
   Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
                                              // streams them; Error when no job waits for a client here
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
-  Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip } | Presence
+  Forward { node, target, listen } | Notify { notice, route } | Touch { client_ip, age_ms } | Presence
   Traffic { since_ms, limit } | Reload | Retry { peer }
   AttachLink { claimed: String }             // `shared-compute link`: socket becomes a raw mesh link after Ok
   Invite { group, ttl_s, uses }              // Invited { code, listen }, a Joined { name, left } per joiner, then

@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `presence --active` and notices follow a person, not an agent:
+  - On X11 the idle time comes from the keyboards and mice of the machine. Input that programs inject (XTEST) and resets
+    of the screen saver no longer count. Where that is known, a typed prompt does not count as a second sign.
+  - A prompt counts only with a key pressed in a terminal that shows the session, at the time of that key. Task reports,
+    messages between agents, schedules, headless runs and `tmux send-keys` do not count. In tmux it counts for the
+    machine that the tmux client is on. On macOS and Windows outside tmux, a scheduled prompt still counts.
+  - The idle time of another machine counts on after its last report.
+  - Two machines with equally fresh signs: `presence --active` prints nothing, and a notice goes to a fallback command.
+    With no such command, `priority` decides as before.
+  - A prompt typed over ssh from an address of no peer no longer marks the machine it arrives at as in use.
+
 ## [1.1.0] - 05:37 CET 22-12-2026
 
 ### Added

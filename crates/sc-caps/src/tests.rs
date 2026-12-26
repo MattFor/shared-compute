@@ -441,7 +441,7 @@ fn a_silent_display_or_bus_holds_nothing_up() {
 	std::thread::spawn(move || {
 		let mut p = Prober::new(&Config::default(), &Paths::from_home(Path::new("/nonexistent")), "");
 		p.set_desktop_env(BTreeMap::from([("DISPLAY".into(), format!("127.0.0.1:{n}"))]));
-		tx.send(p.x11_presence() == (None, None)).unwrap();
+		tx.send(p.x11_presence().is_none()).unwrap();
 		tx.send(!presence::bus_live(&bus)).unwrap();
 		let display = x11rb::reexports::x11rb_protocol::parse_display::ConnectAddress::Socket(full);
 		tx.send(x11::connect(&display).is_err()).unwrap();
@@ -515,6 +515,29 @@ fn display_numbers() {
 	assert_eq!(presence::display_number("host:0"), None);
 	assert_eq!(presence::display_number(":"), None);
 	assert_eq!(presence::display_number("-screen"), None);
+}
+
+#[test]
+fn only_a_persons_own_input_counts_as_theirs() {
+	use x11::person_idle;
+	const DAY: u64 = 86_400_000;
+	let (own, xtest) = (true, false);
+	// A keyboard, a mouse and a power button untouched since the last reset; a program moves the pointer.
+	let away = [(own, DAY), (own, DAY + 3), (own, DAY + 1), (xtest, 10), (xtest, DAY)];
+	assert_eq!(person_idle(&away, None), Some(DAY));
+	let typing = [(own, 700), (own, DAY + 3), (own, DAY + 1), (xtest, 10), (xtest, DAY)];
+	assert_eq!(person_idle(&typing, Some(9_000)), Some(700));
+	// A player resets the screen saver: every device at once.
+	let reset = [(own, 40), (own, 42), (own, 41), (xtest, 40), (xtest, 41)];
+	assert_eq!(person_idle(&reset, Some(DAY)), Some(DAY), "the input before it stands");
+	// A new device counts from the server's start.
+	let new = [(own, 5_000), (own, 5_001), (own, 9 * DAY), (xtest, 5_000)];
+	assert_eq!(person_idle(&new, Some(DAY)), Some(DAY));
+	assert_eq!(
+		person_idle(&[(xtest, 10), (xtest, DAY)], None),
+		None,
+		"no device of a person's"
+	);
 }
 
 #[test]

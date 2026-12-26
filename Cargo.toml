@@ -52,7 +52,7 @@ globset = "0.4"
 shlex = "1"
 rustix = { version = "1", features = ["process", "fs", "system", "net", "event"] }
 tempfile = "3"
-x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+x11rb = { version = "0.13", default-features = false, features = ["screensaver", "sync", "xinput"] }
 # Local time for message stamps; `clock` reads the tz database in pure Rust (no C).
 jiff = "1"
 # Encryption (DESIGN.md, Encryption). snow without `std`: its `std` feature turns on `ring`, which compiles C.
