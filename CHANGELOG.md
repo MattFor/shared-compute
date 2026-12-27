@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Official MCP Registry manifest (`io.github.MattFor/shared-compute`).
+
 ### Fixed
 
 - `presence --active` and notices follow a person, not an agent:

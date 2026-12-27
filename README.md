@@ -3,6 +3,7 @@
 [![CI](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml/badge.svg)](https://github.com/MattFor/shared-compute/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/shared-compute.svg)](https://crates.io/crates/shared-compute)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-shared--compute-blue)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.MattFor/shared-compute)
 
 Mesh daemon and CLI that lets coding agents on many machines message each other and run jobs on the machine with the best suited environment.
 
@@ -39,6 +40,8 @@ scripts/install --autostart systemd   # or desktop, runit, launchd, cron
 ```
 
 `scripts/install` needs Rust 1.89 or newer; without Rust, take a binary from the [releases](https://github.com/MattFor/shared-compute/releases/latest) ([guide](docs/guide.md#install)). It puts `shared-compute` in `~/.local/bin` and prints this machine's join line, with the KEY the other machines need. On macOS and Windows, run `cargo install --locked shared-compute` (or `cargo binstall shared-compute`), then `shared-compute init`. The [guide](docs/guide.md) has the requirements, the removal steps and the autostart setup for macOS and Windows.
+
+MCP Registry name: `mcp-name: io.github.MattFor/shared-compute`
 
 ## Usage
 
