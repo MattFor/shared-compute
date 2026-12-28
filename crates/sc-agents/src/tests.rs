@@ -750,7 +750,27 @@ fn every_agent_runs_headless() {
 		headless_argv("agy", "p").unwrap(),
 		headless_argv("antigravity", "p").unwrap()
 	);
+	let acct_argv = headless_argv("claude@work", "hi").unwrap();
+	assert!(acct_argv[2].contains("--account work"), "{}", acct_argv[2]);
+	assert_eq!(acct_argv.last().unwrap(), "hi");
+	let ds_argv = headless_argv("deepseek", "hi").unwrap();
+	assert!(ds_argv.iter().any(|s| s == "dsclaude"), "{ds_argv:?}");
+	assert!(headless_argv("claude@bad/name", "p").unwrap_err().contains("invalid account"));
 	assert!(headless_argv("nope", "p").unwrap_err().contains("unknown agent"));
+}
+
+#[test]
+fn multi_account_dirs_and_transcript_discovery() {
+	let home = tempfile::tempdir().unwrap();
+	let work = home.path().join(".config/agent-accounts/claude/work");
+	let sid = "11111111-2222-3333-4444-555555555555";
+	let t = work.join("projects/-repo").join(format!("{sid}.jsonl"));
+	std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+	std::fs::write(&t, "{}\n").unwrap();
+	let dirs = agent_dirs(home.path(), "claude", "CLAUDE_CONFIG_DIR", ".claude");
+	assert_eq!(dirs.len(), 2);
+	assert_eq!(dirs[1], work);
+	assert_eq!(claude_transcript_of(home.path(), "/other", sid), t);
 }
 
 #[test]

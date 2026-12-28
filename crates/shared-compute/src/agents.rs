@@ -807,6 +807,77 @@ pub enum Mode {
 	Write,
 }
 
+fn extra_files(agent: &str, home: &Path) -> Vec<Files> {
+	let dirs = match agent {
+		"claude" => sc_agents::agent_dirs(home, "claude", "CLAUDE_CONFIG_DIR", ".claude"),
+		"codex" => sc_agents::agent_dirs(home, "codex", "CODEX_HOME", ".codex"),
+		"copilot" => sc_agents::agent_dirs(home, "copilot", "COPILOT_HOME", ".copilot"),
+		"cursor" => sc_agents::agent_dirs(home, "cursor", "GROK_HOME", ".grok"),
+		"vibe" => sc_agents::agent_dirs(home, "vibe", "VIBE_HOME", ".vibe"),
+		"antigravity" => sc_agents::agent_dirs(home, "antigravity", "ANTIGRAVITY_GEMINI_DIR", ".gemini"),
+		_ => return Vec::new(),
+	};
+	dirs.into_iter()
+		.skip(1)
+		.filter(|d| d.is_dir())
+		.filter_map(|d| {
+			let (hooks, finish, format, mcp, skills) = match agent {
+				"claude" => (
+					d.join("settings.json"),
+					d.join("settings.json"),
+					Format::Json,
+					Mcp::Command("claude mcp add -s user shared-compute -- shared-compute mcp", Some(d.join(".claude.json"))),
+					Some(d.join("skills")),
+				),
+				"codex" => (
+					d.join("hooks.json"),
+					d.join("hooks.json"),
+					Format::Json,
+					Mcp::File(d.join("config.toml"), Format::Toml),
+					Some(d.join("skills")),
+				),
+				"copilot" => (
+					d.join("hooks/shared-compute.json"),
+					d.join("hooks/shared-compute-finish.json"),
+					Format::Json,
+					Mcp::File(d.join("mcp-config.json"), Format::Json),
+					Some(d.join("skills")),
+				),
+				"cursor" => (
+					d.join("cursor/hooks.json"),
+					d.join("cursor/hooks.json"),
+					Format::Json,
+					Mcp::File(d.join("config.toml"), Format::Toml),
+					None,
+				),
+				"vibe" => (
+					d.join("hooks.toml"),
+					d.join("hooks.toml"),
+					Format::Toml,
+					Mcp::File(d.join("config.toml"), Format::Toml),
+					Some(d.join("skills")),
+				),
+				"antigravity" => (
+					d.join("config/hooks.json"),
+					d.join("config/hooks.json"),
+					Format::Json,
+					Mcp::Command("agy mcp add shared-compute shared-compute mcp", Some(d.join("config/mcp_config.json"))),
+					Some(d.join("config/skills")),
+				),
+				_ => return None,
+			};
+			Some(Files {
+				dir: d,
+				hooks,
+				finish,
+				format,
+				mcp,
+				skills,
+			})
+		})
+		.collect()
+}
+
 /// `integrate [AGENT...]`: print what registers the hooks and the MCP server and where, or (`--dry-run`,
 /// `--write`) merge it into each agent's files. Exit 1 when a file needs merging by hand.
 pub fn integrate(paths: &Paths, names: &[String], mode: Mode, finish: bool) -> Result<i32> {
@@ -840,8 +911,15 @@ pub fn integrate(paths: &Paths, names: &[String], mode: Mode, finish: bool) -> R
 		shown += 1;
 		if mode == Mode::Print {
 			print_agent(a.as_ref(), &f);
-		} else if !merge_agent(a.as_ref(), &f, mode, finish, &backups)? {
-			code = 1;
+		} else {
+			if !merge_agent(a.as_ref(), &f, mode, finish, &backups)? {
+				code = 1;
+			}
+			for ef in extra_files(name, &home) {
+				if !merge_agent(a.as_ref(), &ef, mode, finish, &backups)? {
+					code = 1;
+				}
+			}
 		}
 	}
 	if shown == 0 {

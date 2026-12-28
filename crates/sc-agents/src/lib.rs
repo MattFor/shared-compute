@@ -152,37 +152,48 @@ pub fn interactive_argv(name: &str, resume: Option<&str>, prompt: &str, claude_m
 	Some(v.into_iter().map(String::from).collect())
 }
 
-/// Where Claude Code keeps the transcript of session `id` started in folder `cwd`: `projects/` under its config
-/// folder, in a folder named after `cwd` with every character but ASCII letters and digits made `-`.
-pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
+/// Where Claude Code keeps the transcript of session `id` started in folder `cwd` inside config folder `cfg_dir`.
+pub fn claude_transcript_in(cfg_dir: &Path, cwd: &str, id: &str) -> PathBuf {
 	let slug: String = cwd
 		.chars()
 		.map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
 		.collect();
-	agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude")
-		.join("projects")
-		.join(slug)
-		.join(format!("{id}.jsonl"))
+	cfg_dir.join("projects").join(slug).join(format!("{id}.jsonl"))
+}
+
+/// Where Claude Code keeps the transcript of session `id` started in folder `cwd`: `projects/` under its config
+/// folder, in a folder named after `cwd` with every character but ASCII letters and digits made `-`.
+pub fn claude_transcript(home: &Path, cwd: &str, id: &str) -> PathBuf {
+	claude_transcript_in(&agent_dir(home, "CLAUDE_CONFIG_DIR", ".claude"), cwd, id)
 }
 
 /// Where the transcript of session `id` is now: [`claude_transcript`], or the folder the session started in when it
-/// changed its folder since. `id` must be a plain name.
+/// changed its folder since, checking extra account directories too. `id` must be a plain name.
 pub fn claude_transcript_of(home: &Path, cwd: &str, id: &str) -> PathBuf {
-	let path = claude_transcript(home, cwd, id);
-	if path.is_file() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-		return path;
+	let dirs = agent_dirs(home, "claude", "CLAUDE_CONFIG_DIR", ".claude");
+	let primary = claude_transcript_in(&dirs[0], cwd, id);
+	if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+		return primary;
 	}
-	let projects = path
-		.parent()
-		.and_then(Path::parent)
-		.and_then(|p| std::fs::read_dir(p).ok());
-	projects
-		.into_iter()
-		.flatten()
-		.flatten()
-		.map(|e| e.path().join(format!("{id}.jsonl")))
-		.find(|p| p.is_file())
-		.unwrap_or(path)
+	for dir in &dirs {
+		let cand = claude_transcript_in(dir, cwd, id);
+		if cand.is_file() {
+			return cand;
+		}
+	}
+	for dir in &dirs {
+		if let Some(found) = std::fs::read_dir(dir.join("projects"))
+			.ok()
+			.into_iter()
+			.flatten()
+			.flatten()
+			.map(|e| e.path().join(format!("{id}.jsonl")))
+			.find(|p| p.is_file())
+		{
+			return found;
+		}
+	}
+	primary
 }
 
 /// Bytes of Claude Code's settings file read at most.
@@ -223,9 +234,25 @@ pub const AGENT_TIMEOUT_S: u64 = 1800;
 /// reads it as an option: it follows `--` where the CLI takes the prompt as an operand, and elsewhere a prompt that
 /// starts with `-` is refused. Unix only.
 pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
+	let (raw_agent, explicit_acct) = match name.split_once('@') {
+		Some((ag, acct)) if !acct.is_empty() => (ag, Some(acct)),
+		_ => (name, None),
+	};
+	if let Some(acct) = explicit_acct
+		&& !acct
+			.bytes()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+	{
+		return Err(format!("invalid account name {acct:?}"));
+	}
 	// The bool: the prompt is an operand the CLI's parser takes after `--` (commander for claude, clap for codex).
-	let (cli, operand): (&[&str], bool) = match name {
-		"claude" => (&["claude", "-p", "--dangerously-skip-permissions"], true),
+	let (cli, operand, acct_agent): (&[&str], bool, Option<&str>) = match raw_agent {
+		"claude" => (&["claude", "-p", "--dangerously-skip-permissions"], true, Some("claude")),
+		"deepseek" => (
+			&["dsclaude", "-p", "--dangerously-skip-permissions"],
+			true,
+			None,
+		),
 		"codex" => (
 			&[
 				"codex",
@@ -234,17 +261,19 @@ pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
 				"--dangerously-bypass-approvals-and-sandbox",
 			],
 			true,
+			Some("codex"),
 		),
-		"copilot" => (&["copilot", "-s", "--allow-all", "-p"], false),
+		"copilot" => (&["copilot", "-s", "--allow-all", "-p"], false, Some("copilot")),
 		"cursor" => (
 			&["cursor-agent", "-p", "--output-format", "text", "--force", "--trust"],
 			false,
+			Some("cursor"),
 		),
-		"antigravity" | "agy" => (&["agy", "--dangerously-skip-permissions", "-p"], false),
-		"vibe" => (&["vibe", "--auto-approve", "--trust", "-p"], false),
+		"antigravity" | "agy" => (&["agy", "--dangerously-skip-permissions", "-p"], false, Some("agy")),
+		"vibe" => (&["vibe", "--auto-approve", "--trust", "-p"], false, Some("vibe")),
 		_ => {
 			return Err(format!(
-				"unknown agent {name:?}: claude, codex, copilot, cursor, antigravity (agy) or vibe"
+				"unknown agent {name:?}: claude, codex, copilot, cursor, antigravity (agy), vibe or deepseek"
 			));
 		}
 	};
@@ -254,14 +283,26 @@ pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
 		));
 	}
 	// A job starts in an empty scratch folder; the agent works from home. A CLI installed with npm under nvm is on
-	// PATH only after nvm is loaded, which a job's shell never does by itself.
-	let script = r#"cd || exit
-command -v "$1" >/dev/null || for d in "${NVM_DIR:-}" "${XDG_CONFIG_HOME:-$HOME/.config}/nvm" "$HOME/.nvm"; do
+	// PATH only after nvm is loaded, which a job's shell never does by itself. When agent-accounts is on PATH, it
+	// selects an account with quota (or explicit account from agent@account) and fails over on runtime quota limits.
+	let acct_exec = match (acct_agent, explicit_acct) {
+		(Some(ag), Some(acct)) => format!(
+			"if command -v agent-accounts >/dev/null 2>&1; then exec agent-accounts exec {ag} --account {acct} --quiet -- \"$@\"; fi\n"
+		),
+		(Some(ag), None) => format!(
+			"if command -v agent-accounts >/dev/null 2>&1; then exec agent-accounts exec {ag} --auto --retry-on-limit --quiet -- \"$@\"; fi\n"
+		),
+		(None, _) => String::new(),
+	};
+	let script = format!(
+		r#"cd || exit
+command -v "$1" >/dev/null || for d in "${{NVM_DIR:-}}" "${{XDG_CONFIG_HOME:-$HOME/.config}}/nvm" "$HOME/.nvm"; do
 	[ -s "$d/nvm.sh" ] && export NVM_DIR="$d" && . "$d/nvm.sh" >/dev/null 2>&1 && nvm use default >/dev/null 2>&1 && break
 done
-command -v "$1" >/dev/null || { echo "$1 is not installed on $(uname -n)" >&2; exit 127; }
-exec "$@""#;
-	let mut argv: Vec<String> = ["sh", "-c", script, "sh"].map(String::from).to_vec();
+command -v "$1" >/dev/null || {{ echo "$1 is not installed on $(uname -n)" >&2; exit 127; }}
+{acct_exec}exec "$@""#
+	);
+	let mut argv: Vec<String> = vec!["sh".into(), "-c".into(), script, "sh".into()];
 	argv.extend(cli.iter().map(|s| s.to_string()));
 	if operand {
 		argv.push("--".into());
@@ -1121,6 +1162,46 @@ fn agent_dir(home: &Path, var: &str, rel: &str) -> PathBuf {
 	}
 }
 
+/// Root of extra account directories under `$AGENT_ACCOUNTS_DIR` or `$XDG_CONFIG_HOME/agent-accounts`.
+pub fn accounts_root(home: &Path) -> PathBuf {
+	let is_real = sc_config::home_dir().is_ok_and(|h| h == home);
+	if is_real && let Some(v) = std::env::var_os("AGENT_ACCOUNTS_DIR").filter(|s| !s.is_empty()) {
+		return PathBuf::from(v);
+	}
+	if is_real && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+		return PathBuf::from(xdg).join("agent-accounts");
+	}
+	home.join(".config/agent-accounts")
+}
+
+/// Default folder plus every extra account directory for `agent`.
+pub fn agent_dirs(home: &Path, agent: &str, var: &str, rel: &str) -> Vec<PathBuf> {
+	let mut out = vec![agent_dir(home, var, rel)];
+	let key = if agent == "antigravity" { "agy" } else { agent };
+	let mut extras: Vec<PathBuf> = entries(&accounts_root(home).join(key))
+		.filter(|p| p.is_dir() && !file_name(p).starts_with('.') && file_name(p) != "default")
+		.collect();
+	extras.sort();
+	for d in extras {
+		if !out.contains(&d) {
+			out.push(d);
+		}
+	}
+	out
+}
+
+/// Read one environment variable from a process's `/proc/<pid>/environ` when available.
+fn proc_env_var(p: &ProcInfo, key: &str) -> Option<String> {
+	if !p.root.is_absolute() {
+		return None;
+	}
+	let raw = std::fs::read(p.root.join(p.pid.to_string()).join("environ")).ok()?;
+	let prefix = format!("{key}=");
+	raw.split(|b| *b == 0)
+		.find_map(|entry| std::str::from_utf8(entry).ok()?.strip_prefix(&prefix).filter(|s| !s.is_empty()))
+		.map(String::from)
+}
+
 fn read_json(p: &Path) -> Option<Value> {
 	serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
@@ -1147,17 +1228,28 @@ fn file_name(p: &Path) -> String {
 		.unwrap_or_default()
 }
 
-/// Claude Code: `sessions/<pid>.json` with `sessionId`, `cwd`, `startedAt`.
+/// Claude Code: `sessions/<pid>.json` with `sessionId`, `cwd`, `startedAt` across default and extra accounts.
 fn claude_session(files: &Files, p: &ProcInfo) -> Option<Found> {
-	let f = agent_dir(files.home, "CLAUDE_CONFIG_DIR", ".claude")
-		.join("sessions")
-		.join(format!("{}.json", p.pid));
-	let v = read_json(&f)?;
-	Some(Found {
-		id: str_at(&v, "/sessionId")?,
-		cwd: str_at(&v, "/cwd"),
-		started_ms: v.get("startedAt").and_then(Value::as_u64),
-	})
+	let mut dirs = Vec::new();
+	if let Some(d) = proc_env_var(p, "CLAUDE_CONFIG_DIR") {
+		dirs.push(PathBuf::from(d));
+	}
+	for d in agent_dirs(files.home, "claude", "CLAUDE_CONFIG_DIR", ".claude") {
+		if !dirs.contains(&d) {
+			dirs.push(d);
+		}
+	}
+	for base in dirs {
+		let f = base.join("sessions").join(format!("{}.json", p.pid));
+		let Some(v) = read_json(&f) else { continue };
+		let Some(id) = str_at(&v, "/sessionId") else { continue };
+		return Some(Found {
+			id,
+			cwd: str_at(&v, "/cwd"),
+			started_ms: v.get("startedAt").and_then(Value::as_u64),
+		});
+	}
+	None
 }
 
 /// A Codex session file; its first line is read when a process asks for it.
@@ -1192,7 +1284,9 @@ fn rollouts(home: &Path) -> Vec<Rollout> {
 		}
 	}
 	let mut files = Vec::new();
-	walk(&agent_dir(home, "CODEX_HOME", ".codex").join("sessions"), 3, &mut files);
+	for base in agent_dirs(home, "codex", "CODEX_HOME", ".codex") {
+		walk(&base.join("sessions"), 3, &mut files);
+	}
 	let mut files: Vec<(u64, PathBuf)> = files.into_iter().map(|f| (mtime_ms(&f), f)).collect();
 	files.sort_by_key(|f| std::cmp::Reverse(f.0));
 	files.truncate(64);
@@ -1238,7 +1332,9 @@ struct CopilotFolder {
 }
 
 fn copilot_folders(home: &Path) -> Vec<CopilotFolder> {
-	entries(&agent_dir(home, "COPILOT_HOME", ".copilot").join("session-state"))
+	agent_dirs(home, "copilot", "COPILOT_HOME", ".copilot")
+		.into_iter()
+		.flat_map(|base| entries(&base.join("session-state")))
 		.filter_map(|dir| {
 			let ws = dir.join("workspace.yaml");
 			let text = std::fs::read_to_string(&ws).ok()?;
@@ -1279,6 +1375,10 @@ fn cursor_chats(home: &Path) -> Vec<(u64, Found)> {
 		agent_dir(home, "XDG_CONFIG_HOME", ".config").join("cursor/chats"),
 		home.join(".cursor/chats"),
 	];
+	for extra in agent_dirs(home, "cursor", "GROK_HOME", ".grok").into_iter().skip(1) {
+		roots.push(extra.join("cursor/chats"));
+		roots.push(extra.join("chats"));
+	}
 	roots.sort();
 	roots.dedup();
 	roots
@@ -1315,22 +1415,31 @@ fn cursor_session(files: &Files, p: &ProcInfo) -> Option<Found> {
 }
 
 /// Vibe: the lease `logs/session/active/<id>.lock.json` naming this process, with the cwd from
-/// `logs/session/unified/<id>/meta.json`.
+/// `logs/session/unified/<id>/meta.json`, across default and extra accounts.
 fn vibe_session(files: &Files, p: &ProcInfo) -> Option<Found> {
-	let root = agent_dir(files.home, "VIBE_HOME", ".vibe").join("logs/session");
-	let mut leases: Vec<(String, String)> = entries(&root.join("active"))
-		.filter(|f| file_name(f).ends_with(".lock.json"))
-		.filter_map(|f| read_json(&f))
-		.filter(|v| v.get("process_id").and_then(Value::as_u64) == Some(u64::from(p.pid)))
-		.filter_map(|v| {
-			Some((
-				str_at(&v, "/acquired_at").unwrap_or_default(),
-				str_at(&v, "/session_id")?,
-			))
-		})
-		.collect();
-	leases.sort();
-	let (_, id) = leases.pop()?;
+	let mut dirs = Vec::new();
+	if let Some(d) = proc_env_var(p, "VIBE_HOME") {
+		dirs.push(PathBuf::from(d));
+	}
+	for d in agent_dirs(files.home, "vibe", "VIBE_HOME", ".vibe") {
+		if !dirs.contains(&d) {
+			dirs.push(d);
+		}
+	}
+	let mut leases: Vec<(String, String, PathBuf)> = Vec::new();
+	for base in dirs {
+		let root = base.join("logs/session");
+		for f in entries(&root.join("active")).filter(|f| file_name(f).ends_with(".lock.json")) {
+			let Some(v) = read_json(&f) else { continue };
+			if v.get("process_id").and_then(Value::as_u64) != Some(u64::from(p.pid)) {
+				continue;
+			}
+			let Some(id) = str_at(&v, "/session_id") else { continue };
+			leases.push((str_at(&v, "/acquired_at").unwrap_or_default(), id, root.clone()));
+		}
+	}
+	leases.sort_by(|a, b| a.0.cmp(&b.0));
+	let (_, id, root) = leases.pop()?;
 	let cwd = read_json(&root.join("unified").join(&id).join("meta.json"))
 		.and_then(|v| str_at(&v, "/environment/working_directory"));
 	Some(Found {
@@ -1359,14 +1468,26 @@ fn antigravity_history(base: &Path) -> Option<Vec<Found>> {
 }
 
 /// Antigravity: the conversation whose presence lock or database the process holds open, else the newest
-/// prompt from its cwd in `history.jsonl`.
+/// prompt from its cwd in `history.jsonl`, across default and extra accounts.
 fn antigravity_session(files: &Files, p: &ProcInfo) -> Option<Found> {
-	let base = files.home.join(".gemini/antigravity-cli");
+	let mut bases = Vec::new();
+	if let Some(app) = proc_env_var(p, "ANTIGRAVITY_APP_DATA_DIR") {
+		bases.push(PathBuf::from(app));
+	}
+	for gdir in agent_dirs(files.home, "antigravity", "ANTIGRAVITY_GEMINI_DIR", ".gemini") {
+		let b = gdir.join("antigravity-cli");
+		if !bases.contains(&b) {
+			bases.push(b);
+		}
+	}
 	let fds = p.root.join(p.pid.to_string()).join("fd");
 	let held = entries(&fds).filter(|_| p.root.is_absolute()).find_map(|fd| {
 		let target = std::fs::read_link(fd).ok()?;
 		let dir = target.parent()?;
-		(dir == base.join("presence") || dir == base.join("conversations")).then_some(())?;
+		bases
+			.iter()
+			.any(|b| dir == b.join("presence") || dir == b.join("conversations"))
+			.then_some(())?;
 		Some(target.file_stem()?.to_string_lossy().into_owned())
 	});
 	if let Some(id) = held {
@@ -1377,7 +1498,12 @@ fn antigravity_session(files: &Files, p: &ProcInfo) -> Option<Found> {
 		});
 	}
 	let cwd = path_str(&p.cwd);
-	let history = || antigravity_history(&base).unwrap_or_default();
+	let history = || {
+		bases
+			.iter()
+			.flat_map(|b| antigravity_history(b).unwrap_or_default())
+			.collect()
+	};
 	files
 		.antigravity
 		.get_or_init(history)

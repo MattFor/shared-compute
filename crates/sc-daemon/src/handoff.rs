@@ -1288,6 +1288,29 @@ fn claude_mode(configured: &str, home: Option<&Path>) -> (String, Option<String>
 	}
 }
 
+/// Ask `agent-accounts env <agent> --auto --json` on this node which account and config dir to use when opening a
+/// handed-off session; `None` when `agent-accounts` is absent or only the default account is active.
+fn auto_account(path_env: &str, agent: &str) -> Option<(String, PathBuf)> {
+	if !on_path(path_env, "agent-accounts") {
+		return None;
+	}
+	let ag = if agent == "antigravity" { "agy" } else { agent };
+	let out = std::process::Command::new("agent-accounts")
+		.args(["env", ag, "--auto", "--json", "--quiet"])
+		.env("PATH", path_env)
+		.stdin(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.output()
+		.ok()?;
+	if !out.status.success() {
+		return None;
+	}
+	let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+	let account = v.get("account")?.as_str()?.to_string();
+	let dir = PathBuf::from(v.get("dir")?.as_str()?);
+	Some((account, dir))
+}
+
 /// Open one moved session in tmux and tell the person; what became of it.
 async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let fail = |note: String| {
@@ -1305,15 +1328,25 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	let cfg = node.cfg().handoff.clone();
 	let (cwd, own) = local_cwd(st);
 	let cwd_s = cwd.to_string_lossy().into_owned();
-	// Claude Code resumes from a transcript at the path it uses for this folder.
+	let chosen_account = auto_account(&node.path_env(), &st.agent);
+	// Claude Code resumes from a transcript at the path it uses for this folder (and the chosen account's dir).
 	let id_ok = st.id.len() <= 64
 		&& st.id.starts_with(|c: char| c.is_ascii_hexdigit())
 		&& st.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
 	let staged = dir.join("transcript.jsonl");
 	let resumed = (st.agent == "claude" && id_ok)
-		.then(|| sc_config::home_dir().ok())
+		.then(|| {
+			chosen_account
+				.as_ref()
+				.map(|(_, d)| sc_agents::claude_transcript_in(d, &cwd_s, &st.id))
+				.or_else(|| {
+					sc_config::home_dir()
+						.ok()
+						.map(|home| sc_agents::claude_transcript(&home, &cwd_s, &st.id))
+				})
+		})
 		.flatten()
-		.and_then(|home| place_transcript(&staged, &sc_agents::claude_transcript(&home, &cwd_s, &st.id)));
+		.and_then(|target| place_transcript(&staged, &target));
 	let (resumed, other) = resumed.map_or((None, None), |p| (Some(p.bytes), p.other));
 	// How much of the source's transcript it resumes from, when not all of it arrived.
 	let partial = resumed
@@ -1347,7 +1380,7 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 		return fail(format!("the record could not be written: {e}"));
 	}
 	let resume = resumed.then_some(st.id.as_str());
-	let Some(argv) = sc_agents::interactive_argv(&st.agent, resume, &prompt(from, &rec), &mode) else {
+	let Some(mut argv) = sc_agents::interactive_argv(&st.agent, resume, &prompt(from, &rec), &mode) else {
 		return fail(format!(
 			"{} is not an agent this node can open",
 			one_line_name(&st.agent)
@@ -1355,6 +1388,21 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	};
 	if !on_path(&node.path_env(), &argv[0]) {
 		return fail(format!("{} is not on PATH here", argv[0]));
+	}
+	if let Some((acct, _)) = &chosen_account
+		&& acct != "default"
+	{
+		let ag = if st.agent == "antigravity" { "agy" } else { st.agent.as_str() };
+		let mut wrapped = vec![
+			"agent-accounts".to_string(),
+			"exec".to_string(),
+			ag.to_string(),
+			"--account".to_string(),
+			acct.clone(),
+			"--".to_string(),
+		];
+		wrapped.append(&mut argv);
+		argv = wrapped;
 	}
 	let tmux = if cfg.tell.iter().any(|t| t == "tmux") {
 		st.tmux.clone().filter(|t| is_tmux_session(t))
