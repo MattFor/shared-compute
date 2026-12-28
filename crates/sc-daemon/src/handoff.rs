@@ -1392,7 +1392,11 @@ async fn open(node: &Arc<Node>, from: &str, st: &Staged, dir: &Path) -> Opened {
 	if let Some((acct, _)) = &chosen_account
 		&& acct != "default"
 	{
-		let ag = if st.agent == "antigravity" { "agy" } else { st.agent.as_str() };
+		let ag = if st.agent == "antigravity" {
+			"agy"
+		} else {
+			st.agent.as_str()
+		};
 		let mut wrapped = vec![
 			"agent-accounts".to_string(),
 			"exec".to_string(),

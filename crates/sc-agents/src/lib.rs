@@ -247,12 +247,12 @@ pub fn headless_argv(name: &str, prompt: &str) -> Result<Vec<String>, String> {
 	}
 	// The bool: the prompt is an operand the CLI's parser takes after `--` (commander for claude, clap for codex).
 	let (cli, operand, acct_agent): (&[&str], bool, Option<&str>) = match raw_agent {
-		"claude" => (&["claude", "-p", "--dangerously-skip-permissions"], true, Some("claude")),
-		"deepseek" => (
-			&["dsclaude", "-p", "--dangerously-skip-permissions"],
+		"claude" => (
+			&["claude", "-p", "--dangerously-skip-permissions"],
 			true,
-			None,
+			Some("claude"),
 		),
+		"deepseek" => (&["dsclaude", "-p", "--dangerously-skip-permissions"], true, None),
 		"codex" => (
 			&[
 				"codex",
@@ -1198,7 +1198,12 @@ fn proc_env_var(p: &ProcInfo, key: &str) -> Option<String> {
 	let raw = std::fs::read(p.root.join(p.pid.to_string()).join("environ")).ok()?;
 	let prefix = format!("{key}=");
 	raw.split(|b| *b == 0)
-		.find_map(|entry| std::str::from_utf8(entry).ok()?.strip_prefix(&prefix).filter(|s| !s.is_empty()))
+		.find_map(|entry| {
+			std::str::from_utf8(entry)
+				.ok()?
+				.strip_prefix(&prefix)
+				.filter(|s| !s.is_empty())
+		})
 		.map(String::from)
 }
 

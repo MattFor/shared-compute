@@ -755,7 +755,11 @@ fn every_agent_runs_headless() {
 	assert_eq!(acct_argv.last().unwrap(), "hi");
 	let ds_argv = headless_argv("deepseek", "hi").unwrap();
 	assert!(ds_argv.iter().any(|s| s == "dsclaude"), "{ds_argv:?}");
-	assert!(headless_argv("claude@bad/name", "p").unwrap_err().contains("invalid account"));
+	assert!(
+		headless_argv("claude@bad/name", "p")
+			.unwrap_err()
+			.contains("invalid account")
+	);
 	assert!(headless_argv("nope", "p").unwrap_err().contains("unknown agent"));
 }
 

@@ -826,7 +826,10 @@ fn extra_files(agent: &str, home: &Path) -> Vec<Files> {
 					d.join("settings.json"),
 					d.join("settings.json"),
 					Format::Json,
-					Mcp::Command("claude mcp add -s user shared-compute -- shared-compute mcp", Some(d.join(".claude.json"))),
+					Mcp::Command(
+						"claude mcp add -s user shared-compute -- shared-compute mcp",
+						Some(d.join(".claude.json")),
+					),
 					Some(d.join("skills")),
 				),
 				"codex" => (
@@ -861,7 +864,10 @@ fn extra_files(agent: &str, home: &Path) -> Vec<Files> {
 					d.join("config/hooks.json"),
 					d.join("config/hooks.json"),
 					Format::Json,
-					Mcp::Command("agy mcp add shared-compute shared-compute mcp", Some(d.join("config/mcp_config.json"))),
+					Mcp::Command(
+						"agy mcp add shared-compute shared-compute mcp",
+						Some(d.join("config/mcp_config.json")),
+					),
 					Some(d.join("config/skills")),
 				),
 				_ => return None,
