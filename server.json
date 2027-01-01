@@ -3,6 +3,7 @@
   "name": "io.github.MattFor/shared-compute",
   "description": "Mesh daemon and MCP server for coding agents to message peers and run jobs across machines",
   "title": "Shared Compute",
+  "websiteUrl": "https://sharedcompute.mattfor.com",
   "repository": {
     "url": "https://github.com/MattFor/shared-compute",
     "source": "github"
