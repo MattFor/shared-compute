@@ -3158,6 +3158,65 @@ fn reload_applies_hand_edits_keeps_old_config_on_error_and_starts_no_daemon() {
 	assert!(procs(&a.home).is_empty(), "daemon --reload started a daemon");
 }
 
+/// An executor whose daemon is killed and comes back at once has none of its jobs: each `run` that waits for one ends
+/// and says so, with and without `jobs.resume`, for a job that ran there and for one that waited for its slot.
+#[cfg(unix)]
+#[test]
+fn a_job_ends_when_its_executors_daemon_comes_back_without_it() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "b" {
+			c.jobs.admit = sc_config::Admit::Slots;
+			c.jobs.max_jobs = Some(1);
+		}
+	});
+	let (b, d) = (m.node("b"), m.node("d"));
+	let states = || -> Vec<String> {
+		let jobs = d.json(&["jobs"]);
+		let on_b = jobs.as_array().unwrap().iter().filter(|j| j["executor"] == "b");
+		on_b.map(|j| j["state"].as_str().unwrap().to_string()).collect()
+	};
+	for resume in ["true", "false"] {
+		if resume == "false" {
+			for n in [b, d] {
+				n.ok(&["config", "set", "jobs.resume", "false"]);
+				n.ok(&["daemon", "--stop"]);
+				n.start();
+			}
+		}
+		until("d to see b's settings", || {
+			let v = d.json(&["nodes"]);
+			v.as_array().unwrap().iter().any(|n| {
+				n["info"]["name"] == "b" && n["online"] == true && n["info"]["job_resume"] == (resume == "true")
+			})
+		});
+		let args = [
+			"run",
+			"--on",
+			"b",
+			"--no-inputs",
+			"--no-return",
+			"--queue",
+			"300",
+			"--",
+			"sleep",
+			"600",
+		];
+		std::thread::scope(|s| {
+			let first = s.spawn(|| finish(d.command(&args, false), "", 2 * WAIT));
+			until("the first job to run", || states().iter().any(|j| j == "running"));
+			let second = s.spawn(|| finish(d.command(&args, false), "", 2 * WAIT));
+			until("the second job to wait", || states().iter().any(|j| j == "queued"));
+			b.kill();
+			b.start();
+			for (what, run) in [("running", first), ("queued", second)] {
+				let o = run.join().unwrap();
+				let gone = o.stderr.contains("restarted and lost the job") || o.stderr.contains("is not held for you");
+				assert!(o.code != Some(0) && gone, "resume {resume}, {what}: {}", o.stderr);
+			}
+		});
+	}
+}
+
 /// A `run` client goes on through a killed daemon (it starts the next one itself) and through `daemon --restart` of
 /// the node that asked for the job: the output once and in order, the exit code and the file come back. So does a
 /// background job of the MCP server. A restart still cancels a job on an executor without `job_resume`, and
