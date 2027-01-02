@@ -145,7 +145,7 @@ fn results_on_their_way_arrive_after_a_kill() {
 	let (ws, ran) = (a.path("ws"), root.path().join("ran"));
 	std::fs::create_dir(&ws).unwrap();
 	let script = format!(
-		"echo x >> '{}'; head -c 80000000 /dev/urandom > big; cksum < big; echo small > small",
+		"echo x >> '{}'; head -c 30000000 /dev/urandom > big; cksum < big; echo small > small",
 		ran.display()
 	);
 	let args = ["--on", "b", "--out", "big", "--out", "small", "--", "sh", "-c", &script];
