@@ -576,9 +576,11 @@ async fn a_node_holds_so_many_ended_detached_jobs() {
 async fn output_survives_results_that_fail() {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
 	let (home, job) = (tempfile::tempdir().unwrap(), JobId::random());
-	let away: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| false);
+	let up = Arc::new(AtomicBool::new(false));
+	let u = up.clone();
+	let reach: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| u.load(Ordering::SeqCst));
 	let max_mb = Arc::new(AtomicU64::new(1));
-	let spool = crate::resume::Spool::new(home.path(), job, max_mb, away).unwrap();
+	let spool = crate::resume::Spool::new(home.path(), job, max_mb, reach.clone()).unwrap();
 	let log = Arc::new(crate::resume::Log::new(
 		kill.clone(),
 		crate::run::Flow::new(false),
@@ -595,11 +597,16 @@ async fn output_survives_results_that_fail() {
 	log.send(&tx, "alpha", job, input("gone.txt", b"x")).await;
 	results.fail();
 	log.send(&tx, "alpha", job, JobMsg::Done).await;
+	// The origin is back and asks for all of it: a task that `send` started may still run, and then it answers.
+	up.store(true, Ordering::SeqCst);
 	log.resume(0);
-	log.serve(&tx, "alpha", job, &|_| true).await.unwrap();
-	let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
-		.map(|(_, f)| (f.seq, f.msg))
-		.collect();
+	log.serve(&tx, "alpha", job, &*reach).await.unwrap();
+	let mut sent = std::collections::BTreeMap::new();
+	while sent.len() < 3 {
+		let f = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+		let (_, f) = f.expect("a frame").expect("frames");
+		sent.insert(f.seq, f.msg);
+	}
 	assert_eq!(
 		sent.iter().map(|(s, m)| (*s, cbor(m))).collect::<Vec<_>>(),
 		[
