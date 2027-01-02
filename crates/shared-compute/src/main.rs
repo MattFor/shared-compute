@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_mcp::{connect, unexpected};
-use sc_proto::api::{ApiRequest, ApiResponse};
+use sc_proto::api::{ApiRequest, ApiResponse, PRIORITY_MAX};
 use sc_proto::{ChatTarget, Notice, SessionAddr};
 use std::path::{Path, PathBuf};
 
@@ -594,6 +594,11 @@ struct RunArgs {
 	/// Most jobs of the array at once (default: as many as the machines take).
 	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
 	parallel: u32,
+	/// Start it before this machine's waiting detached jobs with a lower one (-100 to 100); equal ones take turns by
+	/// session.
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0, allow_negative_numbers = true,
+		value_parser = clap::value_parser!(i32).range(-PRIORITY_MAX as i64..=PRIORITY_MAX as i64))]
+	priority: i32,
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
@@ -651,6 +656,10 @@ struct JobSetArgs {
 	/// Most jobs of the array at once (0: as many as the machines take); what runs goes on.
 	#[arg(long, value_name = "N", group = "change")]
 	parallel: Option<u32>,
+	/// Start it before this machine's waiting detached jobs with a lower one (-100 to 100).
+	#[arg(long, value_name = "N", group = "change", allow_negative_numbers = true,
+		value_parser = clap::value_parser!(i32).range(-PRIORITY_MAX as i64..=PRIORITY_MAX as i64))]
+	priority: Option<i32>,
 	/// Time limit from the start of the command: 90s, 10m, 2h (0: the machine's own).
 	#[arg(long, value_name = "DUR", group = "change", value_parser = parse_duration_or_0)]
 	timeout: Option<u64>,

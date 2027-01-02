@@ -11,10 +11,13 @@ use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_jobs::{Extra, Files, NotNow, Unstarted};
-use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, RunRequest};
+use sc_proto::api::{
+	ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest,
+};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -142,6 +145,7 @@ struct Head {
 	items: Vec<String>,
 	retries: u32,
 	parallel: u32,
+	priority: i32,
 	queue_s: Option<u64>,
 	/// The session it belongs to.
 	tell: Option<SessionAddr>,
@@ -177,6 +181,9 @@ impl Head {
 			(Some(s), false) => format!("message to {}:{}", s.agent, s.id),
 			_ => "no message".into(),
 		});
+		if self.priority != 0 {
+			all.push(format!("priority {}", self.priority));
+		}
 		all.join(", ")
 	}
 
@@ -617,6 +624,31 @@ impl State {
 		self.batches.insert(id, b);
 	}
 
+	/// The batches with a job that may place now, the first to place first: by priority, then the session and then the
+	/// batch that got a place longest ago.
+	fn order(&self, now: u64) -> Vec<JobId> {
+		let session = |b: &Batch| b.head.tell.as_ref().map(|s| (s.agent.clone(), s.id.clone()));
+		let mut turns = HashMap::new();
+		for b in self.batches.values() {
+			let t = turns.entry(session(b)).or_insert(0);
+			*t = b.turn.max(*t);
+		}
+		let due = self.batches.iter().filter(|(_, b)| b.due(now));
+		let mut due: Vec<_> = due
+			.map(|(id, b)| {
+				(
+					Reverse(b.head.priority),
+					turns[&session(b)],
+					b.turn,
+					b.head.created_ms,
+					*id,
+				)
+			})
+			.collect();
+		due.sort_unstable();
+		due.into_iter().map(|d| d.4).collect()
+	}
+
 	/// The batches that one which did not end waits for, or waited for: the next daemon asks again.
 	fn awaited(&self) -> HashSet<JobId> {
 		let open = self.batches.values().filter(|b| b.req.is_some());
@@ -950,6 +982,7 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		)
 	}
 	lost_after(d.lost_after_s)?;
+	priority(d.priority)?;
 	let id = JobId::random();
 	let head = Head {
 		command: req.listed(),
@@ -961,6 +994,8 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		},
 		retries: d.retries,
 		parallel: d.parallel,
+		priority: d.priority,
+		quiet: d.quiet,
 		// Waiting is this node's part: a node that is full now must not hold the job back from another.
 		queue_s: req.queue_s.take(),
 		tell: d.tell.map(|s| SessionAddr {
@@ -1011,12 +1046,20 @@ fn lost_after(s: Option<u64>) -> Result<()> {
 	Ok(())
 }
 
+fn priority(p: i32) -> Result<()> {
+	if !(-PRIORITY_MAX..=PRIORITY_MAX).contains(&p) {
+		bail!("a priority is -{PRIORITY_MAX} to {PRIORITY_MAX}, not {p}")
+	}
+	Ok(())
+}
+
 /// `JobSet`: written down, then in force. The job's line, whose note says what holds now.
 pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<JobSummary> {
 	if c == JobChange::default() {
 		bail!("nothing to change")
 	}
 	lost_after(c.lost_after_s)?;
+	priority(c.priority.unwrap_or(0))?;
 	let d = &node.detached;
 	let one = d.setting.lock().await;
 	let found = {
@@ -1053,6 +1096,7 @@ pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<Jo
 	};
 	head.retries = c.retries.unwrap_or(head.retries);
 	head.parallel = c.parallel.unwrap_or(head.parallel);
+	head.priority = c.priority.unwrap_or(head.priority);
 	head.lost_after_s = c.lost_after_s.or(head.lost_after_s);
 	head.timeout_s = c.timeout_s.or(head.timeout_s);
 	if let Some(tell) = c.tell {
@@ -1441,14 +1485,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 		let mut guard = lock(&d.st);
 		let st = &mut *guard;
 		st.rooms.apply(&node.me, &mut nodes);
-		let mut order: Vec<(u64, u64, JobId)> = st
-			.batches
-			.iter()
-			.filter(|(_, b)| b.due(now))
-			.map(|(id, b)| (b.turn, b.head.created_ms, *id))
-			.collect();
-		order.sort();
-		for (.., id) in order {
+		for id in st.order(now) {
 			let Some(b) = st.batches.get_mut(&id) else { continue };
 			let (Some(&(at, i)), Some(base)) = (b.queue.first(), b.req.clone()) else {
 				continue;
@@ -2704,6 +2741,46 @@ mod tests {
 		fs::remove_file(dir.path().join(a.to_string()).join("request.json")).unwrap();
 		d.gates();
 		assert!(due(&d));
+	}
+
+	#[test]
+	fn jobs_place_by_priority_then_in_turns_of_their_sessions() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut ids = Vec::new();
+		for (n, session, priority) in [
+			(1, Some("big"), 0),
+			(2, Some("big"), 0),
+			(3, Some("big"), 0),
+			(4, Some("small"), 0),
+			(5, None, 0),
+			(6, Some("small"), -1),
+			(7, Some("big"), 2),
+		] {
+			let id = waiting(dir.path(), n, &["a", "b"], &[]);
+			let file = dir.path().join(id.to_string()).join("head.json");
+			let mut head: Head = read_json(&file).unwrap().unwrap();
+			(head.created_ms, head.priority) = (n.into(), priority);
+			head.tell = session.map(|s| SessionAddr {
+				agent: "claude".into(),
+				id: s.into(),
+				node: "me".into(),
+			});
+			put(&file, &head).unwrap();
+			ids.push(id);
+		}
+		let d = Detached::load(dir.path().into(), 1);
+		// Places one job after another, as `pick` does.
+		let mut placed = Vec::new();
+		let mut st = lock(&d.st);
+		while let Some(id) = st.order(now_ms()).first().copied() {
+			st.turn += 1;
+			let turn = st.turn;
+			let b = st.batches.get_mut(&id).unwrap();
+			b.turn = turn;
+			b.queue.pop_first();
+			placed.push(ids.iter().position(|i| *i == id).unwrap() + 1);
+		}
+		assert_eq!(placed, [7, 7, 4, 5, 1, 4, 5, 2, 3, 1, 2, 3, 6, 6]);
 	}
 
 	#[test]

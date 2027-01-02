@@ -54,11 +54,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	}
 	if a.detach {
 		let mut c = connect(paths, true).await?;
-		let tell = if a.quiet {
-			None
-		} else {
-			sc_mcp::my_session(paths, &mut c).await
-		};
+		let tell = sc_mcp::my_session(paths, &mut c).await;
 		let mut after = Vec::new();
 		for j in &a.after {
 			after.push(sc_mcp::resolve_job(&mut c, j).await?);
@@ -71,6 +67,8 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			tell,
 			lost_after_s: a.lost_after,
 			after,
+			quiet: a.quiet,
+			priority: a.priority,
 		});
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,
@@ -157,6 +155,7 @@ pub async fn set(paths: &Paths, a: JobSetArgs, json: bool) -> Result<()> {
 		retries: a.retries,
 		lost_after_s: a.lost_after,
 		parallel: a.parallel,
+		priority: a.priority,
 		timeout_s: a.timeout,
 		tell: (a.tell || a.quiet).then_some(a.tell),
 		session: if a.tell {

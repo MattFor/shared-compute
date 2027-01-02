@@ -430,8 +430,12 @@ for `jobs.lost_after_s` (5 minutes), or for the time `--lost-after` gives (`--lo
 comes back, also when its machine does. Without a retry left the job waits for its machine, up to `jobs.detach_grace_s`.
 Its session then gets one message with the command that runs the job elsewhere at once.
 
-`jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`, `--timeout` and
-`--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
+`jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`,
+`--priority`, `--timeout` and `--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
+
+Sessions take turns when their detached jobs wait for a slot, so a long array does not hold up another session's job.
+`--priority N` (-100 to 100, default 0) puts a job before all with a lower one, which wait as long as such jobs fill the
+slots. It stops nothing that runs, and counts only among the jobs of this machine.
 
 `--after ID` starts the job once job or array ID ended with 0, and may be given more than once. When ID ends otherwise,
 the job fails without a run.

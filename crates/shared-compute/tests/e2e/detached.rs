@@ -983,11 +983,15 @@ fn mcp_hands_jobs_to_the_daemon() {
 	let (t, failed) = call(&mut first, "run_job", run);
 	assert!(!failed, "{t}");
 	let after = id_in(&t);
-	let args = json!({"job": after, "retries": 4, "timeout_s": 90});
+	let args = json!({"job": after, "retries": 4, "timeout_s": 90, "priority": 101});
+	let (t, failed) = call(&mut first, "adjust_job", args);
+	assert!(failed && t.contains("-100 to 100"), "{t}");
+	let args = json!({"job": after, "retries": 4, "timeout_s": 90, "priority": -7});
 	let (t, failed) = call(&mut first, "adjust_job", args);
 	assert!(
 		!failed
 			&& t.contains("4 retries, lost after 60 s, time limit 90 s")
+			&& t.contains("priority -7")
 			&& t.contains(&format!("waits for job {own}")),
 		"{t}"
 	);
@@ -1068,4 +1072,48 @@ fn a_job_on_the_node_itself_is_lost_with_its_daemon() {
 	);
 	assert_eq!(listed(&a, &twice)["attempt"], 2);
 	assert_eq!(listed(&a, &waiting)["state"], "waiting");
+}
+
+/// One slot, and a session with many jobs: another session's job is next, and a priority given or changed goes first.
+#[cfg(target_os = "linux")]
+#[test]
+fn sessions_take_turns_and_a_priority_goes_first() {
+	let root = scratch();
+	// A node knows its own slots at once: no try of a full one costs a turn.
+	let a = Node::lone(root.path(), |c| c.jobs.max_jobs = Some(1));
+	let (d, _stop) = (&a, Stops(&a));
+	let (ws, marks) = folders(d);
+	let (gate, ran) = (marks.join("gate"), marks.join("ran"));
+	let submit = |session: &str, name: &str, more: &str| {
+		let script = format!("echo {name} >> '{}'; {}", ran.display(), hold(&gate));
+		let run = format!(
+			"cd '{}' && {} run --detach --no-inputs --no-return {more} -- sh -c {}",
+			ws.display(),
+			q(BIN),
+			q(&script)
+		);
+		in_session(d, session, &run)
+	};
+	let mut ids = vec![submit("big", "first", "")];
+	until("the slot to be taken", || lines(&ran).len() == 1);
+	for (session, name, more) in [
+		("big", "big1", "--array 2"),
+		("big", "big2", ""),
+		("big", "changed", ""),
+		("third", "last", "--priority -1"),
+		("small", "small", "--quiet"),
+		("big", "urgent", "--priority 5"),
+	] {
+		ids.push(submit(session, name, more));
+	}
+	let o = d.ok(&["jobs", "set", &ids[3], "--priority", "3"]);
+	assert!(o.stdout.contains("priority 3"), "{}", o.stdout);
+	assert_eq!(d.sc(&["jobs", "set", &ids[3], "--priority", "101"]).code, Some(2));
+	std::fs::write(&gate, "").unwrap();
+	let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+	let o = wait(d, &all);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	let want = ["first", "urgent", "changed", "small", "big1", "big2", "big1", "last"];
+	assert_eq!(lines(&ran), want);
+	assert!(d.inbox("claude:small").is_empty(), "quiet, though its session is known");
 }
