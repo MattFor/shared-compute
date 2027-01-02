@@ -11,7 +11,7 @@ use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_jobs::{Extra, Files, NotNow, Unstarted};
-use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobEvent, JobSummary, NodeStatus, RunRequest};
+use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
 use serde::{Deserialize, Serialize};
@@ -30,14 +30,21 @@ use tracing::{info, warn};
 const PLACING: usize = 4;
 /// How often a waiting job looks for a node: the mesh has no event for a beat that shows new room.
 const LOOK: Duration = Duration::from_secs(1);
-/// The same while none waits.
+/// The same while none waits or runs.
 const IDLE: Duration = Duration::from_secs(30);
+/// How often a job tries a far node that looks full: without a direct link it tells its room every 5 minutes only.
+const ASK: Duration = Duration::from_secs(10);
 /// A job placed this long ago no longer counts as placing, whatever it waits for there.
-const PLACED: Duration = Duration::from_secs(10);
+const PLACED: Duration = Duration::from_secs(3);
 /// Pause before the run after a lost one: this, doubled up to the second.
-const RETRY_MS: (u64, u64) = (2_000, 300_000);
+const RETRY_MS: (u64, u64) = (2_000, 60_000);
 /// The same after every node refused the job.
-const REFUSED_MS: (u64, u64) = (1_000, 30_000);
+const REFUSED_MS: (u64, u64) = (1_000, 5_000);
+/// The links of a daemon that just started need this long: no node counts as silent for less.
+const LINKS: Duration = Duration::from_secs(10);
+/// Most jobs one job waits for, and the longest silence one may allow.
+const AFTER_MAX: usize = 1_000;
+const LOST_MAX_S: u64 = 604_800;
 /// Times a job may fail before its command began, for a reason that may pass, until it counts as failed.
 const STRIKES: u32 = 3;
 /// Ended jobs (an array is one) and ended jobs of arrays that stay listed.
@@ -47,7 +54,7 @@ const ITEM_MAX: usize = 100 << 10;
 /// A job that runs here counts against the measured room this long: then the measurement shows it.
 const YOUNG: Duration = Duration::from_secs(45);
 /// Pause between two tries to write down an end, or output (a full disk, too many open files).
-const WRITE_AGAIN: Duration = Duration::from_secs(5);
+const WRITE_AGAIN: Duration = Duration::from_secs(2);
 /// How often a followed log is read for more.
 const FOLLOW: Duration = Duration::from_millis(200);
 /// Bytes of a log in one answer.
@@ -93,9 +100,20 @@ struct Item {
 	started_ms: u64,
 	ended_ms: u64,
 	note: String,
+	/// The run whose silent node its session was told of.
+	told: u32,
 	/// A task of this daemon runs it.
 	#[serde(skip)]
 	live: bool,
+	/// Seconds of silence of its node that the origin was told to bear.
+	#[serde(skip)]
+	bears: Option<u64>,
+	/// What becomes of it, while its node is silent.
+	#[serde(skip)]
+	away: String,
+	/// The `Head::timeout_s` its run has.
+	#[serde(skip)]
+	limit: Option<u64>,
 	/// The run of that task is counted in `runs`.
 	#[serde(skip)]
 	counted: bool,
@@ -122,7 +140,46 @@ struct Head {
 	retries: u32,
 	parallel: u32,
 	queue_s: Option<u64>,
+	/// The session it belongs to.
 	tell: Option<SessionAddr>,
+	/// That session gets no message.
+	quiet: bool,
+	/// `None`: the one of the config.
+	lost_after_s: Option<u64>,
+	after: Vec<JobId>,
+	/// The time limit `jobs set` gave it (0: the node's own); `None`: that of the request.
+	timeout_s: Option<u64>,
+}
+
+impl Head {
+	/// What of it `jobs set` changes, in words.
+	fn rules(&self, req: Option<&RunRequest>, lost_after_s: u64) -> String {
+		let mut all = vec![
+			format!("{} retries", self.retries),
+			format!("lost after {} s", self.lost_after_s.unwrap_or(lost_after_s)),
+		];
+		if !self.items.is_empty() {
+			all.push(match self.parallel {
+				0 => "any number at once".into(),
+				n => format!("{n} at once"),
+			});
+		}
+		all.push(
+			match self.timeout_s.or(req.and_then(|r| r.timeout_s)).filter(|t| *t > 0) {
+				None => "the node's own time limit".into(),
+				Some(t) => format!("time limit {t} s"),
+			},
+		);
+		all.push(match (&self.tell, self.quiet) {
+			(Some(s), false) => format!("message to {}:{}", s.agent, s.id),
+			_ => "no message".into(),
+		});
+		all.join(", ")
+	}
+
+	fn told(&self) -> Option<&SessionAddr> {
+		self.tell.as_ref().filter(|_| !self.quiet)
+	}
 }
 
 /// A plain detached job or an array.
@@ -136,7 +193,9 @@ struct Batch {
 	active: u32,
 	/// What its items run; `None` once it ended.
 	req: Option<Arc<RunRequest>>,
-	/// Its end could not be told, which is logged once.
+	/// What it waits for ended with 0.
+	ready: bool,
+	/// A message or an end could not be kept, which is logged once.
 	untold: bool,
 	files: Arc<Files>,
 	/// When it last got a place: the one that waits longest goes first.
@@ -157,6 +216,7 @@ impl Batch {
 			.collect();
 		Self {
 			dir,
+			ready: head.after.is_empty(),
 			head,
 			items,
 			queue: BTreeSet::new(),
@@ -180,6 +240,7 @@ impl Batch {
 
 	fn due(&self, now: u64) -> bool {
 		self.req.is_some()
+			&& self.ready
 			&& (self.head.parallel == 0 || self.active < self.head.parallel)
 			&& self.queue.first().is_some_and(|q| q.0 <= now)
 	}
@@ -222,6 +283,9 @@ impl Batch {
 		let mut note = vec![t.note.as_str()];
 		if t.at == At::Waiting {
 			note.push(&self.why);
+		}
+		if state == "away" {
+			note.push(&t.away);
 		}
 		note.retain(|n| !n.is_empty());
 		let until = if t.at.ended() { t.ended_ms } else { now_ms() };
@@ -301,6 +365,9 @@ impl Batch {
 		if state == "waiting" && !self.why.is_empty() {
 			note = format!("{note}; {}", self.why);
 		}
+		if let Some(t) = self.items.iter().find(|t| t.live && !t.away.is_empty()) {
+			note = format!("{note}; {}", t.away);
+		}
 		let started = self.items.iter().map(|t| t.started_ms).filter(|t| *t > 0).min();
 		let started_ms = started.unwrap_or(self.head.created_ms);
 		let until = if self.ended() { self.ended_ms() } else { now_ms() };
@@ -377,6 +444,9 @@ impl Batch {
 	/// What item `i` runs.
 	fn request(&self, i: usize) -> Option<RunRequest> {
 		let mut req = (**self.req.as_ref()?).clone();
+		if let Some(t) = self.head.timeout_s {
+			req.timeout_s = (t > 0).then_some(t);
+		}
 		if let Some(item) = self.head.items.get(i) {
 			let literal = sc_config::text::glob_escape(item);
 			for w in &mut req.argv {
@@ -403,6 +473,7 @@ impl Batch {
 			t.runs += more;
 			t.node = node.into();
 			t.note.clear();
+			t.away.clear();
 		})
 		.context("writing down that the job goes to a node")
 	}
@@ -526,6 +597,8 @@ struct State {
 	turn: u64,
 	/// When a job last went to a far node that looked full: see [`pick`].
 	tried: Option<Instant>,
+	/// Since when each node with a job of this one is silent.
+	silent: HashMap<String, Instant>,
 }
 
 impl State {
@@ -534,6 +607,14 @@ impl State {
 			self.index.insert(*j, (id, i));
 		}
 		self.batches.insert(id, b);
+	}
+
+	/// The batches that one which did not end waits for, or waited for: the next daemon asks again.
+	fn awaited(&self) -> HashSet<JobId> {
+		let open = self.batches.values().filter(|b| b.req.is_some());
+		open.flat_map(|b| &b.head.after)
+			.map(|a| self.index.get(a).map_or(*a, |(b, _)| *b))
+			.collect()
 	}
 }
 
@@ -546,6 +627,8 @@ pub(crate) struct Detached {
 	/// Counts changes of state, for `JobWait`.
 	changed: watch::Sender<u64>,
 	stopping: AtomicBool,
+	/// Held by the one `JobSet` that changes a head.
+	setting: tokio::sync::Mutex<()>,
 	placing: Arc<Semaphore>,
 	/// Most bytes of one log.
 	log_max: u64,
@@ -676,6 +759,7 @@ impl Detached {
 			poke: Notify::new(),
 			changed: watch::channel(0).0,
 			stopping: false.into(),
+			setting: tokio::sync::Mutex::default(),
 			placing: Arc::new(Semaphore::new(PLACING)),
 			log_max: log_mb.saturating_mul(1 << 20),
 			unread,
@@ -687,7 +771,8 @@ impl Detached {
 		self.stopping.store(true, Ordering::SeqCst);
 	}
 
-	fn news(&self) {
+	/// Something the jobs go by changed: what they wait for, the config, a setting.
+	pub fn news(&self) {
 		self.changed.send_modify(|n| *n = n.wrapping_add(1));
 		self.poke.notify_one();
 	}
@@ -792,7 +877,7 @@ impl Detached {
 		let found = {
 			let st = lock(&self.st);
 			let b = st.batches.get(&id).filter(|b| b.req.is_some() && b.ended());
-			b.map(|b| (b.head.tell.clone(), b.message(me, id), b.dir.clone()))
+			b.map(|b| (b.head.told().cloned(), b.message(me, id), b.dir.clone()))
 		};
 		let Some((to, text, dir)) = found else { return };
 		let on_disk = async |f: fn(&Path) -> std::io::Result<()>| -> Result<()> {
@@ -842,6 +927,16 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 	if let Some(i) = d.items.iter().position(|i| i.contains('\0') || i.len() > ITEM_MAX) {
 		bail!("item {i} holds a NUL or is longer than {ITEM_MAX} bytes")
 	}
+	if d.after.len() > AFTER_MAX {
+		bail!("a job waits for at most {AFTER_MAX} others, not {}", d.after.len())
+	}
+	if let Some(a) = d.after.iter().find(|a| node.detached.find(**a).is_none()) {
+		bail!(
+			"no detached job {} here to wait for: `shared-compute jobs` lists them",
+			a.short()
+		)
+	}
+	lost_after(d.lost_after_s)?;
 	let id = JobId::random();
 	let head = Head {
 		command: req.listed(),
@@ -860,6 +955,9 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 			..s
 		}),
 		items: d.items,
+		lost_after_s: d.lost_after_s,
+		after: d.after,
+		..Default::default()
 	};
 	if !head.items.is_empty() {
 		(req.shared, req.return_changed) = (true, false);
@@ -891,6 +989,409 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 	info!("detached job {} taken, {} items", id.short(), jobs.len());
 	node.detached.news();
 	Ok((id, jobs))
+}
+
+fn lost_after(s: Option<u64>) -> Result<()> {
+	if s.is_some_and(|s| s > LOST_MAX_S) {
+		bail!("a node may be silent for at most {LOST_MAX_S} s")
+	}
+	Ok(())
+}
+
+/// `JobSet`: written down, then in force. The job's line, whose note says what holds now.
+pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<JobSummary> {
+	if c == JobChange::default() {
+		bail!("nothing to change")
+	}
+	lost_after(c.lost_after_s)?;
+	let d = &node.detached;
+	let one = d.setting.lock().await;
+	let found = {
+		let st = lock(&d.st);
+		match st.batches.get(&job) {
+			Some(b) if b.ended() => bail!("job {} ended already", job.short()),
+			Some(b) => Some((b.dir.clone(), b.head.clone())),
+			None => {
+				if let Some((b, _)) = st.index.get(&job) {
+					bail!("{} is a job of array {}: change the array", job.short(), b.short())
+				}
+				None
+			}
+		}
+	};
+	let Some((dir, mut head)) = found else {
+		drop(one);
+		let only_time = JobChange {
+			timeout_s: c.timeout_s,
+			..Default::default()
+		};
+		let running = || node.origin.running().into_iter().find(|j| j.job == job.to_string());
+		if running().is_none() {
+			bail!("no job {} that this node asked for runs", job.short())
+		}
+		let Some(t) = c.timeout_s.filter(|_| c == only_time) else {
+			bail!("{} is not a detached job: only its time limit can change", job.short())
+		};
+		let holds = node.origin.adjust(job, t).await?;
+		return Ok(JobSummary {
+			note: Some(format!("time limit {holds} s")),
+			..running().with_context(|| format!("job {} ended already", job.short()))?
+		});
+	};
+	head.retries = c.retries.unwrap_or(head.retries);
+	head.parallel = c.parallel.unwrap_or(head.parallel);
+	head.lost_after_s = c.lost_after_s.or(head.lost_after_s);
+	head.timeout_s = c.timeout_s.or(head.timeout_s);
+	if let Some(tell) = c.tell {
+		if let Some(s) = c.session.filter(|_| tell) {
+			head.tell = Some(SessionAddr {
+				node: node.me.clone(),
+				..s
+			});
+		}
+		if tell && head.tell.is_none() {
+			bail!("no agent session started the job or asks now: there is none to tell")
+		}
+		head.quiet = !tell;
+	}
+	let new = head.clone();
+	tokio::task::spawn_blocking(move || -> Result<()> {
+		put(&dir.join("head.json"), &new)?;
+		let _ = sc_config::os::sync_dir(&dir);
+		Ok(())
+	})
+	.await?
+	.context("keeping the change")?;
+	d.item(job, 0, |b, _| b.head = head);
+	drop(one);
+	info!("detached job {} has new settings", job.short());
+	let mut kept = BTreeSet::new();
+	if let Some(t) = c.timeout_s {
+		let runs = d.item(job, 0, |b, _| {
+			let t = b
+				.items
+				.iter()
+				.filter(|t| t.live && matches!(t.at, At::Placed | At::Running));
+			t.map(|t| (t.i, t.node.clone())).collect::<Vec<_>>()
+		});
+		let mut asked = JoinSet::new();
+		for (i, on) in runs.unwrap_or_default() {
+			let node = node.clone();
+			asked.spawn(async move { (limit(&node, job, i).await, on) });
+		}
+		while let Some(r) = asked.join_next().await {
+			match r {
+				Ok((Ok(holds), on)) if t > 0 && holds != t => {
+					kept.insert(format!("{on} allows {holds} s"));
+				}
+				Ok((Err(_), on)) if !node.mesh.reachable(&on) => {
+					kept.insert(format!("{on} is away and gets the time limit when it is back"));
+				}
+				Ok((Err(e), _)) => {
+					kept.insert(format!("{e:#}"));
+				}
+				_ => {}
+			}
+		}
+	}
+	d.news();
+	let reach = |n: &str| node.mesh.reachable(n);
+	let st = lock(&d.st);
+	let b = st.batches.get(&job).context("the job was forgotten meanwhile")?;
+	let mut line = b.line(&node.me, job, &reach);
+	let mut note = vec![b.head.rules(b.req.as_deref(), node.cfg().jobs.lost_after_s)];
+	note.extend(kept);
+	note.extend(line.note.take());
+	line.note = Some(note.join("; "));
+	Ok(line)
+}
+
+/// Give the run of item `i` the time limit its batch has now; what its node holds to.
+async fn limit(node: &Arc<Node>, batch: JobId, i: usize) -> Result<u64> {
+	let d = &node.detached;
+	let asked = d.item(batch, i, |b, i| Some((b.head.jobs[i], b.head.timeout_s?)));
+	let Some((job, t)) = asked.flatten() else {
+		bail!("no such job")
+	};
+	let r = node.origin.adjust(job, t).await;
+	d.item(batch, i, |b, i| {
+		let it = &mut b.items[i];
+		// A node that is there and refuses does so again; before its command begins, it may not know the job yet.
+		let over = r.is_ok() || (it.at == At::Running && node.mesh.reachable(&it.node));
+		it.limit = over.then_some(t);
+	});
+	r
+}
+
+/// `ms` as the local time of day, with the date.
+fn clock(ms: u64) -> String {
+	jiff::Timestamp::from_millisecond(ms as i64).map_or_else(
+		|_| ms.to_string(),
+		|t| {
+			t.to_zoned_datetime(jiff::tz::TimeZone::system())
+				.strftime("%Y-%m-%d %H:%M:%S")
+				.to_string()
+		},
+	)
+}
+
+/// Runs of one batch on a node that went silent, which no retry replaces: their session hears of it once.
+struct Silence {
+	batch: JobId,
+	which: Vec<usize>,
+	id: MsgId,
+	to: SessionAddr,
+	text: String,
+}
+
+impl Batch {
+	/// How long item `i` bears that its node is silent, in seconds, and whether it then runs again.
+	fn bears(&self, i: usize, cfg: &sc_config::JobsConfig) -> (u64, bool) {
+		let t = &self.items[i];
+		let more = t.runs <= self.head.retries;
+		let s = if more {
+			self.head.lost_after_s.unwrap_or(cfg.lost_after_s)
+		} else {
+			cfg.detach_grace_s
+		};
+		// Without a record its node stops it after this.
+		(if t.held { s } else { s.min(cfg.orphan_grace_s) }, more)
+	}
+
+	/// The message that `which` wait for `on`, silent since `since`, until `until`; the same line goes into the notes.
+	fn waits(&self, me: &str, id: JobId, which: &[usize], on: &str, (since, until): (u64, u64)) -> (String, String) {
+		let runs = which.iter().map(|i| self.items[*i].runs).max().unwrap_or(1);
+		let id = id.short();
+		let line = format!("`shared-compute jobs set {id} --retries {runs} --lost-after 0` runs it elsewhere now");
+		let note = format!(
+			"no word from {on} since {}; waits until {}; {line}",
+			clock(since),
+			clock(until)
+		);
+		let what = if self.array() {
+			format!("{} jobs of array {id}", which.len())
+		} else {
+			format!("Detached job {id}")
+		};
+		let text = format!(
+			"{what} ({}): no word from {on} since {}. The command may still run there, so the wait goes on until {}. On \
+			 {me}, {line}; it may then run twice.",
+			self.head.command,
+			clock(since),
+			clock(until)
+		);
+		(text, note)
+	}
+}
+
+/// Tell the origin how long each run bears that its node is silent, and each session once of a run that only waits.
+fn silences(node: &Arc<Node>, settling: bool) {
+	let (d, cfg) = (&node.detached, node.cfg());
+	let (mut bears, mut late, mut told) = (Vec::new(), Vec::new(), Vec::new());
+	{
+		let mut guard = lock(&d.st);
+		let st = &mut *guard;
+		let mut seen: HashMap<String, Option<Duration>> = HashMap::new();
+		for (id, b) in st.batches.iter_mut().filter(|(_, b)| b.active > 0) {
+			let mut quiet: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+			for i in 0..b.items.len() {
+				let t = &b.items[i];
+				if !t.live || !matches!(t.at, At::Placed | At::Running) || t.node == node.me {
+					continue;
+				}
+				let silence = match seen.get(&t.node) {
+					Some(s) => *s,
+					None => {
+						let s = if node.mesh.reachable(&t.node) {
+							st.silent.remove(&t.node);
+							None
+						} else {
+							Some(st.silent.entry(t.node.clone()).or_insert_with(Instant::now).elapsed())
+						};
+						seen.insert(t.node.clone(), s);
+						s
+					}
+				};
+				let (mut s, more) = b.bears(i, &cfg.jobs);
+				if settling {
+					s = s.max(LINKS.as_secs());
+				}
+				let new = t.bears != Some(s);
+				if new {
+					bears.push((b.head.jobs[i], s));
+				}
+				let Some(quiet_for) = silence else {
+					if t.at == At::Running && b.head.timeout_s != t.limit {
+						late.push((*id, i));
+						b.items[i].limit = b.head.timeout_s;
+					}
+					(b.items[i].bears, b.items[i].away) = (Some(s), String::new());
+					continue;
+				};
+				if new || t.away.is_empty() {
+					let since = now_ms().saturating_sub(quiet_for.as_millis() as u64);
+					let until = since.saturating_add(s * 1000);
+					let on = &t.node;
+					let away = if more {
+						format!(
+							"no word from {on} since {}; runs again elsewhere after {}",
+							clock(since),
+							clock(until)
+						)
+					} else {
+						b.waits(&node.me, *id, &[i], on, (since, until)).1
+					};
+					(b.items[i].bears, b.items[i].away) = (Some(s), away);
+				}
+				let t = &b.items[i];
+				let after = match b.head.lost_after_s {
+					// For a run that no retry follows, 0 would tell of every short break of a link.
+					None | Some(0) => cfg.jobs.lost_after_s,
+					Some(s) => s,
+				};
+				if !more && t.held && t.told != t.runs && quiet_for >= Duration::from_secs(after) {
+					quiet.entry(t.node.clone()).or_default().push(i);
+				}
+			}
+			let Some(to) = b.head.told().cloned() else { continue };
+			for (on, which) in quiet {
+				let (first, s) = (&b.items[which[0]], b.items[which[0]].bears.unwrap_or_default());
+				let quiet_for = seen.get(&on).copied().flatten().unwrap_or_default();
+				let since = now_ms().saturating_sub(quiet_for.as_millis() as u64);
+				// The same after a daemon that went in between: the inbox takes an id once.
+				let mut msg = b.head.jobs[which[0]].0;
+				msg.iter_mut().zip(first.runs.to_le_bytes()).for_each(|(a, b)| *a ^= b);
+				told.push(Silence {
+					batch: *id,
+					id: MsgId(msg),
+					to: to.clone(),
+					text: b.waits(&node.me, *id, &which, &on, (since, since + s * 1000)).0,
+					which,
+				});
+			}
+		}
+		st.silent.retain(|n, _| seen.get(n).is_some_and(Option::is_some));
+	}
+	for (job, s) in bears {
+		node.origin.wait_for(job, Duration::from_secs(s));
+	}
+	for (batch, i) in late {
+		let node = node.clone();
+		tokio::spawn(async move {
+			if let Err(e) = limit(&node, batch, i).await {
+				warn!("detached job {}: its time limit stays: {e:#}", batch.short());
+			}
+		});
+	}
+	for m in told {
+		let sent = send_to(node, m.id, m.to, m.text);
+		d.item(m.batch, 0, |b, _| {
+			if let Err(e) = sent.and_then(|()| Ok(b.set(&m.which, |t| t.told = t.runs)?))
+				&& !std::mem::replace(&mut b.untold, true)
+			{
+				warn!("detached job {}: its message waits: {e:#}", m.batch.short());
+			}
+		});
+	}
+}
+
+fn send_to(node: &Node, id: MsgId, s: SessionAddr, text: String) -> Result<()> {
+	let to = ChatTarget {
+		node: Some(node.me.clone()),
+		agent: Some(s.agent),
+		session: Some(s.id),
+	};
+	api::tell_here(node, id, to, text)
+}
+
+/// How a job that others wait for stands.
+enum Gate {
+	Open,
+	Waits(String),
+	Never(String),
+}
+
+impl State {
+	fn gate(&self, job: JobId, unread: bool) -> Gate {
+		let id = job.short();
+		let Some((b, i)) = named(self, job) else {
+			return if unread {
+				Gate::Waits(format!("job {id}, which does not read from disk"))
+			} else {
+				Gate::Never(format!("job {id}, which it waited for, is not known any more"))
+			};
+		};
+		let Some(i) = i else {
+			return match b.first_bad() {
+				_ if !b.ended() => Gate::Waits(format!("array {id}")),
+				None => Gate::Open,
+				Some(_) => Gate::Never(format!("array {id}, which it waited for, ended: {}", b.told())),
+			};
+		};
+		let t = &b.items[i];
+		match (t.at, t.code) {
+			(At::Exited, Some(0)) => Gate::Open,
+			(At::Exited, Some(c)) => Gate::Never(format!("job {id}, which it waited for, exited {c}")),
+			(At::Exited | At::Failed, _) => Gate::Never(format!("job {id}, which it waited for, failed")),
+			(At::Cancelled, _) => Gate::Never(format!("job {id}, which it waited for, was cancelled")),
+			_ => Gate::Waits(format!("job {id}")),
+		}
+	}
+}
+
+impl Detached {
+	/// Let go what waited for jobs that ended with 0, and fail what waited for one that did not, and so on down.
+	fn gates(&self) {
+		let mut news = false;
+		loop {
+			let (mut st, mut failed) = (lock(&self.st), false);
+			let shut = st
+				.batches
+				.iter()
+				.filter(|(_, b)| !b.ready && b.req.is_some() && !b.ended());
+			let shut: Vec<_> = shut.map(|(id, b)| (*id, b.head.after.clone())).collect();
+			let mut known = HashMap::new();
+			for (id, after) in shut {
+				let (mut waits, mut never) = (Vec::new(), None);
+				for a in after {
+					match known.entry(a).or_insert_with(|| st.gate(a, self.unread)) {
+						Gate::Open => {}
+						Gate::Waits(w) => waits.push(w.clone()),
+						Gate::Never(w) => never = never.or(Some(w.clone())),
+					}
+				}
+				let Some(b) = st.batches.get_mut(&id) else { continue };
+				if let Some(why) = never {
+					let open: Vec<usize> = b.items.iter().filter(|t| !t.at.ended()).map(|t| t.i).collect();
+					let now = now_ms();
+					match b.set(&open, |t| (t.at, t.note, t.ended_ms) = (At::Failed, why.clone(), now)) {
+						Ok(()) => {
+							b.queue.clear();
+							failed = true;
+						}
+						Err(e) if !std::mem::replace(&mut b.untold, true) => warn!("detached job {}: {e}", id.short()),
+						Err(_) => {}
+					}
+				} else if let Some(w) = waits.first() {
+					let more = match waits.len() - 1 {
+						0 => String::new(),
+						n => format!(" and {n} more"),
+					};
+					b.why = format!("waits for {w}{more}");
+				} else {
+					b.ready = true;
+					b.why.clear();
+				}
+			}
+			news |= failed;
+			if !failed {
+				break;
+			}
+		}
+		if news {
+			self.changed.send_modify(|n| *n = n.wrapping_add(1));
+		}
+	}
 }
 
 /// One run about to place.
@@ -945,8 +1446,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 				sc_jobs::place_with(nodes, &node.me, &base, 0.0, &|_| false, &|n| busy.contains(n))
 			};
 			let mut cands = rank(&nodes);
-			if !cands.iter().any(|c| c.eligible) && st.tried.is_none_or(|t| t.elapsed() >= IDLE) {
-				// A node without a direct link tells its room every 5 minutes only: now and then, ask it.
+			if !cands.iter().any(|c| c.eligible) && st.tried.is_none_or(|t| t.elapsed() >= ASK) {
 				let mut open = nodes.clone();
 				for n in open.iter_mut().filter(|n| n.hops.is_some_and(|h| h > 1)) {
 					(n.info.slots.busy, n.info.slots.room) = (0, n.info.slots.room.max(1));
@@ -992,7 +1492,9 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 			b.queue.remove(&(at, i));
 			b.active += 1;
 			b.why.clear();
-			(b.items[i].live, b.items[i].counted) = (true, false);
+			let t = &mut b.items[i];
+			(t.live, t.counted, t.bears, t.limit) = (true, false, None, b.head.timeout_s);
+			t.away.clear();
 			st.turn += 1;
 			b.turn = st.turn;
 			let job = b.head.jobs[i];
@@ -1026,8 +1528,10 @@ pub(crate) async fn task(node: Arc<Node>) {
 	let mut runs = JoinSet::new();
 	take_up(&node, &mut runs);
 	let (mut tidied, mut swept): (Option<Instant>, _) = (None, false);
+	let began = Instant::now();
 	loop {
 		swept = swept || strays(d);
+		d.gates();
 		while let Some(r) = pick(&node) {
 			runs.spawn(run(node.clone(), r));
 		}
@@ -1040,32 +1544,29 @@ pub(crate) async fn task(node: Arc<Node>) {
 			tidied = Some(Instant::now());
 			tidy(&node);
 		}
+		silences(&node, began.elapsed() < LINKS);
 		let over: Vec<JobId> = {
 			let st = lock(&d.st);
 			let over = st.batches.iter().filter(|(_, b)| b.req.is_some() && b.ended());
 			over.map(|(id, _)| *id).collect()
 		};
 		for id in over {
-			let send = |s: SessionAddr, text| {
-				let to = ChatTarget {
-					node: Some(node.me.clone()),
-					agent: Some(s.agent),
-					session: Some(s.id),
-				};
-				api::tell_here(&node, MsgId(id.0), to, text)
-			};
-			d.tell(&node.me, id, send).await;
+			d.tell(&node.me, id, |s, text| send_to(&node, MsgId(id.0), s, text))
+				.await;
 		}
 		let now = now_ms();
-		let next = lock(&d.st)
-			.batches
-			.values()
-			.filter(|b| b.req.is_some())
-			.filter_map(|b| b.queue.first().map(|q| q.0))
-			.min();
-		let wait = next.map_or(IDLE, |at| {
-			Duration::from_millis(at.saturating_sub(now)).clamp(LOOK, IDLE)
-		});
+		let wait = {
+			let st = lock(&d.st);
+			let open = || st.batches.values().filter(|b| b.req.is_some());
+			let next = open().filter(|b| b.ready).filter_map(|b| b.queue.first()).map(|q| q.0);
+			match next.min() {
+				// To the moment it may run; what may run now waits for a node.
+				Some(at) if at > now => Duration::from_millis(at - now).min(LOOK),
+				Some(_) => LOOK,
+				None if open().any(|b| b.active > 0 || b.ended() || b.untold) => LOOK,
+				None => IDLE,
+			}
+		};
 		tokio::select! {
 			() = d.poke.notified() => {}
 			() = tokio::time::sleep(wait) => {}
@@ -1187,10 +1688,11 @@ fn tidy(node: &Arc<Node>) {
 	let mut gone = Vec::new();
 	{
 		let mut st = lock(&d.st);
+		let awaited = st.awaited();
 		let mut past: Vec<(u64, JobId, usize)> = st
 			.batches
 			.iter()
-			.filter(|(_, b)| b.req.is_none() && b.active == 0)
+			.filter(|(id, b)| b.req.is_none() && b.active == 0 && !awaited.contains(id))
 			.map(|(id, b)| (b.ended_ms(), *id, b.items.len()))
 			.collect();
 		past.sort_by_key(|p| std::cmp::Reverse(p.0));
@@ -1231,7 +1733,7 @@ async fn run(node: Arc<Node>, r: Run) {
 	};
 	if !api::begin_job(&node, r.job, &r.req) {
 		let note = format!("a workspace pass holds {}", r.req.root);
-		return over(&node, f, End::Again { ms: 2_000, note }).await;
+		return over(&node, f, End::Again { ms: 1_000, note }).await;
 	}
 	node.origin.shown(r.job, 0);
 	// Cancelled before the origin knew the job.
@@ -2055,10 +2557,7 @@ mod tests {
 		b.set(&[0], |t| (t.at, t.runs) = (At::Running, 2)).unwrap();
 		b.lost(0, "gone again").unwrap();
 		assert_eq!((b.items[0].at, b.items[0].note.as_str()), (At::Failed, "gone again"));
-		assert_eq!(
-			[1, 2, 3, 20].map(|n| pause(RETRY_MS, n)),
-			[2_000, 4_000, 8_000, 300_000]
-		);
+		assert_eq!([1, 2, 3, 20].map(|n| pause(RETRY_MS, n)), [2_000, 4_000, 8_000, 60_000]);
 	}
 
 	#[test]
@@ -2076,6 +2575,139 @@ mod tests {
 		assert_eq!(line.note.as_deref(), Some("3 jobs: 1 exited 0, 2 exited with an error"));
 		let text = b.message("me", id);
 		assert!(text.contains(" b: exited 4") && !text.contains(" a: "), "{text}");
+	}
+
+	/// The batch `n` in `dir`, whose jobs wait for `after`.
+	fn waiting(dir: &Path, n: u8, items: &[&str], after: &[JobId]) -> JobId {
+		let id = JobId([n; 16]);
+		let folder = dir.join(id.to_string());
+		fs::create_dir(&folder).unwrap();
+		let mut head = batch(&folder, items, 0).head;
+		if items.is_empty() {
+			head.jobs = vec![id];
+		}
+		head.after = after.to_vec();
+		put(&folder.join("head.json"), &head).unwrap();
+		id
+	}
+
+	#[test]
+	fn a_job_waits_for_others_and_fails_with_them() {
+		let dir = tempfile::tempdir().unwrap();
+		let first = waiting(dir.path(), 9, &["a", "b"], &[]);
+		let next = waiting(dir.path(), 5, &["x", "y"], &[first]);
+		let last = waiting(dir.path(), 1, &[], &[next]);
+		let lost = waiting(dir.path(), 2, &[], &[JobId([8; 16])]);
+		let d = Detached::load(dir.path().into(), 1);
+		let due = |d: &Detached, id| lock(&d.st).batches[&id].due(now_ms());
+		d.gates();
+		assert!(due(&d, first) && !due(&d, next) && !due(&d, last));
+		let why = lock(&d.st).batches[&next].why.clone();
+		assert!(why.contains(&format!("waits for array {}", first.short())), "{why}");
+		let note = |d: &Detached, id| {
+			let st = lock(&d.st);
+			let b: &Batch = &st.batches[&id];
+			assert!(b.ended() && b.queue.is_empty(), "{}", b.told());
+			b.items[0].note.clone()
+		};
+		assert!(note(&d, lost).contains("not known any more"));
+
+		let end = |d: &Detached, i, code| {
+			d.item(first, i, |b, i| {
+				b.set(&[i], |t| (t.at, t.code) = (At::Exited, Some(code))).unwrap();
+				b.queue.retain(|q| q.1 != i);
+			});
+		};
+		end(&d, 0, 0);
+		d.gates();
+		assert!(!due(&d, next), "one of two");
+		end(&d, 1, 3);
+		// The whole chain, over a restart too.
+		for d in [d, Detached::load(dir.path().into(), 1)] {
+			d.gates();
+			let why = note(&d, next);
+			assert!(
+				why.contains(&first.short()) && why.contains("1 exited with an error"),
+				"{why}"
+			);
+			assert!(note(&d, last).contains(&next.short()));
+		}
+	}
+
+	#[test]
+	fn a_job_goes_once_all_it_waits_for_ended_well() {
+		let dir = tempfile::tempdir().unwrap();
+		let (a, b) = (waiting(dir.path(), 3, &[], &[]), waiting(dir.path(), 4, &["x"], &[]));
+		let next = waiting(dir.path(), 5, &[], &[a, b]);
+		let mut d = Detached::load(dir.path().into(), 1);
+		let due = |d: &Detached| lock(&d.st).batches[&next].due(now_ms());
+		for id in [a, b] {
+			d.gates();
+			assert!(!due(&d));
+			d.item(id, 0, |b, _| {
+				b.set(&[0], |t| (t.at, t.code) = (At::Exited, Some(0))).unwrap();
+				(b.req, b.queue) = (None, BTreeSet::new());
+			});
+		}
+		assert_eq!(lock(&d.st).awaited(), HashSet::from([a, b]), "not forgotten before");
+		// A folder that does not read fails nothing that waits for it.
+		lock(&d.st).batches.remove(&a);
+		lock(&d.st).index.remove(&a);
+		d.unread = true;
+		d.gates();
+		assert!(!due(&d) && !lock(&d.st).batches[&next].ended());
+		let d = Detached::load(dir.path().into(), 1);
+		fs::remove_file(dir.path().join(a.to_string()).join("request.json")).unwrap();
+		d.gates();
+		assert!(due(&d));
+	}
+
+	#[test]
+	fn a_changed_head_holds_for_runs_to_come_and_comes_back() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &["a", "b"], 0);
+		assert_eq!(b.request(0).unwrap().timeout_s, None);
+		b.head.timeout_s = Some(90);
+		(b.head.retries, b.head.lost_after_s, b.head.quiet) = (2, Some(0), true);
+		b.head.tell = Some(SessionAddr {
+			agent: "claude".into(),
+			id: "1".into(),
+			node: "me".into(),
+		});
+		put(&dir.path().join("head.json"), &b.head).unwrap();
+		let mut b = read_batch(dir.path()).unwrap().unwrap();
+		assert_eq!(b.request(0).unwrap().timeout_s, Some(90));
+		assert_eq!(b.head.told(), None, "quiet, and still of its session");
+		assert_eq!(
+			b.head.rules(b.req.as_deref(), 300),
+			"2 retries, lost after 0 s, any number at once, time limit 90 s, no message"
+		);
+		b.head.timeout_s = Some(0);
+		assert_eq!(b.request(0).unwrap().timeout_s, None, "the node's own");
+	}
+
+	#[test]
+	fn a_run_bears_silence_by_what_may_follow_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &[], 1);
+		let cfg = sc_config::JobsConfig {
+			lost_after_s: 300,
+			detach_grace_s: 86_400,
+			orphan_grace_s: 60,
+			..Default::default()
+		};
+		b.goes(0, "server", true).unwrap();
+		assert_eq!(b.bears(0, &cfg), (300, true));
+		b.head.lost_after_s = Some(0);
+		assert_eq!(b.bears(0, &cfg), (0, true));
+		b.head.retries = 0;
+		assert_eq!(b.bears(0, &cfg), (86_400, false), "its node may still finish it");
+		b.items[0].held = false;
+		assert_eq!(b.bears(0, &cfg), (60, false), "its node has stopped it");
+		let (text, note) = b.waits("desktop", JobId([1; 16]), &[0], "server", (0, 1));
+		let line = "`shared-compute jobs set 01010101 --retries 1 --lost-after 0`";
+		assert!(text.contains(line) && note.contains(line), "{text}\n{note}");
+		assert!(text.contains("server") && text.contains("On desktop"), "{text}");
 	}
 
 	#[test]
