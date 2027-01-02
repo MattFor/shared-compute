@@ -108,8 +108,12 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 }
 
 async fn delivery(t: &mut T) -> Delivery {
+	delivery_in(t, 10).await
+}
+
+async fn delivery_in(t: &mut T, secs: u64) -> Delivery {
 	let name = t.name();
-	tokio::time::timeout(Duration::from_secs(10), async {
+	tokio::time::timeout(Duration::from_secs(secs), async {
 		loop {
 			match t.rx.recv().await {
 				Some(MeshEvent::Delivery(d)) => return d,
@@ -1589,6 +1593,113 @@ async fn only_gossip_chat_and_presence_travel_as_broadcasts() {
 	.await;
 	assert_eq!(delivery(&mut m).await.body, b"hi");
 	assert_eq!(delivery(&mut n).await.body, b"hi");
+}
+
+/// Frame `n` of a stream: 250 KiB that do not compress, so the queues count all of it.
+fn big(n: u32) -> Vec<u8> {
+	let mut x = u64::from(n) + 1;
+	let noise = std::iter::repeat_with(|| {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		x.to_be_bytes()
+	});
+	let mut body = n.to_be_bytes().to_vec();
+	body.extend(noise.take(32 << 10).flatten().take(250 << 10));
+	body
+}
+
+/// A link `a` opens to `b` over which nothing reaches `b` while the returned switch is on.
+fn slow_link(a: &T, b: &T) -> watch::Sender<bool> {
+	let ((ca, near), (far, cb)) = (memory_pair("near"), memory_pair("far"));
+	let (shut, mut is_shut) = watch::channel(false);
+	let (mut near_r, mut near_w) = (near.reader, near.writer);
+	let (mut far_r, mut far_w) = (far.reader, far.writer);
+	tokio::spawn(async move {
+		let mut buf = vec![0; 64 << 10];
+		while let Ok(n) = near_r.read(&mut buf).await {
+			if n == 0 || is_shut.wait_for(|s| !*s).await.is_err() || far_w.write_all(&buf[..n]).await.is_err() {
+				return;
+			}
+		}
+	});
+	tokio::spawn(async move { tokio::io::copy(&mut far_r, &mut near_w).await });
+	a.mesh.attach_dialed(ca, b.name());
+	b.mesh.accept(cb, a.name());
+	shut
+}
+
+/// What one job has under way waits at a relay whose next hop is stuck: the link it came in on is read on, so
+/// messages and beats of its peer still arrive there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stuck_next_hop_does_not_stop_the_link_behind_it() {
+	let (ia, ib, ic) = (ident("a"), ident("b"), ident("c"));
+	let t = full(&[&ia, &ib, &ic]);
+	let [a, mut b, mut c]: [T; 3] = t.try_into().ok().unwrap();
+	link(&a, &b);
+	let shut = slow_link(&b, &c);
+	until("a to reach c through b", || a.ready("c") && a.ready("b")).await;
+	shut.send_replace(true);
+	// More than the 256 frames a relay held before it stopped reading, and what the link buffers.
+	const FRAMES: u32 = 400;
+	let m = a.mesh.clone();
+	let bulk = tokio::spawn(async move {
+		for n in 0..FRAMES {
+			m.send(Dest::Node("c".into()), kind::JOB, n.to_be_bytes().to_vec(), false)
+				.await
+				.unwrap();
+		}
+		m.send(Dest::Node("b".into()), kind::CHAT, b"for b".to_vec(), false)
+			.await
+			.unwrap();
+	});
+	bulk.await.unwrap();
+	assert_eq!(delivery_in(&mut b, 40).await.body, b"for b", "b reads on");
+	shut.send_replace(false);
+	for n in 0..FRAMES {
+		assert_eq!(delivery(&mut c).await.body[..4], n.to_be_bytes(), "in order");
+	}
+}
+
+/// Big envelopes are checked beside each other, small ones at their turn: all come out in the order they came in, and
+/// a big one with a bad signature never does.
+#[tokio::test]
+async fn big_and_small_frames_keep_their_order_and_a_forged_big_one_is_dropped() {
+	let (ix, ib) = (ident("x"), ident("b"));
+	let mut b = start(&ib, cfg(&ib, vec![peer(&ix, &[Permission::Message])]));
+	let mut x = Raw::connect(&ix, &b).await;
+	for n in 0..12u32 {
+		let body = if n % 3 == 1 { n.to_be_bytes().to_vec() } else { big(n) };
+		let mut e = sealed(&ix, &b, kind::JOB, &body);
+		if n == 6 {
+			e.sig[0] ^= 1;
+		}
+		x.send(&e).await;
+	}
+	for n in (0..12u32).filter(|n| *n != 6) {
+		assert_eq!(delivery(&mut b).await.body[..4], n.to_be_bytes());
+	}
+}
+
+/// What is relayed has its own room on a link: this node's frames still fit when it is full, and the other way round.
+#[test]
+fn relayed_frames_and_own_ones_have_their_own_room() {
+	let q = Queue::new();
+	let push = |class| q.try_push(vec![0; 1 << 20], class, Tally::Other).unwrap().is_none();
+	let fill = |class| (0..).take_while(|_| push(class)).count();
+	assert_eq!(
+		(fill(Class::Relay), fill(Class::Bulk)),
+		(RELAY_BYTES >> 20, QUEUE_BYTES >> 20)
+	);
+	let pop = || q.lock().pop().unwrap();
+	pop();
+	assert!(push(Class::Relay) && !push(Class::Bulk), "a relayed frame went");
+	(1..RELAY_BYTES >> 20).for_each(|_| drop(pop()));
+	pop();
+	assert!(push(Class::Bulk) && !push(Class::Bulk), "an own one went");
+	while q.lock().pop().is_some() {}
+	let st = q.lock();
+	assert_eq!((st.bytes, st.relayed), (0, (0, 0)));
 }
 
 #[test]

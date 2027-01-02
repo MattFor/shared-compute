@@ -2,7 +2,7 @@
 //! together and serves the local API (DESIGN.md, Local API) on `<state>/daemon.sock`.
 //!
 //! Responsibilities:
-//! - single instance (`daemon.lock`), socket mode 600, log to `daemon.log`, `--detach`;
+//! - single instance (`daemon.lock`, and `identity.lock` beside the identity key), socket mode 600, log to `daemon.log`, `--detach`;
 //! - build `NodeInfo` (caps, load, slots, links, peers to introduce, sessions, stash) and `Heartbeat`, publish
 //!   them to the mesh, refresh probes every 5 minutes and sessions every 10 s;
 //! - route deliveries by kind: chat into the inbox (and receipts), job frames to `Executor`/`Origin` after the
@@ -21,20 +21,23 @@ use anyhow::{Context, Result, bail};
 use sc_caps::Prober;
 use sc_config::{Config, Paths};
 use sc_jobs::{Executor, Origin, Reachable};
-use sc_mesh::Mesh;
+use sc_mesh::{Mesh, Ready};
 use sc_proto::codec::to_cbor;
+use sc_proto::lanes::{self, Lane};
 use sc_proto::{Dest, JobFrame, JobId, JobMsg, kind};
 use sc_stash::Stash;
 use sc_store::Store;
 use sc_transport::local;
 use sc_tunnel::Tunnels;
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 mod api;
@@ -55,6 +58,8 @@ pub use mdns::find_invite;
 use node::Node;
 pub use team::{Joined, PRIVATE_LISTEN, join};
 
+/// A lane without a frame for this long is given up.
+const LANE_IDLE: Duration = Duration::from_secs(10);
 const LOG_ROTATE_BYTES: u64 = 10 << 20;
 /// Windows starts the daemon through PowerShell (see `os::spawn_detached`), which takes a moment itself.
 const DETACH_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
@@ -104,6 +109,7 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
 	}
+	let _identity_lock = lock_identity(&paths)?;
 	init_logging(&paths, &cfg);
 	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);
 	// The lock is ours, so any socket left here belongs to a daemon that died.
@@ -134,6 +140,36 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 		Err(e) => warn!("daemon failed: {e:#}"),
 	}
 	r
+}
+
+/// One daemon per identity key: two with their own state folders would take each other's links down. The file holds
+/// the state folder of the daemon that has it.
+fn lock_identity(paths: &Paths) -> Result<std::fs::File> {
+	let p = paths.identity_lock();
+	let mut f = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(&p)
+		.with_context(|| format!("opening {}", p.display()))?;
+	match f.try_lock() {
+		Ok(()) => {}
+		Err(std::fs::TryLockError::WouldBlock) => {
+			// Windows lets nobody read a locked file.
+			let other = match std::fs::read_to_string(&p) {
+				Ok(s) if !s.is_empty() => format!("with the state folder {s}"),
+				_ => "with another state folder".into(),
+			};
+			bail!(
+				"another daemon {other} runs on the identity key {}: stop that one first, or give this node a config folder of its own",
+				paths.identity_file().display()
+			)
+		}
+		Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the identity key"),
+	}
+	f.set_len(0)?;
+	f.write_all(paths.state_dir.display().to_string().as_bytes())?;
+	Ok(f)
 }
 
 fn load_config(paths: &Paths) -> Result<Config> {
@@ -253,10 +289,10 @@ async fn serve(
 		let m = mesh_cell.clone();
 		Arc::new(move |n: &str| m.get().is_some_and(|m| m.reachable(n)))
 	};
-	let (job_tx, job_rx) = mpsc::channel(256);
-	let (stash_tx, stash_rx) = mpsc::channel(256);
-	let (tunnel_tx, tunnel_rx) = mpsc::channel(256);
-	let (ws_tx, ws_rx) = mpsc::channel(256);
+	let (job_tx, job_rx) = lanes::channel();
+	let (stash_tx, stash_rx) = lanes::channel();
+	let (tunnel_tx, tunnel_rx) = lanes::channel();
+	let (ws_tx, ws_rx) = lanes::channel();
 	let executor = Executor::new(
 		cfg.clone(),
 		paths.clone(),
@@ -559,39 +595,215 @@ fn what_a_job_waits_for_goes_with_custody() {
 	assert!(!job_custody(&f(0, JobMsg::Error { reason })), "a refusal of a stranger");
 }
 
-/// Frames from one component to the mesh, in order. A best-effort frame without a route is dropped.
-/// Send what `rx` takes into the mesh. Once `drain` is set it takes nothing new, sends what waits, and ends.
-async fn pump<T: Serialize>(
+/// Carry each lane `opened` announces (one destination's frames of `kind`) into the mesh on a task of its own. Once
+/// `drain` is set no lane takes anything new; this ends when every lane has sent what waited.
+async fn pump<T: Serialize + Send + 'static>(
 	mesh: Mesh,
-	mut rx: mpsc::Receiver<(String, T)>,
+	mut opened: mpsc::UnboundedReceiver<Lane<T>>,
 	kind: u16,
 	custody: fn(&T) -> bool,
 	mut drain: watch::Receiver<bool>,
 ) {
+	let mut lanes = JoinSet::new();
 	loop {
-		let taken = tokio::select! {
-			biased;
-			f = rx.recv() => Some(f),
-			_ = drain.wait_for(|d| *d) => None,
-		};
-		let next = match taken {
-			Some(f) => f,
-			None => {
-				rx.close();
-				rx.recv().await
+		let next = tokio::select! {
+			l = opened.recv() => l,
+			() = set(&mut drain) => {
+				opened.close();
+				opened.recv().await
 			}
 		};
-		let Some((to, f)) = next else {
-			return;
+		let Some(lane) = next else { break };
+		lanes.spawn(carry(mesh.clone(), lane, kind, custody, drain.clone()));
+		while lanes.try_join_next().is_some() {}
+	}
+	while lanes.join_next().await.is_some() {}
+}
+
+/// One destination's frames to the mesh, in order, until the lane is idle for [`LANE_IDLE`] or drained. A few
+/// best-effort frames are sealed at the same time; one without a route is dropped.
+async fn carry<T: Serialize>(
+	mesh: Mesh,
+	mut lane: Lane<T>,
+	kind: u16,
+	custody: fn(&T) -> bool,
+	mut drain: watch::Receiver<bool>,
+) {
+	let to = lane.to.clone();
+	let dropped = |e: anyhow::Error| debug!(to = %to, kind, "frame dropped: {e:#}");
+	let mut sealing: VecDeque<JoinHandle<Result<Ready>>> = VecDeque::new();
+	loop {
+		let next = tokio::select! {
+			biased;
+			f = lane.rx.recv(), if sealing.len() < sc_mesh::ahead() => f,
+			Some(r) = front(&mut sealing) => {
+				go(r).await.unwrap_or_else(dropped);
+				continue;
+			}
+			() = set(&mut drain), if !lane.rx.is_closed() => {
+				lane.rx.close();
+				continue;
+			}
+			() = tokio::time::sleep(LANE_IDLE), if sealing.is_empty() => {
+				if lane.retire() {
+					return;
+				}
+				continue;
+			}
 		};
-		let c = custody(&f);
-		match to_cbor(&f) {
-			Ok(b) => {
-				if let Err(e) = mesh.send(Dest::Node(to.clone()), kind, b, c).await {
-					debug!(to = %to, kind, "frame dropped: {e:#}");
+		let f = match next.map(|f| (custody(&f), to_cbor(&f))) {
+			Some((false, Ok(b))) if to != mesh.name() => {
+				let (mesh, to) = (mesh.clone(), to.clone());
+				sealing.push_back(tokio::spawn(async move { mesh.seal(&to, kind, b).await }));
+				continue;
+			}
+			f => f,
+		};
+		// Custody starts only once the frames before this one are on their way.
+		while let Some(r) = front(&mut sealing).await {
+			go(r).await.unwrap_or_else(dropped);
+		}
+		match f {
+			Some((c, Ok(b))) => match mesh.send(Dest::Node(to.clone()), kind, b, c).await {
+				Ok(_) => {}
+				Err(e) => dropped(e),
+			},
+			Some((_, Err(e))) => warn!("cannot encode a frame of kind {kind}: {e}"),
+			None => return,
+		}
+	}
+}
+
+async fn set(flag: &mut watch::Receiver<bool>) {
+	let _ = flag.wait_for(|f| *f).await;
+}
+
+async fn go(r: Result<Ready>) -> Result<()> {
+	r?.send().await
+}
+
+/// The next frame in order once it is sealed; `None` when none is on its way.
+async fn front(sealing: &mut VecDeque<JoinHandle<Result<Ready>>>) -> Option<Result<Ready>> {
+	let r = sealing.front_mut()?.await;
+	sealing.pop_front();
+	Some(r.unwrap_or_else(|e| Err(e.into())))
+}
+
+#[cfg(test)]
+mod pump_tests {
+	use super::*;
+	use sc_config::PeerConfig;
+	use sc_mesh::MeshEvent;
+	use sc_proto::{Heartbeat, Identity, NodeInfo};
+	use sc_transport::memory_pair;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	type Node = (Mesh, mpsc::Receiver<MeshEvent>, tempfile::TempDir);
+
+	fn node(id: &Identity, peers: &[&Identity]) -> Node {
+		let dir = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(dir.path());
+		paths.ensure().unwrap();
+		let cfg = Config {
+			name: id.name.clone(),
+			peers: peers.iter().map(|p| PeerConfig::new(&p.name, p.public())).collect(),
+			..Default::default()
+		};
+		let id = Arc::new(Identity::from_seed_hex(&id.name, &id.seed_hex()).unwrap());
+		let store = Arc::new(Store::open(&paths).unwrap());
+		let (info, hb) = (
+			watch::channel(NodeInfo::default()).1,
+			watch::channel(Heartbeat::default()).1,
+		);
+		let (mesh, rx) = Mesh::start(Arc::new(cfg), paths, id, store, info, hb);
+		(mesh, rx, dir)
+	}
+
+	async fn next(n: &mut Node) -> u32 {
+		loop {
+			if let Some(MeshEvent::Delivery(d)) = n.1.recv().await {
+				return sc_proto::codec::from_cbor::<(u32, serde_json::Value)>(&d.body)
+					.unwrap()
+					.0;
+			}
+		}
+	}
+
+	/// Frames for a node whose link is stuck wait, and make their sender wait, without holding those for another node;
+	/// all go out in order, and the drain lets what waits leave.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_stuck_destination_holds_only_its_own_frames() {
+		let ids = ["a", "fast", "slow"].map(Identity::generate);
+		let a = node(&ids[0], &[&ids[1], &ids[2]]);
+		let (mut fast, mut slow) = (node(&ids[1], &[&ids[0]]), node(&ids[2], &[&ids[0]]));
+		let (ca, cb) = memory_pair("fast");
+		a.0.attach_dialed(ca, "fast".into());
+		fast.0.accept(cb, "a".into());
+		let ((ca, near), (far, cb)) = (memory_pair("near"), memory_pair("far"));
+		a.0.attach_dialed(ca, "slow".into());
+		slow.0.accept(cb, "a".into());
+		let (shut, mut is_shut) = watch::channel(false);
+		let (mut near, mut near_w, mut far_r, mut far) = (near.reader, near.writer, far.reader, far.writer);
+		tokio::spawn(async move { tokio::io::copy(&mut far_r, &mut near_w).await });
+		tokio::spawn(async move {
+			let mut buf = vec![0; 64 << 10];
+			while let Ok(n @ 1..) = near.read(&mut buf).await {
+				if is_shut.wait_for(|s| !*s).await.is_err() || far.write_all(&buf[..n]).await.is_err() {
+					return;
 				}
 			}
-			Err(e) => warn!("cannot encode a frame of kind {kind}: {e}"),
+		});
+		tokio::time::timeout(Duration::from_secs(30), async {
+			while !(a.0.reachable("fast") && a.0.reachable("slow")) {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("links");
+		shut.send_replace(true);
+
+		let (tx, opened) = lanes::channel::<(u32, String)>();
+		let (drain, drained) = watch::channel(false);
+		// Every fifth frame takes the way with custody.
+		let pump = tokio::spawn(pump(a.0.clone(), opened, kind::JOB, |f| f.0 % 5 == 0, drained));
+		let mut sent = 0u32;
+		// More than the lane and the link's 256 frames hold, so the sender ends up waiting.
+		let full = loop {
+			let f = ("slow".to_string(), (sent, "x".into()));
+			match tokio::time::timeout(Duration::from_secs(3), tx.send(f)).await {
+				Ok(r) => r.unwrap(),
+				Err(_) => break true,
+			}
+			sent += 1;
+			if sent > 1000 {
+				break false;
+			}
+		};
+		assert!(full, "the sender for the stuck node never waited");
+		let wait = Duration::from_secs(20);
+		for n in 0..40u32 {
+			let size = if n % 2 == 0 { 10 } else { 100_000 };
+			let send = tx.send(("fast".into(), (n, "y".repeat(size))));
+			tokio::time::timeout(wait, send)
+				.await
+				.expect("the sender for fast goes on")
+				.unwrap();
 		}
+		for n in 0..40 {
+			assert_eq!(
+				tokio::time::timeout(wait, next(&mut fast)).await.expect("fast goes on"),
+				n
+			);
+		}
+		drain.send_replace(true);
+		shut.send_replace(false);
+		tokio::time::timeout(wait, pump).await.expect("the drain ends").unwrap();
+		for n in 0..sent {
+			assert_eq!(
+				tokio::time::timeout(wait, next(&mut slow)).await.expect("slow goes on"),
+				n
+			);
+		}
+		assert!(tx.send(("fast".into(), (0, String::new()))).await.is_err(), "drained");
 	}
 }

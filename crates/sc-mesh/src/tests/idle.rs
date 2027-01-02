@@ -10,9 +10,11 @@ enum Shape {
 	Full,
 	/// Two hubs linked to every node, two leaves linked only to the hubs (the live mesh).
 	HubsLeaves,
-	/// One hub and six leaves, all in one group on the hub (each leaf a group peer, the hub in a group on each
+	/// One hub and its leaves, all in one group on the hub (each leaf a group peer, the hub in a group on each
 	/// leaf); the leaves know each other through the hub's introductions.
-	Star,
+	Star(usize),
+	/// Hubs in a chain, each with its leaves; every node has every other in its config.
+	Stars { hubs: usize, leaves: usize },
 }
 
 /// Hand every event a node emits to nobody, so a long idle run never fills its channel.
@@ -68,9 +70,19 @@ async fn idle_mesh(shape: Shape) -> Vec<T> {
 			}
 			v
 		}
-		Shape::Star => {
+		Shape::Stars { hubs, leaves } => {
+			let ids: Vec<Arc<Identity>> = (0..hubs * (leaves + 1)).map(|i| ident(&format!("n{i}"))).collect();
+			let v = full(&ids.iter().collect::<Vec<_>>());
+			for (i, t) in v.iter().enumerate() {
+				let linked = |j: usize| edges(hubs, leaves).any(|e| e == (i, j) || e == (j, i));
+				let near: Vec<&Arc<Identity>> = (0..ids.len()).filter(|j| linked(*j)).map(|j| &ids[j]).collect();
+				t.local.send_replace(busy_info(&near));
+			}
+			v
+		}
+		Shape::Star(leaves) => {
 			let hub = ident("hub");
-			let leaves: Vec<Arc<Identity>> = (1..=6).map(|i| ident(&format!("leaf{i}"))).collect();
+			let leaves: Vec<Arc<Identity>> = (1..=leaves).map(|i| ident(&format!("leaf{i}"))).collect();
 			let group = |name: &str, allow: Vec<Permission>| GroupConfig {
 				name: name.into(),
 				allow,
@@ -98,7 +110,8 @@ async fn idle_mesh(shape: Shape) -> Vec<T> {
 	let pairs: Vec<(usize, usize)> = match shape {
 		Shape::Full => vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
 		Shape::HubsLeaves => vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3)],
-		Shape::Star => (1..7).map(|i| (0, i)).collect(),
+		Shape::Star(n) => (1..=n).map(|i| (0, i)).collect(),
+		Shape::Stars { hubs, leaves } => edges(hubs, leaves).collect(),
 	};
 	for (i, j) in pairs {
 		link(&nodes[i], &nodes[j]);
@@ -112,6 +125,12 @@ async fn idle_mesh(shape: Shape) -> Vec<T> {
 	})
 	.await;
 	nodes
+}
+
+/// The links of [`Shape::Stars`]: the hubs are the first nodes, then come the leaves of each.
+fn edges(hubs: usize, leaves: usize) -> impl Iterator<Item = (usize, usize)> {
+	let chain = (1..hubs).map(|h| (h - 1, h));
+	chain.chain((0..hubs * leaves).map(move |l| (l / leaves, hubs + l)))
 }
 
 /// Bytes each node sent on each of its links so far, by kind: `(from, to) -> kind -> bytes`.
@@ -161,7 +180,7 @@ async fn idle_traffic_per_link_and_hour() {
 	for (shape, budget) in [
 		(Shape::Full, 120_000),
 		(Shape::HubsLeaves, 200_000),
-		(Shape::Star, 450_000),
+		(Shape::Star(6), 450_000),
 	] {
 		let hour = idle_hour(shape).await;
 		println!("{shape:?}: bytes per link and hour (per day: x24)");
@@ -169,6 +188,64 @@ async fn idle_traffic_per_link_and_hour() {
 			let total: u64 = kinds.values().sum();
 			println!("  {from:>6} -> {to:<6} {total:>9}  {kinds:?}");
 			assert!(total <= budget, "{shape:?} {from} -> {to}: {total} bytes over {budget}");
+		}
+	}
+}
+
+/// What 40 idle nodes cost in a minute, in a star and in a chain of stars: frames sent, bytes on the busiest link
+/// and CPU time of the whole process (`cargo test --release -p shared-compute-mesh forty -- --ignored --nocapture`).
+#[tokio::test(start_paused = true)]
+#[ignore = "minutes of CPU time; prints numbers (reads CPU time from /proc)"]
+async fn forty_idle_nodes() {
+	let cpu = || {
+		let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+		let f: Vec<&str> = s.rsplit(") ").next().unwrap().split(' ').collect();
+		(f[11].parse::<f64>().unwrap() + f[12].parse::<f64>().unwrap()) / 100.0
+	};
+	const MINUTES: u64 = 20;
+	for shape in [
+		Shape::Star(9),
+		Shape::Star(19),
+		Shape::Star(39),
+		Shape::Stars { hubs: 4, leaves: 4 },
+		Shape::Stars { hubs: 4, leaves: 9 },
+	] {
+		let (wall, up) = (Instant::now(), cpu());
+		let nodes = idle_mesh(shape).await;
+		let count = || -> (u64, BTreeMap<String, u64>, Vec<u64>) {
+			let (mut frames, mut kinds, mut links) = (0, BTreeMap::new(), Vec::new());
+			for l in nodes.iter().flat_map(|t| t.mesh.links().0) {
+				links.push(l.sent.values().map(|c| c.bytes).sum());
+				for (k, c) in l.sent {
+					frames += c.frames;
+					*kinds.entry(k).or_default() += c.frames;
+				}
+			}
+			(frames, kinds, links)
+		};
+		tokio::time::sleep(Duration::from_secs(120)).await;
+		println!(
+			"{shape:?}: {:.1} s CPU, {:.0} s to come up",
+			cpu() - up,
+			wall.elapsed().as_secs_f64()
+		);
+		let (was, start) = (count(), cpu());
+		tokio::time::sleep(Duration::from_secs(60 * MINUTES)).await;
+		let (now, end) = (count(), cpu());
+		let per = |x: u64| x as f64 / MINUTES as f64;
+		let busiest = now.2.iter().zip(&was.2).map(|(n, w)| n - w).max().unwrap_or(0);
+		let kinds: BTreeMap<_, _> = (now.1.iter())
+			.map(|(k, n)| (k, per(n - was.1.get(k).unwrap_or(&0))))
+			.filter(|(_, n)| *n > 0.0)
+			.collect();
+		println!(
+			"  a minute: {:.0} frames {kinds:?}, {:.0} bytes on the busiest link, {:.3} s CPU",
+			per(now.0 - was.0),
+			per(busiest),
+			(end - start) / MINUTES as f64
+		);
+		for t in &nodes {
+			t.mesh.shutdown().await;
 		}
 	}
 }

@@ -23,7 +23,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 /// Outgoing tunnel frames: `(destination node, frame)`.
-pub type FrameTx = mpsc::Sender<(String, TunnelFrame)>;
+pub type FrameTx = sc_proto::lanes::FrameTx<TunnelFrame>;
 
 /// Whether the mesh has a route to a node now.
 pub type Reachable = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -93,11 +93,11 @@ fn clean(reason: &str) -> String {
 
 impl Tunnels {
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, tx: FrameTx, reachable: Reachable) -> Self {
+	pub fn new(cfg: Arc<Config>, tx: impl Into<FrameTx>, reachable: Reachable) -> Self {
 		Self {
 			inner: Arc::new(Inner {
 				cfg,
-				tx,
+				tx: tx.into(),
 				reachable,
 				conns: Mutex::default(),
 			}),

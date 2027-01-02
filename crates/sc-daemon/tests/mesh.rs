@@ -685,10 +685,16 @@ async fn three_nodes_end_to_end() {
 
 /// The address the first TCP listener is bound to.
 async fn listening(h: &Home) -> String {
-	let ApiResponse::Status(s) = h.ask(ApiRequest::Status).await else {
-		panic!("no status")
-	};
-	s.listen[0].clone()
+	let mut at = None;
+	until("the listener to open", async || {
+		let ApiResponse::Status(s) = h.ask(ApiRequest::Status).await else {
+			panic!("no status")
+		};
+		at = s.listen.first().cloned();
+		at.is_some()
+	})
+	.await;
+	at.unwrap()
 }
 
 /// Open an invite on `h`: its code, and the stream that tells how it ends.
@@ -1942,6 +1948,30 @@ async fn start_waits_for_a_held_lock_without_a_listening_daemon() {
 	})
 	.await;
 	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
+/// The state folder follows an environment variable, the identity key need not: a second daemon on the key would take
+/// the first one's links down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_identity_key_runs_one_daemon_whatever_its_state_folder() {
+	let (a, other) = (Home::new("a"), Home::new("a"));
+	a.config(vec![]).save(&a.paths).unwrap();
+	let task = a.start().await;
+	let second = Paths {
+		config_dir: a.paths.config_dir.clone(),
+		..other.paths.clone()
+	};
+	let error = sc_daemon::run(second.clone(), false).await.unwrap_err().to_string();
+	assert!(error.contains("runs on the identity key"), "{error}");
+	if cfg!(unix) {
+		assert!(error.contains(&*a.paths.state_dir.to_string_lossy()), "{error}");
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+	let moved = Home { paths: second, ..other };
+	let task = moved.start().await;
+	moved.ask(ApiRequest::Shutdown).await;
 	task.await.unwrap().unwrap();
 }
 

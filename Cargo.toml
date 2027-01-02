@@ -115,6 +115,12 @@ panic = "abort"
 # Every envelope is signed and verified: at "s" ML-DSA-87 signs in 6 ms, at 3 in 2.5 ms.
 [profile.release.package.ml-dsa]
 opt-level = 3
+# The SHA-3 sponge is instantiated here: at "s" it hashes 45 MB/s, at 3 it does 350.
+[profile.release.package.shared-compute-proto]
+opt-level = 3
+# Each link's ChaCha20-Poly1305 likewise: 430 MB/s at "s", 1.6 GB/s at 3.
+[profile.release.package.snow]
+opt-level = 3
 [profile.release.package.ml-kem]
 opt-level = 3
 [profile.release.package.module-lattice]

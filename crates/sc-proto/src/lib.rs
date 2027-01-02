@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod handoff;
 pub mod ids;
 pub mod job;
+pub mod lanes;
 pub mod note;
 pub mod pq;
 pub mod sign;

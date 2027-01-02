@@ -316,12 +316,12 @@ pub(super) fn requested_files<'a>(
 
 impl Origin {
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, paths: Paths, tx: FrameTx, reachable: Reachable) -> Self {
+	pub fn new(cfg: Arc<Config>, paths: Paths, tx: impl Into<FrameTx>, reachable: Reachable) -> Self {
 		Self {
 			s: Arc::new(Shared {
 				cfg,
 				paths,
-				tx,
+				tx: tx.into(),
 				reachable,
 				jobs: Mutex::new(HashMap::new()),
 				synced: Mutex::new(HashSet::new()),

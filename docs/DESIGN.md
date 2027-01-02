@@ -62,7 +62,7 @@ All crates live in `crates/`, are `publish = false`, and depend only on crates a
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
-| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, RustCrypto (Encryption)    |
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec, the frame queues of each destination                                           | serde, ciborium, RustCrypto (Encryption)    |
 | `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
 | `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
@@ -223,7 +223,19 @@ the clock was set is not rejected forever.
   from the name while it has both releases the record: a new key cannot acknowledge away what was meant for the old.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
-  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
+  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames. Unicasts of other
+  nodes that are passed on have a room of their own beside it, 32 MiB a link: about what one job has under way
+  (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
+  on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
+  of an older node) fills it.
+- Jobs, stash, tunnels and workspaces each give every destination its own queue of 32 frames (`sc-proto::lanes`), and
+  the daemon carries each on a task of its own. So a slow node holds only the senders of its own frames. A lane goes
+  after 10 s without a frame. At most 1,024 are open for each of the four; a frame for one more is refused, like one
+  without a route.
+- Up to 8 frames of one lane (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
+  as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
+  (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
+  threads, on at most half the CPUs for all links together.
 - Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
   changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
   has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
@@ -1547,9 +1559,11 @@ A group's **members** are its config peers and the nodes they introduced. What a
   chats from all members together stop at `limits.unread_per_group` (1000), and so do their messages kept here, read
   or not: the oldest read ones make room for a new one, unread ones always stay; each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
-  nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
+  nothing. One member introduces at most the first 64 names it lists, and all members of a group at most 128
   together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
-  one warning per introducer.
+  one warning per introducer. 64 is also what one node may have as links through a hub (`MAX_PAIRS`), so all members
+  behind one inviter know each other. A member up to version 1.1.1 takes only the first 32 names: it can neither
+  address the others nor take anything from them until it is updated, while the newer members know it all the same.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's
@@ -1904,7 +1918,7 @@ nodes per machine), else the XDG variables, else `~/.config`, `~/.local/state`, 
 keeps the same layout as most command-line tools do, so paths in the docs hold everywhere but Windows). On Windows
 the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%\shared-compute\{state,cache}`:
 
-- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
+- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `identity.lock`, `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
@@ -1923,7 +1937,11 @@ A `link` process ends within 2 s of its daemon closing the link, even while its 
 the peer sees the link end and redials.
 A platform where children die with their parent overrides `daemon.spawn` (for example a phone whose Linux userland
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
-turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
+turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. One daemon per identity key too:
+`identity.lock` beside it, which holds the state folder of the daemon that has it. Two daemons with one key and
+different state folders would take each other's links down, so the second one ends with an error that names the
+first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). If
+`daemon.lock` is held but its
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting

@@ -274,7 +274,7 @@ impl Executor {
 	}
 
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: FrameTx) -> Self {
+	pub fn new(cfg: Arc<Config>, paths: Paths, path_env: String, reachable: Reachable, tx: impl Into<FrameTx>) -> Self {
 		let load = cfg.jobs.admit == Admit::Load;
 		// Both modes are ready, so a reload can switch: load mode counts its jobs itself and pins them to CPUs of its
 		// choosing, slots mode takes a slot of the semaphore. Each keeps its own ceiling.
@@ -294,7 +294,7 @@ impl Executor {
 				paths,
 				path_env: Mutex::new(path_env.into()),
 				reachable,
-				tx,
+				tx: tx.into(),
 				slots: Arc::new(Semaphore::new(max)),
 				waiting: AtomicU32::new(0),
 				caps: Mutex::new(None),

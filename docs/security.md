@@ -240,7 +240,7 @@ Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, a
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
 here read or not: the oldest read ones make room). Each limit per node counts once per name, so the number of names is
-bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
+bounded too: one group member introduces at most the first 64 names it lists, all members of a group at most 128
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
 
@@ -454,7 +454,7 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   within `stash_max_gb`, within `stash.max_gb` (0 keeps none for a group's members), within `files.max_files`
   entries, above `stash.min_free_gb` and the free-inode reserve, counting other results still being written.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
-  node, so each name it adds brings its own unread count. It brings at most 32 names (the first it lists), the group
+  node, so each name it adds brings its own unread count. It brings at most 64 names (the first it lists), the group
   at most 128, names in their 10-minute grace included. All members together share one node's hourly chat budget
   (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
   `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
