@@ -2190,7 +2190,7 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 	loop {
 		let wrote = d.item(batch, i, |b, i| {
 			if b.head.together {
-				return b.member_over(i, &end, &f, silent).map(|live| others = live);
+				return b.member_over(i, &end, f.used, silent).map(|live| others = live);
 			}
 			// Cancelled meanwhile: that stays, unless the command ended first.
 			if b.items[i].at.ended() {

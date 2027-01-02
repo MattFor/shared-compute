@@ -347,7 +347,7 @@ impl Batch {
 		&mut self,
 		i: usize,
 		end: &End,
-		f: &Following,
+		used: (Option<u64>, Option<u64>),
 		silent: bool,
 	) -> std::io::Result<Vec<JobId>> {
 		// Cancelled meanwhile: that stays.
@@ -368,7 +368,7 @@ impl Batch {
 			End::Over { at: At::Cancelled, .. } if !went && !why.is_empty() => waits(t, &why),
 			End::Over { at, code, note } => {
 				(t.at, t.code, t.ended_ms) = (*at, *code, now);
-				(t.cpu_ms, t.peak_mb) = f.used;
+				(t.cpu_ms, t.peak_mb) = used;
 				t.note = if *at == At::Cancelled {
 					why.clone()
 				} else {
@@ -509,5 +509,114 @@ impl Batch {
 			 of each, with `--item RANK` of one.",
 			self.head.command
 		)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A job on two machines, both of which hold a slot in run `n`.
+	fn held(dir: &Path, n: u32, retries: u32) -> Batch {
+		let head = Head {
+			jobs: vec![JobId([1; 16]), JobId([2; 16])],
+			items: vec!["0".into(), "1".into()],
+			retries,
+			together: true,
+			..Default::default()
+		};
+		put(&dir.join("head.json"), &head).unwrap();
+		put(&dir.join("request.json"), &RunRequest::default()).unwrap();
+		let mut b = Batch::new(dir.to_path_buf(), head, Some(RunRequest::default()));
+		b.ready = true;
+		take(&mut b, n);
+		b
+	}
+
+	fn take(b: &mut Batch, n: u32) {
+		b.set(&[0, 1], |t| (t.at, t.runs) = (At::Placed, n)).unwrap();
+		for t in &mut b.items {
+			(t.live, t.counted) = (true, true);
+		}
+		b.queue.clear();
+		let on = vec!["desktop".into(), "laptop".into()];
+		b.band.gather = Some(Arc::new(Gather::new(b.head.jobs[0], on, 10)));
+	}
+
+	fn go(b: &mut Batch) {
+		b.set(&[0, 1], |t| t.at = At::Running).unwrap();
+		b.band.gather.as_ref().unwrap().go(vec![String::new(); 2]);
+	}
+
+	/// Member `i` ends: the jobs that this cancels.
+	fn ends(b: &mut Batch, i: usize, end: End) -> Vec<JobId> {
+		let cancels = b.member_over(i, &end, (None, None), false).unwrap();
+		b.items[i].live = false;
+		if !b.items.iter().any(|t| t.live) {
+			b.settle().unwrap();
+		}
+		cancels
+	}
+
+	fn over(at: At, code: Option<i32>) -> End {
+		let note = String::new();
+		End::Over { at, code, note }
+	}
+
+	fn at(b: &Batch) -> Vec<(At, u32)> {
+		b.items.iter().map(|t| (t.at, t.runs)).collect()
+	}
+
+	#[test]
+	fn a_try_that_did_not_start_is_no_run_and_waits_longer_each_time() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = held(dir.path(), 1, 0);
+		for (n, ms) in [(1, 2_000), (2, 4_000), (3, 8_000)] {
+			b.band.why = "1 of 2 machines were ready within 10 s".into();
+			let now = now_ms();
+			assert!(ends(&mut b, 0, over(At::Cancelled, None)).is_empty());
+			assert!(!b.ended() && !b.due(u64::MAX), "one still holds its node");
+			assert!(ends(&mut b, 1, over(At::Cancelled, None)).is_empty());
+			assert_eq!((at(&b), b.band.tries), (vec![(At::Waiting, 0); 2], n));
+			assert!(
+				!b.due(now + ms / 2 - 1) && b.due(now_ms() + ms * 3 / 2),
+				"{:?}",
+				b.queue
+			);
+			assert!(b.machines().contains("1 of 2 machines were ready"), "{}", b.machines());
+			take(&mut b, 1);
+		}
+	}
+
+	#[test]
+	fn the_first_that_fails_ends_all_and_only_a_lost_one_starts_all_again() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = held(dir.path(), 1, 1);
+		go(&mut b);
+		assert_eq!(ends(&mut b, 1, End::Lost("lost laptop".into())), [b.head.jobs[0]]);
+		assert!(!b.ended(), "the other may still run");
+		ends(&mut b, 0, over(At::Cancelled, None));
+		assert_eq!(at(&b), [(At::Waiting, 1); 2]);
+		assert!(b.items[0].note.contains("run 1") && b.items[0].note.contains("lost laptop"));
+
+		// A daemon that starts in the middle of the next loss decides the same.
+		take(&mut b, 2);
+		go(&mut b);
+		b.member_over(1, &End::Lost("lost laptop".into()), (None, None), false)
+			.unwrap();
+		let mut next = read_batch(dir.path()).unwrap().unwrap();
+		next.mend().unwrap();
+		assert!(
+			next.ended() && next.items.iter().all(|t| t.at != At::Waiting),
+			"no retry is left"
+		);
+
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = held(dir.path(), 1, 5);
+		go(&mut b);
+		assert_eq!(ends(&mut b, 1, over(At::Exited, Some(3))), [b.head.jobs[0]]);
+		ends(&mut b, 0, over(At::Cancelled, None));
+		assert_eq!(at(&b), [(At::Cancelled, 1), (At::Exited, 1)]);
+		assert!(b.ended() && b.first_bad().unwrap().i == 1);
 	}
 }

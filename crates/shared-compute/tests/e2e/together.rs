@@ -134,7 +134,7 @@ fn the_ranks_start_together_and_reach_rank_0_on_any_network() {
 #[test]
 fn the_first_member_that_fails_ends_the_others() {
 	let m = Mesh::new(|_, _| {});
-	let (c, d) = (m.node("c"), m.node("d"));
+	let d = m.node("d");
 	let (ws, marks) = folders(d);
 	joins(d, &["a", "b"]);
 	let (gate, never) = (marks.join("gate"), marks.join("never"));
@@ -149,12 +149,6 @@ fn the_first_member_that_fails_ends_the_others() {
 		&["--machines", "3", "--retries", "2", "--", "sh", "-c", &script],
 	);
 	let on = running(d, &id);
-	// Nobody but a member reaches the port of rank 0.
-	let first = members(d, &id)[0]["job"].as_str().unwrap().to_string();
-	if on[0] != "c" {
-		let o = c.sc(&["forward", &on[0], &format!("job/{first}")]);
-		assert!(o.code != Some(0) && o.stderr.contains("no job here"), "{}", o.stderr);
-	}
 	std::fs::write(&gate, "").unwrap();
 	let o = wait(d, &[&id]);
 	assert_eq!(o.code, Some(3), "{}{}", o.stdout, o.stderr);

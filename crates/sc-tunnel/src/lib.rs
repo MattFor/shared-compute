@@ -906,6 +906,36 @@ mod tests {
 		assert!(lock(&a.inner.conns).is_empty());
 	}
 
+	/// The port of a job opens to its machines alone, also before its program listens, and only while the job runs.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn only_the_machines_of_a_job_reach_its_port() {
+		let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = free.local_addr().unwrap().port();
+		drop(free);
+		let (a, b) = pair("");
+		let job = JobId::random();
+		let refused = async |what: &str| {
+			let target = format!("{JOB_TARGET}{job}");
+			let err = wait_for(a.probe("b", &target)).await.unwrap_err().to_string();
+			assert!(err.contains("no job here"), "{what}: {err}");
+		};
+		refused("no such job").await;
+		let others = b.open_job(job, port, &["c".into()]);
+		refused("a is none of its machines").await;
+		drop(others);
+		let open = b.open_job(job, port, &["a".into(), "c".into()]);
+		let (way, _stop) = a.reach_job(job, "b", 0).unwrap();
+		let mut c = TcpStream::connect(("127.0.0.1", way)).await.unwrap();
+		c.write_all(b"hello").await.unwrap();
+		let late = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+		let (mut far, _) = wait_for(late.accept()).await.unwrap();
+		let mut buf = [0u8; 5];
+		wait_for(far.read_exact(&mut buf)).await.unwrap();
+		assert_eq!(&buf, b"hello");
+		drop(open);
+		refused("the job ended").await;
+	}
+
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_lost_frame_closes_both_sides() {
 		let (target, mut eofs) = echo().await;

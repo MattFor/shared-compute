@@ -13,11 +13,11 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// Bounds of `gather_s`.
-const GATHER_S: (u64, u64) = (10, 3600);
+const GATHER_S: (u64, u64) = (if cfg!(test) { 1 } else { 10 }, 3600);
 /// How often a member says again that it is ready: its word or the answer may be lost on the way.
 pub(crate) const SAY_AGAIN: Duration = Duration::from_secs(5);
 /// A member waits this much longer than the origin does, which then tells it.
-pub(crate) const MARGIN: Duration = Duration::from_secs(30);
+pub(crate) const MARGIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Held while a job has its port open or its way to rank 0; dropping it closes them.
 pub type Held = Box<dyn Send + Sync>;

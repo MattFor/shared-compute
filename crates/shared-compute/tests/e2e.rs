@@ -1928,6 +1928,13 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	// Over TCP, both ways known; the guest never hears of b, c or d, and they never hear of it.
 	until("e to see a", || e.online().contains(&"a".to_string()));
 	until("a to see e", || a.online().contains(&"e".to_string()));
+	// A job on several machines takes none of a group.
+	let o = a.sc(&["run", "--detach", "--machines", "2", "--no-inputs", "--", "true"]);
+	assert!(
+		o.code != Some(0) && o.stderr.contains("e: a group's node"),
+		"{}",
+		o.stderr
+	);
 	std::thread::sleep(Duration::from_secs(3));
 	assert_eq!(e.online(), ["e", "a"]);
 	for n in ["b", "c", "d"] {

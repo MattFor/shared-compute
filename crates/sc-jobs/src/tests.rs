@@ -27,6 +27,8 @@ mod reload;
 mod resume;
 #[cfg(unix)]
 mod sandbox;
+#[cfg(unix)]
+mod together;
 #[cfg(windows)]
 mod windows;
 
