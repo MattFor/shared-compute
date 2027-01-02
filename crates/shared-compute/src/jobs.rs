@@ -46,6 +46,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		no_inputs: a.no_inputs,
 		keep_remote: a.keep_remote,
 		queue_s: a.queue,
+		cache_s: a.cache,
 		dry_run: a.dry_run,
 		..Default::default()
 	};
@@ -66,7 +67,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		let checkpoint = a.checkpoint || checkpoint_from.is_some();
 		let retries = a.retries.unwrap_or(checkpoint.into());
 		let (parallel, count) = (a.parallel, items.len());
-		req.detach = Some(Detach {
+		req.detach = Some(Box::new(Detach {
 			retries,
 			items,
 			parallel,
@@ -77,7 +78,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			priority: a.priority,
 			checkpoint,
 			checkpoint_from,
-		});
+		}));
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,
 			ApiResponse::Job(_) => bail!("the daemon is too old for --detach: restart it"),
@@ -123,6 +124,40 @@ fn listed(items: &[&str]) -> String {
 	let line = |i: &&str| !i.is_empty() && !i.contains('\n') && !i.ends_with('\r');
 	let end = if items.iter().all(line) { "\n" } else { "\0" };
 	items.iter().flat_map(|i| [*i, end]).collect()
+}
+
+/// `jobs cache` and `jobs cache clear [JOB]`.
+pub async fn cache(paths: &Paths, clear: Option<Option<String>>, json: bool) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let ask = match clear {
+		None => ApiRequest::JobCache,
+		Some(job) => ApiRequest::JobCacheClear { job },
+	};
+	let (results, max_gb) = match c.request(&ask).await? {
+		ApiResponse::JobCache { results, max_gb } => (results, max_gb),
+		other => return Err(unexpected(other)),
+	};
+	if json {
+		return out::json(&results);
+	}
+	let size: u64 = results.iter().map(|r| r.size).sum();
+	println!(
+		"{} results, {} of {max_gb} GB (jobs.cache_gb)",
+		results.len(),
+		human_bytes(size)
+	);
+	for r in &results {
+		println!(
+			"{}  {} on {}, {}, {} files  {}",
+			r.job.get(..8).unwrap_or(&r.job),
+			out::ago(r.ended_ms),
+			r.node,
+			human_bytes(r.size),
+			r.files,
+			sc_config::text::one_line(&r.command, 80)
+		);
+	}
+	Ok(())
 }
 
 /// `jobs items`.
@@ -369,8 +404,9 @@ async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
 }
 
 /// `run_job`, with `raw` keeping escape sequences in the output of a job on a node of a group.
-async fn stream_job(paths: &Paths, req: RunRequest, raw: bool) -> Result<i32> {
+async fn stream_job(paths: &Paths, mut req: RunRequest, raw: bool) -> Result<i32> {
 	let mut c = connect(paths, true).await?;
+	req.session = sc_mcp::my_session(paths, &mut c).await.map(Box::new);
 	let mut shown = Shown::new(group_nodes(&mut c).await, raw);
 	let mut o = JobOutcome::default();
 	let res = sc_mcp::run_job(paths, c, req, |r| {
@@ -426,8 +462,13 @@ impl Shown {
 		}
 	}
 
+	/// The output that follows comes from `node`.
+	fn from(&mut self, node: &str) {
+		self.filter = !self.raw && self.groups.as_ref().is_none_or(|g| g.contains(node));
+	}
+
 	fn show(&mut self, r: &ApiResponse) {
-		if let ApiResponse::Note { message } = r {
+		if let ApiResponse::Note { message, .. } = r {
 			return out::note(message);
 		}
 		let ev = match r {
@@ -458,9 +499,15 @@ impl Shown {
 			JobEvent::Placed {
 				node, score, runner, ..
 			} => {
-				self.filter = !self.raw && self.groups.as_ref().is_none_or(|g| g.contains(node));
+				self.from(node);
 				let via = runner.as_ref().map(|r| format!(" via {r}")).unwrap_or_default();
 				out::note(&format!("running on {node}{via} (score {score:.1})"));
+			}
+			JobEvent::Known { message, node } => {
+				if let Some(node) = node {
+					self.from(node);
+				}
+				out::note(message);
 			}
 			JobEvent::Syncing { files, bytes } => {
 				out::note(&format!("sending {files} files, {}", human_bytes(*bytes)));
@@ -698,7 +745,7 @@ pub async fn stash(paths: &Paths, cmd: StashCmd, json: bool) -> Result<i32> {
 			}
 			false
 		}
-		ApiResponse::Note { message } => {
+		ApiResponse::Note { message, .. } => {
 			out::note(&message);
 			true
 		}
@@ -733,7 +780,7 @@ pub async fn forward(paths: &Paths, node: String, target: String, listen: Option
 			r = c.next() => match r? {
 				None | Some(ApiResponse::End) => bail!("the forward ended"),
 				Some(ApiResponse::Error { message }) => bail!(message),
-				Some(ApiResponse::Note { message }) => eprintln!("shared-compute: {message}"),
+				Some(ApiResponse::Note { message, .. }) => eprintln!("shared-compute: {message}"),
 				Some(_) => {}
 			},
 		}

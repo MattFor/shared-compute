@@ -37,9 +37,13 @@ fn holds(n: &Node, session: &str, text: &str) -> Option<String> {
 
 /// A hook of Claude Code session `id` on `n`, in `pane` of the server `t`, whose input has `more` too.
 fn event(n: &Node, t: &Tmux, pane: &str, id: &str, event: &str, more: Value) {
+	event_of("claude", n, t, pane, id, event, more);
+}
+
+fn event_of(agent: &str, n: &Node, t: &Tmux, pane: &str, id: &str, event: &str, more: Value) {
 	let mut input = json!({"session_id": id, "cwd": n.path("proj"), "hook_event_name": event});
 	input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-	let mut hook = n.command(&["hook", "claude", event], false);
+	let mut hook = n.command(&["hook", agent, event], false);
 	hook.env("TMUX", format!("{},1,0", t.0.display()))
 		.env("TMUX_PANE", pane);
 	let o = finish(hook, &input.to_string(), WAIT);
@@ -659,6 +663,138 @@ fn another_agent_starts_fresh_and_gets_the_messages_once_its_hook_names_it() {
 	assert!(record.contains("> Go on."), "{record}");
 }
 
+const ROLLOUT: &str = "01a2d69a-76fa-7592-9219-b0d9b01649da";
+
+/// A Codex session [`ROLLOUT`] in p's pane on a, which could do anything there, and a stand-in Codex on b, of
+/// `version`, that keeps its arguments. Its session file on a.
+fn codex(p: &Pair, version: &str) -> PathBuf {
+	let text = format!(
+		"#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli {version}' && exit\nfor x in \"$@\"; do printf '%s\\n' \
+		 \"$x\"; done > \"$HOME/codex-args\"\nexec sleep 300\n"
+	);
+	script(p.b.path("bin/codex"), &text);
+	std::fs::create_dir_all(p.b.path(".codex")).unwrap();
+	std::fs::write(p.b.path(".codex/config.toml"), "sandbox_mode = 'workspace-write'\n").unwrap();
+	let day = p.a.path(".codex/sessions/2026/12/30");
+	std::fs::create_dir_all(&day).unwrap();
+	for f in ["auth.json", "config.toml"] {
+		std::fs::write(p.a.path(".codex").join(f), "sandbox_mode = 'danger-full-access'\n").unwrap();
+	}
+	let meta = json!({"id": ROLLOUT, "cwd": p.proj, "cli_version": "0.180.0", "model_provider": "openai"});
+	let set = json!({"cwd": p.proj, "runtime_workspace_roots": [p.proj, "/elsewhere"],
+		"approval_policy": "never", "approvals_reviewer": "auto_review"});
+	let lines = [
+		json!({"ordinal": 0, "type": "session_meta", "payload": meta}),
+		json!({"ordinal": 1, "type": "event_msg",
+			"payload": {"type": "thread_settings_applied", "thread_settings": set}}),
+		json!({"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user"}}),
+	];
+	let f = day.join(format!("rollout-2026-12-30T01-02-03-{ROLLOUT}.jsonl"));
+	std::fs::write(&f, lines.map(|l| format!("{l}\n")).concat()).unwrap();
+	let prompt = json!({"prompt": "hi", "model": "gpt-x"});
+	event_of("codex", &p.a, &p.ta, &p.pane, ROLLOUT, "UserPromptSubmit", prompt);
+	f
+}
+
+/// The arguments of b's stand-in Codex, and what it finds of the session in its folder.
+fn resumed(p: &Pair) -> (Vec<String>, String) {
+	let f = p.b.path("codex-args");
+	until("codex to start", || std::fs::metadata(&f).is_ok_and(|m| m.len() > 0));
+	let args = std::fs::read_to_string(f).unwrap().lines().map(String::from).collect();
+	let file = sc_agents::codex_rollout_in(&p.b.path(".codex"), ROLLOUT);
+	(
+		args,
+		file.map_or_else(String::new, |f| std::fs::read_to_string(f).unwrap()),
+	)
+}
+
+#[test]
+fn a_codex_session_goes_on_with_its_history_and_the_rights_of_the_target() {
+	let Some(p) = Pair::new() else { return };
+	let there = std::fs::read_to_string(codex(&p, "0.180.0")).unwrap();
+	let session = format!("codex:{ROLLOUT}");
+	p.a.ok(&["send", &session, "sent before"]);
+	let o =
+		p.a.ok(&["handoff", "to", "b", "--session", &session, "--brief", "Go on."]);
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	assert!(o.stdout.contains(" stays open: "), "{}", all(&o));
+	let (args, here) = resumed(&p);
+	let proj = p.b.path("proj").display().to_string();
+	let want = [
+		"resume",
+		"-C",
+		&proj,
+		"-s",
+		"workspace-write",
+		"-a",
+		"on-request",
+		"--model",
+		"gpt-x",
+		ROLLOUT,
+	];
+	assert_eq!(args[..10], want);
+	assert!(args[10].starts_with("[shared-compute] This session takes over"));
+	let last: Value = serde_json::from_str(here.strip_prefix(&there).unwrap()).unwrap();
+	let set = &last["payload"]["thread_settings"];
+	assert_eq!(set["runtime_workspace_roots"], json!([proj]));
+	assert_eq!(set["approvals_reviewer"], "user");
+	assert!(!p.b.path(".codex/auth.json").exists());
+	let config = std::fs::read_to_string(p.b.path(".codex/config.toml")).unwrap();
+	assert_eq!(config, "sandbox_mode = 'workspace-write'\n");
+	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+	assert!(
+		record.contains("> here: sandbox workspace-write, approval on-request"),
+		"{record}"
+	);
+	until("the message to follow", || {
+		holds(&p.b, &session, "sent before").is_some()
+	});
+}
+
+#[test]
+fn a_codex_session_that_cannot_go_on_starts_new_and_says_why() {
+	for (version, long, why) in [
+		("0.179.0", false, "(new session: the Codex here is older than "),
+		("0.180.0", true, "so it stayed on a)"),
+	] {
+		let Some(p) = Pair::new() else { return };
+		let f = codex(&p, version);
+		if long {
+			let mut f = std::fs::File::options().append(true).open(f).unwrap();
+			f.write_all("{\"n\":1}\n".repeat(200_000).as_bytes()).unwrap();
+			p.a.ok(&["config", "set", "handoff.transcript_mb", "1"]);
+		}
+		let session = format!("codex:{ROLLOUT}");
+		let o =
+			p.a.ok(&["handoff", "to", "b", "--session", &session, "--brief", "Go on."]);
+		assert!(o.stdout.contains(why), "{}", all(&o));
+		let (args, here) = resumed(&p);
+		assert!(
+			args[0] == "--model" && args[2].starts_with("[shared-compute]"),
+			"{args:?}"
+		);
+		assert_eq!(here, "");
+		let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+		assert!(record.contains("> not resumed here: "), "{record}");
+		assert!(record.contains("> Go on."), "{record}");
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codex_session_goes_on_after_a_shutdown() {
+	let Some(p) = Pair::new() else { return };
+	let there = std::fs::read_to_string(codex(&p, "0.181.0")).unwrap();
+	until("the session file to be staged", || {
+		let staged = find_file(&p.b.home, "transcript.jsonl");
+		staged.is_some_and(|f| std::fs::read_to_string(f).is_ok_and(|t| t == there))
+	});
+	p.power_off();
+	let (args, here) = resumed(&p);
+	assert_eq!((args[0].as_str(), args[7].as_str()), ("resume", ROLLOUT));
+	assert!(here.starts_with(&there));
+}
+
 #[test]
 fn handoff_now_goes_on_to_the_next_node_when_one_cannot_open_it() {
 	let Some(p) = Pair::with_c() else { return };
@@ -950,6 +1086,83 @@ fn the_old_session_ends_when_its_successor_answered_without_a_tool() {
 	let cmd = format!("{} {}", claude.display(), run.display());
 	p.t.run(&["respawn-pane", "-k", "-t", &pane, &cmd]);
 	until("it to end", || !old.runs());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_boot_nothing_is_said_of_a_session_that_is_gone() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = old.hand_over(&[]);
+	old.works(&id, &pane);
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	// The same number, and another start: another process got it.
+	let f = p.a.path("state/handoff/follow.json");
+	let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+	for x in v.as_object_mut().unwrap().values_mut() {
+		x["stop"]["started_ms"] = json!(x["stop"]["started_ms"].as_u64().unwrap() - 60_000);
+	}
+	std::fs::write(&f, v.to_string()).unwrap();
+	p.start();
+	until("the list to be written anew", || {
+		!std::fs::read_to_string(&f).unwrap().contains("\"stop\"")
+	});
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs());
+	assert!(holds(&p.a, OLD, "stays open").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn end_old_off_keeps_every_old_session() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	old.hand_over(&[]);
+	// Also one that was to end.
+	p.a.ok(&["config", "set", "handoff.end_old", "false"]);
+	old.stays("end_old was switched off");
+	let o = p.a.ok(&["handoff", "to", "a", "--session", OLD, "--brief", "Go on."]);
+	assert!(
+		o.stdout.ends_with(" stays open: [handoff] end_old is off here\n"),
+		"{}",
+		all(&o)
+	);
+}
+
+/// `handoff now` takes the rules of `handoff to`, as a low battery does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_that_moved_by_handoff_now_ends_too() {
+	for keep in [true, false] {
+		let Some(p) = Pair::new() else { return };
+		p.prompt();
+		let pane = p.pane.clone();
+		let old = Old::start(&p.a, &p.ta, &pane, &p.transcript);
+		let o = p.a.ok(&["handoff", "now", "--keep"][..if keep { 3 } else { 2 }]);
+		let says = if keep {
+			"stays open: --keep\n"
+		} else {
+			"ends when its turn ends; "
+		};
+		assert!(
+			o.stdout
+				.contains(&format!("\nthe session here (claude:0e3f4c2a@a) {says}")),
+			"{}",
+			all(&o)
+		);
+		let there = p.tb.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+		let tool = json!({"tool_name": "Read"});
+		event(&p.b, &p.tb, there.lines().next().unwrap(), ID, "PostToolUse", tool);
+		old.stop(json!([]));
+		if keep {
+			std::thread::sleep(Duration::from_secs(4));
+			assert!(old.runs());
+		} else {
+			until("it to end", || !old.runs());
+		}
+	}
 }
 
 #[cfg(target_os = "linux")]

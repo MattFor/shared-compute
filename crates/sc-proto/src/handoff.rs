@@ -83,6 +83,9 @@ pub struct Opened {
 	/// promises a second `Done` once it did. An older node leaves it out, and so does one that cannot tell.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub begun: Option<bool>,
+	/// What becomes of the old session, in words, filled in by the source for its person (`handoff now`).
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub old: String,
 }
 
 fn is_zero(n: &u64) -> bool {

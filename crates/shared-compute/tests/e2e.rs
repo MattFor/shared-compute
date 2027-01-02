@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 #[path = "e2e/detached.rs"]
 mod detached;
 
+#[cfg(unix)]
+#[path = "e2e/known.rs"]
+mod known;
+
 const BIN: &str = env!("CARGO_BIN_EXE_shared-compute");
 const WAIT: Duration = Duration::from_secs(30);
 const NAMES: [&str; 4] = ["a", "b", "c", "d"];
@@ -4207,3 +4211,7 @@ mod handoff;
 #[cfg(unix)]
 #[path = "e2e/handover.rs"]
 mod handover;
+
+#[cfg(unix)]
+#[path = "e2e/usage.rs"]
+mod usage;

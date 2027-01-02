@@ -302,6 +302,43 @@ fn a_job_on_the_node_itself_outlives_its_daemon() {
 	until("its folder to go", || spools(&a).is_empty());
 }
 
+/// Without a daemon `--stop` still frees the machine of other nodes' jobs, and leaves its own.
+#[test]
+fn a_stop_without_a_daemon_ends_the_jobs_of_other_nodes() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |c| c.jobs.max_jobs = Some(2));
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	let job = |n: &Node, to: &[&str]| {
+		let pid = root.path().join(format!("{}.pid", n.name));
+		let line = format!(
+			"echo $$ > '{0}.new'; mv '{0}.new' '{0}'; while :; do sleep 0.1; done",
+			pid.display()
+		);
+		let ws = n.path("ws");
+		std::fs::create_dir(&ws).unwrap();
+		detach(n, &ws, &[to, &["--no-inputs", "--", &line]].concat());
+		until("the job to run", || pid.exists());
+		Seen::of(std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap()).unwrap()
+	};
+	let (theirs, own) = (job(&a, &["--on", "b"]), job(&b, &["--on", "b"]));
+	// A link of a would start b's daemon again.
+	crash(&a);
+	crash(&b);
+	assert!(theirs.runs() && own.runs());
+	let o = b.sc(&["daemon", "--stop"]);
+	assert!(
+		o.stdout.contains("not running") && o.stderr.contains("of another node"),
+		"{}{}",
+		o.stdout,
+		o.stderr
+	);
+	until("their job to end", || !theirs.runs());
+	assert!(own.runs(), "its own goes on");
+	own.kill();
+}
+
 /// A job whose keeper dies is lost: its processes are ended, and it runs again when it may.
 #[test]
 fn a_job_is_lost_with_its_keeper() {

@@ -1,7 +1,6 @@
 //! The window, instances and detached jobs (DESIGN.md, Jobs).
 
 use super::*;
-use sc_proto::api::Detach;
 use sc_proto::{FEATURE_JOB_WINDOW, JOB_WINDOW};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -287,7 +286,7 @@ async fn an_executor_says_which_jobs_it_has_not() {
 
 fn detached(net: &Restarts, shell: &str) -> RunRequest {
 	RunRequest {
-		detach: Some(Detach::default()),
+		detach: Some(Box::default()),
 		..net.req(shell)
 	}
 }

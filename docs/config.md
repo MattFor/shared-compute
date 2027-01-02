@@ -58,6 +58,8 @@ at the start: they need `shared-compute daemon --restart`, and `shared-compute s
 | `detach_held_jobs`    | integer         | `256`     | Most detached jobs that ended here and wait for a node that is away. While so many wait, this node takes no new detached job.                                                                                                                                                                                                                                                     |
 | `detach_min_free_gb`  | integer         | `5`       | While such a job waits, this node takes no new detached job with less free disk than this, in GB.                                                                                                                                                                                                                                                                                 |
 | `detach_days`         | integer         | `14`      | Days a detached job that ended stays listed, with its output.                                                                                                                                                                                                                                                                                                                     |
+| `cache_gb`            | integer         | `5`       | Most kept results of `run --cache`, in GB; the oldest go first. A result over a quarter of it is not kept. 0 keeps none.                                                                                                                                                                                                                                                          |
+| `usage_days`          | integer         | `90`      | Days that `usage` looks back, in whole months of files of at most 32 MB together. 0 keeps nothing and removes what is there.                                                                                                                                                                                                                                                      |
 | `resume`              | boolean         | `true`    | Keep this node's jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts). Both nodes need it. A group peer's job is never kept.                                                                                                                                                                                                                                        |
 | `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job's command, in seconds; the return of its results does not count.                                                                                                                                                                                                                                                                                          |
 | `min_mem_mb`          | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped. With `admit = "load"` it is also the least memory kept free from jobs.                                                                                                                                                          |
@@ -229,6 +231,11 @@ for a successor on this node.
 | `wait_s`                 | integer         | `15`         | Seconds without a sign of life of the other machine after which `handoff to` stops (5 to 55). `--wait` sets it for one call.                                                                                                                                                                        |
 | `follow_days`            | integer         | `7`          | Days in which messages for a session that was handed over go to its successor, counted from the handover (1 to 90).                                                                                                                                                                                 |
 | `transcript_mb`          | integer         | `64`         | Longest transcript this node sends or takes, in MB (1 to 512). It is held in memory while it goes. A longer one goes only with `--fresh`, without the transcript.                                                                                                                                   |
+| `end_old`                | boolean         | `true`       | End the Claude Code session here once its successor works, after every move but a shutdown. `--keep` leaves it open for one call.                                                                                                                                                                   |
+
+With `end_old` on, a Claude Code session ends after `handoff to`, `handoff now` and a move at a low battery. It ends only
+once its successor works, its own turn is over and no unsent text waits in it ([guide](guide.md#handing-a-session-over)).
+After a shutdown nothing is ended.
 
 What each value of `tell` does, on the node the session moves to:
 
@@ -255,6 +262,9 @@ transcript recorded on the source (tested with Claude Code 2.1.353). To approve 
 sessions, set `claude_permission_mode = "default"`. Any other named mode applies to every moved session. The other
 agents start fresh with no permission flags, so their own settings on this machine apply.
 
+A moved Codex session resumes with the `sandbox_mode`, `approval_policy` and `approvals_reviewer` at the top level of this
+machine's Codex `config.toml`. Without them it gets `read-only`, `on-request` and `user`, never what it had on the source.
+
 For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
 where the person is:
 
@@ -266,8 +276,8 @@ tell = ["tmux", "notice"]
 
 The target needs tmux and the agent's command on `PATH`, and must list this node in its own way: a `[[peer]]` entry
 without `group`, with `jobs` in `allow` and no `sandbox`, and `[handoff] enabled`. This node must send it jobs
-(`send` has `jobs`). Agents may change `battery_percent`, `wait_s`, `follow_days` and `transcript_mb` of their own node
-([Settings on the go](#settings-on-the-go)); the rest stays with the person.
+(`send` has `jobs`). Agents may change `battery_percent`, `wait_s`, `follow_days`, `transcript_mb` and `end_old` of their
+own node ([Settings on the go](#settings-on-the-go)); the rest stays with the person.
 
 What it costs while on, per live session (computed from the design, not measured): an idle session sends nothing. A
 working session sends its new transcript lines to the best peer each round (every 10 to 30 s), a record of about
@@ -555,6 +565,8 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `jobs.detach_held_jobs`: 1 to 65536
 - `jobs.detach_min_free_gb`: 1 to 65536
 - `jobs.detach_days`: 1 to 3650
+- `jobs.cache_gb`: 0 to 65536
+- `jobs.usage_days`: 0 to 3650
 - `jobs.resume`: true or false
 - `jobs.max_runtime_s`: 60 to 604800
 - `jobs.weight`: 0.1 to 100
@@ -573,6 +585,7 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `handoff.wait_s`: 5 to 55
 - `handoff.follow_days`: 1 to 90
 - `handoff.transcript_mb`: 1 to 512
+- `handoff.end_old`: true or false
 - `files.max_mb`: 0 to 65536
 - `files.max_files`: 0 to 1000000
 - `files.keep_days`: 0 to 3650
@@ -625,7 +638,7 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
   `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
   `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command),
   `spool/` (mode 700: detached jobs that run here, with the output their node does not have yet), `checkpoints/`
-  (mode 700: the saved state of jobs with `--checkpoint`) and `given-up/`
+  (mode 700: the saved state of jobs with `--checkpoint`), `results/` (mode 700: what `run --cache` kept) and `given-up/`
   (runs on a node that went silent, until it is heard again).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.

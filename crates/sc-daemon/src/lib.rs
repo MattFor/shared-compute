@@ -52,6 +52,7 @@ mod notes;
 mod notice;
 mod signal;
 mod team;
+mod usage;
 mod wake;
 mod workspace;
 
@@ -423,6 +424,9 @@ async fn serve(
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let handoff = Mutex::new(handoff::Handoff::started(&paths));
+	let (usage, usage_rx) = usage::Usage::new();
+	let spent = usage.clone();
+	executor.set_spent(Arc::new(move |s| spent.add(s)));
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -440,6 +444,7 @@ async fn serve(
 		workspaces: workspaces.clone(),
 		ws_q,
 		tunnels,
+		usage,
 		prober,
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
@@ -468,6 +473,8 @@ async fn serve(
 		invites: Default::default(),
 		mdns: Default::default(),
 	});
+	let weak = Arc::downgrade(&node);
+	tokio::task::spawn_blocking(move || while fault::caught_in(|| usage::worker(&weak, &usage_rx)).is_err() {});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || {
 		fault::vital_in("the stash", || node::stash_worker(stash, stash_q_rx, inbox_seq))
@@ -584,6 +591,7 @@ async fn serve(
 	})
 	.await;
 	node.origin.forget();
+	node.usage.stop().await;
 	// What the jobs sent last (a `Cancel`, a `Got`) reaches the links before they close.
 	drain.send_replace(true);
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {

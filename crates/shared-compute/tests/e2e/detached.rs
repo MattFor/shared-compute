@@ -3,7 +3,7 @@
 use super::*;
 
 /// d's folder for jobs, and one outside every node's synced files where jobs leave marks and wait for gates.
-fn folders(d: &Node) -> (PathBuf, PathBuf) {
+pub(super) fn folders(d: &Node) -> (PathBuf, PathBuf) {
 	let (ws, marks) = (d.path("ws"), d.path("marks"));
 	std::fs::create_dir(&ws).unwrap();
 	std::fs::create_dir(&marks).unwrap();

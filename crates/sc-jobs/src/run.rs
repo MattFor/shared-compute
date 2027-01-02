@@ -475,6 +475,7 @@ pub(crate) enum Sink {
 		job: JobId,
 		seq: u32,
 		flow: Arc<Flow>,
+		ran: Ran,
 		/// Kept for an origin that may take the job up again; it numbers and paces the frames then.
 		log: Option<Arc<crate::resume::Log>>,
 	},
@@ -486,7 +487,46 @@ pub(crate) enum Sink {
 	Tape(crate::keep::Tape),
 }
 
+/// What a job's messages said of its command, for the ledger of [`crate::Executor::set_spent`].
+#[derive(Default)]
+pub(crate) struct Ran {
+	began: Option<Instant>,
+	/// `None`: it was killed.
+	pub code: Option<i32>,
+	ms: Option<u64>,
+	pub used: Usage,
+}
+
+impl Ran {
+	fn see(&mut self, m: &JobMsg) {
+		match *m {
+			JobMsg::Started { .. } => drop(self.began.get_or_insert_with(Instant::now)),
+			JobMsg::Exited {
+				code,
+				ms,
+				cpu_ms,
+				peak_mb,
+				..
+			} => (self.code, self.ms, self.used) = (code, Some(ms), Usage { cpu_ms, peak_mb }),
+			_ => {}
+		}
+	}
+
+	/// How long the command ran; `None`: it never began.
+	pub fn ms(&self) -> Option<u64> {
+		self.ms.or_else(|| Some(self.began?.elapsed().as_millis() as u64))
+	}
+}
+
 impl Sink {
+	/// What its job's command did; `None` for a job run in place.
+	pub fn ran(&self) -> Option<&Ran> {
+		match self {
+			Sink::Remote { ran, .. } => Some(ran),
+			Sink::Local { .. } | Sink::Tape(_) => None,
+		}
+	}
+
 	/// Control frames, or a side that is not paced.
 	pub fn remote(tx: FrameTx, dest: &str, job: JobId) -> Self {
 		Self::paced(tx, dest, job, Flow::new(false), None)
@@ -500,6 +540,7 @@ impl Sink {
 			job,
 			seq: 0,
 			flow,
+			ran: Ran::default(),
 			log,
 		}
 	}
@@ -521,7 +562,15 @@ impl Sink {
 	}
 
 	/// Send `msg`, once there is room for it when it is [`paced`].
+	/// Note what `msg` says of the command, for [`Sink::ran`].
+	pub fn saw(&mut self, msg: &JobMsg) {
+		if let Sink::Remote { ran, .. } = self {
+			ran.see(msg);
+		}
+	}
+
 	pub async fn send(&mut self, msg: JobMsg) {
+		self.saw(&msg);
 		match self {
 			Sink::Tape(t) => t.put(msg).await,
 			Sink::Remote {
@@ -623,11 +672,40 @@ pub(crate) fn ncpus() -> u32 {
 	std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
-/// `taskset` list of `n` CPUs from `first` on, wrapping around the CPUs there are.
+/// The CPUs that this process may use now. Another program can take some for itself at any time (a cpuset for a VM), and
+/// `taskset` fails when none of its list is left.
+pub(crate) fn cpus() -> Vec<usize> {
+	let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+	let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"));
+	list.and_then(parse_cpus)
+		.unwrap_or_else(|| (0..ncpus() as usize).collect())
+}
+
+/// `8-15,24` as numbers.
+fn parse_cpus(list: &str) -> Option<Vec<usize>> {
+	let mut all = Vec::new();
+	for part in list.trim().split(',') {
+		let (from, to) = part.split_once('-').unwrap_or((part, part));
+		all.extend(from.parse().ok()?..=to.parse::<usize>().ok()?);
+	}
+	(!all.is_empty()).then_some(all)
+}
+
+/// `taskset` list of `n` CPUs from place `first` on, wrapping around the CPUs there are.
 pub(crate) fn cpu_list(first: u32, n: u32) -> String {
-	let total = ncpus();
-	let cpus: Vec<String> = (0..n.min(total)).map(|i| ((first + i) % total).to_string()).collect();
-	cpus.join(",")
+	let all = cpus();
+	let some = all
+		.iter()
+		.cycle()
+		.skip(first as usize % all.len())
+		.take(all.len().min(n as usize));
+	some.map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Whether one CPU of a `taskset` list is left.
+fn any_left(list: &str) -> bool {
+	let now = cpus();
+	parse_cpus(list).is_some_and(|l| l.iter().any(|c| now.contains(c)))
 }
 
 /// A program on `path_env`, if there is one.
@@ -815,7 +893,7 @@ impl Launch<'_> {
 		if let Some(p) = wrap("ionice") {
 			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
 		}
-		if let (Some(p), Some(c)) = (wrap("taskset"), &self.cpus) {
+		if let (Some(p), Some(c)) = (wrap("taskset"), self.cpus.as_ref().filter(|c| any_left(c))) {
 			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
 		}
 		let cmd = match self.sandbox {
@@ -935,29 +1013,42 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
-/// A command's output. What waits already goes as one chunk: each frame is signed and sealed, whatever its size, and a
-/// pipe may hold one page (Linux, a user with many pipes).
+/// How long a chunk of output waits for more.
+const LINGER: Duration = Duration::from_millis(2);
+
+/// A command's output. What comes within [`LINGER`] goes as one chunk: each frame is signed and sealed, whatever its
+/// size, and a pipe may hold one page (Linux, a user with many pipes).
 struct Joined {
 	rx: mpsc::Receiver<(Stream, Vec<u8>)>,
-	/// Read already, and no part of the last chunk: another stream's, or too much for it.
+	/// The chunk being made, and when it goes.
 	next: Option<(Stream, Vec<u8>)>,
+	goes: tokio::time::Instant,
 }
 
 impl Joined {
-	/// Cancel safe: nothing is taken before the only wait ends.
+	fn new(rx: mpsc::Receiver<(Stream, Vec<u8>)>) -> Self {
+		let (next, goes) = (None, tokio::time::Instant::now());
+		Self { rx, next, goes }
+	}
+
+	/// Cancel safe: what is taken is kept in `self`.
 	async fn recv(&mut self) -> Option<(Stream, Vec<u8>)> {
-		let (stream, mut data) = match self.next.take() {
-			Some(n) => n,
-			None => self.rx.recv().await?,
-		};
-		while let Ok((s, more)) = self.rx.try_recv() {
-			if s != stream || data.len() + more.len() > OUTPUT_CHUNK {
-				self.next = Some((s, more));
-				break;
-			}
-			data.extend_from_slice(&more);
+		if self.next.is_none() {
+			self.next = Some(self.rx.recv().await?);
+			self.goes = tokio::time::Instant::now() + LINGER;
 		}
-		Some((stream, data))
+		while self.next.as_ref().is_some_and(|(_, d)| d.len() < OUTPUT_CHUNK)
+			&& let Ok(Some((s, more))) = tokio::time::timeout_at(self.goes, self.rx.recv()).await
+		{
+			match &mut self.next {
+				Some((stream, data)) if s == *stream && data.len() + more.len() <= OUTPUT_CHUNK => data.extend(more),
+				next => {
+					self.goes = tokio::time::Instant::now() + LINGER;
+					return next.replace((s, more));
+				}
+			}
+		}
+		self.next.take()
 	}
 }
 
@@ -999,7 +1090,7 @@ pub(crate) async fn run_cmd(
 	let pid = child.id();
 	let _panics = KillOnPanic(pid, cgroup.clone());
 	let (otx, orx) = mpsc::channel(8);
-	let mut orx = Joined { rx: orx, next: None };
+	let mut orx = Joined::new(orx);
 	let readers = [
 		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
 		reader(child.stderr.take(), Stream::Stderr, otx),
@@ -1395,7 +1486,7 @@ mod tests {
 	#[tokio::test]
 	async fn waiting_output_goes_as_one_chunk_in_order() {
 		let (tx, rx) = mpsc::channel(8);
-		let mut j = Joined { rx, next: None };
+		let mut j = Joined::new(rx);
 		for (s, len, b) in [
 			(Stream::Stdout, 4096, 1),
 			(Stream::Stdout, 4096, 2),
@@ -1445,18 +1536,22 @@ mod tests {
 
 	#[test]
 	fn cpu_lists_wrap() {
-		let total = ncpus();
-		assert_eq!(cpu_list(0, 1), "0");
-		assert_eq!(cpu_list(1, 1), (1 % total).to_string());
+		let all = cpus();
+		let (total, last) = (all.len() as u32, all[all.len() - 1]);
+		assert_eq!(cpu_list(0, 1), all[0].to_string());
+		assert_eq!(cpu_list(1, 1), all[1 % all.len()].to_string());
 		assert_eq!(
 			cpu_list(total - 1, 2),
 			if total == 1 {
-				"0".into()
+				last.to_string()
 			} else {
-				format!("{},0", total - 1)
+				format!("{last},{}", all[0])
 			}
 		);
 		assert_eq!(cpu_list(0, total + 5).split(',').count() as u32, total);
+		assert!(any_left(&format!("{},{last}", last + 1)) && !any_left(&(last + 1).to_string()));
+		assert_eq!(parse_cpus("\t8-10,24\n"), Some(vec![8, 9, 10, 24]));
+		assert_eq!((parse_cpus(""), parse_cpus("a-3")), (None, None));
 	}
 
 	#[cfg(unix)]

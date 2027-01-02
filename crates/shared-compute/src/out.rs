@@ -80,6 +80,17 @@ pub fn age(ms: u64) -> String {
 	}
 }
 
+/// A duration in milliseconds, added up from many: `0.4s`, `12s`, `3m 05s`, `27h 10m`.
+pub fn span(ms: u64) -> String {
+	let s = ms / 1000;
+	match s {
+		0..10 => format!("{:.1}s", ms as f64 / 1000.0),
+		10..60 => format!("{s}s"),
+		60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+		_ => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+	}
+}
+
 /// Megabytes for people: `512M`, `15.6G`.
 pub fn mb(v: u64) -> String {
 	if v >= 1024 {

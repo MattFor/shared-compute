@@ -58,6 +58,8 @@ pub const FEATURE_HANDOFF_PLAN: &str = "handoff_plan";
 pub const FEATURE_JOB_ADJUST: &str = "job_adjust";
 /// `NodeInfo.features`: runs jobs with `JobSpec.checkpoint` (DESIGN.md, Jobs, Checkpoints).
 pub const FEATURE_JOB_CHECKPOINT: &str = "job_checkpoint";
+/// `NodeInfo.features`: answers `kind::USAGE`.
+pub const FEATURE_USAGE: &str = "usage";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,6 +171,8 @@ pub mod kind {
 	/// frame of another kind on the link: only the frame being written and the bytes the transport already took go
 	/// first. A relay queues it as any other sealed frame.
 	pub const HANDOFF_GO: u16 = 14;
+	/// [`crate::usage::UsageMsg`], only between nodes outside groups, to one with [`FEATURE_USAGE`].
+	pub const USAGE: u16 = 15;
 	/// [`crate::crypto::Sealed`]: a unicast body sealed to the destination's prekey; the real kind is inside.
 	pub const SEALED: u16 = 0x8000;
 }

@@ -14,7 +14,8 @@ use anyhow::{Result, anyhow, bail};
 use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
 use sc_proto::api::{
-	ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, PRIORITY_MAX, RunRequest, StashEvent,
+	ApiRequest, ApiResponse, CACHE_S, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, PRIORITY_MAX, RunRequest,
+	StashEvent,
 };
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
@@ -154,6 +155,10 @@ pub(crate) fn list() -> Value {
 				"timeout_s": {"type": "integer", "minimum": 1, "description": "Hard time limit in seconds."},
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
 				"keep_remote": boolean("Leave the results on that machine as a stashed item."),
+				"cache": {"type": ["boolean", "integer"], "minimum": 1, "description": "Only for a command that always \
+					gives the same from the same files: true (or the most seconds of age, default 7 days) returns the \
+					output and files of the same job when it ended with 0 before, follows it while it runs for another \
+					session, and keeps this one's result. Not for what reads the clock, the network or ignored files."},
 				"background": background(),
 				"detach": boolean("Hand the job to the daemon: it outlives this session and restarts, and this session \
 					gets one message at its end. Returns its id at once, for job_result from any session."),
@@ -202,6 +207,15 @@ pub(crate) fn list() -> Value {
 						client's tool timeout."},
 			}), &[]),
 		tool("list_jobs", "List jobs", read, false, "Recent and running jobs this node asked for or runs.", json!({}), &[]),
+		tool("usage", "Who used how much", read, false,
+			"What jobs used: for each machine, `ran` is what it ran, by who asked, and `asked` what its sessions asked \
+			for, by who ran it. Times are in ms; null is not known, and `unmeasured` jobs are not in cpu_ms.",
+			json!({
+				"by": {"type": "string", "enum": ["session", "node", "group", "command", "day"],
+					"description": "One row for each (default node; group: empty for own machines)."},
+				"days": {"type": "integer", "minimum": 1, "description": "How far back (default 7)."},
+				"all": {"type": "boolean", "description": "The reports of the other own machines too (default false)."},
+			}), &[]),
 		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true,
 			"Stop a running or waiting job; with the id of an array, all of its jobs.",
 			json!({"job": string("Job or array id, or a unique prefix.")}), &["job"]),
@@ -585,6 +599,17 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			gpus: num(args, "gpus")?,
 		},
 		"list_jobs" => ApiRequest::Jobs,
+		"usage" => {
+			let days: u64 = whole(args, "days")?.unwrap_or(7);
+			ApiRequest::Usage {
+				by: match args.get("by").filter(|v| !v.is_null()) {
+					Some(v) => serde_json::from_value(v.clone()).map_err(|e| anyhow!("by: {e}"))?,
+					None => Default::default(),
+				},
+				since_ms: sc_proto::now_ms().saturating_sub(days.saturating_mul(86_400_000)),
+				all: flag(args, "all", false),
+			}
+		}
 		"stash_list" => ApiRequest::StashList,
 		"save_note" => ApiRequest::NoteAdd {
 			text: s(args, "text").ok_or_else(|| anyhow!("give the text"))?,
@@ -669,7 +694,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					None => None,
 				};
 				let checkpoint = flag(args, "checkpoint", false) || checkpoint_from.is_some();
-				req.detach = Some(Detach {
+				req.detach = Some(Box::new(Detach {
 					checkpoint,
 					checkpoint_from,
 					retries: whole(args, "retries")?.unwrap_or(checkpoint.into()),
@@ -680,7 +705,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					tell: my_session(paths, &mut c).await,
 					lost_after_s: whole(args, "lost_after_s")?,
 					after,
-				});
+				}));
 				return jobs::detach(&mut c, req).await;
 			}
 			if [
@@ -827,6 +852,7 @@ fn answer(r: ApiResponse) -> Result<String> {
 		ApiResponse::Placement { candidates } => pretty(&rounded(candidates)),
 		// An array is one line.
 		ApiResponse::JobList { jobs } => from_others(&jobs.iter().filter(|j| j.batch.is_none()).collect::<Vec<_>>()),
+		ApiResponse::Usage { reports, silent } => from_others(&json!({"reports": reports, "no_report": silent})),
 		ApiResponse::Stash { entries } => pretty(&entries),
 		ApiResponse::Sent { id } => Ok(format!("sent, message id {id}")),
 		ApiResponse::Messages { messages } if messages.is_empty() => Ok("No messages.".into()),
@@ -972,6 +998,14 @@ fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
 		timeout_s: args.get("timeout_s").and_then(Value::as_u64),
 		no_inputs: flag(args, "no_inputs", false),
 		keep_remote: flag(args, "keep_remote", false),
+		cache_s: match args.get("cache") {
+			None | Some(Value::Null | Value::Bool(false)) => None,
+			Some(Value::Bool(true)) => Some(CACHE_S),
+			Some(v) => Some(
+				v.as_u64()
+					.ok_or_else(|| anyhow!("cache is true or an age in seconds"))?,
+			),
+		},
 		..Default::default()
 	})
 }
@@ -1056,7 +1090,7 @@ fn take_transfer(lines: &mut Vec<String>, failed: &mut Option<String>, r: ApiRes
 			false
 		}
 		// A file `stash_get` left out, and why (paths already escaped by the daemon).
-		ApiResponse::Note { message } => {
+		ApiResponse::Note { message, .. } => {
 			lines.push(sc_config::text::one_line(&message, 1024));
 			true
 		}
@@ -1236,6 +1270,7 @@ mod tests {
 		let answers = [
 			ApiResponse::StashEvent(StashEvent::Fetched { path: "/w/app".into() }),
 			ApiResponse::Note {
+				hint: false,
 				message: "left out .envrc: a hidden path comes back only where the job wrote it".into(),
 			},
 			ApiResponse::Ok,
@@ -1271,6 +1306,15 @@ mod tests {
 		);
 		let r = ask(json!({"cpus": null})).unwrap();
 		assert_eq!((r.cpus, r.gpus, r.shared, r.return_changed), (None, None, false, true));
+		assert_eq!(r.cache_s, None);
+		for (cache, age) in [
+			(json!(true), Some(CACHE_S)),
+			(json!(60), Some(60)),
+			(json!(false), None),
+		] {
+			assert_eq!(ask(json!({"cache": cache})).unwrap().cache_s, age);
+		}
+		assert!(ask(json!({"cache": "soon"})).is_err());
 		for bad in [json!({"cpus": 0}), json!({"gpus": "two"}), json!({"gpus": -1})] {
 			let e = ask(bad).unwrap_err().to_string();
 			assert!(e.contains("whole number from 1"), "{e}");

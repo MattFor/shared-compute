@@ -151,6 +151,18 @@ enum Cmd {
 		#[arg(long, value_name = "NAME")]
 		group: Option<String>,
 	},
+	/// What jobs used: those that ran here, by who asked, and those asked for here, by who ran them.
+	Usage {
+		/// One row for each: session, node, group, command or day.
+		#[arg(long, value_name = "WHAT", default_value = "node", value_parser = parse_by)]
+		by: sc_proto::usage::UsageBy,
+		/// Only what ended in the last DUR: 90m, 12h, 7d.
+		#[arg(long, value_name = "DUR", default_value = "7d", value_parser = parse_duration)]
+		since: u64,
+		/// The reports of the other own machines that are online too.
+		#[arg(long)]
+		all: bool,
+	},
 	/// The agent session this command runs in.
 	Whoami,
 	/// Send a message: TARGET TEXT, or --reply ID TEXT.
@@ -354,8 +366,13 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum HandoffCmd {
-	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
-	Now,
+	/// Open every live session here on the best own machine now (`[handoff]`). A Claude Code session here ends with its
+	/// turn once its successor works.
+	Now {
+		/// Leave the old sessions open.
+		#[arg(long)]
+		keep: bool,
+	},
 	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It ends with its turn
 	/// once the successor works.
 	To(HandoffTo),
@@ -583,6 +600,12 @@ struct RunArgs {
 	/// Hard time limit.
 	#[arg(long, value_name = "SECS")]
 	timeout: Option<u64>,
+	/// CMD always gives the same from the same files: use the result of the same job when it ended with 0 at most
+	/// MAX_AGE ago (30m, 2h, 30d; default 7d), follow it while it runs, and keep the result of this one. Files that
+	/// ignore rules leave out do not count.
+	#[arg(long, value_name = "MAX_AGE", num_args = 0..=1, require_equals = true, default_missing_value = "7d",
+		value_parser = parse_duration, conflicts_with = "keep_remote")]
+	cache: Option<u64>,
 	/// Only show where it would run.
 	#[arg(long)]
 	dry_run: bool,
@@ -594,10 +617,10 @@ struct RunArgs {
 	retries: Option<u32>,
 	/// Give the command a folder, SC_CHECKPOINT, that its next run finds as it was, on whichever machine, and SC_RUN,
 	/// the number of its run; one retry when --retries is not given.
-	#[arg(long, requires = "detach")]
+	#[arg(long, requires = "detach", conflicts_with = "cache")]
 	checkpoint: bool,
 	/// Begin with the checkpoint of detached job ID, which did not exit with 0; implies --checkpoint.
-	#[arg(long, value_name = "ID", requires = "detach", conflicts_with_all = ["array", "each"])]
+	#[arg(long, value_name = "ID", requires = "detach", conflicts_with_all = ["array", "each", "cache"])]
 	checkpoint_from: Option<String>,
 	/// With a retry left, run it again elsewhere when its machine was silent for DUR: 90s, 10m, 2h (0: at once;
 	/// default: jobs.lost_after_s).
@@ -666,6 +689,20 @@ enum JobsCmd {
 		/// Only those that ended, and not with 0.
 		#[arg(long)]
 		failed: bool,
+	},
+	/// List the results that `run --cache` kept here.
+	Cache {
+		#[command(subcommand)]
+		cmd: Option<JobsCacheCmd>,
+	},
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCacheCmd {
+	/// Remove them all, or that of one job.
+	Clear {
+		/// Id of the job that made it, or its start.
+		job: Option<String>,
 	},
 }
 
@@ -792,6 +829,10 @@ fn parse_duration(s: &str) -> Result<u64, String> {
 		Ok(n) if n > 0 => Ok(n.saturating_mul(mult)),
 		_ => Err(format!("{s:?} is not a duration like 90s, 10m or 2h")),
 	}
+}
+
+fn parse_by(s: &str) -> Result<sc_proto::usage::UsageBy, String> {
+	serde_json::from_value(s.into()).map_err(|_| "give session, node, group, command or day".into())
 }
 
 /// [`parse_duration`], and `0`.
@@ -953,6 +994,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Drain { off, wait } => return cmds::drain(&paths, !off, wait).await,
 		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
+		Cmd::Usage { by, since, all } => cmds::usage(&paths, by, since, all, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
 		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,
@@ -1005,6 +1047,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Jobs {
 			cmd: Some(JobsCmd::Items { job, failed }),
 		} => jobs::items_of(&paths, &job, failed, json).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Cache { cmd }),
+		} => jobs::cache(&paths, cmd.map(|JobsCacheCmd::Clear { job }| job), json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
 			let job = sc_mcp::resolve_job(&mut c, &job).await?;
@@ -1018,7 +1063,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
-		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
+		Cmd::Handoff(HandoffCmd::Now { keep }) => return cmds::handoff(&paths, keep, json).await,
 		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
 		Cmd::Handoff(HandoffCmd::Keep { session }) => return cmds::handoff_keep(&paths, session).await,
 		Cmd::Integrate {
@@ -1385,23 +1430,34 @@ fn say_cancelled(jobs: &[sc_proto::api::JobSummary], doing: &str) {
 /// stopped as `--stop` does).
 async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart: bool) -> Result<bool> {
 	let deadline = tokio::time::Instant::now() + wait;
-	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
-		Ok(Ok(c)) => c,
-		Ok(Err(_)) => {
-			if !restart {
-				sc_daemon::stay_stopped(paths);
+	let (mut c, listed) = loop {
+		let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
+			Ok(Ok(c)) => c,
+			Ok(Err(_)) => {
+				if !restart {
+					sc_daemon::stay_stopped(paths);
+					for j in sc_jobs::end_others(paths) {
+						eprintln!("shared-compute: stopping cancels job {} of another node", j.short());
+					}
+				}
+				println!("not running");
+				return Ok(false);
 			}
-			println!("not running");
-			return Ok(false);
+			Err(_) => bail!(
+				"the daemon did not answer the initial connection before {} s; see {}",
+				wait.as_secs(),
+				paths.log().display()
+			),
+		};
+		// Asked first: the stop cancels these, a restart some of them.
+		let jobs = c.request(&ApiRequest::Jobs);
+		match stop_before_deadline(deadline, jobs, "the jobs request", wait, paths).await {
+			Ok(listed) => break (c, listed),
+			Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+			// It died meanwhile: the next look tells whether its parent started another.
+			Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
 		}
-		Err(_) => bail!(
-			"the daemon did not answer the initial connection before {} s; see {}",
-			wait.as_secs(),
-			paths.log().display()
-		),
 	};
-	// Asked first: the stop cancels these, a restart some of them.
-	let listed = stop_before_deadline(deadline, c.request(&ApiRequest::Jobs), "the jobs request", wait, paths).await?;
 	// This daemon closes an idle connection only as it stops. A new daemon answers new connections at once: an
 	// agent hook, an MCP server or a peer's `link` starts one when it needs it.
 	let mut idle = stop_before_deadline(

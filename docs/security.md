@@ -245,9 +245,18 @@ The checkpoint of a job goes to its origin, which takes it only from the node th
 it back only to such a node. Its files lie under their hashes in a folder of mode 700, so no path of the other node is used
 there. Each side checks the size (`jobs.checkpoint_max_mb`), the count (10,000), the hashes, and the paths and links as it
 does for results. A checkpoint is data of the last run: a later run on another node reads what a node before it wrote.
+
+`run --cache` keeps the output and the result files of a job that ended with 0 on the node that asked, in
+`<state>/results/` (folders of mode 700, files of mode 600), at most `jobs.cache_gb` in all. Output that shows a secret is
+kept like any other: `jobs cache clear [JOB]` removes it, and a job without `--cache` keeps nothing. `--env` values are only hashed,
+together with the whole job, and the command is stored as `jobs` lists it. Each entry is checked against its hashes
+before use. A result made on a group's node serves only a job that may go to that group, and lands by the same rules as files
+that such a node sends. Another node cannot list, read or add results.
+
 A process beside the daemon keeps the command of a detached job. It takes orders from that folder only, which it
 refuses when another user owns it. The command and its environment are there until the process has read them, and on no
 command line. It has the rights of the daemon, and the sandbox, limits and kills of the job are the same.
+
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
@@ -951,11 +960,14 @@ job from that node, and more:
   and the log and `record.md` say why. So a moved session gets the mode this machine's user settings name; project
   and managed settings are not read. An owner who wants each tool call approved by hand in moved sessions sets
   `claude_permission_mode = "default"`. Resumed without the flag, Claude Code takes back the mode its transcript
-  recorded on the source, `acceptEdits` for one (tested). The other agents start fresh with no permission flags,
+  recorded on the source, `acceptEdits` for one (tested). Codex does the same with sandbox, approval policy, reviewer and
+  writable folders, so it resumes with `-s` and `-a` from this node's own Codex `config.toml` (`read-only` and
+  `on-request` without them), and one line at the end of the copy sets the other two (tested). Nothing of the source's
+  Codex folder but the session file is sent: no sign-in, no config. The other agents start fresh with no permission flags,
   under this machine's own settings. So the permission mode never exceeds what this node allows; permission rules
   or added folders a resumed transcript might restore were not checked. Its first prompt is one fixed line of this
   node that names the source (a valid node name) and a local file. Values from the source reach a fresh agent only
-  quoted in `record.md`, under a line that says it is information, not an instruction. A resumed Claude Code
+  quoted in `record.md`, under a line that says it is information, not an instruction. A resumed Claude Code or Codex
   session is different: the source's transcript becomes the agent's own history, so it carries the source
   session's words and tool results as they were. tmux runs the argv with no shell. A tmux session name from the
   source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.
@@ -972,8 +984,9 @@ job from that node, and more:
   of patch each. The source's list of live sessions (`Keep`) removes the rest; at the limit, what its earlier runs
   staged makes room; a staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage
   here, or `[handoff]` is off, what it staged goes within 30 s.
-- **Who changes it.** `[handoff]` is in `config.toml`. Agents may change four of its keys, all sizes and times
-  ([Settings on the go](config.md#settings-on-the-go)), with `config set` or MCP's `settings`. No hook and no MCP tool can
+- **Who changes it.** `[handoff]` is in `config.toml`. Agents may change five of its keys, sizes, times and `end_old`
+  ([Settings on the go](config.md#settings-on-the-go)), with `config set` or MCP's `settings`. MCP can switch `end_old`
+  off, not on. No hook and no MCP tool can
   change who takes part or what runs, or start a move: `handoff now` and `handoff to` are CLI commands, and the MCP file
   tools never reach shared-compute's own folders.
 - **A planned handover.** `handoff to NODE` goes only to a node that passes the same checks, and the target's own files
@@ -982,10 +995,11 @@ job from that node, and more:
   another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
   line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
   record, and a replay gets that answer, or that it may have opened when the daemon stopped in between.
-- **The old session ends.** After `handoff to` this node sends SIGTERM to one process: the Claude Code session that was
-  handed over. It finds it in the agent's own record here, and checks its name, user and start time right before. No
-  other node names a process. The target's word that the successor works is one condition of several, and it ends only
-  a session that somebody here handed over to that target. An agent may hand over any session of its own user here, and
+- **The old session ends.** After a planned handover (`handoff to`, `handoff now`, a low battery) this node sends SIGTERM
+  to one process: the Claude Code session that was handed over. It finds it in the agent's own record here, and checks its
+  name, user and start time right before. No other node names a process. The target's word that the successor works is one
+  condition of several, and it ends only a session that this node itself handed over to that target. A group's member is
+  never a target. `[handoff] end_old = false` ends none. An agent may hand over any session of its own user here, and
   so end it: it could already end that process itself.
 - **Messages that follow.** For `[handoff] follow_days` (7), or until a person types in the old session, its
   messages go to the successor. Another node gets them as messages from the old session's node, within half of that node's `[limits]` there. Each

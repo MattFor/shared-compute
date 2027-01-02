@@ -154,6 +154,18 @@ pub enum ApiRequest {
 	Run(RunRequest),
 	/// Recent and running jobs.
 	Jobs,
+	/// What jobs used that ended here or were asked for here; answers `Usage`.
+	Usage {
+		/// One row for each of these.
+		#[serde(default)]
+		by: crate::usage::UsageBy,
+		/// Only what ended since then (ms).
+		#[serde(default)]
+		since_ms: u64,
+		/// The reports of the other own nodes that are online too.
+		#[serde(default)]
+		all: bool,
+	},
 	/// Cancel a job.
 	Cancel {
 		/// Job.
@@ -344,8 +356,12 @@ pub enum ApiRequest {
 	},
 	/// This node's mirrors; answers `Mirrors`.
 	Mirrors,
-	/// Move this node's live sessions now, as a shutdown would (`handoff now`); answers `Handoff`.
-	Handoff,
+	/// Move this node's live sessions now (`handoff now`); answers `Handoff`.
+	Handoff {
+		/// Leave the old sessions open.
+		#[serde(default)]
+		keep: bool,
+	},
 	/// Hand one session over as planned (`handoff to`); answers `Note`s while it works, then `Handoff`.
 	HandoffTo {
 		/// The target; this node's own name opens the successor here.
@@ -396,6 +412,13 @@ pub enum ApiRequest {
 		jobs: Vec<JobId>,
 		/// Most seconds.
 		wait_s: u64,
+	},
+	/// The results kept for `RunRequest.cache_s`; answers `JobCache`.
+	JobCache,
+	/// Remove one of them, or all; answers `JobCache` with what is left.
+	JobCacheClear {
+		/// The job that made it, or the start of its id.
+		job: Option<String>,
 	},
 	/// Change a job of this node that did not end; answers `JobList` with it as it is then.
 	JobSet {
@@ -475,10 +498,25 @@ pub enum ApiResponse {
 		/// Bytes, base64.
 		data_b64: String,
 	},
+	/// `Usage`.
+	Usage {
+		/// This node's first.
+		reports: Vec<crate::usage::UsageReport>,
+		/// Own nodes online that gave none: too old, or too slow.
+		#[serde(default)]
+		silent: Vec<String>,
+	},
 	/// `Jobs`.
 	JobList {
 		/// Jobs.
 		jobs: Vec<JobSummary>,
+	},
+	/// `JobCache`, `JobCacheClear`.
+	JobCache {
+		/// Newest first.
+		results: Vec<CachedResult>,
+		/// `jobs.cache_gb`.
+		max_gb: u64,
 	},
 	/// `Notify`: where it went (`fallback` when no node was active and the fallback command ran here).
 	Notified {
@@ -514,7 +552,7 @@ pub enum ApiResponse {
 		opened: Vec<crate::handoff::Opened>,
 		/// Why nothing moved, when nothing did.
 		note: String,
-		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise.
+		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise (`Opened::old`).
 		#[serde(default, skip_serializing_if = "String::is_empty")]
 		old: String,
 	},
@@ -552,6 +590,9 @@ pub enum ApiResponse {
 	Note {
 		/// The line.
 		message: String,
+		/// On `Run`: the same job runs now or ended well lately, so `cache_s` would have saved this run.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		hint: bool,
 	},
 	/// `Waiter`: wake the session with these messages (not yet marked read).
 	Woken {
@@ -1065,7 +1106,34 @@ pub struct RunRequest {
 	/// The job only reads its workspace (`JobSpec.shared`).
 	pub shared: bool,
 	/// The daemon owns the job: answers `Detached` at once, and the client may go.
-	pub detach: Option<Detach>,
+	pub detach: Option<Box<Detach>>,
+	/// The same job always gives the same: take its result when one is known that ended with 0 at most this many
+	/// seconds ago, follow it while it runs, and keep what this one gives (DESIGN.md, Jobs, Known results).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub cache_s: Option<u64>,
+	/// The session that asks, for `usage`; a detached job has `Detach.tell`.
+	pub session: Option<Box<SessionAddr>>,
+}
+
+/// Seconds a known result counts when the caller names no age.
+pub const CACHE_S: u64 = 7 * 86_400;
+
+/// A result kept for `RunRequest.cache_s`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedResult {
+	/// The job that made it.
+	pub job: String,
+	/// Where that ran.
+	pub node: String,
+	/// The command as `jobs` lists it.
+	pub command: String,
+	/// When it ended.
+	pub ended_ms: u64,
+	/// Bytes of output and files.
+	pub size: u64,
+	/// Files.
+	pub files: u64,
 }
 
 /// How a detached job runs (DESIGN.md, Jobs, Detached jobs).
@@ -1142,6 +1210,13 @@ pub const ELSEWHERE_NOTE: &str = "this node: the job asked to run elsewhere";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum JobEvent {
+	/// Only for a job with `cache_s`: what becomes of it by another job with the same result.
+	Known {
+		/// In words.
+		message: String,
+		/// The node of that job when the events from here on are that job's; `None`: this one runs itself.
+		node: Option<String>,
+	},
 	/// Placement chose a node.
 	Placed {
 		/// Job id.

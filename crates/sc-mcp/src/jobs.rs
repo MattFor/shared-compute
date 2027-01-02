@@ -208,7 +208,7 @@ fn shown_path(p: &str) -> String {
 
 /// Take one answer of a `Run` stream into account.
 fn take(s: &mut State, r: &ApiResponse) {
-	if let ApiResponse::Note { message } = r {
+	if let ApiResponse::Note { message, .. } = r {
 		s.note = sc_config::text::one_line(message, 120);
 	}
 	if let ApiResponse::Job(ev) = r {
@@ -220,6 +220,7 @@ fn take(s: &mut State, r: &ApiResponse) {
 				s.id = Some(job.to_string());
 				s.note = format!("running on {node}");
 			}
+			JobEvent::Known { message, .. } => s.note = sc_config::text::one_line(message, 200),
 			JobEvent::Queued { ahead } => s.note = format!("queued, {ahead} ahead"),
 			JobEvent::Syncing { files, bytes } => s.note = format!("sending {files} files, {}", human_bytes(*bytes)),
 			JobEvent::Started { node, stage: Some(st) } => {
@@ -253,6 +254,10 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 		}
 		(None, None) => "job ended without an exit status".into(),
 	};
+	if let Some(k) = &out.known {
+		let known = sc_config::text::one_line(k, 300).replace("--cache", "`cache`");
+		text.push_str(&format!("\n{known}"));
+	}
 	if !out.artefacts.is_empty() {
 		let files: Vec<_> = out.artefacts.iter().map(|(p, _)| shown_path(p)).collect();
 		text.push_str(&format!("\nfiles back: {}", files.join(", ")));
@@ -284,13 +289,14 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 /// when the job ends.
 pub(crate) async fn run(
 	server: &Server,
-	c: Client,
-	req: RunRequest,
+	mut c: Client,
+	mut req: RunRequest,
 	what: String,
 	background: bool,
 	progress: Option<&Progress>,
 	folder: Option<PrivateFolder>,
 ) -> Result<String> {
+	req.session = crate::my_session(&server.paths, &mut c).await.map(Box::new);
 	let t = Arc::new(Tracked {
 		what,
 		started: Instant::now(),
@@ -497,6 +503,7 @@ mod tests {
 			&mut s,
 			&ApiResponse::Note {
 				message: "waiting for a workspace pass to release /work/app".into(),
+				hint: false,
 			},
 		);
 		assert_eq!(s.note, "waiting for a workspace pass to release /work/app");

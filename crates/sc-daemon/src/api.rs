@@ -6,6 +6,7 @@ use sc_proto::api::{
 	ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, JobSummary, RunRequest, StashEvent, TrafficEvent,
 };
 use sc_proto::codec::to_cbor;
+use sc_proto::usage::{Used, gpus_held};
 use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, StashEntry, kind, now_ms};
 use sc_store::JobRecord;
 use sc_transport::local::{self, ServerRead, ServerStream, ServerWrite as OwnedWriteHalf};
@@ -268,6 +269,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			},
 			Ok(()) => return run_job(node, req, r, w).await,
 		},
+		ApiRequest::Usage { by, since_ms, all } => crate::usage::reports(node, by, since_ms, all).await,
 		ApiRequest::Jobs => {
 			let mut jobs = node.executor.running();
 			jobs.extend(node.origin.running().into_iter().filter(|j| !node.detached.has(&j.job)));
@@ -362,7 +364,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			drain(rx, w).await?;
 			if let Ok(Ok(left)) = task.await {
 				for message in left {
-					send(w, &ApiResponse::Note { message }).await?;
+					send(w, &ApiResponse::Note { message, hint: false }).await?;
 				}
 				send(w, &ApiResponse::Ok).await?;
 			}
@@ -423,6 +425,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::JobLog { job, from, follow } => {
 			return crate::detached::log(node, job, from, follow, r, w).await;
 		}
+		ApiRequest::JobCache => job_cache(node, None).await,
+		ApiRequest::JobCacheClear { job } => job_cache(node, Some(job.unwrap_or_default())).await,
 		ApiRequest::JobSet { job, change } => match crate::detached::set(node, job, change).await {
 			Ok(line) => ApiResponse::JobList { jobs: vec![line] },
 			Err(e) => error(format!("{e:#}")),
@@ -462,7 +466,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			let n = node.clone();
 			let task = tokio::spawn(async move { crate::handoff::hand_over(&n, &ask, tx).await });
 			while let Some(message) = rx.recv().await {
-				send(w, &ApiResponse::Note { message }).await?;
+				send(w, &ApiResponse::Note { message, hint: false }).await?;
 			}
 			match task.await {
 				Ok(Ok((o, old))) => ApiResponse::Handoff {
@@ -475,8 +479,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Err(e) => error(format!("the handover stopped: {e}")),
 			}
 		}
-		ApiRequest::Handoff => {
-			let m = crate::handoff::move_now(node).await;
+		ApiRequest::Handoff { keep } => {
+			let m = crate::handoff::move_now(node, keep).await;
 			ApiResponse::Handoff {
 				target: m.target,
 				opened: m.opened,
@@ -918,7 +922,7 @@ async fn forward(
 					continue;
 				}
 				last = Some((message.clone(), Instant::now()));
-				if send(w, &ApiResponse::Note { message }).await.is_err() {
+				if send(w, &ApiResponse::Note { message, hint: false }).await.is_err() {
 					break;
 				}
 			}
@@ -942,6 +946,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 			w,
 			&ApiResponse::Note {
 				message: format!("waiting for a workspace pass to release {}", req.root),
+				hint: false,
 			},
 		)
 		.await?;
@@ -973,20 +978,38 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	node.origin.shown(id, 0);
 	let run = tokio::spawn(async move { n.origin.run(id, rq, nodes, tx).await });
 	let seen = Seen {
+		cached: req.cache_s.is_some(),
 		job: None,
 		placed: String::new(),
 		command: req.listed(),
 		started: now_ms(),
+		session: req.session,
+		gpus: gpus_held(&req.needs, req.gpus),
 	};
 	follow(node, id, run, rx, seen, r, w).await
 }
 
+/// The kept results, once those of the jobs that begin with `clear` are gone.
+async fn job_cache(node: &Node, clear: Option<String>) -> ApiResponse {
+	match node.origin.results(clear).await {
+		Ok(results) => ApiResponse::JobCache {
+			results,
+			max_gb: node.cfg().jobs.cache_gb,
+		},
+		Err(e) => error(format!("{e:#}")),
+	}
+}
+
 /// What a job's record says before its events: its id once placed, where, what and since when.
 struct Seen {
+	/// Its client knows `JobEvent::Known`.
+	cached: bool,
 	job: Option<JobId>,
 	placed: String,
 	command: String,
 	started: u64,
+	session: Option<Box<SessionAddr>>,
+	gpus: u32,
 }
 
 /// `Attach`: the events of a job this daemon took up from the daemon before, as `Run` streams them.
@@ -1008,14 +1031,18 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 	let message = format!("job {} on {} taken up again", job.short(), s.executor);
 	// Running before anything can fail: the claim took the job from the grace that would cancel it.
 	let run = tokio::spawn(run);
-	if send(w, &ApiResponse::Note { message }).await.is_err() {
+	if send(w, &ApiResponse::Note { message, hint: false }).await.is_err() {
 		node.origin.cancel(job);
 	}
 	let seen = Seen {
+		cached: false,
 		job: Some(job),
 		placed: s.executor,
 		command: s.command,
 		started: s.started_ms,
+		// shortcut: its record lacks both; keep them there when usage of restarted jobs matters.
+		session: None,
+		gpus: 0,
 	};
 	follow(node, job, run, rx, seen, r, w).await
 }
@@ -1032,12 +1059,18 @@ async fn follow(
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
 	let Seen {
+		cached,
 		mut job,
 		mut placed,
 		command,
 		started,
+		session,
+		gpus,
 	} = seen;
 	let (mut code, mut used, mut gone) = (None, (None, None), false);
+	// The client is gone, and the job goes on for others.
+	let mut left = false;
+	let (mut began, mut ran_ms, mut known) = (None, None, false);
 	// A panic below leaves nobody to follow the job: it is cancelled.
 	let _panics = Followed(node, id);
 	loop {
@@ -1047,13 +1080,21 @@ async fn follow(
 				match &ev {
 					JobEvent::Placed { job: j, node: at, .. } => {
 						(job, placed) = (Some(*j), at.clone());
-						if gone {
-							node.origin.cancel(*j);
+						if gone && !left {
+							left = node.origin.leave(*j);
 						}
 					}
 					JobEvent::Exited {
-						code: c, cpu_ms, peak_mb, ..
-					} => (code, used) = (*c, (*cpu_ms, *peak_mb)),
+						code: c,
+						cpu_ms,
+						peak_mb,
+						ms,
+						..
+					} => (code, used, ran_ms) = (*c, (*cpu_ms, *peak_mb), Some(*ms)),
+					JobEvent::Started { .. } => {
+						began.get_or_insert_with(Instant::now);
+					}
+					JobEvent::Known { node, .. } => known = node.is_some(),
 					_ => {}
 				}
 				let out = match &ev {
@@ -1061,20 +1102,26 @@ async fn follow(
 					_ => 0,
 				};
 				if gone {
+					// What no client reads must not hold the job up.
+					if left && out > 0 {
+						node.origin.shown(id, out);
+					}
 					continue;
 				}
-				if send(w, &ApiResponse::Job(ev)).await.is_err() {
+				let ev = match ev {
+					JobEvent::Known { message, .. } if !cached => ApiResponse::Note { message, hint: true },
+					ev => ApiResponse::Job(ev),
+				};
+				if send(w, &ev).await.is_err() {
 					gone = true;
-					if let Some(j) = job {
-						node.origin.cancel(j);
-					}
+					left = node.origin.leave(id);
 				} else if out > 0 {
 					node.origin.shown(id, out);
 				}
 			}
 			_ = closed(r), if !gone => {
 				gone = true;
-				node.origin.cancel(id);
+				left = node.origin.leave(id);
 			}
 		}
 	}
@@ -1117,6 +1164,18 @@ async fn follow(
 		peak_mb: used.1,
 		..Default::default()
 	};
+	// One taken up again may have begun before; one with a known result ran nothing.
+	if !known && let Some(ms) = ran_ms.or_else(|| began.map(|b: Instant| b.elapsed().as_millis() as u64)) {
+		let failed = !cancelled && (state == "failed" || code != Some(0));
+		let asked = crate::usage::Asked {
+			on: &summary.executor,
+			session: session.as_deref(),
+			command: summary.command.clone(),
+			array: false,
+			used: Used::one(ms, failed, used.0, used.1, gpus),
+		};
+		crate::usage::asked(node, asked);
+	}
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {
 		tracing::warn!("could not record job {}: {e:#}", job.short());
 	}

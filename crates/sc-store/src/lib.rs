@@ -3,6 +3,8 @@
 //! Append-only JSON-lines files under the state folder, rewritten by `compact`. Every method takes `&self` and is
 //! safe to call from many tasks (one internal lock). A crash loses at most the line being written.
 
+pub mod usage;
+
 use anyhow::{Context, Result};
 use sc_config::Paths;
 use sc_config::os::private_file;

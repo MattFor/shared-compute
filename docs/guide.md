@@ -487,6 +487,32 @@ one line with counts. `jobs log` of an array prints the output and the id of eac
 Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
 there for `jobs.detach_days`.
 
+### Results that are known
+
+```sh
+shared-compute run --cache -- cargo test                       # a second run with the same files returns at once
+shared-compute run --cache=2h --out report.html -- ./report    # only a result of the last 2 hours counts
+shared-compute jobs cache                                      # what is kept
+shared-compute jobs cache clear [JOB]
+```
+
+`--cache` says that the command always gives the same from the same files. When the same job ended with 0 before, its
+output is printed, its files come back by the usual rules, and nothing runs. When another session runs the same job with
+`--cache` now, this one follows it: output from the start, exit code and files. If the first caller stops, the job goes
+on for the second. A failure is never kept. The default age is 7 days.
+
+Two jobs are the same when all of these are equal: the command, every synced file (path, content, mode), the folder in
+the project, `--env`, `--needs`, `--out`, `--no-return`, `--no-inputs`, `--cpus`, `--gpus` and `--on`. The result must also come from a
+machine with the OS, architecture, runner and group of one that could take the job now. The folder itself does not count, so
+two worktrees share results. With `--detach` and arrays, each job is looked up by itself.
+
+Not seen: files that ignore rules leave out, `.git` (so `git describe`), the clock, the network, and the versions of installed tools. Do not use
+`--cache` for a command that depends on them. A job that runs on this machine, in the folder itself, is kept only when no
+file changed meanwhile except those that `--out` names. `--out` also decides which new files a known result brings.
+
+Results are in `<state>/results/`, at most `jobs.cache_gb` (5; 0 turns this off), the oldest removed first. Without
+`--cache` nothing is kept, and a line says when the same job runs now or ended with 0 in the last hour.
+
 ### Sandboxes of group jobs
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
@@ -499,6 +525,31 @@ A small server or a phone can take jobs only when they name it: `max_jobs = 1`, 
 the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_load` make it refuse a new job while
 it is short of memory or busy ([config.md](config.md#jobs)). Run such jobs from an empty folder or with
 `--no-inputs`: from a folder outside git, `run` sends the whole folder.
+
+### Who used how much
+
+```sh
+shared-compute usage                            # the last 7 days, by node
+shared-compute usage --by group --since 30d     # what each group used
+shared-compute usage --by session               # which session asked for how much
+shared-compute usage --by day --all             # also from the other own machines that are online
+```
+
+Each report has two parts. `ran` is what the machine ran, by who asked for it. `asked for` is what its own sessions
+started, by the machine that ran it. So `ran` of a desktop shows how much of it a friend used this week, as a node and
+as a group:
+
+```text
+desktop ran:
+NODE    GROUP  JOBS  FAILED  TIME     CPU       GPU      PEAK MEM
+laptop  -      41    3       6h 12m   31h 40m   -        9.8G
+alice   team   12    0       2h 05m   3h 10m+   1h 50m   14.2G
+```
+
+`TIME` is how long the commands ran. `GPU` is that time multiplied by the GPUs each job held. `-` means that nothing
+measured it: CPU time and memory are measured on Linux only. A `+` means that some of the jobs did not say, so it was more.
+With `--by session`, `ran` shows `@NODE`, because a machine does not learn which session of another one asked. Members of a
+group never see a report, also not about themselves. The numbers stay for `jobs.usage_days` (90 days).
 
 ### How many jobs a machine takes
 
@@ -628,8 +679,9 @@ State, decisions, what still runs, next steps, traps: ...
 EOF
 ```
 
-With the name of another own machine the session moves there. Claude Code resumes its conversation; every other agent,
-and any with `--fresh`, starts new from the record and the brief. That machine needs `[handoff] enabled = true`, `jobs`
+With the name of another own machine the session moves there. Claude Code and Codex resume the conversation; every other
+agent, and any with `--fresh`, starts new from the record and the brief. So does Codex where it cannot resume (an older
+Codex there, a session file over the limit), and the command says why. That machine needs `[handoff] enabled = true`, `jobs`
 for this one, tmux and the agent. The project folder goes in a workspace pass where both machines share it
 ([One project on several machines](#one-project-on-several-machines)), else the uncommitted work goes as a patch that
 the record names.
@@ -647,7 +699,10 @@ the record names.
   runs on.
 - When the other machine stays silent for 15 s, the handover stops and says so: nothing here changed. `--wait SECS` (5 to
   55) sets another time for one call, and `shared-compute config set handoff.wait_s SECS` for all.
-- `shared-compute handoff now` moves every live session to the best own machine the same way.
+- `shared-compute handoff now` moves every live session to the best own machine the same way, and so does a low battery
+  with `[handoff] battery_percent`. The old sessions then end too; `handoff now --keep` leaves them open.
+- `shared-compute config set handoff.end_old false` leaves the old session open after every move. After a shutdown
+  nothing is ended: a session resumed here after the boot stays.
 
 The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the
 successor names it.

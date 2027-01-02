@@ -5,6 +5,7 @@ use crate::executor::{FAULTS, GpusHeld, Guards, LocalLocks, Owner, Refusal, Runn
 use crate::fsx::{self, HashCache, Incoming};
 use crate::given_up::GivenUp;
 use crate::keep::{self, Control, Orders, Said, View};
+use crate::known::{self, Bounds, Claim, Follower, Kept, Known, Places, Tape};
 use crate::live::Live;
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
@@ -17,11 +18,11 @@ use crate::{FrameTx, Lost, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
 use sc_config::{CapabilityConfig, Config, Paths};
-use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
+use sc_proto::api::{CachedResult, Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
-	Capability, FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec,
-	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, Saved, Sent, StashEntry, now_ms, split_list,
+	BLOB_CHUNK, Capability, FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg,
+	JobSpec, MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, Saved, Sent, StashEntry, now_ms, split_list,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -79,6 +80,7 @@ struct Shared {
 	ends: Mutex<HashMap<JobId, Ended>>,
 	given_up: Arc<GivenUp>,
 	copies: Arc<Copies>,
+	known: Arc<Known>,
 	/// The folders of jobs that a keeper runs here, until their end is written down.
 	here: Mutex<HashMap<JobId, PathBuf>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
@@ -369,6 +371,9 @@ struct Plan {
 	total: u64,
 	ws: String,
 	cands: Vec<Candidate>,
+	/// Nodes that still have a run of this job that was given up.
+	ending: Vec<NodeStatus>,
+	tape: Option<Arc<Tape>>,
 }
 
 /// What one run needs everywhere.
@@ -379,6 +384,8 @@ struct Ctx<'a> {
 	events: &'a mpsc::Sender<JobEvent>,
 	/// This node's capabilities (its sandboxes among them), from its own entry in the node list.
 	caps: Vec<Capability>,
+	/// Where the results are written down for another job (DESIGN.md, Jobs, Known results).
+	tape: Option<Arc<Tape>>,
 }
 
 pub(super) fn requested_files<'a>(
@@ -421,6 +428,7 @@ impl Origin {
 				copies: Arc::new(Copies::new(paths.checkpoints(), cfg.clone(), tx.clone())),
 				cfg,
 				given_up: Arc::new(GivenUp::new(paths.given_up(), tx.clone(), reachable.clone())),
+				known: Arc::new(Known::new(paths.results())),
 				paths,
 				tx,
 				reachable,
@@ -508,7 +516,7 @@ impl Origin {
 	) -> Result<()> {
 		self.begin(job, &req);
 		let run = sc_config::fault::caught(self.s.run(job, &req, nodes, &events, extra)).await;
-		let r = run.unwrap_or_else(|why| Err(anyhow!(why)));
+		let r = run.unwrap_or_else(|why| Err(self.s.call_off(job, why)));
 		self.s.finish(job, r, &events).await
 	}
 
@@ -817,6 +825,7 @@ impl Shared {
 			cwd_abs: PathBuf::from(&rec.cwd),
 			events: &events,
 			caps: Vec::new(),
+			tape: None,
 		};
 		if rec.checkpoint {
 			self.copies.begin(job, &rec.executor, &events);
@@ -827,7 +836,7 @@ impl Shared {
 		let spec = rec.spec();
 		let all = self.converse(&ctx, &rec.executor, &spec, frx, &mut sink, Some(acks));
 		let all = sc_config::fault::caught(all).await;
-		let r = match all.unwrap_or_else(|why| Err(anyhow!(why))) {
+		let r = match all.unwrap_or_else(|why| Err(self.call_off(job, why))) {
 			Ok(Outcome::Done) => Ok(()),
 			Ok(Outcome::Rejected(r)) => Err(NotNow {
 				why: format!("{}: {}", rec.executor, r.why),
@@ -1158,6 +1167,27 @@ impl Origin {
 	}
 
 	/// Cancel one of this node's jobs. While the daemon stops, one that is left to the next daemon runs on.
+	/// The caller of `job` went away: it is cancelled, unless others follow it. True: it goes on for them.
+	pub fn leave(&self, job: JobId) -> bool {
+		let goes_on = self.s.known.leaves(job);
+		if !goes_on {
+			self.cancel(job);
+		}
+		goes_on
+	}
+
+	/// The results kept for `RunRequest.cache_s`, newest first, once those of the job ids that begin with `clear` are
+	/// gone.
+	pub async fn results(&self, clear: Option<String>) -> Result<Vec<CachedResult>> {
+		let (known, bounds) = (self.s.known.clone(), self.s.bounds());
+		let list = move || {
+			known.ready(bounds);
+			known.list(clear.as_deref())
+		};
+		Ok(tokio::task::spawn_blocking(list).await?)
+	}
+
+	/// Cancel `job`, for all that follow it too.
 	pub fn cancel(&self, job: JobId) -> bool {
 		lock(&self.s.jobs)
 			.get(&job)
@@ -1245,6 +1275,36 @@ impl Shared {
 
 	/// A job's end: its entry and record go, and a failure reaches its reader. A failure of a job that the stop leaves to
 	/// the next daemon (the mesh going down) keeps the record.
+	/// Tell `node` to end `job`. Frames that do not go out must not hold back the end here as well.
+	fn cancel_at(&self, node: &str, job: JobId) {
+		let cancel = JobFrame {
+			job,
+			seq: 0,
+			msg: JobMsg::Cancel,
+		};
+		if let Err(mpsc::error::TrySendError::Full(f)) = self.tx.try_send((node.into(), cancel)) {
+			let tx = self.tx.clone();
+			tokio::spawn(async move { tx.send(f).await });
+		}
+	}
+
+	/// A panic (`why`) took the task that followed `job`: nobody takes its end any more, so its command ends too.
+	fn call_off(&self, job: JobId, why: String) -> anyhow::Error {
+		let node = lock(&self.jobs)
+			.get(&job)
+			.map(|e| e.executor.clone())
+			.unwrap_or_default();
+		if node == self.cfg().name {
+			let dir = self.paths.spool().join(job.to_string());
+			if dir.exists() {
+				keep::end(&dir, job, lock(&self.cgroup_kill).clone().as_ref());
+			}
+		} else if !node.is_empty() {
+			self.cancel_at(&node, job);
+		}
+		anyhow!(why)
+	}
+
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
 		// A job whose executor holds it keeps its record until its client has the end (`Origin::ended`).
 		let ending = lock(&self.ends).contains_key(&job);
@@ -1323,9 +1383,20 @@ impl Shared {
 			total,
 			ws,
 			cands,
+			ending: Vec::new(),
+			tape: None,
 		})
 	}
 
+	fn bounds(&self) -> Bounds {
+		let jobs = &self.cfg().jobs;
+		Bounds {
+			most: jobs.cache_gb.saturating_mul(1 << 30),
+			floor: jobs.detach_min_free_gb.saturating_mul(1 << 30),
+		}
+	}
+
+	/// Run `job`, or take the result of the same job (DESIGN.md, Jobs, Known results).
 	async fn run(
 		&self,
 		job: JobId,
@@ -1334,13 +1405,285 @@ impl Shared {
 		events: &mpsc::Sender<JobEvent>,
 		extra: Extra<'_>,
 	) -> Result<()> {
-		let me = self.cfg().name.clone();
 		let mut kill = self.kill_rx(job)?;
 		// A cancel ends a job still placing: a big manifest takes a while to build.
 		let (ending, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|n| self.given_up.has(job, &n.info.name));
-		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes, extra.files))
+		let mut plan = run::or_kill(&mut kill, self.prepare(req, &nodes, extra.files))
 			.await
 			.map_err(|_| anyhow!("cancelled"))??;
+		plan.ending = ending;
+		let bounds = self.bounds();
+		if req.keep_remote && req.cache_s.is_some() {
+			bail!("--cache keeps the results here: it does not go with --keep-remote")
+		}
+		if req.keep_remote || bounds.most == 0 {
+			if req.cache_s.is_some() {
+				pass(events, &mut kill, unkept("jobs.cache_gb is 0")).await?;
+			}
+			return self.run_plan(job, req, nodes, plan, events, extra).await;
+		}
+		let key = known::key(req, &plan.cwd, &plan.manifest)?;
+		let places = Arc::new(places(&nodes, &plan.cands));
+		let Some(max_age_s) = req.cache_s else {
+			if let Some(message) = self.known.hint(&key, &places) {
+				pass(events, &mut kill, JobEvent::Known { message, node: None }).await?;
+			}
+			let running = self.known.begins(key, job);
+			let r = self.run_plan(job, req, nodes, plan, events, extra).await;
+			let at = lock(&self.jobs)
+				.get(&job)
+				.filter(|e| r.is_ok() && e.summary.code == Some(0))
+				.map(|e| e.summary.executor.clone());
+			if let Some(node) = at {
+				let class = places.all.get(&node).cloned().unwrap_or_default();
+				running.ended_well(node, class);
+			}
+			return r;
+		};
+		let known = self.known.clone();
+		let ready = tokio::task::spawn_blocking(move || known.ready(bounds));
+		run::or_kill(&mut kill, ready)
+			.await
+			.map_err(|_| anyhow!("cancelled"))??;
+		let mut not = Vec::new();
+		loop {
+			let kill_tx = lock(&self.jobs)
+				.get(&job)
+				.map(|e| e.kill.clone())
+				.context("job vanished")?;
+			let wants = (max_age_s, &not[..]);
+			match self
+				.known
+				.claim(key, job, req.listed(), kill_tx, &places, wants, bounds)
+			{
+				Claim::Kept(kept) => {
+					let k = kept.clone();
+					if !run::blocking(&mut kill, move |_| k.sound()).await.map_err(stopped)? {
+						self.known.forget(&kept);
+						continue;
+					}
+					let m = &kept.meta;
+					let ago = known::span(now_ms().saturating_sub(m.ended_ms));
+					let message = format!("same job as {}, {ago} ago on {}: nothing ran", m.job.short(), m.node);
+					let node = Some(m.node.clone());
+					pass(events, &mut kill, JobEvent::Known { message, node }).await?;
+					let mut f = kept.output()?;
+					let mut from = 0;
+					while from < m.out {
+						from = play(&mut f, from, m.out, events, &mut kill).await?;
+					}
+					return self.take_result(job, req, plan, &kept, events, &mut kill).await;
+				}
+				Claim::Follow(mut f) => {
+					not.push(f.tape.job);
+					match self
+						.follow_known(job, &mut f, &places, req.timeout_s, events, &mut kill)
+						.await?
+					{
+						Ok(kept) => return self.take_result(job, req, plan, &kept, events, &mut kill).await,
+						Err(why) => {
+							let message = format!(
+								"job {} gives no result ({why}): this one runs itself",
+								f.tape.job.short()
+							);
+							pass(events, &mut kill, JobEvent::Known { message, node: None }).await?;
+						}
+					}
+				}
+				Claim::Run(_running, Err(e)) => {
+					pass(events, &mut kill, unkept(&format!("{e:#}"))).await?;
+					return self.run_plan(job, req, nodes, plan, events, extra).await;
+				}
+				Claim::Run(running, Ok(tape)) => {
+					let (tx, rx) = mpsc::channel(16);
+					let tee = tokio::spawn(known::tee(tape.clone(), rx, events.clone(), places.clone()));
+					plan.tape = Some(tape.clone());
+					let r = self.run_plan(job, req, nodes, plan, &tx, extra).await;
+					drop(tx);
+					let _ = tee.await;
+					let well = r.is_ok();
+					let kept = tokio::task::spawn_blocking(move || running.over(&tape, well, bounds)).await?;
+					if let (true, Err(why)) = (well, kept) {
+						let _ = events.send(unkept(&why)).await;
+					}
+					return r;
+				}
+			}
+		}
+	}
+
+	/// Pass on what the job of `f` gives until it ends: its result, or why there is none. `limit_s` counts from now, or
+	/// from the start of that job's command when it comes later.
+	async fn follow_known(
+		&self,
+		job: JobId,
+		f: &mut Follower,
+		places: &Places,
+		limit_s: Option<u64>,
+		events: &mpsc::Sender<JobEvent>,
+		kill: &mut KillRx,
+	) -> Result<Result<Arc<Kept>, String>> {
+		let since = Instant::now();
+		let (mut file, mut from, mut told) = (f.output()?, 0, String::new());
+		loop {
+			let now = f.now();
+			if let Some((node, class)) = now.at.filter(|(node, _)| *node != told) {
+				if !places.open.contains(&class) {
+					return Ok(Err(format!("it runs on {node}, where this one may not")));
+				}
+				let message = format!("same job as {}, which runs on {node}: following it", f.tape.job.short());
+				let known = JobEvent::Known {
+					message,
+					node: Some(node.clone()),
+				};
+				pass(events, kill, known).await?;
+				self.update(job, |e| {
+					e.summary.state = "running".into();
+					e.summary.executor.clone_from(&node);
+				});
+				told = node;
+			}
+			while from < now.out {
+				from = play(&mut file, from, now.out, events, kill).await?;
+			}
+			if let Some(end) = now.end {
+				return Ok(end);
+			}
+			let left = limit_s
+				.zip(now.began)
+				.map(|(s, b)| Duration::from_secs(s).saturating_sub(b.max(since).elapsed()));
+			let more = async {
+				match left {
+					Some(left) if left.is_zero() => None,
+					Some(left) => tokio::time::timeout(left, f.more()).await.ok(),
+					None => Some(f.more().await),
+				}
+			};
+			match run::or_kill(kill, more).await.map_err(|_| anyhow!("cancelled"))? {
+				Some(true) => {}
+				Some(false) => return Ok(Err("it stopped".into())),
+				None => bail!("timed out after {} s", limit_s.unwrap_or_default()),
+			}
+		}
+	}
+
+	/// The end and the files of `kept`, as if `job` had run: by the rules of Artefacts, against its own manifest.
+	async fn take_result(
+		&self,
+		job: JobId,
+		req: &RunRequest,
+		plan: Plan,
+		kept: &Arc<Kept>,
+		events: &mpsc::Sender<JobEvent>,
+		kill: &mut KillRx,
+	) -> Result<()> {
+		let m = &kept.meta;
+		self.update(job, |e| {
+			e.summary.executor.clone_from(&m.node);
+			e.summary.state = "exited".into();
+			e.summary.code = m.code;
+		});
+		pass(events, kill, m.exited.clone()).await?;
+		let rules = KeptRules {
+			outputs: req.outputs.clone(),
+			return_changed: req.return_changed,
+			no_inputs: req.no_inputs,
+		};
+		let globs = rules.globs()?;
+		let (kept, cfg, cache) = (kept.clone(), self.cfg(), self.paths.hash_cache());
+		let done = run::blocking(kill, move |stop| {
+			let was: HashMap<&str, &FileEntry> = plan.manifest.iter().map(|e| (e.path.as_str(), e)).collect();
+			let mut results = Results {
+				target: if rules.no_inputs { plan.cwd_abs } else { plan.root },
+				cache,
+				hashes: None,
+				inc: Incoming::default(),
+				was: HashMap::new(),
+				// The first caller may have them in place in this very folder.
+				again: true,
+			};
+			let (mut back, mut files) = ((0u64, 0u64), Vec::new());
+			for (e, _) in &kept.meta.files {
+				let was = was.get(e.path.as_str()).copied();
+				let asked = artefact_ok(e, &rules, &globs, was).and_then(|asked| {
+					back = (back.0.saturating_add(e.size), back.1 + 1);
+					within(&cfg, back.0, back.1).map(|()| asked)
+				});
+				if let (Ok(_), Some(w)) = (&asked, was) {
+					results.was.insert(e.path.clone(), w.clone());
+				}
+				files.push((e.clone(), asked));
+			}
+			let mut done = results.announced(files, None, stop);
+			for (i, (e, _)) in kept.meta.files.iter().enumerate() {
+				if stop.load(Ordering::Relaxed) {
+					break;
+				}
+				if results.inc.expects(&e.path) {
+					match results.write_from(&kept.blob(i), e, stop) {
+						Ok(ev) => done.extend(ev),
+						Err(err) => done.push(landing(e.path.clone(), 0, Err(err.into()))),
+					}
+				}
+			}
+			done
+		})
+		.await
+		.map_err(stopped)?;
+		for e in done {
+			pass(events, kill, e).await?;
+		}
+		Ok(())
+	}
+
+	/// The result files of a job that ran here in place, when only it can have changed the folder.
+	async fn tape_here(&self, tape: Arc<Tape>, spec: &JobSpec, root: PathBuf) {
+		if spec.no_inputs {
+			return tape.spoil("it ran in place, in a folder whose files it does not know");
+		}
+		let (cfg, cache, outputs) = (self.cfg(), self.paths.hash_cache(), spec.outputs.clone());
+		let before = spec.manifest.clone();
+		let look = move || -> Result<()> {
+			let globs = outputs_globs(&outputs)?;
+			let same = |all: &[FileEntry]| {
+				all.iter()
+					.filter(|e| !globs.is_match(&e.path))
+					.cloned()
+					.collect::<Vec<_>>()
+			};
+			if same(&crate::manifest::build(&root, &cache)?) != same(&before) {
+				tape.spoil("files of the folder changed while it ran in place");
+				return Ok(());
+			}
+			if outputs.is_empty() {
+				return Ok(());
+			}
+			let mut hashes = HashCache::load(&cache);
+			let mut back = (0u64, 0u64);
+			for e in crate::manifest::walk(&root, false, &|p| globs.is_match(p), &mut hashes)? {
+				back = (back.0.saturating_add(e.size), back.1 + 1);
+				if let Err(why) = within(&cfg, back.0, back.1) {
+					tape.spoil(why);
+					break;
+				}
+				tape.announced(&e, true);
+				tape.file(&e.path, &root.join(&e.path));
+			}
+			Ok(())
+		};
+		let _ = tokio::task::spawn_blocking(look).await;
+	}
+
+	async fn run_plan(
+		&self,
+		job: JobId,
+		req: &RunRequest,
+		nodes: Vec<NodeStatus>,
+		plan: Plan,
+		events: &mpsc::Sender<JobEvent>,
+		extra: Extra<'_>,
+	) -> Result<()> {
+		let me = self.cfg().name.clone();
 		let Plan {
 			root,
 			cwd_abs,
@@ -1349,6 +1692,8 @@ impl Shared {
 			total,
 			ws,
 			mut cands,
+			ending,
+			tape,
 		} = plan;
 		let synced = lock(&self.synced).clone();
 		let cached = |n: &str| synced.contains(&(n.to_string(), ws.clone()));
@@ -1406,6 +1751,7 @@ impl Shared {
 				.find(|n| n.info.name == me)
 				.map(|n| n.info.caps.clone())
 				.unwrap_or_default(),
+			tape,
 		};
 		let (mut refused, mut later) = (Vec::new(), cands.iter().any(|c| c.later));
 		for c in cands.into_iter().filter(|c| c.eligible) {
@@ -1426,7 +1772,12 @@ impl Shared {
 			let _ = events.send(ev).await;
 			if c.node == me {
 				match self.run_here(&ctx, &spec).await? {
-					Outcome::Done => return Ok(()),
+					Outcome::Done => {
+						if let Some(t) = &ctx.tape {
+							self.tape_here(t.clone(), &spec, ctx.root.clone()).await;
+						}
+						return Ok(());
+					}
 					Outcome::Rejected(r) => {
 						later |= r.later;
 						refused.push(format!("{me}: {}", r.why));
@@ -1986,6 +2337,7 @@ impl Shared {
 						}
 					}
 					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
+						sc_config::fault::inject("asking");
 						started |= !matches!(m, JobMsg::Output { .. });
 						match &m {
 							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
@@ -2015,7 +2367,11 @@ impl Shared {
 								let was = by_path.get(e.path.as_str()).copied();
 								let asked = artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
 									let next = (back.0.saturating_add(e.size), back.1 + 1);
-									within(&self.cfg(), next.0, next.1)?;
+									within(&self.cfg(), next.0, next.1).inspect_err(|why| {
+										if let Some(t) = &ctx.tape {
+											t.spoil(why);
+										}
+									})?;
 									back = next;
 									Ok(asked)
 								});
@@ -2025,9 +2381,10 @@ impl Shared {
 								(e, asked)
 							})
 							.collect();
+						let tape = ctx.tape.clone();
 						let done;
 						(results, done) = run::blocking(&mut kill, move |stop| {
-							let ev = results.announced(files, stop);
+							let ev = results.announced(files, tape.as_deref(), stop);
 							(results, ev)
 						})
 						.await
@@ -2047,9 +2404,10 @@ impl Shared {
 							(upto, bytes) = (seq, bytes + weight(&m));
 							blobs.push(m);
 						}
+						let tape = ctx.tape.clone();
 						let done;
 						(results, done) = run::blocking(&mut kill, move |stop| {
-							let ev = results.write(blobs, stop);
+							let ev = results.write(blobs, tape.as_deref(), stop);
 							(results, ev)
 						})
 						.await
@@ -2116,16 +2474,7 @@ impl Shared {
 		let k = *kill.borrow();
 		match (r, k) {
 			(Err(_), Some(k)) => {
-				let cancel = JobFrame {
-					job: ctx.job,
-					seq: 0,
-					msg: JobMsg::Cancel,
-				};
-				// Frames that do not go out must not hold back the end here as well.
-				if let Err(mpsc::error::TrySendError::Full(f)) = self.tx.try_send((node.into(), cancel)) {
-					let tx = self.tx.clone();
-					tokio::spawn(async move { tx.send(f).await });
-				}
+				self.cancel_at(node, ctx.job);
 				match k {
 					Kill::Overflow => bail!(
 						"job stopped: {node} sent more than this node holds for one job ({} MiB waiting); it sent too \
@@ -2165,11 +2514,19 @@ struct Results {
 impl Results {
 	/// Take in an `Artefacts` list: links are made, files that may come are expected. Each with whether `outputs` asked
 	/// for it, or why it may not come.
-	fn announced(&mut self, files: Vec<(FileEntry, Result<bool, String>)>, stop: &AtomicBool) -> Vec<JobEvent> {
+	fn announced(
+		&mut self,
+		files: Vec<(FileEntry, Result<bool, String>)>,
+		tape: Option<&Tape>,
+		stop: &AtomicBool,
+	) -> Vec<JobEvent> {
 		let mut done = Vec::new();
 		for (mut e, verdict) in files {
 			if stop.load(Ordering::Relaxed) {
 				break;
+			}
+			if let Some(t) = tape {
+				t.announced(&e, verdict.is_ok());
 			}
 			let (path, size) = (e.path.clone(), if e.link.is_some() { 0 } else { e.size });
 			let asked = match verdict {
@@ -2194,7 +2551,9 @@ impl Results {
 				self.inc.expect(e);
 				continue;
 			};
-			let r = if changed_locally(&self.target, was, cache) {
+			let r = if tape.is_some_and(Tape::left) {
+				Err(anyhow!(LEFT))
+			} else if changed_locally(&self.target, was, cache) {
 				Err(anyhow!("changed here during the job"))
 			} else {
 				write_link(&self.target, &path, t)
@@ -2204,8 +2563,31 @@ impl Results {
 		done
 	}
 
+	/// [`Results::write`] for expected file `e`, whose content is at `from`.
+	fn write_from(&mut self, from: &Path, e: &FileEntry, stop: &AtomicBool) -> std::io::Result<Vec<JobEvent>> {
+		use std::io::Read;
+		let (mut f, mut offset, mut done) = (fsx::open_nofollow(from)?, 0, Vec::new());
+		loop {
+			let mut data = vec![0; (e.size - offset).min(BLOB_CHUNK as u64) as usize];
+			f.read_exact(&mut data)?;
+			let at = offset;
+			offset += data.len() as u64;
+			let (path, last) = (e.path.clone(), offset == e.size);
+			let blob = JobMsg::Blob {
+				path,
+				offset: at,
+				data,
+				last,
+			};
+			done.extend(self.write(vec![blob], None, stop));
+			if last || stop.load(Ordering::Relaxed) {
+				return Ok(done);
+			}
+		}
+	}
+
 	/// Write the chunks of `blobs`, in order, each file in place once it is whole.
-	fn write(&mut self, blobs: Vec<JobMsg>, stop: &AtomicBool) -> Vec<JobEvent> {
+	fn write(&mut self, blobs: Vec<JobMsg>, tape: Option<&Tape>, stop: &AtomicBool) -> Vec<JobEvent> {
 		let mut done = Vec::new();
 		for b in blobs {
 			if stop.load(Ordering::Relaxed) {
@@ -2234,7 +2616,12 @@ impl Results {
 			};
 			let cache = self.hashes.get_or_insert_with(|| HashCache::load(&self.cache));
 			let size = a.entry.size;
-			let r = if changed_locally(&self.target, self.was.get(&path), cache) {
+			if let Some(t) = tape {
+				t.file(&path, a.tmp.path());
+			}
+			let r = if tape.is_some_and(Tape::left) {
+				Err(anyhow!(LEFT))
+			} else if changed_locally(&self.target, self.was.get(&path), cache) {
 				Err(anyhow!("changed here during the job"))
 			} else {
 				a.place()
@@ -2243,6 +2630,56 @@ impl Results {
 		}
 		done
 	}
+}
+
+/// Why a file does not land in the folder of a job that goes on for others.
+const LEFT: &str = "its caller went away";
+
+/// The result of a job with `--cache` is not kept.
+fn unkept(why: &str) -> JobEvent {
+	JobEvent::Known {
+		message: format!("the result is not kept: {why}"),
+		node: None,
+	}
+}
+
+/// The kinds of node there are, and those that `cands` may still go to.
+fn places(nodes: &[NodeStatus], cands: &[Candidate]) -> Places {
+	let class = |n: &NodeStatus| known::Class {
+		os: n.info.os.clone(),
+		arch: n.info.arch.clone(),
+		runner: None,
+		group: n.group.clone(),
+	};
+	let mut all: HashMap<String, known::Class> = nodes.iter().map(|n| (n.info.name.clone(), class(n))).collect();
+	let mut open = Vec::new();
+	for c in cands {
+		let Some(class) = all.get_mut(&c.node) else { continue };
+		class.runner.clone_from(&c.runner);
+		if (c.eligible || c.later) && !open.contains(class) {
+			open.push(class.clone());
+		}
+	}
+	Places { all, open }
+}
+
+/// Pass on the output that `f` has between `from` and `upto`, a part of it; where the next part begins.
+async fn play(
+	f: &mut fs::File,
+	from: u64,
+	upto: u64,
+	events: &mpsc::Sender<JobEvent>,
+	kill: &mut KillRx,
+) -> Result<u64> {
+	let mut f = f.try_clone()?;
+	let (all, next) = tokio::task::spawn_blocking(move || known::frames(&mut f, from, upto)).await??;
+	for (stream, data) in all {
+		// Of no frame: nothing waits for its receipt.
+		if let Some(e) = to_event("", 0, JobMsg::Output { stream, data }) {
+			pass(events, kill, e).await?;
+		}
+	}
+	Ok(next)
 }
 
 fn landing(path: String, size: u64, r: Result<()>) -> JobEvent {

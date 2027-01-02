@@ -67,6 +67,7 @@ pub(crate) struct Node {
 	/// Workspace frames for the workspace worker.
 	pub ws_q: mpsc::Sender<crate::workspace::Queued>,
 	pub tunnels: Tunnels,
+	pub usage: Arc<crate::usage::Usage>,
 	/// Locked only on blocking threads: `presence()` may run a command for up to a second.
 	pub prober: Arc<Mutex<Prober>>,
 	pub caps: Mutex<Vec<Capability>>,
@@ -795,6 +796,7 @@ impl Node {
 				Ok(b) => notice::show(self, &from, b),
 				Err(e) => debug!(from = %from, "unreadable notice: {e}"),
 			},
+			kind::USAGE => crate::usage::deliver(self, &from, group.as_deref(), &body),
 			kind::NOTES => crate::notes::deliver(self, &from, &body),
 			kind::WORKSPACE => crate::workspace::deliver(self, &from, &body, sandbox).await,
 			kind::HANDOFF | kind::HANDOFF_GO => {

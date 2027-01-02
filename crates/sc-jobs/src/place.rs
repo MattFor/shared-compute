@@ -563,10 +563,10 @@ mod tests {
 		];
 		nodes[2].info.features = vec![FEATURE_JOB_CHECKPOINT.into()];
 		let mut r = req(&[]);
-		r.detach = Some(sc_proto::api::Detach {
+		r.detach = Some(Box::new(sc_proto::api::Detach {
 			checkpoint: true,
 			..Default::default()
-		});
+		}));
 		let c = place(&nodes, "me", &r, 0.0, &|_| false);
 		assert!(get(&c, "me").eligible && get(&c, "new").eligible);
 		let old = get(&c, "old");

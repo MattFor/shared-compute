@@ -591,7 +591,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   environment during its `stop`: one that comes then waits for its end and starts the environment again.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
-  (a CPU set of its own slot; in load mode see Admission) with `taskset` where present, with `CARGO_BUILD_JOBS`,
+  (a CPU set of its own slot; in load mode see Admission) with `taskset` where present. Only CPUs that the daemon may use
+  at that moment count: a cpuset can give some to a VM alone. A job whose CPUs are all gone at its start runs unpinned.
+  It runs with `CARGO_BUILD_JOBS`,
   `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
   `HOME`, `LANG`, `TERM` from the daemon (a sandboxed job: see Sandbox).
@@ -861,7 +863,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     with a hash of DIR: another node on the same machine may run the job again) and the job is lost. A machine that goes down is the same.
     The scratch folder of such a job (`no_inputs`, or results copied aside) goes at its end only, not with the daemon.
     `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
-    this machine free. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
+    this machine free. Without a daemon, `--stop` ends those that keepers still run. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
     service manager) and a crash leave all of them to the next daemon.
 
     With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
@@ -968,6 +970,38 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     Files come back only through `outputs`. Each job places by itself, so an array spreads over every node
     with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts;
     `JobList` also has the jobs of it that run or failed, with `batch` set.
+- **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
+  known does not run. Only a caller can know that a command always gives the same, so a result is kept, used and shared
+  only between jobs that all asked for it.
+  - **The same job**: one SHA-256 over the command, each `--env` value, the needs, the `--out` globs, whether changed files come
+    back and whether there are inputs, `--cpus`, `--gpus`, the sandbox, `--on`, the folder's place in the project, and each
+    entry of the manifest (path, content hash, mode, link). The absolute folder is not in it: two worktrees with equal files are equal.
+    Who asks, the priority and the time limit are not in it either. A job of an array has its own `SC_ITEM`,
+    `SC_INDEX` and `SC_COUNT` in its environment, so each item is known by itself.
+  - **Where it may be used**: each result has the OS, architecture, runner and group of the node that made it. It serves
+    a job only when placement names a node with the same four that could take the job, now or once it has room. So a result of a group's
+    node serves only a job that may go to that group.
+  - **A hit**: exit code 0 and not older than MAX_AGE. Nothing is placed. The caller gets a `Known` event, the output, the
+    `Exited` of then, and the files by the rules of Artefacts, judged against its own manifest. Each file and the output
+    are hashed first: a damaged or unreadable entry is removed and the job runs. `jobs` does not list a job that took a result,
+    unless it is detached.
+  - **The same job runs now**: the caller follows it, with the output from the start, its exit code whatever it is, and its
+    files. When the first caller goes away, the job goes on for those that follow, and no more files land
+    in the first caller's folder; once the last one leaves, it is cancelled. `cancel` ends it for all. When it ends without an exit code (cancelled, lost, out of
+    time), each one that followed places the job itself, and so it does at once when no whole result can be kept. Its own
+    `--timeout` counts from when it began to follow, or from the start of the command when that comes later. A daemon restart ends the following: the first job goes on by Restarts, without a kept
+    result, a detached one that followed waits again, and another fails.
+  - **In place**: a job that placement leaves on this node runs in the folder itself, where another program may write too. Its
+    result is kept only when the manifest after the run equals the one before, apart from paths that `--out` names; those
+    are its files. With `--no-inputs` it is never kept, since the folder's files are unknown then. Files that the ignore rules
+    leave out are not part of the job anywhere, and neither is `.git`: a command that reads one must not use `--cache`.
+  - **The store**: `<state>/results/<job id>/` (mode 700) with `out` (the output), a file for each result, and `meta`, written last with its own hash:
+    a folder without a good `meta` is removed. `meta` has the command as `jobs` lists it, never an `--env` value. `jobs.cache_gb`
+    (5; 0 turns all of this off) bounds the sum, and the oldest go first, also while less than `jobs.detach_min_free_gb`
+    is free; a job that runs stops keeping its result then. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` and `--checkpoint` do not go with `--cache`.
+  - **Without `--cache`**: nothing is kept. When the same job runs now, or one ended with 0 in the last hour of this daemon,
+    a `Note` with `hint` set says so; a detached job has it in its note. It costs one hash over the manifest that the run has anyway.
+  - `JobCache` lists the results and `JobCacheClear` removes one or all (`jobs cache`, `jobs cache clear [JOB]`).
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -1168,6 +1202,33 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     takes the `Rejected` of any other for a lost run.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
+
+### Usage
+
+`shared-compute usage` says what jobs used: jobs, failed ones, run time, CPU time, GPU time and peak memory.
+
+- **Two sides.** A node writes down each job that **ran** there (by asking node and that node's group), and each job its
+  sessions **asked** for (by session and by the node that ran it). A job that a node runs for itself is on both. Only
+  jobs whose command began count. A cancelled job counts, but not as failed. A run that was lost and goes again counts
+  where it ran, and not as asked for.
+- **Numbers.** Run time is the command's own. GPU time is run time times the GPUs the job held: those it asked for, else
+  one when a need names `gpu`. CPU time and peak memory are the executor's (Linux only); what nobody measured is `null`
+  in JSON and `-` in the table, never 0. `unmeasured` counts the jobs that `cpu_ms` lacks (`+` in the table).
+- **Ledger.** `<state>/usage/YYYY-MM.jsonl` (UTC) has one line for each job that ended, at the daemon's own thread. The
+  jobs of an array that end within a minute or so are added up in one line for each node. A job never waits for the ledger:
+  when 4,096 ends wait, further ones are left out, with one warning in the log, and a failed write loses its line. A
+  line that does not read is passed by. Whole months older than `jobs.usage_days` (90) go. All files together
+  hold at most 32 MB: a month of more than 16 MB goes on in a new file, and the oldest file goes first. The command is
+  the short form that `jobs` lists, without the environment; for an array's jobs at the executor, it is the program only.
+- **Reports.** `Usage { by, since_ms, all }` on the local API answers this node's report, at most 200 rows a side and
+  then one for the rest. With `all`, this node asks each online node outside groups that has the feature `usage`:
+  `UsageMsg::Ask { id, by, since_ms }` (kind 15), answered by `Report { id, report }`. It takes an answer only from
+  the node it asked, and waits 5 s at most; `silent` names the nodes without one. Reports are not added up: a job is in
+  that of both its nodes.
+- **Who sees it.** Only a `[[peer]]` of the receiver's config outside groups gets an answer. The request of a group's
+  member, even about its own jobs, and of a node that another one introduced is dropped. The local API answers only this node's own user.
+- **Limits.** A job with a client that a new daemon took up (Restarts) counts as asked for without its session and
+  its GPUs. Bytes moved are not counted.
 
 ### Sandbox
 
@@ -2047,7 +2108,8 @@ JSON: the client writes one `ApiRequest` per line; the daemon answers with one `
 
 - `Run`, `Attach`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their
   result (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no
-  result. `Run` may send a `Note` while it waits for a workspace pass;
+  result. `Run` may send a `Note` while it waits for a workspace pass, and one with `hint` (Jobs, Known results). `Known`
+  events go only to a client that set `cache_s`;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
 - `AttachLink` answers `Ok`, then the socket is a raw mesh link.
 
@@ -2084,6 +2146,8 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
+  Usage { by: session|node|group|command|day, since_ms, all }
+                                             // what jobs used (Usage): Usage { reports, silent }
   Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
                                              // streams them; Error when no job waits for a client here
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
@@ -2115,7 +2179,8 @@ ApiRequest =
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
-  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
+  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Usage { reports, silent }
+  Kept { entry }
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
@@ -2149,9 +2214,10 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `spool/` (a folder for each detached
-  job that runs here: its keeper's, see there), `given-up/` (see A node
-  that went silent), `checkpoints/` (the copy of each detached job that has one, see Checkpoints).
+  Restarts), `usage/` (what jobs used, a file for each month, see Usage), `detached/` (a folder for each detached job
+  or array, see Jobs, Detached jobs), `spool/` (a folder for each detached job that runs here: its keeper's, see
+  there), `given-up/` (see A node that went silent), `checkpoints/` (the
+  copy of each detached job that has one, see Checkpoints).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2376,6 +2442,8 @@ checkpoint_max_mb = 1024        # the largest one taken or sent here; 0: none
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
+cache_gb = 5                    # most kept results of `run --cache` (0: none)
+usage_days = 90                 # days `usage` looks back; 0 keeps nothing
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
@@ -2864,9 +2932,10 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
   `Load.on_battery`.
 - `shared-compute handoff now`: the person asks.
 
-After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run, or for a prompt that a
-person types in it. One move runs at a
+A low battery and `handoff now` move each session as a planned handover (below), where the target knows that, so the old
+Claude Code session then ends by itself. The short way (`State`, `Go`) is for a shutdown and for an older target, and it
+stops nothing on the source: after it, the original session runs on. A second move of the same session waits for the
+source's next daemon run, or for a prompt that a person types in it. One move runs at a
 time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
@@ -2879,7 +2948,8 @@ candidate target, when it changed. To the best candidate only it also sends:
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. A session that changed its folder keeps its transcript under the folder it started
-  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Only bytes up to the
+  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Codex's is its session
+  file (`<Codex folder>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`), found by the id. Only bytes up to the
   last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
   source goes on from what the target holds, not from the start.
@@ -2976,7 +3046,23 @@ Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back from a
 although its settings said `auto`. A recorded `bypassPermissions` did not come back, and an explicit
 `--permission-mode default` won over both (each checked with a real session and one turn).
 The mode is what this bounds: the permission rules and added folders a transcript may bring back were not checked.
-Every other agent starts fresh with no permission flags, so its own settings on the target apply (`codex`,
+**Codex** resumes too (`codex resume -C FOLDER -s SANDBOX -a POLICY [--model NAME] ID PROMPT`). The target writes the
+session file into its own Codex folder (of the account that `agent-accounts` picks, if any), at the place of a copy of
+that session it has already, or under today's date. The file alone is enough: Codex finds it by the id, with no index.
+Nothing else of the source's Codex folder is read or sent. What the session may do here comes only from the target's own
+`config.toml` there, top level: `sandbox_mode`, `approval_policy` and `approvals_reviewer`, each when it is one of the
+fixed names, else `read-only`, `on-request` and `user`. `record.md` names the first two. This is needed (measured on
+0.180.0): a resumed Codex takes the recorded sandbox, policy, reviewer and writable folders over its own config. The
+flags overrule the first two. For the others the target appends one line to the copy, the last recorded settings
+(`thread_settings_applied`) with its own folder and reviewer. What came before stays as it was, so a session that moves
+back continues the file there. Codex starts new from the record, and the answer, the notice and the record say why, when:
+
+- no session file came, or its first line does not name the session;
+- the Codex here is older than the one that began the session, or does not say its version;
+- it is set to another model provider, which Codex refuses;
+- the file holds no settings to set anew.
+
+Every other agent, and a fresh Codex, starts with no permission flags, so its own settings on the target apply (`codex`,
 `copilot -i`, `cursor-agent`, `vibe`, `agy`). Its first prompt is one fixed line of this node, which names only the
 source (a valid node name) and a local file:
 
@@ -3035,7 +3121,7 @@ shutdown does not leave. Everything above holds except what follows.
   which step it stopped and why. It can be run again at once. Two cases are open, and the command then says to look
   there first: a target that took the `Plan` and did not say what became of it, and one whose daemon stopped while it
   opened the session. The second has the folder but no `opened.json`: its `Done` has an empty `at` and `unsure`.
-- **Another move at the same time.** A move by battery, or the short way of `handoff now`, leaves out a session whose
+- **Another move at the same time.** The short way leaves out a session whose
   handover runs, and a handover waits for such a move to end. A shutdown stops a handover that did not ask its target
   yet, and moves the session the short way. Where the target was asked and did not answer, a `Go` could open the
   session twice. So the source sends the same `Plan` once more and waits up to 3 s for the answer. Its identity makes it
@@ -3054,17 +3140,22 @@ shutdown does not leave. Everything above holds except what follows.
 
   Where the old session is to end, one more sentence follows: "That session ends by itself: do not wait for it."
 
-- **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
+- **Which agents resume**: Claude Code and Codex (Opening, above). With `--fresh`, or another agent by `--agent`, its transcript still goes, and
   the record names the file. A transcript over `[handoff] transcript_mb` (64) goes only with `--fresh`, without the file;
   a target whose own limit is smaller keeps no more than that, which is an error. `handoff now` then
   starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
-  answer names the record, which a person has to tell it to read. Codex starts fresh. Its
-  CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
-  for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
-  could bring the source's. That must be ruled out first.
-- **The old session ends by itself**, so that one piece of work has one session. `--keep` leaves it open, and so does
-  `shared-compute handoff keep [--session AGENT:ID]` later. Only `handoff to` does this; `handoff now`, a shutdown and a
-  low battery leave it running. It ends only when all of this holds:
+  answer names the record, which a person has to tell it to read. A Codex session over this node's limit needs no
+  `--fresh`: it starts new from the brief, and the answer says so.
+- **The old session ends by itself**, so that one piece of work has one session: after `handoff to`, `handoff now` and a
+  move at a low battery. `--keep` leaves it open, and so does
+  `shared-compute handoff keep [--session AGENT:ID]` later. `[handoff] end_old = false` leaves every one open; switched
+  off while an end waits, it stops that end too. Only a plan of this node ends a session of this node: a
+  member of a group gets no handover and sends none, and the word that a successor works counts only from the node that
+  the plan went to.
+- **A shutdown ends nothing.** It goes the short way, and the machine is gone before the successor worked. A shutdown in
+  the middle of a planned handover is the same: an end that still waits is dropped when the daemon starts after the boot,
+  and nothing is stopped then. A session that somebody resumes here after the boot is a new process, and it stays.
+- **When it ends.** Only when all of this holds:
   - `Done` says that the successor opened (never an `unsure` one), and the successor did something: a tool ran, or a turn
     ended with an answer (`sc_agents::worked`, `Register.worked`). Its first prompt hook shows nothing: it fires before the
     first request to the model, which fails without a right to that model, usage left or network. Claude Code ends a turn
@@ -3085,7 +3176,7 @@ shutdown does not leave. Everything above holds except what follows.
   text still waits in the composer or the pane shows no composer. A message in the old session and a notice (topic
   `session-kept`) then say why, once. The message goes to no successor and wakes nobody. It stays open too when the daemon
   here starts again before the end: no hook could tell of a prompt typed meanwhile. So `follow.json` loses every `stop`
-  at the start, and the message says so.
+  at the start, and the message says so where that process, by pid and start, still runs the session.
 - **`handoff keep` wins** until the signal goes: also while the successor still opens (`Run.keep`), and until the last
   check, which takes the end out of the list as its last step.
 - **How it ends**: the process gets SIGTERM, which Claude Code answers by writing the rest of its transcript and ending
@@ -3126,20 +3217,21 @@ shutdown does not leave. Everything above holds except what follows.
   that sender may not wake a session on the old node. The target uses both only to narrow: a `quiet` message wakes
   nothing, and one with a group only with the target's own `[wake] from_groups`. It takes `passed_on` only from an own
   peer. `inbox --json` shows it.
-- **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
+- **`handoff now` and a low battery** use the same steps for each live session, with a workspace pass where allowed, and try the next
   candidate when one refuses or does not answer. A target that is silent after the `Plan`, or `unsure`, ends it for
-  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
-  battery keep the short way above.
+  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way, as at a
+  shutdown. `handoff now` prints what becomes of each old session.
 - **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
   a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a
   workspace pass, 1.1 to 2.2 s.
 
 **Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
-path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex sessions
-are not carried (A planned handover, above), so it starts fresh like the others; `agy` takes no first prompt and opens
-with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
-on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
+path, and a transcript still being written while it was copied. The tests run a stand-in `claude` and `codex`. Codex
+0.180.0, moved with `handoff to` between two test nodes, showed the history and sent it with the first prompt to a stand-in
+model. Not tested: a turn of the real model after a move, and another account. `agy` takes no first prompt and opens
+with none. A node with `auto_place = false` never is a target. After a move the short way, and for an agent other than
+Claude Code, the session on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live
 session counts, headless runs (`claude -p`, an agent job) too, and opens as an interactive session on the target:
 nothing a hook reports tells a plain terminal from a headless run. A session whose hook found no agent process
@@ -3179,7 +3271,7 @@ shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
-                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+                            --max-jobs N --cpus-per-job N --max-gpus N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute config get [KEY] | set KEY VALUE | unset KEY
                                                    this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] |
@@ -3192,7 +3284,7 @@ shared-compute send --reply ID TEXT                answer a message: its sender 
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
-                   [--cpus N] [--gpus N] [--shared]
+                   [--cpus N] [--gpus N] [--shared] [--cache[=MAX_AGE]]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
                     [--parallel N] [--priority N] [--checkpoint | --checkpoint-from ID]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
@@ -3205,13 +3297,18 @@ shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--p
                    [--tell | --quiet]
 shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
                                                    each when one of them is empty or has a line break
+shared-compute jobs cache | jobs cache clear [JOB]
+                                                   results that `run --cache` kept (Jobs, Known results)
+shared-compute usage [--by session|node|group|command|day] [--since 7d] [--all]
+                                                   what jobs used: run here, and asked for here (Usage)
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
-shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
+shared-compute handoff now [--keep]                open every live session here on the best own machine now (Handoff);
+                                                   the ones here then end as with `handoff to`, unless --keep
 shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--model NAME]
                           [--fresh] [--no-sync] [--wait SECS] [--keep]
                                                    hand this session over to NODE, or to a successor here; this

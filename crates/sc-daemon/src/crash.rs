@@ -280,7 +280,7 @@ fn each(dir: &Path, ext: &str, f: impl Fn(&Path)) {
 
 /// Read `p`; when it does not read, or `bad` gives what is left of it, put it aside and go on with that.
 fn look(paths: &Paths, p: &Path, bad: impl Fn(&[u8]) -> Option<Vec<u8>>) {
-	use std::io::ErrorKind::{NotFound, PermissionDenied};
+	use std::io::ErrorKind::{InvalidData, IsADirectory, NotFound, PermissionDenied};
 	let read = fs::read(p).or_else(|e| {
 		if e.kind() == PermissionDenied {
 			sc_config::set_mode(p, 0o600).map_err(|_| e)?;
@@ -290,7 +290,9 @@ fn look(paths: &Paths, p: &Path, bad: impl Fn(&[u8]) -> Option<Vec<u8>>) {
 	});
 	let (left, why) = match read {
 		Err(e) if e.kind() == NotFound => return,
-		Err(e) => (Vec::new(), e.to_string()),
+		Err(e) if matches!(e.kind(), PermissionDenied | IsADirectory | InvalidData) => (Vec::new(), e.to_string()),
+		// The disk or a limit failed, not the file: it may read the next time.
+		Err(e) => return warn!("{}: {e}", p.display()),
 		Ok(b) => match bad(&b) {
 			None => return,
 			Some(left) => (left, "damaged".to_string()),

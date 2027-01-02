@@ -16,6 +16,7 @@ pub mod pq;
 pub mod sign;
 pub mod stash;
 pub mod tunnel;
+pub mod usage;
 pub mod wire;
 pub mod workspace;
 

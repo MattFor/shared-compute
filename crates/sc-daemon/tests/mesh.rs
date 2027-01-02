@@ -1299,7 +1299,7 @@ async fn a_handover_waits_for_signs_of_life_only() {
 		let mut notes = Vec::new();
 		loop {
 			match c.next().await.unwrap().unwrap() {
-				ApiResponse::Note { message } => notes.push(message),
+				ApiResponse::Note { message, .. } => notes.push(message),
 				end => return (notes, end, begun.elapsed()),
 			}
 		}
@@ -3130,7 +3130,7 @@ async fn a_restart_keeps_the_jobs_this_node_asked_for_and_a_stop_does_not() {
 		}
 	}
 	assert!(
-		matches!(events.first(), Some(ApiResponse::Note { message }) if message.contains("taken up again")),
+		matches!(events.first(), Some(ApiResponse::Note { message, .. }) if message.contains("taken up again")),
 		"a client hears at once that the job is back: {events:?}"
 	);
 	// A second client gets an error at once and changes nothing: the first still gets the whole job.

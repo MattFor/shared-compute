@@ -106,6 +106,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Files changed locally during the job are not overwritten; the run reports them.
 - Choose `--cpus` and `--mem` for more jobs of a kind from what one used: the end of `run` and `jobs` (`cpu_ms`,
   `peak_mb`) say it. The peak can be more than it says, so leave room.
+- "Who used how much of this machine?": `usage --by node|group|session|command|day --since 7d` (MCP `usage`); `--all` asks
+  the other own machines too. `-` means not measured, not zero.
 - Big machines: `--cpus N` and `--gpus N` name the job's share (`where` takes both); `--shared` runs jobs of the same
   files side by side in one copy of them, and only `--out` brings files back.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
@@ -128,6 +130,10 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
   `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
   with `--out`.
+- `run --cache -- CMD` (MCP `cache: true`) for a command that always gives the same from the same files, such as a build or
+  a test suite: when any session here ran it with `--cache` on equal files, the output and files come at once and nothing
+  runs; while it runs, this session follows it. Not for what reads the clock, the network, ignored files or a new tool version.
+  `--cache=2h` limits the age. A line that the same job ended before is the hint to use it.
 - Handing over with a detached job running: give the successor the id. Any session on this machine reads it (`jobs log`,
   `jobs wait`, MCP `job_result`); the end message goes only to the session that started it.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
@@ -245,7 +251,8 @@ EOF
   where the successor runs (the command prints its tmux window). Your session's messages now go to the successor.
 - The last line of the command says what becomes of your session. Mostly it ends with this turn, once the successor
   works: write your last message and stop. `--keep`, or `shared-compute handoff keep` later, leaves it open; so does
-  work you still have in the background. Start what must go on with `run --detach`.
+  work you still have in the background. Start what must go on with `run --detach`. A low battery and `handoff now` move
+  and end your session the same way, unless the user set `handoff.end_old` to false.
 - `--model NAME` picks the successor's model; without it a Claude Code or Codex successor keeps yours.
 - On an error nothing moved: read the step it names, and run it again. If it prints a command to start by hand, give
   that to the user.

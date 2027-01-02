@@ -238,7 +238,7 @@ async fn forward_refuses_before_listening_and_carries_bytes_both_ways() {
 	let mut rest = Vec::new();
 	assert_eq!(wait(s.read_to_end(&mut rest)).await.unwrap_or(0), 0);
 	let note = wait(fwd.next()).await.unwrap();
-	let Some(ApiResponse::Note { message }) = note else {
+	let Some(ApiResponse::Note { message, .. }) = note else {
 		panic!("{note:?}")
 	};
 	assert!(
