@@ -757,7 +757,11 @@ impl Shared {
 			};
 			let _ = events.send(ev).await;
 			if c.node == me {
-				return self.run_here(&ctx, &spec).await;
+				match self.run_here(&ctx, &spec).await? {
+					Outcome::Done => return Ok(()),
+					Outcome::Rejected(r) => refused.push(format!("{me}: {r}")),
+				}
+				continue;
 			}
 			if total > self.cfg.jobs.max_upload_mb.saturating_mul(1 << 20) {
 				bail!(
@@ -782,15 +786,22 @@ impl Shared {
 		locks.map_or_else(|| std::env::var("PATH").unwrap_or_default().into(), |l| l.path())
 	}
 
-	/// Run on this node, in place in the cwd: no sync, no artefacts.
-	async fn run_here(&self, ctx: &Ctx<'_>, spec: &JobSpec) -> Result<()> {
+	/// Run on this node, in place in the cwd: no sync, no artefacts. Rejected only while this node drains.
+	async fn run_here(&self, ctx: &Ctx<'_>, spec: &JobSpec) -> Result<Outcome> {
+		let locks = lock(&self.locks).clone();
+		if locks.as_ref().is_some_and(LocalLocks::draining) {
+			return Ok(Outcome::Rejected(crate::DRAINING.into()));
+		}
 		let path_env = self.path();
 		let needs: Vec<Requirement> = spec
 			.needs
 			.iter()
 			.map(|s| Requirement::parse(s))
 			.collect::<Result<_>>()?;
-		let n = self.cfg.cpus_per_job(run::ncpus());
+		let n = spec.cpus.map_or_else(
+			|| self.cfg.cpus_per_job(run::ncpus()),
+			|n| n.clamp(1, self.cfg.cpus_max(run::ncpus())),
+		);
 		let (root, cwd) = if spec.no_inputs {
 			(ctx.cwd_abs.as_path(), "")
 		} else {
@@ -812,12 +823,13 @@ impl Shared {
 			_ => None,
 		};
 		let no_env = BTreeMap::new();
-		let j = Job {
+		let mut j = Job {
 			launch: Launch {
 				path_env: &path_env,
 				nice: self.cfg.jobs.nice,
 				cpus: Some(run::cpu_list(0, n)),
 				jobs: n,
+				mem_mb: spec.mem_mb.filter(|_| self.cfg.jobs.enforce_mem && runner.is_none()),
 				env: if matches!(mode, Mode::Runner) {
 					&no_env
 				} else {
@@ -850,43 +862,65 @@ impl Shared {
 			node: me,
 		};
 		let cg = lock(&self.cgroup_kill).clone();
-		let r = match self.take_locks(ctx, &needs, runner, &mut kill).await {
+		let taking = self.take_locks(ctx, &needs, spec.gpus, runner, &mut kill);
+		let taken = match &locks {
+			Some(l) => tokio::select! {
+				biased;
+				r = taking => r,
+				() = l.drained() => Ok(Err(crate::DRAINING.into())),
+			},
+			None => taking.await,
+		};
+		let env;
+		let r = match taken {
 			// Held until the processes have ended.
-			Ok(_held) => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
+			Ok(Ok((held, _runner))) => {
+				env = held.env(j.launch.env.clone());
+				j.launch.env = &env;
+				run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await
+			}
+			Ok(Err(refused)) => {
+				timer.abort();
+				return Ok(Outcome::Rejected(refused));
+			}
 			Err(k) => Err(Stop::Kill(k)),
 		};
 		timer.abort();
-		if let Some(l) = &*lock(&self.locks) {
+		if let Some(l) = &locks {
 			l.job_ended();
 		}
 		match r {
-			Ok(()) => Ok(()),
+			Ok(()) => Ok(Outcome::Done),
 			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {limit} s"),
 			Err(Stop::Kill(_)) => bail!("cancelled"),
 			Err(Stop::Fail(r)) => bail!(r),
 		}
 	}
 
-	/// The `exclusive` locks of a job run here, and its runner, as for a job from another node. The wait ends on a
-	/// kill (cancel, time limit, shutdown).
+	/// The `exclusive` locks and GPUs of a job run here, and its runner, as for a job from another node; or why this node
+	/// can never give them. The wait ends on a kill (cancel, time limit, shutdown).
 	async fn take_locks(
 		&self,
 		ctx: &Ctx<'_>,
 		needs: &[Requirement],
+		gpus: Option<u32>,
 		runner: Option<&CapabilityConfig>,
 		kill: &mut KillRx,
-	) -> Result<(Guards, Option<RunnerInUse>), Kill> {
+	) -> Result<Result<(Guards, Option<RunnerInUse>), String>, Kill> {
 		let Some(locks) = lock(&self.locks).clone() else {
-			return Ok((Vec::new(), None));
+			return Ok(Ok((Guards::default(), None)));
 		};
-		let ids = locks.ids(needs);
-		let held = match locks.try_take(&ids) {
+		let want = match locks.want(needs, gpus) {
+			Ok(w) => w,
+			Err(why) => return Ok(Err(why)),
+		};
+		let held = match locks.try_take(&want) {
 			Ok(g) => g,
 			Err(busy) => {
-				tracing::info!("job {:?} waits for {busy} here", ctx.job);
+				tracing::info!("job {:?} waits here: {busy}", ctx.job);
 				self.update(ctx.job, |e| e.summary.state = "queued".into());
 				let _ = run::or_kill(kill, ctx.events.send(JobEvent::Queued { ahead: 0 })).await?;
-				let held = run::or_kill(kill, locks.take(&ids)).await?;
+				let held = run::or_kill(kill, locks.take(&want)).await?;
 				self.update(ctx.job, |e| e.summary.state = "running".into());
 				held
 			}
@@ -895,7 +929,7 @@ impl Shared {
 			Some(c) => Some(run::or_kill(kill, locks.use_runner(&c.id)).await?),
 			None => None,
 		};
-		Ok((held, runner))
+		Ok(Ok((held, runner)))
 	}
 
 	/// Wake the best node that would be eligible if it were online and has a `wake` command, and wait for it.
@@ -933,6 +967,7 @@ impl Shared {
 			nice: 0,
 			cpus: None,
 			jobs: 1,
+			mem_mb: None,
 			env: &env,
 			sandbox: None,
 			shell: self.cfg.jobs.shell,

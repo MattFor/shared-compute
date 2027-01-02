@@ -1291,6 +1291,14 @@ impl Config {
 		}
 	}
 
+	/// Most CPUs one job may ask for, after defaults.
+	pub fn cpus_max(&self, cpus: u32) -> u32 {
+		match self.jobs.max_cpus_per_job {
+			0 => self.cpus_per_job(cpus),
+			n => n.min(cpus.max(1)),
+		}
+	}
+
 	/// Workspace root after defaults.
 	pub fn workdir(&self, paths: &Paths) -> PathBuf {
 		if self.jobs.workdir.is_empty() {

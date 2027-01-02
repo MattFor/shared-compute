@@ -449,6 +449,7 @@ mod tests {
 			nice: 10,
 			cpus: Some("2,3".into()),
 			jobs: 2,
+			mem_mb: None,
 			env,
 			sandbox: Some(sb),
 			shell: Default::default(),

@@ -446,7 +446,10 @@ Capability { id: String, version: Option<String>, attrs: BTreeMap<String,String>
 Load { cpus: u32, load1: f32, mem_total_mb: u64, mem_avail_mb: u64, on_battery: bool, weight: f32 }
 Slots { max: u32, busy: u32, cpus_per_job: u32,
         auto: bool,                    // admission by measured room (`jobs.admit = "load"`): `max` is a ceiling
-        room: u32 }                    // more jobs of `cpus_per_job` CPUs it would start now (0: full now)
+        room: u32,                     // more jobs of `cpus_per_job` CPUs it would start now (0: full now)
+        cpus_max: u32,                 // most CPUs one job may ask for (0: an older node)
+        gpus_free: Option<u32>,        // GPU devices no job holds (None: it lists none)
+        draining: bool }               // takes no new jobs
 SessionInfo { agent: String, id: String, name: Option<String>, cwd: String, pid: Option<u32>,
               started_ms: Option<u64>, last_seen_ms: u64, hooks: bool }
 Chat { target: ChatTarget, from_session: Option<SessionAddr>, text: String, reply_to: Option<[u8;16]>, ts_ms }
@@ -504,7 +507,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `auto_place` or were named with `--on`; for a sandboxed request (`RunRequest.sandbox`) also a working sandbox
   (`sandbox/...`), or, when the job goes through a runner, that runner capability's `sandbox_ok=true`. Score:
   `free_cpus * weight + 4 * cached_workspace - 8 * on_battery - transfer_s / 2 - 20 * (metered and moved_mb > 50)`,
-  with free_cpus = `min(cpus_per_job, cpus - load1)` and the clamps from Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
+  with free_cpus = `min(cpus_per_job, cpus - load1)` (the CPUs asked, where the job names them) and the clamps from
+  Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
   when the node holds the workspace) plus a tenth of the manifest for results when `return_changed` or `outputs` is
   set; `transfer_s = moved_mb / rate`, the rate being the path's measured `rate_kib_s` when known, else a guess from
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
@@ -549,7 +553,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `sh -c`). `{cmd_sh}` is the safe form: `{cmd}` is unquoted shell text and must never sit inside quotes of a
   template. A job whose needs match a runner capability runs through that runner; if several
   match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
-  every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
+  every runner also runs one job at a time and every GPU device too (GPUs asked), sandboxed or not. Stages run
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named. The idle
   time counts from the end of the last job, one run on the node itself for its own agents too. No job runs on an
   environment during its `stop`: one that comes then waits for its end and starts the environment again.
@@ -612,8 +616,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 
   Every job, sandboxed or not, with or without `queue_s`, takes its locks in one rank order: (1) its group's
   `max_jobs` slot, (2) a slot (slots mode only), (3) every exclusive lock it needs in one sorted pass (all matching
-  `exclusive = true` capabilities, and in load mode its runner and any matching `gpu/...` capability), (4) room
-  (load mode only), (5) its workspace lock. No job waits for a lock of a lower rank than one it holds. So no wait
+  `exclusive = true` capabilities, and in load mode its runner), then its GPU devices in one step, (4) room
+  (load mode only), (5) its workspace lock (a sharing job first takes the folder's gate, which it holds until the
+  folder is in step). No job waits for a lock of a lower rank than one it holds. So no wait
   can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it. A job that runs
   here for this node's own asker takes no slot, but it takes the same exclusive locks, from the same table and in the
   same order, as a job from another node. It waits for them until cancel, its time limit or shutdown, and holds
@@ -647,6 +652,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `cpus_per_job` counts, since it ignores the ask), and the executor refuses such a job. In load mode a job with
   fewer CPUs is charged fewer, so more of them fit. In slots mode a narrower job takes the first CPUs of its slot's
   set; a wider one takes the next ones too, and sets may overlap. A device job that names its CPUs is charged them.
+  For placement on a load-mode node `Slots.room` counts jobs of `cpus_per_job` CPUs, so a job that is wider, or that
+  finds `room = 0`, is judged by the node's load: its CPUs must be free there, and fewer than `room + 1` usual jobs
+  take. The executor decides.
 - **GPUs asked** (`JobSpec.gpus`, `run --gpus N`): N whole devices of the model `needs` names (`gpu` or none: any one
   model with N devices) that no other job here holds, in both admission modes. A job that needs `gpu/...` without a
   count takes one device: for itself in load mode, and the one with the fewest jobs in slots mode, where GPU jobs run
@@ -655,15 +663,22 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   with the exclusive locks; N devices are taken in one step or none, so two jobs never hold half of what each needs.
   A `gpu/...` capability declared in the config, or one whose devices cannot be listed, stays one lock. `Slots.gpus_free`
   lets placement see a node without a free device. This shares devices out; it is no fence against a job that
-  overwrites the variable.
+  overwrites the variable, and a job whose own environment sets it keeps its value. Waiting jobs for one model get
+  devices in arrival order, held back for at most 10 minutes as with room. The devices are the lines of `nvidia-smi`
+  with a UUID (a card that fails has none and is left out) and the GPU nodes of `/sys/class/kfd` in ROCm's order; no
+  other node is told their ids. A need that the runner capability meets itself (`gpu/...` in its id) takes no device.
 - **Memory cap** (`jobs.enforce_mem`, off by default): a job's `mem_mb` also bounds what it may use, through
   `MemoryMax` and `MemorySwapMax=0` of its systemd scope (see Killing). The kernel then ends a job over its ask, not
-  the machine's other work, and the job's `Error` text or a line on its stderr names the cap. Where no scope with a
-  memory controller is available, `doctor` says that the key has no effect.
+  the machine's other work, and a line on its stderr names the cap. The count of such ends is read from the slice of the
+  job scopes, since a scope's own goes with it: the line says so only to a job that failed while the count rose. A
+  Podman job keeps `[sandbox] mem_mb`, and a job through a runner has no cap: its processes are not in the scope.
+  Where no scope with a memory controller is available, `doctor` says that the key has no effect.
 - **Shared workspace** (`JobSpec.shared`, `run --shared`, every array): jobs of one origin and root whose manifests
   are equal run in one copy of the workspace at the same time. The workspace lock is a read-write lock: a shared job
-  takes it for reading when the last sync there was of the same manifest and no job changed a manifest file since;
-  else it takes it for writing, syncs, and goes on as a reader. Every other job writes. A shared job never returns
+  takes it for reading when the last sync there was of the same manifest and no job changed a manifest file since (it
+  looks at each one, by the hash cache); else it takes it for writing, syncs, and goes on as a reader. Every other job
+  writes, and so does one through a runner, which has a copy of its own behind the folder. A lock entry that no job
+  uses and that remembers no sync is dropped. A shared job never returns
   changed files (`return_changed` is refused), only what matches `outputs`. It can write into the folder: jobs that
   write the same path disturb each other, which is the asker's to avoid. An older executor ignores the field and runs
   them one after the other.
@@ -2726,7 +2741,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute config get [KEY] | set KEY VALUE | unset KEY
                                                    this node's settable keys (Settings on the go)
-shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
+shared-compute status | nodes [--group NAME] | caps [NEEDS...] |
+               where [--group NAME] [--cpus N] [--gpus N] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
 shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE, AGENT@NODE, AGENT, all,

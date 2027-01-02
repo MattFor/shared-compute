@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[cfg(unix)]
+mod ask;
+#[cfg(unix)]
 mod load;
 #[cfg(unix)]
 mod resume;
