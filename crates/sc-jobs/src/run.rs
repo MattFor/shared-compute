@@ -630,15 +630,6 @@ pub(crate) fn cpu_list(first: u32, n: u32) -> String {
 	cpus.join(",")
 }
 
-/// The CPUs that the places in `list` stand for: a container or a cpuset may give this process others than the first.
-fn on_allowed(list: &str, allowed: &[u32]) -> String {
-	let place = |i: &str| Some(*allowed.get(i.parse::<usize>().ok()? % allowed.len().max(1))?);
-	let cpus = list
-		.split(',')
-		.map(|i| place(i).map_or_else(|| i.into(), |c| c.to_string()));
-	cpus.collect::<Vec<String>>().join(",")
-}
-
 /// A program on `path_env`, if there is one.
 pub(crate) fn which(path_env: &str, prog: &str) -> Option<PathBuf> {
 	os::which(prog, path_env)
@@ -825,11 +816,7 @@ impl Launch<'_> {
 			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
 		}
 		if let (Some(p), Some(c)) = (wrap("taskset"), &self.cpus) {
-			all.extend([
-				p.to_string_lossy().into_owned(),
-				"-c".into(),
-				on_allowed(c, &os::allowed_cpus()),
-			]);
+			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
 		}
 		let cmd = match self.sandbox {
 			None => {
@@ -1454,16 +1441,6 @@ mod tests {
 			fill("cd {cwd}; {cmd} {cmd_sh} {other} {", &v),
 			"cd {cmd}; echo {cwd} 'x' {other} {"
 		);
-	}
-
-	#[test]
-	fn a_job_gets_cpus_that_this_process_may_use() {
-		assert_eq!(on_allowed("0,1,3", &[8, 9, 24]), "8,9,8");
-		assert_eq!(on_allowed("0,1", &[0, 1, 2]), "0,1");
-		assert_eq!(on_allowed("0,1", &[]), "0,1", "not known");
-		if cfg!(target_os = "linux") {
-			assert!(!os::allowed_cpus().is_empty());
-		}
 	}
 
 	#[test]
