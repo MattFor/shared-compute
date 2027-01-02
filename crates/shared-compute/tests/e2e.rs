@@ -1929,7 +1929,16 @@ fn a_guest_joins_by_invite_and_sees_only_its_group() {
 	until("e to see a", || e.online().contains(&"a".to_string()));
 	until("a to see e", || a.online().contains(&"e".to_string()));
 	// A job on several machines takes none of a group.
-	let o = a.sc(&["run", "--detach", "--machines", "2", "--no-inputs", "--", "true"]);
+	let o = a.sc(&[
+		"run",
+		"--detach",
+		"--machines",
+		"2",
+		"--no-inputs",
+		"--no-return",
+		"--",
+		"true",
+	]);
 	assert!(
 		o.code != Some(0) && o.stderr.contains("e: a group's node"),
 		"{}",
