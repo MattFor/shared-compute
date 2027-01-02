@@ -2,15 +2,16 @@
 
 use crate::out::{self, row};
 use crate::{RunArgs, StashCmd, absolute, expect_ok, unexpected};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_config::Paths;
 use sc_mcp::{JobOutcome, connect, human_bytes, stream};
 use sc_proto::Stream;
-use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, RunRequest, StashEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, Detach, JobEvent, RunRequest, StashEvent};
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let here = std::env::current_dir()?;
@@ -20,8 +21,13 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		refuse_home(&root)?;
 		crate::guard::fence(paths, a.hidden, [root.clone()])?;
 	}
+	let items = match (a.array, &a.each) {
+		(Some(n), _) => (0..n).map(|i| i.to_string()).collect(),
+		(_, Some(f)) => items(f)?,
+		_ => Vec::new(),
+	};
 	let (argv, shell) = split_command(a.cmd);
-	let req = RunRequest {
+	let mut req = RunRequest {
 		root: root.to_string_lossy().into_owned(),
 		cwd: cwd.to_string_lossy().into_owned(),
 		argv,
@@ -43,7 +49,181 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	if a.dry_run {
 		return crate::cmds::placement(paths, ApiRequest::Run(req), json).await;
 	}
+	if a.detach {
+		let mut c = connect(paths, true).await?;
+		let tell = if a.quiet {
+			None
+		} else {
+			sc_mcp::my_session(paths, &mut c).await
+		};
+		let (retries, parallel, count) = (a.retries, a.parallel, items.len());
+		req.detach = Some(Detach {
+			retries,
+			items,
+			parallel,
+			tell,
+		});
+		let id = match c.request(&ApiRequest::Run(req)).await? {
+			ApiResponse::Detached { id, .. } => id,
+			ApiResponse::Job(_) => bail!("the daemon is too old for --detach: restart it"),
+			other => return Err(unexpected(other)),
+		};
+		if json {
+			out::json(&serde_json::json!({ "job": id }))?;
+		} else {
+			println!("{id}");
+		}
+		let (id, what) = (id.short(), if count > 0 { "array" } else { "job" });
+		out::note(&format!(
+			"{what} {id} goes on by itself: `shared-compute jobs log {id}` shows its output, `shared-compute jobs wait \
+			 {id}` waits for its end, `shared-compute cancel {id}` stops it"
+		));
+		return Ok(0);
+	}
 	stream_job(paths, req, a.raw).await
+}
+
+/// The items of `--each`: the lines of `file` (`-`: stdin) that are not empty.
+fn items(file: &std::path::Path) -> Result<Vec<String>> {
+	let text = if file.as_os_str() == "-" {
+		std::io::read_to_string(std::io::stdin())
+	} else {
+		std::fs::read_to_string(file)
+	}
+	.with_context(|| format!("reading {}", file.display()))?;
+	let items: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+	if items.is_empty() {
+		bail!("{} has no lines: nothing to run", file.display())
+	}
+	Ok(items)
+}
+
+/// A client once the daemon that went away is back, for up to [`AWAY`]. It starts none: a stop may be meant.
+async fn back(paths: &Paths, lost: anyhow::Error) -> Result<sc_client::Client> {
+	let until = tokio::time::Instant::now() + AWAY;
+	while tokio::time::Instant::now() < until {
+		if let Ok(c) = connect(paths, false).await {
+			return Ok(c);
+		}
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	Err(lost.context(format!(
+		"the daemon did not come back within {} s; detached jobs on other machines go on",
+		AWAY.as_secs()
+	)))
+}
+
+/// How long `jobs log --follow` and `jobs wait` wait for a daemon that went away.
+const AWAY: Duration = Duration::from_secs(120);
+
+/// `jobs wait`.
+pub async fn wait(paths: &Paths, jobs: &[String], timeout: Option<u64>, json: bool) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let mut ids = Vec::new();
+	for j in jobs {
+		ids.push(sc_mcp::resolve_job(&mut c, j).await?);
+	}
+	let until = timeout.map(|t| tokio::time::Instant::now() + Duration::from_secs(t));
+	let list = loop {
+		let left = until.map_or(u64::MAX, |u| {
+			u.saturating_duration_since(tokio::time::Instant::now())
+				.as_secs_f64()
+				.ceil() as u64
+		});
+		let request = ApiRequest::JobWait {
+			jobs: ids.clone(),
+			wait_s: left.min(3600),
+		};
+		match c.request(&request).await {
+			Ok(ApiResponse::JobList { jobs }) => {
+				if left == 0 || jobs.iter().all(|j| sc_mcp::ended_code(j).is_some()) {
+					break jobs;
+				}
+			}
+			Ok(other) => return Err(unexpected(other)),
+			Err(e) => c = back(paths, e).await?,
+		}
+	};
+	// What was named, each once: the jobs of an array follow its line.
+	let own = || list.iter().filter(|j| j.batch.is_none());
+	if json {
+		out::json(&list)?;
+	} else {
+		for j in own() {
+			let how = match (j.state.as_str(), j.code) {
+				("exited", Some(c)) => format!("exited {c}"),
+				(s, _) => s.to_string(),
+			};
+			let note = j.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+			println!("{}", out::cell(&format!("{} {how}: {}{note}", j.job, j.command)));
+		}
+	}
+	let codes: Vec<Option<i32>> = own().map(sc_mcp::ended_code).collect();
+	Ok(match codes.iter().flatten().find(|c| **c != 0) {
+		_ if codes.contains(&None) => 124,
+		Some(c) => *c,
+		None => 0,
+	})
+}
+
+/// `jobs log`.
+pub async fn log(paths: &Paths, job: &str, follow: bool) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let id = sc_mcp::resolve_job(&mut c, job).await?;
+	let groups = group_nodes(&mut c).await;
+	let all = sc_mcp::wait_jobs(&mut c, &[id], 0).await?;
+	let array = all.iter().any(|j| j.batch.is_some());
+	if array && follow {
+		bail!("{job} is an array of {} jobs: --follow takes one job", all.len() - 1);
+	}
+	for j in all.iter().filter(|j| !array || (j.batch.is_some() && j.attempt > 0)) {
+		if array {
+			let item = j.item.as_deref().unwrap_or_default();
+			println!("==> {} {} <==", j.job, out::cell(item));
+		}
+		// As `run` shows it; a job that ran more than once, or still may, was perhaps on a node of a group.
+		let trusted = groups.as_ref().is_some_and(|g| {
+			g.is_empty() || (!follow && j.attempt <= 1 && !j.executor.is_empty() && !g.contains(&j.executor))
+		});
+		print_log(paths, &mut c, j.job.parse()?, follow, !trusted).await?;
+	}
+	Ok(())
+}
+
+async fn print_log(
+	paths: &Paths,
+	c: &mut sc_client::Client,
+	job: sc_proto::JobId,
+	follow: bool,
+	filter: bool,
+) -> Result<()> {
+	let (mut at, mut carry) = (0, Vec::new());
+	loop {
+		let lost = 'read: {
+			if let Err(e) = c.start(&ApiRequest::JobLog { job, from: at, follow }).await {
+				break 'read e;
+			}
+			loop {
+				match c.next().await {
+					Ok(Some(ApiResponse::JobLog { from, data_b64 })) => {
+						let data = base64::engine::general_purpose::STANDARD.decode(data_b64)?;
+						at = from + data.len() as u64;
+						let data = if filter { plain_output(&mut carry, &data) } else { data };
+						let mut out = std::io::stdout().lock();
+						out.write_all(&data)?;
+						out.flush()?;
+					}
+					Ok(Some(ApiResponse::End) | None) => return Ok(()),
+					Ok(Some(other)) => return Err(unexpected(other)),
+					Err(e) => break 'read e,
+				}
+			}
+		};
+		if !follow {
+			return Err(lost);
+		}
+		*c = back(paths, lost).await?;
+	}
 }
 
 /// Refuse a job root that is the home folder or holds it: the job would send all of it (keys and agent configs

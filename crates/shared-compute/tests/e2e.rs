@@ -22,6 +22,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "e2e/detached.rs"]
+mod detached;
+
 const BIN: &str = env!("CARGO_BIN_EXE_shared-compute");
 const WAIT: Duration = Duration::from_secs(30);
 const NAMES: [&str; 4] = ["a", "b", "c", "d"];

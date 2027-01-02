@@ -212,11 +212,16 @@ enum Cmd {
 		#[arg(long)]
 		hidden: bool,
 	},
-	/// Recent and running jobs.
-	Jobs,
-	/// Stop a job.
+	/// Recent and running jobs; the output and the end of detached ones.
+	#[command(args_conflicts_with_subcommands = true)]
+	Jobs {
+		/// What to do (default: list them).
+		#[command(subcommand)]
+		cmd: Option<JobsCmd>,
+	},
+	/// Stop a job, or every job of an array.
 	Cancel {
-		/// Job id or a unique prefix.
+		/// Job or array id, or a unique prefix.
 		job: String,
 	},
 	/// Lend storage: move files to a node with free disk and back.
@@ -511,6 +516,25 @@ struct RunArgs {
 	/// Only show where it would run.
 	#[arg(long)]
 	dry_run: bool,
+	/// Hand the job to the daemon and print its id: it goes on without this command, and across restarts.
+	#[arg(long)]
+	detach: bool,
+	/// Run it again at most N times when its machine or a transfer was lost; the command must bear running twice.
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
+	retries: u32,
+	/// No message to this agent session at the end.
+	#[arg(long, requires = "detach")]
+	quiet: bool,
+	/// Run it N times: `{}` in CMD and --out, and SC_ITEM, are 0 to N-1. Files come back only with --out.
+	#[arg(long, value_name = "N", requires = "detach", conflicts_with = "each",
+		value_parser = clap::value_parser!(u32).range(1..=sc_proto::api::ARRAY_MAX as i64))]
+	array: Option<u32>,
+	/// Run it once for each line of FILE (`-`: stdin), as --array does; empty lines are left out.
+	#[arg(long, value_name = "FILE", requires = "detach")]
+	each: Option<PathBuf>,
+	/// Most jobs of the array at once (default: as many as the machines take).
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
+	parallel: u32,
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
@@ -520,6 +544,28 @@ struct RunArgs {
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCmd {
+	/// Print the output of a detached job; of an array, that of each job that ran.
+	Log {
+		/// Job or array id, or a unique prefix.
+		job: String,
+		/// Go on until the job ends.
+		#[arg(long)]
+		follow: bool,
+	},
+	/// Wait until detached jobs or arrays ended. Exits with the code of the first one that failed (125: not by its
+	/// command), 124 at the time limit, else 0.
+	Wait {
+		/// Job or array ids, or unique prefixes.
+		#[arg(required = true, value_name = "JOB")]
+		jobs: Vec<String>,
+		/// Give up after SECS.
+		#[arg(long, value_name = "SECS")]
+		timeout: Option<u64>,
+	},
 }
 
 #[derive(Debug, Args)]
@@ -792,7 +838,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			guard::fence(&paths, hidden, [guard::pull_landing(dest.as_deref(), &path)?])?;
 			return jobs::pull(&paths, node, &path, dest).await;
 		}
-		Cmd::Jobs => cmds::jobs(&paths, json).await?,
+		Cmd::Jobs { cmd: None } => cmds::jobs(&paths, json).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Log { job, follow }),
+		} => jobs::log(&paths, &job, follow).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Wait { jobs, timeout }),
+		} => return jobs::wait(&paths, &jobs, timeout, json).await,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
 			let job = sc_mcp::resolve_job(&mut c, &job).await?;
@@ -1142,6 +1194,8 @@ fn say_cancelled(jobs: &[sc_proto::api::JobSummary], doing: &str) {
 	for j in jobs
 		.iter()
 		.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
+		// A detached job waits for the next daemon or goes on elsewhere, unless this node itself runs it.
+		.filter(|j| !j.detached || (j.state == "running" && j.executor == j.origin))
 	{
 		let on = if j.executor.is_empty() {
 			"not placed yet"

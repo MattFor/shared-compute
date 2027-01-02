@@ -379,6 +379,38 @@ a job, its executor holds the job's results until the end: a job that returns mo
 or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
 without stopping jobs, run `shared-compute daemon --reload`.
 
+### Detached jobs and arrays
+
+```sh
+id=$(shared-compute run --detach --needs gpu/nvidia --out 'model/*' -- python train.py)
+shared-compute jobs log --follow $id        # its output, from the start; also after the end
+shared-compute jobs wait $id                # returns at the end, with the job's exit code
+shared-compute run --detach --array 200 --parallel 20 --out 'out/{}.json' -- ./simulate --seed {}
+shared-compute run --detach --each urls.txt --no-inputs -- curl -fsS {}
+shared-compute cancel $id                   # an array's id ends all of its jobs
+```
+
+`--detach` hands the job to the daemon and prints its id. The job goes on when the terminal closes, when the daemon
+restarts or stops, and while this machine sleeps. When no machine has room it waits for one (`--queue SECS`: at most
+that long). Its files come back into the folder as with a plain `run`, also when nobody waits. An agent session that
+started it gets one message at the end (`--quiet`: none). `jobs.detach_grace_s` says how long another machine waits for
+this one. A job that runs on this machine itself ends with the daemon.
+
+`--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
+command must bear running twice. A command that fails is never run again.
+
+`--array N` starts N jobs, `--each FILE` one for each line of FILE (`-`: stdin), up to 10,000. They spread over every
+machine with room, at most `--parallel` at once. Each has its item in `SC_ITEM`, its number in `SC_INDEX` and their count
+in `SC_COUNT`. `{}` stands for the item in the words of the command and in `--out`, never in shell text: there, use
+`"$SC_ITEM"`. The jobs of an array share one copy of the files, so nothing comes back without `--out`. `jobs wait`
+exits with the code of the first job that failed (125: not by its command, 124: the time limit). `jobs` shows an array as
+one line with counts. `jobs log` of an array prints the output and the id of each job.
+
+Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
+there for `jobs.detach_days`.
+
+### Sandboxes of group jobs
+
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
 `sandbox = false` to remove its sandbox rule. `[jobs] sandbox = "always"`, an origin request or a peer's
