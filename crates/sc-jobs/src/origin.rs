@@ -1092,17 +1092,15 @@ impl Origin {
 				JobMsg::Rejected { never, .. } => !never && e.moved.is_some(),
 				_ => false,
 			} {
-			// What answers each `Resume` of it is no answer to the question: that one does not change with time.
-			if e.doubt.is_some() && matches!(frame.msg, JobMsg::Rejected { later: Some(true), .. }) {
-				return true;
-			}
+			// What answers each `Resume` of it is no answer to the question, which may be lost: it goes again.
+			let other = matches!(frame.msg, JobMsg::Rejected { later: Some(true), .. });
 			// The answer to an older question may come first, and it is an `Error` too. An older node says nothing else, and
 			// is asked again now and then.
 			let late = |t: &Instant| matches!(frame.msg, JobMsg::Error { .. }) && t.elapsed() < DOUBT;
 			if e.doubt.as_ref().is_some_and(|(_, t)| late(t)) {
 				return true;
 			}
-			if let Some((first, _)) = e.doubt.take() {
+			if !other && let Some((first, _)) = e.doubt.take() {
 				frame.msg = first;
 			} else {
 				let msg = JobMsg::Window { taken: 0, sent: e.sent };
@@ -1112,7 +1110,7 @@ impl Origin {
 					msg,
 				};
 				if self.s.tx.try_send((executor.into(), ask)).is_ok() {
-					e.doubt = Some((frame.msg, Instant::now()));
+					e.doubt.get_or_insert((frame.msg, Instant::now()));
 					return true;
 				}
 			}

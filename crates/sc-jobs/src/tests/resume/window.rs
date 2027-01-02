@@ -703,7 +703,7 @@ async fn a_late_error_does_not_answer_for_the_submit() {
 		assert!(!run.is_finished());
 		let msg = JobMsg::Rejected {
 			reason: "x".into(),
-			later: Some(true),
+			later: Some(never),
 			never,
 		};
 		say(0, msg);

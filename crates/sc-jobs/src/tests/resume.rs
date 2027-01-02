@@ -1952,7 +1952,7 @@ async fn a_job_that_began_is_lost_though_its_origin_heard_nothing() {
 async fn only_the_final_answer_says_whether_a_run_is_lost() {
 	for never in [true, false] {
 		let home = tempfile::tempdir().unwrap();
-		let (o, paths, _out, req) = lone_origin(home.path());
+		let (o, paths, mut out, req) = lone_origin(home.path());
 		let job = JobId::random();
 		let rec = crate::resume::Record {
 			executor: "beta".into(),
@@ -1972,7 +1972,13 @@ async fn only_the_final_answer_says_whether_a_run_is_lost() {
 			let msg = JobMsg::Rejected { reason, later, never };
 			o.deliver("beta", JobFrame { job, seq: 0, msg });
 		};
+		// A question may be lost, so each such answer brings it again: one for the new daemon, and three.
 		(0..3).for_each(|_| says(true, false));
+		let mut asked = 0;
+		while let Ok((_, f)) = out.try_recv() {
+			asked += u32::from(matches!(f.msg, JobMsg::Window { sent: Some(_), .. }));
+		}
+		assert_eq!(asked, 4);
 		says(never, never);
 		let e = run.await.unwrap_err();
 		assert_eq!(e.is::<crate::NotNow>() || e.is::<crate::Unstarted>(), never, "{e:#}");
