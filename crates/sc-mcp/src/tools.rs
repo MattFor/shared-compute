@@ -199,7 +199,7 @@ pub(crate) fn list() -> Value {
 		tool("list_jobs", "List jobs", read, false, "Recent and running jobs this node asked for or runs.", json!({}), &[]),
 		tool("usage", "Who used how much", read, false,
 			"What jobs used: for each machine, `ran` is what it ran, by who asked, and `asked` what its sessions asked \
-			for, by who ran it. Times are in ms; a missing number is not known, and `unmeasured` jobs are not in cpu_ms.",
+			for, by who ran it. Times are in ms; null is not known, and `unmeasured` jobs are not in cpu_ms.",
 			json!({
 				"by": {"type": "string", "enum": ["session", "node", "group", "command", "day"],
 					"description": "One row for each (default node; group: empty for own machines)."},

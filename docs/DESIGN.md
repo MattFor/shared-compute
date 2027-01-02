@@ -1074,7 +1074,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   jobs whose command began count. A cancelled job counts, but not as failed. A run that was lost and goes again counts
   where it ran, and not as asked for.
 - **Numbers.** Run time is the command's own. GPU time is run time times the GPUs the job held: those it asked for, else
-  one when a need names `gpu`. CPU time and peak memory are the executor's (Linux only); what nobody measured is absent
+  one when a need names `gpu`. CPU time and peak memory are the executor's (Linux only); what nobody measured is `null`
   in JSON and `-` in the table, never 0. `unmeasured` counts the jobs that `cpu_ms` lacks (`+` in the table).
 - **Ledger.** `<state>/usage/YYYY-MM.jsonl` (UTC) has one line for each job that ended, at the daemon's own thread. The
   jobs of an array that end within a minute or so are added up in one line for each node. A job never waits for the ledger:
