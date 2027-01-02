@@ -839,6 +839,9 @@ pub struct GroupConfig {
 	/// CPUs for each of its jobs; 0: `jobs.cpus_per_job`. It only ever lowers that.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub cpus_per_job: u32,
+	/// GPUs all its jobs here may hold at once; 0: no limit but the GPUs here.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub max_gpus: u32,
 	/// Longest run of one of its jobs, in seconds; 0: `jobs.max_runtime_s`. It only ever lowers that.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub max_runtime_s: u64,
@@ -887,6 +890,7 @@ impl Default for GroupConfig {
 			introduced_send: None,
 			max_jobs: 0,
 			cpus_per_job: 0,
+			max_gpus: 0,
 			max_runtime_s: 0,
 			files_max_mb: 0,
 			stash_max_gb: 0,
@@ -928,6 +932,8 @@ pub struct GroupEdit {
 	pub max_jobs: Option<u32>,
 	/// New `cpus_per_job` (0: unset).
 	pub cpus_per_job: Option<u32>,
+	/// New `max_gpus` (0: unset).
+	pub max_gpus: Option<u32>,
 	/// New `max_runtime_s` (0: unset).
 	pub max_runtime_s: Option<u64>,
 	/// New `files_max_mb` (0: unset).
@@ -960,6 +966,7 @@ impl GroupEdit {
 		set(&mut g.introduced_send, &self.introduced_send);
 		set(&mut g.max_jobs, &self.max_jobs);
 		set(&mut g.cpus_per_job, &self.cpus_per_job);
+		set(&mut g.max_gpus, &self.max_gpus);
 		set(&mut g.max_runtime_s, &self.max_runtime_s);
 		set(&mut g.files_max_mb, &self.files_max_mb);
 		set(&mut g.stash_max_gb, &self.stash_max_gb);

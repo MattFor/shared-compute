@@ -329,7 +329,7 @@ impl LocalLocks {
 	/// What a job with `needs` that asks for `gpus` takes here, from the same table as a job from another node.
 	pub(crate) fn want(&self, needs: &[Requirement], gpus: Option<u32>) -> Result<Want, Refusal> {
 		let caps = lock(&self.0.caps).clone();
-		self.0.want(caps.as_deref(), needs, gpus, self.0.load())
+		self.0.want(caps.as_deref(), needs, gpus, None, self.0.load())
 	}
 
 	/// Take `want` at once, or say what is busy.
@@ -896,7 +896,7 @@ impl Shared {
 		if let Some(n) = spec.cpus.filter(|n| *n > most) {
 			return Err(format!("asks {n} CPUs, one job gets at most {most} here").into());
 		}
-		let want = self.want(caps, &needs, spec.gpus, load)?;
+		let want = self.want(caps, &needs, spec.gpus, group, load)?;
 		let need_mem = if own {
 			spec.mem_mb.unwrap_or(0)
 		} else {
@@ -937,8 +937,8 @@ impl Shared {
 					.map_err(Refusal::later)?;
 			} else if self.slots.available_permits() == 0 {
 				return Err(Refusal::later("no free slot"));
-			} else if let Some(g) = want.gpus.filter(|g| !self.gpus.fits(g)) {
-				return Err(Refusal::later(g.busy()));
+			} else if let Some(busy) = want.gpus.and_then(|g| self.gpus.busy(&g)) {
+				return Err(Refusal::later(busy));
 			}
 		}
 		Ok(())
@@ -995,12 +995,13 @@ impl Shared {
 	/// What a job with `needs` that asks for `gpus` takes for itself, sandboxed or not: every declared
 	/// `exclusive = true` capability it matches, in load mode (`load`) also the runner it runs through, and its GPUs.
 	/// Without a count, a GPU is the job's own in load mode; slots mode runs GPU and runner jobs side by side. Refuses
-	/// more GPUs than one model has here.
+	/// more GPUs than one model has here, or than its `group` may hold.
 	fn want(
 		&self,
 		caps: Option<&[Capability]>,
 		needs: &[Requirement],
 		gpus: Option<u32>,
+		group: Option<&GroupConfig>,
 		load: bool,
 	) -> Result<Want, Refusal> {
 		let cfg = self.cfg();
@@ -1025,10 +1026,17 @@ impl Shared {
 				if n > most {
 					return Err(format!("asks {n} GPUs of one model, there are {most} here").into());
 				}
+				let group = group
+					.filter(|g| g.max_gpus > 0)
+					.map(|g| (g.name.clone(), g.max_gpus as usize));
+				if let Some((g, max)) = group.as_ref().filter(|(_, max)| n > *max) {
+					return Err(format!("asks {n} GPUs, group {g} gets at most {max} here (its max_gpus)").into());
+				}
 				ask = Some(gpu::Ask {
 					models: devices.iter().map(|(c, _)| c.id.clone()).collect(),
 					n,
 					alone: load || gpus.is_some(),
+					group,
 				});
 			} else if gpus.is_some() && models.is_empty() {
 				return Err(format!("asks {n} GPUs, there is none here").into());
@@ -1052,7 +1060,7 @@ impl Shared {
 		if let Some(id) = want.ids.iter().find(held) {
 			return Some(format!("{id} is busy"));
 		}
-		want.gpus.as_ref().filter(|g| !self.gpus.fits(g)).map(gpu::Ask::busy)
+		want.gpus.as_ref().and_then(|g| self.gpus.busy(g))
 	}
 
 	/// `jobs.min_mem_mb` and `jobs.max_load` against this machine: in load mode its newest reading, while fresh.
@@ -1945,7 +1953,11 @@ fn try_exclusive(s: &Shared, want: &Want) -> Result<Guards, String> {
 		}
 	}
 	let gpus = match &want.gpus {
-		Some(g) => Some(s.gpus.take(g).ok_or_else(|| g.busy())?),
+		Some(g) => Some(
+			s.gpus
+				.take(g)
+				.ok_or_else(|| s.gpus.busy(g).unwrap_or_else(|| g.busy()))?,
+		),
 		None => None,
 	};
 	Ok(Guards { _ids: held, gpus })
@@ -2102,7 +2114,7 @@ async fn run_job<'a>(
 	let load = s.load();
 	let sandboxed = !matches!(mode, Mode::Plain);
 	let own = load && !sandboxed && s.own(caps.as_deref(), &needs, &spec);
-	let locks = s.want(caps.as_deref(), &needs, spec.gpus, load)?;
+	let locks = s.want(caps.as_deref(), &needs, spec.gpus, group, load)?;
 	let nothing = Want::default();
 	let (group_slot, mut exclusive_guards, node_slot) = acquire_slot(
 		s,

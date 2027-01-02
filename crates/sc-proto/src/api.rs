@@ -834,6 +834,9 @@ pub struct GroupStatus {
 	pub max_jobs: u32,
 	/// `[[group]] cpus_per_job` (0: the node's).
 	pub cpus_per_job: u32,
+	/// `[[group]] max_gpus` (0: no group limit).
+	#[serde(default)]
+	pub max_gpus: u32,
 	/// `[[group]] max_runtime_s` (0: the node's).
 	pub max_runtime_s: u64,
 	/// `[[group]] files_max_mb` (0: the node's).

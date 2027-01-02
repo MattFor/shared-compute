@@ -1603,6 +1603,7 @@ introduced_allow = ["message"]     # default: unset, `policy.introduced_allow`; 
 introduced_send = []               # default: unset, `policy.introduced_send`; always narrowed to `send`
 max_jobs = 1                       # default 0: only `jobs.max_jobs` limits the group's jobs here
 cpus_per_job = 4                   # default 0: `jobs.cpus_per_job`; only ever lowers it
+max_gpus = 1                       # default 0: no limit; GPUs all the group's jobs here hold at once
 max_runtime_s = 3600               # default 0: `jobs.max_runtime_s`; only ever lowers it
 files_max_mb = 64                  # default 0: `files.max_mb`; only ever lowers it
 stash_max_gb = 10                  # default 0: only `stash.max_gb` limits what the group stashes here
@@ -1670,7 +1671,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
 - **Limits**, checked by the executing or holding node against the origin's group as it sees it
   (`Delivery.group`: the peer entry's group, or the introducer's), whatever the origin sent: `max_jobs` jobs of the
   group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
-  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
+  `max_gpus` GPUs held by all of them together (a job that asks for more than that is `Rejected` for good, one over
+  it now as with `max_jobs`; a GPU without a UUID is one lock and not counted), `cpus_per_job` and `max_runtime_s` for
+  each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
   from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group

@@ -968,6 +968,7 @@ fn group_summary(g: &GroupStatus) -> Value {
 	let limits: serde_json::Map<String, Value> = [
 		("max_jobs", u64::from(g.max_jobs)),
 		("cpus_per_job", u64::from(g.cpus_per_job)),
+		("max_gpus", u64::from(g.max_gpus)),
 		("max_runtime_s", g.max_runtime_s),
 		("files_max_mb", g.files_max_mb),
 		("stash_max_gb", g.stash_max_gb),
