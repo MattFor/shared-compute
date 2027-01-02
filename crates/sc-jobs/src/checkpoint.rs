@@ -1037,6 +1037,7 @@ async fn send(
 	}
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 #[path = "tests/checkpoint.rs"]
 mod tests;
