@@ -957,11 +957,10 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	} else {
 		String::new()
 	};
-	Moved {
-		target,
-		opened: opened.unwrap_or_default(),
-		note,
-	}
+	let mut opened = opened.unwrap_or_default();
+	// This node's to say, not the target's.
+	opened.iter_mut().for_each(|o| o.old.clear());
+	Moved { target, opened, note }
 }
 
 /// Whether the machine is going down, for a stop signal: runit's stop file is executable, or systemd says it is
@@ -1785,7 +1784,8 @@ mod sense {
 			tokio::time::sleep(BATTERY_EVERY).await;
 			let cfg = node.cfg().handoff.clone();
 			if cfg.enabled && battery_fires(discharging(supply), cfg.battery_percent, &mut armed) {
-				move_all(&node, "battery").await;
+				info!("moving sessions (battery)");
+				move_now(&node, false).await;
 			}
 		}
 	}

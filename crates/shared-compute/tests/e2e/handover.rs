@@ -954,6 +954,83 @@ fn the_old_session_ends_when_its_successor_answered_without_a_tool() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn after_a_boot_nothing_is_said_of_a_session_that_is_gone() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = old.hand_over(&[]);
+	old.works(&id, &pane);
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	// The same number, and another start: another process got it.
+	let f = p.a.path("state/handoff/follow.json");
+	let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+	for x in v.as_object_mut().unwrap().values_mut() {
+		x["stop"]["started_ms"] = json!(x["stop"]["started_ms"].as_u64().unwrap() - 60_000);
+	}
+	std::fs::write(&f, v.to_string()).unwrap();
+	p.start();
+	until("the list to be written anew", || {
+		!std::fs::read_to_string(&f).unwrap().contains("\"stop\"")
+	});
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs());
+	assert!(holds(&p.a, OLD, "stays open").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn end_old_off_keeps_every_old_session() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	old.hand_over(&[]);
+	// Also one that was to end.
+	p.a.ok(&["config", "set", "handoff.end_old", "false"]);
+	old.stays("end_old was switched off");
+	let o = p.a.ok(&["handoff", "to", "a", "--session", OLD, "--brief", "Go on."]);
+	assert!(
+		o.stdout.ends_with(" stays open: [handoff] end_old is off here\n"),
+		"{}",
+		all(&o)
+	);
+}
+
+/// `handoff now` takes the rules of `handoff to`, as a low battery does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_that_moved_by_handoff_now_ends_too() {
+	for keep in [true, false] {
+		let Some(p) = Pair::new() else { return };
+		p.prompt();
+		let pane = p.pane.clone();
+		let old = Old::start(&p.a, &p.ta, &pane, &p.transcript);
+		let o = p.a.ok(&["handoff", "now", "--keep"][..if keep { 3 } else { 2 }]);
+		let says = if keep {
+			"stays open: --keep\n"
+		} else {
+			"ends when its turn ends; "
+		};
+		assert!(
+			o.stdout
+				.contains(&format!("\nthe session here (claude:0e3f4c2a@a) {says}")),
+			"{}",
+			all(&o)
+		);
+		let there = p.tb.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+		let tool = json!({"tool_name": "Read"});
+		event(&p.b, &p.tb, there.lines().next().unwrap(), ID, "PostToolUse", tool);
+		old.stop(json!([]));
+		if keep {
+			std::thread::sleep(Duration::from_secs(4));
+			assert!(old.runs());
+		} else {
+			until("it to end", || !old.runs());
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_session_in_no_tmux_pane_stays_open() {
 	let Some(p) = Alone::new() else { return };
 	let _old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));

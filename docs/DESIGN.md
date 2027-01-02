@@ -2753,9 +2753,10 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
   `Load.on_battery`.
 - `shared-compute handoff now`: the person asks.
 
-After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run, or for a prompt that a
-person types in it. One move runs at a
+A low battery and `handoff now` move each session as a planned handover (below), where the target knows that, so the old
+Claude Code session then ends by itself. The short way (`State`, `Go`) is for a shutdown and for an older target, and it
+stops nothing on the source: after it, the original session runs on. A second move of the same session waits for the
+source's next daemon run, or for a prompt that a person types in it. One move runs at a
 time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
@@ -2924,7 +2925,7 @@ shutdown does not leave. Everything above holds except what follows.
   which step it stopped and why. It can be run again at once. Two cases are open, and the command then says to look
   there first: a target that took the `Plan` and did not say what became of it, and one whose daemon stopped while it
   opened the session. The second has the folder but no `opened.json`: its `Done` has an empty `at` and `unsure`.
-- **Another move at the same time.** A move by battery, or the short way of `handoff now`, leaves out a session whose
+- **Another move at the same time.** The short way leaves out a session whose
   handover runs, and a handover waits for such a move to end. A shutdown stops a handover that did not ask its target
   yet, and moves the session the short way. Where the target was asked and did not answer, a `Go` could open the
   session twice. So the source sends the same `Plan` once more and waits up to 3 s for the answer. Its identity makes it
@@ -2951,9 +2952,16 @@ shutdown does not leave. Everything above holds except what follows.
   CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
   for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
   could bring the source's. That must be ruled out first.
-- **The old session ends by itself**, so that one piece of work has one session. `--keep` leaves it open, and so does
-  `shared-compute handoff keep [--session AGENT:ID]` later. Only `handoff to` does this; `handoff now`, a shutdown and a
-  low battery leave it running. It ends only when all of this holds:
+- **The old session ends by itself**, so that one piece of work has one session: after `handoff to`, `handoff now` and a
+  move at a low battery. `--keep` leaves it open, and so does
+  `shared-compute handoff keep [--session AGENT:ID]` later. `[handoff] end_old = false` leaves every one open; switched
+  off while an end waits, it stops that end too. Only a plan of this node ends a session of this node: a
+  member of a group gets no handover and sends none, and the word that a successor works counts only from the node that
+  the plan went to.
+- **A shutdown ends nothing.** It goes the short way, and the machine is gone before the successor worked. A shutdown in
+  the middle of a planned handover is the same: an end that still waits is dropped when the daemon starts after the boot,
+  and nothing is stopped then. A session that somebody resumes here after the boot is a new process, and it stays.
+- **When it ends.** Only when all of this holds:
   - `Done` says that the successor opened (never an `unsure` one), and the successor did something: a tool ran, or a turn
     ended with an answer (`sc_agents::worked`, `Register.worked`). Its first prompt hook shows nothing: it fires before the
     first request to the model, which fails without a right to that model, usage left or network. Claude Code ends a turn
@@ -2974,7 +2982,7 @@ shutdown does not leave. Everything above holds except what follows.
   text still waits in the composer or the pane shows no composer. A message in the old session and a notice (topic
   `session-kept`) then say why, once. The message goes to no successor and wakes nobody. It stays open too when the daemon
   here starts again before the end: no hook could tell of a prompt typed meanwhile. So `follow.json` loses every `stop`
-  at the start, and the message says so.
+  at the start, and the message says so where that process, by pid and start, still runs the session.
 - **`handoff keep` wins** until the signal goes: also while the successor still opens (`Run.keep`), and until the last
   check, which takes the end out of the list as its last step.
 - **How it ends**: the process gets SIGTERM, which Claude Code answers by writing the rest of its transcript and ending
@@ -3015,10 +3023,10 @@ shutdown does not leave. Everything above holds except what follows.
   that sender may not wake a session on the old node. The target uses both only to narrow: a `quiet` message wakes
   nothing, and one with a group only with the target's own `[wake] from_groups`. It takes `passed_on` only from an own
   peer. `inbox --json` shows it.
-- **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
+- **`handoff now` and a low battery** use the same steps for each live session, with a workspace pass where allowed, and try the next
   candidate when one refuses or does not answer. A target that is silent after the `Plan`, or `unsure`, ends it for
-  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
-  battery keep the short way above.
+  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way, as at a
+  shutdown. `handoff now` prints what becomes of each old session.
 - **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
   a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a
   workspace pass, 1.1 to 2.2 s.
@@ -3027,8 +3035,8 @@ shutdown does not leave. Everything above holds except what follows.
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
 path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex sessions
 are not carried (A planned handover, above), so it starts fresh like the others; `agy` takes no first prompt and opens
-with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
-on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
+with none. A node with `auto_place = false` never is a target. After a move the short way, and for an agent other than
+Claude Code, the session on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live
 session counts, headless runs (`claude -p`, an agent job) too, and opens as an interactive session on the target:
 nothing a hook reports tells a plain terminal from a headless run. A session whose hook found no agent process
@@ -3100,7 +3108,8 @@ shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM..
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
-shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
+shared-compute handoff now [--keep]                open every live session here on the best own machine now (Handoff);
+                                                   the ones here then end as with `handoff to`, unless --keep
 shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--model NAME]
                           [--fresh] [--no-sync] [--wait SECS] [--keep]
                                                    hand this session over to NODE, or to a successor here; this

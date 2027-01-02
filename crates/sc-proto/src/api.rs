@@ -344,8 +344,12 @@ pub enum ApiRequest {
 	},
 	/// This node's mirrors; answers `Mirrors`.
 	Mirrors,
-	/// Move this node's live sessions now, as a shutdown would (`handoff now`); answers `Handoff`.
-	Handoff,
+	/// Move this node's live sessions now (`handoff now`); answers `Handoff`.
+	Handoff {
+		/// Leave the old sessions open.
+		#[serde(default)]
+		keep: bool,
+	},
 	/// Hand one session over as planned (`handoff to`); answers `Note`s while it works, then `Handoff`.
 	HandoffTo {
 		/// The target; this node's own name opens the successor here.
@@ -514,7 +518,7 @@ pub enum ApiResponse {
 		opened: Vec<crate::handoff::Opened>,
 		/// Why nothing moved, when nothing did.
 		note: String,
-		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise.
+		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise (`Opened::old`).
 		#[serde(default, skip_serializing_if = "String::is_empty")]
 		old: String,
 	},

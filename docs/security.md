@@ -963,8 +963,9 @@ job from that node, and more:
   of patch each. The source's list of live sessions (`Keep`) removes the rest; at the limit, what its earlier runs
   staged makes room; a staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage
   here, or `[handoff]` is off, what it staged goes within 30 s.
-- **Who changes it.** `[handoff]` is in `config.toml`. Agents may change four of its keys, all sizes and times
-  ([Settings on the go](config.md#settings-on-the-go)), with `config set` or MCP's `settings`. No hook and no MCP tool can
+- **Who changes it.** `[handoff]` is in `config.toml`. Agents may change five of its keys, sizes, times and `end_old`
+  ([Settings on the go](config.md#settings-on-the-go)), with `config set` or MCP's `settings`. MCP can switch `end_old`
+  off, not on. No hook and no MCP tool can
   change who takes part or what runs, or start a move: `handoff now` and `handoff to` are CLI commands, and the MCP file
   tools never reach shared-compute's own folders.
 - **A planned handover.** `handoff to NODE` goes only to a node that passes the same checks, and the target's own files
@@ -973,10 +974,11 @@ job from that node, and more:
   another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
   line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
   record, and a replay gets that answer, or that it may have opened when the daemon stopped in between.
-- **The old session ends.** After `handoff to` this node sends SIGTERM to one process: the Claude Code session that was
-  handed over. It finds it in the agent's own record here, and checks its name, user and start time right before. No
-  other node names a process. The target's word that the successor works is one condition of several, and it ends only
-  a session that somebody here handed over to that target. An agent may hand over any session of its own user here, and
+- **The old session ends.** After a planned handover (`handoff to`, `handoff now`, a low battery) this node sends SIGTERM
+  to one process: the Claude Code session that was handed over. It finds it in the agent's own record here, and checks its
+  name, user and start time right before. No other node names a process. The target's word that the successor works is one
+  condition of several, and it ends only a session that this node itself handed over to that target. A group's member is
+  never a target. `[handoff] end_old = false` ends none. An agent may hand over any session of its own user here, and
   so end it: it could already end that process itself.
 - **Messages that follow.** For `[handoff] follow_days` (7), or until a person types in the old session, its
   messages go to the successor. Another node gets them as messages from the old session's node, within half of that node's `[limits]` there. Each

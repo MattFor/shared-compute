@@ -98,10 +98,14 @@ fn judge(e: &Ending, l: &Look) -> Next {
 	}
 }
 
-/// The process that `ask` may end once the successor works, or why its session stays open. `pane`: it runs in one.
-pub(super) fn may_end(ask: &Ask, successor: &str, pane: bool) -> Result<Owner, String> {
+/// The process that `ask` may end once the successor works, or why its session stays open. `pane`: it runs in one; `on`:
+/// `[handoff] end_old`.
+pub(super) fn may_end(ask: &Ask, successor: &str, pane: bool, on: bool) -> Result<Owner, String> {
 	if ask.keep {
 		return Err("--keep".into());
+	}
+	if !on {
+		return Err("[handoff] end_old is off here".into());
 	}
 	if !sc_config::os::CAN_ASK_TO_END {
 		return Err("this system cannot ask it to end".into());
@@ -191,12 +195,24 @@ pub(crate) async fn end_old(node: Arc<Node>) {
 	if !let_go.is_empty() {
 		keep(&node, "follow", &lock(&node.handoff).plans.follow);
 	}
-	for (f, _) in let_go.iter().filter(|(_, e)| sc_config::os::pid_alive(e.pid)) {
-		stays(
-			&node,
-			f,
-			"the shared-compute daemon here started again, and saw no prompt typed meanwhile",
-		);
+	for (f, e) in let_go {
+		// After a boot its number may be another process's.
+		let (agent, id) = (f.agent.clone(), f.id.clone());
+		let lives = move || {
+			Some(
+				sc_agents::owner(&agent, &id, &sc_config::home_dir().ok()?)
+					.ok()?
+					.by
+					.is(&e.by()),
+			)
+		};
+		if tokio::task::spawn_blocking(lives).await.ok().flatten() == Some(true) {
+			stays(
+				&node,
+				&f,
+				"the shared-compute daemon here started again, and saw no prompt typed meanwhile",
+			);
+		}
 	}
 	let mut changed = node.inbox_seq.subscribe();
 	loop {
@@ -221,6 +237,12 @@ async fn look_at(node: &Arc<Node>, key: &str, f: &Follow, e: &Ending) {
 	if !sc_config::os::pid_alive(e.pid) {
 		// It ended without us.
 		disarm(node, key, f.at_ms);
+		return;
+	}
+	if !node.cfg().handoff.end_old {
+		if disarm(node, key, f.at_ms) {
+			stays(node, f, "[handoff] end_old was switched off here");
+		}
 		return;
 	}
 	let Ok(home) = sc_config::home_dir() else { return };

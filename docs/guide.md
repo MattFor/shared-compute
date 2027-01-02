@@ -620,7 +620,10 @@ the record names.
   runs on.
 - When the other machine stays silent for 15 s, the handover stops and says so: nothing here changed. `--wait SECS` (5 to
   55) sets another time for one call, and `shared-compute config set handoff.wait_s SECS` for all.
-- `shared-compute handoff now` moves every live session to the best own machine the same way.
+- `shared-compute handoff now` moves every live session to the best own machine the same way, and so does a low battery
+  with `[handoff] battery_percent`. The old sessions then end too; `handoff now --keep` leaves them open.
+- `shared-compute config set handoff.end_old false` leaves the old session open after every move. After a shutdown
+  nothing is ended: a session resumed here after the boot stays.
 
 The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the
 successor names it.

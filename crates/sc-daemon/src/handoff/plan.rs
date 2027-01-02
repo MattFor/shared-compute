@@ -486,7 +486,7 @@ pub(crate) async fn hand_over(
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
-	let ends = ending::may_end(ask, &agent, pane.is_some());
+	let ends = ending::may_end(ask, &agent, pane.is_some(), node.cfg().handoff.end_old);
 	let mut plan = Planned {
 		key: key.clone(),
 		boot_ms,
@@ -835,8 +835,9 @@ async fn open_here(node: &Arc<Node>, st: &Staged, plan: &Planned, pane: Option<&
 	Ok(open(node, &node.me, st, &dir, Some((plan, pane))).await)
 }
 
-/// The sessions here that did not move yet, each to the best own node that takes it (`handoff now`).
-pub(crate) async fn move_now(node: &Arc<Node>) -> Moved {
+/// The sessions here that did not move yet, each to the best own node that takes it (`handoff now`, a low battery);
+/// `keep`: the old ones stay open.
+pub(crate) async fn move_now(node: &Arc<Node>, keep: bool) -> Moved {
 	let plans = |to: &String| {
 		let nodes = node.nodes();
 		nodes
@@ -871,12 +872,21 @@ pub(crate) async fn move_now(node: &Arc<Node>) -> Moved {
 				sync: true,
 				model: None,
 				wait_s: None,
-				keep: true,
+				keep,
 			};
 			// Nobody reads the steps.
 			let (say, _) = mpsc::channel(1);
 			let (o, stop) = match hand_over(node, &ask, say).await {
-				Ok((o, _)) => (o.clone(), !o.at.is_empty()),
+				Ok((o, old)) => {
+					let opened = !o.at.is_empty();
+					let addr = SessionAddr {
+						node: node.me.clone(),
+						agent: session.agent.clone(),
+						id: session.id.clone(),
+					};
+					let old = if opened { format!("({addr}) {old}") } else { old };
+					(Opened { old, ..o }, opened)
+				}
 				Err(e) => {
 					info!(to = %to, "a session did not move: {}", e.why);
 					let o = Opened {

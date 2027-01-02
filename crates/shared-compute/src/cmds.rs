@@ -595,10 +595,10 @@ pub async fn traffic(paths: &Paths, since: Option<u64>, json: bool) -> Result<()
 }
 
 /// `handoff now`: one line per moved session; exit 1 when none opened.
-pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
+pub async fn handoff(paths: &Paths, keep: bool, json: bool) -> Result<i32> {
 	let ApiResponse::Handoff {
 		target, opened, note, ..
-	} = ask(paths, ApiRequest::Handoff).await?
+	} = ask(paths, ApiRequest::Handoff { keep }).await?
 	else {
 		return Err(anyhow!("unexpected answer to handoff"));
 	};
@@ -645,6 +645,9 @@ fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], n
 			let at = if o.at.is_empty() { "not opened" } else { &o.at };
 			let node = if o.node.is_empty() { target } else { &o.node };
 			println!("{node}: {at} ({})", o.note);
+			if !o.old.is_empty() {
+				println!("the session here {}", o.old);
+			}
 		}
 		if !note.is_empty() {
 			println!("{note}");
