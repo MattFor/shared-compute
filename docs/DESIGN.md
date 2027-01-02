@@ -1940,9 +1940,9 @@ runs under proot, where the daemon must be its own proot session started from ou
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. One daemon per identity key too:
 `identity.lock` beside it, which holds the state folder of the daemon that has it. Two daemons with one key and
 different state folders would take each other's links down, so the second one ends with an error that names the
-first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). If
-`daemon.lock` is held but its
-socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
+first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). Only a lock
+that is held stops a start: where none can be taken (a read-only folder, a file system without locks), the daemon logs
+a warning and runs without it. If `daemon.lock` is held but its socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
 clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
