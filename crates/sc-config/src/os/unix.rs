@@ -212,6 +212,13 @@ pub fn group_is_foreign(pid: u32) -> Option<bool> {
 	}
 }
 
+/// Ask process `pid` to end (SIGTERM).
+pub fn ask_to_end(pid: u32) {
+	if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+		let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+	}
+}
+
 /// Whether a process with this id exists.
 pub fn pid_alive(pid: u32) -> bool {
 	if cfg!(target_os = "linux") {

@@ -84,13 +84,20 @@ pub(crate) async fn serve(node: Arc<Node>, stream: ServerStream) {
 			}
 			return;
 		}
-		if handle(&node, req, &mut r, &mut w).await.is_err() {
-			return;
+		match sc_config::fault::caught(handle(&node, req, &mut r, &mut w)).await {
+			Ok(Ok(())) => {}
+			Ok(Err(_)) => return,
+			Err(why) => {
+				// The answer may be half written: after this line, the connection ends.
+				let _ = send(&mut w, &error(why)).await;
+				return;
+			}
 		}
 	}
 }
 
 async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
+	sc_config::fault::inject("api");
 	let answer = match req {
 		ApiRequest::Status => ApiResponse::Status(node.status()),
 		ApiRequest::Nodes => ApiResponse::Nodes { nodes: node.nodes() },
@@ -1001,6 +1008,8 @@ async fn follow(
 		started,
 	} = seen;
 	let (mut code, mut used, mut gone) = (None, (None, None), false);
+	// A panic below leaves nobody to follow the job: it is cancelled.
+	let _panics = Followed(node, id);
 	loop {
 		tokio::select! {
 			ev = rx.recv() => {
@@ -1087,6 +1096,17 @@ async fn follow(
 	// The client has the end (or is gone) and the kept results are recorded: the executor may let the job go.
 	node.origin.ended(job, sent.is_ok()).await;
 	sent
+}
+
+/// Cancels its job when a panic ends the task of its client.
+struct Followed<'a>(&'a Node, JobId);
+
+impl Drop for Followed<'_> {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			self.0.origin.cancel(self.1);
+		}
+	}
 }
 
 /// Put what the executor of `job` kept for it into this node's stash records.

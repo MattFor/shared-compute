@@ -15,8 +15,9 @@ async fn ask(paths: &Paths, req: ApiRequest) -> Result<ApiResponse> {
 }
 
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
-	let ApiResponse::Status(s) = ask(paths, ApiRequest::Status).await? else {
-		return Err(anyhow!("unexpected answer to status"));
+	let s = match ask(paths, ApiRequest::Status).await? {
+		ApiResponse::Status(s) => s,
+		other => return Err(unexpected(other)),
 	};
 	if json {
 		return out::json(&s);
@@ -116,6 +117,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	}
 	if let Some(line) = restart_line(&s) {
 		rows.push(row(["config", &line]));
+	}
+	for (what, text) in failures(&s) {
+		rows.push(row([what, &text]));
 	}
 	out::table(&rows);
 	if let Some(h) = &s.hint {
@@ -382,6 +386,54 @@ async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
 			reason: None,
 		})
 		.await;
+}
+
+/// The files that `scripts/install --autostart` copies and that changed since they first shipped: what, where, the
+/// line that only the newest has, and how to bring it up to date.
+fn old_units() -> Vec<String> {
+	let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+	let Some(config) = config.or_else(|| Some(sc_config::home_dir().ok()?.join(".config"))) else {
+		return Vec::new();
+	};
+	let unit = config.join("systemd/user/shared-compute.service");
+	let all = [(unit, UNIT, "scripts/install --autostart systemd")];
+	let old = all.into_iter().filter_map(|(p, mark, how)| {
+		let text = std::fs::read_to_string(&p).ok()?;
+		let old = !text.lines().any(|l| l == mark);
+		old.then(|| format!("{} is older than this version ships: run `{how}`", p.display()))
+	});
+	old.collect()
+}
+
+/// In packaging/systemd/shared-compute.service: count it up with each change that an installed unit needs.
+const UNIT: &str = "# shared-compute unit 2";
+
+/// Unclean ends, caught panics and damaged files, as `status` and `doctor` show them: what, and in words.
+fn failures(s: &sc_proto::api::StatusInfo) -> Vec<(&'static str, String)> {
+	let mut out = Vec::new();
+	let Some(f) = &s.failures else {
+		return out;
+	};
+	if let Some(c) = &f.crash {
+		let when = ago(c.ended_ms);
+		out.push((
+			"crash",
+			format!("the last daemon ended uncleanly {when} ago: {}", c.text()),
+		));
+	}
+	if !f.faults.is_empty() {
+		let text = format!("a part of this daemon failed and it went on: {}", f.faults.join("; "));
+		out.push(("faults", text));
+	}
+	if !f.damaged.is_empty() {
+		let state = s.paths.get("state").map_or("", String::as_str);
+		let text = format!(
+			"{} did not read (kept in {state}, files in damaged/; delete them when nothing in them is needed)",
+			f.damaged.join(", ")
+		);
+		out.push(("damaged", text));
+	}
+	out
 }
 
 /// What to do when the daemon read settings that it applies only at its start.
@@ -686,8 +738,16 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "identity", format!("{}: {e}", idf.display())),
 	}
 	match connect(paths, false).await {
-		Err(e) => line(false, "daemon", format!("{e:#}")),
+		Err(e) => {
+			line(false, "daemon", format!("{e:#}"));
+			if let Some(c) = sc_daemon::last_crash(paths) {
+				println!("WARN  {:<10} {} ago: {}", "crash", ago(c.ended_ms), c.text());
+			}
+		}
 		Ok(mut c) => daemon_checks(&mut c, &mut line).await,
+	}
+	for l in old_units() {
+		println!("WARN  {:<10} {l}", "autostart");
 	}
 	for (label, state) in crate::agents::hook_report() {
 		println!("{:<5} {label:<17} {state}", "-");
@@ -707,6 +767,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 	}
 	if let Some(l) = restart_line(&st) {
 		println!("WARN  config: {l}");
+	}
+	for (what, text) in failures(&st) {
+		println!("WARN  {what:<10} {text}");
 	}
 	if let Some(reason) = &st.last_handoff_refusal {
 		println!("WARN  handoff {reason}");

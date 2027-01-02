@@ -449,7 +449,8 @@ impl Origin {
 		extra: Extra<'_>,
 	) -> Result<()> {
 		self.begin(job, &req);
-		let r = self.s.run(job, &req, nodes, &events, extra).await;
+		let run = sc_config::fault::caught(self.s.run(job, &req, nodes, &events, extra)).await;
+		let r = run.unwrap_or_else(|why| Err(anyhow!(why)));
 		self.s.finish(job, r, &events).await
 	}
 
@@ -594,10 +595,10 @@ impl Shared {
 		let flow = self.flow(job)?;
 		let mut sink = Sink::paced(self.tx.clone(), &rec.executor, job, flow, None);
 		let acks = Acks::new(&self.paths, job, acked, shown, true);
-		let r = match self
-			.converse(&ctx, &rec.executor, &rec.spec(), frx, &mut sink, Some(acks))
-			.await
-		{
+		let spec = rec.spec();
+		let all = self.converse(&ctx, &rec.executor, &spec, frx, &mut sink, Some(acks));
+		let all = sc_config::fault::caught(all).await;
+		let r = match all.unwrap_or_else(|why| Err(anyhow!(why))) {
 			Ok(Outcome::Done) => Ok(()),
 			Ok(Outcome::Rejected(r)) => Err(NotNow {
 				why: format!("{}: {}", rec.executor, r.why),

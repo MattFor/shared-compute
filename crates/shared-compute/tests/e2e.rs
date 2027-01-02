@@ -69,6 +69,7 @@ impl Node {
 		c.env("PATH", std::env::var_os("PATH").unwrap_or_default())
 			.env("HOME", &self.home)
 			.env("SHARED_COMPUTE_HOME", &self.home)
+			.env("SHARED_COMPUTE_FAULTS", self.home.join("faults"))
 			.env("GIT_CEILING_DIRECTORIES", self.home.parent().unwrap())
 			.current_dir(&self.home)
 			.stdin(Stdio::piped())
@@ -3912,7 +3913,7 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 	b.start_with_bus();
 	a.start();
 	until("a to see b online", || a.online().iter().any(|n| n == "b"));
-	// The daemon itself, not a link process that carries b's home too.
+	// The daemon and its parent, not a link process that carries b's home too.
 	let daemons = || {
 		procs(&b.home)
 			.into_iter()
@@ -3920,7 +3921,7 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 			.collect::<Vec<_>>()
 	};
 	let old = daemons();
-	assert_eq!(old.len(), 1, "{old:?}");
+	assert_eq!(old.len(), 2, "{old:?}");
 	let cmd = format!(
 		"SHARED_COMPUTE_HOME={} {} daemon --restart",
 		q(&b.home.display().to_string()),
@@ -3929,7 +3930,7 @@ fn a_job_that_restarts_its_own_daemon_leaves_a_new_one_running() {
 	let out = a.sc(&["run", "--on", "b", "--no-inputs", "--no-return", "--", &cmd]);
 	until("a new daemon on b", || {
 		let now = daemons();
-		now.len() == 1 && now != old
+		now.len() == 2 && now.iter().all(|p| !old.contains(p))
 	});
 	assert!(out.code.is_some(), "{}\n{}", out.stdout, out.stderr);
 }
@@ -4183,6 +4184,10 @@ fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
 #[cfg(unix)]
 #[path = "e2e/settings.rs"]
 mod settings;
+
+#[cfg(unix)]
+#[path = "e2e/failure.rs"]
+mod failure;
 
 #[cfg(unix)]
 #[path = "e2e/handoff.rs"]

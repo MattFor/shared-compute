@@ -33,7 +33,8 @@ pub(crate) async fn deliver(node: &Node, from: &str, body: &[u8], sandbox: bool)
 /// Serve queued frames until the node is gone.
 pub(crate) fn worker(ws: Arc<Workspaces>, mut rx: mpsc::Receiver<Queued>) {
 	while let Some((from, f, may, cfg)) = rx.blocking_recv() {
-		ws.deliver(&cfg, &from, f, may);
+		// One bad frame ends itself, not the worker.
+		let _ = sc_config::fault::caught_in(|| ws.deliver(&cfg, &from, f, may));
 	}
 }
 

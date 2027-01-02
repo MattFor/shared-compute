@@ -414,6 +414,7 @@ impl Node {
 			mem_unenforced: self.executor.mem_unenforced(),
 			draining: self.executor.slots().draining,
 			restart_for: self.waits_for_restart(),
+			failures: crate::crash::failures(&self.paths, self.detached.unread()),
 		}
 	}
 
@@ -1320,7 +1321,8 @@ pub(crate) fn stash_worker(
 	inbox_seq: Arc<watch::Sender<u64>>,
 ) {
 	while let Some((from, f, group)) = rx.blocking_recv() {
-		stash.deliver_group(&from, f, group.as_ref());
+		// One bad frame ends itself, not the worker.
+		let _ = sc_config::fault::caught_in(|| stash.deliver_group(&from, f, group.as_ref()));
 		if !stash.take_arrived().is_empty() {
 			inbox_seq.send_modify(|n| *n += 1);
 		}

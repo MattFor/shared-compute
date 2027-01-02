@@ -33,6 +33,12 @@ then `shared-compute init`. To start the daemon at login, macOS uses the launchd
 [register-task.ps1](../packaging/windows/register-task.ps1) registers (also in the release archive). Without autostart
 the CLI starts the daemon the first time it is needed.
 
+A daemon that fails starts again by itself, whatever started it. `shared-compute status` and `doctor` then say for a
+week when it ended, why, and which jobs were lost. They also name state files that did not read: those are kept in
+`damaged/` in the state folder. After 6 failures in a row, each within a minute of its start, the daemon stays down;
+`doctor` and `daemon.log` say why. After an update of shared-compute, `doctor` warns when the installed systemd unit is
+older than the shipped one: `scripts/install PATH --autostart systemd` replaces it.
+
 ## Joining machines
 
 `shared-compute init` (or `shared-compute join-line` later) prints a machine's name and key. On each machine, list

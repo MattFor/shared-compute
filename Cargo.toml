@@ -110,7 +110,6 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
 
 # Every envelope is signed and verified: at "s" ML-DSA-87 signs in 6 ms, at 3 in 2.5 ms.
 [profile.release.package.ml-dsa]

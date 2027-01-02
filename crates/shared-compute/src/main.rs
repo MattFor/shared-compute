@@ -974,7 +974,17 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
-		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
+		Cmd::Daemon { detach: true, .. } => sc_daemon::run(paths, true).await?,
+		// Nobody else starts this one again after a crash.
+		Cmd::Daemon {
+			foreground, detached, ..
+		} if detached || !foreground => {
+			return sc_daemon::supervise(&paths).await;
+		}
+		Cmd::Daemon { .. } => {
+			sc_daemon::on_panic(&paths);
+			sc_daemon::run(paths, false).await?
+		}
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
 		Cmd::Hook { .. } => {} // handled before parsing
@@ -1282,6 +1292,9 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
 		Ok(Ok(c)) => c,
 		Ok(Err(_)) => {
+			if !restart {
+				sc_daemon::stay_stopped(paths);
+			}
 			println!("not running");
 			return Ok(false);
 		}
@@ -1324,6 +1337,7 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 		}
 	}
 	if stop {
+		sc_daemon::stay_stopped(paths);
 		// Stopping cancels every job still running from or on this node: say so before it happens.
 		if let ApiResponse::JobList { jobs } = listed {
 			say_cancelled(&jobs, "stopping");

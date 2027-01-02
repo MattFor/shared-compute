@@ -301,6 +301,9 @@ pub const KEEP_ENV: &[&str] = &[
 	"RUSTUP_HOME",
 ];
 
+/// Nothing: what asks a console program to end reaches every process of its console.
+pub fn ask_to_end(_pid: u32) {}
+
 /// Never: Windows ends processes with an exit code.
 pub fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
 	None

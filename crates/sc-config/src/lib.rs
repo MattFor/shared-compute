@@ -77,6 +77,26 @@ impl Paths {
 	pub fn socket(&self) -> PathBuf {
 		self.run_dir.join("daemon.sock")
 	}
+	/// What the running daemon writes of itself: read by the next one when this one ends uncleanly.
+	pub fn run_record(&self) -> PathBuf {
+		self.state_dir.join("daemon.run.json")
+	}
+	/// Why the daemon ended itself (`fault::vital`).
+	pub fn fault(&self) -> PathBuf {
+		self.state_dir.join("daemon.fault")
+	}
+	/// How the last daemon that ended uncleanly did so.
+	pub fn last_crash(&self) -> PathBuf {
+		self.state_dir.join("last-crash.json")
+	}
+	/// Touched by `daemon --stop`: no supervisor starts a daemon again after it.
+	pub fn stop_asked(&self) -> PathBuf {
+		self.state_dir.join("daemon.stop")
+	}
+	/// Files of the state folder that did not read, put aside.
+	pub fn damaged(&self) -> PathBuf {
+		self.state_dir.join("damaged")
+	}
 	/// Raw mesh links from other nodes on this machine (`DialSpec::Unix`).
 	pub fn link_socket(&self) -> PathBuf {
 		self.run_dir.join("link.sock")
@@ -173,6 +193,7 @@ pub fn home_dir() -> Result<PathBuf> {
 	os::home_dir().ok_or_else(|| anyhow!("HOME is not set"))
 }
 
+pub mod fault;
 pub mod os;
 
 pub use os::{check_owned, set_mode};

@@ -5,7 +5,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use link::Tally;
-use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission};
+use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, Permission, fault};
 use sc_proto::api::{LinkStatus, NodeStatus};
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, noise_bind_message};
@@ -1672,8 +1672,8 @@ impl Mesh {
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
-		tokio::spawn(mesh.clone().gossip_loop(local));
-		let h = tokio::spawn(mesh.clone().housekeeping());
+		tokio::spawn(fault::vital("the gossip", mesh.clone().gossip_loop(local)));
+		let h = tokio::spawn(fault::vital("the mesh's housekeeping", mesh.clone().housekeeping()));
 		*mesh.inner.housekeeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
 		(mesh, rx)
 	}
@@ -2285,7 +2285,7 @@ impl Mesh {
 						wake: Arc::new(Notify::new()),
 					};
 					st.dials.insert(name.clone(), d);
-					tokio::spawn(self.clone().dial_loop(name, gen_));
+					tokio::spawn(fault::vital("a dialer", self.clone().dial_loop(name, gen_)));
 				}
 			}
 		}
@@ -2632,6 +2632,11 @@ impl Mesh {
 
 	/// One link from handshake to close. Returns how it ended. `pending` is released when the handshake is over.
 	async fn run_link(&self, conn: Conn, expect: Option<String>, dialed: bool, pending: Option<Box<dyn Send>>) -> End {
+		let link = fault::caught(self.one_link(conn, expect, dialed, pending)).await;
+		link.unwrap_or_else(End::Failed)
+	}
+
+	async fn one_link(&self, conn: Conn, expect: Option<String>, dialed: bool, pending: Option<Box<dyn Send>>) -> End {
 		let Conn {
 			mut reader,
 			mut writer,
@@ -2783,14 +2788,28 @@ impl Mesh {
 		};
 		info!(peer = %peer, link = %label, "link up");
 		let _live = self.inner.live_links.clone();
-		let mut writer_task = tokio::spawn(write_loop(queue.clone(), writer, noise.clone(), sent, stats.clone()));
+		// Without its writer or its keepalive a link would stay up and silent: a panic there closes it.
+		let closing = |part: Result<(), String>, queue: &Queue| {
+			if part.is_err() {
+				queue.close("internal fault");
+			}
+		};
+		let mut writer_task = tokio::spawn({
+			let queue = queue.clone();
+			let all = write_loop(queue.clone(), writer, noise.clone(), sent, stats.clone());
+			async move { closing(fault::caught(all).await, &queue) }
+		});
 		self.inner.links_changed.notify_one();
 		self.emit(events).await;
 		let last_rx = Arc::new(AtomicU64::new(now_ms()));
 		let (read, mut frames) = mpsc::channel(ahead());
 		let mut reader_task = tokio::spawn(self.clone().read_loop(reader, noise, received, last_rx.clone(), read));
 		let busy = Arc::new(AtomicBool::new(false));
-		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone(), probe));
+		let ka = tokio::spawn({
+			let queue = queue.clone();
+			let all = keepalive(queue.clone(), last_rx.clone(), busy.clone(), probe);
+			async move { closing(fault::caught(all).await, &queue) }
+		});
 		let mut closed = queue.closed.subscribe();
 		let mut shutdown = self.inner.shutdown.subscribe();
 		// NodeInfo bytes this link's peer got on request in the current minute.
@@ -2799,76 +2818,82 @@ impl Mesh {
 		let mut beats = (BEAT_BURST, tokio::time::Instant::now());
 		// A failed write mostly means the peer closed: what it sent before, its last frames, still waits to be read.
 		let mut drain: Option<tokio::time::Instant> = None;
-		let end = loop {
-			let closing = async {
-				let r = closed_reason(&mut closed).await;
-				if r == WRITE_FAILED {
-					tokio::time::sleep_until(*drain.get_or_insert_with(|| tokio::time::Instant::now() + LINGER)).await;
-				}
-				r
-			};
-			let f = tokio::select! {
-				f = frames.recv() => f.unwrap_or(Ok(None)),
-				r = closing => break End::Closed(r),
-				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
-			};
-			let f = match f {
-				Ok(Some(Read::Opening(opening, size))) => {
-					busy.store(true, Ordering::Relaxed);
-					if let Ok((e, opened)) = opening.await {
-						self.on_envelope(id, e, opened, &stats, size).await;
+		let serve = async {
+			loop {
+				fault::inject("link");
+				let closing = async {
+					let r = closed_reason(&mut closed).await;
+					if r == WRITE_FAILED {
+						tokio::time::sleep_until(*drain.get_or_insert_with(|| tokio::time::Instant::now() + LINGER))
+							.await;
 					}
-					busy.store(false, Ordering::Relaxed);
-					continue;
-				}
-				Ok(Some(Read::Frame(Frame::Envelope(e), size))) => {
-					busy.store(true, Ordering::Relaxed);
-					self.on_envelope(id, e, None, &stats, size).await;
-					busy.store(false, Ordering::Relaxed);
-					continue;
-				}
-				Ok(Some(Read::Frame(Frame::Beat(b), size))) => {
-					stats.note_received(Tally::Beat, size);
-					let refill = beats.1.elapsed().as_secs_f64() * BEATS_PER_S;
-					beats = ((beats.0 + refill).min(BEAT_BURST), tokio::time::Instant::now());
-					if beats.0 >= 1.0 {
-						beats.0 -= 1.0;
-						let events = self.on_beat(id, b);
-						self.emit(events).await;
+					r
+				};
+				let f = tokio::select! {
+					f = frames.recv() => f.unwrap_or(Ok(None)),
+					r = closing => break End::Closed(r),
+					_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
+				};
+				let f = match f {
+					Ok(Some(Read::Opening(opening, size))) => {
+						busy.store(true, Ordering::Relaxed);
+						if let Ok((e, opened)) = opening.await {
+							self.on_envelope(id, e, opened, &stats, size).await;
+						}
+						busy.store(false, Ordering::Relaxed);
+						continue;
 					}
-					continue;
-				}
-				Ok(Some(Read::Frame(f, size))) => {
-					stats.note_received(Tally::Other, size);
-					Ok(Some(f))
-				}
-				Ok(None) => Ok(None),
-				Err(e) => Err(e),
-			};
-			match f {
-				Ok(Some(Frame::Envelope(_))) => {}
-				Ok(Some(Frame::Ping(n))) => {
-					let _ = queue.push_pong(n);
-				}
-				Ok(Some(Frame::Pong(sent_ms))) => {
-					let rtt = now_ms().saturating_sub(sent_ms);
-					if sent_ms > 0 && rtt < 600_000 {
-						stats.note_rtt(rtt);
+					Ok(Some(Read::Frame(Frame::Envelope(e), size))) => {
+						busy.store(true, Ordering::Relaxed);
+						self.on_envelope(id, e, None, &stats, size).await;
+						busy.store(false, Ordering::Relaxed);
+						continue;
 					}
+					Ok(Some(Read::Frame(Frame::Beat(b), size))) => {
+						stats.note_received(Tally::Beat, size);
+						let refill = beats.1.elapsed().as_secs_f64() * BEATS_PER_S;
+						beats = ((beats.0 + refill).min(BEAT_BURST), tokio::time::Instant::now());
+						if beats.0 >= 1.0 {
+							beats.0 -= 1.0;
+							let events = self.on_beat(id, b);
+							self.emit(events).await;
+						}
+						continue;
+					}
+					Ok(Some(Read::Frame(f, size))) => {
+						stats.note_received(Tally::Other, size);
+						Ok(Some(f))
+					}
+					Ok(None) => Ok(None),
+					Err(e) => Err(e),
+				};
+				match f {
+					Ok(Some(Frame::Envelope(_))) => {}
+					Ok(Some(Frame::Ping(n))) => {
+						let _ = queue.push_pong(n);
+					}
+					Ok(Some(Frame::Pong(sent_ms))) => {
+						let rtt = now_ms().saturating_sub(sent_ms);
+						if sent_ms > 0 && rtt < 600_000 {
+							stats.note_rtt(rtt);
+						}
+					}
+					Ok(Some(Frame::Ack { .. } | Frame::Beat(_))) => {}
+					Ok(Some(Frame::Want(n))) => self.answer(id, &n, &mut answered),
+					Ok(Some(Frame::Close { reason })) if reason == "auth" => {
+						break End::Rejected("refused by the peer".into());
+					}
+					Ok(Some(Frame::Close { reason })) => break End::Closed(clip(&reason)),
+					Ok(Some(Frame::Hello(_) | Frame::Auth(_))) => {
+						break End::Failed("handshake frame on a live link".into());
+					}
+					Ok(None) => break End::Closed("end of stream".into()),
+					Err(e) => break End::Failed(e.to_string()),
 				}
-				Ok(Some(Frame::Ack { .. } | Frame::Beat(_))) => {}
-				Ok(Some(Frame::Want(n))) => self.answer(id, &n, &mut answered),
-				Ok(Some(Frame::Close { reason })) if reason == "auth" => {
-					break End::Rejected("refused by the peer".into());
-				}
-				Ok(Some(Frame::Close { reason })) => break End::Closed(clip(&reason)),
-				Ok(Some(Frame::Hello(_) | Frame::Auth(_))) => {
-					break End::Failed("handshake frame on a live link".into());
-				}
-				Ok(None) => break End::Closed("end of stream".into()),
-				Err(e) => break End::Failed(e.to_string()),
 			}
 		};
+		// Caught here, so that what follows takes the link off the list.
+		let end = fault::caught(serve).await.unwrap_or_else(End::Failed);
 		queue.close(match &end {
 			End::Rejected(_) => "auth",
 			End::Failed(_) | End::Unknown(_) => "error",
