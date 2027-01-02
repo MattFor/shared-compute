@@ -44,6 +44,8 @@ pub(crate) struct Sample {
 pub(crate) struct Slow {
 	/// GPUs (besides the ones `nvidia-smi` lists).
 	pub gpus: Vec<Capability>,
+	/// The devices behind them, where the OS numbers them as their toolkit does.
+	pub devices: Vec<crate::GpuDevice>,
 	/// Running on battery.
 	pub on_battery: Option<bool>,
 }

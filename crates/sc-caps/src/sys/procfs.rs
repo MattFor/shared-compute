@@ -83,6 +83,7 @@ pub(crate) async fn slow(path_env: &str, have_nvidia: bool) -> Slow {
 	}
 	Slow {
 		gpus: drm.into_iter().map(|(_, c)| c).collect(),
+		devices: crate::kfd_gpus(Path::new("/sys/class/kfd/kfd/topology/nodes")),
 		on_battery: None,
 	}
 }
