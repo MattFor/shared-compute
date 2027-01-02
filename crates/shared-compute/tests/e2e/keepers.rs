@@ -326,7 +326,8 @@ fn a_job_is_lost_with_its_keeper() {
 	assert_eq!(listed(&a, &id)["attempt"], 2);
 }
 
-/// The daemons of both nodes of an array die in the middle of it: each item runs once and is whole.
+/// The daemons of both nodes of an array die in the middle of it: each item runs once and is whole. One that was taken
+/// but did not begin is a lost run, so there are retries.
 #[test]
 fn an_array_outlives_the_daemons_of_its_nodes() {
 	const ITEMS: usize = 50;
@@ -352,6 +353,8 @@ fn an_array_outlives_the_daemons_of_its_nodes() {
 		&[
 			"--array",
 			&count,
+			"--retries",
+			"3",
 			"--parallel",
 			"8",
 			"--no-inputs",
