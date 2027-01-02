@@ -306,11 +306,12 @@ impl Batch {
 			new.push(item);
 		}
 		// Opened each time: thousands of batches hold no file open.
-		let mut file = private(OpenOptions::new().create(true).append(true)).open(self.dir.join("items.jsonl"))?;
+		let path = self.dir.join("items.jsonl");
+		let mut file = private(OpenOptions::new().create(true).append(true)).open(&path)?;
 		let was = file.metadata()?.len();
 		if let Err(e) = file.write_all(&lines) {
-			// A torn line would take the next one with it.
-			let _ = file.set_len(was);
+			// A torn line would take the next one with it. Windows cuts no file that is open to append.
+			let _ = OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(was));
 			return Err(e);
 		}
 		for item in new {
