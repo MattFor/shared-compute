@@ -725,11 +725,11 @@ fn asked_resources_and_drain_reach_the_daemon() {
 			}],
 		}],
 		ApiRequest::Drain { .. } => vec![ApiResponse::Ok],
-		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+		ApiRequest::Status => vec![ApiResponse::Status(Box::new(sc_proto::api::StatusInfo {
 			name: "alpha".into(),
 			draining: true,
 			..Default::default()
-		})],
+		}))],
 		ApiRequest::Jobs => {
 			let job = |n, executor: &str, state: &str| sc_proto::api::JobSummary {
 				job: job_id(n).to_string(),
@@ -2425,10 +2425,10 @@ fn invite_opens_a_listener_and_reports_each_joiner() {
 	let listening = Arc::new(Mutex::new(Vec::<String>::new()));
 	let l = listening.clone();
 	let f = fake("", move |req| match req {
-		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+		ApiRequest::Status => vec![ApiResponse::Status(Box::new(sc_proto::api::StatusInfo {
 			listen: l.lock().unwrap().clone(),
 			..Default::default()
-		})],
+		}))],
 		ApiRequest::Listen { addr } => {
 			// `private:PORT` stands for addresses; this machine has one, which it listens on already.
 			if addr.starts_with("private:") {
@@ -2727,14 +2727,14 @@ fn group_create_set_and_kick_edit_the_config_and_say_what_changed() {
 				..hack()
 			}],
 		}],
-		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+		ApiRequest::Status => vec![ApiResponse::Status(Box::new(sc_proto::api::StatusInfo {
 			invites: 1,
 			links: vec![sc_proto::api::LinkStatus {
 				peer: "c".into(),
 				..Default::default()
 			}],
 			..Default::default()
-		})],
+		}))],
 		_ => vec![ApiResponse::Error {
 			message: "unexpected".into(),
 		}],
@@ -2869,7 +2869,7 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 		}
 		_ => {
 			let count = |bytes| sc_proto::api::LinkCount { bytes, frames: 3 };
-			vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			vec![ApiResponse::Status(Box::new(sc_proto::api::StatusInfo {
 				listen: vec!["127.0.0.1:7810".into()],
 				invites: 2,
 				key: format!("mldsa87-ed448:{}", "A".repeat(3518)),
@@ -2881,7 +2881,7 @@ fn nodes_and_status_show_groups_listeners_and_invites() {
 					..Default::default()
 				}],
 				..Default::default()
-			})]
+			}))]
 		}
 	});
 	let o = sc(f.path(), &["nodes"], "", &[]);

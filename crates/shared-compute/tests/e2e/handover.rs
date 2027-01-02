@@ -567,13 +567,21 @@ fn handoff_now_starts_a_new_session_when_the_transcript_is_too_long() {
 		return;
 	};
 	p.prompt();
+	p.wait_staged();
 	std::fs::write(&p.transcript, "{\"n\":1}\n".repeat(200_000)).unwrap();
 	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
+	let small = "or its [handoff] transcript_mb smaller";
+	assert!(o.stderr.contains(small), "{}", all(&o));
+	// Nobody is there to ask for a brief.
+	let o = p.a.ok(&["handoff", "now"]);
 	assert!(
-		o.stderr.contains("or its [handoff] transcript_mb smaller"),
+		o.stdout.contains("(new session; b does not keep ") && o.stdout.contains(small),
 		"{}",
 		all(&o)
 	);
+	assert!(args(&p.b).contains("--session-id"));
+	std::fs::remove_file(p.b.path("claude-args")).unwrap();
+	p.prompt();
 	// It holds at once.
 	p.a.ok(&["config", "set", "handoff.transcript_mb", "1"]);
 	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
@@ -586,8 +594,14 @@ fn handoff_now_starts_a_new_session_when_the_transcript_is_too_long() {
 	assert!(o.stdout.contains("(new session; the transcript is "), "{}", all(&o));
 	assert!(o.stdout.contains("so it stayed on a)"), "{}", all(&o));
 	assert!(args(&p.b).contains("--session-id"));
-	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
-	assert!(record.contains(&p.transcript.display().to_string()), "{record}");
+	let all = std::fs::read_dir(p.b.path("state/handoff/a")).unwrap();
+	let records = all.filter_map(|d| std::fs::read_to_string(d.ok()?.path().join("record.md")).ok());
+	let records: Vec<String> = records.collect();
+	assert_eq!(records.len(), 2);
+	for r in records {
+		assert!(r.contains(&p.transcript.display().to_string()), "{r}");
+		assert!(!r.contains("> transcript of that session: "), "{r}");
+	}
 }
 
 #[test]
@@ -708,6 +722,31 @@ fn resumed(p: &Pair) -> (Vec<String>, String) {
 	)
 }
 
+/// Wait until b holds all of the session file `f` of a; what is in it.
+fn staged(p: &Pair, f: &Path) -> String {
+	let there = std::fs::read_to_string(f).unwrap();
+	until("the session file to be staged", || {
+		let staged = find_file(&p.b.home, "transcript.jsonl");
+		staged.is_some_and(|f| std::fs::read_to_string(f).is_ok_and(|t| t == there))
+	});
+	there
+}
+
+#[test]
+fn a_session_that_ends_as_it_resumes_is_told() {
+	let Some(p) = Pair::new() else { return };
+	codex(&p, "0.180.0");
+	let text = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.180.0' && exit\nexit 1\n";
+	script(p.b.path("bin/codex"), text);
+	let o =
+		p.a.ok(&["handoff", "to", "b", "--session", &format!("codex:{ROLLOUT}")]);
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	until("b to say that it ended", || {
+		let told = std::fs::read_to_string(p.b.path("told")).unwrap_or_default();
+		told.contains("did not open here") && told.contains("ended at once")
+	});
+}
+
 #[test]
 fn a_codex_session_goes_on_with_its_history_and_the_rights_of_the_target() {
 	let Some(p) = Pair::new() else { return };
@@ -753,16 +792,32 @@ fn a_codex_session_goes_on_with_its_history_and_the_rights_of_the_target() {
 
 #[test]
 fn a_codex_session_that_cannot_go_on_starts_new_and_says_why() {
-	for (version, long, why) in [
-		("0.179.0", false, "(new session: the Codex here is older than "),
-		("0.180.0", true, "so it stayed on a)"),
+	// `small`: the node whose limit the session file is over.
+	for (version, small, why) in [
+		("0.179.0", "", "(new session: the Codex here is older than "),
+		(
+			"0.180.0",
+			"a",
+			"over 1.0 MB ([handoff] transcript_mb), so it stayed on a)",
+		),
+		(
+			"0.180.0",
+			"b",
+			"or its [handoff] transcript_mb smaller, so it stayed on a)",
+		),
 	] {
-		let Some(p) = Pair::new() else { return };
+		let limit = |n: &str, c: &mut Config| {
+			if n == small {
+				c.handoff.transcript_mb = 1;
+			}
+		};
+		let Some(p) = Pair::build(false, limit) else { return };
 		let f = codex(&p, version);
-		if long {
+		// b holds the start of it, from which the session must not go on.
+		staged(&p, &f);
+		if !small.is_empty() {
 			let mut f = std::fs::File::options().append(true).open(f).unwrap();
 			f.write_all("{\"n\":1}\n".repeat(200_000).as_bytes()).unwrap();
-			p.a.ok(&["config", "set", "handoff.transcript_mb", "1"]);
 		}
 		let session = format!("codex:{ROLLOUT}");
 		let o =
@@ -775,7 +830,7 @@ fn a_codex_session_that_cannot_go_on_starts_new_and_says_why() {
 		);
 		assert_eq!(here, "");
 		let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
-		assert!(record.contains("> not resumed here: "), "{record}");
+		assert_eq!(record.contains("> not resumed here: "), small.is_empty(), "{record}");
 		assert!(record.contains("> Go on."), "{record}");
 	}
 }
@@ -784,11 +839,7 @@ fn a_codex_session_that_cannot_go_on_starts_new_and_says_why() {
 #[test]
 fn a_codex_session_goes_on_after_a_shutdown() {
 	let Some(p) = Pair::new() else { return };
-	let there = std::fs::read_to_string(codex(&p, "0.181.0")).unwrap();
-	until("the session file to be staged", || {
-		let staged = find_file(&p.b.home, "transcript.jsonl");
-		staged.is_some_and(|f| std::fs::read_to_string(f).is_ok_and(|t| t == there))
-	});
+	let there = staged(&p, &codex(&p, "0.181.0"));
 	p.power_off();
 	let (args, here) = resumed(&p);
 	assert_eq!((args[0].as_str(), args[7].as_str()), ("resume", ROLLOUT));
@@ -1140,6 +1191,7 @@ fn a_session_that_moved_by_handoff_now_ends_too() {
 		p.prompt();
 		let pane = p.pane.clone();
 		let old = Old::start(&p.a, &p.ta, &pane, &p.transcript);
+		old.stop(json!([]));
 		let o = p.a.ok(&["handoff", "now", "--keep"][..if keep { 3 } else { 2 }]);
 		let says = if keep {
 			"stays open: --keep\n"
@@ -1155,7 +1207,6 @@ fn a_session_that_moved_by_handoff_now_ends_too() {
 		let there = p.tb.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
 		let tool = json!({"tool_name": "Read"});
 		event(&p.b, &p.tb, there.lines().next().unwrap(), ID, "PostToolUse", tool);
-		old.stop(json!([]));
 		if keep {
 			std::thread::sleep(Duration::from_secs(4));
 			assert!(old.runs());
@@ -1163,6 +1214,80 @@ fn a_session_that_moved_by_handoff_now_ends_too() {
 			until("it to end", || !old.runs());
 		}
 	}
+}
+
+/// Its successor lacks what it does after an automatic move, so it stays, and is told to stop.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_at_work_stays_open_after_an_automatic_move() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	let pane = p.pane.clone();
+	let old = Old::start(&p.a, &p.ta, &pane, &p.transcript);
+	let o = p.a.ok(&["handoff", "now"]);
+	let says = "\nthe session here (claude:0e3f4c2a@a) stays open: its turn ran at the move\n";
+	assert!(o.stdout.contains(says), "{}", all(&o));
+	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+	assert!(
+		record.contains("> that session stays open (its turn ran at the move) and still runs as claude:"),
+		"{record}"
+	);
+	let status = p.a.ok(&["status"]).stdout;
+	assert!(
+		status.contains("claude:0e3f4c2a to b, stays open: its turn ran at the move"),
+		"{status}"
+	);
+	// Its next tool call says so.
+	let input = json!({"session_id": ID, "cwd": p.proj, "hook_event_name": "PostToolUse", "tool_name": "Read"});
+	let mut hook = p.a.command(&["hook", "claude", "PostToolUse"], false);
+	hook.env("TMUX", format!("{},1,0", p.ta.0.display()))
+		.env("TMUX_PANE", &pane);
+	let o = finish(hook, &input.to_string(), WAIT);
+	assert!(o.stdout.contains("goes on with the same work: stop now"), "{}", all(&o));
+	let there = p.tb.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+	let tool = json!({"tool_name": "Read"});
+	event(&p.b, &p.tb, there.lines().next().unwrap(), ID, "PostToolUse", tool);
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs());
+}
+
+/// The handover still reads the work when a person goes on in the old session: nothing says yet where it went.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prompt_while_the_handover_still_reads_keeps_the_session() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let tmux = p.a.path("bin/tmux");
+	let real = std::fs::read_link(&tmux).unwrap();
+	script(
+		tmux,
+		&format!(
+			"#!/bin/sh\n: > \"{home}/reads\"\nwhile [ ! -e \"{home}/go\" ]; do sleep 0.1; done\nexec {real} \"$@\"\n",
+			home = p.a.home.display(),
+			real = real.display()
+		),
+	);
+	let (o, id, pane) = std::thread::scope(|s| {
+		let run = s.spawn(|| old.hand_over(&[]));
+		until("the handover to read", || p.a.path("reads").exists());
+		p.prompt();
+		std::fs::write(p.a.path("go"), "").unwrap();
+		run.join().unwrap()
+	});
+	assert!(
+		o.stdout.ends_with(" stays open: a person typed a prompt in it\n"),
+		"{}",
+		all(&o)
+	);
+	old.works(&id, &pane);
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	old.stays("a person typed a prompt");
+	// Its messages stay with it.
+	p.a.ok(&["send", OLD, "sent after"]);
+	std::thread::sleep(Duration::from_secs(1));
+	assert!(holds(&p.a, OLD, "sent after").is_some());
 }
 
 #[cfg(target_os = "linux")]
@@ -1197,7 +1322,10 @@ fn a_session_is_kept_on_request() {
 	let (o, ..) = old.hand_over(&["--keep"]);
 	assert!(o.stdout.ends_with(" stays open: --keep\n"), "{}", all(&o));
 	let record = std::fs::read_to_string(find_file(&p.a.path("state/handoff"), "record.md").unwrap()).unwrap();
-	assert!(record.contains("> that session still runs as claude:"), "{record}");
+	assert!(
+		record.contains("> that session stays open (--keep) and still runs as claude:"),
+		"{record}"
+	);
 	let keep = ["handoff", "keep", "--session", OLD];
 	let o = p.a.sc(&keep);
 	assert!(o.stderr.contains("was not going to end"), "{}", all(&o));

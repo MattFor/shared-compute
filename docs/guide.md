@@ -729,7 +729,9 @@ the record names.
 - When the other machine stays silent for 15 s, the handover stops and says so: nothing here changed. `--wait SECS` (5 to
   55) sets another time for one call, and `shared-compute config set handoff.wait_s SECS` for all.
 - `shared-compute handoff now` moves every live session to the best own machine the same way, and so does a low battery
-  with `[handoff] battery_percent`. The old sessions then end too; `handoff now --keep` leaves them open.
+  with `[handoff] battery_percent`. The old sessions then end too; `handoff now --keep` leaves them open. One that is in
+  the middle of a turn stays open, since its successor lacks the rest of that turn. A message tells it to stop, and
+  `shared-compute status` lists it.
 - `shared-compute config set handoff.end_old false` leaves the old session open after every move. After a shutdown
   nothing is ended: a session resumed here after the boot stays.
 
