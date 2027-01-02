@@ -3,6 +3,7 @@
 use crate::notice;
 use anyhow::{Result, bail};
 use sc_caps::Prober;
+use sc_config::settable;
 use sc_config::{Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_jobs::{Executor, Origin};
 use sc_mesh::{Delivery, Mesh, MeshEvent};
@@ -51,7 +52,7 @@ pub(crate) struct Node {
 	pub me: String,
 	pub key: PublicKey,
 	pub cfg: RwLock<Arc<Config>>,
-	/// The config jobs, stash and tunnels started with (they keep it until a restart).
+	/// The config at the start: what [`stale`] names is read from it until a restart.
 	pub engines: Arc<Config>,
 	/// The job `PATH`, looked up again at each probe (see [`Node::path_env`]).
 	pub path: Mutex<String>,
@@ -95,8 +96,8 @@ pub(crate) struct Node {
 	pub stash_q: mpsc::Sender<(String, StashFrame, Option<sc_config::GroupConfig>)>,
 	/// What each other node has cost this one lately (`[limits]`).
 	pub quotas: Quotas,
-	/// Notify commands that may run at once.
-	pub notify_slots: Arc<tokio::sync::Semaphore>,
+	/// Cloned for each notify command that runs (`limits.notify_commands`).
+	pub notify_slots: Arc<()>,
 	/// The TCP listeners in use (`team::follow_network` keeps them in step with `[listen] tcp`).
 	pub listen: RwLock<Vec<crate::team::Listening>>,
 	/// Held while listeners are opened or closed.
@@ -423,7 +424,6 @@ impl Node {
 		let held = self.stash.used_mb();
 		info_of(
 			&self.cfg(),
-			&self.engines,
 			self.caps(),
 			load,
 			self.executor.slots(),
@@ -565,11 +565,8 @@ impl Node {
 		if cfg!(windows) || self.ask_shell.swap(false, Relaxed) {
 			self.refresh_path().await;
 		}
-		// Runners belong to the executor, which keeps its startup config: advertise only what it can run.
-		let cfg = Config {
-			capabilities: self.engines.capabilities.clone(),
-			..(*self.cfg()).clone()
-		};
+		// Advertise only what the executor can run.
+		let cfg = self.for_jobs(&self.cfg());
 		let mut p = Prober::new(&cfg, &self.paths, &self.path_env());
 		p.set_desktop_env(lock(&self.desktop).clone());
 		let caps = p.refresh().await;
@@ -1103,9 +1100,17 @@ impl Node {
 			})
 	}
 
-	/// Re-read the config: the mesh (peers, policy), listeners, probes, presence and what `NodeInfo` advertises follow
-	/// it.
-	/// Jobs (but `jobs.admit`), stash and tunnels keep the config they started with until the daemon restarts.
+	/// `cfg` with the runners and the stash folder of the start: a job must not land beside a runner that it was placed
+	/// for, and what the old folder holds stays in reach.
+	fn for_jobs(&self, cfg: &Config) -> Config {
+		let mut cfg = cfg.clone();
+		cfg.capabilities = self.engines.capabilities.clone();
+		cfg.stash.dir = self.engines.stash.dir.clone();
+		cfg
+	}
+
+	/// Re-read the config: jobs, stash, received files, the mesh (peers, policy), listeners, probes, presence and what
+	/// `NodeInfo` advertises follow it, but what [`stale`] names. No job that runs ends.
 	pub fn reload(&self) -> Result<()> {
 		let cfg = Config::load(&self.paths)?;
 		if cfg.name != self.me {
@@ -1115,19 +1120,29 @@ impl Node {
 				cfg.name
 			)
 		}
-		// `jobs.admit` switches here; the rest of `[jobs]` is the executor's startup config.
-		self.executor.set_admit(cfg.jobs.admit);
+		let jobs = Arc::new(self.for_jobs(&cfg));
+		self.executor.reload(jobs.clone());
+		self.origin.reload(jobs.clone());
+		self.detached.set_log_mb(cfg.jobs.detach_log_mb);
+		self.stash.reload(jobs);
 		let stale = stale(&cfg, &self.engines);
 		if !stale.is_empty() {
 			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
 		}
-		let cfg = Arc::new(cfg);
+		let (cfg, was) = (Arc::new(cfg), self.cfg());
+		for k in settable::KEYS {
+			let [old, new] = [&was, &cfg].map(|c| settable::show(settable::current(c, k.name).as_ref()));
+			if old != new {
+				info!("{} changed from {old} to {new}", k.name);
+			}
+		}
 		self.mesh.reload(cfg.clone());
 		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
 		self.ask_shell.store(true, Relaxed);
 		self.reprobe.notify_one();
 		self.republish.notify_one();
 		self.listen_changed.notify_one();
+		self.detached.news();
 		crate::notes::sync_all(self);
 		info!("config reloaded");
 		Ok(())
@@ -1162,28 +1177,12 @@ pub fn past_traffic(store: &Store, me: &str) -> VecDeque<TrafficEvent> {
 	events
 }
 
-/// The parts of `cfg` that differ from what jobs, stash, tunnels and the listeners' limits started with (`e`): a
-/// reload cannot apply them. `sc_config::settable` marks its keys from these.
+/// The parts of `cfg` that differ from what the daemon started with (`e`) and that a reload cannot apply. None of
+/// them is a key of `sc_config::settable`.
 fn stale(cfg: &Config, e: &Config) -> Vec<&'static str> {
-	// `jobs.admit` switches on a reload, and the probes read `jobs.root`.
-	let jobs = sc_config::JobsConfig {
-		admit: e.jobs.admit,
-		root: e.jobs.root,
-		..cfg.jobs.clone()
-	};
 	[
-		("[jobs]", jobs != e.jobs),
-		("[stash]", cfg.stash != e.stash),
+		("[stash] dir", cfg.stash.dir != e.stash.dir),
 		("[tunnel]", cfg.tunnel != e.tunnel),
-		("[files]", cfg.files != e.files),
-		(
-			"[limits] notify_commands",
-			cfg.limits.notify_commands != e.limits.notify_commands,
-		),
-		(
-			"[limits] files_mb_per_node",
-			cfg.limits.files_mb_per_node != e.limits.files_mb_per_node,
-		),
 		("[env]", cfg.env != e.env),
 		(
 			"[listen] handshakes_per_minute",
@@ -1208,10 +1207,9 @@ fn resolve_star(list: &mut Vec<String>, me: &str, applies: bool) {
 	}
 }
 
-/// A `NodeInfo` from the config (`engines`: what jobs and stash started with) and what the node knows now.
+/// A `NodeInfo` from the config and what the node knows now.
 pub(crate) fn info_of(
 	cfg: &Config,
-	engines: &Config,
 	caps: Vec<Capability>,
 	load: Load,
 	slots: Slots,
@@ -1250,10 +1248,10 @@ pub(crate) fn info_of(
 				key: p.key.as_bytes().to_vec(),
 			})
 			.collect(),
-		accepts_jobs_from: allowed(Permission::Jobs, engines.jobs.max_jobs != Some(0)),
+		accepts_jobs_from: allowed(Permission::Jobs, cfg.jobs.max_jobs != Some(0)),
 		auto_place: cfg.jobs.auto_place,
-		stash_from: allowed(Permission::Store, engines.stash.max_gb > 0),
-		stash_max_mb: engines.stash.max_gb.saturating_mul(1024),
+		stash_from: allowed(Permission::Store, cfg.stash.max_gb > 0),
+		stash_max_mb: cfg.stash.max_gb.saturating_mul(1024),
 		stash_used_mb,
 		notes_from: sc_notes::notes_from(cfg),
 		notes_signed: true,
@@ -1342,9 +1340,8 @@ mod tests {
 		assert_eq!(stale(&changed, &base), ["[listen] max_pending"]);
 	}
 
-	/// `config set` says a key needs a restart exactly when a reload would call it stale.
 	#[test]
-	fn a_setting_needs_a_restart_exactly_when_the_reload_calls_it_stale() {
+	fn no_setting_needs_a_restart() {
 		use sc_config::settable::{KEYS, current};
 		let d = tempfile::tempdir().unwrap();
 		let p = Paths::from_home(d.path());
@@ -1354,8 +1351,7 @@ mod tests {
 			Config::set_key(&p, k, Some(&k.other(current(&base, k.name).as_ref()))).unwrap();
 			let changed = Config::load(&p).unwrap();
 			assert_ne!(changed, base, "{}", k.name);
-			let stale = stale(&changed, &base);
-			assert_eq!(!stale.is_empty(), k.restart, "{}: {stale:?}", k.name);
+			assert!(stale(&changed, &base).is_empty(), "{}", k.name);
 			Config::set_key(&p, k, None).unwrap();
 		}
 	}
@@ -1396,31 +1392,13 @@ mod tests {
 	}
 
 	#[test]
-	fn reload_stale_ignores_jobs_admit_and_flags_other_jobs_fields() {
+	fn the_runners_and_the_stash_folder_need_a_restart() {
 		let base = Config::default();
-		let mut admit_only = base.clone();
-		admit_only.jobs.admit = sc_config::Admit::Load;
-		assert!(
-			stale(&admit_only, &base).is_empty(),
-			"changing only jobs.admit must not report [jobs] stale"
-		);
-		assert!(
-			stale(&base, &admit_only).is_empty(),
-			"switching back to slots must not report [jobs] stale"
-		);
-		let mut root_only = base.clone();
-		root_only.jobs.root = true;
-		assert!(
-			stale(&root_only, &base).is_empty(),
-			"the probes read jobs.root after a reload"
-		);
-		let mut other_jobs = admit_only;
-		other_jobs.jobs.max_jobs = Some(7);
-		assert_eq!(
-			stale(&other_jobs, &base),
-			vec!["[jobs]"],
-			"changing another [jobs] field must report [jobs] stale"
-		);
+		let mut changed = base.clone();
+		changed.capabilities.push(Default::default());
+		changed.stash.dir = "/elsewhere".into();
+		changed.stash.max_gb = 7;
+		assert_eq!(stale(&changed, &base), ["[stash] dir", "[[capability]]"]);
 	}
 
 	#[test]
@@ -1480,7 +1458,7 @@ mod tests {
 		cfg.jobs.max_jobs = Some(1);
 		cfg.stash.max_gb = 1;
 		let star = |cfg: &Config| {
-			let i = info_of(cfg, cfg, vec![], Default::default(), Default::default(), 0, vec![]);
+			let i = info_of(cfg, vec![], Default::default(), Default::default(), 0, vec![]);
 			(i.accepts_jobs_from == ["*"], i.stash_from == ["*"])
 		};
 		assert_eq!(

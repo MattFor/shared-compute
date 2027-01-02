@@ -2,10 +2,13 @@
 
 use crate::executor::{Guards, LocalLocks, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
+use crate::given_up::GivenUp;
+use crate::live::Live;
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
 use crate::run::{
-	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, set_kill, to_event, weight,
+	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, LimitTx, Sink, Stop, Taken, set_kill, to_event,
+	weight,
 };
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Lost, Reachable, lock, outputs_globs, slug, workspace_key};
@@ -15,8 +18,8 @@ use sc_config::{CapabilityConfig, Config, Paths};
 use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
-	Capability, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MsgId,
-	Requirement, StashEntry, now_ms, split_list,
+	Capability, FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec,
+	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, StashEntry, now_ms, split_list,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +45,8 @@ const MAX_BAD_NEEDS: usize = 3;
 const REASK: Duration = Duration::from_secs(5);
 /// How long a `Submit` may take to reach an executor that restarted meanwhile: custody sends it again until then.
 const SUBMIT_WAIT: Duration = Duration::from_secs(30);
+/// How long [`Origin::adjust`] waits for the executor's answer.
+const ADJUST_WAIT: Duration = Duration::from_secs(5);
 
 /// Which nodes a person is using now, asked once for each placement (the daemon answers from their presence).
 pub type InUse = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
@@ -52,7 +57,7 @@ pub struct Origin {
 }
 
 struct Shared {
-	cfg: Arc<Config>,
+	cfg: Live,
 	paths: Paths,
 	tx: FrameTx,
 	reachable: Reachable,
@@ -70,6 +75,7 @@ struct Shared {
 	left_behind: Mutex<HashSet<JobId>>,
 	/// Jobs that took their end while their executor holds them, until their client has it.
 	ends: Mutex<HashMap<JobId, Ended>>,
+	given_up: Arc<GivenUp>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
@@ -106,6 +112,15 @@ struct Entry {
 	resumable: bool,
 	/// The last `Output` its reader wrote out ([`UNREPORTED`] until the reader reports).
 	shown: Arc<AtomicU32>,
+	/// How long its node may be silent ([`Origin::wait_for`]); `None`: as the config says.
+	wait: Option<Duration>,
+	/// What it asks for its time limit.
+	timeout_s: Option<u64>,
+	/// The time limit while it runs here.
+	limit: LimitTx,
+	/// Its executor reads `Adjust`, and the last `Adjusted` of it.
+	adjusts: bool,
+	adjusted: watch::Sender<u64>,
 	/// Taken up from a record, waiting for a client.
 	waiting: Option<Waiting>,
 }
@@ -134,6 +149,11 @@ impl Entry {
 			late: None,
 			resumable: false,
 			shown: Arc::new(AtomicU32::new(UNREPORTED)),
+			wait: None,
+			timeout_s: None,
+			limit: run::limit(0),
+			adjusts: false,
+			adjusted: watch::channel(0).0,
 			waiting: None,
 		}
 	}
@@ -367,11 +387,13 @@ pub(super) fn requested_files<'a>(
 impl Origin {
 	/// One per daemon.
 	pub fn new(cfg: Arc<Config>, paths: Paths, tx: impl Into<FrameTx>, reachable: Reachable) -> Self {
+		let tx = tx.into();
 		Self {
 			s: Arc::new(Shared {
-				cfg,
+				cfg: Live::new(cfg),
+				given_up: Arc::new(GivenUp::new(paths.given_up(), tx.clone(), reachable.clone())),
 				paths,
-				tx: tx.into(),
+				tx,
 				reachable,
 				jobs: Mutex::new(HashMap::new()),
 				synced: Mutex::new(HashSet::new()),
@@ -385,6 +407,11 @@ impl Origin {
 				cgroup_kill: Mutex::new(None),
 			}),
 		}
+	}
+
+	/// Decide by `cfg` from now on: the next job, a transfer's next file, and the waits under way.
+	pub fn reload(&self, cfg: Arc<Config>) {
+		self.s.cfg.set(cfg);
 	}
 
 	/// The cgroup kill setup probed at daemon start, for jobs this node runs itself.
@@ -407,16 +434,17 @@ impl Origin {
 		let kill: KillTx = Arc::new(watch::channel(None).0);
 		let summary = JobSummary {
 			job: job.to_string(),
-			origin: self.s.cfg.name.clone(),
+			origin: self.s.cfg().name.clone(),
 			command: req.listed(),
 			state: "placing".into(),
 			started_ms: now_ms(),
 			detached: req.detach.is_some(),
 			..Default::default()
 		};
-		lock(&self.s.jobs)
-			.entry(job)
-			.or_insert_with(|| Entry::new(kill, summary, PathBuf::from(&req.root)));
+		lock(&self.s.jobs).entry(job).or_insert_with(|| Entry {
+			timeout_s: req.timeout_s,
+			..Entry::new(kill, summary, PathBuf::from(&req.root))
+		});
 	}
 
 	/// The nodes a person is using now, as placement counts them.
@@ -457,17 +485,22 @@ impl Origin {
 	/// frames again and waits, listed `resuming`, for a client ([`Origin::attach`]); without one within
 	/// `jobs.orphan_grace_s` it is cancelled, unless it is detached ([`Origin::detached_waiting`]). Call once at start.
 	pub fn take_up(&self) {
+		self.s.given_up.load();
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
-		if !self.s.cfg.jobs.resume {
+		if !self.s.cfg().jobs.resume {
 			return resume::remove_all(&self.s.paths, &HashSet::new());
 		}
-		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
+		let began = tokio::time::Instant::now();
 		for (job, rec, acked) in resume::load(&self.s.paths) {
+			if self.s.given_up.has(job, &rec.executor) {
+				resume::remove(&self.s.paths, job);
+				continue;
+			}
 			let (ftx, frx) = run::frame_queue();
 			let kill: KillTx = Arc::new(watch::channel(None).0);
 			let summary = JobSummary {
 				job: job.to_string(),
-				origin: self.s.cfg.name.clone(),
+				origin: self.s.cfg().name.clone(),
 				executor: rec.executor.clone(),
 				command: rec.command.clone(),
 				state: "resuming".into(),
@@ -480,7 +513,7 @@ impl Origin {
 			// Its own `Resume` goes below; a gap after it asks again.
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
 			e.instance = (rec.instance != 0).then_some(rec.instance);
-			(e.flow, e.heard) = (Flow::new(rec.window), true);
+			(e.flow, e.heard, e.adjusts) = (Flow::new(rec.window), true, rec.adjust);
 			e.waiting = Some(Waiting { rec, acked, frx });
 			lock(&self.s.jobs).insert(job, e);
 			tracing::info!("taking up job {} on {executor}", job.short());
@@ -492,7 +525,10 @@ impl Origin {
 				if detached {
 					run::killed(&mut k).await;
 				} else {
-					let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+					tokio::select! {
+						_ = run::killed(&mut k) => {}
+						() = s.cfg.over(began, |j| j.orphan_grace_s) => {}
+					}
 				}
 				let waiting = lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take());
 				if waiting.is_some() {
@@ -545,6 +581,11 @@ impl Origin {
 }
 
 impl Shared {
+	/// The config in force.
+	fn cfg(&self) -> Arc<Config> {
+		self.cfg.get()
+	}
+
 	/// Whether a stop leaves `e` to the next daemon: the one place that decides it. Only a job with a record, at a
 	/// `Restart` every one, at any other stop the detached ones.
 	fn left(&self, e: &Entry) -> bool {
@@ -611,6 +652,59 @@ impl Shared {
 }
 
 impl Origin {
+	/// How long `job` may hear nothing from its node, counted from the last word (for one taken up: at the earliest from
+	/// when its client attached). It holds at once, for a node that is silent already too: 0 gives the run up now, with
+	/// `JobEvent::Failed.lost`. A node that is reachable is not silent. False: no such job runs for this node.
+	pub fn wait_for(&self, job: JobId, most: Duration) -> bool {
+		let mut jobs = lock(&self.s.jobs);
+		jobs.get_mut(&job).map(|e| e.wait = Some(most)).is_some()
+	}
+
+	/// `job` may run `timeout_s` from the start of its command, within its node's own limits (0: those alone). Returns
+	/// the limit in force: for a job that no node has yet, the one it will ask for.
+	pub async fn adjust(&self, job: JobId, timeout_s: u64) -> Result<u64> {
+		let (node, mut answer) = {
+			let mut jobs = lock(&self.s.jobs);
+			let e = jobs
+				.get_mut(&job)
+				.with_context(|| format!("no job {} runs for this node", job.short()))?;
+			if e.summary.state == "exited" {
+				bail!("the command of job {} ended already", job.short())
+			}
+			let asked = (timeout_s > 0).then_some(timeout_s);
+			if e.executor.is_empty() {
+				e.timeout_s = asked;
+				return Ok(timeout_s);
+			}
+			if e.executor == self.s.cfg().name {
+				e.timeout_s = asked;
+				let limit = self.s.own_limit(asked);
+				e.limit.send_modify(|l| l.change(limit));
+				return Ok(limit);
+			}
+			let node = e.executor.clone();
+			if !e.adjusts {
+				bail!("{node} runs an older shared-compute: the job keeps its time limit")
+			}
+			if !(self.s.reachable)(&node) {
+				bail!("{node} is away: the job keeps its time limit")
+			}
+			e.timeout_s = asked;
+			let msg = JobMsg::Adjust { timeout_s };
+			let sent = self.s.tx.try_send((node.clone(), JobFrame { job, seq: 0, msg }));
+			sent.map_err(|_| anyhow!("too much waits to go to {node}: try again"))?;
+			(node, e.adjusted.subscribe())
+		};
+		match tokio::time::timeout(ADJUST_WAIT, answer.changed()).await {
+			Ok(Ok(())) => Ok(*answer.borrow()),
+			Ok(Err(_)) => bail!("job {} ended meanwhile", job.short()),
+			Err(_) => bail!(
+				"{node} did not answer within {} s: the time limit may be the old one",
+				ADJUST_WAIT.as_secs()
+			),
+		}
+	}
+
 	/// The reader of `job`'s events wrote out its `Output` up to `seq`; 0 says, before the job runs, that it will
 	/// report. A job taken up again sends nothing that was not written out again.
 	pub fn shown(&self, job: JobId, seq: u32) {
@@ -698,6 +792,7 @@ impl Origin {
 	/// record that runs there asks for its frames, so one that is gone ends here too. A job that still takes its
 	/// inputs does not ask, since that ends it (DESIGN.md, Jobs, Restarts).
 	pub fn node_up(&self, node: &str) {
+		self.s.given_up.node_up();
 		let jobs = lock(&self.s.jobs);
 		for (job, e) in jobs.iter().filter(|(_, e)| e.executor == node && e.next > 0) {
 			if ["running", "exited"].contains(&e.summary.state.as_str()) {
@@ -733,6 +828,12 @@ impl Origin {
 	/// executor's order only: a repeat goes, a gap asks for the frames again (DESIGN.md, Jobs, Restarts). Whether the
 	/// frame is for a job this node has there.
 	pub fn deliver(&self, executor: &str, mut frame: JobFrame) -> bool {
+		if self.s.given_up.has(frame.job, executor) {
+			if matches!(frame.msg, JobMsg::Error { lost: true, .. }) && frame.seq == 0 {
+				self.s.given_up.over(frame.job, executor);
+			}
+			return true;
+		}
 		let mut jobs = lock(&self.s.jobs);
 		let Some(e) = jobs
 			.get_mut(&frame.job)
@@ -766,6 +867,10 @@ impl Origin {
 		match &frame.msg {
 			JobMsg::Window { taken } => {
 				e.flow.taken(*taken);
+				return true;
+			}
+			JobMsg::Adjusted { timeout_s } => {
+				e.adjusted.send_replace(*timeout_s);
 				return true;
 			}
 			// An upload that waits for room stops.
@@ -851,6 +956,24 @@ impl Origin {
 }
 
 impl Shared {
+	/// Seconds a job that asks for `timeout_s` may run here.
+	fn own_limit(&self, timeout_s: Option<u64>) -> u64 {
+		let max = self.cfg().jobs.max_runtime_s;
+		timeout_s.map_or(max, |t| t.min(max))
+	}
+
+	/// How long the node of `job` may be silent. Of a detached job whose executor holds it for long, as long.
+	fn grace(&self, job: JobId, spec: &JobSpec) -> Duration {
+		let own = lock(&self.jobs).get(&job).and_then(|e| e.wait);
+		own.unwrap_or_else(|| {
+			Duration::from_secs(if spec.detached && spec.resume {
+				self.cfg().jobs.detach_grace_s
+			} else {
+				self.cfg().jobs.orphan_grace_s
+			})
+		})
+	}
+
 	fn kill_rx(&self, job: JobId) -> Result<watch::Receiver<Option<Kill>>> {
 		Ok(lock(&self.jobs).get(&job).context("job vanished")?.kill.subscribe())
 	}
@@ -907,7 +1030,8 @@ impl Shared {
 
 	/// The folders, the manifest and the ranked nodes a run starts from.
 	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus], files: Option<&Files>) -> Result<Plan> {
-		let me = &self.cfg.name;
+		let cfg = self.cfg();
+		let me = &cfg.name;
 		let root = PathBuf::from(&req.root);
 		if !root.is_absolute() {
 			bail!("the root must be an absolute path")
@@ -961,9 +1085,10 @@ impl Shared {
 		events: &mpsc::Sender<JobEvent>,
 		extra: Extra<'_>,
 	) -> Result<()> {
-		let me = self.cfg.name.clone();
+		let me = self.cfg().name.clone();
 		let mut kill = self.kill_rx(job)?;
 		// A cancel ends a job still placing: a big manifest takes a while to build.
+		let (ending, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|n| self.given_up.has(job, &n.info.name));
 		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes, extra.files))
 			.await
 			.map_err(|_| anyhow!("cancelled"))??;
@@ -982,7 +1107,14 @@ impl Shared {
 			cands = vec![
 				self.wake(job, &nodes, req, total as f64 / MB, &cached)
 					.await?
-					.ok_or_else(|| no_node(&cands))?,
+					.ok_or_else(|| match ending.first() {
+						Some(n) => NotNow {
+							why: format!("{} still has the run of this job that was given up", n.info.name),
+							later: true,
+						}
+						.into(),
+						None => no_node(&cands),
+					})?,
 			];
 		}
 		let mut spec = JobSpec {
@@ -1025,7 +1157,7 @@ impl Shared {
 		let (mut refused, mut later) = (Vec::new(), cands.iter().any(|c| c.later));
 		for c in cands.into_iter().filter(|c| c.eligible) {
 			spec.resume = c.node != me
-				&& self.cfg.jobs.resume
+				&& self.cfg().jobs.resume
 				&& nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
 			if let Some(Err(e)) = extra.mark.map(|mark| mark(&c.node, spec.resume)) {
 				let why = format!("{e:#}");
@@ -1048,20 +1180,16 @@ impl Shared {
 				}
 				continue;
 			}
-			if total > self.cfg.jobs.max_upload_mb.saturating_mul(1 << 20) {
+			if total > self.cfg().jobs.max_upload_mb.saturating_mul(1 << 20) {
 				bail!(
 					"{:.0} MB to send is over jobs.max_upload_mb ({})",
 					total as f64 / MB,
-					self.cfg.jobs.max_upload_mb
+					self.cfg().jobs.max_upload_mb
 				)
 			}
 			spec.ts_ms = now_ms();
 			let info = nodes.iter().find(|n| n.info.name == c.node).map(|n| &n.info);
-			spec.window = info.is_some_and(|i| i.features.iter().any(|f| f == FEATURE_JOB_WINDOW));
-			match self
-				.attempt(&ctx, &c.node, info.map_or(0, |i| i.instance), &spec)
-				.await?
-			{
+			match self.attempt(&ctx, &c.node, info, &mut spec).await? {
 				Outcome::Done => return Ok(()),
 				Outcome::Rejected(r) => {
 					later |= r.later;
@@ -1088,33 +1216,37 @@ impl Shared {
 		if locks.as_ref().is_some_and(LocalLocks::draining) {
 			return Ok(Outcome::Rejected(Refusal::later(crate::DRAINING)));
 		}
-		let path_env = self.path();
+		let (cfg, path_env) = (self.cfg(), self.path());
 		let needs: Vec<Requirement> = spec
 			.needs
 			.iter()
 			.map(|s| Requirement::parse(s))
 			.collect::<Result<_>>()?;
 		let n = spec.cpus.map_or_else(
-			|| self.cfg.cpus_per_job(run::ncpus()),
-			|n| n.clamp(1, self.cfg.cpus_max(run::ncpus())),
+			|| cfg.cpus_per_job(run::ncpus()),
+			|n| n.clamp(1, cfg.cpus_max(run::ncpus())),
 		);
 		let (root, cwd) = if spec.no_inputs {
 			(ctx.cwd_abs.as_path(), "")
 		} else {
 			(ctx.root.as_path(), spec.cwd.as_str())
 		};
-		let runner = runner_for(&self.cfg, &needs);
-		let mode =
-			sandbox::mode(&self.cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
-		let limit = spec
-			.timeout_s
-			.map_or(self.cfg.jobs.max_runtime_s, |t| t.min(self.cfg.jobs.max_runtime_s));
+		let runner = runner_for(&cfg, &needs);
+		let mode = sandbox::mode(&cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
+		let me = cfg.name.clone();
+		let limit = {
+			let mut jobs = lock(&self.jobs);
+			let e = jobs.get_mut(&ctx.job).context("job vanished")?;
+			e.executor = me.clone();
+			e.limit = run::limit(self.own_limit(e.timeout_s));
+			e.limit.clone()
+		};
 		let sb = match &mode {
 			Mode::Sandbox(b) => Some(
-				Sandbox::new(b.clone(), &self.cfg.sandbox, root, ctx.job)
-					.with_node(&self.cfg.name)
+				Sandbox::new(b.clone(), &cfg.sandbox, root, ctx.job)
+					.with_node(&cfg.name)
 					.with_state_dir(&self.paths.state_dir)
-					.with_timeout(limit),
+					.with_timeout(cfg.jobs.max_runtime_s),
 			),
 			_ => None,
 		};
@@ -1122,30 +1254,28 @@ impl Shared {
 		let mut j = Job {
 			launch: Launch {
 				path_env: &path_env,
-				nice: self.cfg.jobs.nice,
+				nice: cfg.jobs.nice,
 				cpus: Some(run::cpu_list(0, n)),
 				jobs: n,
 				mem_mb: spec
 					.mem_mb
-					.filter(|m| *m > 0 && self.cfg.jobs.enforce_mem && runner.is_none()),
+					.filter(|m| *m > 0 && cfg.jobs.enforce_mem && runner.is_none()),
 				env: if matches!(mode, Mode::Runner) {
 					&no_env
 				} else {
 					&spec.env
 				},
 				sandbox: sb.as_ref(),
-				shell: self.cfg.jobs.shell,
+				shell: cfg.jobs.shell,
 			},
 			root,
 			cwd,
 			argv: &spec.argv,
 			shell: spec.shell.as_deref(),
-			name: slug(&self.cfg.name, &spec.workspace, ctx.job),
+			name: slug(&cfg.name, &spec.workspace, ctx.job),
 			runner,
 		};
-		let me = self.cfg.name.clone();
 		self.update(ctx.job, |e| {
-			e.executor = me.clone();
 			e.summary.executor = me.clone();
 			e.summary.state = "running".into();
 		});
@@ -1154,7 +1284,7 @@ impl Shared {
 			.get(&ctx.job)
 			.map(|e| e.kill.clone())
 			.context("job vanished")?;
-		let timer = run::kill_after(&kill_tx, limit);
+		let timer = run::kill_after(&kill_tx, &limit);
 		let mut sink = Sink::Local {
 			tx: ctx.events.clone(),
 			node: me,
@@ -1175,6 +1305,7 @@ impl Shared {
 			Ok(Ok((held, _runner))) => {
 				env = held.env(j.launch.env.clone());
 				j.launch.env = &env;
+				limit.send_modify(run::Limit::began);
 				run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await
 			}
 			Ok(Err(refused)) => {
@@ -1189,7 +1320,7 @@ impl Shared {
 		}
 		match r {
 			Ok(()) => Ok(Outcome::Done),
-			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {limit} s"),
+			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {} s", limit.borrow().secs),
 			Err(Stop::Kill(_)) => bail!("cancelled"),
 			Err(Stop::Fail(r) | Stop::Lost(r)) => bail!(r),
 		}
@@ -1239,7 +1370,7 @@ impl Shared {
 		transfer_mb: f64,
 		cached: &(dyn Fn(&str) -> bool + Sync),
 	) -> Result<Option<Candidate>> {
-		let wakeable = |n: &NodeStatus| !n.online && self.cfg.peer(&n.info.name).is_some_and(|p| p.wake.is_some());
+		let wakeable = |n: &NodeStatus| !n.online && self.cfg().peer(&n.info.name).is_some_and(|p| p.wake.is_some());
 		let woken: Vec<NodeStatus> = nodes
 			.iter()
 			.map(|n| NodeStatus {
@@ -1248,13 +1379,14 @@ impl Shared {
 			})
 			.collect();
 		let busy = self.in_use_now();
-		let Some(best) = place_with(&woken, &self.cfg.name, req, transfer_mb, cached, &|n| busy.contains(n))
-			.into_iter()
-			.find(|c| c.eligible)
-		else {
+		let Some(best) = place_with(&woken, &self.cfg().name, req, transfer_mb, cached, &|n| {
+			busy.contains(n)
+		})
+		.into_iter()
+		.find(|c| c.eligible) else {
 			return Ok(None);
 		};
-		let Some(cmd) = self.cfg.peer(&best.node).and_then(|p| p.wake.clone()) else {
+		let Some(cmd) = self.cfg().peer(&best.node).and_then(|p| p.wake.clone()) else {
 			return Ok(None);
 		};
 		tracing::info!("waking {} for a job", best.node);
@@ -1268,7 +1400,7 @@ impl Shared {
 			mem_mb: None,
 			env: &env,
 			sandbox: None,
-			shell: self.cfg.jobs.shell,
+			shell: self.cfg().jobs.shell,
 		};
 		let dir = std::env::temp_dir();
 		if !run::run_plain(&launch, &cmd, &dir).await {
@@ -1300,8 +1432,16 @@ impl Shared {
 		}
 	}
 
-	/// One executor's part of the job, from `Submit` to `Done`. `instance`: the run of its daemon.
-	async fn attempt(&self, ctx: &Ctx<'_>, node: &str, instance: u64, spec: &JobSpec) -> Result<Outcome> {
+	/// One executor's part of the job, from `Submit` to `Done`. `info`: what the executor says of itself.
+	async fn attempt(&self, ctx: &Ctx<'_>, node: &str, info: Option<&NodeInfo>, spec: &mut JobSpec) -> Result<Outcome> {
+		let feature = |f: &str| info.is_some_and(|i| i.features.iter().any(|x| x == f));
+		let (instance, adjust) = (info.map_or(0, |i| i.instance), feature(FEATURE_JOB_ADJUST));
+		spec.window = feature(FEATURE_JOB_WINDOW);
+		// From here on a new time limit goes to the executor.
+		self.update(ctx.job, |e| {
+			(e.executor, e.adjusts) = (node.into(), adjust);
+			spec.timeout_s = e.timeout_s;
+		});
 		let (ftx, frx) = run::frame_queue();
 		let frames = submit_frames(spec)?;
 		let mut acks = None;
@@ -1323,6 +1463,7 @@ impl Shared {
 				no_inputs: spec.no_inputs,
 				keep_remote: spec.keep_remote,
 				window: spec.window,
+				adjust,
 				detached: spec.detached,
 				instance,
 				manifest: spec.manifest.clone(),
@@ -1332,7 +1473,6 @@ impl Shared {
 		}
 		let flow = Flow::new(spec.window);
 		self.update(ctx.job, |e| {
-			e.executor = node.into();
 			(e.instance, e.flow) = ((instance != 0).then_some(instance), flow.clone());
 			e.frames = Some(ftx);
 			(e.next, e.asked, e.resumable) = (u32::from(spec.resume), None, spec.resume);
@@ -1384,13 +1524,13 @@ impl Shared {
 		// Bytes and entries taken back so far.
 		let mut back = (0u64, 0u64);
 		let (mut accepted, mut started) = (false, false);
-		// A detached job whose executor holds it for long waits for it as long.
-		let grace = Duration::from_secs(if spec.detached && acks.is_some() {
-			self.cfg.jobs.detach_grace_s
-		} else {
-			self.cfg.jobs.orphan_grace_s
-		});
-		let gone = || Lost(format!("lost {node} for {} s", grace.as_secs()));
+		let mut heard = from > 0;
+		let gone = |silent: Duration, heard| {
+			if !lock(&self.jobs).get(&ctx.job).is_some_and(|e| self.left(e)) {
+				self.given_up.add(ctx.job, node, spec.window, heard);
+			}
+			Lost(format!("lost {node} for {} s", silent.as_secs()))
+		};
 		let mut last_seen = Instant::now();
 		let mut tick = tokio::time::interval(POLL);
 		let events = ctx.events;
@@ -1407,13 +1547,14 @@ impl Shared {
 						if (self.reachable)(node) {
 							last_seen = Instant::now();
 							self.ask_again(ctx.job, node);
-						} else if last_seen.elapsed() >= grace {
-							bail!(gone())
+						} else if last_seen.elapsed() >= self.grace(ctx.job, spec) {
+							bail!(gone(last_seen.elapsed(), heard))
 						}
 						continue;
 					}
 					_ = run::killed(&mut kill) => bail!("killed"),
 				};
+				heard = true;
 				if let Some(a) = acks.as_mut() {
 					// An `Error` overtakes what the link lost, a `Started` maybe.
 					started |= seq > a.taken.saturating_add(1);
@@ -1474,17 +1615,18 @@ impl Shared {
 						};
 						// It may wait for room: an executor that is gone, or ended the job, never makes any.
 						let unreachable = async {
-							while last_seen.elapsed() < grace {
+							while last_seen.elapsed() < self.grace(ctx.job, spec) {
 								if (self.reachable)(node) {
 									last_seen = Instant::now();
 								}
 								tokio::time::sleep(POLL).await;
 							}
+							last_seen.elapsed()
 						};
 						tokio::select! {
 							r = upload => r?,
 							_ = flow.ended() => {}
-							_ = unreachable => bail!(gone()),
+							silent = unreachable => bail!(gone(silent, heard)),
 							_ = run::killed(&mut kill) => bail!("killed"),
 						}
 					}
@@ -1518,7 +1660,7 @@ impl Shared {
 								let was = by_path.get(e.path.as_str()).copied();
 								let asked = artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
 									let next = (back.0.saturating_add(e.size), back.1 + 1);
-									within(&self.cfg, next.0, next.1)?;
+									within(&self.cfg(), next.0, next.1)?;
 									back = next;
 									Ok(asked)
 								});
@@ -1571,7 +1713,7 @@ impl Shared {
 						if kept.remove(&ctx.job).is_some() {
 							bail!("{node} kept the results twice: nothing was recorded")
 						}
-						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
+						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg())?, rules.clone()));
 					}
 					JobMsg::Done => {
 						// Without a record nothing shows that a link lost them.

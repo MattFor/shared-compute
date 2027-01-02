@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -58,20 +59,20 @@ pub(crate) struct Spool {
 	path: PathBuf,
 	/// The file and its length.
 	file: Arc<Mutex<(fs::File, u64)>>,
-	/// Most bytes of output kept (`jobs.detach_log_mb`).
-	max: u64,
+	/// Most output kept, in MB: `jobs.detach_log_mb` as it is now.
+	max_mb: Arc<AtomicU64>,
 	reach: Reachable,
 }
 
 impl Spool {
-	pub(crate) fn new(dir: &Path, job: JobId, max_mb: u64, reach: Reachable) -> Result<Self> {
+	pub(crate) fn new(dir: &Path, job: JobId, max_mb: Arc<AtomicU64>, reach: Reachable) -> Result<Self> {
 		fsx::private_dir(dir)?;
 		let path = dir.join(job.to_string());
 		let file = tempfile::NamedTempFile::new_in(dir)?.persist(&path)?;
 		Ok(Self {
 			path,
 			file: Arc::new(Mutex::new((file, 0))),
-			max: max_mb.saturating_mul(1 << 20),
+			max_mb,
 			reach,
 		})
 	}
@@ -289,11 +290,12 @@ impl Log {
 		if full {
 			return;
 		}
-		let room = sp.max.saturating_sub(sp.len());
+		let max_mb = sp.max_mb.load(Ordering::Relaxed);
+		let room = max_mb.saturating_mul(1 << 20).saturating_sub(sp.len());
 		let mut why = None;
 		if data.len() as u64 > room {
 			data.truncate(room as usize);
-			why = Some(format!("past {} MB (jobs.detach_log_mb)", sp.max >> 20));
+			why = Some(format!("past {max_mb} MB (jobs.detach_log_mb)"));
 		} else if bytes > RANGES_BYTES {
 			data.clear();
 			why = Some("in more pieces than this node holds for an origin that is away".into());
@@ -783,6 +785,8 @@ pub(crate) struct Record {
 	pub keep_remote: bool,
 	/// The executor paces its frames (`JobSpec.window`).
 	pub window: bool,
+	/// The executor reads `JobMsg::Adjust`.
+	pub adjust: bool,
 	/// No client waits for it: a stop leaves it, and no grace for a client ends it.
 	pub detached: bool,
 	/// The run of the executor's daemon it went to (`NodeInfo.instance`).
@@ -814,7 +818,7 @@ fn file(paths: &Paths, job: JobId, ext: &str) -> PathBuf {
 }
 
 /// Write `bytes` to `p` by rename, mode 600, in a folder only this user reads.
-fn put(p: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn put(p: &Path, bytes: &[u8]) -> Result<()> {
 	let d = p.parent().context("no folder")?;
 	fsx::private_dir(d)?;
 	let mut tmp = tempfile::NamedTempFile::new_in(d)?;
@@ -895,7 +899,7 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 }
 
 /// The bytes of `p`, if it holds at most `max`.
-fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
 	let mut b = Vec::new();
 	fs::File::open(p).ok()?.take(max + 1).read_to_end(&mut b).ok()?;
 	(b.len() as u64 <= max).then_some(b)

@@ -226,9 +226,11 @@ pub(crate) fn spawn_command(node: &Node, cmd: String, from: &str, n: Notice) {
 		return;
 	}
 	// A late notice is noise: one that finds every command slot taken is dropped, not queued.
-	let Ok(slot) = node.notify_slots.clone().try_acquire_owned() else {
+	let slot = node.notify_slots.clone();
+	// This one and the node's own count too.
+	if std::sync::Arc::strong_count(&slot) - 1 > node.cfg().limits.notify_commands.max(1) as usize {
 		return debug!(from = %from, "dropped a notice: notify commands are all busy");
-	};
+	}
 	// Values travel only in the environment, never in the command text; NUL cannot be in either.
 	let clean = |s: &str| s.replace('\0', "");
 	let mut env: Vec<(String, String)> = node.desktop_now().into_iter().collect();

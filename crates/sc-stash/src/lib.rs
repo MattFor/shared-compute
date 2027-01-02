@@ -32,7 +32,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
@@ -76,7 +76,7 @@ type Drops = BTreeMap<(String, MsgId), (Option<String>, u64)>;
 
 /// Both roles of one node.
 pub struct Stash {
-	cfg: Arc<Config>,
+	cfg: RwLock<Arc<Config>>,
 	paths: Paths,
 	/// Where items held for others live.
 	dir: PathBuf,
@@ -174,7 +174,7 @@ impl Stash {
 		}
 		let drops = Mutex::new(load_drops(&paths.received()));
 		Self {
-			cfg,
+			cfg: RwLock::new(cfg),
 			paths,
 			dir,
 			tx: tx.into(),
@@ -186,6 +186,15 @@ impl Stash {
 			arrived: Mutex::default(),
 			drops,
 		}
+	}
+
+	fn cfg(&self) -> Arc<Config> {
+		self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+	}
+
+	/// Decide by `cfg` from now on; what is held or arriving stays. `stash.dir` is read only at the start.
+	pub fn reload(&self, cfg: Arc<Config>) {
+		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
 	}
 
 	/// Hand `paths` (files or folders) to `node` for good as drop `drop_id`: the same verified transfer as `put`,
@@ -223,7 +232,7 @@ impl Stash {
 
 	/// Delete received drops older than `files.keep_days` (0 keeps them); the daemon calls this hourly.
 	pub fn expire_received(&self) {
-		let days = self.cfg.files.keep_days;
+		let days = self.cfg().files.keep_days;
 		if days == 0 {
 			return;
 		}
@@ -449,7 +458,7 @@ impl Stash {
 			bail!("nothing to send")
 		}
 		// Looped-back blobs would be ambiguous between the two roles, and local files need no transfer.
-		if node == self.cfg.name {
+		if node == self.cfg().name {
 			bail!("{node} is this node: its files are already here")
 		}
 		let p = paths.clone();
@@ -480,7 +489,7 @@ impl Stash {
 	}
 
 	fn pick_holder(&self, on: Option<String>, total: u64, nodes: &[NodeStatus]) -> Result<String> {
-		let me = &self.cfg.name;
+		let me = &self.cfg().name.clone();
 		// Its `Stored` answer may free the local copy: only a node this one chose to stash on is asked.
 		let granted = |n: &NodeStatus| n.send.iter().any(|g| g == "store");
 		// A node holding its own stash would also make looped-back frames ambiguous between the two roles.
@@ -877,11 +886,11 @@ impl Stash {
 		if lists.keys().filter(|(o, _)| o == from).count() >= MAX_LISTS_PER_NODE {
 			bail!(
 				"{} is still taking another file list from {from}: try again shortly",
-				self.cfg.name
+				self.cfg().name
 			)
 		}
 		if lists.len() >= MAX_LISTS {
-			bail!("{} is taking other file lists: try again shortly", self.cfg.name)
+			bail!("{} is taking other file lists: try again shortly", self.cfg().name)
 		}
 		let list = List {
 			name,
@@ -910,29 +919,30 @@ impl Stash {
 	/// Check an offer against every limit here (`group`'s too) and reserve its room; the answers to send.
 	fn offer(&self, from: &str, item: MsgId, o: Offered, group: Option<&GroupConfig>) -> Result<Vec<StashMsg>> {
 		let Offered { name, files, drop } = o;
-		let st = &self.cfg.stash;
+		let cfg = self.cfg();
+		let st = &cfg.stash;
 		if st.max_gb == 0 && !drop {
-			bail!("{} does not hold files for other nodes", self.cfg.name)
+			bail!("{} does not hold files for other nodes", self.cfg().name)
 		}
 		if !sc_config::is_name(from) {
 			bail!("bad origin name")
 		}
 		check_list(&files)?;
 		let total = files.iter().filter(|f| is_data(f)).map(|f| f.size).sum::<u64>();
-		if drop && files.len() as u64 > self.cfg.files.max_files {
+		if drop && files.len() as u64 > self.cfg().files.max_files {
 			bail!(
 				"{} entries are over the {} entry limit for files sent to {}",
 				files.len(),
-				self.cfg.files.max_files,
-				self.cfg.name
+				self.cfg().files.max_files,
+				self.cfg().name
 			)
 		}
-		let max = self.cfg.files.max_mb;
+		let max = self.cfg().files.max_mb;
 		if drop && total > max.saturating_mul(MB) {
 			bail!(
 				"{} MB is over the {max} MB limit for files sent to {}",
 				total.div_ceil(MB),
-				self.cfg.name
+				self.cfg().name
 			)
 		}
 		if let Some(g) = group.filter(|g| drop && g.files_max_mb > 0)
@@ -943,7 +953,7 @@ impl Stash {
 				total.div_ceil(MB),
 				g.files_max_mb,
 				g.name,
-				self.cfg.name
+				self.cfg().name
 			)
 		}
 		let mut held = lock(&self.held);
@@ -969,7 +979,7 @@ impl Stash {
 		if !drop
 			&& self.held_bytes(|_| true).saturating_add(reserved).saturating_add(total) > st.max_gb.saturating_mul(GB)
 		{
-			bail!("no room: {} holds at most {} GB for others", self.cfg.name, st.max_gb)
+			bail!("no room: {} holds at most {} GB for others", self.cfg().name, st.max_gb)
 		}
 		// Counted by the group each item was stored for, so names a group introduces later cannot dodge it.
 		if let Some(g) = group.filter(|g| !drop && g.stash_max_gb > 0) {
@@ -983,7 +993,7 @@ impl Stash {
 			if used.saturating_add(reserved).saturating_add(total) > g.stash_max_gb.saturating_mul(GB) {
 				bail!(
 					"no room: {} holds at most {} GB for group {} (its stash_max_gb)",
-					self.cfg.name,
+					self.cfg().name,
 					g.stash_max_gb,
 					g.name
 				)
@@ -997,13 +1007,13 @@ impl Stash {
 		if vfs.free.saturating_sub(promised).saturating_sub(total) < st.min_free_gb.saturating_mul(GB) {
 			bail!(
 				"not enough free disk: {} keeps {} GB free",
-				self.cfg.name,
+				self.cfg().name,
 				st.min_free_gb
 			)
 		}
 		// Empty files cost no space but an inode each: keep a twentieth of them free.
 		if vfs.inodes > 0 && vfs.inodes_free.saturating_sub(entries) < vfs.inodes / 20 {
-			bail!("not enough free inodes on {}", self.cfg.name)
+			bail!("not enough free inodes on {}", self.cfg().name)
 		}
 		let partial = base.join(from).join(format!(".partial-{item}"));
 		let _ = fs::remove_dir_all(&partial);
@@ -1076,7 +1086,7 @@ impl Stash {
 			let entry = StashEntry {
 				id: item.to_string(),
 				name: h.name.clone(),
-				holder: self.cfg.name.clone(),
+				holder: self.cfg().name.clone(),
 				size: h.inc.total,
 				files: h.inc.files.len() as u64,
 				created_ms: now_ms(),
@@ -1156,7 +1166,7 @@ impl Stash {
 		held: &HashMap<(String, MsgId), Held>,
 		files: &[FileEntry],
 	) -> Result<()> {
-		let node_mb = self.cfg.limits.files_mb_per_node;
+		let node_mb = self.cfg().limits.files_mb_per_node;
 		let total = charged(files);
 		let mut drops = lock(&self.drops);
 		drops.retain(|(o, i), _| self.received_dir(o, *i).is_dir());
@@ -1175,13 +1185,13 @@ impl Stash {
 		if from_node.len() >= MAX_KEPT_DROPS {
 			bail!(
 				"no room: {} keeps at most {MAX_KEPT_DROPS} drops from one node until older ones expire",
-				self.cfg.name
+				self.cfg().name
 			)
 		}
 		if from_node.into_iter().fold(total, u64::saturating_add) > node_mb.saturating_mul(MB) {
 			bail!(
 				"no room: {} keeps at most {node_mb} MB of files from one node (limits.files_mb_per_node)",
-				self.cfg.name
+				self.cfg().name
 			)
 		}
 		let Some(g) = group else { return Ok(()) };
@@ -1203,14 +1213,14 @@ impl Stash {
 		if from_group.len() >= MAX_KEPT_DROPS {
 			bail!(
 				"no room: {} keeps at most {MAX_KEPT_DROPS} drops from group {} until older ones expire",
-				self.cfg.name,
+				self.cfg().name,
 				g.name
 			)
 		}
 		if from_group.into_iter().fold(total, u64::saturating_add) > group_mb.saturating_mul(MB) {
 			bail!(
 				"no room: {} keeps at most {group_mb} MB of files from group {} (its files_total_mb)",
-				self.cfg.name,
+				self.cfg().name,
 				g.name
 			)
 		}
@@ -2047,7 +2057,7 @@ mod tests {
 	fn relay(mut rx: mpsc::Receiver<(String, StashFrame)>, from: &'static str, to: Arc<Stash>, hook: Option<Hook>) {
 		tokio::spawn(async move {
 			while let Some((dest, mut f)) = rx.recv().await {
-				if dest != to.cfg.name {
+				if dest != to.cfg().name {
 					continue;
 				}
 				if let Some(h) = &hook {
@@ -2320,6 +2330,45 @@ mod tests {
 			assert!(format!("{err:#}").contains(why), "{err:#}");
 			assert!(data.join("a/b/c.txt").exists());
 		}
+	}
+
+	/// A holder decides each offer and the age of a drop by the config in force.
+	#[tokio::test]
+	async fn a_reload_changes_what_is_taken() {
+		let home = tempfile::tempdir().unwrap();
+		let (tx, mut rx) = mpsc::channel(16);
+		let b = Stash::new(cfg("b", 0, 0), Paths::from_home(home.path()), tx);
+		let mut offered = async |drop| {
+			let msg = StashMsg::Offer {
+				name: "x".into(),
+				files: vec![FileEntry {
+					path: "x".into(),
+					hash: vec![1; 32],
+					size: 2 * MB,
+					mode: 0o644,
+					..Default::default()
+				}],
+				total: 2 * MB,
+				drop,
+				parts: 0,
+			};
+			let item = MsgId::random();
+			b.deliver("a", StashFrame { item, seq: 0, msg });
+			matches!(rx.recv().await.unwrap().1.msg, StashMsg::Accepted)
+		};
+		assert!(!offered(false).await, "it holds nothing for others");
+		let mut c = (*cfg("b", 1, 0)).clone();
+		b.reload(Arc::new(c.clone()));
+		assert!(offered(false).await);
+		c.files.max_mb = 1;
+		b.reload(Arc::new(c.clone()));
+		assert!(!offered(true).await, "over files.max_mb");
+		(c.files.max_mb, c.limits.files_mb_per_node) = (2, 1);
+		b.reload(Arc::new(c.clone()));
+		assert!(!offered(true).await, "over limits.files_mb_per_node");
+		c.limits.files_mb_per_node = 3;
+		b.reload(Arc::new(c));
+		assert!(offered(true).await);
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]

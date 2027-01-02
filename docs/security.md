@@ -238,8 +238,8 @@ directly or kept by its executor, is bounded by `jobs.max_download_mb` and `file
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but
 `Cancel`, `Got`, `Resume` and `Window`, which are handled at once and never kept. The output of a detached job waits for
 its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
-and never for a group peer. Its results wait there too, in a folder of mode 700. While 256 such jobs wait, or one does and
-less than 5 GB is free, no new one is taken.
+and never for a group peer. Its results wait there too, in a folder of mode 700. While `jobs.detach_held_jobs`
+such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no new one is taken.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
@@ -349,7 +349,7 @@ What it does not cover:
   (`jobs.workspace_max_gb` is enforced after the job). CPU is bounded by `nice`, `ionice` and `taskset`; a podman
   container keeps its client's `nice` value and CPUs and adds `--cpus`, a CPU time quota.
 - The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job outlives a daemon that
-  dies, but only up to its own `--timeout` (the job's timeout or `jobs.max_runtime_s`), and the next daemon start for
+  dies, but only up to its own `--timeout` (`jobs.max_runtime_s`, or less for a group), and the next daemon start for
   that node removes any container it left behind (matched by a label unique to that node's state folder).
 - podman without a systemd user session: rootless podman then falls back to `cgroupfs` and ignores the memory, pid
   and CPU limits without an error, even with `--cgroup-manager=systemd`. The probe counts podman as a sandbox only
@@ -647,7 +647,7 @@ on `config.toml.lock` from its read to its write, and writes through a new tempo
 
 ## MCP tools
 
-A message can talk a model into calling any MCP tool, so the server keeps three rules (`docs/agents.md`, MCP server):
+A message can talk a model into calling any MCP tool, so the server keeps four rules (`docs/agents.md`, MCP server):
 
 - `run_job` and `run_agent` run any command on the machine they land on, as its user. A job any MCP tool starts never
   lands on this node: placement leaves it out, `on` naming it is refused, and a daemon from before that rule is
@@ -660,6 +660,9 @@ A message can talk a model into calling any MCP tool, so the server keeps three 
   every destination (`fetch_url`, `pull_path`, `stash_get`), every source (`send_message` attachments,
   `push_files`, `stash_put`) and `run_job`'s folder with its synced root, on the real path. `fetch_url` saves no file
   named with a leading `.`. A hidden folder deeper in a project (`~/work/app/.github`) stays open.
+- `settings` changes only bounded keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and `[workspace]` that
+  `config set` takes too. It has no folder list, no right, no command and no address, and nothing of the sections that
+  bound what other nodes and messages may do here. The daemon logs each change with the old and the new value.
 - No tool changes who is trusted through the daemon. The path rule keeps the file tools away from the files that
   hold that trust (`config.toml`, `identity.key`, `~/.ssh/authorized_keys`). A job on another of the person's
   machines runs as that machine's user and can change that machine's own files; that is what `jobs` grants.
@@ -958,8 +961,9 @@ job from that node, and more:
   source's list of live sessions (`Keep`) removes the rest; at the limit, what its earlier runs staged makes room; a
   staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage
   here, or `[handoff]` is off, what it staged goes within 30 s.
-- **Who changes it.** `[handoff]` is in `config.toml`. No hook and no MCP tool can change it or start a move:
-  `handoff now` and `handoff to` are CLI commands, and the MCP file tools never reach shared-compute's own folders.
+- **Who changes it.** `[handoff]` is in `config.toml`. No hook can change it, and MCP's `settings` only the bounded keys
+  `config set` takes. Neither starts a move: `handoff now` and `handoff to` are CLI commands, and the MCP file tools never
+  reach shared-compute's own folders.
 - **A planned handover.** `handoff to NODE` goes only to a node that passes the same checks, and the target's own files
   set the permission mode there too. An agent may run it, so an agent can start one more agent on such a node, or on
   this one, where `[handoff]` need not be on. It could already run any command here, and jobs there. The brief is

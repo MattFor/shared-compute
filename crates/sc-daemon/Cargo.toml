@@ -38,6 +38,7 @@ mdns-sd.workspace = true
 if-addrs.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

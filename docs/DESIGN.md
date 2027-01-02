@@ -681,7 +681,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   without `exclusive = true` takes jobs side by side there. A job admitted in slots mode before a reload to load
   mode holds no runner or GPU lock, so one load-mode job can run beside it on that device until it ends.
 
-  A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
+  A config reload switches `jobs.admit`. A job already running or
   waiting keeps the mode it began in, and the new mode's ceiling does not count it.
 
   A load-mode node that fills up or gets room again sends a heartbeat at once instead of at the next interval: at
@@ -796,8 +796,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     beside the workspaces (`.scratch-<job>`, mode 700), and sends them from there. While that copy fails (a full disk)
     the lock stays, and it tries again every 60 s. A command that failed or ran out of time is held the same way, so that
     its output and the reason arrive; one that was cancelled is not. Held jobs count as no job before its start
-    (`pending_*`), and `drain --wait` does not wait for them. While 256 ended detached jobs are held, or one is and less
-    than 5 GB of disk is free, the executor refuses new detached jobs; what it holds stays. The ranges may take 32 MiB of memory: output in
+    (`pending_*`), and `drain --wait` does not wait for them. While `jobs.detach_held_jobs` (256) ended detached jobs are held,
+    or one is and less than `jobs.detach_min_free_gb` (5) of disk is free, the executor refuses new detached jobs; what it holds stays. The ranges may take 32 MiB of memory: output in
     smaller pieces than that holds is dropped as past the cap. A frame goes out once the origin has room for it
     (Window), from the disk, and no replay bound counts it the first time. While a job is held and its origin is
     reachable, its last frame goes out again every 60 s, and an origin that no longer has the job answers `Got`: the one
@@ -812,16 +812,25 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     may still run there until the grace ends: a retried command must bear running twice.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
-    soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. A job without a retry
+    soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
+    kept in `<state>/given-up/<job>`, so a later daemon sends the `Cancel` too. It goes without custody, since one that
+    comes late would end the next run there, and again every 2 s with a `Window`, until the node answers that it does not
+    hold the job. The job does not go to that node before, nor while its `Submit` may still arrive. After 8 days this node
+    forgets it: the other one ended the run itself by then. A node that is reachable is not silent, and the time counts
+    anew from a restart of the daemon, whose links get at least 10 s. A job without a retry
     left stays `away` until `detach_grace_s`, since its node may still finish it. Its session then gets one message that
-    names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now.
+    names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now. The message comes after
+    the job's `lost_after_s`, or that of the config where the job has 0. The note of a job that is `away` says what
+    becomes of it.
   - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
     detached job or array, and the time limit of any job this node asked for. They hold at once, for a job that is `away`
     too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
     that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
     origin sends `Adjust` (feature `job_adjust`); the executor counts from the command's start, keeps its own and the
-    group's limits, and answers `Adjusted` with what holds now. A limit that is already past ends the job as any time limit
-    does. An older node keeps the old limit, and the answer says so.
+    group's limits, and answers `Adjusted` with what holds now. Only the job's origin gets one. A limit that is already past
+    ends the job as any time limit does. An older node keeps the old limit, and the answer says so. A node that is away
+    keeps it too; of a detached job it gets the new one when it is back. No answer within 5 s is an error. `--tell` takes
+    the session that asks (`JobChange.session`), else the one before. One job of an array has no settings of its own.
   - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
     ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
     unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
@@ -1069,8 +1078,8 @@ machines the operator does not control (group peers); the owner's own machines k
   else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
   The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
-- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with `--timeout` set to the job's runtime limit
-  (its `timeout_s`, else `jobs.max_runtime_s`, lowered by any group limit), `--label shared-compute.node=<hash of this
+- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with `--timeout` set to the longest limit the job may
+  get (`jobs.max_runtime_s`, lowered by any group limit; an `Adjust` goes no further), `--label shared-compute.node=<hash of this
   node's state folder>`, the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
@@ -2017,7 +2026,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs).
+  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `given-up/` (see A node
+  that went silent).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2069,7 +2079,7 @@ its own and with no output, and waits for it: the stop ends that job, the copy s
 `StatusInfo.restart_for` names the parts of the file that the daemon read and applies only after a restart; the CLI
 prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
-previous config. `config get` shows which keys need `--restart`.
+previous config.
 
 ### PATH
 
@@ -2132,9 +2142,7 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   or the file.
 - `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
   value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
-  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
-  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
-  holds the table and that list together.
+  daemon then reloads.
 - `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
   `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
   A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
@@ -2142,7 +2150,10 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
 - **Every key holds at once.** `config set` never asks for a restart, since a restart ends the jobs that run here. Each part
   reads the config in force when it decides: a job that waits for a slot, memory or load is judged again, a wait under
   way takes the new time, counted from its beginning, and what already runs goes on under a smaller cap. The limits a job
-  started with (CPUs, memory, niceness) stay its own.
+  started with (CPUs, memory, niceness, time) stay its own; `Adjust` changes its time. `Node::reload` hands the config to
+  the executor, the origin and the stash. Only `[[capability]]`, `stash.dir`, `[tunnel]`, `[env]` and two limits of
+  `[listen]` wait for a restart, and a test holds that none of them is in the table. A runner stays since a job placed for
+  it would else run beside it, and the stash folder since what it holds must stay in reach.
 - **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
   `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
   no folder list, and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
@@ -2183,6 +2194,8 @@ orphan_grace_s = 60
 lost_after_s = 300              # silence of its node, until a detached job with a retry left runs again elsewhere
 detach_grace_s = 86400          # the same for a detached job
 detach_log_mb = 1024
+detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
+detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
@@ -2949,15 +2962,17 @@ shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared]
-                   [--detach [--retries N] [--quiet] [--array N | --each FILE] [--parallel N]] -- CMD...
+                   [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
+                    [--parallel N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
-shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
-shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`
                                                    output and end of a detached job (Jobs, Detached jobs)
+shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
+shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
+                                                   each when one of them is empty or has a line break
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID

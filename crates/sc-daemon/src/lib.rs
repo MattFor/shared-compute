@@ -356,7 +356,6 @@ async fn serve(
 		.unwrap_or_default();
 	let info = node::info_of(
 		&cfg,
-		&cfg,
 		caps.clone(),
 		hb.load.clone(),
 		executor.slots(),
@@ -384,7 +383,6 @@ async fn serve(
 	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
-	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let handoff = Mutex::new(handoff::Handoff::started(&paths));
@@ -424,7 +422,7 @@ async fn serve(
 		shutdown: watch::channel(false).0,
 		stash_q,
 		quotas: Default::default(),
-		notify_slots,
+		notify_slots: Default::default(),
 		listen: Default::default(),
 		listen_edit: Default::default(),
 		listen_changed: Notify::new(),
@@ -580,6 +578,7 @@ async fn accept_links(mesh: Mesh, mut l: local::Listener) {
 fn job_custody(f: &JobFrame) -> bool {
 	match f.msg {
 		JobMsg::Error { .. } => f.seq != 0,
+		JobMsg::Cancel => f.seq != sc_jobs::CANCEL_GIVEN_UP,
 		_ => matches!(
 			f.msg,
 			JobMsg::Submit(_)
@@ -588,7 +587,6 @@ fn job_custody(f: &JobFrame) -> bool {
 				| JobMsg::InputsDone
 				| JobMsg::Exited { .. }
 				| JobMsg::Done
-				| JobMsg::Cancel
 				| JobMsg::Kept { .. }
 				| JobMsg::Rejected { .. }
 				| JobMsg::Resume { .. }
@@ -606,6 +604,11 @@ fn what_a_job_waits_for_goes_with_custody() {
 	};
 	assert!(job_custody(&f(3, JobMsg::Need { paths: vec![] })));
 	assert!(job_custody(&f(4, JobMsg::InputsDone)));
+	assert!(job_custody(&f(0, JobMsg::Cancel)));
+	assert!(
+		!job_custody(&f(sc_jobs::CANCEL_GIVEN_UP, JobMsg::Cancel)),
+		"late, it would end the job's next run"
+	);
 	let reason = String::new();
 	assert!(
 		!job_custody(&f(0, JobMsg::Error { reason, lost: true })),

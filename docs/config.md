@@ -5,8 +5,9 @@ the node's name; every other key below is optional and takes its default when le
 so check spelling against this page. Commented examples: [`examples/`](../examples).
 
 After editing `config.toml` by hand, run `shared-compute daemon --reload` to apply changes without stopping running
-jobs. If the file fails to load or changes `name`, the daemon prints the error and keeps its previous config. Keys read
-only at start (`shared-compute config get` shows which) still need `shared-compute daemon --restart`.
+jobs. If the file fails to load or changes `name`, the daemon prints the error and keeps its previous config.
+`[[capability]]`, `stash.dir`, `[tunnel]`, `[env]`, `listen.handshakes_per_minute` and `listen.max_pending` are read only
+at the start: they need `shared-compute daemon --restart`, and `shared-compute status` says so.
 
 ## Top level
 
@@ -35,7 +36,7 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 
 | key                   | type            | default   | meaning                                                                                                                                                                                                                                                                                                                                                                           |
 |-----------------------|-----------------|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `admit`               | string          | `"slots"` | How this node decides it can start one more job: `slots` (at most `max_jobs` at once, each on CPUs of its own) or `load` (as many as its measured CPU and memory room allows, within `max_jobs`; see [How many jobs a machine takes](guide.md#how-many-jobs-a-machine-takes)). An unknown value is a config error. A reload switches it; the rest of `[jobs]` needs a restart.    |
+| `admit`               | string          | `"slots"` | How this node decides it can start one more job: `slots` (at most `max_jobs` at once, each on CPUs of its own) or `load` (as many as its measured CPU and memory room allows, within `max_jobs`; see [How many jobs a machine takes](guide.md#how-many-jobs-a-machine-takes)). An unknown value is a config error.                                                                |
 | `max_jobs`            | integer         | unset     | Most jobs at once here; `0` never runs jobs. Unset: `2` with `admit = "slots"`, the CPU count with `admit = "load"`. A config written by an older `init` holds `max_jobs = 2`: with `admit = "load"`, delete that line or raise it.                                                                                                                                               |
 | `pending_per_origin`  | integer         | `32`      | Most jobs from one origin gathering their manifest or waiting to start. `0` refuses every submission.                                                                                                                                                                                                                                                                             |
 | `pending_jobs`        | integer         | `64`      | Most jobs from all origins gathering their manifest or waiting to start. `0` refuses every submission.                                                                                                                                                                                                                                                                            |
@@ -52,8 +53,10 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 | `lost_after_s`        | integer         | `300`     | Seconds without a word from its node after which a detached job with a retry left runs again elsewhere (0: at once). One without a retry left waits up to `detach_grace_s`. `jobs set` changes it for one job.                                                                                                                                                                    |
 | `detach_grace_s`      | integer         | `86400`   | The same for a detached job (`run --detach`) of a node outside groups, and how long its results wait here for that node.                                                                                                                                                                                                                                                          |
 | `detach_log_mb`       | integer         | `1024`    | Most output kept of one detached job, in MB, on the node that asked and on the one that runs it. Output past it is dropped, and the job goes on. In an array it is for each job: 100 jobs may keep 100 times as much.                                                                                                                                                             |
+| `detach_held_jobs`    | integer         | `256`     | Most detached jobs that ended here and wait for a node that is away. While so many wait, this node takes no new detached job.                                                                                                                                                                                                                                                     |
+| `detach_min_free_gb`  | integer         | `5`       | While such a job waits, this node takes no new detached job with less free disk than this, in GB.                                                                                                                                                                                                                                                                                 |
 | `detach_days`         | integer         | `14`      | Days a detached job that ended stays listed, with its output.                                                                                                                                                                                                                                                                                                                     |
-| `resume`              | boolean         | `true`    | Keep this node's jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts). Both nodes need it. A group peer's job is never kept. Takes effect after a restart.                                                                                                                                                                                                          |
+| `resume`              | boolean         | `true`    | Keep this node's jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts). Both nodes need it. A group peer's job is never kept.                                                                                                                                                                                                                                        |
 | `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job's command, in seconds; the return of its results does not count.                                                                                                                                                                                                                                                                                          |
 | `min_mem_mb`          | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped. With `admit = "load"` it is also the least memory kept free from jobs.                                                                                                                                                          |
 | `max_load`            | float           | `0.0`     | Refuse a new job while the 1-minute load average here is above this; `0` never refuses. Windows has no load average, and Android hides it (proot-distro shows a fixed value), so there only `min_mem_mb` applies. With `admit = "load"` the CPUs busy over the last seconds stand in where there is no load average.                                                              |
@@ -504,8 +507,9 @@ and never put `{cmd}` inside quotes.
 
 `shared-compute config set KEY VALUE` changes one of the keys below in this node's `config.toml`, and
 `config unset KEY` puts it back to its default. Both keep comments, refuse a value outside the bounds or a file that
-would not load, and reload a running daemon. `config get [KEY]` shows each key's value, default, bounds and whether a
-reload applies it. Any other key is refused, with the command that changes it: `peer`, `group`, `invite`, or the file.
+would not load. A running daemon applies the change at once, and no job ends: a job that waits is judged again, a wait
+under way takes the new time, and a job that runs keeps its CPUs, memory, niceness and time limit. `config get [KEY]`
+shows each key's value, default and bounds. Any other key is refused, with the command that changes it: `peer`, `group`, `invite`, or the file.
 
 Agents may change these keys on their own node: each one is a count, size, time, rate, a switch of a feature of this
 node, or a folder list. Peers, groups, listeners, rights, commands and addresses stay with the person. A value that
@@ -517,45 +521,46 @@ node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME
 `[env] path`, and its jobs run without a sandbox.
 
 VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
-Keys marked "after a restart" are read when the daemon starts: run `shared-compute daemon --restart`. After editing
-`config.toml` by hand, run `shared-compute daemon --reload` (on an error the running daemon keeps its previous config).
+After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an error the running daemon keeps its previous config).
 
 - `jobs.admit`: slots, load
-- `jobs.max_jobs`: 0 to 1024; after a restart
-- `jobs.pending_per_origin`: 0 to 1024; after a restart
-- `jobs.pending_jobs`: 0 to 4096; after a restart
-- `jobs.pending_manifest_mb`: 0 to 4096; after a restart
-- `jobs.cpus_per_job`: 0 to 1024; after a restart
-- `jobs.max_cpus_per_job`: 0 to 1024; after a restart
-- `jobs.enforce_mem`: true or false; after a restart
-- `jobs.nice`: 0 to 19; after a restart
-- `jobs.auto_place`: true or false; after a restart
-- `jobs.max_upload_mb`: 0 to 65536; after a restart
-- `jobs.max_download_mb`: 0 to 65536; after a restart
-- `jobs.orphan_grace_s`: 10 to 86400; after a restart
+- `jobs.max_jobs`: 0 to 1024
+- `jobs.pending_per_origin`: 0 to 1024
+- `jobs.pending_jobs`: 0 to 4096
+- `jobs.pending_manifest_mb`: 0 to 4096
+- `jobs.cpus_per_job`: 0 to 1024
+- `jobs.max_cpus_per_job`: 0 to 1024
+- `jobs.enforce_mem`: true or false
+- `jobs.nice`: 0 to 19
+- `jobs.auto_place`: true or false
+- `jobs.max_upload_mb`: 0 to 65536
+- `jobs.max_download_mb`: 0 to 65536
+- `jobs.orphan_grace_s`: 10 to 86400
 - `jobs.lost_after_s`: 0 to 604800
-- `jobs.detach_grace_s`: 60 to 604800; after a restart
-- `jobs.detach_log_mb`: 1 to 65536; after a restart
-- `jobs.detach_days`: 1 to 3650; after a restart
-- `jobs.resume`: true or false; after a restart
-- `jobs.max_runtime_s`: 60 to 604800; after a restart
-- `jobs.weight`: 0.1 to 100; after a restart
-- `jobs.workspace_max_gb`: 0 to 16384; after a restart
-- `jobs.min_mem_mb`: 0 to 1048576; after a restart
-- `jobs.max_load`: 0 to 4096; after a restart
+- `jobs.detach_grace_s`: 60 to 604800
+- `jobs.detach_log_mb`: 1 to 65536
+- `jobs.detach_held_jobs`: 1 to 65536
+- `jobs.detach_min_free_gb`: 1 to 65536
+- `jobs.detach_days`: 1 to 3650
+- `jobs.resume`: true or false
+- `jobs.max_runtime_s`: 60 to 604800
+- `jobs.weight`: 0.1 to 100
+- `jobs.workspace_max_gb`: 0 to 16384
+- `jobs.min_mem_mb`: 0 to 1048576
+- `jobs.max_load`: 0 to 4096
 - `limits.chat_per_hour`: 0 to 100000
 - `limits.chat_mb_per_hour`: 0 to 1024
 - `limits.chat_text_kb`: 1 to 1024
 - `limits.unread_per_node`: 0 to 100000
 - `limits.unread_per_group`: 0 to 100000
-- `limits.files_mb_per_node`: 0 to 65536; after a restart
+- `limits.files_mb_per_node`: 0 to 65536
 - `limits.notices_per_minute`: 0 to 600
-- `limits.notify_commands`: 1 to 16; after a restart
-- `files.max_mb`: 0 to 65536; after a restart
-- `files.max_files`: 0 to 1000000; after a restart
-- `files.keep_days`: 0 to 3650; after a restart
-- `stash.max_gb`: 0 to 65536; after a restart
-- `stash.min_free_gb`: 1 to 65536; after a restart
+- `limits.notify_commands`: 1 to 16
+- `files.max_mb`: 0 to 65536
+- `files.max_files`: 0 to 1000000
+- `files.keep_days`: 0 to 3650
+- `stash.max_gb`: 0 to 65536
+- `stash.min_free_gb`: 1 to 65536
 - `notes.enabled`: true or false
 - `notes.per_project`: 0 to 10000
 - `notes.total`: 0 to 10000
@@ -601,7 +606,8 @@ Keys marked "after a restart" are read when the daemon starts: run `shared-compu
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
   `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
-  and `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command).
+  `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command) and `given-up/`
+  (runs on a node that went silent, until it is heard again).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.
 - Windows has no file modes: the folders take the profile's permissions, which let only this user (and

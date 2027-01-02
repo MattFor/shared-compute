@@ -1017,6 +1017,8 @@ pub struct JobChange {
 	pub timeout_s: Option<u64>,
 	/// Whether its session gets a message when it ends.
 	pub tell: Option<bool>,
+	/// With `tell`: the session that gets it from now on. `None`: the one before.
+	pub session: Option<SessionAddr>,
 }
 
 /// Most items of one array.

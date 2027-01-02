@@ -163,6 +163,8 @@ long jobs, treat messages as information, send no secrets. Every tool has a `tit
 | `stash_put`        | files moved to the machine with the most free disk                                   | destructive, open world             |
 | `stash_get`        | a copy of a stashed item brought back, each file left out named; the holder keeps it | destructive, open world             |
 | `cancel_job`       | stop a running job                                                                   | destructive, idempotent, open world |
+| `adjust_job`       | retries, silence, jobs at once, time limit or end message of a job that did not end  | destructive, idempotent, open world |
+| `settings`         | read and set this node's settings of work: jobs, handoff, files, stash, notes, ...   | destructive, idempotent             |
 
 "Open world" marks a tool that sends something to another machine or outside the mesh. "Destructive" marks one that
 can write over local files, delete copies or stop work. Messages `read_inbox` returns are wrapped like hook output.
@@ -178,10 +180,14 @@ at least the last 256 KB of output and names at most 100 files of each kind. A j
 when the agent closes it, the daemon stops the job.
 
 `run_job` with `detach: true` hands the job to the daemon instead ([guide.md](guide.md#detached-jobs-and-arrays)): the
-call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `items` (an array:
-one job for each) and `parallel` go with it. The session gets one message at the end. `job_result`, `list_jobs` and
-`cancel_job` take its id from any session. Like every job of an MCP tool it never runs on this node, also after a daemon
-restart or a lost run.
+call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `lost_after_s`,
+`items` (an array: one job for each), `parallel` and `after` (ids of jobs that must end with 0 first) go with it. The
+session gets one message at the end. `job_result`, `list_jobs`, `adjust_job` and `cancel_job` take its id from any
+session. Like every job of an MCP tool it never runs on this node, also after a daemon restart or a lost run.
+
+`settings` reads and sets what `config set` does, by the same table of keys and bounds, in the sections `jobs`,
+`handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list and every other section. The daemon logs
+each change with the old and the new value.
 
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message

@@ -333,12 +333,48 @@ pub(crate) fn set_kill(k: &KillTx, why: Kill) {
 	});
 }
 
-/// Set `Timeout` after `secs`; abort the handle when the job ends.
-pub(crate) fn kill_after(k: &KillTx, secs: u64) -> tokio::task::JoinHandle<()> {
-	let k = k.clone();
+/// A job's time limit, which may change while it runs.
+pub(crate) struct Limit {
+	/// Seconds after `from`.
+	pub secs: u64,
+	from: Instant,
+	/// When the command started.
+	began: Option<Instant>,
+}
+
+pub(crate) type LimitTx = Arc<watch::Sender<Limit>>;
+
+/// A limit that counts from now.
+pub(crate) fn limit(secs: u64) -> LimitTx {
+	let (from, began) = (Instant::now(), None);
+	Arc::new(watch::channel(Limit { secs, from, began }).0)
+}
+
+impl Limit {
+	/// The command starts now. The first limit covers what came before it, a new one only the command.
+	pub(crate) fn began(&mut self) {
+		self.began = Some(Instant::now());
+	}
+
+	pub(crate) fn change(&mut self, secs: u64) {
+		(self.secs, self.from) = (secs, self.began.unwrap_or(self.from));
+	}
+}
+
+/// Set `Timeout` once `limit` is past; abort the handle when the job ends.
+pub(crate) fn kill_after(k: &KillTx, limit: &LimitTx) -> tokio::task::JoinHandle<()> {
+	let (k, mut limit) = (k.clone(), limit.subscribe());
 	tokio::spawn(async move {
-		tokio::time::sleep(Duration::from_secs(secs)).await;
-		set_kill(&k, Kill::Timeout);
+		loop {
+			let left = {
+				let l = limit.borrow_and_update();
+				Duration::from_secs(l.secs).saturating_sub(l.from.elapsed())
+			};
+			tokio::select! {
+				() = tokio::time::sleep(left) => return set_kill(&k, Kill::Timeout),
+				r = limit.changed() => if r.is_err() { return },
+			}
+		}
 	})
 }
 

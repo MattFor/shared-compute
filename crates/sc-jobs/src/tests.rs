@@ -22,6 +22,8 @@ mod ask;
 #[cfg(unix)]
 mod load;
 #[cfg(unix)]
+mod reload;
+#[cfg(unix)]
 mod resume;
 #[cfg(unix)]
 mod sandbox;

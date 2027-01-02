@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod silent;
 mod window;
 
 /// An executor alone that holds a finished job for `grace_s`, with its outgoing frames collected.
@@ -1324,6 +1325,30 @@ async fn a_job_whose_origin_never_comes_back_ends_and_a_late_one_is_refused() {
 	let e = run.await.unwrap().unwrap_err();
 	assert!(format!("{e:#}").contains("not held"), "{e:#}");
 	assert_eq!(net.records(), 0);
+}
+
+/// A job taken up waits for its client as long as the config in force says.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_for_a_client_takes_the_new_time() {
+	let net = Restarts::new(600, 600, true);
+	let (job, run, mut rx) = net.start(net.req("echo started; sleep 30"));
+	let first = net.origin();
+	let mut c = Client::default();
+	while c.lines() == 0 {
+		assert!(c.next(&first, job, &mut rx).await);
+	}
+	run.abort();
+	let _ = run.await;
+	let second = net.restart();
+	second.take_up();
+	eventually("it to wait", || second.running().len() == 1).await;
+	let mut alpha = rcfg("alpha", 0);
+	alpha.jobs.orphan_grace_s = 1;
+	second.reload(Arc::new(alpha));
+	eventually("it to be cancelled", || {
+		second.running().is_empty() && net.exec.running().is_empty()
+	})
+	.await;
 }
 
 /// A daemon set to off takes nothing up: it removes the records its predecessor left.

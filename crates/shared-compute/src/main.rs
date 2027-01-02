@@ -330,7 +330,7 @@ enum Cmd {
 		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop"])]
 		restart: bool,
 		/// Tell the running daemon to re-read config.toml without stopping running jobs; on an error it keeps its
-		/// previous config (`config get` shows which keys need `--restart`).
+		/// previous config (`status` names what needs `--restart`).
 		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop", "restart"])]
 		reload: bool,
 	},
@@ -573,6 +573,13 @@ struct RunArgs {
 	/// Run it again at most N times when its machine or a transfer was lost; the command must bear running twice.
 	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
 	retries: u32,
+	/// With a retry left, run it again elsewhere when its machine was silent for DUR: 90s, 10m, 2h (0: at once;
+	/// default: jobs.lost_after_s).
+	#[arg(long, value_name = "DUR", requires = "detach", value_parser = parse_duration_or_0)]
+	lost_after: Option<u64>,
+	/// Start it once detached job or array ID ended with 0 (repeatable); when that ends otherwise, this one failed.
+	#[arg(long, value_name = "ID", requires = "detach")]
+	after: Vec<String>,
 	/// No message to this agent session at the end.
 	#[arg(long, requires = "detach")]
 	quiet: bool,
@@ -580,7 +587,8 @@ struct RunArgs {
 	#[arg(long, value_name = "N", requires = "detach", conflicts_with = "each",
 		value_parser = clap::value_parser!(u32).range(1..=sc_proto::api::ARRAY_MAX as i64))]
 	array: Option<u32>,
-	/// Run it once for each line of FILE (`-`: stdin), as --array does; empty lines are left out.
+	/// Run it once for each line of FILE (`-`: stdin), as --array does; empty lines are left out. A file with NUL
+	/// bytes holds one item before each.
 	#[arg(long, value_name = "FILE", requires = "detach")]
 	each: Option<PathBuf>,
 	/// Most jobs of the array at once (default: as many as the machines take).
@@ -617,6 +625,41 @@ enum JobsCmd {
 		#[arg(long, value_name = "SECS")]
 		timeout: Option<u64>,
 	},
+	/// Change a job that did not end, at once and for good, and print what holds now.
+	#[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+	Set(JobSetArgs),
+	/// Print the items of an array, one to a line, for `run --each -`.
+	Items {
+		/// Array id, or a unique prefix.
+		job: String,
+		/// Only those that ended, and not with 0.
+		#[arg(long)]
+		failed: bool,
+	},
+}
+
+#[derive(Debug, Args)]
+struct JobSetArgs {
+	/// Job or array id, or a unique prefix. Of a job that is not detached only the time limit changes.
+	job: String,
+	/// Run it again at most N times when its machine or a transfer was lost.
+	#[arg(long, value_name = "N", group = "change")]
+	retries: Option<u32>,
+	/// With a retry left, run it again elsewhere when its machine was silent for DUR: 90s, 10m, 2h (0: at once).
+	#[arg(long, value_name = "DUR", group = "change", value_parser = parse_duration_or_0)]
+	lost_after: Option<u64>,
+	/// Most jobs of the array at once (0: as many as the machines take); what runs goes on.
+	#[arg(long, value_name = "N", group = "change")]
+	parallel: Option<u32>,
+	/// Time limit from the start of the command: 90s, 10m, 2h (0: the machine's own).
+	#[arg(long, value_name = "DUR", group = "change", value_parser = parse_duration_or_0)]
+	timeout: Option<u64>,
+	/// Message this agent session at the end (outside of one: the session that started the job).
+	#[arg(long, group = "change", conflicts_with = "quiet")]
+	tell: bool,
+	/// No message at the end.
+	#[arg(long, group = "change")]
+	quiet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -714,6 +757,11 @@ fn parse_duration(s: &str) -> Result<u64, String> {
 		Ok(n) if n > 0 => Ok(n.saturating_mul(mult)),
 		_ => Err(format!("{s:?} is not a duration like 90s, 10m or 2h")),
 	}
+}
+
+/// [`parse_duration`], and `0`.
+fn parse_duration_or_0(s: &str) -> Result<u64, String> {
+	if s.trim() == "0" { Ok(0) } else { parse_duration(s) }
 }
 
 /// An absolute version of `p` (relative to the current folder), without resolving symlinks.
@@ -910,6 +958,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Jobs {
 			cmd: Some(JobsCmd::Wait { jobs, timeout }),
 		} => return jobs::wait(&paths, &jobs, timeout, json).await,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Set(a)),
+		} => jobs::set(&paths, a, json).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Items { job, failed }),
+		} => jobs::items_of(&paths, &job, failed, json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
 			let job = sc_mcp::resolve_job(&mut c, &job).await?;

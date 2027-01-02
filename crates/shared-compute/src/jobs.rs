@@ -1,13 +1,13 @@
 //! Commands that move work and files: run, fetch, pull, push, stash, forward.
 
 use crate::out::{self, row};
-use crate::{RunArgs, StashCmd, absolute, expect_ok, unexpected};
+use crate::{JobSetArgs, RunArgs, StashCmd, absolute, expect_ok, unexpected};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_config::Paths;
 use sc_mcp::{JobOutcome, connect, human_bytes, stream};
 use sc_proto::Stream;
-use sc_proto::api::{ApiRequest, ApiResponse, Detach, JobEvent, RunRequest, StashEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, Detach, JobChange, JobEvent, JobSummary, RunRequest, StashEvent};
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -59,13 +59,18 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		} else {
 			sc_mcp::my_session(paths, &mut c).await
 		};
+		let mut after = Vec::new();
+		for j in &a.after {
+			after.push(sc_mcp::resolve_job(&mut c, j).await?);
+		}
 		let (retries, parallel, count) = (a.retries, a.parallel, items.len());
 		req.detach = Some(Detach {
 			retries,
 			items,
 			parallel,
 			tell,
-			..Default::default()
+			lost_after_s: a.lost_after,
+			after,
 		});
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,
@@ -87,7 +92,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	stream_job(paths, req, a.raw).await
 }
 
-/// The items of `--each`: the lines of `file` (`-`: stdin) that are not empty.
+/// The items of `--each`: the lines of `file` (`-`: stdin) that are not empty, or what stands before each NUL.
 fn items(file: &std::path::Path) -> Result<Vec<String>> {
 	let text = if file.as_os_str() == "-" {
 		std::io::read_to_string(std::io::stdin())
@@ -95,11 +100,89 @@ fn items(file: &std::path::Path) -> Result<Vec<String>> {
 		std::fs::read_to_string(file)
 	}
 	.with_context(|| format!("reading {}", file.display()))?;
-	let items: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+	let items: Vec<String> = if text.contains('\0') {
+		text.split_terminator('\0').map(String::from).collect()
+	} else {
+		text.lines().filter(|l| !l.is_empty()).map(String::from).collect()
+	};
 	if items.is_empty() {
 		bail!("{} has no lines: nothing to run", file.display())
 	}
 	Ok(items)
+}
+
+/// `items` as [`items`] reads them back: a line each, or, when one of them is none (empty, a line break in it), a NUL
+/// after each.
+fn listed(items: &[&str]) -> String {
+	let line = |i: &&str| !i.is_empty() && !i.contains('\n') && !i.ends_with('\r');
+	let end = if items.iter().all(line) { "\n" } else { "\0" };
+	items.iter().flat_map(|i| [*i, end]).collect()
+}
+
+/// `jobs items`.
+pub async fn items_of(paths: &Paths, job: &str, failed: bool, json: bool) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let id = sc_mcp::resolve_job(&mut c, job).await?;
+	let all = sc_mcp::wait_jobs(&mut c, &[id], 0).await?;
+	let jobs: Vec<&JobSummary> = all.iter().filter(|j| j.batch.is_some()).collect();
+	if jobs.is_empty() {
+		bail!("{job} is not an array");
+	}
+	let code = |j: &&&JobSummary| sc_mcp::ended_code(j);
+	let open = jobs.iter().filter(|j| code(j).is_none()).count();
+	let want = jobs.iter().filter(|j| !failed || code(j).is_some_and(|c| c != 0));
+	let items: Vec<&str> = want.filter_map(|j| j.item.as_deref()).collect();
+	if failed && open > 0 {
+		out::note(&format!("{open} jobs of the array did not end yet"));
+	}
+	if json {
+		return out::json(&items);
+	}
+	let mut stdout = std::io::stdout().lock();
+	if stdout.is_terminal() {
+		for i in items {
+			writeln!(stdout, "{}", out::cell(i))?;
+		}
+	} else {
+		stdout.write_all(listed(&items).as_bytes())?;
+	}
+	Ok(stdout.flush()?)
+}
+
+/// `jobs set`.
+pub async fn set(paths: &Paths, a: JobSetArgs, json: bool) -> Result<()> {
+	let mut c = connect(paths, true).await?;
+	let job = sc_mcp::resolve_job(&mut c, &a.job).await?;
+	let change = JobChange {
+		retries: a.retries,
+		lost_after_s: a.lost_after,
+		parallel: a.parallel,
+		timeout_s: a.timeout,
+		tell: (a.tell || a.quiet).then_some(a.tell),
+		session: if a.tell {
+			sc_mcp::my_session(paths, &mut c).await
+		} else {
+			None
+		},
+	};
+	match c.request(&ApiRequest::JobSet { job, change }).await? {
+		ApiResponse::JobList { jobs } if json => out::json(&jobs),
+		ApiResponse::JobList { jobs } => {
+			jobs.iter().for_each(show);
+			Ok(())
+		}
+		other => Err(unexpected(other)),
+	}
+}
+
+/// One line for a job: its id, how it stands, its command and its note.
+fn show(j: &JobSummary) {
+	let how = match (j.state.as_str(), j.code) {
+		("exited", Some(c)) => format!("exited {c}"),
+		(s, _) => s.to_string(),
+	};
+	let note = j.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+	println!("{}", out::cell(&format!("{} {how}: {}{note}", j.job, j.command)));
 }
 
 /// A client once the daemon that went away is back, for up to [`AWAY`]. It starts none: a stop may be meant.
@@ -153,14 +236,7 @@ pub async fn wait(paths: &Paths, jobs: &[String], timeout: Option<u64>, json: bo
 	if json {
 		out::json(&list)?;
 	} else {
-		for j in own() {
-			let how = match (j.state.as_str(), j.code) {
-				("exited", Some(c)) => format!("exited {c}"),
-				(s, _) => s.to_string(),
-			};
-			let note = j.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
-			println!("{}", out::cell(&format!("{} {how}: {}{note}", j.job, j.command)));
-		}
+		own().for_each(show);
 	}
 	let codes: Vec<Option<i32>> = own().map(sc_mcp::ended_code).collect();
 	Ok(match codes.iter().flatten().find(|c| **c != 0) {
@@ -658,6 +734,25 @@ pub async fn forward(paths: &Paths, node: String, target: String, listen: Option
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn printed_items_read_back_as_they_were() {
+		let file = tempfile::NamedTempFile::new().unwrap();
+		for list in [
+			&["a b", " lead", "trail ", "it's \"q\" $(x) \\n", "{}", "-", "ż\t日"][..],
+			&["a", "", "two\nlines", "cr\r", "\n"],
+			&["cr\r"],
+			&[""],
+		] {
+			std::fs::write(file.path(), listed(list)).unwrap();
+			assert_eq!(items(file.path()).unwrap(), list, "{list:?}");
+		}
+		assert_eq!(listed(&["a b", "c"]), "a b\nc\n", "plain lines where lines do");
+		std::fs::write(file.path(), "a\r\n\r\nb").unwrap();
+		assert_eq!(items(file.path()).unwrap(), ["a", "b"]);
+		std::fs::write(file.path(), listed(&[])).unwrap();
+		assert!(items(file.path()).is_err(), "nothing failed: nothing to run");
+	}
 	use sc_mcp::{fetch_name, glob_escape, sh_quote};
 
 	#[test]
