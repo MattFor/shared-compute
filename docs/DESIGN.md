@@ -2090,6 +2090,54 @@ prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
 previous config.
 
+### When the daemon fails
+
+**A panic ends the smallest part that can be given up.** The release profile unwinds. `sc_config::fault` has the two
+boundaries:
+
+- `caught`: the work inside ends, its guards run, and the reason comes back (`internal fault: MESSAGE at FILE:LINE`).
+  Around one job on its executor (it ends `Failed`; its slots, locks and workspace holds go, and its command is
+  killed), one job on its origin, one run of a detached job, one API request (the client gets an error, then the
+  connection ends; a job it followed is cancelled), one link (it closes and is dialled again), one mesh event, one
+  stash frame and one workspace frame.
+- `vital`: a panic ends the process at once (`abort`), with the reason in `<state>/daemon.fault`. Around what the mesh or
+  the clients would wait for in silence: the accept loops of the local sockets, the event loop, heartbeat and news,
+  the lanes of frames, the stash and workspace threads, the detached jobs, and gossip, housekeeping and dialers of the
+  mesh. After a stop began, and in a process that is no daemon, it is a plain panic.
+
+The other loops (probes, metering, mirrors, housekeeping, notes, waking, handovers, network and local discovery) start
+again after 1 s, 2 s, 4 s and so on, up to 60 s. Every lock is taken poisoned or not.
+
+The text of a panic is its first line, at most 200 characters, with all that stands in quotes, backticks or brackets
+replaced by `…`: that may come from a message or a file.
+
+**Somebody starts a dead daemon again.** systemd, runit and launchd run `daemon --foreground`, which is the daemon
+itself. Every other form (`daemon`, `daemon --detach`, a client's auto-start, so also desktop autostart, cron, the
+Windows task and Termux) is a small parent that runs `daemon --foreground` and waits. Exit codes 0 to 2 (a stop, a bad
+config, another daemon with the lock) end the parent with the same code, so two parents never fight. Any other end
+starts the daemon again after 1 s, 2 s, 4 s, 8 s and 16 s. After 6 unclean ends in a row, each within 60 s of the start,
+the parent gives up and says so in the log, `status` and `doctor`. It takes the path of the program once, so an updated
+file is what starts next. `--stop` touches `<state>/daemon.stop`: a parent in its pause then ends. SIGTERM to the parent
+goes on to the daemon. A daemon whose parent was killed runs on alone. On Windows a daemon ended by `taskkill` gives code 1, so it is not
+started again; one that failed is.
+
+The systemd unit has `KillMode=process` and `OOMPolicy=continue`, so a failed daemon, or one job that the kernel ended
+for its memory, does not end the other jobs. `doctor` warns when the installed unit lacks the marker line of the
+shipped one (`# shared-compute unit N`) and names the command that replaces it.
+
+**The next daemon says what happened.** `<state>/daemon.run.json` exists while a daemon runs: its start, and the ids and
+nodes of its jobs, refreshed every 2 s when they change. A stop removes it. A daemon that finds one writes
+`<state>/last-crash.json`: when, why, how many unclean ends in a row, and the jobs that it did not take up again. Why is
+`daemon.fault`, else what the parent saw (a signal, an exit code), else a boot since then, else that nothing was left
+behind. `StatusInfo.failures.crash` shows it for 7 days. `StatusInfo.failures.faults` has the newest 5 caught panics of the running daemon.
+
+**A damaged state file stops no start.** Before the daemon reads its state it checks each file. One that does not read
+goes to `<state>/damaged/NAME.MS`, never deleted, and the daemon goes on without it. Of a file of lines, the lines that
+read stay and the whole original is kept aside. A last line without its line feed is what a kill leaves: no damage. A
+file without read permission gets mode 600 back first. The folder of a detached job that does not read stays in place.
+`StatusInfo.failures.damaged` names all of these. On a full disk the daemon starts with the files as they are.
+`config.toml` and `identity.key` are the exception: without them there is no node, so the start fails with their path.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different

@@ -39,6 +39,7 @@ if-addrs.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 jiff.workspace = true
+sysinfo.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

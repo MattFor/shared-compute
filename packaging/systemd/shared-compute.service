@@ -1,3 +1,4 @@
+# shared-compute unit 2
 # systemd user unit for the shared-compute daemon.
 # Install: copy to ~/.config/systemd/user/, then `systemctl --user enable --now shared-compute`.
 # To keep it running while you are logged out: `loginctl enable-linger`.
@@ -9,6 +10,10 @@ ExecStart=%h/.local/bin/shared-compute daemon --foreground
 # Not on a plain error exit: that includes another daemon already holding the lock.
 Restart=on-abnormal
 RestartSec=5
+# The daemon ends its jobs itself when it stops. When it fails, or the kernel ends one job for its memory, the others
+# go on.
+KillMode=process
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

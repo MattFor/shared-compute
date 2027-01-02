@@ -672,8 +672,8 @@ pub(crate) struct Detached {
 	placing: Arc<Semaphore>,
 	/// Most bytes of one log.
 	log_max: AtomicU64,
-	/// A folder did not read: a job that nothing here knows may be one of its.
-	unread: bool,
+	/// The folders that did not read: a job that nothing here knows may be one of theirs.
+	unread: Vec<String>,
 }
 
 fn private(o: &mut OpenOptions) -> &mut OpenOptions {
@@ -783,7 +783,7 @@ impl Detached {
 
 	/// Read what the daemon before this one left in `dir`.
 	pub fn load(dir: PathBuf, log_mb: u64) -> Self {
-		let (mut st, mut unread) = (State::default(), false);
+		let (mut st, mut unread) = (State::default(), Vec::new());
 		for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
 			let name = e.file_name().to_string_lossy().into_owned();
 			let Some(id) = name.parse::<JobId>().ok().filter(|i| i.to_string() == name) else {
@@ -793,7 +793,7 @@ impl Detached {
 				Ok(Some(b)) => st.add(id, b),
 				Ok(None) => drop(fs::remove_dir_all(e.path())),
 				Err(e) => {
-					unread = true;
+					unread.push(format!("detached/{name}"));
 					warn!("detached job {} left as it is: {e:#}", id.short());
 				}
 			}
@@ -809,6 +809,11 @@ impl Detached {
 			log_max: log_mb.saturating_mul(1 << 20).into(),
 			unread,
 		}
+	}
+
+	/// The folders of jobs that did not read, left as they are.
+	pub fn unread(&self) -> &[String] {
+		&self.unread
 	}
 
 	/// The daemon stops: what ends from now on without an end of its own is the next daemon's.
@@ -1411,7 +1416,7 @@ impl Detached {
 			for (id, after) in shut {
 				let (mut waits, mut never) = (Vec::new(), None);
 				for a in after {
-					match known.entry(a).or_insert_with(|| st.gate(a, self.unread)) {
+					match known.entry(a).or_insert_with(|| st.gate(a, !self.unread.is_empty())) {
 						Gate::Open => {}
 						Gate::Waits(w) => waits.push(w.clone()),
 						Gate::Never(w) => never = never.or(Some(w.clone())),
@@ -1583,7 +1588,8 @@ pub(crate) async fn task(node: Arc<Node>) {
 		swept = swept || strays(d);
 		d.gates();
 		while let Some(r) = pick(&node) {
-			runs.spawn(run(node.clone(), r));
+			let id = (r.batch, r.i, r.job);
+			runs.spawn(whole(node.clone(), id, run(node.clone(), r)));
 		}
 		while let Some(r) = runs.try_join_next() {
 			if let Err(e) = r {
@@ -1630,7 +1636,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 	for job in node.origin.detached_waiting() {
 		let known = lock(&d.st).index.get(&job).copied();
 		let Some((batch, i)) = known else {
-			if !d.unread {
+			if d.unread.is_empty() {
 				node.origin.cancel(job);
 			}
 			continue;
@@ -1690,7 +1696,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			files: None,
 			used: (None, None),
 		};
-		runs.spawn(follow(node.clone(), f, run, rx));
+		runs.spawn(whole(node.clone(), (batch, i, job), follow(node.clone(), f, run, rx)));
 	}
 }
 
@@ -1767,6 +1773,30 @@ fn tidy(node: &Arc<Node>) {
 			}
 		});
 	}
+}
+
+/// Run a task of a job to its end; a panic in it is the job's, which then failed.
+async fn whole(node: Arc<Node>, (batch, i, job): (JobId, usize, JobId), task: impl Future<Output = ()>) {
+	let Err(note) = sc_config::fault::caught(task).await else {
+		return;
+	};
+	node.origin.cancel(job);
+	let f = Following {
+		batch,
+		i,
+		job,
+		on: node
+			.detached
+			.item(batch, i, |b, i| b.items[i].node.clone())
+			.unwrap_or_default(),
+		since: Instant::now(),
+		permit: None,
+		taken_up: false,
+		files: None,
+		used: (None, None),
+	};
+	let (at, code) = (At::Failed, None);
+	over(&node, f, End::Over { at, code, note }).await;
 }
 
 /// One run from its placing to its end.
@@ -2442,11 +2472,11 @@ mod tests {
 		let (folder, journal) = (dir.path().join(&id), dir.path().join(&id).join("items.jsonl"));
 		fs::create_dir(&folder).unwrap();
 		batch(&folder, &["a"], 0);
-		assert!(!Detached::load(dir.path().into(), 1).unread, "no journal yet");
+		assert!(Detached::load(dir.path().into(), 1).unread.is_empty(), "no journal yet");
 		fs::create_dir(&journal).unwrap();
 		let d = Detached::load(dir.path().into(), 1);
 		assert!(
-			lock(&d.st).batches.is_empty() && d.unread,
+			lock(&d.st).batches.is_empty() && !d.unread.is_empty(),
 			"its jobs are not unknown ones"
 		);
 		assert!(folder.join("request.json").exists());
@@ -2734,7 +2764,7 @@ mod tests {
 		// A folder that does not read fails nothing that waits for it.
 		lock(&d.st).batches.remove(&a);
 		lock(&d.st).index.remove(&a);
-		d.unread = true;
+		d.unread = vec!["a folder".into()];
 		d.gates();
 		assert!(!due(&d) && !lock(&d.st).batches[&next].ended());
 		let d = Detached::load(dir.path().into(), 1);

@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result, bail};
 use sc_caps::Prober;
-use sc_config::{Config, Paths};
+use sc_config::{Config, Paths, fault};
 use sc_jobs::{Executor, Origin, Reachable};
 use sc_mesh::{Mesh, Ready};
 use sc_proto::codec::to_cbor;
@@ -41,6 +41,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 mod api;
+mod crash;
 mod detached;
 mod handoff;
 mod hint;
@@ -54,6 +55,7 @@ mod team;
 mod wake;
 mod workspace;
 
+pub use crash::{last as last_crash, on_panic, stay_stopped, supervise};
 pub use mdns::find_invite;
 use node::Node;
 pub use team::{Joined, PRIVATE_LISTEN, join};
@@ -74,12 +76,15 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 	if detach {
 		return spawn_detached(&paths).await;
 	}
-	let lock = std::fs::OpenOptions::new()
-		.create(true)
-		.truncate(false)
-		.write(true)
-		.open(paths.lock())
-		.with_context(|| format!("opening {}", paths.lock().display()))?;
+	let open = || {
+		let mut o = std::fs::OpenOptions::new();
+		o.create(true).truncate(false).write(true).open(paths.lock())
+	};
+	let lock = open().or_else(|e| {
+		sc_config::set_mode(&paths.lock(), 0o600).map_err(|_| e)?;
+		open()
+	});
+	let lock = lock.with_context(|| format!("opening {}", paths.lock().display()))?;
 	let deadline = Instant::now() + LOCK_WAIT;
 	loop {
 		match lock.try_lock() {
@@ -109,8 +114,10 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
 	}
+	let logged_ms = crash::changed_ms(&paths.log());
 	init_logging(&paths, &cfg);
 	let _identity_lock = lock_identity(&paths)?;
+	crash::mend(&paths);
 	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);
 	// The lock is ours, so any socket left here belongs to a daemon that died.
 	let api = bind(&paths.socket())?;
@@ -131,7 +138,10 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 		}
 	};
 	info!(name = %cfg.name, "daemon started");
-	let r = serve(paths.clone(), cfg, identity, api, links, tcp).await;
+	let before = crash::begin(&paths, logged_ms);
+	let all = serve(paths.clone(), cfg, identity, api, links, tcp, before);
+	let r = fault::vital("the start or the stop", all).await;
+	crash::clean(&paths);
 	for s in [paths.socket(), paths.link_socket()] {
 		let _ = std::fs::remove_file(s);
 	}
@@ -216,7 +226,7 @@ fn open_log(paths: &Paths) -> Result<std::fs::File> {
 		.with_context(|| format!("opening {}", paths.log().display()))
 }
 
-fn init_logging(paths: &Paths, cfg: &Config) {
+pub(crate) fn init_logging(paths: &Paths, cfg: &Config) {
 	rotate_log(&paths.log());
 	let Ok(file) = open_log(paths) else { return };
 	let filter = Some(cfg.daemon.log.trim()).filter(|f| !f.is_empty()).unwrap_or("info");
@@ -233,15 +243,19 @@ fn init_logging(paths: &Paths, cfg: &Config) {
 /// process group, session and (when started from inside a job scope) cgroup, then wait until its socket answers.
 async fn spawn_detached(paths: &Paths) -> Result<()> {
 	rotate_log(&paths.log());
-	let log = open_log(paths)?;
+	// A log that does not open (a full disk) is no reason to run nothing.
+	let (out, err) = match open_log(paths).and_then(|l| Ok((l.try_clone()?, l))) {
+		Ok((a, b)) => (a.into(), b.into()),
+		Err(_) => (Stdio::null(), Stdio::null()),
+	};
 	let exe = std::env::current_exe().context("finding this executable")?;
 	let path_env = std::env::var("PATH").unwrap_or_default();
 	let mut cmd = sc_config::os::outside_job_cgroup(&exe, &path_env);
 	cmd.args(["daemon", "--foreground", "--detached"])
 		.env_remove(sc_config::os::RUN_MARK)
 		.stdin(Stdio::null())
-		.stdout(log.try_clone()?)
-		.stderr(log);
+		.stdout(out)
+		.stderr(err);
 	// Folders given as one home (tests, extra nodes) must reach the child even when the variable did not.
 	if let Some(home) = paths.config_dir.parent().filter(|h| Paths::from_home(h) == *paths) {
 		cmd.env("SHARED_COMPUTE_HOME", home);
@@ -286,6 +300,7 @@ async fn serve(
 	api: local::Listener,
 	links: local::Listener,
 	tcp: Vec<(String, tokio::net::TcpListener)>,
+	before: crash::Before,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
 	let gate = team::Gate::new(&cfg);
@@ -432,8 +447,10 @@ async fn serve(
 		mdns: Default::default(),
 	});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
-	tokio::task::spawn_blocking(move || node::stash_worker(stash, stash_q_rx, inbox_seq));
-	tokio::task::spawn_blocking(move || workspace::worker(workspaces, ws_q_rx));
+	tokio::task::spawn_blocking(move || {
+		fault::vital_in("the stash", || node::stash_worker(stash, stash_q_rx, inbox_seq))
+	});
+	tokio::task::spawn_blocking(move || fault::vital_in("the workspaces", || workspace::worker(workspaces, ws_q_rx)));
 	// Weak: the workspaces live inside the node. A pass waits while a job of this node writes into its root.
 	let weak = Arc::downgrade(&node);
 	node.workspaces.set_jobs(Arc::new(move |root| {
@@ -450,6 +467,8 @@ async fn serve(
 		weak.upgrade().map(|n| n.in_use_nodes()).unwrap_or_default()
 	}));
 	node.beat().await;
+	let taken = node.origin.running().into_iter().map(|j| j.job).collect();
+	before.finish(&node.paths, &taken);
 
 	let mut tasks = JoinSet::new();
 	let (drain, drain_rx) = watch::channel(false);
@@ -458,36 +477,45 @@ async fn serve(
 	pumps.spawn(pump(mesh.clone(), stash_rx, kind::STASH, |_| false, drain_rx.clone()));
 	pumps.spawn(pump(mesh.clone(), tunnel_rx, kind::TUNNEL, |_| false, drain_rx.clone()));
 	pumps.spawn(pump(mesh.clone(), ws_rx, kind::WORKSPACE, |_| false, drain_rx));
-	tasks.spawn(workspace::housekeeping(node.clone()));
-	tasks.spawn(workspace::mirrors(node.clone()));
-	tasks.spawn(notes::housekeeping(node.clone()));
-	tasks.spawn(node.clone().publish_loop());
-	tasks.spawn(node.clone().heartbeat_loop());
-	// Both admission modes: the pressure hint reads it too.
-	tasks.spawn(node.clone().meter_loop());
-	tasks.spawn(node.clone().probe_loop());
-	tasks.spawn(node.clone().housekeeping());
-	tasks.spawn(wake::task(node.clone()));
-	tasks.spawn(handoff::task(node.clone()));
-	tasks.spawn(detached::task(node.clone()));
-	tasks.spawn(handoff::pass_on(node.clone()));
-	tasks.spawn(handoff::end_old(node.clone()));
-	tasks.spawn(node.clone().paths_loop());
-	tasks.spawn(node.clone().desktop_loop());
-	tasks.spawn({
+	// Without one of these other machines and clients wait for nothing: a panic ends the daemon.
+	tasks.spawn(fault::vital("the node's news", node.clone().publish_loop()));
+	tasks.spawn(fault::vital("the heartbeat", node.clone().heartbeat_loop()));
+	tasks.spawn(fault::vital("the detached jobs", detached::task(node.clone())));
+	tasks.spawn(fault::vital("the mesh's events", {
 		let node = node.clone();
 		async move {
 			while let Some(ev) = events.recv().await {
-				node.on_event(ev).await;
+				// What another node sent may be what does it: only that is dropped.
+				let _ = fault::caught(node.on_event(ev)).await;
 			}
 		}
-	});
-	tasks.spawn(accept_api(node.clone(), api));
-	tasks.spawn(accept_links(mesh.clone(), links));
+	}));
+	tasks.spawn(fault::vital("the local API", accept_api(node.clone(), api)));
+	tasks.spawn(fault::vital("the local links", accept_links(mesh.clone(), links)));
+	// These start again.
+	let n = &node;
+	tasks.spawn(crash::again(
+		"workspace housekeeping",
+		n.clone(),
+		workspace::housekeeping,
+	));
+	tasks.spawn(crash::again("mirrors", n.clone(), workspace::mirrors));
+	tasks.spawn(crash::again("notes housekeeping", n.clone(), notes::housekeeping));
+	// Both admission modes: the pressure hint reads it too.
+	tasks.spawn(crash::again("load metering", n.clone(), Node::meter_loop));
+	tasks.spawn(crash::again("probing", n.clone(), Node::probe_loop));
+	tasks.spawn(crash::again("housekeeping", n.clone(), Node::housekeeping));
+	tasks.spawn(crash::again("waking sessions", n.clone(), wake::task));
+	tasks.spawn(crash::again("session handovers", n.clone(), handoff::task));
+	tasks.spawn(crash::again("passing messages on", n.clone(), handoff::pass_on));
+	tasks.spawn(crash::again("ending old sessions", n.clone(), handoff::end_old));
+	tasks.spawn(crash::again("path measuring", n.clone(), Node::paths_loop));
+	tasks.spawn(crash::again("the desktop's state", n.clone(), Node::desktop_loop));
+	tasks.spawn(crash::again("the crash record", n.clone(), crash::record_jobs));
 	for (want, l) in tcp {
 		team::start(&node, want, l);
 	}
-	tasks.spawn(team::follow_network(node.clone()));
+	tasks.spawn(crash::again("following the network", n.clone(), team::follow_network));
 
 	let mut stop = node.shutdown.subscribe();
 	let signalled = tokio::select! {
@@ -497,6 +525,7 @@ async fn serve(
 			true
 		}
 	};
+	crash::clean(&node.paths);
 	// A stop signal moves sessions only while the machine itself goes down, before anything else stops.
 	let handoff_on = node.cfg().handoff.enabled;
 	if signalled && handoff_on && handoff::going_down().await {
@@ -545,6 +574,7 @@ async fn serve(
 async fn accept_api(node: Arc<Node>, mut l: local::Listener) {
 	let mut conns = JoinSet::new();
 	loop {
+		fault::inject("vital");
 		match l.accept().await {
 			Ok(s) => {
 				conns.spawn(api::serve(node.clone(), s));
@@ -636,7 +666,9 @@ async fn pump<T: Serialize + Send + 'static>(
 			}
 		};
 		let Some(lane) = next else { break };
-		lanes.spawn(carry(mesh.clone(), lane, kind, custody, drain.clone()));
+		let lane = carry(mesh.clone(), lane, kind, custody, drain.clone());
+		// Nobody would take the destination's later frames.
+		lanes.spawn(fault::vital("a lane to another node", lane));
 		while lanes.try_join_next().is_some() {}
 	}
 	while lanes.join_next().await.is_some() {}

@@ -33,7 +33,8 @@ start_daemon() {
 case ${1:-} in
     daemon)
         case ${2:-} in
-            --foreground) exec proot-distro login "$distro" -- sh -c "$run" sh daemon --foreground ;;
+            # Without --foreground the daemon starts again after a crash: nothing else here does that.
+            --foreground) exec proot-distro login "$distro" -- sh -c "$run" sh daemon ;;
             '' | --detach) start_daemon ;;
             # --stop and the rest talk to the running daemon.
             *) exec proot-distro login "$distro" -- sh -c "$run" sh "$@" ;;

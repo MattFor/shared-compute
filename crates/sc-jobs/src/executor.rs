@@ -1451,6 +1451,16 @@ async fn watch_origin(s: Arc<Shared>, origin: String, detached: bool, kill: Kill
 	}
 }
 
+/// Takes a job off the list at its end, a panic's too.
+struct Gone<'a>(&'a Shared, JobId);
+
+impl Drop for Gone<'_> {
+	fn drop(&mut self) {
+		lock(&self.0.st).jobs.remove(&self.1);
+		self.0.ended.notify_one();
+	}
+}
+
 async fn job_task(
 	s: Arc<Shared>,
 	job: JobId,
@@ -1471,7 +1481,11 @@ async fn job_task(
 		origin: &origin,
 		group: group.as_ref(),
 	};
-	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
+	let gone = Gone(&s, job);
+	let run = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink);
+	let res = sc_config::fault::caught(run).await;
+	let res = res.unwrap_or_else(|why| Err(End::Stop(Stop::Fail(why))));
+	// The grace counts from the job's end.
 	let ended = tokio::time::Instant::now();
 	let over = s.cfg.over(ended, |j| grace_s(j, detached));
 	tokio::pin!(over);
@@ -1573,8 +1587,7 @@ async fn job_task(
 		let until = kept.then_some(over);
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
-	lock(&s.st).jobs.remove(&job);
-	s.ended.notify_one();
+	drop(gone);
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
 		l.close();

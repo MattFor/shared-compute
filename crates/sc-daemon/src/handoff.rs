@@ -195,11 +195,14 @@ fn order(
 
 /// Background work while `[handoff] enabled`: staging every 30 s and the shutdown sensors.
 pub(crate) async fn task(node: Arc<Node>) {
+	// They go with this task, which starts new ones when it starts again.
+	#[cfg(target_os = "linux")]
+	let mut sensors = tokio::task::JoinSet::new();
 	#[cfg(target_os = "linux")]
 	{
-		tokio::spawn(sense::runit(node.clone()));
-		tokio::spawn(sense::battery(node.clone()));
-		tokio::spawn(sense::logind(node.clone()));
+		sensors.spawn(sense::runit(node.clone()));
+		sensors.spawn(sense::battery(node.clone()));
+		sensors.spawn(sense::logind(node.clone()));
 	}
 	#[cfg(not(target_os = "linux"))]
 	if node.cfg().handoff.enabled {

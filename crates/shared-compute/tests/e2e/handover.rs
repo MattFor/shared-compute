@@ -474,7 +474,11 @@ fn a_target_that_died_while_it_opened_stops_the_search() {
 	let real = q(&real.display().to_string());
 	script(
 		p.b.path("bin/tmux"),
-		&format!("#!/bin/sh\ncase \"$1\" in new-*) {real} \"$@\"; kill -9 $PPID ;; *) exec {real} \"$@\" ;; esac\n"),
+		// The daemon's parent too, which would start another one.
+		&format!(
+			"#!/bin/sh\nup=$(PATH=/usr/bin:/bin ps -o ppid= -p $PPID)\n\
+			 case \"$1\" in new-*) {real} \"$@\"; kill -9 $up $PPID ;; *) exec {real} \"$@\" ;; esac\n"
+		),
 	);
 	let cmd = p.a.command(&["handoff", "now"], false);
 	let (tx, rx) = std::sync::mpsc::channel();

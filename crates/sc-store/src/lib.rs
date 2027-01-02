@@ -359,13 +359,13 @@ impl Store {
 		let note_digests = notes.values().filter_map(|r| Some((r.note.id, r.digest()?))).collect();
 		// Rewriting at once also drops a torn last line, so later appends start on a fresh line.
 		let files = Files {
-			seen: rewrite(&paths.seen(), seen.lines())?,
+			seen: fresh(&paths.seen(), seen.lines())?,
 			seen_unsynced: 0,
 			seen_synced: Instant::now(),
-			inbox: rewrite(&paths.inbox(), inbox.iter())?,
-			outbox: rewrite(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
-			jobs: rewrite(&paths.jobs(), jobs.iter())?,
-			notes: rewrite(&paths.notes(), note_lines(&notes, &note_proofs, &note_signers))?,
+			inbox: fresh(&paths.inbox(), inbox.iter())?,
+			outbox: fresh(&paths.outbox(), outbox.values().map(|r| OutLine::Put(r.clone())))?,
+			jobs: fresh(&paths.jobs(), jobs.iter())?,
+			notes: fresh(&paths.notes(), note_lines(&notes, &note_proofs, &note_signers))?,
 		};
 		Ok(Self {
 			inner: Mutex::new(Inner {
@@ -778,10 +778,30 @@ fn open_append(path: &Path) -> Result<File> {
 		.with_context(|| format!("opening {}", path.display()))
 }
 
-/// Write `lines` to a temporary file, rename it over `path`, and return an append handle to the result.
-fn rewrite<T: Serialize>(path: &Path, lines: impl Iterator<Item = T>) -> Result<File> {
+fn tmp_of(path: &Path) -> PathBuf {
 	let mut tmp = PathBuf::from(path);
 	tmp.as_mut_os_string().push(".tmp");
+	tmp
+}
+
+/// [`rewrite`] for a start, which a full disk must not stop: the file then goes on as it is, without a line that a
+/// kill cut short.
+fn fresh<T: Serialize>(path: &Path, lines: impl Iterator<Item = T>) -> Result<File> {
+	rewrite(path, lines).or_else(|e| {
+		let _ = std::fs::remove_file(tmp_of(path));
+		if let Ok(b) = std::fs::read(path) {
+			let whole = b.iter().rposition(|c| *c == b'\n').map_or(0, |n| n + 1);
+			if whole < b.len() {
+				OpenOptions::new().write(true).open(path)?.set_len(whole as u64)?;
+			}
+		}
+		open_append(path).map_err(|_| e)
+	})
+}
+
+/// Write `lines` to a temporary file, rename it over `path`, and return an append handle to the result.
+fn rewrite<T: Serialize>(path: &Path, lines: impl Iterator<Item = T>) -> Result<File> {
+	let tmp = tmp_of(path);
 	let mut buf = Vec::new();
 	for l in lines {
 		serde_json::to_writer(&mut buf, &l)?;
@@ -985,6 +1005,22 @@ mod tests {
 				let _ = Store::open(&paths).unwrap();
 			}
 		}
+	}
+
+	/// A full disk takes no new file: the old one goes on, from its last whole line.
+	#[test]
+	fn a_store_that_cannot_be_rewritten_opens_and_goes_on() {
+		let (_d, p, s) = store();
+		let (id, later) = (MsgId::random(), MsgId::random());
+		assert!(s.seen_insert(id, now_ms(), "b"));
+		drop(s);
+		open_append(&p.seen()).unwrap().write_all(b"{\"cut").unwrap();
+		std::fs::create_dir(tmp_of(&p.seen())).unwrap();
+		let s = Store::open(&p).unwrap();
+		assert!(!s.seen_insert(id, now_ms(), "b"));
+		assert!(s.seen_insert(later, now_ms(), "b"));
+		drop(s);
+		assert!(!Store::open(&p).unwrap().seen_insert(later, now_ms(), "b"));
 	}
 
 	#[test]

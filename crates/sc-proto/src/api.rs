@@ -698,6 +698,59 @@ pub struct StatusInfo {
 	/// Parts of the config that the daemon read again and applies only after a restart.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub restart_for: Vec<String>,
+	/// What went wrong with the daemon itself; absent when nothing did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub failures: Option<Box<Failures>>,
+}
+
+/// What `status` and `doctor` tell of a daemon that failed, or of a part of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Failures {
+	/// How the last daemon that ended uncleanly did so, for a week.
+	pub crash: Option<Crash>,
+	/// Panics that ended only a job, a link or a request of this daemon, or made a part of it start again: the newest.
+	pub faults: Vec<String>,
+	/// State that did not read: files put aside, and detached jobs left as they are.
+	pub damaged: Vec<String>,
+}
+
+/// A daemon that ended without being asked to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crash {
+	/// When it started.
+	pub started_ms: u64,
+	/// The last sign of it on disk, or its end when its supervisor saw that.
+	pub ended_ms: u64,
+	/// Why, as far as anything says so.
+	pub why: String,
+	/// Jobs it ran or had asked for that no later daemon took up.
+	pub lost: Vec<String>,
+	/// Unclean ends in a row, each within an hour of the one before.
+	pub times: u32,
+	/// Its supervisor does not start it again.
+	pub gave_up: bool,
+}
+
+impl Crash {
+	/// Why, how often and what was lost, in words.
+	pub fn text(&self) -> String {
+		const NAMED: usize = 5;
+		let mut s = self.why.clone();
+		if self.times > 1 {
+			s += &format!("; {} times in a row", self.times);
+		}
+		if self.gave_up {
+			s += "; it ended too often, so nothing started it again";
+		}
+		if !self.lost.is_empty() {
+			let named = self.lost.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+			let more = if self.lost.len() > NAMED { ", …" } else { "" };
+			s += &format!("; {} jobs lost: {named}{more}", self.lost.len());
+		}
+		s
+	}
 }
 
 /// Whether peers on other networks can reach this node through its hub.
