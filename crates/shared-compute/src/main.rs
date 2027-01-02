@@ -366,8 +366,13 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum HandoffCmd {
-	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
-	Now,
+	/// Open every live session here on the best own machine now (`[handoff]`). A Claude Code session here ends with its
+	/// turn once its successor works.
+	Now {
+		/// Leave the old sessions open.
+		#[arg(long)]
+		keep: bool,
+	},
 	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It ends with its turn
 	/// once the successor works.
 	To(HandoffTo),
@@ -1051,7 +1056,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Notify(a) => notify(&paths, a).await?,
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
-		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
+		Cmd::Handoff(HandoffCmd::Now { keep }) => return cmds::handoff(&paths, keep, json).await,
 		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
 		Cmd::Handoff(HandoffCmd::Keep { session }) => return cmds::handoff_keep(&paths, session).await,
 		Cmd::Integrate {

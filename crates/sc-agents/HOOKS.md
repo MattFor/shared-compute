@@ -206,6 +206,12 @@ marker gone: all three markers vanish once the composer holds text (measured).
 - Live sessions: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` (or under `$CODEX_HOME`). Its first
   line is `{"type": "session_meta", "payload": {"id", "cwd", ...}}`, and `payload.id` equals the hook's
   `session_id`. No file names the pid, so discovery takes the newest rollout whose cwd matches the process's.
+- Resuming a copied session file (measured on 0.180.0): `codex resume ID` finds a `rollout-*-ID.jsonl` that none of its
+  SQLite files know, shows its history and appends to it. It sends the history with the next prompt (seen by a stand-in
+  model on localhost). The recorded permissions win over `config.toml`; `-s` and `-a` overrule them. The recorded
+  `runtime_workspace_roots` stay writable and the recorded `approvals_reviewer` stays, unless a later
+  `thread_settings_applied` line names others. With another folder in the file Codex asks which one to use; `-C` answers.
+  Another `model_provider` than the configured one is an error.
 - Hook config: `~/.codex/hooks.json`, in the same shape as Claude Code's `hooks` object.
 - Events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `PreCompact`,
   `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, `SessionEnd`.

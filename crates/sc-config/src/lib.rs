@@ -625,6 +625,8 @@ pub struct HandoffConfig {
 	pub follow_days: u64,
 	/// Longest transcript, in MB, that this node sends or takes.
 	pub transcript_mb: u64,
+	/// End the Claude Code session here once its successor works, after every move but a shutdown.
+	pub end_old: bool,
 }
 
 /// What `[handoff] wait_s` and `handoff to --wait` take: below the minute in which a target still acts on a plan.
@@ -643,6 +645,7 @@ impl Default for HandoffConfig {
 			wait_s: 15,
 			follow_days: 7,
 			transcript_mb: 64,
+			end_old: true,
 		}
 	}
 }

@@ -100,6 +100,7 @@ pub const KEYS: &[Key] = &[
 	key_of("handoff.wait_s", Int(5, 55)),
 	key_of("handoff.follow_days", Int(1, 90)),
 	key_of("handoff.transcript_mb", Int(1, 512)),
+	shuts("handoff.end_old", Bool),
 	shuts("files.max_mb", Int(0, 65_536)),
 	shuts("files.max_files", Int(0, 1_000_000)),
 	key_of("files.keep_days", Int(0, 3650)),

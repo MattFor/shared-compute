@@ -336,8 +336,9 @@ async fn stage(node: &Arc<Node>) {
 		{
 			src.patch_at = None;
 		}
-		if let (Some(home), "claude", Some(sent)) = (home.as_ref(), s.agent.as_str(), sent) {
-			let path = sc_agents::claude_transcript_of(home, &s.cwd, &s.id);
+		if let (Some(home), Some(sent)) = (home.as_ref(), sent)
+			&& let Some(path) = sc_agents::transcript_of(home, &s.agent, &s.cwd, &s.id)
+		{
 			let longest = node.cfg().handoff.transcript_mb << 20;
 			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES, longest) {
 				send_parts(node, best, &key, StagedFile::Transcript, at, &tail, None).await;
@@ -902,8 +903,7 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	for (mut r, from) in records {
 		let path = home
 			.as_ref()
-			.filter(|_| r.agent == "claude")
-			.map(|h| sc_agents::claude_transcript_of(h, &r.cwd, &r.id));
+			.and_then(|h| sc_agents::transcript_of(h, &r.agent, &r.cwd, &r.id));
 		let len = path
 			.as_ref()
 			.and_then(|p| std::fs::metadata(p).ok())
@@ -957,11 +957,10 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	} else {
 		String::new()
 	};
-	Moved {
-		target,
-		opened: opened.unwrap_or_default(),
-		note,
-	}
+	let mut opened = opened.unwrap_or_default();
+	// This node's to say, not the target's.
+	opened.iter_mut().for_each(|o| o.old.clear());
+	Moved { target, opened, note }
 }
 
 /// Whether the machine is going down, for a stop signal: runit's stop file is executable, or systemd says it is
@@ -1460,6 +1459,25 @@ async fn open(
 		})
 		.flatten()
 		.and_then(|target| place_transcript(&staged, &target));
+	let (mut rights, mut not) = (None, String::new());
+	let resumed = if same && agent == "codex" && id_ok {
+		let (staged, id, cwd, path) = (staged.clone(), st.id.clone(), cwd_s.clone(), node.path_env());
+		let account = chosen_account.as_ref().map(|(_, d)| d.clone());
+		let place = move || place_rollout(&staged, account, &id, &cwd, &path);
+		match tokio::task::spawn_blocking(place).await {
+			Ok(Ok((p, r))) => {
+				rights = Some(r);
+				Some(p)
+			}
+			Ok(Err(why)) => {
+				not = why;
+				None
+			}
+			Err(e) => return fail(e.to_string()),
+		}
+	} else {
+		resumed
+	};
 	let (resumed, other) = resumed.map_or((None, None), |p| (Some(p.bytes), p.other));
 	// How much of the source's transcript it resumes from, when not all of it arrived.
 	let partial = resumed
@@ -1478,6 +1496,12 @@ async fn open(
 			"> transcript: the session went on on both machines; the turns this one does not hold are in {}\n",
 			p.display()
 		);
+	}
+	if !not.is_empty() {
+		text += &format!("> not resumed here: {not}\n");
+	}
+	if let Some(r) = &rights {
+		text += &format!("> here: sandbox {}, approval {}\n", r.sandbox, r.approval);
 	}
 	// From this node's own settings alone, also in a planned handover.
 	let (mode, why) = claude_mode(&cfg.claude_permission_mode, sc_config::home_dir().ok().as_deref());
@@ -1506,7 +1530,11 @@ async fn open(
 		Some(p) => plan::prompt(from, &rec, p.stops),
 		None => prompt(from, &rec),
 	};
-	let Some(mut argv) = sc_agents::interactive_argv(agent, resume, new_id.as_deref(), &first, &mode, model) else {
+	let argv = match rights {
+		Some(r) => Some(sc_agents::codex_resume_argv(&st.id, &cwd_s, r, &first, model)),
+		None => sc_agents::interactive_argv(agent, resume, new_id.as_deref(), &first, &mode, model),
+	};
+	let Some(mut argv) = argv else {
 		return fail(format!("{} is not an agent this node can open", one_line_name(agent)));
 	};
 	if !on_path(&node.path_env(), &argv[0]) {
@@ -1581,6 +1609,7 @@ async fn open(
 				rec.display()
 			)
 		}
+		None if !not.is_empty() => format!("new session: {not}"),
 		None => "new session".into(),
 	};
 	let successor = Staged {
@@ -1655,6 +1684,38 @@ fn place_transcript(staged: &Path, dest: &Path) -> Option<Placed> {
 		bytes: data.len() as u64,
 		other,
 	})
+}
+
+/// [`place_transcript`] for the Codex session `id`, which goes on in folder `cwd` here with the rights that come with
+/// it, or why it cannot. `account`: the Codex folder to use, not the user's own. `path`: where `codex` is.
+fn place_rollout(
+	staged: &Path,
+	account: Option<PathBuf>,
+	id: &str,
+	cwd: &str,
+	path: &str,
+) -> Result<(Placed, sc_agents::CodexRights), String> {
+	let dir = match account {
+		Some(d) => d,
+		None => sc_agents::codex_dir(&sc_config::home_dir().map_err(|e| e.to_string())?),
+	};
+	let mut codex = Command::new("codex");
+	codex.arg("--version").env("PATH", path).stdin(Stdio::null());
+	let version = bounded(codex, 1000).unwrap_or_default();
+	let came = std::fs::read(staged).unwrap_or_default();
+	let whole = came.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+	let rights = sc_agents::codex_goes_on(&came[..whole], id, &String::from_utf8_lossy(&version), &dir)?;
+	let dest = sc_agents::codex_rollout_in(&dir, id).unwrap_or_else(|| sc_agents::codex_new_rollout(&dir, id));
+	let placed = place_transcript(staged, &dest).ok_or("its session file could not be written here")?;
+	// A longer one that was here already has settings of its own at its end.
+	let now = std::fs::read(&dest).map_err(|e| e.to_string())?;
+	let set = sc_agents::codex_settings(&now, cwd, rights).ok_or("the copy of its session file here is damaged")?;
+	std::fs::File::options()
+		.append(true)
+		.open(&dest)
+		.and_then(|mut f| f.write_all(set.as_bytes()))
+		.map_err(|e| format!("its session file could not be written here: {e}"))?;
+	Ok((placed, rights))
 }
 
 /// Whether program `bin` is in one of `path`'s folders.
@@ -1785,7 +1846,8 @@ mod sense {
 			tokio::time::sleep(BATTERY_EVERY).await;
 			let cfg = node.cfg().handoff.clone();
 			if cfg.enabled && battery_fires(discharging(supply), cfg.battery_percent, &mut armed) {
-				move_all(&node, "battery").await;
+				info!("moving sessions (battery)");
+				move_now(&node, false).await;
 			}
 		}
 	}

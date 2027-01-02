@@ -229,6 +229,11 @@ for a successor on this node.
 | `wait_s`                 | integer         | `15`         | Seconds without a sign of life of the other machine after which `handoff to` stops (5 to 55). `--wait` sets it for one call.                                                                                                                                                                        |
 | `follow_days`            | integer         | `7`          | Days in which messages for a session that was handed over go to its successor, counted from the handover (1 to 90).                                                                                                                                                                                 |
 | `transcript_mb`          | integer         | `64`         | Longest transcript this node sends or takes, in MB (1 to 512). It is held in memory while it goes. A longer one goes only with `--fresh`, without the transcript.                                                                                                                                   |
+| `end_old`                | boolean         | `true`       | End the Claude Code session here once its successor works, after every move but a shutdown. `--keep` leaves it open for one call.                                                                                                                                                                   |
+
+With `end_old` on, a Claude Code session ends after `handoff to`, `handoff now` and a move at a low battery. It ends only
+once its successor works, its own turn is over and no unsent text waits in it ([guide](guide.md#handing-a-session-over)).
+After a shutdown nothing is ended.
 
 What each value of `tell` does, on the node the session moves to:
 
@@ -255,6 +260,9 @@ transcript recorded on the source (tested with Claude Code 2.1.353). To approve 
 sessions, set `claude_permission_mode = "default"`. Any other named mode applies to every moved session. The other
 agents start fresh with no permission flags, so their own settings on this machine apply.
 
+A moved Codex session resumes with the `sandbox_mode`, `approval_policy` and `approvals_reviewer` at the top level of this
+machine's Codex `config.toml`. Without them it gets `read-only`, `on-request` and `user`, never what it had on the source.
+
 For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
 where the person is:
 
@@ -266,8 +274,8 @@ tell = ["tmux", "notice"]
 
 The target needs tmux and the agent's command on `PATH`, and must list this node in its own way: a `[[peer]]` entry
 without `group`, with `jobs` in `allow` and no `sandbox`, and `[handoff] enabled`. This node must send it jobs
-(`send` has `jobs`). Agents may change `battery_percent`, `wait_s`, `follow_days` and `transcript_mb` of their own node
-([Settings on the go](#settings-on-the-go)); the rest stays with the person.
+(`send` has `jobs`). Agents may change `battery_percent`, `wait_s`, `follow_days`, `transcript_mb` and `end_old` of their
+own node ([Settings on the go](#settings-on-the-go)); the rest stays with the person.
 
 What it costs while on, per live session (computed from the design, not measured): an idle session sends nothing. A
 working session sends its new transcript lines to the best peer each round (every 10 to 30 s), a record of about
@@ -573,6 +581,7 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `handoff.wait_s`: 5 to 55
 - `handoff.follow_days`: 1 to 90
 - `handoff.transcript_mb`: 1 to 512
+- `handoff.end_old`: true or false
 - `files.max_mb`: 0 to 65536
 - `files.max_files`: 0 to 1000000
 - `files.keep_days`: 0 to 3650

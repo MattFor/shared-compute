@@ -479,8 +479,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Err(e) => error(format!("the handover stopped: {e}")),
 			}
 		}
-		ApiRequest::Handoff => {
-			let m = crate::handoff::move_now(node).await;
+		ApiRequest::Handoff { keep } => {
+			let m = crate::handoff::move_now(node, keep).await;
 			ApiResponse::Handoff {
 				target: m.target,
 				opened: m.opened,

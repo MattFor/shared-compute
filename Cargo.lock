@@ -1467,6 +1467,7 @@ dependencies = [
  "shared-compute-proto",
  "sysinfo",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -248,7 +248,8 @@ EOF
   where the successor runs (the command prints its tmux window). Your session's messages now go to the successor.
 - The last line of the command says what becomes of your session. Mostly it ends with this turn, once the successor
   works: write your last message and stop. `--keep`, or `shared-compute handoff keep` later, leaves it open; so does
-  work you still have in the background. Start what must go on with `run --detach`.
+  work you still have in the background. Start what must go on with `run --detach`. A low battery and `handoff now` move
+  and end your session the same way, unless the user set `handoff.end_old` to false.
 - `--model NAME` picks the successor's model; without it a Claude Code or Codex successor keeps yours.
 - On an error nothing moved: read the step it names, and run it again. If it prints a command to start by hand, give
   that to the user.
