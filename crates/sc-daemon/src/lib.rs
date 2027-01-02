@@ -356,7 +356,6 @@ async fn serve(
 		.unwrap_or_default();
 	let info = node::info_of(
 		&cfg,
-		&cfg,
 		caps.clone(),
 		hb.load.clone(),
 		executor.slots(),
@@ -384,7 +383,6 @@ async fn serve(
 	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
-	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let handoff = Mutex::new(handoff::Handoff::started(&paths));
@@ -424,7 +422,7 @@ async fn serve(
 		shutdown: watch::channel(false).0,
 		stash_q,
 		quotas: Default::default(),
-		notify_slots,
+		notify_slots: Default::default(),
 		listen: Default::default(),
 		listen_edit: Default::default(),
 		listen_changed: Notify::new(),

@@ -3,6 +3,7 @@
 use crate::executor::{Guards, LocalLocks, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::given_up::GivenUp;
+use crate::live::Live;
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
 use crate::run::{
@@ -56,7 +57,7 @@ pub struct Origin {
 }
 
 struct Shared {
-	cfg: Arc<Config>,
+	cfg: Live,
 	paths: Paths,
 	tx: FrameTx,
 	reachable: Reachable,
@@ -389,7 +390,7 @@ impl Origin {
 		let tx = tx.into();
 		Self {
 			s: Arc::new(Shared {
-				cfg,
+				cfg: Live::new(cfg),
 				given_up: Arc::new(GivenUp::new(paths.given_up(), tx.clone(), reachable.clone())),
 				paths,
 				tx,
@@ -406,6 +407,11 @@ impl Origin {
 				cgroup_kill: Mutex::new(None),
 			}),
 		}
+	}
+
+	/// Decide by `cfg` from now on: the next job, a transfer's next file, and the waits under way.
+	pub fn reload(&self, cfg: Arc<Config>) {
+		self.s.cfg.set(cfg);
 	}
 
 	/// The cgroup kill setup probed at daemon start, for jobs this node runs itself.
@@ -428,7 +434,7 @@ impl Origin {
 		let kill: KillTx = Arc::new(watch::channel(None).0);
 		let summary = JobSummary {
 			job: job.to_string(),
-			origin: self.s.cfg.name.clone(),
+			origin: self.s.cfg().name.clone(),
 			command: req.listed(),
 			state: "placing".into(),
 			started_ms: now_ms(),
@@ -481,10 +487,10 @@ impl Origin {
 	pub fn take_up(&self) {
 		self.s.given_up.load();
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
-		if !self.s.cfg.jobs.resume {
+		if !self.s.cfg().jobs.resume {
 			return resume::remove_all(&self.s.paths, &HashSet::new());
 		}
-		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
+		let began = tokio::time::Instant::now();
 		for (job, rec, acked) in resume::load(&self.s.paths) {
 			if self.s.given_up.has(job, &rec.executor) {
 				resume::remove(&self.s.paths, job);
@@ -494,7 +500,7 @@ impl Origin {
 			let kill: KillTx = Arc::new(watch::channel(None).0);
 			let summary = JobSummary {
 				job: job.to_string(),
-				origin: self.s.cfg.name.clone(),
+				origin: self.s.cfg().name.clone(),
 				executor: rec.executor.clone(),
 				command: rec.command.clone(),
 				state: "resuming".into(),
@@ -519,7 +525,10 @@ impl Origin {
 				if detached {
 					run::killed(&mut k).await;
 				} else {
-					let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+					tokio::select! {
+						_ = run::killed(&mut k) => {}
+						() = s.cfg.over(began, |j| j.orphan_grace_s) => {}
+					}
 				}
 				let waiting = lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take());
 				if waiting.is_some() {
@@ -572,6 +581,11 @@ impl Origin {
 }
 
 impl Shared {
+	/// The config in force.
+	fn cfg(&self) -> Arc<Config> {
+		self.cfg.get()
+	}
+
 	/// Whether a stop leaves `e` to the next daemon: the one place that decides it. Only a job with a record, at a
 	/// `Restart` every one, at any other stop the detached ones.
 	fn left(&self, e: &Entry) -> bool {
@@ -662,7 +676,7 @@ impl Origin {
 				e.timeout_s = asked;
 				return Ok(timeout_s);
 			}
-			if e.executor == self.s.cfg.name {
+			if e.executor == self.s.cfg().name {
 				e.timeout_s = asked;
 				let limit = self.s.own_limit(asked);
 				e.limit.send_modify(|l| l.change(limit));
@@ -944,7 +958,7 @@ impl Origin {
 impl Shared {
 	/// Seconds a job that asks for `timeout_s` may run here.
 	fn own_limit(&self, timeout_s: Option<u64>) -> u64 {
-		let max = self.cfg.jobs.max_runtime_s;
+		let max = self.cfg().jobs.max_runtime_s;
 		timeout_s.map_or(max, |t| t.min(max))
 	}
 
@@ -953,9 +967,9 @@ impl Shared {
 		let own = lock(&self.jobs).get(&job).and_then(|e| e.wait);
 		own.unwrap_or_else(|| {
 			Duration::from_secs(if spec.detached && spec.resume {
-				self.cfg.jobs.detach_grace_s
+				self.cfg().jobs.detach_grace_s
 			} else {
-				self.cfg.jobs.orphan_grace_s
+				self.cfg().jobs.orphan_grace_s
 			})
 		})
 	}
@@ -1016,7 +1030,8 @@ impl Shared {
 
 	/// The folders, the manifest and the ranked nodes a run starts from.
 	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus], files: Option<&Files>) -> Result<Plan> {
-		let me = &self.cfg.name;
+		let cfg = self.cfg();
+		let me = &cfg.name;
 		let root = PathBuf::from(&req.root);
 		if !root.is_absolute() {
 			bail!("the root must be an absolute path")
@@ -1070,7 +1085,7 @@ impl Shared {
 		events: &mpsc::Sender<JobEvent>,
 		extra: Extra<'_>,
 	) -> Result<()> {
-		let me = self.cfg.name.clone();
+		let me = self.cfg().name.clone();
 		let mut kill = self.kill_rx(job)?;
 		// A cancel ends a job still placing: a big manifest takes a while to build.
 		let (ending, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|n| self.given_up.has(job, &n.info.name));
@@ -1142,7 +1157,7 @@ impl Shared {
 		let (mut refused, mut later) = (Vec::new(), cands.iter().any(|c| c.later));
 		for c in cands.into_iter().filter(|c| c.eligible) {
 			spec.resume = c.node != me
-				&& self.cfg.jobs.resume
+				&& self.cfg().jobs.resume
 				&& nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
 			if let Some(Err(e)) = extra.mark.map(|mark| mark(&c.node, spec.resume)) {
 				let why = format!("{e:#}");
@@ -1165,11 +1180,11 @@ impl Shared {
 				}
 				continue;
 			}
-			if total > self.cfg.jobs.max_upload_mb.saturating_mul(1 << 20) {
+			if total > self.cfg().jobs.max_upload_mb.saturating_mul(1 << 20) {
 				bail!(
 					"{:.0} MB to send is over jobs.max_upload_mb ({})",
 					total as f64 / MB,
-					self.cfg.jobs.max_upload_mb
+					self.cfg().jobs.max_upload_mb
 				)
 			}
 			spec.ts_ms = now_ms();
@@ -1201,25 +1216,24 @@ impl Shared {
 		if locks.as_ref().is_some_and(LocalLocks::draining) {
 			return Ok(Outcome::Rejected(Refusal::later(crate::DRAINING)));
 		}
-		let path_env = self.path();
+		let (cfg, path_env) = (self.cfg(), self.path());
 		let needs: Vec<Requirement> = spec
 			.needs
 			.iter()
 			.map(|s| Requirement::parse(s))
 			.collect::<Result<_>>()?;
 		let n = spec.cpus.map_or_else(
-			|| self.cfg.cpus_per_job(run::ncpus()),
-			|n| n.clamp(1, self.cfg.cpus_max(run::ncpus())),
+			|| cfg.cpus_per_job(run::ncpus()),
+			|n| n.clamp(1, cfg.cpus_max(run::ncpus())),
 		);
 		let (root, cwd) = if spec.no_inputs {
 			(ctx.cwd_abs.as_path(), "")
 		} else {
 			(ctx.root.as_path(), spec.cwd.as_str())
 		};
-		let runner = runner_for(&self.cfg, &needs);
-		let mode =
-			sandbox::mode(&self.cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
-		let me = self.cfg.name.clone();
+		let runner = runner_for(&cfg, &needs);
+		let mode = sandbox::mode(&cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
+		let me = cfg.name.clone();
 		let limit = {
 			let mut jobs = lock(&self.jobs);
 			let e = jobs.get_mut(&ctx.job).context("job vanished")?;
@@ -1229,10 +1243,10 @@ impl Shared {
 		};
 		let sb = match &mode {
 			Mode::Sandbox(b) => Some(
-				Sandbox::new(b.clone(), &self.cfg.sandbox, root, ctx.job)
-					.with_node(&self.cfg.name)
+				Sandbox::new(b.clone(), &cfg.sandbox, root, ctx.job)
+					.with_node(&cfg.name)
 					.with_state_dir(&self.paths.state_dir)
-					.with_timeout(self.cfg.jobs.max_runtime_s),
+					.with_timeout(cfg.jobs.max_runtime_s),
 			),
 			_ => None,
 		};
@@ -1240,25 +1254,25 @@ impl Shared {
 		let mut j = Job {
 			launch: Launch {
 				path_env: &path_env,
-				nice: self.cfg.jobs.nice,
+				nice: cfg.jobs.nice,
 				cpus: Some(run::cpu_list(0, n)),
 				jobs: n,
 				mem_mb: spec
 					.mem_mb
-					.filter(|m| *m > 0 && self.cfg.jobs.enforce_mem && runner.is_none()),
+					.filter(|m| *m > 0 && cfg.jobs.enforce_mem && runner.is_none()),
 				env: if matches!(mode, Mode::Runner) {
 					&no_env
 				} else {
 					&spec.env
 				},
 				sandbox: sb.as_ref(),
-				shell: self.cfg.jobs.shell,
+				shell: cfg.jobs.shell,
 			},
 			root,
 			cwd,
 			argv: &spec.argv,
 			shell: spec.shell.as_deref(),
-			name: slug(&self.cfg.name, &spec.workspace, ctx.job),
+			name: slug(&cfg.name, &spec.workspace, ctx.job),
 			runner,
 		};
 		self.update(ctx.job, |e| {
@@ -1356,7 +1370,7 @@ impl Shared {
 		transfer_mb: f64,
 		cached: &(dyn Fn(&str) -> bool + Sync),
 	) -> Result<Option<Candidate>> {
-		let wakeable = |n: &NodeStatus| !n.online && self.cfg.peer(&n.info.name).is_some_and(|p| p.wake.is_some());
+		let wakeable = |n: &NodeStatus| !n.online && self.cfg().peer(&n.info.name).is_some_and(|p| p.wake.is_some());
 		let woken: Vec<NodeStatus> = nodes
 			.iter()
 			.map(|n| NodeStatus {
@@ -1365,13 +1379,14 @@ impl Shared {
 			})
 			.collect();
 		let busy = self.in_use_now();
-		let Some(best) = place_with(&woken, &self.cfg.name, req, transfer_mb, cached, &|n| busy.contains(n))
-			.into_iter()
-			.find(|c| c.eligible)
-		else {
+		let Some(best) = place_with(&woken, &self.cfg().name, req, transfer_mb, cached, &|n| {
+			busy.contains(n)
+		})
+		.into_iter()
+		.find(|c| c.eligible) else {
 			return Ok(None);
 		};
-		let Some(cmd) = self.cfg.peer(&best.node).and_then(|p| p.wake.clone()) else {
+		let Some(cmd) = self.cfg().peer(&best.node).and_then(|p| p.wake.clone()) else {
 			return Ok(None);
 		};
 		tracing::info!("waking {} for a job", best.node);
@@ -1385,7 +1400,7 @@ impl Shared {
 			mem_mb: None,
 			env: &env,
 			sandbox: None,
-			shell: self.cfg.jobs.shell,
+			shell: self.cfg().jobs.shell,
 		};
 		let dir = std::env::temp_dir();
 		if !run::run_plain(&launch, &cmd, &dir).await {
@@ -1642,7 +1657,7 @@ impl Shared {
 								let was = by_path.get(e.path.as_str()).copied();
 								let asked = artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
 									let next = (back.0.saturating_add(e.size), back.1 + 1);
-									within(&self.cfg, next.0, next.1)?;
+									within(&self.cfg(), next.0, next.1)?;
 									back = next;
 									Ok(asked)
 								});
@@ -1695,7 +1710,7 @@ impl Shared {
 						if kept.remove(&ctx.job).is_some() {
 							bail!("{node} kept the results twice: nothing was recorded")
 						}
-						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg)?, rules.clone()));
+						kept.insert(ctx.job, (kept_entry(node, entry, &target, &self.cfg())?, rules.clone()));
 					}
 					JobMsg::Done => {
 						// Without a record nothing shows that a link lost them.

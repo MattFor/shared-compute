@@ -330,7 +330,7 @@ enum Cmd {
 		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop"])]
 		restart: bool,
 		/// Tell the running daemon to re-read config.toml without stopping running jobs; on an error it keeps its
-		/// previous config (`config get` shows which keys need `--restart`).
+		/// previous config (`status` names what needs `--restart`).
 		#[arg(long, conflicts_with_all = ["foreground", "detach", "stop", "restart"])]
 		reload: bool,
 	},

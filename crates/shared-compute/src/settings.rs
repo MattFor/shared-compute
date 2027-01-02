@@ -10,12 +10,12 @@ use serde_json::json;
 /// `shared-compute config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
-	/// The value in force, the default, the bounds, and whether a reload applies it (every settable key without KEY).
+	/// The value in force, the default and the bounds (every settable key without KEY).
 	Get {
 		/// SECTION.KEY, such as jobs.max_download_mb.
 		key: Option<String>,
 	},
-	/// Change one key in config.toml (comments stay) and reload a running daemon.
+	/// Change one key in config.toml (comments stay); a running daemon applies it at once.
 	Set {
 		/// SECTION.KEY.
 		key: String,
@@ -44,9 +44,7 @@ pub async fn config(paths: &Paths, cmd: ConfigCmd, json: bool) -> Result<i32> {
 		return Ok(0);
 	}
 	eprintln!("{name} = {now}");
-	if crate::reload(paths).await && k.restart {
-		eprintln!("the running daemon applies {name} after a restart: run `shared-compute daemon --restart`");
-	}
+	crate::reload(paths).await;
 	Ok(0)
 }
 
@@ -56,7 +54,6 @@ fn get(paths: &Paths, key: Option<&str>, json: bool) -> Result<i32> {
 		None => KEYS.iter().collect(),
 	};
 	let (cfg, defaults) = (Config::load(paths)?, Config::default());
-	let applies = |restart| if restart { "restart" } else { "reload" };
 	if json {
 		let rows: Vec<_> = keys
 			.iter()
@@ -66,20 +63,20 @@ fn get(paths: &Paths, key: Option<&str>, json: bool) -> Result<i32> {
 					"value": current(&cfg, k.name),
 					"default": current(&defaults, k.name),
 					"bounds": k.bounds(),
-					"applies": applies(k.restart),
+					// The same for every key: kept for scripts that read it.
+					"applies": "reload",
 				})
 			})
 			.collect();
 		out::json(&rows)?;
 		return Ok(0);
 	}
-	let mut rows = vec![row(["KEY", "VALUE", "DEFAULT", "APPLIES", "BOUNDS"])];
+	let mut rows = vec![row(["KEY", "VALUE", "DEFAULT", "BOUNDS"])];
 	for k in keys {
 		rows.push(vec![
 			k.name.into(),
 			show(current(&cfg, k.name).as_ref()),
 			show(current(&defaults, k.name).as_ref()),
-			applies(k.restart).into(),
 			k.bounds(),
 		]);
 	}

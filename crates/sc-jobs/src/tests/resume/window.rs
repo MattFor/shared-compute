@@ -4,6 +4,7 @@ use super::*;
 use sc_proto::api::Detach;
 use sc_proto::{FEATURE_JOB_WINDOW, JOB_WINDOW};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 
 const MIB: usize = 1 << 20;
 
@@ -535,9 +536,10 @@ async fn a_node_holds_so_many_ended_detached_jobs() {
 	let home = tempfile::tempdir().unwrap();
 	let mut c = rcfg("beta", 8);
 	(c.jobs.pending_jobs, c.jobs.pending_per_origin) = (1, 1);
+	c.jobs.detach_held_jobs = 2;
 	let (tx, _rx) = mpsc::channel(4096);
 	let e = Executor::new(
-		Arc::new(c),
+		Arc::new(c.clone()),
 		Paths::from_home(home.path()),
 		std::env::var("PATH").unwrap(),
 		Arc::new(|_| false),
@@ -552,13 +554,21 @@ async fn a_node_holds_so_many_ended_detached_jobs() {
 		..spec(vec![])
 	};
 	let held = || state(&e).iter().filter(|s| *s == "held").count();
-	for n in 0..crate::executor::HELD_MAX {
-		deliver(&e, JobId::random(), 0, JobMsg::Submit(bad()));
+	let submit = || deliver(&e, JobId::random(), 0, JobMsg::Submit(bad()));
+	for n in 0..2 {
+		submit();
 		eventually("it to be held", || held() == n + 1).await;
 	}
-	deliver(&e, JobId::random(), 0, JobMsg::Submit(bad()));
-	tokio::time::sleep(Duration::from_millis(50)).await;
-	assert_eq!(e.running().len(), crate::executor::HELD_MAX, "one more is refused");
+	submit();
+	assert_eq!(e.running().len(), 2, "one more is refused");
+	c.jobs.detach_held_jobs = 3;
+	e.reload(Arc::new(c.clone()));
+	submit();
+	eventually("the new cap to hold", || held() == 3).await;
+	(c.jobs.detach_held_jobs, c.jobs.detach_min_free_gb) = (4, 1 << 40);
+	e.reload(Arc::new(c));
+	submit();
+	assert_eq!(e.running().len(), 3, "no disk left by the new floor");
 }
 
 /// A job that fails while it returns results still sends what came before.
@@ -567,7 +577,8 @@ async fn output_survives_results_that_fail() {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
 	let (home, job) = (tempfile::tempdir().unwrap(), JobId::random());
 	let away: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| false);
-	let spool = crate::resume::Spool::new(home.path(), job, 1, away).unwrap();
+	let max_mb = Arc::new(AtomicU64::new(1));
+	let spool = crate::resume::Spool::new(home.path(), job, max_mb, away).unwrap();
 	let log = Arc::new(crate::resume::Log::new(
 		kill.clone(),
 		crate::run::Flow::new(false),

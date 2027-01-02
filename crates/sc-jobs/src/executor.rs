@@ -3,6 +3,7 @@
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
+use crate::live::Live;
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
 use crate::run::{
@@ -23,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, watch};
@@ -44,9 +45,6 @@ const RECHECK: Duration = Duration::from_secs(5);
 const REPEAT: Duration = Duration::from_secs(60);
 /// Most bytes of files written in one piece of blocking work.
 pub(crate) const WRITE_BYTES: usize = 1 << 20;
-/// Most ended detached jobs held for origins that are away, and the free disk (MB) below which no job joins them.
-pub(crate) const HELD_MAX: usize = 256;
-const HELD_DISK_MB: u64 = 5 << 10;
 /// How long a waiting job holds later ones back (load mode): long enough for a wide job to get the room narrow ones
 /// free, short enough that a job that never fits (or a peer's job sent to stall others) stops blocking.
 pub(crate) const HOLD: Duration = Duration::from_secs(600);
@@ -60,11 +58,14 @@ pub struct Executor {
 }
 
 struct Shared {
-	cfg: Arc<Config>,
+	cfg: Live,
 	/// `cfg.jobs` as load mode reads it: its ceiling (unset `max_jobs`: the CPU count) holds whatever `admit` says.
-	load_jobs: JobsConfig,
-	/// Slots mode's ceiling (unset `max_jobs`: 2), the semaphore's size, whatever `admit` says.
-	slots_max: u32,
+	load_jobs: Mutex<Arc<JobsConfig>>,
+	/// Slots mode's ceiling (unset `max_jobs`: 2), whatever `admit` says, and the permits past it: a ceiling lowered
+	/// under running jobs takes them as those end.
+	slots_max: Mutex<(u32, u32)>,
+	/// `jobs.detach_log_mb`, as the jobs that run read it.
+	detach_log_mb: Arc<AtomicU64>,
 	paths: Paths,
 	/// The job `PATH`; the daemon looks it up again now and then.
 	path_env: Mutex<Arc<str>>,
@@ -368,30 +369,25 @@ impl Executor {
 		let load = cfg.jobs.admit == Admit::Load;
 		// Both modes are ready, so a reload can switch: load mode counts its jobs itself and pins them to CPUs of its
 		// choosing, slots mode takes a slot of the semaphore. Each keeps its own ceiling.
-		let in_mode = |admit| JobsConfig {
-			admit,
-			..cfg.jobs.clone()
-		};
-		let slots_max = in_mode(Admit::Slots).ceiling(run::ncpus());
-		let max = slots_max as usize;
+		let slots_max = in_mode(&cfg, Admit::Slots).ceiling(run::ncpus());
 		let pins = run::ncpus() as usize;
 		clear_scratch(&cfg.workdir(&paths));
 		// The output of detached jobs that ended with the daemon before this one.
 		let _ = fs::remove_dir_all(paths.spool());
 		Self {
 			s: Arc::new(Shared {
-				load_jobs: in_mode(Admit::Load),
-				slots_max,
-				cfg,
+				load_jobs: Mutex::new(Arc::new(in_mode(&cfg, Admit::Load))),
+				slots_max: Mutex::new((slots_max, 0)),
+				detach_log_mb: Arc::new(cfg.jobs.detach_log_mb.into()),
+				cfg: Live::new(cfg),
 				paths,
 				path_env: Mutex::new(path_env.into()),
 				reachable,
 				tx: tx.into(),
-				slots: Arc::new(Semaphore::new(max)),
+				slots: Arc::new(Semaphore::new(slots_max as usize)),
 				waiting: AtomicU32::new(0),
 				caps: Mutex::new(None),
 				st: Mutex::new(State {
-					cpu_slots: vec![false; max],
 					pins: vec![0; pins],
 					..Default::default()
 				}),
@@ -420,7 +416,7 @@ impl Executor {
 
 	/// Whether `jobs.enforce_mem` is on and cannot be kept: no job scope with a memory controller.
 	pub fn mem_unenforced(&self) -> bool {
-		self.s.cfg.jobs.enforce_mem
+		self.s.cfg().jobs.enforce_mem
 			&& !lock(&self.s.cgroup_kill)
 				.as_ref()
 				.is_some_and(os::CgroupKill::has_memory)
@@ -445,9 +441,25 @@ impl Executor {
 		self.s.room_free.notify_waiters();
 	}
 
+	/// Decide by `cfg` from now on. Waiting jobs look again at once, and a wait under way takes the new time. A job that
+	/// runs goes on with the CPUs, memory, niceness and time limit it started with, also past a smaller cap.
+	pub fn reload(&self, cfg: Arc<Config>) {
+		let (slots, admit) = (in_mode(&cfg, Admit::Slots), cfg.jobs.admit);
+		*lock(&self.s.load_jobs) = Arc::new(in_mode(&cfg, Admit::Load));
+		self.s.detach_log_mb.store(cfg.jobs.detach_log_mb, Ordering::Relaxed);
+		self.s.cfg.set(cfg);
+		self.s.set_slots(slots.ceiling(run::ncpus()));
+		self.set_admit(admit);
+	}
+
+	#[cfg(all(test, unix))]
+	pub(crate) fn config(&self) -> Arc<Config> {
+		self.s.cfg()
+	}
+
 	/// How jobs are admitted from now on (`jobs.admit`, on a reload). A job already running or waiting keeps the
 	/// mode it began in, and the new mode's job ceiling does not count it.
-	pub fn set_admit(&self, admit: Admit) {
+	pub(crate) fn set_admit(&self, admit: Admit) {
 		self.s.load.store(admit == Admit::Load, Ordering::SeqCst);
 		self.s.room_free.notify_waiters();
 	}
@@ -467,7 +479,8 @@ impl Executor {
 
 	/// The GPUs to share out to jobs. One whose capability is declared in the config stays one lock.
 	pub fn set_gpus(&self, mut devices: Vec<GpuDevice>) {
-		devices.retain(|d| !self.s.cfg.capabilities.iter().any(|c| c.id == d.cap));
+		let cfg = self.s.cfg();
+		devices.retain(|d| !cfg.capabilities.iter().any(|c| c.id == d.cap));
 		self.s.gpus.set(devices);
 	}
 
@@ -484,8 +497,8 @@ impl Executor {
 	/// Current slots, for `NodeInfo` and heartbeats. In load mode `room` leaves out the room kept for a person at
 	/// this machine, so what it advertises never shows whether a person is here (groups never see presence).
 	pub fn slots(&self) -> Slots {
-		let cpus_per_job = self.s.cfg.cpus_per_job(run::ncpus());
-		let (cpus_max, gpus_free) = (self.s.cfg.cpus_max(run::ncpus()), self.s.gpus.free());
+		let cpus_per_job = self.s.cfg().cpus_per_job(run::ncpus());
+		let (cpus_max, gpus_free) = (self.s.cfg().cpus_max(run::ncpus()), self.s.gpus.free());
 		let draining = *self.s.drain.borrow();
 		if self.s.load() {
 			let (max, busy, room) = self.s.with_room(|rm, st, _| {
@@ -508,14 +521,14 @@ impl Executor {
 				draining,
 			};
 		}
-		let max = self.s.slots_max;
-		let busy = max.saturating_sub(self.s.slots.available_permits() as u32);
+		let (max, past) = *lock(&self.s.slots_max);
+		let busy = (max + past).saturating_sub(self.s.slots.available_permits() as u32);
 		Slots {
 			max,
 			busy,
 			cpus_per_job,
 			auto: false,
-			room: max - busy,
+			room: max.saturating_sub(busy),
 			cpus_max,
 			gpus_free,
 			draining,
@@ -525,7 +538,7 @@ impl Executor {
 	/// Whether this machine has no room for one more job of `cpus_per_job` CPUs by its fresh reading, in either
 	/// admission mode (the pressure hint); `None` without one.
 	pub fn busy(&self) -> Option<bool> {
-		let width = self.s.cfg.cpus_per_job(run::ncpus());
+		let width = self.s.cfg().cpus_per_job(run::ncpus());
 		self.s.with_room(|rm, _, _| rm.busy(rm.ask(width, None)))
 	}
 
@@ -550,7 +563,7 @@ impl Executor {
 					return;
 				}
 				let held_manifest_bytes = manifest_bytes(&spec.manifest);
-				let refusal = pending_refusal(&st, origin, &self.s.cfg.jobs, held_manifest_bytes)
+				let refusal = pending_refusal(&st, origin, &self.s.cfg().jobs, held_manifest_bytes)
 					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached));
 				if let Some(reason) = refusal {
 					let tx = self.s.tx.clone();
@@ -561,11 +574,11 @@ impl Executor {
 				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
 				// Off here, or a group's job: no job is held, whatever the origin asked.
-				let hold = spec.resume && self.s.cfg.jobs.resume && group.is_none();
+				let hold = spec.resume && self.s.cfg().jobs.resume && group.is_none();
 				let flow = Flow::new(spec.window);
 				let log = hold.then(|| {
 					let spool = spec.detached.then(|| {
-						let max = self.s.cfg.jobs.detach_log_mb;
+						let max = self.s.detach_log_mb.clone();
 						Spool::new(&self.s.paths.spool(), job, max, self.s.reachable.clone())
 							.inspect_err(|e| tracing::warn!("job {job:?} runs as one that is not detached: {e:#}"))
 							.ok()
@@ -575,7 +588,7 @@ impl Executor {
 				let summary = JobSummary {
 					job: job.to_string(),
 					origin: origin.into(),
-					executor: self.s.cfg.name.clone(),
+					executor: self.s.cfg().name.clone(),
 					command: crate::short_command(&spec.argv, spec.shell.as_deref()),
 					state: "starting".into(),
 					started_ms: now_ms(),
@@ -620,7 +633,7 @@ impl Executor {
 				(Some(e), JobMsg::Window { taken }) => e.flow.taken(taken),
 				(Some(e), JobMsg::Adjust { timeout_s }) => {
 					e.timeout_s = (timeout_s > 0).then_some(timeout_s);
-					let timeout_s = e.time_limit(&self.s.cfg);
+					let timeout_s = e.time_limit(&self.s.cfg());
 					e.limit.send_modify(|l| l.change(timeout_s));
 					let msg = JobMsg::Adjusted { timeout_s };
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
@@ -720,7 +733,7 @@ impl Executor {
 	/// Keep a job's results of no file, stopped or not, for tests of what a cancel leaves.
 	#[cfg(all(test, unix))]
 	pub(crate) fn keep_nothing(&self, stopped: bool) -> Result<StashEntry> {
-		let (job, root) = (JobId::random(), self.s.cfg.workdir(&self.s.paths));
+		let (job, root) = (JobId::random(), self.s.cfg().workdir(&self.s.paths));
 		keep(
 			&self.s,
 			("alpha", None),
@@ -748,11 +761,10 @@ impl Executor {
 	/// Run `stop` for runner capabilities idle longer than their `stop_idle_min`; the daemon calls it every minute.
 	/// A job that comes for a runner during its `stop` waits until that ended.
 	pub async fn stop_idle_runners(&self) {
+		let cfg = self.s.cfg();
 		let due: Vec<_> = {
 			let st = lock(&self.s.st);
-			self.s
-				.cfg
-				.capabilities
+			cfg.capabilities
 				.iter()
 				.filter_map(|c| {
 					let r = c.runner.as_ref()?;
@@ -771,15 +783,15 @@ impl Executor {
 		let (env, path_env) = (BTreeMap::new(), self.s.path());
 		let launch = Launch {
 			path_env: &path_env,
-			nice: self.s.cfg.jobs.nice,
+			nice: cfg.jobs.nice,
 			cpus: None,
 			jobs: 1,
 			mem_mb: None,
 			env: &env,
 			sandbox: None,
-			shell: self.s.cfg.jobs.shell,
+			shell: cfg.jobs.shell,
 		};
-		let dir = self.s.cfg.workdir(&self.s.paths);
+		let dir = cfg.workdir(&self.s.paths);
 		let _ = fs::create_dir_all(&dir);
 		for (id, stop, _unused) in due {
 			if !run::run_plain(&launch, &stop, &dir).await {
@@ -790,6 +802,20 @@ impl Executor {
 }
 
 impl Shared {
+	/// The config in force.
+	fn cfg(&self) -> Arc<Config> {
+		self.cfg.get()
+	}
+
+	/// Slots mode takes `max` jobs at once from now on.
+	fn set_slots(&self, max: u32) {
+		let mut cap = lock(&self.slots_max);
+		let now = cap.0 + cap.1;
+		self.slots.add_permits(max.saturating_sub(now) as usize);
+		let less = now.saturating_sub(max);
+		*cap = (max, less - self.slots.forget_permits(less as usize) as u32);
+	}
+
 	fn path(&self) -> Arc<str> {
 		lock(&self.path_env).clone()
 	}
@@ -807,7 +833,8 @@ impl Shared {
 		caps: Option<&[Capability]>,
 		group: Option<&GroupConfig>,
 	) -> Result<(), Refusal> {
-		if self.cfg.jobs.max_jobs == Some(0) {
+		let cfg = self.cfg();
+		if cfg.jobs.max_jobs == Some(0) {
 			return Err("this node runs no jobs".into());
 		}
 		if *self.drain.borrow() {
@@ -833,11 +860,11 @@ impl Shared {
 			}
 		}
 		let group_sandbox = group.is_some_and(|g| g.sandbox);
-		if group_sandbox && self.cfg.jobs.sandbox == SandboxMode::Never {
+		if group_sandbox && cfg.jobs.sandbox == SandboxMode::Never {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
-		let runner = runner_for(&self.cfg, &needs);
-		let mode = sandbox::mode(&self.cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
+		let runner = runner_for(&cfg, &needs);
+		let mode = sandbox::mode(&cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
@@ -846,7 +873,7 @@ impl Shared {
 			return Err(crate::NO_ROOT.into());
 		}
 		let own = !sandboxed && self.own(caps, &needs, spec);
-		let most = lowered(self.cfg.cpus_max(run::ncpus()), group.map_or(0, |g| g.cpus_per_job));
+		let most = lowered(cfg.cpus_max(run::ncpus()), group.map_or(0, |g| g.cpus_per_job));
 		if let Some(n) = spec.cpus.filter(|n| *n > most) {
 			return Err(format!("asks {n} CPUs, one job gets at most {most} here").into());
 		}
@@ -869,7 +896,7 @@ impl Shared {
 			return Err(Refusal::later(format!("needs {m} MB memory, {avail} MB available")));
 		}
 		if let Some(d) = spec.disk_mb
-			&& let Some(free) = disk_free_mb(&self.cfg.workdir(&self.paths))
+			&& let Some(free) = disk_free_mb(&cfg.workdir(&self.paths))
 			&& free < d
 		{
 			return Err(Refusal::later(format!("needs {d} MB disk, {free} MB free")));
@@ -901,7 +928,12 @@ impl Shared {
 	/// CPUs a job of `group` is pinned to: those it asks for, which [`Shared::check`] bounds, else `jobs.cpus_per_job`,
 	/// lowered by the group's.
 	fn width(&self, cpus: Option<u32>, group: Option<&GroupConfig>) -> u32 {
-		cpus.unwrap_or_else(|| lowered(self.cfg.cpus_per_job(run::ncpus()), group.map_or(0, |g| g.cpus_per_job)))
+		cpus.unwrap_or_else(|| {
+			lowered(
+				self.cfg().cpus_per_job(run::ncpus()),
+				group.map_or(0, |g| g.cpus_per_job),
+			)
+		})
 	}
 
 	/// Wait until this node drains.
@@ -931,7 +963,7 @@ impl Shared {
 	fn device(&self, caps: Option<&[Capability]>, needs: &[Requirement]) -> Option<String> {
 		match caps {
 			Some(caps) => own_device(caps, needs).map(|c| c.id.clone()),
-			None => runner_for(&self.cfg, needs).map(|c| c.id.clone()),
+			None => runner_for(&self.cfg(), needs).map(|c| c.id.clone()),
 		}
 	}
 
@@ -952,14 +984,14 @@ impl Shared {
 		gpus: Option<u32>,
 		load: bool,
 	) -> Result<Want, Refusal> {
-		let mut ids: Vec<String> = self
-			.cfg
+		let cfg = self.cfg();
+		let mut ids: Vec<String> = cfg
 			.capabilities
 			.iter()
 			.filter(|c| c.exclusive && needs.iter().any(|r| r.matches_id(&declared(c))))
 			.map(|c| c.id.clone())
 			.collect();
-		let runner = runner_for(&self.cfg, needs);
+		let runner = runner_for(&cfg, needs);
 		if load && let Some(r) = runner {
 			ids.push(r.id.clone());
 		}
@@ -1010,7 +1042,7 @@ impl Shared {
 			.load()
 			.then(|| self.with_room(|rm, _, _| rm.reading.map(|r| (r.mem_avail_mb, r.load1.or(r.busy)))));
 		let (mem, load) = read.flatten().unwrap_or((None, None));
-		room(&self.cfg.jobs, mem.or_else(os::mem_avail_mb), load.or_else(os::load1))
+		room(&self.cfg().jobs, mem.or_else(os::mem_avail_mb), load.or_else(os::load1))
 	}
 
 	/// `f` of the admission inputs as they are now (load mode), the locked state, and whether a person is using this machine.
@@ -1018,7 +1050,8 @@ impl Shared {
 		let now = self.now();
 		let st = lock(&self.st);
 		let charges: Vec<Charge> = st.admitted.values().map(|h| h.charge).collect();
-		f(&room_of(&self.load_jobs, &st, &charges, now), &st, in_use(&st))
+		let jobs = lock(&self.load_jobs).clone();
+		f(&room_of(&jobs, &st, &charges, now), &st, in_use(&st))
 	}
 
 	/// Load mode: whether a job of `width` CPUs asking `mem_mb` would be admitted now, or why not; `own`: it runs on
@@ -1048,7 +1081,8 @@ impl Shared {
 		let busy = in_use(&st);
 		let ahead = st.waiting_ahead(turn, now);
 		let ask = {
-			let rm = room_of(&self.load_jobs, &st, &charges, now);
+			let jobs = lock(&self.load_jobs).clone();
+			let rm = room_of(&jobs, &st, &charges, now);
 			if own {
 				let mem_mb = mem_mb.unwrap_or(0);
 				rm.fits_device(mem_mb)?;
@@ -1103,24 +1137,24 @@ impl Shared {
 		self.slots
 			.clone()
 			.try_acquire_owned()
-			.map(NodeSlot::Slot)
+			.map(|p| NodeSlot::Slot(Permit(self, Some(p))))
 			.map_err(|_| "no free slot".into())
 	}
 
 	/// Wait for a node slot or for room: looked at again when a job ends, a reading arrives, and every few seconds.
 	/// Room goes to waiting jobs in arrival order, each holding later ones back for at most [`HOLD`] (and only while
 	/// jobs are running here).
-	async fn node_slot(&self, load: bool, width: u32, mem_mb: Option<u64>, own: bool) -> Result<NodeSlot<'_>, End> {
-		if !load {
+	async fn node_slot(&self, need: &SlotNeed<'_>, mem_mb: Option<u64>) -> Result<NodeSlot<'_>, End> {
+		if !need.load {
 			return self
 				.slots
 				.clone()
 				.acquire_owned()
 				.await
-				.map(NodeSlot::Slot)
+				.map(|p| NodeSlot::Slot(Permit(self, Some(p))))
 				.map_err(|_| fail("slots closed"));
 		}
-		let turn = (!own).then(|| {
+		let turn = (!need.own).then(|| {
 			let now = self.now();
 			let mut st = lock(&self.st);
 			let t = st.next_ticket;
@@ -1132,7 +1166,8 @@ impl Shared {
 		loop {
 			// Made before the check: `notify_waiters` wakes every future made before it, polled or not.
 			let freed = self.room_free.notified();
-			if let Ok(r) = self.admit(width, mem_mb, own, turn.as_ref().map(|t| t.1)) {
+			let width = self.width(need.cpus, need.group);
+			if let Ok(r) = self.admit(width, mem_mb, need.own, turn.as_ref().map(|t| t.1)) {
 				return Ok(NodeSlot::Room(r));
 			}
 			tokio::select! {
@@ -1182,13 +1217,13 @@ impl Shared {
 			.values()
 			.filter(|e| !e.started)
 			.fold(0u64, |n, e| n.saturating_add(e.manifest_bytes));
-		let max = self.cfg.jobs.pending_manifest_mb.saturating_mul(1 << 20);
+		let max = self.cfg().jobs.pending_manifest_mb.saturating_mul(1 << 20);
 		let Some(entry) = st.jobs.get_mut(&job) else {
 			return Err(fail("job ended while gathering its manifest"));
 		};
 		if held.saturating_add(added) > max {
 			let own = entry.manifest_bytes.saturating_add(added);
-			return Err(manifests_full(&self.cfg.jobs, own).into());
+			return Err(manifests_full(&self.cfg().jobs, own).into());
 		}
 		entry.manifest_bytes = entry.manifest_bytes.saturating_add(added);
 		Ok(())
@@ -1199,20 +1234,22 @@ impl Shared {
 	fn held_refusal(&self, st: &State) -> Option<Refusal> {
 		let held = |e: &&Entry| e.summary.state == "held" && e.log.as_ref().is_some_and(|l| l.detached());
 		let held = st.jobs.values().filter(held).count();
+		let cfg = self.cfg();
 		let free = || {
-			[self.cfg.workdir(&self.paths), self.paths.spool()]
+			[cfg.workdir(&self.paths), self.paths.spool()]
 				.iter()
 				.filter_map(|d| disk_free_mb(d))
 				.min()
 				.unwrap_or(u64::MAX)
 		};
-		if held >= HELD_MAX {
+		if held >= cfg.jobs.detach_held_jobs as usize {
 			Some(Refusal::later(format!(
-				"job refused: {held} ended detached jobs wait here for their origin"
+				"job refused: {held} ended detached jobs wait here for their origin (jobs.detach_held_jobs)"
 			)))
-		} else if held > 0 && free() < HELD_DISK_MB {
+		} else if held > 0 && free() < cfg.jobs.detach_min_free_gb.saturating_mul(1 << 10) {
 			Some(Refusal::later(format!(
-				"job refused: {} MB free, and {held} ended detached jobs wait here for their origin",
+				"job refused: {} MB free, and {held} ended detached jobs wait here for their origin \
+				 (jobs.detach_min_free_gb)",
 				free()
 			)))
 		} else {
@@ -1279,6 +1316,14 @@ fn reject_submission(tx: FrameTx, origin: String, job: JobId, why: Refusal) {
 		let mut sink = Sink::remote(tx, &origin, job);
 		sink.send(why.msg()).await;
 	});
+}
+
+/// `cfg.jobs` as `admit` reads it.
+fn in_mode(cfg: &Config, admit: Admit) -> JobsConfig {
+	JobsConfig {
+		admit,
+		..cfg.jobs.clone()
+	}
 }
 
 /// The admission inputs in `st` at `now`: the reading's CPUs (else this machine's), and the reading itself unless
@@ -1384,13 +1429,22 @@ fn named_lock<K: std::hash::Hash + Eq>(
 	map.entry(key).or_default().clone()
 }
 
-async fn watch_origin(reachable: Reachable, origin: String, grace: Duration, kill: KillTx) {
+/// Seconds a job's origin may be away.
+fn grace_s(jobs: &JobsConfig, detached: bool) -> u64 {
+	if detached {
+		jobs.detach_grace_s
+	} else {
+		jobs.orphan_grace_s
+	}
+}
+
+async fn watch_origin(s: Arc<Shared>, origin: String, detached: bool, kill: KillTx) {
 	let mut last = Instant::now();
 	loop {
 		tokio::time::sleep(POLL).await;
-		if reachable(&origin) {
+		if (s.reachable)(&origin) {
 			last = Instant::now();
-		} else if last.elapsed() >= grace {
+		} else if last.elapsed().as_secs() >= grace_s(&s.cfg().jobs, detached) {
 			set_kill(&kill, Kill::Orphan);
 			return;
 		}
@@ -1412,19 +1466,15 @@ async fn job_task(
 	};
 	let mut sink = Sink::paced(s.tx.clone(), &origin, job, flow, log.clone());
 	let detached = log.as_ref().is_some_and(|l| l.detached());
-	let grace = Duration::from_secs(if detached {
-		s.cfg.jobs.detach_grace_s
-	} else {
-		s.cfg.jobs.orphan_grace_s
-	});
-	let watcher = tokio::spawn(watch_origin(s.reachable.clone(), origin.clone(), grace, kill.clone()));
+	let watcher = tokio::spawn(watch_origin(s.clone(), origin.clone(), detached, kill.clone()));
 	let asker = Asker {
 		origin: &origin,
 		group: group.as_ref(),
 	};
 	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
-	// The grace counts from the job's end.
-	let until = tokio::time::Instant::now() + grace;
+	let ended = tokio::time::Instant::now();
+	let over = s.cfg.over(ended, |j| grace_s(j, detached));
+	tokio::pin!(over);
 	watcher.abort();
 	let end = match res {
 		Ok(hold) => {
@@ -1434,9 +1484,13 @@ async fn job_task(
 			{
 				let done = sink.send(JobMsg::Done);
 				tokio::pin!(done);
-				if tokio::time::timeout_at(until, &mut done).await.is_err() {
-					hold = None;
-					done.await;
+				tokio::select! {
+					biased;
+					() = &mut done => {}
+					() = &mut over => {
+						hold = None;
+						done.await;
+					}
 				}
 			}
 			if let (Some(log), Some(hold)) = (&log, &mut hold) {
@@ -1446,28 +1500,29 @@ async fn job_task(
 				let held = acknowledged(&s, &origin, job, log);
 				tokio::pin!(held);
 				// A detached job waits for its origin for long, and the next job of the workspace never does.
-				let mut leave = (log.detached() && hold.scratch.0.is_none()).then(|| {
-					let soon = if (s.reachable)(&origin) {
-						s.cfg.jobs.orphan_grace_s
-					} else {
-						0
-					};
-					tokio::time::Instant::now() + Duration::from_secs(soon)
-				});
+				let mut leaves = log.detached() && hold.scratch.0.is_none();
+				let here = (s.reachable)(&origin);
+				let (mut from, mut again) = (ended, false);
 				loop {
-					let next = leave.map_or(until, |l| l.min(until));
-					let wait = tokio::time::timeout_at(next, run::or_kill(&mut k, &mut held));
-					if wait.await.is_ok() || next == until {
-						break;
+					let leave = s.cfg.over(from, |j| match again {
+						true => REPEAT.as_secs(),
+						false if here => j.orphan_grace_s,
+						false => 0,
+					});
+					tokio::select! {
+						biased;
+						_ = run::or_kill(&mut k, &mut held) => break,
+						() = &mut over => break,
+						() = leave, if leaves => {}
 					}
-					leave = match hold.leave_workspace(job, log, &mut k).await {
-						Ok(()) => None,
+					match hold.leave_workspace(job, log, &mut k).await {
+						Ok(()) => leaves = false,
 						Err(Stop::Fail(e) | Stop::Lost(e)) => {
 							tracing::warn!("job {job:?} keeps its workspace: copying its results: {e}");
-							Some(tokio::time::Instant::now() + REPEAT)
+							(from, again) = (tokio::time::Instant::now(), true);
 						}
 						Err(Stop::Kill(_)) => break,
-					};
+					}
 				}
 			}
 			drop(hold);
@@ -1479,7 +1534,8 @@ async fn job_task(
 			let kept = matches!(stop, Stop::Kill(Kill::Timeout) | Stop::Fail(_) | Stop::Lost(_));
 			let (reason, lost) = match stop {
 				Stop::Kill(Kill::Orphan) => {
-					let why = format!("origin unreachable for {} s, killed", grace.as_secs());
+					let grace = grace_s(&s.cfg().jobs, detached);
+					let why = format!("origin unreachable for {grace} s, killed");
 					tracing::info!("job {job:?} from {origin}: {why}");
 					// It arrives once the link is back: an origin that slept has not counted this time itself.
 					(why, true)
@@ -1514,7 +1570,7 @@ async fn job_task(
 	if let Some((kept, msg)) = end {
 		// It waits for its origin now and for nothing here: it is none of the jobs before their start.
 		s.mark_started(job);
-		let until = kept.then_some(until);
+		let until = kept.then_some(over);
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
 	lock(&s.st).jobs.remove(&job);
@@ -1526,14 +1582,14 @@ async fn job_task(
 	// After the answer went out: the origin does not wait for this.
 	let s2 = s.clone();
 	let _ = tokio::task::spawn_blocking(move || {
-		let max = s2.cfg.jobs.workspace_max_gb.saturating_mul(1 << 30);
+		let max = s2.cfg().jobs.workspace_max_gb.saturating_mul(1 << 30);
 		let claim = |p: &Path| {
 			let ws = lock(&s2.st).workspaces.entry(p.to_path_buf()).or_default().lock.clone();
 			let mut w = ws.try_write_owned().ok()?;
 			*w = None;
 			Some(w)
 		};
-		for p in evict(&s2.cfg.workdir(&s2.paths), max, &claim) {
+		for p in evict(&s2.cfg().workdir(&s2.paths), max, &claim) {
 			tracing::info!("removed workspace {} (jobs.workspace_max_gb)", p.display());
 		}
 		// An entry no job holds (each has its `Arc`) says something only while the folder is in step.
@@ -1566,7 +1622,7 @@ async fn last_frame(
 	sink: &mut Sink,
 	log: Option<&Log>,
 	kill: &KillTx,
-	until: Option<tokio::time::Instant>,
+	until: Option<impl Future<Output = ()>>,
 	msg: JobMsg,
 ) {
 	let Some(log) = log else {
@@ -1588,7 +1644,11 @@ async fn last_frame(
 			}
 			out = true;
 		};
-		let _ = tokio::time::timeout_at(until, run::or_stop(&mut k, send)).await;
+		tokio::select! {
+			biased;
+			_ = run::or_stop(&mut k, send) => {}
+			() = until => {}
+		}
 		if out {
 			return;
 		}
@@ -1692,9 +1752,22 @@ impl Drop for GroupSlot<'_> {
 	}
 }
 
+/// A slot of slots mode. It goes with its job while more jobs run than `jobs.max_jobs` now allows.
+struct Permit<'a>(&'a Shared, Option<OwnedSemaphorePermit>);
+
+impl Drop for Permit<'_> {
+	fn drop(&mut self) {
+		let mut cap = lock(&self.0.slots_max);
+		if let Some(p) = self.1.take().filter(|_| cap.1 > 0) {
+			cap.1 -= 1;
+			p.forget();
+		}
+	}
+}
+
 /// A job's hold on this node: a slot (slots mode) or admitted room (load mode).
 enum NodeSlot<'a> {
-	Slot(#[allow(dead_code)] OwnedSemaphorePermit),
+	Slot(#[allow(dead_code)] Permit<'a>),
 	Room(RoomSlot<'a>),
 }
 
@@ -1783,7 +1856,8 @@ impl Drop for Scratch {
 /// Admission and lock inputs for one job: whether it skips load-mode CPU room (`own`) and which exclusive locks it
 /// takes (`locks`) are kept separate so sandboxed jobs still serialize on runners and GPUs without bypassing room.
 struct SlotNeed<'a> {
-	width: u32,
+	cpus: Option<u32>,
+	group: Option<&'a GroupConfig>,
 	load: bool,
 	own: bool,
 	locks: &'a Want,
@@ -1851,11 +1925,12 @@ async fn acquire_slot<'a>(
 	s: &'a Shared,
 	job: JobId,
 	spec: &JobSpec,
-	group: Option<&GroupConfig>,
 	need: SlotNeed<'_>,
 	kill: &mut KillRx,
 	sink: &mut Sink,
 ) -> Result<(Option<GroupSlot<'a>>, Guards, NodeSlot<'a>), End> {
+	let group = need.group;
+	let width = || s.width(need.cpus, group);
 	// `None`: the group is full; `Some(None)`: the job has no group.
 	let gs: Option<Option<GroupSlot<'a>>> = match group {
 		Some(g) => s.take_group_slot(g).map(Some),
@@ -1864,7 +1939,7 @@ async fn acquire_slot<'a>(
 	let mut why = None;
 	if gs.is_some() {
 		match try_exclusive(s, need.locks) {
-			Ok(ex) => match s.try_node_slot(need.load, need.width, spec.mem_mb, need.own) {
+			Ok(ex) => match s.try_node_slot(need.load, width(), spec.mem_mb, need.own) {
 				Ok(n) => return Ok((gs.flatten(), ex, n)),
 				Err(w) => {
 					drop(ex);
@@ -1891,9 +1966,7 @@ async fn acquire_slot<'a>(
 			(None, None) => None,
 		};
 		let ex = lock_exclusive(s, need.locks).await;
-		s.node_slot(need.load, need.width, spec.mem_mb, need.own)
-			.await
-			.map(|n| (gs, ex, n))
+		s.node_slot(&need, spec.mem_mb).await.map(|n| (gs, ex, n))
 	};
 	let r = s.queued(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -1905,7 +1978,7 @@ async fn acquire_slot<'a>(
 			} else if let Some(busy) = s.busy_lock(need.locks) {
 				format!("{busy} (waited {q} s)")
 			} else if need.load {
-				match s.room_for(need.width, spec.mem_mb, need.own) {
+				match s.room_for(width(), spec.mem_mb, need.own) {
 					Err(why) => format!("{why} (waited {q} s)"),
 					Ok(()) => format!("no room within {q} s"),
 				}
@@ -1950,10 +2023,11 @@ async fn run_job<'a>(
 	let caps = lock(&s.caps).clone();
 	s.check(origin, &spec, caps.as_deref(), group)?;
 	let needs = parse_needs(&spec.needs).map_err(Refusal::from)?;
-	let runner = runner_for(&s.cfg, &needs);
+	let cfg = s.cfg();
+	let runner = runner_for(&cfg, &needs);
 	let path_env = s.path();
 	let mode = sandbox::mode(
-		&s.cfg,
+		&cfg,
 		&path_env,
 		caps.as_deref(),
 		spec.sandbox || group.is_some_and(|g| g.sandbox),
@@ -1969,9 +2043,9 @@ async fn run_job<'a>(
 		s,
 		job,
 		&spec,
-		group,
 		SlotNeed {
-			width: s.width(spec.cpus, group),
+			cpus: spec.cpus,
+			group,
 			load,
 			own,
 			locks: if load { &locks } else { &nothing },
@@ -1980,19 +2054,23 @@ async fn run_job<'a>(
 		sink,
 	)
 	.await?;
+	// It may have waited for long: the job starts with what holds now.
+	let now = s.cfg();
 	let (cpu_slot, cpus, n) = match &node_slot {
 		NodeSlot::Slot(_) => {
 			let slot = {
 				let mut st = lock(&s.st);
-				let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(0);
-				if let Some(b) = st.cpu_slots.get_mut(i) {
-					*b = true;
+				let i = st.cpu_slots.iter().position(|b| !b).unwrap_or(st.cpu_slots.len());
+				if i == st.cpu_slots.len() {
+					st.cpu_slots.push(false);
 				}
+				st.cpu_slots[i] = true;
 				i
 			};
 			// A narrower job takes the first CPUs of the slot's usual set, a wider one the next ones too.
+			// shortcut: after a change of jobs.cpus_per_job it may share CPUs with jobs of the old width until they end.
 			let n = s.width(spec.cpus, group);
-			let cpus = run::cpu_list(slot as u32 * s.cfg.cpus_per_job(run::ncpus()), n);
+			let cpus = run::cpu_list(slot as u32 * now.cpus_per_job(run::ncpus()), n);
 			(Some(CpuSlot(s, slot)), cpus, n)
 		}
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
@@ -2003,9 +2081,9 @@ async fn run_job<'a>(
 			return Err(fail("job ended before its start"));
 		};
 		// A new limit may be as long as the node allows, and a container never outlives its own.
-		let most = lowered(s.cfg.jobs.max_runtime_s, e.group_s);
+		let most = lowered(now.jobs.max_runtime_s, e.group_s);
 		e.boxed_s = matches!(mode, Mode::Sandbox(_)).then_some(most);
-		let secs = e.time_limit(&s.cfg);
+		let secs = e.time_limit(&now);
 		e.limit = run::limit(secs);
 		(e.limit.clone(), most)
 	};
@@ -2016,7 +2094,7 @@ async fn run_job<'a>(
 	}
 	s.set_state(job, "syncing");
 
-	let base = s.cfg.workdir(&s.paths).join(origin);
+	let base = now.workdir(&s.paths).join(origin);
 	let (root, scratch) = if spec.no_inputs {
 		let dir = base.join(format!("{SCRATCH}{job}"));
 		(dir.clone(), Scratch(Some(dir)))
@@ -2057,7 +2135,7 @@ async fn run_job<'a>(
 	let mut ws: WsHold = Arc::new(ws);
 	fsx::private_dir(&root)
 		.and_then(|()| fsx::private_dir(&base))
-		.and_then(|()| fsx::private_dir(&s.cfg.workdir(&s.paths)))
+		.and_then(|()| fsx::private_dir(&now.workdir(&s.paths)))
 		.map_err(|e| fail(format!("creating the workspace: {e}")))?;
 	if let WsGuard::Shared(_) = *ws {
 		// Used now: eviction goes by this record's age.
@@ -2096,8 +2174,8 @@ async fn run_job<'a>(
 	});
 	let sb = match &mode {
 		Mode::Sandbox(b) => Some(
-			Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job)
-				.with_node(&s.cfg.name)
+			Sandbox::new(b.clone(), &now.sandbox, &root, job)
+				.with_node(&now.name)
 				.with_state_dir(&s.paths.state_dir)
 				.with_timeout(boxed_s),
 		),
@@ -2106,15 +2184,15 @@ async fn run_job<'a>(
 	let j = Job {
 		launch: Launch {
 			path_env: &path_env,
-			nice: s.cfg.jobs.nice,
+			nice: now.jobs.nice,
 			cpus: Some(cpus),
 			jobs: n,
 			mem_mb: spec
 				.mem_mb
-				.filter(|m| *m > 0 && s.cfg.jobs.enforce_mem && runner.is_none()),
+				.filter(|m| *m > 0 && now.jobs.enforce_mem && runner.is_none()),
 			env: &env,
 			sandbox: sb.as_ref(),
-			shell: s.cfg.jobs.shell,
+			shell: now.jobs.shell,
 		},
 		root: &root,
 		cwd,
@@ -2683,17 +2761,17 @@ fn keep(
 	(root, files, scratch): (&Path, &[FileEntry], bool),
 	stop: &AtomicBool,
 ) -> Result<StashEntry> {
-	let dir = if s.cfg.stash.dir.is_empty() {
+	let dir = if s.cfg().stash.dir.is_empty() {
 		s.paths.stash_dir()
 	} else {
-		sc_config::expand_home(&s.cfg.stash.dir)
+		sc_config::expand_home(&s.cfg().stash.dir)
 	};
 	fsx::private_dir(&dir)?;
 	let (id, bytes) = (MsgId::random().to_string(), files.iter().map(|e| e.size).sum());
 	// Checked and taken in one step, so jobs that finish together never share the same room.
 	let _room = {
 		let mut k = lock(&s.keeping);
-		kept_room(&s.cfg, &dir, group, (bytes, files.len() as u64), &k)?;
+		kept_room(&s.cfg(), &dir, group, (bytes, files.len() as u64), &k)?;
 		k.push((id.clone(), group.map(|g| g.name.clone()), bytes));
 		Kept(&s.keeping, id.clone())
 	};
@@ -2727,7 +2805,7 @@ fn keep(
 		id,
 		name,
 		source: Vec::new(),
-		holder: s.cfg.name.clone(),
+		holder: s.cfg().name.clone(),
 		size: files.iter().map(|e| e.size).sum(),
 		files: files.len() as u64,
 		created_ms: now_ms(),
