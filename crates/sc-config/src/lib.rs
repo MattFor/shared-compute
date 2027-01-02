@@ -109,6 +109,10 @@ impl Paths {
 	pub fn running_jobs(&self) -> PathBuf {
 		self.state_dir.join("running")
 	}
+	/// Detached jobs and arrays of this node, a folder each.
+	pub fn detached(&self) -> PathBuf {
+		self.state_dir.join("detached")
+	}
 	/// Introductions of this node's own mesh (outside groups), kept across restarts.
 	pub fn introduced(&self) -> PathBuf {
 		self.state_dir.join("introduced.txt")

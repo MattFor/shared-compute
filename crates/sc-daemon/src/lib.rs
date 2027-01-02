@@ -38,6 +38,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 mod api;
+mod detached;
 mod handoff;
 mod hint;
 mod hub;
@@ -290,6 +291,10 @@ async fn serve(
 	origin.set_locks(executor.local_locks());
 	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
 	origin.take_up();
+	let detached = {
+		let (dir, mb) = (paths.detached(), cfg.jobs.detach_log_mb);
+		tokio::task::spawn_blocking(move || detached::Detached::load(dir, mb)).await?
+	};
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -341,6 +346,7 @@ async fn serve(
 		mesh: mesh.clone(),
 		executor,
 		origin,
+		detached,
 		stash: stash.clone(),
 		notes,
 		workspaces: workspaces.clone(),
@@ -412,6 +418,7 @@ async fn serve(
 	tasks.spawn(node.clone().housekeeping());
 	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(handoff::task(node.clone()));
+	tasks.spawn(detached::task(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({
@@ -447,6 +454,9 @@ async fn serve(
 		}
 	}
 
+	// Detached jobs on other nodes go on without this daemon.
+	node.detached.stop();
+	node.origin.leave_detached();
 	let jobs: Vec<JobId> = node
 		.executor
 		.running()

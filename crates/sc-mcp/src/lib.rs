@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sc_client::Client;
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent, RunRequest};
+use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent, JobSummary, RunRequest};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, StashEntry};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ mod jobs;
 pub mod requests;
 mod tools;
 
-pub use requests::{fetch_name, fetch_request, glob_escape, node_os, pull_request, sh_quote};
+pub use requests::{fetch_name, fetch_request, node_os, pull_request, sh_quote};
+pub use sc_config::text::glob_escape;
 
 /// How long a client waits for an auto-started daemon's socket: longer than the `daemon --detach` it starts waits
 /// itself (15 s on Windows, 5 s elsewhere), plus starting that, which on Windows goes through PowerShell.
@@ -256,11 +257,42 @@ pub async fn resolve_job(c: &mut Client, s: &str) -> Result<JobId> {
 		ApiResponse::JobList { jobs } => jobs,
 		other => return Err(unexpected(other)),
 	};
-	let hits: Vec<_> = jobs.iter().filter(|j| !s.is_empty() && j.job.starts_with(s)).collect();
-	match hits.as_slice() {
-		[j] => j.job.parse(),
-		[] => bail!("no job {s}"),
+	match jobs
+		.iter()
+		.filter(|j| !s.is_empty() && j.job.starts_with(s))
+		.collect::<Vec<_>>()[..]
+	{
+		[j] => return j.job.parse(),
+		[] => {}
 		_ => bail!("{s} matches several jobs: give more of the id"),
+	}
+	// `Jobs` leaves out the jobs of an array that wait or passed. One array at a time: each may hold 10,000.
+	for a in jobs.iter().filter(|j| !s.is_empty() && j.detached && j.batch.is_none()) {
+		let all = wait_jobs(c, &[a.job.parse()?], 0).await?;
+		match all.iter().filter(|j| j.job.starts_with(s)).collect::<Vec<_>>()[..] {
+			[j] => return j.job.parse(),
+			[] => {}
+			_ => bail!("{s} matches several jobs: give more of the id"),
+		}
+	}
+	bail!("no job {s}")
+}
+
+/// These detached jobs once they ended, or as they are after `wait_s`: an array's line, then each of its jobs.
+pub async fn wait_jobs(c: &mut Client, jobs: &[JobId], wait_s: u64) -> Result<Vec<JobSummary>> {
+	let jobs = jobs.to_vec();
+	match c.request(&ApiRequest::JobWait { jobs, wait_s }).await? {
+		ApiResponse::JobList { jobs } => Ok(jobs),
+		other => Err(unexpected(other)),
+	}
+}
+
+/// The exit status of a detached job that ended, by the rule of [`JobOutcome::code`]; `None` while it has not.
+pub fn ended_code(j: &JobSummary) -> Option<i32> {
+	match j.state.as_str() {
+		"exited" => Some(j.code.unwrap_or(125)),
+		"failed" | "cancelled" => Some(125),
+		_ => None,
 	}
 }
 

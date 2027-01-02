@@ -594,8 +594,8 @@ Keys marked "after a restart" are read when the daemon starts: run `shared-compu
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
-  `notes.jsonl` (notes and removals), `mirrors.json` and `workspace/` (the last common state of each project and
-  peer).
+  `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
+  and `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.
 - Windows has no file modes: the folders take the profile's permissions, which let only this user (and
