@@ -603,7 +603,7 @@ pub(crate) async fn send_chat(
 			.broadcast_split(kind::CHAT, to_cbor(&chat)?, to_cbor(&bare)?)
 			.await?;
 		out_event(node, id, &chat);
-		node.deliver_chat(&me, id, chat, None);
+		node.deliver_chat(&me, id, chat, None)?;
 		return Ok(id);
 	}
 	let mut first = None;
@@ -612,7 +612,7 @@ pub(crate) async fn send_chat(
 			let local = attachments.iter().map(|p| local_attachment(p)).collect();
 			let id = MsgId::random();
 			out_event(node, id, &chat);
-			node.deliver_chat(&me, id, chat.clone(), Some(local));
+			node.deliver_chat(&me, id, chat.clone(), Some(local))?;
 			id
 		} else {
 			let mut c = chat.clone();
@@ -708,8 +708,9 @@ fn local_attachment(p: &str) -> Attachment {
 	}
 }
 
-/// A message from this node itself to a session here. An id seen before is not delivered twice.
-pub(crate) fn tell_here(node: &Node, id: MsgId, target: ChatTarget, text: String) {
+/// A message from this node itself to a session here. An id seen before is not delivered twice. An error: it is not
+/// kept.
+pub(crate) fn tell_here(node: &Node, id: MsgId, target: ChatTarget, text: String) -> anyhow::Result<()> {
 	let chat = Chat {
 		target,
 		from_session: None,
@@ -718,8 +719,9 @@ pub(crate) fn tell_here(node: &Node, id: MsgId, target: ChatTarget, text: String
 		ts_ms: now_ms(),
 		attachments: vec![],
 	};
+	node.deliver_chat(&node.me, id, chat.clone(), None)?;
 	out_event(node, id, &chat);
-	node.deliver_chat(&node.me, id, chat, None);
+	Ok(())
 }
 
 fn out_event(node: &Node, id: MsgId, chat: &Chat) {

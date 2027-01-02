@@ -708,7 +708,9 @@ impl Node {
 				Ok(chat) => {
 					self.node_receipt(&from, id, &chat);
 					if self.chat_fits(&from, group.as_deref(), &chat, body.len()) {
-						self.deliver_chat(&from, id, chat, None)
+						if let Err(e) = self.deliver_chat(&from, id, chat, None) {
+							warn!("could not keep a message: {e:#}");
+						}
 					} else {
 						debug!(from = %from, "dropped a chat over the limits")
 					}
@@ -904,10 +906,10 @@ impl Node {
 	}
 
 	/// Keep a chat for the local sessions it targets and tell its sender which ones it reached. `local` are the
-	/// attachments of a message sent from this node to itself (the original files).
-	pub fn deliver_chat(&self, from: &str, id: MsgId, chat: Chat, local: Option<Vec<Attachment>>) {
+	/// attachments of a message sent from this node to itself (the original files). An error: it is not on disk.
+	pub fn deliver_chat(&self, from: &str, id: MsgId, chat: Chat, local: Option<Vec<Attachment>>) -> Result<()> {
 		if chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
-			return;
+			return Ok(());
 		}
 		let matched: Vec<SessionAddr> = self
 			.sessions()
@@ -916,7 +918,7 @@ impl Node {
 			.map(addr_of)
 			.collect();
 		if matched.is_empty() && chat.target.node.is_none() && !crate::handoff::follows(self, &chat.target) {
-			return;
+			return Ok(());
 		}
 		let from_session = chat
 			.from_session
@@ -941,10 +943,7 @@ impl Node {
 			group: self.mesh.group_of(from),
 		};
 		let event = in_event(&rec, matched.clone());
-		if let Err(e) = self.store.inbox_add(rec) {
-			warn!("could not keep a message: {e:#}");
-			return;
-		}
+		self.store.inbox_add(rec)?;
 		self.inbox_seq.send_modify(|n| *n += 1);
 		if from != self.me {
 			self.traffic_push(event);
@@ -952,6 +951,7 @@ impl Node {
 		for s in matched {
 			self.receipt(from, id, s, ReceiptState::Delivered);
 		}
+		Ok(())
 	}
 
 	/// Where an attachment's file is (or will be) once its drop arrived; served blank until it exists.

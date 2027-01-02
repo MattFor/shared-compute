@@ -709,8 +709,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   the command, its environment included, is on disk (mode 600 in a folder of mode 700) for that time; a job without
   `detach` keeps the rule of Restarts. Beside it, as long as the job is listed: `head.json` (what `jobs` shows, and the
   items of an array with their job ids), `items.jsonl` (a line for each change of a job, appended; the last one counts;
-  rewritten by rename at a start) and the logs. Only a folder named by an id is read, and an id from a client is looked
-  up, never used as a path.
+  rewritten by rename at a start, or left as it is when the disk is full) and the logs. Only a folder named by an id is
+  read, and an id from a client is looked up, never used as a path. That a job goes to a node is in `items.jsonl` before
+  the job goes. The file is flushed before a cancel is answered, before the executor may forget an end, and before the
+  request goes. A folder that does not read stays as it is, and no job that the daemon finds under way is cancelled for
+  being unknown then. A job that did not end and has no request any more is `failed`.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
     least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
@@ -729,19 +732,22 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
+    A job whose daemon went while it sent the files never began: it goes again, and that is no run.
     The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
   - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
     A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
     from, written before them: a frame that comes again after a kill is neither lost nor written twice. What a full disk
-    refuses is dropped, and a line says how much. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
+    refuses is dropped, and a line in the log or the job's note says how much. While the log does not open (too many
+    open files), the job's note says so and nothing is acknowledged: its executor keeps the output. In an array
+    `detach_log_mb` is for each job, and nothing bounds their sum. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
     is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
     (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
     one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
-    it again and the inbox takes it once.
+    it again and the inbox takes it once. A message that the inbox cannot keep is tried again, at least every 30 s.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
     with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
     with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
