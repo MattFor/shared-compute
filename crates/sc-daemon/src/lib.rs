@@ -599,6 +599,7 @@ async fn serve(
 		.chain(node.origin.running())
 		.filter_map(|j| j.job.parse().ok())
 		.collect();
+	node.executor.stops();
 	for j in &jobs {
 		node.executor.cancel(*j);
 		node.origin.cancel(*j);

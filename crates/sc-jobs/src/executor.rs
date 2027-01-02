@@ -107,6 +107,8 @@ struct Shared {
 	spent: Mutex<Option<SpentFn>>,
 	/// Takes no new jobs; waiting ones are refused when it turns true.
 	drain: watch::Sender<bool>,
+	/// See [`Executor::stops`].
+	stops: AtomicBool,
 	/// What starts the keepers of detached jobs; without it each runs in this daemon.
 	keepers: OnceLock<Keepers>,
 	/// What connects the members of a job on several machines.
@@ -576,6 +578,7 @@ impl Executor {
 				gpus: Arc::default(),
 				spent: Mutex::default(),
 				drain: watch::channel(false).0,
+				stops: AtomicBool::new(false),
 				keepers: OnceLock::new(),
 				ways: OnceLock::new(),
 				leaving: AtomicBool::new(false),
@@ -971,6 +974,11 @@ impl Executor {
 	#[cfg(all(test, unix))]
 	pub(crate) fn queued(&self, job: JobId) -> Option<usize> {
 		lock(&self.s.st).jobs.get(&job).map(|e| e.frames.held())
+	}
+
+	/// The daemon stops: nobody gave up the jobs that it cancels from now on, so their origins may run them again.
+	pub fn stops(&self) {
+		self.s.stops.store(true, Ordering::SeqCst);
 	}
 
 	/// Kill a job running here, but for one that is left to the next daemon.
@@ -2234,6 +2242,7 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 					// It arrives once the link is back: an origin that slept has not counted this time itself.
 					(why, true)
 				}
+				Stop::Kill(Kill::Cancel) if s.stops.load(Ordering::SeqCst) => ("its daemon was stopped".into(), true),
 				Stop::Kill(Kill::Cancel) => ("cancelled".into(), false),
 				Stop::Kill(Kill::Timeout) => {
 					let limit = lock(&s.st).jobs.get(&job).map_or(0, |e| e.limit.borrow().secs);

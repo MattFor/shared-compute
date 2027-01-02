@@ -471,6 +471,32 @@ fn a_lost_node_is_left_out_of_the_next_run() {
 	);
 }
 
+/// `daemon --stop` on the node that runs a job frees that machine, and gives up nobody's job.
+#[test]
+fn a_job_whose_node_is_stopped_runs_again_with_a_retry() {
+	let m = Mesh::new(|_, _| {});
+	let (b, d) = (m.node("b"), m.node("d"));
+	let (ws, marks) = folders(d);
+	resumes(d, &["b"]);
+	let ran = marks.join("ran");
+	let script = format!(
+		"echo run >> '{0}'; [ $(wc -l < '{0}') = 2 ] || sleep 100",
+		ran.display()
+	);
+	let args = |more: &[&'static str]| {
+		let how = ["--on", "b", "--no-inputs", "--no-return"];
+		[&how[..], more, &["--", "sh", "-c"]].concat()
+	};
+	let id = detach(d, &ws, &[&args(&["--retries", "1"])[..], &[&script]].concat());
+	until("the first run", || lines(&ran).len() == 1);
+	let o = b.sc(&["daemon", "--stop"]);
+	assert!(o.stderr.contains("stopping cancels job"), "{}", o.stderr);
+	until("the daemon to exit", || procs(&b.home).is_empty());
+	b.start();
+	assert_eq!(wait(d, &[&id]).code, Some(0));
+	assert_eq!(lines(&ran).len(), 2);
+}
+
 /// An array over two nodes, one of which is killed: its jobs run again on the other after a short silence, and when the
 /// node is back, what its old runs did reaches neither the folder nor a log.
 #[test]
