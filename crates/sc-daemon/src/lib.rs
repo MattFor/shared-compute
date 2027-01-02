@@ -109,8 +109,8 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 			Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the daemon"),
 		}
 	}
-	let _identity_lock = lock_identity(&paths)?;
 	init_logging(&paths, &cfg);
+	let _identity_lock = lock_identity(&paths)?;
 	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);
 	// The lock is ours, so any socket left here belongs to a daemon that died.
 	let api = bind(&paths.socket())?;
@@ -143,15 +143,26 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 }
 
 /// One daemon per identity key: two with their own state folders would take each other's links down. The file holds
-/// the state folder of the daemon that has it.
-fn lock_identity(paths: &Paths) -> Result<std::fs::File> {
+/// the state folder of the daemon that has it. Only a lock that is held refuses: where none can be taken (a read-only
+/// folder, a file system without locks), the daemon runs without.
+fn lock_identity(paths: &Paths) -> Result<Option<std::fs::File>> {
 	let p = paths.identity_lock();
-	let mut f = std::fs::OpenOptions::new()
+	let without = |e: std::io::Error| {
+		warn!(
+			"cannot lock {}, so a second daemon on this identity key goes unnoticed: {e}",
+			p.display()
+		);
+		Ok(None)
+	};
+	let open = std::fs::OpenOptions::new()
 		.create(true)
 		.truncate(false)
 		.write(true)
-		.open(&p)
-		.with_context(|| format!("opening {}", p.display()))?;
+		.open(&p);
+	let mut f = match open {
+		Ok(f) => f,
+		Err(e) => return without(e),
+	};
 	match f.try_lock() {
 		Ok(()) => {}
 		Err(std::fs::TryLockError::WouldBlock) => {
@@ -165,11 +176,15 @@ fn lock_identity(paths: &Paths) -> Result<std::fs::File> {
 				paths.identity_file().display()
 			)
 		}
-		Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the identity key"),
+		Err(std::fs::TryLockError::Error(e)) => return without(e),
 	}
-	f.set_len(0)?;
-	f.write_all(paths.state_dir.display().to_string().as_bytes())?;
-	Ok(f)
+	let named = f
+		.set_len(0)
+		.and_then(|()| f.write_all(paths.state_dir.display().to_string().as_bytes()));
+	if let Err(e) = named {
+		warn!("cannot write {}: {e}", p.display());
+	}
+	Ok(Some(f))
 }
 
 fn load_config(paths: &Paths) -> Result<Config> {

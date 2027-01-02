@@ -224,10 +224,15 @@ the clock was set is not rejected forever.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames. Unicasts of other
-  nodes that are passed on have a room of their own beside it, 32 MiB a link: about what one job has under way
-  (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
-  on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
-  of an older node) fills it.
+  nodes that are passed on have a room of their own beside it, 36 MiB a link: the data one job has under way
+  (`JOB_WINDOW`, 32 MiB) with its seals and signatures. When that is full too, the relay stops reading the link the
+  next one came in on, messages and beats on it included, until the next hop takes more. A stream without a window of
+  its own fills it (a stash or a push, a job of an older node), and so do several jobs through one slow link.
+- All links of a node together hold at most 128 MiB for other nodes. Once that is used up, each link still takes 1 MiB
+  (the largest frame), and more only as others drain. So nothing is dropped: streams over links that drain go on,
+  slower, and a link whose next hop is stuck stops the links that send to it sooner. A link that ends frees its part.
+- `Ping`, `Pong` and a handoff's `Go` go ahead of all that is queued, so a round trip measures the path and not the
+  queue. Past 8 such frames waiting, a `Pong` takes its turn.
 - Jobs, stash, tunnels and workspaces each give every destination its own queue of 32 frames (`sc-proto::lanes`), and
   the daemon carries each on a task of its own. So a slow node holds only the senders of its own frames. A lane goes
   after 10 s without a frame. At most 1,024 are open for each of the four; a frame for one more is refused, like one
@@ -235,7 +240,8 @@ the clock was set is not rejected forever.
 - Up to 8 frames of one lane (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
   as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
   (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
-  threads, on at most half the CPUs for all links together.
+  threads, on at most half the CPUs for all links together. Smaller ones are sealed on the async threads, at most on
+  half of them at the same time.
 - Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
   changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
   has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
@@ -1995,9 +2001,9 @@ runs under proot, where the daemon must be its own proot session started from ou
 turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. One daemon per identity key too:
 `identity.lock` beside it, which holds the state folder of the daemon that has it. Two daemons with one key and
 different state folders would take each other's links down, so the second one ends with an error that names the
-first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). If
-`daemon.lock` is held but its
-socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
+first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). Only a lock
+that is held stops a start: where none can be taken (a read-only folder, a file system without locks), the daemon logs
+a warning and runs without it. If `daemon.lock` is held but its socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
 clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting

@@ -2188,6 +2188,17 @@ async fn one_identity_key_runs_one_daemon_whatever_its_state_folder() {
 	task.await.unwrap().unwrap();
 }
 
+/// A folder in the lock file's place: it cannot be opened, as in a read-only config folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_runs_without_the_identity_lock_where_none_can_be_taken() {
+	let a = Home::new("a");
+	a.config(vec![]).save(&a.paths).unwrap();
+	std::fs::create_dir(a.paths.identity_lock()).unwrap();
+	let task = a.start().await;
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_reports_a_lock_held_without_a_listening_daemon() {
 	let a = Home::new("a");

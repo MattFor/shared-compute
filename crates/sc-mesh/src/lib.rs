@@ -20,7 +20,7 @@ use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
 use snow::StatelessTransportState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,9 +31,12 @@ use tracing::{debug, info, warn};
 pub const QUEUE_FRAMES: usize = 256;
 /// Most bytes waiting on one link.
 pub const QUEUE_BYTES: usize = 16 << 20;
-/// Most bytes of other nodes' unicasts waiting on one link, beside its own [`QUEUE_BYTES`]: about what one job has
-/// under way. Past it the relay stops reading the link they come in on, its beats and messages to this node included.
-const RELAY_BYTES: usize = 2 * QUEUE_BYTES;
+/// Most bytes of other nodes' unicasts waiting on one link, beside its own [`QUEUE_BYTES`]: what one job has under way,
+/// and its seals and signatures. Past it the relay stops reading the link they come in on, its beats and messages to
+/// this node included.
+const RELAY_BYTES: usize = sc_proto::JOB_WINDOW as usize / 8 * 9;
+/// The same for all links together. Once it is used up, each link still takes [`MAX_FRAME`], so those that drain go on.
+const RELAY_TOTAL: usize = 128 << 20;
 /// Control frames may overrun the queue limits up to this; a link that cannot drain that much is closed.
 const QUEUE_HARD_BYTES: usize = 4 * QUEUE_BYTES;
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -175,6 +178,10 @@ struct Inner {
 	live_links: Arc<()>,
 	/// Big bodies sealed and opened at the same time: half the CPUs, whatever the links carry.
 	crypto: Arc<Semaphore>,
+	/// Small ones sealed at the same time, on the async threads: half of these stay free.
+	small: Semaphore,
+	/// Bytes of [`Class::Relay`] waiting on all links.
+	relaying: Arc<AtomicUsize>,
 }
 
 /// How many frames of one stream are sealed, or opened, at the same time; their order stays.
@@ -1242,8 +1249,8 @@ impl State {
 /// Traffic class on a link's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
-	/// Never dropped, and sent ahead of every queued frame of another class (a handoff's `Go`): only the frame being
-	/// written and bytes the transport already took go first.
+	/// Never dropped, and sent ahead of every queued frame of another class (a handoff's `Go`, `Ping` and `Pong`): only
+	/// the frame being written and bytes the transport already took go first.
 	Urgent,
 	/// Never dropped.
 	Control,
@@ -1297,6 +1304,8 @@ struct Queue {
 	ready: Notify,
 	space: Notify,
 	closed: watch::Sender<Option<String>>,
+	/// [`Inner::relaying`].
+	relaying: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -1310,6 +1319,10 @@ struct QState {
 }
 
 impl QState {
+	fn urgent(&self) -> usize {
+		self.items.iter().take_while(|(_, c, _)| *c == Class::Urgent).count()
+	}
+
 	fn pop(&mut self) -> Option<(Vec<u8>, Tally)> {
 		let (b, class, tally) = self.items.pop_front()?;
 		if class == Class::Relay {
@@ -1321,9 +1334,18 @@ impl QState {
 	}
 }
 
+impl Drop for Queue {
+	/// What a dead link never sent no longer counts.
+	fn drop(&mut self) {
+		let left = self.lock().relayed.1;
+		self.relaying.fetch_sub(left, Ordering::Relaxed);
+	}
+}
+
 impl Queue {
-	fn new() -> Arc<Self> {
+	fn new(relaying: Arc<AtomicUsize>) -> Arc<Self> {
 		Arc::new(Self {
+			relaying,
 			st: Mutex::default(),
 			ready: Notify::new(),
 			space: Notify::new(),
@@ -1342,10 +1364,17 @@ impl Queue {
 			bail!("link closed")
 		}
 		if class == Class::Relay {
-			if st.relayed.1 + b.len() > RELAY_BYTES {
+			let here = st.relayed.1 + b.len();
+			if here > RELAY_BYTES {
 				return Ok(Some(b));
 			}
-			st.relayed = (st.relayed.0 + 1, st.relayed.1 + b.len());
+			let all = self.relaying.fetch_add(b.len(), Ordering::Relaxed) + b.len();
+			// A frame waits only behind others of its link, so their leaving wakes it whoever used up the total.
+			if all > RELAY_TOTAL && here > MAX_FRAME {
+				self.relaying.fetch_sub(b.len(), Ordering::Relaxed);
+				return Ok(Some(b));
+			}
+			st.relayed = (st.relayed.0 + 1, here);
 			st.items.push_back((b, class, tally));
 			drop(st);
 			self.ready.notify_one();
@@ -1373,7 +1402,7 @@ impl Queue {
 		st.bytes += b.len();
 		// Urgent frames stay a prefix of the queue, in their own order.
 		let at = match class {
-			Class::Urgent => st.items.iter().take_while(|(_, c, _)| *c == Class::Urgent).count(),
+			Class::Urgent => st.urgent(),
 			_ => st.items.len(),
 		};
 		st.items.insert(at, (b, class, tally));
@@ -1384,6 +1413,16 @@ impl Queue {
 
 	fn push_frame(&self, f: &Frame, class: Class, tally: Tally) -> Result<()> {
 		self.try_push(encode(f)?, class, tally).map(drop)
+	}
+
+	/// Answer a ping ahead of the rest, so it measures the path and not the queue; a flood of them waits its turn.
+	fn push_pong(&self, n: u64) -> Result<()> {
+		let class = if self.lock().urgent() < 8 {
+			Class::Urgent
+		} else {
+			Class::Control
+		};
+		self.push_frame(&Frame::Pong(n), class, Tally::Other)
 	}
 
 	/// Queue, waiting for room when a bulk or relayed frame finds the queue full.
@@ -1404,7 +1443,9 @@ impl Queue {
 		loop {
 			{
 				let mut st = self.lock();
+				let before = st.relayed.1;
 				if let Some(next) = st.pop() {
+					self.relaying.fetch_sub(before - st.relayed.1, Ordering::Relaxed);
 					drop(st);
 					self.space.notify_waiters();
 					return Some(next);
@@ -1485,7 +1526,7 @@ async fn keepalive(q: Arc<Queue>, last_rx: Arc<AtomicU64>, busy: Arc<AtomicBool>
 	loop {
 		let pinged = now_ms();
 		// Pings carry their send time; the `Pong` echo gives the round trip.
-		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Control, Tally::Other)
+		if q.push_frame(&Frame::Ping(now_ms().max(1)), Class::Urgent, Tally::Other)
 			.is_err()
 		{
 			return;
@@ -1626,6 +1667,8 @@ impl Mesh {
 				housekeeping: Mutex::default(),
 				live_links: Arc::default(),
 				crypto: Arc::new(Semaphore::new(half_the_cpus())),
+				small: Semaphore::new(half_the_cpus()),
+				relaying: Arc::default(),
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
@@ -1825,6 +1868,7 @@ impl Mesh {
 			})
 			.await??
 		} else {
+			let _turn = self.inner.small.acquire().await?;
 			work()?
 		};
 		Ok((b, q))
@@ -2013,13 +2057,11 @@ impl Mesh {
 		node == self.me() || self.st().send_of(node).contains(&g)
 	}
 
-	/// Bytes waiting in the send queue of the first link towards `node`; 0 without a route.
+	/// Bytes waiting in the send queue of the first link towards `node`, without what other nodes send through this
+	/// one; 0 without a route.
 	pub fn queued(&self, node: &str) -> usize {
 		let q = self.st().queue_for(node);
-		q.map_or(0, |q| {
-			let st = q.lock();
-			st.bytes + st.relayed.1
-		})
+		q.map_or(0, |q| q.lock().bytes)
 	}
 
 	/// Whether `node` is reachable now: a route exists and its prekey is known, so a unicast can be sealed to it.
@@ -2642,7 +2684,7 @@ impl Mesh {
 		};
 
 		let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-		let queue = Queue::new();
+		let queue = Queue::new(self.inner.relaying.clone());
 		let probe = Arc::new(Notify::new());
 		let stats = Arc::new(link::Stats::default());
 		let noise = Arc::new(noise);
@@ -2806,7 +2848,7 @@ impl Mesh {
 			match f {
 				Ok(Some(Frame::Envelope(_))) => {}
 				Ok(Some(Frame::Ping(n))) => {
-					let _ = queue.push_frame(&Frame::Pong(n), Class::Control, Tally::Other);
+					let _ = queue.push_pong(n);
 				}
 				Ok(Some(Frame::Pong(sent_ms))) => {
 					let rtt = now_ms().saturating_sub(sent_ms);
