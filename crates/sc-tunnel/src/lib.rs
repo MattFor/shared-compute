@@ -83,6 +83,10 @@ pub struct JobOpen {
 impl Drop for JobOpen {
 	fn drop(&mut self) {
 		lock(&self.inner.jobs).remove(&self.job);
+		// What the job left running may hold its end open. `pump` ends, and tells the far side.
+		for c in lock(&self.inner.conns).values().filter(|c| c.job == Some(self.job)) {
+			c.end("the job ended");
+		}
 	}
 }
 
@@ -98,6 +102,15 @@ struct Conn {
 	link: Arc<Link>,
 	/// Opened by the far side: this node connected for it.
 	served: bool,
+	/// The job here whose port it goes to.
+	job: Option<JobId>,
+}
+
+impl Conn {
+	fn end(&self, reason: &str) {
+		let _ = self.to_sock.try_send(TunnelMsg::Error { reason: reason.into() });
+		self.credit.close();
+	}
 }
 
 /// A failure the far node or the mesh caused, not this side's socket: worth a line in [`Notes`].
@@ -146,7 +159,7 @@ impl Tunnels {
 			bail!("no route to {node}: 'shared-compute status' shows this node's links")
 		}
 		let key = (node.to_string(), MsgId::random());
-		let (mut rx, _credit, link) = self.inner.register(key.clone(), false);
+		let (mut rx, _credit, link) = self.inner.register(key.clone(), false, None);
 		let r = async {
 			link.send(TunnelMsg::Open { target: target.into() }).await?;
 			opened(node, &mut rx, OPEN_TIMEOUT).await
@@ -326,10 +339,7 @@ impl Tunnels {
 			if n != node {
 				return true;
 			}
-			let _ = c.to_sock.try_send(TunnelMsg::Error {
-				reason: format!("lost {node}"),
-			});
-			c.credit.close();
+			c.end(&format!("lost {node}"));
 			false
 		});
 	}
@@ -346,7 +356,7 @@ impl Tunnels {
 		let job = target.strip_prefix(JOB_TARGET).map(|id| {
 			let id = id.parse::<JobId>().ok()?;
 			let jobs = lock(&inner.jobs);
-			jobs.get(&id).filter(|j| j.from.contains(&key.0)).map(|j| j.port)
+			jobs.get(&id).filter(|j| j.from.contains(&key.0)).map(|j| (id, j.port))
 		});
 		let refused = if job == Some(None) {
 			// The same whether there is no such job or this node is none of its machines.
@@ -369,13 +379,14 @@ impl Tunnels {
 			});
 			return;
 		}
-		let (rx, credit, link) = inner.register(key.clone(), true);
+		let job = job.flatten();
+		let (rx, credit, link) = inner.register(key.clone(), true, job.map(|j| j.0));
 		tokio::spawn(async move {
 			let r = async {
-				let sock = match job.flatten() {
-					Some(port) => tokio::time::timeout(JOB_LISTENS, listens(port))
+				let sock = match job {
+					Some((id, port)) => tokio::time::timeout(JOB_LISTENS, inner.listens(id, port))
 						.await
-						.map_err(|_| anyhow!("rank 0 does not listen on its port"))?,
+						.map_err(|_| anyhow!("rank 0 does not listen on its port"))??,
 					None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
 						.await
 						.map_err(|_| anyhow!("connecting to {target} timed out"))?
@@ -390,16 +401,6 @@ impl Tunnels {
 	}
 }
 
-/// Connect to `port` of the loopback once something listens there.
-async fn listens(port: u16) -> TcpStream {
-	loop {
-		if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
-			return s;
-		}
-		tokio::time::sleep(JOB_LOOK).await;
-	}
-}
-
 /// The far side's answer to `Open`: `Opened`, or why not.
 async fn opened(node: &str, rx: &mut mpsc::Receiver<TunnelMsg>, most: Duration) -> Result<()> {
 	match tokio::time::timeout(most, rx.recv()).await {
@@ -411,10 +412,21 @@ async fn opened(node: &str, rx: &mut mpsc::Receiver<TunnelMsg>, most: Duration) 
 }
 
 impl Inner {
+	/// Connect to the `port` of `job` once its program listens there. Afterwards the port may be another program's.
+	async fn listens(&self, job: JobId, port: u16) -> Result<TcpStream> {
+		while lock(&self.jobs).contains_key(&job) {
+			if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
+				return Ok(s);
+			}
+			tokio::time::sleep(JOB_LOOK).await;
+		}
+		bail!("the job ended")
+	}
+
 	/// Client end: one accepted local connection.
 	async fn client(self: Arc<Self>, node: String, target: String, sock: TcpStream, conn: MsgId, notes: Notes) {
 		let key = (node.clone(), conn);
-		let (mut rx, credit, link) = self.register(key.clone(), false);
+		let (mut rx, credit, link) = self.register(key.clone(), false, None);
 		let r = async {
 			if !(self.reachable)(&node) {
 				return Err(far(format!("no route to {node}")));
@@ -436,8 +448,13 @@ impl Inner {
 		self.finish(&key, &link, r).await;
 	}
 
-	/// Track a connection; `served` when the far side opened it (its `Open` was `seq` 0).
-	fn register(&self, key: (String, MsgId), served: bool) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>, Arc<Link>) {
+	/// Track a connection; `served` when the far side opened it (its `Open` was `seq` 0), to the port of `job` if any.
+	fn register(
+		&self,
+		key: (String, MsgId),
+		served: bool,
+		job: Option<JobId>,
+	) -> (mpsc::Receiver<TunnelMsg>, Arc<Semaphore>, Arc<Link>) {
 		let (to_sock, rx) = mpsc::channel(WINDOW + 4);
 		let credit = Arc::new(Semaphore::new(WINDOW));
 		let link = Arc::new(Link::new(self.tx.clone(), key.0.clone(), key.1));
@@ -449,6 +466,7 @@ impl Inner {
 				next_seq: u32::from(served),
 				link: link.clone(),
 				served,
+				job,
 			},
 		);
 		(rx, credit, link)
@@ -932,7 +950,18 @@ mod tests {
 		let mut buf = [0u8; 5];
 		wait_for(far.read_exact(&mut buf)).await.unwrap();
 		assert_eq!(&buf, b"hello");
+		// One that waits for the program goes too, and never reaches what listens there next.
+		drop(late);
+		let _waits = TcpStream::connect(("127.0.0.1", way)).await.unwrap();
+		wait_for(async {
+			while lock(&b.inner.conns).len() < 2 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await;
 		drop(open);
+		assert_eq!(wait_for(far.read(&mut buf)).await.unwrap_or(0), 0, "open ones end");
+		no_conns(&a, &b).await;
 		refused("the job ended").await;
 	}
 

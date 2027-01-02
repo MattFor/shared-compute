@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Bounds of `gather_s`.
 const GATHER_S: (u64, u64) = (if cfg!(test) { 1 } else { 10 }, 3600);
 /// How often a member says again that it is ready: its word or the answer may be lost on the way.
 pub(crate) const SAY_AGAIN: Duration = Duration::from_secs(5);
+/// What a member said holds this long: its node may have gone since.
+const SAID_HOLDS: Duration = Duration::from_secs(3 * SAY_AGAIN.as_secs());
 /// A member waits this much longer than the origin does, which then tells it.
 pub(crate) const MARGIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
@@ -33,11 +35,19 @@ pub trait Ways: Send + Sync {
 	fn reachable(&self, node: &str) -> bool;
 }
 
+/// The address of a member that is ready, and when its node said so; `None`: this node, which need not say it again.
+type Said = (String, Option<Instant>);
+
+/// Whether it still holds.
+fn holds(s: &Said) -> bool {
+	s.1.is_none_or(|t| t.elapsed() < SAID_HOLDS)
+}
+
 /// Where the members of one job stand, at its origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stand {
-	/// The address of each member that is ready, by rank.
-	Waits(Vec<Option<String>>),
+	/// The members that are ready, by rank.
+	Waits(Vec<Option<Said>>),
 	/// All started, with the addresses.
 	Gone(Vec<String>),
 }
@@ -90,20 +100,15 @@ impl Gather {
 	/// How many members are ready.
 	pub fn count(&self) -> usize {
 		match &*self.st.borrow() {
-			Stand::Waits(r) => r.iter().flatten().count(),
+			Stand::Waits(r) => r.iter().flatten().filter(|s| holds(s)).count(),
 			Stand::Gone(h) => h.len(),
 		}
 	}
 
-	pub(crate) fn ready(&self, rank: u32, host: String) {
+	/// Member `rank` is ready, and its node said so at `at` (`None`: it is this one).
+	pub(crate) fn ready(&self, rank: u32, host: String, at: Option<Instant>) {
 		self.st.send_if_modified(|s| match s {
-			Stand::Waits(r) => match r.get_mut(rank as usize) {
-				Some(r @ None) => {
-					*r = Some(host);
-					true
-				}
-				_ => false,
-			},
+			Stand::Waits(r) => r.get_mut(rank as usize).map(|r| *r = Some((host, at))).is_some(),
 			Stand::Gone(_) => false,
 		});
 	}
@@ -113,7 +118,7 @@ impl Gather {
 		let mut st = self.st.subscribe();
 		loop {
 			if let Stand::Waits(r) = &*st.borrow_and_update()
-				&& let Some(all) = r.iter().cloned().collect()
+				&& let Some(all) = r.iter().map(|s| s.clone().filter(holds).map(|s| s.0)).collect()
 			{
 				return all;
 			}
@@ -286,15 +291,15 @@ mod tests {
 	#[tokio::test]
 	async fn no_member_starts_before_all_are_ready_and_let_go() {
 		let g = Gather::new(JobId([1; 16]), vec!["desktop".into(), "laptop".into()], 10);
-		g.ready(1, "192.168.1.2".into());
-		// Said again, and by a rank that is none.
-		g.ready(1, String::new());
-		g.ready(2, String::new());
+		let now = Some(Instant::now());
+		g.ready(1, "192.168.1.2".into(), now);
+		// By a rank that is none.
+		g.ready(2, String::new(), now);
 		assert_eq!(
 			(g.count(), soon(g.all_ready()).await, soon(g.started()).await),
 			(1, None, None)
 		);
-		g.ready(0, String::new());
+		g.ready(0, String::new(), None);
 		let hosts = soon(g.all_ready()).await.expect("both are ready");
 		assert_eq!(hosts, ["", "192.168.1.2"]);
 		assert!(
@@ -303,5 +308,18 @@ mod tests {
 		);
 		g.go(hosts.clone());
 		assert_eq!(soon(g.started()).await, Some(hosts));
+	}
+
+	#[tokio::test]
+	async fn a_member_that_stopped_saying_it_is_ready_is_not() {
+		let g = Gather::new(JobId([1; 16]), vec!["desktop".into(), "laptop".into()], 10);
+		let Some(old) = Instant::now().checked_sub(SAID_HOLDS) else {
+			return eprintln!("skipped: this machine started just now");
+		};
+		g.ready(1, String::new(), Some(old));
+		g.ready(0, String::new(), None);
+		assert_eq!((g.count(), soon(g.all_ready()).await), (1, None));
+		g.ready(1, String::new(), Some(Instant::now()));
+		assert!(soon(g.all_ready()).await.is_some());
 	}
 }

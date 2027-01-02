@@ -2863,10 +2863,12 @@ async fn run_job<'a>(
 		spec.env.clone()
 	};
 	if let (Some(t), Some(way)) = (&spec.together, &way) {
+		// Its time limit is for the command, not for the other machines.
+		timer.0.abort();
 		let hosts = muster(s, job, t, &mut kill, sink).await?;
 		env = way.env(t, &hosts, env);
-		// Its time limit is for the command, not for the other machines.
 		limit.send_modify(|l| *l = run::Limit::fresh(l.secs));
+		timer = AbortOnDrop(run::kill_after(kill_tx, &limit));
 	}
 	s.mark_started(job);
 	s.set_state(job, "running");

@@ -1984,7 +1984,7 @@ impl Shared {
 			.get(&ctx.job)
 			.map(|e| e.kill.clone())
 			.context("job vanished")?;
-		let timer = run::kill_after(&kill_tx, &limit);
+		let mut timer = run::kill_after(&kill_tx, &limit);
 		let mut sink = Sink::Local {
 			tx: ctx.events.clone(),
 			node: me,
@@ -2020,16 +2020,18 @@ impl Shared {
 				}
 				let mut own = j.launch.env.clone();
 				if let (Some((g, rank)), Some(t), Some(way)) = (&ctx.together, &spec.together, &way) {
-					g.ready(*rank, together::host());
+					// Its time limit is for the command, not for the other machines.
+					timer.abort();
+					g.ready(*rank, together::host(), None);
 					match run::or_kill(&mut kill, g.started()).await {
 						Ok(hosts) => own = way.env(t, &hosts, own),
 						Err(k) => {
-							timer.abort();
 							let _ = std::fs::remove_dir_all(Folder::of(&base, ctx.job));
 							return self.over_here(ctx.job, Err(Stop::Kill(k))).map(|()| Outcome::Done);
 						}
 					}
 					limit.send_modify(|l| *l = run::Limit::fresh(l.secs));
+					timer = run::kill_after(&kill_tx, &limit);
 				}
 				env = held.env(own);
 				checkpoint::env(&mut env, folder.as_deref());
@@ -2352,7 +2354,9 @@ impl Shared {
 					}
 					JobMsg::Ready { host } => {
 						if let Some((g, rank)) = &ctx.together {
-							g.ready(*rank, host);
+							// It goes to every member, as said by this one.
+							let host = Some(host).filter(|h| h.parse::<std::net::IpAddr>().is_ok());
+							g.ready(*rank, host.unwrap_or_default(), Some(Instant::now()));
 							ready = true;
 						}
 					}

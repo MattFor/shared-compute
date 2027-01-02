@@ -163,7 +163,11 @@ pub(super) fn gather(node: &Arc<Node>, id: JobId, b: &mut Batch, nodes: &[NodeSt
 				fit.now.len(),
 				fit.left.join("; ")
 			),
-			false => "another job on several machines gathers first".into(),
+			false => {
+				// It has its room: this wait does not count for `--queue`.
+				b.idle = None;
+				"another job on several machines gathers first".into()
+			}
 		};
 		// Nodes come and go, but what refused stays so.
 		let never = !b.band.out.is_empty() && fit.now.len() + fit.later < n;
@@ -342,6 +346,22 @@ impl Batch {
 		self.again(i, e, false, false)
 	}
 
+	/// Whether `e` says that a member never began although all were let go: its node lost it, and no command failed.
+	pub(super) fn never_began(&self, e: &anyhow::Error) -> bool {
+		let refused = e.is::<NotNow>() || e.is::<Unstarted>();
+		self.head.together && self.band.went() && !self.band.broken() && refused
+	}
+
+	/// What did not come back although every member exited with 0.
+	fn missing(&self) -> String {
+		let all = self.items.iter().filter(|t| !t.note.is_empty());
+		let all: Vec<String> = all.map(|t| format!("rank {}: {}", t.i, t.note)).collect();
+		if all.is_empty() {
+			return String::new();
+		}
+		sc_config::text::one_line(&format!("; {}", all.join("; ")), 400)
+	}
+
 	/// Write down how member `i` ended. The first that did not exit with 0 ends the others: their jobs.
 	pub(super) fn member_over(
 		&mut self,
@@ -469,7 +489,7 @@ impl Batch {
 		let n = self.items.len();
 		let first = self.first_bad();
 		let more = match first {
-			None => "exited 0".into(),
+			None => format!("exited 0{}", self.missing()),
 			Some(t) if self.ended() => how(t),
 			_ if self.band.broken() => format!("ending: {}", self.band.why),
 			_ if self.band.gathers() => {
@@ -505,9 +525,14 @@ impl Batch {
 			Some(t) => format!("ended: {}", how(t)),
 		};
 		format!(
-			"Detached job {id} ({}) on {n} machines {how}{run}. `shared-compute jobs log {id}` on {me} shows the output \
+			"Detached job {id} ({}) on {n} machines {how}{run}{}. `shared-compute jobs log {id}` on {me} shows the output \
 			 of each, with `--item RANK` of one.",
-			self.head.command
+			self.head.command,
+			if self.first_bad().is_none() {
+				self.missing()
+			} else {
+				String::new()
+			}
 		)
 	}
 }
@@ -586,6 +611,49 @@ mod tests {
 			assert!(b.machines().contains("1 of 2 machines were ready"), "{}", b.machines());
 			take(&mut b, 1);
 		}
+	}
+
+	#[test]
+	fn what_hangs_on_one_member_waits_for_all() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = held(dir.path(), 1, 1);
+		go(&mut b);
+		let (id, jobs) = (JobId([9; 16]), b.head.jobs.clone());
+		let mut st = State::default();
+		for (i, j) in jobs.iter().enumerate() {
+			st.index.insert(*j, (id, i));
+		}
+		ends(&mut b, 0, over(At::Exited, Some(0)));
+		st.batches.insert(id, b);
+		let good = |st: &State| [0, 1].map(|i| st.batches[&id].went_well(i));
+		let waits = |st: &State| matches!(st.gate(jobs[0], false), Gate::Waits(_));
+		assert!(waits(&st) && good(&st) == [false; 2]);
+
+		// The node of the other restarted before it began: that is a lost run, not a failure of the command.
+		let b = st.batches.get_mut(&id).unwrap();
+		let never = anyhow::Error::from(NotNow {
+			why: "never began here".into(),
+			later: true,
+		});
+		assert!(b.member_again(1, &never, false, "never").is_none() && b.never_began(&never));
+		ends(b, 1, End::Lost("never".into()));
+		assert_eq!(at(b), [(At::Waiting, 1); 2]);
+		assert!(waits(&st));
+
+		let b = st.batches.get_mut(&id).unwrap();
+		take(b, 2);
+		go(b);
+		ends(b, 0, over(At::Exited, Some(0)));
+		let note = "1 files not brought back".to_string();
+		let (at, code) = (At::Exited, Some(0));
+		ends(b, 1, End::Over { at, code, note });
+		for told in [b.machines(), b.told_together("desktop", "1")] {
+			assert!(
+				told.contains("exited 0") && told.contains("rank 1: 1 files not"),
+				"{told}"
+			);
+		}
+		assert!(good(&st) == [true; 2] && matches!(st.gate(jobs[0], false), Gate::Open));
 	}
 
 	#[test]

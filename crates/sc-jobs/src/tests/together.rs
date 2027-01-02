@@ -19,6 +19,7 @@ async fn a_member_starts_on_go_and_lets_go_of_a_silent_origin() {
 				members: members.iter().map(|m| m.to_string()).collect(),
 				gather_s: 1,
 			})),
+			timeout_s: Some(1),
 			..spec(vec![])
 		};
 		// The place of another node is refused.
@@ -39,6 +40,8 @@ async fn a_member_starts_on_go_and_lets_go_of_a_silent_origin() {
 				JobMsg::Ready { .. } => {
 					assert!(out.is_empty() && e.running().len() == 1, "it holds its slot");
 					if told && !std::mem::replace(&mut ready, true) {
+						// The wait for the others is not in its time limit.
+						tokio::time::sleep(Duration::from_millis(1500)).await;
 						// An address that is none stays out of the command's environment.
 						let hosts = vec!["192.168.1.5".into(), "; echo no".into()];
 						e.deliver("alpha", frame(job, 0, JobMsg::Go { hosts }));

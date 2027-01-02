@@ -175,6 +175,18 @@ fn the_first_member_that_fails_ends_the_others() {
 	d.ok(&["cancel", members(d, &id)[1]["job"].as_str().unwrap()]);
 	assert_ne!(wait(d, &[&id]).code, Some(0));
 	assert_eq!(listed(d, &id)["state"], "cancelled");
+
+	// Two ranks with one result: what did not come back is said of the whole job.
+	let script = "echo $SC_RANK > same.txt";
+	let args = ["--machines", "2", "--out", "same.txt", "--", "sh", "-c", script];
+	let id = detach(d, &ws, &args);
+	let o = wait(d, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	let j = listed(d, &id);
+	assert!(
+		j["note"].as_str().unwrap().contains(": 1 files not brought back"),
+		"{j}"
+	);
 }
 
 #[test]

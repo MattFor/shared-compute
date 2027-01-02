@@ -984,25 +984,31 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       detached job does. It keeps no room while it waits, and wakes no machine. Not with `--array`, `--each`,
       `--parallel`, `--cache`, `--on` or `--group`.
     - **All or none**: each executor takes the slot, the files and the devices, and says `Ready`, again every 5 s. It
-      starts nothing. When all are ready, the origin writes the start to disk and sends each `Go`. When not all are ready
+      starts nothing. At the origin a `Ready` holds for 15 s, so a node that died meanwhile does not count. When all are ready, the origin writes the start to disk and sends each `Go`. When not all are ready
       within `jobs.gather_s` (120), every member is cancelled and the job waits for a pause of 2 s doubling to 300 s,
       times a random part from a half to one and a half. So two origins that each hold a node the other needs do not
       block each other. One origin gathers one such job at a time. An executor without a `Go` lets go by itself 30 s
-      after `gather_s`, as lost. A try without a start is no run.
+      after `gather_s`, as lost. A try without a start is no run. `--timeout` counts from the start, and the time in which another
+      job gathers does not count for `--queue`. A `drain` stops no member that has its slot: it starts and ends like a
+      job that runs.
     - **Environment**: `SC_RANK`, `SC_MACHINES`, `SC_NODES` (names by rank, with commas), `SC_HOSTS` (the address of each
       on its default route, in the same order; empty where unknown), `SC_MASTER_ADDR` (127.0.0.1) and `SC_MASTER_PORT`.
     - **The way to rank 0**: rank 0's executor picks a free port of 127.0.0.1, where its command may listen. Each other
       executor listens on a port of its own 127.0.0.1 and carries each connection there through the mesh, as a tunnel
       with the target `job/ID` (Tunnels). A connection waits up to 60 s for rank 0 to listen. The way lasts as long as
-      the command. When a member's daemon restarts, its open connections end and the same port opens again.
+      the command, and then its open connections end. When a member's daemon restarts, its open connections end and the same port opens again.
     - **The end**: 0 when every member ended with 0. The first member that ends otherwise ends the others, and the job has
       its code. `cancel` of the job or of one member ends all. The job ended, or runs again, only once each member's
       node has ended its command or was silent for it.
     - **Runs**: `--retries` counts for the whole job. When a node or a transfer was lost, every member starts again, on
-      the nodes that fit then. A member that fails by itself is the end. With `--checkpoint` each rank gets its own copy
+      the nodes that fit then. So it does when a node lost a member before its command began. A member that fails by
+      itself is the end, unless the node of another one is silent then: programs often fail because a peer is gone, so
+      this counts as a lost node. `--after` with the id of a member waits for the whole job, since each member may run
+      again until all ended. With `--checkpoint` each rank gets its own copy
       back before it says `Ready`. The copies of the ranks are not from one moment, so a program compares them (by a step
-      number in the checkpoint) before it goes on. `--checkpoint-from` does not go with it.
-    - **Files** come back only through `outputs`, where `{}` is the rank, as it is in `argv`.
+      number in the checkpoint) before it goes on. They stay until all ended with 0. `--checkpoint-from` does not go with it.
+    - **Files** come back only through `outputs`, where `{}` is the rank, as it is in `argv`. When two ranks bring
+      the same path, the first one stays, and the note of the job and its message say what did not come back.
     - **A restart of the origin**: a job that runs is taken up. One whose members were not all ready starts a new try.
 - **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
   known does not run. Only a caller can know that a command always gives the same, so a result is kept, used and shared

@@ -223,7 +223,9 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   that leave the item. A list too long for one frame is held in memory, within fixed limits, until it is complete.
 - A job on several machines (`run --machines`) opens one port of 127.0.0.1 on each of them for as long as it runs. It
   leads to the program of rank 0, needs no `tunnel` right, and takes connections through the mesh only from the machines
-  of that job. Every program and user of these machines can reach it, as with any loopback port.
+  of that job. Every local user of each of these machines can connect to it, as to any loopback port, so the
+  program must check its peers where other users exist. The port of rank 0 is free for a moment before the program
+  listens on it: another local program may take it first and get the connections.
 - A tunnel target `127.0.0.1:PORT` makes a service that listens only on loopback reachable to that peer. List only
   what you mean to share. A peer without `tunnel` gets one answer for every target, so it learns nothing about
   `tunnel.allow` or what listens here. A peer with `tunnel` learns which targets are on the list, and for those

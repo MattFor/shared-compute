@@ -404,6 +404,15 @@ impl Batch {
 		bad.next()
 	}
 
+	/// Whether the job of item `i` exited with 0; of a job on several machines, whether all did: until then each may run
+	/// again.
+	fn went_well(&self, i: usize) -> bool {
+		if self.head.together {
+			return self.ended() && self.first_bad().is_none();
+		}
+		(self.items[i].at, self.items[i].code) == (At::Exited, Some(0))
+	}
+
 	/// The one line of `jobs`: an array's has the counts as its note, and the first failure as its state and code.
 	fn line(&self, me: &str, id: JobId, reachable: &dyn Fn(&str) -> bool) -> JobSummary {
 		if !self.array() {
@@ -877,7 +886,7 @@ impl Detached {
 			return None;
 		}
 		let st = lock(&self.st);
-		let open = |b: &Batch, i: usize| b.items[i].at != At::Exited || b.items[i].code != Some(0);
+		let open = |b: &Batch, i: usize| !b.went_well(i);
 		let all = st.index.iter().filter(|(_, (b, i))| open(&st.batches[b], *i));
 		Some(all.map(|(j, _)| *j).collect())
 	}
@@ -1495,11 +1504,13 @@ impl State {
 				Gate::Never(format!("job {id}, which it waited for, is not known any more"))
 			};
 		};
-		let Some(i) = i else {
+		// A member may run again until all of them ended.
+		let Some(i) = i.filter(|_| !b.head.together) else {
+			let what = if b.head.together { "job" } else { "array" };
 			return match b.first_bad() {
-				_ if !b.ended() => Gate::Waits(format!("array {id}")),
+				_ if !b.ended() => Gate::Waits(format!("{what} {id}")),
 				None => Gate::Open,
-				Some(_) => Gate::Never(format!("array {id}, which it waited for, ended: {}", b.told())),
+				Some(_) => Gate::Never(format!("{what} {id}, which it waited for, ended: {}", b.told())),
 			};
 		};
 		let t = &b.items[i];
@@ -2171,6 +2182,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 				false => b.again(i, &e, started, f.taken_up),
 			};
 			let again = d.item(batch, i, again).flatten();
+			let lost = lost || d.item(batch, i, |b, _| b.never_began(&e)) == Some(true);
 			if let Some(files) = f.files.as_ref().filter(|_| e.is::<Unstarted>()) {
 				files.forget(f.since).await;
 			}
@@ -2282,7 +2294,7 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 		if let Some(dir) = d.item(batch, i, |b, _| b.dir.clone()) {
 			let _ = tokio::task::spawn_blocking(move || sync(&dir)).await;
 		}
-		if d.item(batch, i, |b, i| (b.items[i].at, b.items[i].code)) == Some((At::Exited, Some(0))) {
+		if !member && d.item(batch, i, |b, i| b.went_well(i)) == Some(true) {
 			node.origin.forget_checkpoints(vec![job]);
 		}
 	}
@@ -2291,6 +2303,12 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 	}
 	if member && !matches!(end, End::Left) {
 		together::settled(node, batch, i).await;
+		if let Some(all) = d
+			.item(batch, i, |b, i| b.went_well(i).then(|| b.head.jobs.clone()))
+			.flatten()
+		{
+			node.origin.forget_checkpoints(all);
+		}
 	}
 	{
 		let nodes = node.nodes();
