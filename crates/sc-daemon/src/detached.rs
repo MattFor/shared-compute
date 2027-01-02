@@ -1699,6 +1699,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			taken_up: true,
 			files: None,
 			used: (None, None),
+			known: None,
 		};
 		runs.spawn(whole(node.clone(), (batch, i, job), follow(node.clone(), f, run, rx)));
 	}
@@ -1798,6 +1799,7 @@ async fn whole(node: Arc<Node>, (batch, i, job): (JobId, usize, JobId), task: im
 		taken_up: false,
 		files: None,
 		used: (None, None),
+		known: None,
 	};
 	let (at, code) = (At::Failed, None);
 	over(&node, f, End::Over { at, code, note }).await;
@@ -1816,6 +1818,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		taken_up: false,
 		files: r.files.clone(),
 		used: (None, None),
+		known: None,
 	};
 	if !api::begin_job(&node, r.job, &r.req) {
 		let note = format!("a workspace pass holds {}", r.req.root);
@@ -1860,6 +1863,8 @@ struct Following {
 	files: Option<Arc<Files>>,
 	/// What its command used: CPU time in ms and MB of memory.
 	used: (Option<u64>, Option<u64>),
+	/// It has the result of another job, which ran there.
+	known: Option<String>,
 }
 
 /// How a run ended for its item.
@@ -1894,6 +1899,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 	let mut log = LogTask::new(&node, batch, i);
 	let (mut code, mut started, mut lost, mut skipped) = (None, false, false, 0usize);
 	let mut placed: Option<Instant> = None;
+	let mut told = None;
 	loop {
 		let ev = tokio::select! {
 			ev = rx.recv() => ev,
@@ -1904,6 +1910,20 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 			}
 		};
 		let Some(ev) = ev else { break };
+		if let JobEvent::Known { message, node: at } = ev {
+			if let Some(at) = &at {
+				if !f.on.is_empty() {
+					lock(&d.st).rooms.give(&node.me, &f.on, job);
+					f.on.clear();
+				}
+				d.item(batch, i, |b, i| b.items[i].note.clone_from(&message));
+				log.begin(1, at.clone()).await;
+				f.permit = None;
+				d.news();
+			}
+			(told, f.known) = (Some(message), at);
+			continue;
+		}
 		if !matches!(ev, JobEvent::Placed { .. } | JobEvent::Failed { .. }) {
 			d.item(batch, i, |b, i| {
 				if !std::mem::replace(&mut b.items[i].taken, true) {
@@ -1979,7 +1999,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		Ok(()) => match api::record_kept(&node, job) {
 			Some(Err(e)) => over_with(At::Failed, code, format!("{e:#}")),
 			kept => {
-				let mut notes = Vec::new();
+				let mut notes: Vec<String> = told.into_iter().collect();
 				if let Some(Ok(k)) = kept {
 					notes.push(format!("results kept on {} as stash item {}", k.holder, k.id));
 				}
@@ -2031,6 +2051,9 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 				End::Over { at, code, note } => b.set(&[i], |t| {
 					(t.at, t.code, t.note, t.ended_ms) = (*at, *code, note.clone(), now);
 					(t.cpu_ms, t.peak_mb) = f.used;
+					if let Some(node) = &f.known {
+						t.node.clone_from(node);
+					}
 				}),
 				End::Again { ms, note } => {
 					let less = u32::from(b.items[i].counted);

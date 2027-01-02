@@ -690,7 +690,7 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 	.await?;
 	loop {
 		match c.next().await? {
-			Some(ApiResponse::Note { message }) => eprintln!("{message}"),
+			Some(ApiResponse::Note { message, .. }) => eprintln!("{message}"),
 			Some(ApiResponse::Handoff {
 				target,
 				opened,

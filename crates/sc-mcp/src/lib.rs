@@ -189,7 +189,7 @@ pub async fn run_job(
 				"the daemon went away; waiting up to {grace} s for a new one to take job {} up",
 				j.short()
 			);
-			f(ApiResponse::Note { message });
+			f(ApiResponse::Note { message, hint: false });
 			tokio::time::Instant::now() + Duration::from_secs(grace)
 		});
 		c = loop {
@@ -358,6 +358,8 @@ pub struct JobOutcome {
 	pub more_skipped: u64,
 	/// The stashed item the results stayed in (`keep_remote`).
 	pub kept: Option<StashEntry>,
+	/// What another job has to do with this one (`JobEvent::Known`, or the hint to use `cache_s`).
+	pub known: Option<String>,
 }
 
 impl JobOutcome {
@@ -367,12 +369,19 @@ impl JobOutcome {
 			ApiResponse::Job(ev) => self.event(ev),
 			ApiResponse::Kept { entry } => self.kept = Some(entry.clone()),
 			ApiResponse::Error { message } => self.failed = Some(message.clone()),
+			ApiResponse::Note { message, hint: true } => self.known = Some(message.clone()),
 			_ => {}
 		}
 	}
 
 	fn event(&mut self, ev: &JobEvent) {
 		match ev {
+			JobEvent::Known { message, node } => {
+				self.known = Some(message.clone());
+				if let Some(node) = node {
+					self.node = Some(node.clone());
+				}
+			}
 			JobEvent::Placed { node, .. } | JobEvent::Started { node, .. } => self.node = Some(node.clone()),
 			JobEvent::Exited {
 				code,

@@ -583,6 +583,12 @@ struct RunArgs {
 	/// Hard time limit.
 	#[arg(long, value_name = "SECS")]
 	timeout: Option<u64>,
+	/// CMD always gives the same from the same files: use the result of the same job when it ended with 0 at most
+	/// MAX_AGE ago (30m, 2h, 30d; default 7d), follow it while it runs, and keep the result of this one. Files that
+	/// ignore rules leave out do not count.
+	#[arg(long, value_name = "MAX_AGE", num_args = 0..=1, require_equals = true, default_missing_value = "7d",
+		value_parser = parse_duration, conflicts_with = "keep_remote")]
+	cache: Option<u64>,
 	/// Only show where it would run.
 	#[arg(long)]
 	dry_run: bool,
@@ -659,6 +665,20 @@ enum JobsCmd {
 		/// Only those that ended, and not with 0.
 		#[arg(long)]
 		failed: bool,
+	},
+	/// List the results that `run --cache` kept here.
+	Cache {
+		#[command(subcommand)]
+		cmd: Option<JobsCacheCmd>,
+	},
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCacheCmd {
+	/// Remove them all, or that of one job.
+	Clear {
+		/// Id of the job that made it, or its start.
+		job: Option<String>,
 	},
 }
 
@@ -992,6 +1012,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Jobs {
 			cmd: Some(JobsCmd::Items { job, failed }),
 		} => jobs::items_of(&paths, &job, failed, json).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Cache { cmd }),
+		} => jobs::cache(&paths, cmd.map(|JobsCacheCmd::Clear { job }| job), json).await?,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
 			let job = sc_mcp::resolve_job(&mut c, &job).await?;

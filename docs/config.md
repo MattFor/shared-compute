@@ -56,6 +56,7 @@ at the start: they need `shared-compute daemon --restart`, and `shared-compute s
 | `detach_held_jobs`    | integer         | `256`     | Most detached jobs that ended here and wait for a node that is away. While so many wait, this node takes no new detached job.                                                                                                                                                                                                                                                     |
 | `detach_min_free_gb`  | integer         | `5`       | While such a job waits, this node takes no new detached job with less free disk than this, in GB.                                                                                                                                                                                                                                                                                 |
 | `detach_days`         | integer         | `14`      | Days a detached job that ended stays listed, with its output.                                                                                                                                                                                                                                                                                                                     |
+| `cache_gb`            | integer         | `5`       | Most kept results of `run --cache`, in GB; the oldest go first. A result over a quarter of it is not kept. 0 keeps none.                                                                                                                                                                                                                                                          |
 | `resume`              | boolean         | `true`    | Keep this node's jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts). Both nodes need it. A group peer's job is never kept.                                                                                                                                                                                                                                        |
 | `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job's command, in seconds; the return of its results does not count.                                                                                                                                                                                                                                                                                          |
 | `min_mem_mb`          | integer         | `0`       | Refuse a new job while less memory than this is available here, in MB (`MemAvailable` on Linux); `0` never refuses. A running job is not stopped. With `admit = "load"` it is also the least memory kept free from jobs.                                                                                                                                                          |
@@ -550,6 +551,7 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `jobs.detach_held_jobs`: 1 to 65536
 - `jobs.detach_min_free_gb`: 1 to 65536
 - `jobs.detach_days`: 1 to 3650
+- `jobs.cache_gb`: 0 to 65536
 - `jobs.resume`: true or false
 - `jobs.max_runtime_s`: 60 to 604800
 - `jobs.weight`: 0.1 to 100
@@ -618,7 +620,8 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
   `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
-  `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command) and `given-up/`
+  `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command), `results/`
+  (mode 700: what `run --cache` kept) and `given-up/`
   (runs on a node that went silent, until it is heard again).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.

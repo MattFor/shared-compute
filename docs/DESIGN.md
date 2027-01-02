@@ -866,6 +866,37 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     Files come back only through `outputs`. Each job places by itself, so an array spreads over every node
     with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts;
     `JobList` also has the jobs of it that run or failed, with `batch` set.
+- **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
+  known does not run. Only a caller can know that a command always gives the same, so a result is kept, used and shared
+  only between jobs that all asked for it.
+  - **The same job**: one SHA-256 over the command, each `--env` value, the needs, the `--out` globs, whether changed files come
+    back and whether there are inputs, `--cpus`, `--gpus`, the sandbox, `--on`, the folder's place in the project, and each
+    entry of the manifest (path, content hash, mode, link). The absolute folder is not in it: two worktrees with equal files are equal.
+    Who asks, the priority and the time limit are not in it either. A job of an array has its own `SC_ITEM`,
+    `SC_INDEX` and `SC_COUNT` in its environment, so each item is known by itself.
+  - **Where it may be used**: each result has the OS, architecture, runner and group of the node that made it. It serves
+    a job only when placement names a node with the same four that could take the job, now or once it has room. So a result of a group's
+    node serves only a job that may go to that group.
+  - **A hit**: exit code 0 and not older than MAX_AGE. Nothing is placed. The caller gets a `Known` event, the output, the
+    `Exited` of then, and the files by the rules of Artefacts, judged against its own manifest. Each file and the output
+    are hashed first: a damaged or unreadable entry is removed and the job runs. `jobs` does not list a job that took a result,
+    unless it is detached.
+  - **The same job runs now**: the caller follows it, with the output from the start, its exit code whatever it is, and its
+    files. When the first caller goes away, the job goes on for those that follow, and no more files land
+    in the first caller's folder; once the last one leaves, it is cancelled. `cancel` ends it for all. When it ends without an exit code (cancelled, lost, out of
+    time), each one that followed places the job itself. A daemon restart ends the following: the first job goes on by Restarts, without a kept
+    result, a detached one that followed waits again, and another fails.
+  - **In place**: a job that placement leaves on this node runs in the folder itself, where another program may write too. Its
+    result is kept only when the manifest after the run equals the one before, apart from paths that `--out` names; those
+    are its files. With `--no-inputs` it is never kept, since the folder's files are unknown then. Files that the ignore rules
+    leave out are not part of the job anywhere: a command that reads one must not use `--cache`.
+  - **The store**: `<state>/results/<job id>/` (mode 700) with `out` (the output), a file for each result, and `meta`, written last with its own hash:
+    a folder without a good `meta` is removed. `meta` has the command as `jobs` lists it, never an `--env` value. `jobs.cache_gb`
+    (5; 0 turns all of this off) bounds the sum, and the oldest go first, also while less than `jobs.detach_min_free_gb`
+    is free. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` does not go with `--cache`.
+  - **Without `--cache`**: nothing is kept. When the same job runs now, or one ended with 0 in the last hour of this daemon,
+    a `Note` with `hint` set says so; a detached job has it in its note. It costs one hash over the manifest that the run has anyway.
+  - `JobCache` lists the results and `JobCacheClear` removes one or all (`jobs cache`, `jobs cache clear [JOB]`).
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -1940,7 +1971,8 @@ JSON: the client writes one `ApiRequest` per line; the daemon answers with one `
 
 - `Run`, `Attach`, `StashPut`, `StashGet` and `Push` stream events (`Job`, `StashEvent`) and end with `End`; their
   result (`Stash { entries }`, `Ok`, `Pushed`) comes just before `End`, and a failure is a `Failed` event with no
-  result. `Run` may send a `Note` while it waits for a workspace pass;
+  result. `Run` may send a `Note` while it waits for a workspace pass, and one with `hint` (Jobs, Known results). `Known`
+  events go only to a client that set `cache_s`;
 - `Forward` answers `Ok` and stays open while the forward runs (closing the connection stops it);
 - `AttachLink` answers `Ok`, then the socket is a raw mesh link.
 
@@ -2265,6 +2297,7 @@ detach_log_mb = 1024
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
+cache_gb = 5                    # most kept results of `run --cache` (0: none)
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
@@ -3081,7 +3114,7 @@ shared-compute send --reply ID TEXT                answer a message: its sender 
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
-                   [--cpus N] [--gpus N] [--shared]
+                   [--cpus N] [--gpus N] [--shared] [--cache[=MAX_AGE]]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
                     [--parallel N] [--priority N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
@@ -3094,6 +3127,8 @@ shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--p
                    [--tell | --quiet]
 shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
                                                    each when one of them is empty or has a line break
+shared-compute jobs cache | jobs cache clear [JOB]
+                                                   results that `run --cache` kept (Jobs, Known results)
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID

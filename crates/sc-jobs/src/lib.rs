@@ -17,6 +17,7 @@ mod given_up;
 mod gpu;
 #[cfg(test)]
 mod hostile;
+mod known;
 mod live;
 pub mod manifest;
 #[cfg(target_os = "linux")]

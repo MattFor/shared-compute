@@ -362,7 +362,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			drain(rx, w).await?;
 			if let Ok(Ok(left)) = task.await {
 				for message in left {
-					send(w, &ApiResponse::Note { message }).await?;
+					send(w, &ApiResponse::Note { message, hint: false }).await?;
 				}
 				send(w, &ApiResponse::Ok).await?;
 			}
@@ -423,6 +423,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::JobLog { job, from, follow } => {
 			return crate::detached::log(node, job, from, follow, r, w).await;
 		}
+		ApiRequest::JobCache => job_cache(node, None).await,
+		ApiRequest::JobCacheClear { job } => job_cache(node, Some(job.unwrap_or_default())).await,
 		ApiRequest::JobSet { job, change } => match crate::detached::set(node, job, change).await {
 			Ok(line) => ApiResponse::JobList { jobs: vec![line] },
 			Err(e) => error(format!("{e:#}")),
@@ -462,7 +464,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			let n = node.clone();
 			let task = tokio::spawn(async move { crate::handoff::hand_over(&n, &ask, tx).await });
 			while let Some(message) = rx.recv().await {
-				send(w, &ApiResponse::Note { message }).await?;
+				send(w, &ApiResponse::Note { message, hint: false }).await?;
 			}
 			match task.await {
 				Ok(Ok((o, old))) => ApiResponse::Handoff {
@@ -918,7 +920,7 @@ async fn forward(
 					continue;
 				}
 				last = Some((message.clone(), Instant::now()));
-				if send(w, &ApiResponse::Note { message }).await.is_err() {
+				if send(w, &ApiResponse::Note { message, hint: false }).await.is_err() {
 					break;
 				}
 			}
@@ -942,6 +944,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 			w,
 			&ApiResponse::Note {
 				message: format!("waiting for a workspace pass to release {}", req.root),
+				hint: false,
 			},
 		)
 		.await?;
@@ -973,6 +976,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	node.origin.shown(id, 0);
 	let run = tokio::spawn(async move { n.origin.run(id, rq, nodes, tx).await });
 	let seen = Seen {
+		cached: req.cache_s.is_some(),
 		job: None,
 		placed: String::new(),
 		command: req.listed(),
@@ -981,8 +985,21 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 	follow(node, id, run, rx, seen, r, w).await
 }
 
+/// The kept results, once those of the jobs that begin with `clear` are gone.
+async fn job_cache(node: &Node, clear: Option<String>) -> ApiResponse {
+	match node.origin.results(clear).await {
+		Ok(results) => ApiResponse::JobCache {
+			results,
+			max_gb: node.cfg().jobs.cache_gb,
+		},
+		Err(e) => error(format!("{e:#}")),
+	}
+}
+
 /// What a job's record says before its events: its id once placed, where, what and since when.
 struct Seen {
+	/// Its client knows `JobEvent::Known`.
+	cached: bool,
 	job: Option<JobId>,
 	placed: String,
 	command: String,
@@ -1008,10 +1025,11 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 	let message = format!("job {} on {} taken up again", job.short(), s.executor);
 	// Running before anything can fail: the claim took the job from the grace that would cancel it.
 	let run = tokio::spawn(run);
-	if send(w, &ApiResponse::Note { message }).await.is_err() {
+	if send(w, &ApiResponse::Note { message, hint: false }).await.is_err() {
 		node.origin.cancel(job);
 	}
 	let seen = Seen {
+		cached: false,
 		job: Some(job),
 		placed: s.executor,
 		command: s.command,
@@ -1032,12 +1050,15 @@ async fn follow(
 	w: &mut OwnedWriteHalf,
 ) -> std::io::Result<()> {
 	let Seen {
+		cached,
 		mut job,
 		mut placed,
 		command,
 		started,
 	} = seen;
 	let (mut code, mut used, mut gone) = (None, (None, None), false);
+	// The client is gone, and the job goes on for others.
+	let mut left = false;
 	// A panic below leaves nobody to follow the job: it is cancelled.
 	let _panics = Followed(node, id);
 	loop {
@@ -1047,8 +1068,8 @@ async fn follow(
 				match &ev {
 					JobEvent::Placed { job: j, node: at, .. } => {
 						(job, placed) = (Some(*j), at.clone());
-						if gone {
-							node.origin.cancel(*j);
+						if gone && !left {
+							left = node.origin.leave(*j);
 						}
 					}
 					JobEvent::Exited {
@@ -1061,12 +1082,20 @@ async fn follow(
 					_ => 0,
 				};
 				if gone {
+					// What no client reads must not hold the job up.
+					if left && out > 0 {
+						node.origin.shown(id, out);
+					}
 					continue;
 				}
-				if send(w, &ApiResponse::Job(ev)).await.is_err() {
+				let ev = match ev {
+					JobEvent::Known { message, .. } if !cached => ApiResponse::Note { message, hint: true },
+					ev => ApiResponse::Job(ev),
+				};
+				if send(w, &ev).await.is_err() {
 					gone = true;
 					if let Some(j) = job {
-						node.origin.cancel(j);
+						left = node.origin.leave(j);
 					}
 				} else if out > 0 {
 					node.origin.shown(id, out);
@@ -1074,7 +1103,7 @@ async fn follow(
 			}
 			_ = closed(r), if !gone => {
 				gone = true;
-				node.origin.cancel(id);
+				left = node.origin.leave(id);
 			}
 		}
 	}

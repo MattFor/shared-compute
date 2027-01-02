@@ -80,6 +80,7 @@ pub const KEYS: &[Key] = &[
 	key_of("jobs.detach_held_jobs", Int(1, 65_536)),
 	key_of("jobs.detach_min_free_gb", Int(1, 65_536)),
 	key_of("jobs.detach_days", Int(1, 3650)),
+	shuts("jobs.cache_gb", Int(0, 65_536)),
 	shuts("jobs.resume", Bool),
 	key_of("jobs.max_runtime_s", Int(60, 604_800)),
 	key_of("jobs.weight", Float(0.1, 100.0)),

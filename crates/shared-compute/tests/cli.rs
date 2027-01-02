@@ -573,6 +573,7 @@ fn daemon_goes(config: &str, record: bool, back: bool) -> (Output, Vec<ApiReques
 						}
 						ApiRequest::Attach { job: j } if *j == job => vec![
 							ApiResponse::Note {
+								hint: false,
 								message: "job taken up again".into(),
 							},
 							line(2, "two\n"),
@@ -2016,6 +2017,7 @@ fn mcp_every_tool_through_tools_call() {
 				path: "/tmp/back".into(),
 			}),
 			ApiResponse::Note {
+				hint: false,
 				message: "left out .envrc: hidden".into(),
 			},
 			ApiResponse::Ok,

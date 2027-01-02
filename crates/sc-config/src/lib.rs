@@ -146,6 +146,10 @@ impl Paths {
 	pub fn detached(&self) -> PathBuf {
 		self.state_dir.join("detached")
 	}
+	/// Results of jobs run with `--cache`, a folder each.
+	pub fn results(&self) -> PathBuf {
+		self.state_dir.join("results")
+	}
 	/// Introductions of this node's own mesh (outside groups), kept across restarts.
 	pub fn introduced(&self) -> PathBuf {
 		self.state_dir.join("introduced.txt")
@@ -356,6 +360,8 @@ pub struct JobsConfig {
 	pub detach_min_free_gb: u64,
 	/// Days a detached job that ended stays listed here, with its output.
 	pub detach_days: u32,
+	/// Most results of jobs run with `--cache` kept here, in GB; 0 keeps none (DESIGN.md, Jobs, Known results).
+	pub cache_gb: u64,
 	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. On by default.
 	pub resume: bool,
 	/// Hard ceiling on any job.
@@ -442,6 +448,7 @@ impl Default for JobsConfig {
 			detach_held_jobs: 256,
 			detach_min_free_gb: 5,
 			detach_days: 14,
+			cache_gb: 5,
 			resume: true,
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,
