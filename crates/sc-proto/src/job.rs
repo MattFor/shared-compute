@@ -81,6 +81,12 @@ pub enum JobMsg {
 		signal: Option<i32>,
 		/// Run time.
 		ms: u64,
+		/// CPU time of the command and the processes it started; `None`: not known.
+		#[serde(default)]
+		cpu_ms: Option<u64>,
+		/// The most memory they had at once; `None`: not known.
+		#[serde(default)]
+		peak_mb: Option<u64>,
 	},
 	/// executor -> origin: these files follow as `Blob`s.
 	Artefacts {

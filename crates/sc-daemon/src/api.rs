@@ -398,8 +398,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::JobLog { job, from, follow } => {
 			return crate::detached::log(node, job, from, follow, r, w).await;
 		}
-		ApiRequest::JobSet { .. } => ApiResponse::Error {
-			message: "`jobs set` is not built yet".into(),
+		ApiRequest::JobSet { job, change } => match crate::detached::set(node, job, change).await {
+			Ok(line) => ApiResponse::JobList { jobs: vec![line] },
+			Err(e) => error(format!("{e:#}")),
 		},
 		ApiRequest::JobWait { jobs, wait_s } => match crate::detached::wait(node, &jobs, wait_s, r).await {
 			Some(a) => a,
@@ -1000,7 +1001,7 @@ async fn follow(
 		command,
 		started,
 	} = seen;
-	let (mut code, mut gone) = (None, false);
+	let (mut code, mut used, mut gone) = (None, (None, None), false);
 	loop {
 		tokio::select! {
 			ev = rx.recv() => {
@@ -1012,7 +1013,9 @@ async fn follow(
 							node.origin.cancel(*j);
 						}
 					}
-					JobEvent::Exited { code: c, .. } => code = *c,
+					JobEvent::Exited {
+						code: c, cpu_ms, peak_mb, ..
+					} => (code, used) = (*c, (*cpu_ms, *peak_mb)),
 					_ => {}
 				}
 				let out = match &ev {
@@ -1072,6 +1075,8 @@ async fn follow(
 		code,
 		started_ms: started,
 		ms: now_ms().saturating_sub(started),
+		cpu_ms: used.0,
+		peak_mb: used.1,
 		..Default::default()
 	};
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {

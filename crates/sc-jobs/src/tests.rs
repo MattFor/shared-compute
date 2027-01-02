@@ -227,6 +227,16 @@ fn exit_code(evs: &[JobEvent]) -> Option<i32> {
 	})
 }
 
+/// What `Exited` says the command used: CPU time in ms and MB of memory.
+fn used(evs: &[JobEvent]) -> (Option<u64>, Option<u64>) {
+	evs.iter()
+		.find_map(|e| match e {
+			JobEvent::Exited { cpu_ms, peak_mb, .. } => Some((*cpu_ms, *peak_mb)),
+			_ => None,
+		})
+		.expect("no end")
+}
+
 fn synced_files(evs: &[JobEvent]) -> u64 {
 	evs.iter()
 		.filter_map(|e| match e {
@@ -1071,6 +1081,7 @@ async fn runner_stages_run_in_order_with_placeholders() {
 		.collect();
 	assert_eq!(stages, ["start", "sync_in", "run", "sync_out"]);
 	assert_eq!(output(&evs, Stream::Stdout), "hi there\n");
+	assert_eq!(used(&evs), (None, None), "a stage may run it on another machine");
 	assert_eq!(
 		read(&n.root, "made.txt"),
 		"made\n",
@@ -1198,6 +1209,57 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	assert_eq!(output(&evs, Stream::Stdout), "queued\n");
 	first.await.unwrap().unwrap();
 	eventually("the group's slots to free", || n.exec.group_jobs("team") == 0).await;
+}
+
+/// Two children that hold 100 MB each at the same time count together, and not twice for what they share.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_says_the_memory_of_all_its_processes() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	// `tail` keeps all it reads until its input ends.
+	let hold = "(head -c 100M /dev/zero; sleep 5) | tail -c 100M | wc -c";
+	let (r, evs) = n.run(n.req(&format!("({hold}) & ({hold}) & wait"))).await;
+	r.unwrap();
+	assert_eq!(output(&evs, Stream::Stdout).matches("104857600").count(), 2);
+	let peak = used(&evs).1.expect("a peak");
+	assert!((195..400).contains(&peak), "{peak} MB");
+}
+
+/// Exact without a cgroup too, for a job too short for a sample: the shell's own count of its children is the judge.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_says_the_cpu_time_of_all_its_processes() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let work = "sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'";
+	let (r, evs) = n.run(n.req(&format!("{work} & {work} & wait; times"))).await;
+	r.unwrap();
+	let out = output(&evs, Stream::Stdout);
+	// `0m0.12s 0m0.01s`, the shell's own line first.
+	let told: f64 = out
+		.split_whitespace()
+		.map(|t| {
+			let (m, s) = t.trim_end_matches('s').split_once('m').unwrap();
+			m.parse::<f64>().unwrap() * 60_000.0 + s.parse::<f64>().unwrap() * 1000.0
+		})
+		.sum();
+	let cpu = used(&evs).0.expect("a CPU time") as f64;
+	assert!(
+		told > 100.0 && (told - 50.0..told + 200.0).contains(&cpu),
+		"{cpu} ms, `times`: {out}"
+	);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_ran_out_of_time_says_what_it_used() {
+	let n = net(cfg("alpha", 0), cfg("beta", 2));
+	let mut req = n.req("head -c 50M /dev/zero | (tail -c 50M; :) | (sleep 1; while :; do :; done)");
+	req.timeout_s = Some(3);
+	let (r, evs) = n.run(req).await;
+	assert!(format!("{:#}", r.unwrap_err()).contains("timed out after 3 s"));
+	assert_eq!(exit_code(&evs), None);
+	let (cpu, peak) = used(&evs);
+	assert!(cpu > Some(100) && peak >= Some(50), "{cpu:?} ms, {peak:?} MB");
 }
 
 #[cfg(unix)]
@@ -1665,6 +1727,8 @@ async fn a_result_that_never_arrived_is_reported() {
 				code: Some(0),
 				signal: None,
 				ms: 1,
+				cpu_ms: None,
+				peak_mb: None,
 			},
 			JobMsg::Artefacts {
 				files: vec![file("lost.txt", b"hi")],
@@ -2142,6 +2206,8 @@ fn unasked_files() -> Vec<JobMsg> {
 			code: Some(0),
 			signal: None,
 			ms: 1,
+			cpu_ms: None,
+			peak_mb: None,
 		},
 		JobMsg::Artefacts {
 			files: files.iter().map(|(p, d)| file(p, d)).collect(),

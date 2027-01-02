@@ -384,6 +384,13 @@ shared-compute where --gpus 2 --cpus 16                      # who could take it
 - With `jobs.enforce_mem = true` the kernel ends a job that uses more memory than its `--mem`. This needs systemd on
   the machine that runs it.
 
+At its end `run` says what the command used: `exit 0 after 12.3 s, 41 s CPU, 512 MB`. `jobs` and `jobs --json` have
+the same (`cpu_ms` and `peak_mb`), and so have the results that agents get over MCP. Use it to choose `--cpus` and
+`--mem` for the next jobs: 41 s of CPU time in 12.3 s is between 3 and 4 CPUs. An array shows the CPU time of all its
+ended jobs and the highest peak of one. The peak is at least what it says: without systemd it is read every 2 s, so
+leave room above it, and a job shorter than that shows none. With systemd it includes files the job read, as far as
+the kernel kept them in memory. Nothing is shown for a job in a VM or a container, or on macOS and Windows.
+
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. `daemon --stop`
@@ -405,6 +412,9 @@ shared-compute jobs log --follow $id        # its output, from the start; also a
 shared-compute jobs wait $id                # returns at the end, with the job's exit code
 shared-compute run --detach --array 200 --parallel 20 --out 'out/{}.json' -- ./simulate --seed {}
 shared-compute run --detach --each urls.txt --no-inputs -- curl -fsS {}
+shared-compute run --detach --after $id --out report.html -- ./report
+shared-compute jobs set $id --timeout 6h --retries 2
+shared-compute jobs items $id --failed | shared-compute run --detach --each - -- ./simulate --seed {}
 shared-compute cancel $id                   # an array's id ends all of its jobs
 ```
 
@@ -415,7 +425,20 @@ started it gets one message at the end (`--quiet`: none). `jobs.detach_grace_s` 
 this one. A job that runs on this machine itself ends with the daemon.
 
 `--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
-command must bear running twice. A command that fails is never run again.
+command must bear running twice. A command that fails is never run again. The next run starts once the machine was silent
+for `jobs.lost_after_s` (5 minutes), or for the time `--lost-after` gives (`--lost-after 30s`). Nothing of the lost run
+comes back, also when its machine does. Without a retry left the job waits for its machine, up to `jobs.detach_grace_s`.
+Its session then gets one message with the command that runs the job elsewhere at once.
+
+`jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`, `--timeout` and
+`--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
+
+`--after ID` starts the job once job or array ID ended with 0, and may be given more than once. When ID ends otherwise,
+the job fails without a run.
+
+`jobs items ID --failed` prints the items of an array that ended, and not with 0, one to a line. Piped into
+`run --each -`, it runs them again. When an item is empty or holds a line break, a NUL byte ends each item instead, and
+`--each` reads that too.
 
 `--array N` starts N jobs, `--each FILE` one for each line of FILE (`-`: stdin), up to 10,000. They spread over every
 machine with room, at most `--parallel` at once. Each has its item in `SC_ITEM`, its number in `SC_INDEX` and their count

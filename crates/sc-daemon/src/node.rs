@@ -3,6 +3,7 @@
 use crate::notice;
 use anyhow::{Result, bail};
 use sc_caps::Prober;
+use sc_config::settable;
 use sc_config::{Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_jobs::{Executor, Origin};
 use sc_mesh::{Delivery, Mesh, MeshEvent};
@@ -1128,13 +1129,20 @@ impl Node {
 		if !stale.is_empty() {
 			warn!("restart the daemon to apply the changes to {}", stale.join(", "));
 		}
-		let cfg = Arc::new(cfg);
+		let (cfg, was) = (Arc::new(cfg), self.cfg());
+		for k in settable::KEYS {
+			let [old, new] = [&was, &cfg].map(|c| settable::show(settable::current(c, k.name).as_ref()));
+			if old != new {
+				info!("{} changed from {old} to {new}", k.name);
+			}
+		}
 		self.mesh.reload(cfg.clone());
 		*self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
 		self.ask_shell.store(true, Relaxed);
 		self.reprobe.notify_one();
 		self.republish.notify_one();
 		self.listen_changed.notify_one();
+		self.detached.news();
 		crate::notes::sync_all(self);
 		info!("config reloaded");
 		Ok(())

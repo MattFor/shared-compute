@@ -11,8 +11,9 @@ use crate::fence::Fence;
 use crate::jobs::{self, Progress, TAIL_LINES};
 use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
 use anyhow::{Result, anyhow, bail};
+use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, RunRequest, StashEvent};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -160,6 +161,10 @@ pub(crate) fn list() -> Value {
 					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
 					`outputs`."),
 				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
+				"lost_after_s": {"type": "integer", "minimum": 0, "description": "With detach and retries: seconds \
+					its machine may be silent until the job runs again elsewhere (0: none)."},
+				"after": strings("With detach: ids of detached jobs or arrays that must end with exit code 0 before \
+					this one starts. When one does not, this one failed."),
 			}), &["cwd"]),
 		tool("run_agent", "Run an agent on another machine", change, true,
 			"Start a coding agent headless on another machine (never this one), in its home folder there with nothing \
@@ -190,6 +195,33 @@ pub(crate) fn list() -> Value {
 		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true,
 			"Stop a running or waiting job; with the id of an array, all of its jobs.",
 			json!({"job": string("Job or array id, or a unique prefix.")}), &["job"]),
+		tool("adjust_job", "Change a running job", Effect::Change { idempotent: true }, true,
+			"Change a job that did not end, at once and for good: no need to stop it and start it again. For a detached \
+			job or array of this machine, all of these; for any other job it asked for, only `timeout_s`. A job whose \
+			machine went silent runs again elsewhere now with retries of at least its runs so far and lost_after_s 0. \
+			The answer says what holds now.",
+			json!({
+				"job": string("Job or array id, or a unique prefix."),
+				"retries": {"type": "integer", "minimum": 0, "description": "Runs after the first when its machine was \
+					lost. The command must bear running twice."},
+				"lost_after_s": {"type": "integer", "minimum": 0, "description": "Seconds its machine may be silent \
+					until a job with a retry left runs again elsewhere (0: none)."},
+				"parallel": {"type": "integer", "minimum": 0, "description": "Most jobs of the array at once (0: as \
+					many as the machines take); what runs goes on."},
+				"timeout_s": {"type": "integer", "minimum": 0, "description": "Time limit in seconds from the start of \
+					the command (0: the machine's own)."},
+				"tell": boolean("true: this session gets the message at its end; false: nobody does."),
+			}), &["job"]),
+		tool("settings", "Read or change settings", Effect::Change { idempotent: true }, false,
+			"The settings of this machine's node that an agent may change, in the sections jobs, handoff, files, stash, \
+			notes and workspace: without `key`, all with value, default and bounds; with `key`, that one; with `value` \
+			too, set it. A change holds at once and stays. Change one only when the work needs it, and say so to the \
+			user.",
+			json!({
+				"key": string("SECTION.KEY, such as jobs.lost_after_s."),
+				"value": {"type": ["string", "number", "boolean"], "description": "The new value, inside its bounds."},
+				"reset": boolean("Put the key back to its default."),
+			}), &[]),
 		tool("fetch_url", "Download on another machine", change, true,
 			"Download a URL on another machine (one with curl, or `on`) and bring the file back into `to`, writing over \
 			a file of the same name there. Use it for big downloads when this machine is short of disk or bandwidth.",
@@ -300,6 +332,60 @@ fn num(args: &Value, k: &str) -> Result<Option<u32>> {
 		n.ok_or_else(|| anyhow!("{k} must be a whole number from 1"))
 	});
 	n.transpose()
+}
+
+/// A whole number from 0, when given.
+fn whole<T: TryFrom<u64>>(args: &Value, k: &str) -> Result<Option<T>> {
+	let n = args.get(k).filter(|v| !v.is_null()).map(|v| {
+		let n = v.as_u64().and_then(|n| T::try_from(n).ok());
+		n.ok_or_else(|| anyhow!("{k} must be a whole number from 0"))
+	});
+	n.transpose()
+}
+
+/// Sections of the config the `settings` tool reads and sets. The others bound what other nodes, and messages, may do
+/// to this one.
+const SECTIONS: [&str; 6] = ["jobs", "handoff", "files", "stash", "notes", "workspace"];
+
+/// Whether the `settings` tool has `k`: never a folder list, which says what this node shares.
+fn adjustable(k: &Key) -> bool {
+	k.name.split_once('.').is_some_and(|(s, _)| SECTIONS.contains(&s)) && k.kind != Kind::Folders
+}
+
+/// `settings`: its text, and whether the config file changed.
+fn settings(paths: &Paths, args: &Value) -> Result<(String, bool)> {
+	let given = args.get("value").filter(|v| !v.is_null());
+	let value = given.map(|v| v.as_str().map_or_else(|| v.to_string(), String::from));
+	let reset = flag(args, "reset", false);
+	let Some(name) = s(args, "key") else {
+		if value.is_some() || reset {
+			bail!("give the key to change");
+		}
+		let (cfg, defaults) = (Config::load(paths)?, Config::default());
+		let all = settable::KEYS.iter().filter(|k| adjustable(k));
+		let lines = all.map(|k| setting(k, &cfg, &defaults));
+		return Ok((lines.collect::<Vec<_>>().join("\n"), false));
+	};
+	let k = settable::key(&name)?;
+	if !adjustable(k) {
+		bail!("{name} is not for agents: the person changes it with `shared-compute config set`");
+	}
+	if value.is_some() && reset {
+		bail!("give a value or reset, not both");
+	}
+	let changed = (value.is_some() || reset) && Config::set_key(paths, k, value.as_deref())?;
+	Ok((setting(k, &Config::load(paths)?, &Config::default()), changed))
+}
+
+fn setting(k: &Key, cfg: &Config, defaults: &Config) -> String {
+	let show = |c| settable::show(settable::current(c, k.name).as_ref());
+	format!(
+		"{} = {} (default {}; {})",
+		k.name,
+		show(cfg),
+		show(defaults),
+		k.bounds()
+	)
 }
 
 /// Local paths a tool reads: absolute, and outside the fence. `cli` is the command that does it from a shell.
@@ -438,6 +524,19 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				job => jobs::result(&server.jobs, job, wait).await,
 			};
 		}
+		"settings" => {
+			let (text, changed) = settings(paths, args)?;
+			if !changed {
+				return Ok(text);
+			}
+			return Ok(match connect(paths, false).await {
+				Ok(mut c) => match c.request(&ApiRequest::Reload).await? {
+					ApiResponse::Ok => text,
+					other => bail!("{text}, but the daemon did not take it: {:#}", unexpected(other)),
+				},
+				Err(_) => format!("{text}; the daemon is not running and reads it when it starts"),
+			});
+		}
 		_ => {}
 	}
 	let fence = Fence::new(paths);
@@ -483,6 +582,23 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let job = resolve_job(&mut c, &s(args, "job").unwrap_or_default()).await?;
 			ApiRequest::Cancel { job }
 		}
+		"adjust_job" => {
+			let tell = args.get("tell").and_then(Value::as_bool);
+			let change = JobChange {
+				retries: whole(args, "retries")?,
+				lost_after_s: whole(args, "lost_after_s")?,
+				parallel: whole(args, "parallel")?,
+				timeout_s: whole(args, "timeout_s")?,
+				tell,
+				session: if tell == Some(true) {
+					my_session(paths, &mut c).await
+				} else {
+					None
+				},
+			};
+			let job = resolve_job(&mut c, &s(args, "job").unwrap_or_default()).await?;
+			ApiRequest::JobSet { job, change }
+		}
 		"send_message" => send_request(paths, &fence, &mut c, args).await?,
 		"read_inbox" => {
 			let wait = args
@@ -515,21 +631,25 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			req.group = known_group(&mut c, args).await?;
 			elsewhere(paths, &mut c, &mut req, false).await?;
 			if flag(args, "detach", false) {
-				let n = |k: &str| args.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX.into()) as u32;
+				let mut after = Vec::new();
+				for j in strs(args, "after") {
+					after.push(resolve_job(&mut c, &j).await?);
+				}
 				req.detach = Some(Detach {
-					retries: n("retries"),
+					retries: whole(args, "retries")?.unwrap_or(0),
 					items: strs(args, "items"),
-					parallel: n("parallel"),
+					parallel: whole(args, "parallel")?.unwrap_or(0),
 					tell: my_session(paths, &mut c).await,
-					..Default::default()
+					lost_after_s: whole(args, "lost_after_s")?,
+					after,
 				});
 				return jobs::detach(&mut c, req).await;
 			}
-			if ["retries", "items", "parallel"]
+			if ["retries", "items", "parallel", "lost_after_s", "after"]
 				.iter()
 				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
 			{
-				bail!("retries, items and parallel go with detach: true");
+				bail!("retries, items, parallel, lost_after_s and after go with detach: true");
 			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;
@@ -930,6 +1050,79 @@ mod tests {
 		};
 		let text = answer(ApiResponse::Placement { candidates: vec![c] }).unwrap();
 		assert!(text.contains("\"score\": 3.6,"), "{text}");
+	}
+
+	/// Every key outside the tool's sections, a folder list, and what decides who is trusted is refused, and nothing is
+	/// written.
+	#[test]
+	fn settings_changes_no_key_outside_its_sections() {
+		let d = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(d.path());
+		sc_config::init(&paths, Some("alpha")).unwrap();
+		let file = || std::fs::read_to_string(paths.config_file()).unwrap();
+		let before = file();
+		let (list, _) = settings(&paths, &json!({})).unwrap();
+		let mut refused = 0;
+		for k in settable::KEYS {
+			let section = k.name.split('.').next().unwrap();
+			let open = ["jobs", "handoff", "files", "stash", "notes", "workspace"].contains(&section)
+				&& k.name != "workspace.folders";
+			assert_eq!(
+				list.lines().any(|l| l.starts_with(&format!("{} = ", k.name))),
+				open,
+				"{}",
+				k.name
+			);
+			if open {
+				continue;
+			}
+			refused += 1;
+			let other = k.other(settable::current(&Config::load(&paths).unwrap(), k.name).as_ref());
+			for args in [
+				json!({"key": k.name, "value": other}),
+				json!({"key": k.name, "reset": true}),
+				json!({"key": k.name}),
+			] {
+				assert!(settings(&paths, &args).is_err(), "{args}");
+			}
+		}
+		assert!(refused > 10, "{refused}");
+		for k in [
+			"peer.allow",
+			"peer",
+			"group.allow",
+			"listen.tcp",
+			"hub.at",
+			"discovery.mdns",
+			"tunnel.allow",
+			"policy.introduced_allow",
+			"jobs.mcp_here",
+			"jobs.sandbox",
+			"jobs.workdir",
+			"stash.dir",
+			"wake.keys",
+			"notify.command",
+			"capability.id",
+			"name",
+		] {
+			assert!(settings(&paths, &json!({"key": k, "value": "x"})).is_err(), "{k}");
+		}
+		assert!(settings(&paths, &json!({"value": 1})).is_err());
+		assert!(settings(&paths, &json!({"key": "jobs.lost_after_s", "value": -1})).is_err());
+		assert_eq!(file(), before);
+
+		let (text, changed) = settings(&paths, &json!({"key": "jobs.lost_after_s", "value": 60})).unwrap();
+		assert!(
+			changed && text.starts_with("jobs.lost_after_s = 60 (default 300; 0 to 604800"),
+			"{text}"
+		);
+		assert_eq!(Config::load(&paths).unwrap().jobs.lost_after_s, 60);
+		assert!(
+			settings(&paths, &json!({"key": "jobs.lost_after_s", "reset": true}))
+				.unwrap()
+				.1
+		);
+		assert_eq!(Config::load(&paths).unwrap().jobs.lost_after_s, 300);
 	}
 
 	#[test]

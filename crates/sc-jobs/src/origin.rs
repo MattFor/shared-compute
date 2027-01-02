@@ -1634,9 +1634,12 @@ impl Shared {
 						started |= !matches!(m, JobMsg::Output { .. });
 						match &m {
 							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
-							JobMsg::Exited { code, .. } => {
-								let code = *code;
+							JobMsg::Exited {
+								code, cpu_ms, peak_mb, ..
+							} => {
+								let (code, cpu_ms, peak_mb) = (*code, *cpu_ms, *peak_mb);
 								self.update(ctx.job, |e| {
+									(e.summary.cpu_ms, e.summary.peak_mb) = (cpu_ms, peak_mb);
 									e.summary.code = code;
 									e.summary.state = "exited".into();
 								});

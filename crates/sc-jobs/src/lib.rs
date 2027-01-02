@@ -19,6 +19,12 @@ mod gpu;
 mod hostile;
 mod live;
 pub mod manifest;
+#[cfg(target_os = "linux")]
+#[path = "meter_linux.rs"]
+mod meter;
+#[cfg(not(target_os = "linux"))]
+#[path = "meter_none.rs"]
+mod meter;
 mod origin;
 mod place;
 mod resume;
@@ -34,6 +40,15 @@ pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 pub use sandbox::{cleanup_leftover_containers, node_tag};
+
+/// What a job's command and the processes it started used, as far as it is known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+	/// CPU time.
+	pub cpu_ms: Option<u64>,
+	/// Most memory at once.
+	pub peak_mb: Option<u64>,
+}
 
 /// Why a job that needs root is refused.
 pub(crate) const NO_ROOT: &str = "a sandboxed job or one of a group's node gets no root";

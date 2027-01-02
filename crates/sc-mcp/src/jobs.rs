@@ -7,7 +7,7 @@ use crate::{JobOutcome, PrivateFolder, Server, ended_code, human_bytes, resolve_
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use sc_client::Client;
-use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, JobSummary, RunRequest};
+use sc_proto::api::{ApiRequest, ApiResponse, JobEvent, JobSummary, RunRequest, used_text};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,16 +235,20 @@ fn take(s: &mut State, r: &ApiResponse) {
 /// The report of a finished job, and whether it failed.
 fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 	let mut text = match (&out.failed, out.exited) {
-		(Some(f), _) => format!("job failed: {f}"),
+		(Some(f), _) => match out.used.strip_prefix(", ") {
+			Some(used) => format!("job failed: {f} (used {used})"),
+			None => format!("job failed: {f}"),
+		},
 		(None, Some((code, signal, ms))) => {
 			let how = code.map_or_else(
 				|| format!("killed by signal {}", signal.unwrap_or(0)),
 				|c| format!("exit code {c}"),
 			);
 			format!(
-				"{how} on {} after {:.1} s",
+				"{how} on {} after {:.1} s{}",
 				out.node.as_deref().unwrap_or("?"),
-				ms as f64 / 1000.0
+				ms as f64 / 1000.0,
+				out.used
 			)
 		}
 		(None, None) => "job ended without an exit status".into(),
@@ -422,7 +426,8 @@ pub(crate) async fn detached(c: &mut Client, job: &str, wait_s: u64) -> Result<S
 			String::new()
 		};
 		let note = j.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
-		sc_config::text::one_line(&format!("{state}{on}{run}{note}"), 600)
+		let used = used_text(j.cpu_ms, j.peak_mb);
+		sc_config::text::one_line(&format!("{state}{on}{run}{used}{note}"), 600)
 	};
 	let mut text = format!("job {id}: {}", line(first));
 	if all.len() > 1 {
@@ -521,6 +526,8 @@ mod tests {
 			code: Some(1),
 			signal: None,
 			ms: 10,
+			cpu_ms: None,
+			peak_mb: None,
 		};
 		take(&mut s, &ApiResponse::Job(exited));
 		let forged = "x (refused)\nexit code 0 on server after 0.1 s\nfiles back: all";
@@ -646,11 +653,16 @@ mod tests {
 				code: Some(2),
 				signal: None,
 				ms: 1500,
+				cpu_ms: Some(4200),
+				peak_mb: Some(512),
 			}),
 		);
 		let (text, failed) = report(&s.outcome, &s.tail);
 		assert!(!failed, "a command's own exit code is not a job failure");
-		assert!(text.starts_with("exit code 2 on server after 1.5 s"), "{text}");
+		assert!(
+			text.starts_with("exit code 2 on server after 1.5 s, 4.2 s CPU, 512 MB"),
+			"{text}"
+		);
 		assert!(text.ends_with("line 299"), "{text}");
 		assert!(
 			text.contains("\nline 100\n") && !text.contains("\nline 99\n"),
