@@ -134,6 +134,39 @@ fn outlives(meanwhile: Meanwhile, both: bool) {
 	until("b to clear up", || spools(&b).is_empty() && seen(&b, true).is_empty());
 }
 
+/// The executor's daemon dies while it sends the results: the next one sends them whole.
+#[test]
+fn results_on_their_way_arrive_after_a_kill() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |_| ());
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	let (ws, ran) = (a.path("ws"), root.path().join("ran"));
+	std::fs::create_dir(&ws).unwrap();
+	let script = format!(
+		"echo x >> '{}'; head -c 80000000 /dev/urandom > big; cksum < big; echo small > small",
+		ran.display()
+	);
+	let args = ["--on", "b", "--out", "big", "--out", "small", "--", "sh", "-c", &script];
+	let id = detach(&a, &ws, &args);
+	until("b to send results", || {
+		let jobs = b.json(&["jobs"]);
+		jobs.as_array().unwrap().iter().any(|j| j["state"] == "returning")
+	});
+	crash(&b);
+	b.start();
+	let o = wait(&a, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	let sum = Command::new("cksum")
+		.stdin(std::fs::File::open(ws.join("big")).unwrap())
+		.output()
+		.unwrap();
+	assert_eq!(lossy(sum.stdout), a.ok(&["jobs", "log", &id]).stdout);
+	assert_eq!(std::fs::read_to_string(ws.join("small")).unwrap(), "small\n");
+	assert_eq!(lines(&ran).len(), 1, "it ran once");
+}
+
 /// The folders of jobs in the spool of `n`.
 fn spools(n: &Node) -> Vec<PathBuf> {
 	std::fs::read_dir(n.path("state/spool"))

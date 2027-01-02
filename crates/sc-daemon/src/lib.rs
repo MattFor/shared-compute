@@ -67,8 +67,17 @@ const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 4
 const SOCKET_PROBE_WAIT: Duration = sc_client::PROBE_WAIT;
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
-/// output to the log and return at once in the parent.
+/// output to the log and return at once in the parent. Detached jobs end with it: see [`run_with_keepers`].
 pub async fn run(paths: Paths, detach: bool) -> Result<()> {
+	run_as(paths, detach, false).await
+}
+
+/// [`run`] for a program that runs `sc_jobs::keep` as `PROGRAM keep DIR`: detached jobs outlive the daemon.
+pub async fn run_with_keepers(paths: Paths, detach: bool) -> Result<()> {
+	run_as(paths, detach, true).await
+}
+
+async fn run_as(paths: Paths, detach: bool, keepers: bool) -> Result<()> {
 	let cfg = load_config(&paths)?;
 	paths.ensure()?;
 	if detach {
@@ -131,7 +140,7 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 		}
 	};
 	info!(name = %cfg.name, "daemon started");
-	let r = serve(paths.clone(), cfg, identity, api, links, tcp).await;
+	let r = serve(paths.clone(), cfg, identity, api, links, tcp, keepers).await;
 	for s in [paths.socket(), paths.link_socket()] {
 		let _ = std::fs::remove_file(s);
 	}
@@ -286,6 +295,7 @@ async fn serve(
 	api: local::Listener,
 	links: local::Listener,
 	tcp: Vec<(String, tokio::net::TcpListener)>,
+	keepers: bool,
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
 	let gate = team::Gate::new(&cfg);
@@ -340,9 +350,11 @@ async fn serve(
 		info!("cgroup v2 kills in use for jobs");
 	}
 	executor.set_cgroup_kill(cgroup_kill.clone());
-	match sc_config::os::this_program() {
-		Ok(exe) => executor.set_keeper(exe),
-		Err(e) => warn!("detached jobs end with this daemon: {e}"),
+	if keepers {
+		match sc_config::os::this_program() {
+			Ok(exe) => executor.set_keeper(exe),
+			Err(e) => warn!("detached jobs end with this daemon: {e}"),
+		}
 	}
 	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
 	executor.take_over();

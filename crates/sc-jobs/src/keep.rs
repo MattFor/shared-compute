@@ -149,7 +149,7 @@ struct End {
 /// The output of a job on disk as its keeper writes it: the bytes in `out`, and for each piece its stream and length in
 /// the index, between them the messages about the command.
 pub(crate) struct Tape {
-	job: JobId,
+	mark: String,
 	out: File,
 	index: File,
 	/// The lengths of both.
@@ -161,7 +161,7 @@ pub(crate) struct Tape {
 
 impl Tape {
 	/// Creating the index says that the keeper runs: there is never a second one for a folder.
-	fn create(dir: &Path, job: JobId, max_mb: Arc<AtomicU64>) -> Result<Self> {
+	fn create(dir: &Path, max_mb: Arc<AtomicU64>) -> Result<Self> {
 		let mut o = OpenOptions::new();
 		let out = os::private_file(o.create(true).append(true)).open(dir.join(OUT))?;
 		let from = out.metadata()?.len();
@@ -169,7 +169,7 @@ impl Tape {
 		let mut index = os::private_file(o.create_new(true).append(true)).open(dir.join(INDEX))?;
 		index.write_all(&from.to_le_bytes())?;
 		Ok(Self {
-			job,
+			mark: mark_of(dir),
 			out,
 			index,
 			at: (from, HEAD),
@@ -179,7 +179,7 @@ impl Tape {
 	}
 
 	pub(crate) fn mark(&self) -> String {
-		format!("{}-", self.job)
+		self.mark.clone()
 	}
 
 	/// Write `b` whole at the end of `f`, which is `len` long, or nothing.
@@ -247,7 +247,7 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
 	let orders: Orders = from_cbor(&fs::read(dir.join(ORDERS))?)?;
 	let control = read_control(dir).context("no control file")?;
 	let mb = Arc::new(AtomicU64::new(control.log_mb));
-	let tape = Tape::create(dir, orders.job, mb.clone())?;
+	let tape = Tape::create(dir, mb.clone())?;
 	let _ = fs::remove_file(dir.join(ORDERS));
 	let kill: KillTx = Arc::new(watch::channel(None).0);
 	let limit = run::limit_after(control.secs, orders.spent);
@@ -351,7 +351,7 @@ pub(crate) struct Keepers {
 }
 
 impl Keepers {
-	/// With `exe`, this program, which runs [`keep`] as `exe keep DIR`. Waits for a keeper that looks for a daemon.
+	/// With `exe`, this program, which runs [`keep`] as `exe keep DIR`.
 	pub(crate) fn new(exe: PathBuf, paths: &Paths) -> Result<Self> {
 		if !os::KEEPERS {
 			bail!("this system has none")
@@ -360,7 +360,14 @@ impl Keepers {
 		fsx::private_dir(&dir)?;
 		let mut o = OpenOptions::new();
 		let daemon = os::private_file(o.create(true).truncate(false).read(true).write(true)).open(dir.join(DAEMON))?;
-		daemon.lock()?;
+		// A keeper that looks for a daemon holds it for a moment.
+		let since = Instant::now();
+		while let Err(e) = daemon.try_lock() {
+			if since.elapsed() > LOOK * 10 {
+				bail!("{}: {e}", dir.join(DAEMON).display())
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
 		Ok(Self { exe, _daemon: daemon })
 	}
 }
@@ -434,7 +441,7 @@ impl View {
 					let _ = child.wait().await;
 					ended.send_replace(true);
 				});
-				return Self::of(dir, orders.job, orders.cgroup.clone(), control, limit, gone);
+				return Self::of(dir, orders.cgroup.clone(), control, limit, gone);
 			}
 		}
 		let _ = fs::remove_file(dir.join(ORDERS));
@@ -443,7 +450,6 @@ impl View {
 
 	fn of(
 		dir: &Path,
-		job: JobId,
 		cg: Option<os::CgroupKill>,
 		control: Control,
 		limit: &LimitTx,
@@ -463,7 +469,7 @@ impl View {
 			control: Arc::new(Mutex::new(control)),
 			limit,
 			cg,
-			mark: format!("{job}-"),
+			mark: mark_of(dir),
 			gone,
 			killed: None,
 		})
@@ -475,7 +481,7 @@ impl View {
 		limit.send_modify(|l| l.secs = control.secs);
 		let cg = cg.map(|c| c.of_job(&job.to_string()));
 		// No child of this daemon: its lock says when it ended.
-		Self::of(dir, job, cg, control, limit, watch::channel(false).1)
+		Self::of(dir, cg, control, limit, watch::channel(false).1)
 	}
 
 	/// Go on behind what a daemon before this one took of the index.
@@ -670,6 +676,12 @@ pub(crate) fn left<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
 	from_cbor(&fs::read(dir.join(JOB)).ok()?).ok()
 }
 
+/// What the mark of each command of the job in `dir` begins with. Not its id: another node on this machine may run the
+/// job again.
+pub(crate) fn mark_of(dir: &Path) -> String {
+	format!("{}-", crate::node_tag(dir))
+}
+
 /// End what the job in `dir` still runs, and remove the folder.
 pub(crate) fn end(dir: &Path, job: JobId, cg: Option<&os::CgroupKill>) {
 	// Its keeper ends the job when its folder is gone; where it is gone itself, this does.
@@ -677,7 +689,7 @@ pub(crate) fn end(dir: &Path, job: JobId, cg: Option<&os::CgroupKill>) {
 	if let Some(c) = cg {
 		c.of_job(&job.to_string()).kill_leftovers(&[]);
 	}
-	os::kill_marked_as(&format!("{job}-"));
+	os::kill_marked_as(&mark_of(dir));
 }
 
 /// The jobs in this node's keeper folders, whether their keeper still runs or not.

@@ -845,8 +845,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     **Ends**: a cancel and the time limit, which the keeper counts itself, reach the command with or without a daemon
     (the cancel once there is one). While no daemon holds `<state>/spool/daemon` for `jobs.detach_grace_s`, the keeper
     ends the command and the job is lost. A keeper whose folder is gone cancels its job. A keeper that dies itself leaves
-    its lock free and no `end`: the daemon ends what its job left running (by the job's scopes and its mark, which begin
-    with the job id) and the job is lost. A machine that goes down is the same.
+    its lock free and no `end`: the daemon ends what its job left running (by the job's scopes and its mark, which begins
+    with a hash of DIR: another node on the same machine may run the job again) and the job is lost. A machine that goes down is the same.
     `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
     this machine free. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
     service manager) and a crash leave all of them to the next daemon.

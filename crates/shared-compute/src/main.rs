@@ -1030,11 +1030,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Daemon { restart: true, .. } => {
 			// A client may have started the new daemon already: then a second would only rotate its log and exit.
 			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {
-				sc_daemon::run(paths, true).await?
+				sc_daemon::run_with_keepers(paths, true).await?
 			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
-		Cmd::Daemon { detach, .. } => sc_daemon::run(paths, detach).await?,
+		Cmd::Daemon { detach, .. } => sc_daemon::run_with_keepers(paths, detach).await?,
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
 		Cmd::Hook { .. } => {} // handled before parsing

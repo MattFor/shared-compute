@@ -204,7 +204,7 @@ async fn a_keeper_that_dies_loses_its_job_and_one_without_orders_never_starts() 
 		}
 	};
 	assert!(matches!(how, Err(Stop::Lost(_))), "{how:?}");
-	let mark = format!("{}={job}-", os::RUN_MARK);
+	let mark = format!("{}={}", os::RUN_MARK, crate::keep::mark_of(&dir));
 	let left = fs::read_dir("/proc").into_iter().flatten().flatten().any(|p| {
 		let env = fs::read(p.path().join("environ")).unwrap_or_default();
 		env.split(|b| *b == 0).any(|v| v.starts_with(mark.as_bytes()))
