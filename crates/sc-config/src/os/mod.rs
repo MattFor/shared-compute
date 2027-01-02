@@ -42,6 +42,20 @@ pub struct DiskSpace {
 	pub inodes_free: u64,
 }
 
+/// The CPUs that this process may run on (`Cpus_allowed_list` of Linux); empty: not known, so any.
+pub fn allowed_cpus() -> Vec<u32> {
+	let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+	let line = text.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"));
+	let mut all = Vec::new();
+	for part in line.unwrap_or_default().trim().split(',') {
+		let (a, b) = part.split_once('-').unwrap_or((part, part));
+		if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+			all.extend(a..=b);
+		}
+	}
+	all
+}
+
 /// Available memory in MB: `/proc/meminfo` on Linux and Android, the OS's counters on macOS and Windows.
 pub fn mem_avail_mb() -> Option<u64> {
 	#[cfg(any(target_os = "macos", windows))]
