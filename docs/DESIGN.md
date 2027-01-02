@@ -62,7 +62,7 @@ All crates live in `crates/`, are `publish = false`, and depend only on crates a
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
-| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, RustCrypto (Encryption)    |
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                   | serde, ciborium, RustCrypto (Encryption)    |
 | `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
 | `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
@@ -223,7 +223,15 @@ the clock was set is not rejected forever.
   from the name while it has both releases the record: a new key cannot acknowledge away what was meant for the old.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
-  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
+  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames. Unicasts of other
+  nodes that are passed on have a room of their own beside it, 32 MiB a link: about what one job has under way
+  (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
+  on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
+  of an older node) fills it.
+- Up to 8 frames to one node (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
+  as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
+  (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
+  threads, on at most half the CPUs for all links together.
 - Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
   changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
   has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
