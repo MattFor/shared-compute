@@ -6,7 +6,7 @@ use sc_proto::api::{
 	ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, JobSummary, RunRequest, StashEvent, TrafficEvent,
 };
 use sc_proto::codec::to_cbor;
-use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, kind, now_ms};
+use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, StashEntry, kind, now_ms};
 use sc_store::JobRecord;
 use sc_transport::local::{self, ServerRead, ServerStream, ServerWrite as OwnedWriteHalf};
 use std::collections::HashSet;
@@ -16,16 +16,18 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-/// Longest request line.
-const MAX_LINE: usize = 1 << 20;
+/// Longest request line: an array's items come in one.
+const MAX_LINE: usize = 8 << 20;
 /// Longest `Inbox { wait_s }`.
-const MAX_WAIT_S: u64 = 3600;
+pub(crate) const MAX_WAIT_S: u64 = 3600;
+/// Ended jobs that `Jobs` lists at most.
+const LISTED: usize = 100;
 const WORKSPACE_WAIT: Duration = Duration::from_secs(120);
 const WORKSPACE_POLL: Duration = Duration::from_millis(200);
 
-type Reader = BufReader<ServerRead>;
+pub(crate) type Reader = BufReader<ServerRead>;
 
-async fn send(w: &mut OwnedWriteHalf, r: &ApiResponse) -> std::io::Result<()> {
+pub(crate) async fn send(w: &mut OwnedWriteHalf, r: &ApiResponse) -> std::io::Result<()> {
 	let mut b = serde_json::to_vec(r)?;
 	b.push(b'\n');
 	w.write_all(&b).await
@@ -104,11 +106,18 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			Err(e) => error(format!("{e:#}")),
 		},
-		ApiRequest::Caps { needs, group } => match node.check_group_filter(group.as_deref(), None) {
+		ApiRequest::Caps {
+			needs,
+			group,
+			cpus,
+			gpus,
+		} => match node.check_group_filter(group.as_deref(), None) {
 			Ok(()) => {
 				let req = RunRequest {
 					needs,
 					group,
+					cpus,
+					gpus,
 					dry_run: true,
 					..Default::default()
 				};
@@ -181,6 +190,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
 			match node.register(session.clone()) {
 				Ok(()) => {
+					crate::handoff::seen(node, &session, pane.as_ref(), person);
 					crate::wake::report(node, &session, activity, pane, person);
 					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
@@ -227,15 +237,20 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Ok(candidates) => ApiResponse::Placement { candidates },
 				Err(e) => error(format!("{e:#}")),
 			},
+			Ok(()) if req.detach.is_some() => match crate::detached::start(node, req).await {
+				Ok((id, jobs)) => ApiResponse::Detached { id, jobs },
+				Err(e) => error(format!("{e:#}")),
+			},
 			Ok(()) => return run_job(node, req, r, w).await,
 		},
 		ApiRequest::Jobs => {
 			let mut jobs = node.executor.running();
-			jobs.extend(node.origin.running());
+			jobs.extend(node.origin.running().into_iter().filter(|j| !node.detached.has(&j.job)));
+			jobs.extend(node.detached.list(node, LISTED));
 			let live: HashSet<String> = jobs.iter().map(|j| j.job.clone()).collect();
 			jobs.extend(
 				node.store
-					.jobs_recent(100)
+					.jobs_recent(LISTED)
 					.into_iter()
 					.map(|r| r.summary)
 					.filter(|s| !live.contains(&s.job)),
@@ -243,7 +258,13 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			ApiResponse::JobList { jobs }
 		}
 		ApiRequest::Cancel { job } => {
-			if node.executor.cancel(job) | node.origin.cancel(job) {
+			if let Some(r) = node.detached.cancel(node, job).await {
+				match r {
+					Ok(true) => ApiResponse::Ok,
+					Ok(false) => error(format!("job {job} ended already")),
+					Err(e) => error(format!("{e:#}")),
+				}
+			} else if node.executor.cancel(job) | node.origin.cancel(job) {
 				ApiResponse::Ok
 			} else {
 				error(format!("no running job {job}"))
@@ -360,14 +381,66 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::Traffic { events }
 		}
-		ApiRequest::HandoffTo { .. }
-		| ApiRequest::Drain { .. }
-		| ApiRequest::JobLog { .. }
-		| ApiRequest::JobWait { .. } => ApiResponse::Error {
-			message: "not built yet".into(),
+		ApiRequest::Drain { on } => {
+			node.executor.drain(on);
+			tracing::info!(
+				"{}",
+				if on {
+					"draining: no new jobs"
+				} else {
+					"takes jobs again"
+				}
+			);
+			node.beat().await;
+			node.republish.notify_one();
+			ApiResponse::Ok
+		}
+		ApiRequest::JobLog { job, from, follow } => {
+			return crate::detached::log(node, job, from, follow, r, w).await;
+		}
+		ApiRequest::JobWait { jobs, wait_s } => match crate::detached::wait(node, &jobs, wait_s, r).await {
+			Some(a) => a,
+			None => return Ok(()),
 		},
+		ApiRequest::HandoffTo {
+			node: to,
+			session,
+			agent,
+			fresh,
+			brief,
+			sync,
+		} => {
+			let session = match crate::handoff::session_here(node, &session) {
+				Ok(s) => s,
+				Err(e) => return send(w, &error(e)).await,
+			};
+			let ask = crate::handoff::Ask {
+				to,
+				session,
+				agent,
+				fresh,
+				brief,
+				sync,
+			};
+			let (tx, mut rx) = mpsc::channel(16);
+			// A task of its own: a client that goes away does not stop a handover half way.
+			let n = node.clone();
+			let task = tokio::spawn(async move { crate::handoff::hand_over(&n, &ask, tx).await });
+			while let Some(message) = rx.recv().await {
+				send(w, &ApiResponse::Note { message }).await?;
+			}
+			match task.await {
+				Ok(Ok(o)) => ApiResponse::Handoff {
+					target: o.node.clone(),
+					opened: vec![o],
+					note: String::new(),
+				},
+				Ok(Err(e)) => error(e.why),
+				Err(e) => error(format!("the handover stopped: {e}")),
+			}
+		}
 		ApiRequest::Handoff => {
-			let m = crate::handoff::move_all(node, "asked").await;
+			let m = crate::handoff::move_now(node).await;
 			ApiResponse::Handoff {
 				target: m.target,
 				opened: m.opened,
@@ -633,6 +706,20 @@ fn local_attachment(p: &str) -> Attachment {
 		size: meta.as_ref().map_or(0, |m| m.len()),
 		error: meta.err().map(|e| e.to_string()),
 	}
+}
+
+/// A message from this node itself to a session here. An id seen before is not delivered twice.
+pub(crate) fn tell_here(node: &Node, id: MsgId, target: ChatTarget, text: String) {
+	let chat = Chat {
+		target,
+		from_session: None,
+		text,
+		reply_to: None,
+		ts_ms: now_ms(),
+		attachments: vec![],
+	};
+	out_event(node, id, &chat);
+	node.deliver_chat(&node.me, id, chat, None);
 }
 
 fn out_event(node: &Node, id: MsgId, chat: &Chat) {
@@ -951,9 +1038,9 @@ async fn follow(
 	};
 	let mut unrecorded = false;
 	let mut sent = Ok(());
-	if let Some((entry, rules)) = node.origin.take_kept(job) {
-		let ev = match node.stash.record(entry.clone(), rules) {
-			Ok(()) => JobEvent::Kept { entry },
+	if let Some(kept) = record_kept(node, job) {
+		let ev = match kept {
+			Ok(entry) => JobEvent::Kept { entry },
 			Err(e) => {
 				unrecorded = true;
 				JobEvent::Failed {
@@ -991,7 +1078,14 @@ async fn follow(
 	sent
 }
 
-fn begin_job(node: &Node, job: JobId, req: &RunRequest) -> bool {
+/// Put what the executor of `job` kept for it into this node's stash records.
+pub(crate) fn record_kept(node: &Node, job: JobId) -> Option<anyhow::Result<StashEntry>> {
+	let (entry, rules) = node.origin.take_kept(job)?;
+	Some(node.stash.record(entry.clone(), rules).map(|()| entry))
+}
+
+/// Register `job` unless a workspace pass holds its folder.
+pub(crate) fn begin_job(node: &Node, job: JobId, req: &RunRequest) -> bool {
 	node.workspaces
 		.start_job(Path::new(&req.root), || node.origin.begin(job, req))
 }

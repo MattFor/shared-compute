@@ -105,6 +105,9 @@ pub enum JobMsg {
 		/// an older node.
 		#[serde(default)]
 		lost: bool,
+		/// The executor knows that the job's command never began. Unset from an older node.
+		#[serde(default)]
+		unstarted: bool,
 	},
 	/// origin -> executor: every frame up to `seq` reached the job's reader, so the executor may forget them. Sent
 	/// only to an executor whose `NodeInfo.job_resume` is set, for a job with `JobSpec.resume`.

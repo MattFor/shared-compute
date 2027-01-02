@@ -12,7 +12,7 @@ use crate::jobs::{self, Progress, TAIL_LINES};
 use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
 use anyhow::{Result, anyhow, bail};
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,7 @@ pub(crate) fn list() -> Value {
 	let strings = |d: &str| json!({"type": "array", "items": {"type": "string"}, "description": d});
 	let string = |d: &str| json!({"type": "string", "description": d});
 	let boolean = |d: &str| json!({"type": "boolean", "description": d});
+	let count = |d: &str| json!({"type": "integer", "minimum": 1, "description": d});
 	let background = || {
 		boolean(
 			"Return as soon as the job is placed, with its id; collect the outcome with job_result. Use it for work \
@@ -125,6 +126,8 @@ pub(crate) fn list() -> Value {
 			machine that lets jobs use root (Windows: administrator): its `run` attribute is what to type before a command.",
 			json!({
 				"needs": strings("Requirements; empty lists every machine that takes jobs."),
+				"cpus": count("CPUs the job would ask for."),
+				"gpus": count("GPUs of one model the job would ask for."),
 				"group": string("Only the machines of this group (see list_groups); the others show as out."),
 			}), &[]),
 		tool("run_job", "Run a job on another machine", change, true,
@@ -138,6 +141,10 @@ pub(crate) fn list() -> Value {
 				"argv": strings("Or the command as words, run directly."),
 				"cwd": string("Absolute working folder; its git top level (else itself) is synced."),
 				"needs": strings("Requirements (see find_environment)."),
+				"cpus": count("CPUs the job needs, when not the machine's usual share."),
+				"gpus": count("GPUs of one model the job needs for itself alone; it sees no other."),
+				"shared": boolean("Run next to other shared jobs of the same files, in one copy of them; only `outputs` \
+					come back then."),
 				"on": string("Run on this node only (never this machine)."),
 				"group": string("Run only on a machine of this group (see list_groups)."),
 				"outputs": strings("Globs of files to bring back besides changed ones: new, hidden or ignored files."),
@@ -145,6 +152,14 @@ pub(crate) fn list() -> Value {
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
 				"keep_remote": boolean("Leave the results on that machine as a stashed item."),
 				"background": background(),
+				"detach": boolean("Hand the job to the daemon: it outlives this session and restarts, and this session \
+					gets one message at its end. Returns its id at once, for job_result from any session."),
+				"retries": {"type": "integer", "minimum": 0, "description": "With detach: runs after the first when \
+					its machine was lost. The command must bear running twice."},
+				"items": strings("With detach: an array, one job for each item, up to 10,000. Each has the item in \
+					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
+					`outputs`."),
+				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
 			}), &["cwd"]),
 		tool("run_agent", "Run an agent on another machine", change, true,
 			"Start a coding agent headless on another machine (never this one), in its home folder there with nothing \
@@ -162,8 +177,9 @@ pub(crate) fn list() -> Value {
 			}), &["prompt"]),
 		tool("job_result", "Job result", read, false,
 			format!("The outcome of a job run_job, run_agent, fetch_url or pull_path started (exit code, files back, \
-			the last {TAIL_LINES} lines of output), or while it runs, its state and output so far. Without `job`, the \
-			jobs this server started.").as_str(),
+			the last {TAIL_LINES} lines of output), or while it runs, its state and output so far. Also of a detached \
+			job any session started; of an array, its counts and the jobs that failed. Without `job`, the jobs this \
+			server started.").as_str(),
 			json!({
 				"job": string("Job id or a unique prefix."),
 				"wait_s": {"type": "integer", "minimum": 0, "maximum": jobs::MAX_WAIT_S,
@@ -171,8 +187,9 @@ pub(crate) fn list() -> Value {
 						client's tool timeout."},
 			}), &[]),
 		tool("list_jobs", "List jobs", read, false, "Recent and running jobs this node asked for or runs.", json!({}), &[]),
-		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true, "Stop a running job.",
-			json!({"job": string("Job id or a unique prefix.")}), &["job"]),
+		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true,
+			"Stop a running or waiting job; with the id of an array, all of its jobs.",
+			json!({"job": string("Job or array id, or a unique prefix.")}), &["job"]),
 		tool("fetch_url", "Download on another machine", change, true,
 			"Download a URL on another machine (one with curl, or `on`) and bring the file back into `to`, writing over \
 			a file of the same name there. Use it for big downloads when this machine is short of disk or bandwidth.",
@@ -274,6 +291,15 @@ fn strs(args: &Value, k: &str) -> Vec<String> {
 
 fn flag(args: &Value, k: &str, default: bool) -> bool {
 	args.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// A count from 1, when given.
+fn num(args: &Value, k: &str) -> Result<Option<u32>> {
+	let n = args.get(k).filter(|v| !v.is_null()).map(|v| {
+		let n = v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+		n.ok_or_else(|| anyhow!("{k} must be a whole number from 1"))
+	});
+	n.transpose()
 }
 
 /// Local paths a tool reads: absolute, and outside the fence. `cli` is the command that does it from a shell.
@@ -405,7 +431,12 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		}
 		"job_result" => {
 			let wait = args.get("wait_s").and_then(Value::as_u64).unwrap_or(0);
-			return jobs::result(&server.jobs, s(args, "job"), wait).await;
+			return match s(args, "job") {
+				Some(job) if !server.jobs.knows(&job) => {
+					jobs::detached(&mut connect(paths, true).await?, &job, wait).await
+				}
+				job => jobs::result(&server.jobs, job, wait).await,
+			};
 		}
 		_ => {}
 	}
@@ -423,6 +454,8 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		"find_environment" => ApiRequest::Caps {
 			needs: strs(args, "needs"),
 			group: known_group(&mut c, args).await?,
+			cpus: num(args, "cpus")?,
+			gpus: num(args, "gpus")?,
 		},
 		"list_jobs" => ApiRequest::Jobs,
 		"stash_list" => ApiRequest::StashList,
@@ -481,6 +514,22 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let mut req = run_request(&fence, args)?;
 			req.group = known_group(&mut c, args).await?;
 			elsewhere(paths, &mut c, &mut req, false).await?;
+			if flag(args, "detach", false) {
+				let n = |k: &str| args.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX.into()) as u32;
+				req.detach = Some(Detach {
+					retries: n("retries"),
+					items: strs(args, "items"),
+					parallel: n("parallel"),
+					tell: my_session(paths, &mut c).await,
+				});
+				return jobs::detach(&mut c, req).await;
+			}
+			if ["retries", "items", "parallel"]
+				.iter()
+				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+			{
+				bail!("retries, items and parallel go with detach: true");
+			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;
 		}
@@ -605,7 +654,8 @@ fn answer(r: ApiResponse) -> Result<String> {
 				.collect::<Vec<_>>(),
 		),
 		ApiResponse::Placement { candidates } => pretty(&rounded(candidates)),
-		ApiResponse::JobList { jobs } => from_others(&jobs),
+		// An array is one line.
+		ApiResponse::JobList { jobs } => from_others(&jobs.iter().filter(|j| j.batch.is_none()).collect::<Vec<_>>()),
 		ApiResponse::Stash { entries } => pretty(&entries),
 		ApiResponse::Sent { id } => Ok(format!("sent, message id {id}")),
 		ApiResponse::Messages { messages } if messages.is_empty() => Ok("No messages.".into()),
@@ -735,6 +785,7 @@ fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
 	let cwd = sc_config::os::canonical(&cwd).map_err(|e| anyhow!("cwd {cwd}: {e}"))?;
 	fence.check(&cwd, CLI)?;
 	fence.check(&root, CLI)?;
+	let shared = flag(args, "shared", false);
 	Ok(RunRequest {
 		root: root.to_string_lossy().into_owned(),
 		cwd: cwd.to_string_lossy().into_owned(),
@@ -742,7 +793,10 @@ fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
 		shell,
 		needs: strs(args, "needs"),
 		outputs: strs(args, "outputs"),
-		return_changed: true,
+		return_changed: !shared,
+		cpus: num(args, "cpus")?,
+		gpus: num(args, "gpus")?,
+		shared,
 		on: s(args, "on"),
 		timeout_s: args.get("timeout_s").and_then(Value::as_u64),
 		no_inputs: flag(args, "no_inputs", false),
@@ -757,7 +811,7 @@ fn node_summary(n: &sc_proto::api::NodeStatus) -> Value {
 		"name": i.name, "online": n.online, "hops": n.hops, "os": i.os, "arch": i.arch,
 		"cpus": i.load.cpus, "load1": i.load.load1, "mem_avail_mb": i.load.mem_avail_mb,
 		"mem_total_mb": i.load.mem_total_mb, "disk_free_mb": i.load.disk_free_mb,
-		"jobs": format!("{}/{}", i.slots.busy, i.slots.max), "sessions": i.sessions.len(),
+		"jobs": format!("{}/{}", i.slots.busy, i.slots.max), "draining": i.slots.draining, "sessions": i.sessions.len(),
 		"caps": i.caps.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
 		"group": n.group, "introduced_by": n.introduced_by,
 	})
@@ -917,6 +971,30 @@ mod tests {
 			]
 		);
 		assert!(failed.is_none());
+	}
+
+	#[test]
+	fn a_job_asks_for_cpus_gpus_and_a_shared_copy() {
+		let d = tempfile::tempdir().unwrap();
+		let fence = Fence::new(&Paths::from_home(d.path()));
+		let cwd = d.path().join("work");
+		std::fs::create_dir(&cwd).unwrap();
+		let ask = |more: Value| {
+			let mut args = json!({"command": "make", "cwd": cwd});
+			args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+			run_request(&fence, &args)
+		};
+		let r = ask(json!({"cpus": 64, "gpus": 2, "shared": true})).unwrap();
+		assert_eq!(
+			(r.cpus, r.gpus, r.shared, r.return_changed),
+			(Some(64), Some(2), true, false)
+		);
+		let r = ask(json!({"cpus": null})).unwrap();
+		assert_eq!((r.cpus, r.gpus, r.shared, r.return_changed), (None, None, false, true));
+		for bad in [json!({"cpus": 0}), json!({"gpus": "two"}), json!({"gpus": -1})] {
+			let e = ask(bad).unwrap_err().to_string();
+			assert!(e.contains("whole number from 1"), "{e}");
+		}
 	}
 
 	#[test]

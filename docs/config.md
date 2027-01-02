@@ -207,7 +207,8 @@ start again. No hook and no MCP tool can change this section.
 
 Move the live agent sessions of this node to another own machine when this one shuts down, and tell the person.
 Off by default. [DESIGN.md](DESIGN.md#handoff) has the details: what counts as a shutdown, what is sent beforehand,
-how the target is chosen and what it checks.
+how the target is chosen and what it checks. `shared-compute handoff to NODE` needs it only on `NODE`, and not at all
+for a successor on this node.
 
 | key                      | type            | default      | meaning                                                                                                                                                                                                                                                                                             |
 |--------------------------|-----------------|--------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -224,7 +225,8 @@ What each value of `tell` does, on the node the session moves to:
 - `notice`: a notice by the `active` route of `[notify]`, so it shows where the person is. It names the agent, the
   folder, the source and the tmux window (`SC_ACTION` is `tmux:SESSION:WINDOW`).
 - `tmux`: the session opens as a new window in the tmux session of the same name as on the source, made when
-  missing. Without `tmux` (and for a session that did not run in tmux) it opens in `tmux_session`. The agent always
+  missing. Without `tmux` (and for a session that did not run in tmux) it opens in `tmux_session`. A successor on the
+  same node always opens beside the session it takes over from. The agent always
   runs in tmux: a moved session needs a terminal, and tmux is how the person reaches it.
 - `push`: the same notice by the `fallback` route: this node's `notify.fallback_command`, or the first node that has
   one.
@@ -594,8 +596,8 @@ Keys marked "after a restart" are read when the daemon starts: run `shared-compu
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
-  `notes.jsonl` (notes and removals), `mirrors.json` and `workspace/` (the last common state of each project and
-  peer).
+  `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
+  and `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.
 - Windows has no file modes: the folders take the profile's permissions, which let only this user (and

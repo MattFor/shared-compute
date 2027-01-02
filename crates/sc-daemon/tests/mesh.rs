@@ -2363,6 +2363,8 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 		.ask(ApiRequest::Caps {
 			needs: vec![],
 			group: Some("team".into()),
+			cpus: None,
+			gpus: None,
 		})
 		.await;
 	let ApiResponse::Placement { candidates } = r else {
@@ -2799,4 +2801,96 @@ async fn a_reload_switches_admission_both_ways() {
 	.await;
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
+}
+
+/// A node's GPUs reach its peers' placement, their jobs see only the devices they asked for, and a draining node is
+/// left out at once, by its own asks too, until it ends the drain.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gpus_are_handed_out_and_a_draining_node_is_left_out() {
+	use Permission::{Jobs, Message};
+	use std::os::unix::fs::PermissionsExt;
+	let (a, b) = (Home::new("a"), Home::new("b"));
+	// Three devices of two models, and one that fails, as its exit says too.
+	let bin = a.path("bin");
+	std::fs::create_dir_all(&bin).unwrap();
+	let smi = "#!/bin/sh\ncat <<'EOF'\n\
+		NVIDIA Big 1, 9000, 0, 0, 1.0, GPU-big0\n\
+		NVIDIA Small 2, 4000, 0, 0, 1.0, GPU-small\n\
+		NVIDIA Big 1, 9000, 0, 0, 1.0, GPU-big1\n\
+		NVIDIA Big 1, [Unknown Error], [Unknown Error], [Unknown Error], 1.0, [Unknown Error]\n\
+		EOF\nexit 15\n";
+	std::fs::write(bin.join("nvidia-smi"), smi).unwrap();
+	std::fs::set_permissions(bin.join("nvidia-smi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let mut ca = a.config(vec![b.peer(&[Message, Jobs], false)]);
+	ca.env.path = format!("{}:{}", bin.display(), ca.env.path);
+	ca.save(&a.paths).unwrap();
+	b.config(vec![a.peer(&[Message], true)]).save(&b.paths).unwrap();
+	let (ta, tb) = (a.start().await, b.start().await);
+	sees(&b, "a", |i| {
+		i.accepts_jobs_from.iter().any(|x| x == "b") && i.slots.gpus_free.is_some_and(|n| n >= 3)
+	})
+	.await;
+	let caps = async |h: &Home, gpus| {
+		let r = h
+			.ask(ApiRequest::Caps {
+				needs: vec![],
+				group: None,
+				cpus: None,
+				gpus,
+			})
+			.await;
+		let ApiResponse::Placement { candidates } = r else {
+			panic!("{r:?}")
+		};
+		let c = candidates.into_iter().find(|c| c.node == "a").unwrap();
+		(c.eligible, c.notes.join("; "))
+	};
+	assert!(caps(&b, Some(2)).await.0);
+	let (fits, why) = caps(&b, Some(3)).await;
+	assert!(
+		!fits && why.contains("asks 3 GPUs of one model, there are 2"),
+		"the failed card does not count: {why}"
+	);
+	let job = || {
+		ApiRequest::Run(RunRequest {
+			root: b.path("").display().to_string(),
+			cwd: b.path("").display().to_string(),
+			shell: Some("echo $CUDA_VISIBLE_DEVICES".into()),
+			on: Some("a".into()),
+			gpus: Some(2),
+			no_inputs: true,
+			..Default::default()
+		})
+	};
+	assert_eq!(ran(&b.stream(job()).await), ("GPU-big0,GPU-big1\n".into(), Some(0)));
+
+	assert!(matches!(a.ask(ApiRequest::Drain { on: true }).await, ApiResponse::Ok));
+	sees(&b, "a", |i| i.slots.draining).await;
+	for h in [&a, &b] {
+		let (fits, why) = caps(h, None).await;
+		assert!(
+			!fits && why.contains("takes no new jobs (draining)"),
+			"{}: {why}",
+			h.name
+		);
+	}
+	let ApiResponse::Status(s) = a.ask(ApiRequest::Status).await else {
+		panic!()
+	};
+	assert!(s.draining);
+	let events = b.stream(job()).await;
+	assert!(
+		format!("{events:?}").contains("draining") && ran(&events).1.is_none(),
+		"{events:?}"
+	);
+	assert!(matches!(a.ask(ApiRequest::Drain { on: false }).await, ApiResponse::Ok));
+	sees(&b, "a", |i| !i.slots.draining).await;
+	assert!(caps(&b, None).await.0);
+	for h in [&a, &b] {
+		h.ask(ApiRequest::Shutdown).await;
+	}
+	for t in [ta, tb] {
+		t.await.unwrap().unwrap();
+	}
 }

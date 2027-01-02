@@ -2,7 +2,7 @@
 
 use crate::out::{self, ago, bytes, mb, row};
 use crate::{parse_addr, unexpected};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use sc_client::Client;
 use sc_config::{Config, Paths};
 use sc_mcp::{connect, node_name};
@@ -74,7 +74,18 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		row(["software", &s.software]),
 		row(["links", &list(up)]),
 		row(["down", &list(down)]),
-		row(["jobs", &format!("{} running here", s.running_jobs)]),
+		row([
+			"jobs",
+			&format!(
+				"{} running here{}",
+				s.running_jobs,
+				if s.draining {
+					", no new ones (draining: `shared-compute drain --off` ends it)"
+				} else {
+					""
+				}
+			),
+		]),
 		row(["outbox", &format!("{} waiting", s.outbox)]),
 		row([
 			"listen",
@@ -173,10 +184,43 @@ pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<(
 	Ok(())
 }
 
-/// `busy/max`, and `auto` where the node admits by measured room (`max` is then its ceiling).
+/// `busy/max`, `auto` where the node admits by measured room (`max` is then its ceiling), and `draining`.
 fn jobs_cell(s: &sc_proto::Slots) -> String {
 	let auto = if s.auto { " auto" } else { "" };
-	format!("{}/{}{auto}", s.busy, s.max)
+	let draining = if s.draining { " draining" } else { "" };
+	format!("{}/{}{auto}{draining}", s.busy, s.max)
+}
+
+/// `drain [--off] [--wait SECS]`: exit 1 when jobs are left after `wait` seconds.
+pub async fn drain(paths: &Paths, on: bool, wait: Option<u64>) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	crate::expect_ok(c.request(&ApiRequest::Drain { on }).await?)?;
+	out::note(if on {
+		"this node takes no new jobs, until `shared-compute drain --off` or a restart of the daemon"
+	} else {
+		"this node takes new jobs again"
+	});
+	let Some(secs) = wait else { return Ok(0) };
+	let me = node_name(paths, &mut c).await?;
+	let (start, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(secs));
+	loop {
+		let ApiResponse::JobList { mut jobs } = c.request(&ApiRequest::Jobs).await? else {
+			return Err(anyhow!("unexpected answer to jobs"));
+		};
+		// A `held` job ended: it waits for its origin, which may be away for a day.
+		jobs.retain(|j| j.executor == me && !["exited", "failed", "cancelled", "held"].contains(&j.state.as_str()));
+		if jobs.is_empty() {
+			out::note("no job is left here");
+			return Ok(0);
+		}
+		let left = limit.saturating_sub(start.elapsed());
+		if left.is_zero() {
+			let ids: Vec<String> = jobs.iter().map(|j| j.job.chars().take(8).collect()).collect();
+			eprintln!("still here after {secs} s: {}", ids.join(", "));
+			return Ok(1);
+		}
+		tokio::time::sleep(left.min(std::time::Duration::from_secs(1))).await;
+	}
 }
 
 pub async fn caps(paths: &Paths, needs: &[String], json: bool) -> Result<()> {
@@ -313,17 +357,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 	// Announce it when a daemon is up; whoami itself works without one.
 	if let Ok(mut c) = connect(paths, false).await {
 		me.node = node_name(paths, &mut c).await.unwrap_or_default();
-		let _ = c
-			.request(&ApiRequest::Register {
-				session: me.clone(),
-				activity: None,
-				pane: None,
-				hint: None,
-				person: false,
-				notes: false,
-				reason: None,
-			})
-			.await;
+		announce(&mut c, &me).await;
 	} else {
 		me.node = Config::load(paths).map(|c| c.name).unwrap_or_default();
 	}
@@ -333,6 +367,21 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 		println!("{}:{}@{}", me.agent, me.id, me.node);
 	}
 	Ok(0)
+}
+
+/// Tell the daemon that session `me` lives here.
+async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
+	let _ = c
+		.request(&ApiRequest::Register {
+			session: me.clone(),
+			activity: None,
+			pane: None,
+			hint: None,
+			person: false,
+			notes: false,
+			reason: None,
+		})
+		.await;
 }
 
 /// What to do when the daemon read settings that it applies only at its start.
@@ -380,7 +429,8 @@ pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
 	let mut rows = vec![row([
 		"JOB", "STATE", "CODE", "ORIGIN", "EXECUTOR", "STARTED", "TIME", "COMMAND",
 	])];
-	for j in &jobs {
+	// An array is one line.
+	for j in jobs.iter().filter(|j| j.batch.is_none()) {
 		rows.push(vec![
 			j.job.chars().take(8).collect(),
 			j.state.clone(),
@@ -389,7 +439,9 @@ pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
 			j.executor.clone(),
 			ago(j.started_ms),
 			out::age(j.ms),
-			j.command.clone(),
+			j.note
+				.as_ref()
+				.map_or_else(|| j.command.clone(), |n| format!("{} ({n})", j.command)),
 		]);
 	}
 	out::table(&rows);
@@ -490,18 +542,90 @@ pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
 	let ApiResponse::Handoff { target, opened, note } = ask(paths, ApiRequest::Handoff).await? else {
 		return Err(anyhow!("unexpected answer to handoff"));
 	};
+	handed_over(json, &target, &opened, &note)
+}
+
+/// What a handover did, one line per session; 1 when none opened.
+fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str) -> Result<i32> {
 	if json {
 		out::json(&json!({"target": target, "opened": opened, "note": note}))?;
 	} else {
-		for o in &opened {
+		for o in opened {
 			let at = if o.at.is_empty() { "not opened" } else { &o.at };
-			println!("{target}: {at} ({})", o.note);
+			let node = if o.node.is_empty() { target } else { &o.node };
+			println!("{node}: {at} ({})", o.note);
 		}
 		if !note.is_empty() {
 			println!("{note}");
 		}
 	}
 	Ok(if opened.iter().any(|o| !o.at.is_empty()) { 0 } else { 1 })
+}
+
+/// `handoff to`: the steps on stderr, then what opened; exit 1 when it did not.
+pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Result<i32> {
+	use std::io::Read;
+	const MAX: usize = sc_proto::handoff::BRIEF_MAX;
+	let mut brief = to.brief.unwrap_or_default();
+	if let Some(f) = &to.brief_file {
+		let mut from: Box<dyn Read> = if f.as_os_str() == "-" {
+			Box::new(std::io::stdin())
+		} else {
+			Box::new(std::fs::File::open(f).with_context(|| format!("reading {}", f.display()))?)
+		};
+		let mut buf = Vec::new();
+		from.by_ref().take(MAX as u64 + 1).read_to_end(&mut buf)?;
+		brief = String::from_utf8_lossy(&buf).into_owned();
+	}
+	if brief.len() > MAX {
+		return Err(anyhow!(
+			"a brief has at most {MAX} bytes: put the rest in a file of the project and name it in the brief"
+		));
+	}
+	let mut c = connect(paths, true).await?;
+	let here = node_name(paths, &mut c).await?;
+	let session = match &to.session {
+		Some(s) => parse_addr(s, &here)?,
+		None => {
+			let me = sc_agents::whoami(&sc_config::home_dir()?)
+				.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
+			announce(&mut c, &me).await;
+			SessionAddr {
+				node: here,
+				agent: me.agent,
+				id: me.id,
+			}
+		}
+	};
+	let old = session.to_string();
+	c.start(&ApiRequest::HandoffTo {
+		node: to.node,
+		session,
+		agent: to.agent,
+		fresh: to.fresh,
+		brief,
+		sync: !to.no_sync,
+	})
+	.await?;
+	loop {
+		match c.next().await? {
+			Some(ApiResponse::Note { message }) => eprintln!("{message}"),
+			Some(ApiResponse::Handoff { target, opened, note }) => {
+				let code = handed_over(json, &target, &opened, &note)?;
+				if code == 0 && !json {
+					println!("the session here ({old}) still runs");
+				}
+				return Ok(code);
+			}
+			Some(ApiResponse::Error { message }) => return Err(anyhow!("{message}; the session here is as it was")),
+			Some(r) => return Err(unexpected(r)),
+			None => {
+				return Err(anyhow!(
+					"the daemon stopped during the handover: look at the target before another try"
+				));
+			}
+		}
+	}
 }
 
 /// `doctor`: every check on one line each; exit 1 when something essential is wrong.
@@ -618,6 +742,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 			"cgroup kills not in use (process group and mark sweep)".into()
 		},
 	);
+	if st.mem_unenforced {
+		println!("WARN  memory     jobs.enforce_mem has no effect: no systemd scope with a memory controller here");
+	}
 	if let Some(off) = &st.wake_off {
 		line(false, "wake", off.clone());
 	}

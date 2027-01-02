@@ -114,7 +114,7 @@ The commands an agent needs most:
 ```sh
 shared-compute status                       # this node, its links, what is down and why
 shared-compute nodes                        # every node, online or not
-shared-compute where NEEDS...               # where a job with these needs would run
+shared-compute where NEEDS...               # where a job with these needs (--cpus N, --gpus N) would run
 shared-compute run --needs NEED -- CMD...   # run it there, files synced both ways
 shared-compute agent --on NODE "task"       # a headless coding agent in NODE's home folder; prints its answer
 shared-compute send TARGET "text"
@@ -124,6 +124,7 @@ shared-compute push NODE PATH...            # files into NODE's received folder
 shared-compute pull NODE PATH [DEST]        # a file or folder from NODE (a job there: needs `jobs`)
 shared-compute notify "title" "body"        # a notice on the machine the user sits at
 shared-compute presence --active            # `here`, the active node's name, or nothing (nobody, or not certain)
+shared-compute handoff to NODE --brief "text"   # this session's work to a successor there, or here (own name)
 shared-compute note add "fact"              # a note for this folder's project (--global: the whole mesh)
 shared-compute note find TERM...            # notes of every project holding every term
 ```
@@ -175,6 +176,12 @@ follows the job to its end, so `job_result` also has the outcome of a call whose
 32 jobs, forgetting the oldest finished one first, and refuses a new job while all 32 still run. For each it keeps
 at least the last 256 KB of output and names at most 100 files of each kind. A job lives as long as the server:
 when the agent closes it, the daemon stops the job.
+
+`run_job` with `detach: true` hands the job to the daemon instead ([guide.md](guide.md#detached-jobs-and-arrays)): the
+call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `items` (an array:
+one job for each) and `parallel` go with it. The session gets one message at the end. `job_result`, `list_jobs` and
+`cancel_job` take its id from any session. Like every job of an MCP tool it never runs on this node, also after a daemon
+restart or a lost run.
 
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message

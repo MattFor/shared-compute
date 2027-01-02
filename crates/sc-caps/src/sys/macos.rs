@@ -44,6 +44,7 @@ pub(crate) async fn slow(path_env: &str, _have_nvidia: bool) -> Slow {
 			.map(|o| crate::parse::system_profiler_gpus(&o.stdout))
 			.unwrap_or_default(),
 		on_battery: batt.map(|o| crate::parse::pmset_on_battery(&o.stdout)),
+		..Default::default()
 	}
 }
 

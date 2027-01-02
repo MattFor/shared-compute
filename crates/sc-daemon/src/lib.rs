@@ -38,6 +38,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 mod api;
+mod detached;
 mod handoff;
 mod hint;
 mod hub;
@@ -263,6 +264,7 @@ async fn serve(
 		reachable.clone(),
 		job_tx.clone(),
 	);
+	executor.set_gpus(prober.gpu_devices());
 	executor.set_caps(caps.clone());
 	let cgroup_kill = tokio::task::spawn_blocking({
 		let p = path_env.clone();
@@ -290,6 +292,10 @@ async fn serve(
 	origin.set_locks(executor.local_locks());
 	// Before the mesh and the API: jobs the daemon before this one left, each waiting for its client.
 	origin.take_up();
+	let detached = {
+		let (dir, mb) = (paths.detached(), cfg.jobs.detach_log_mb);
+		tokio::task::spawn_blocking(move || detached::Detached::load(dir, mb)).await?
+	};
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the
@@ -330,6 +336,7 @@ async fn serve(
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
+	let handoff = Mutex::new(handoff::Handoff::started(&paths));
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -341,6 +348,7 @@ async fn serve(
 		mesh: mesh.clone(),
 		executor,
 		origin,
+		detached,
 		stash: stash.clone(),
 		notes,
 		workspaces: workspaces.clone(),
@@ -351,7 +359,7 @@ async fn serve(
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
 		wake: Mutex::new(wake::Wake::started()),
-		handoff: Mutex::new(handoff::Handoff::started()),
+		handoff,
 		touches: Default::default(),
 		traffic: Mutex::new(past_traffic),
 		group_refusal: Default::default(),
@@ -412,6 +420,8 @@ async fn serve(
 	tasks.spawn(node.clone().housekeeping());
 	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(handoff::task(node.clone()));
+	tasks.spawn(detached::task(node.clone()));
+	tasks.spawn(handoff::pass_on(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({
@@ -447,7 +457,8 @@ async fn serve(
 		}
 	}
 
-	// Cancels pass by what stays for the next daemon.
+	// Cancels pass by what stays for the next daemon: detached jobs on other nodes go on without this one.
+	node.detached.stop();
 	node.origin.stop();
 	let jobs: Vec<JobId> = node
 		.executor
@@ -546,7 +557,14 @@ fn what_a_job_waits_for_goes_with_custody() {
 	assert!(job_custody(&f(4, JobMsg::InputsDone)));
 	let reason = String::new();
 	assert!(
-		!job_custody(&f(0, JobMsg::Error { reason, lost: true })),
+		!job_custody(&f(
+			0,
+			JobMsg::Error {
+				reason,
+				lost: true,
+				unstarted: false
+			}
+		)),
 		"a refusal of a stranger"
 	);
 }

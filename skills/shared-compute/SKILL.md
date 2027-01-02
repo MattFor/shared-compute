@@ -102,7 +102,18 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   files come back into the tree; new, hidden (`.envrc`, `.cargo/...`) or ignored files come back only with
   `--out GLOB`, and an executable bit only where the file already had one or `--out` names it.
 - Files changed locally during the job are not overwritten; the run reports them.
+- Big machines: `--cpus N` and `--gpus N` name the job's share (`where` takes both); `--shared` runs jobs of the same
+  files side by side in one copy of them, and only `--out` brings files back.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
+- `run --detach -- CMD` (MCP `run_job` with `detach: true`) for work that must outlive this session, this terminal or a
+  restart: hours of training, a long build, a night of tests. It prints an id at once. `jobs log ID [--follow]` shows the
+  output, `jobs wait ID` returns its exit code, and a message comes to this session at the end: do not poll.
+  `--retries N` runs it again when its machine was lost; only for a command that bears running twice.
+- Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
+  `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
+  with `--out`.
+- Handing over with a detached job running: give the successor the id. Any session on this machine reads it (`jobs log`,
+  `jobs wait`, MCP `job_result`); the end message goes only to the session that started it.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
 - When this machine is busy and `where` ranks another node above it, send builds and test suites there:
   `run --no-return -- cargo test` for tests, `run --out 'target/release/*' -- cargo build --release` for build
@@ -199,6 +210,26 @@ shared-compute forward NODE 127.0.0.1:11434 [--listen 127.0.0.1:PORT]
 ```
 
 It runs until stopped: start it in the background and stop it when done. The far node must allow the target.
+
+## Handing over
+
+When your context is nearly full, when the user asks, or before this machine goes away, give your session to a
+successor: your own node's name starts a fresh one beside you, another own machine's name moves the session there.
+
+```sh
+shared-compute handoff to NODE --brief-file - <<'EOF'
+...
+EOF
+```
+
+- Write the brief for somebody who knows nothing of this conversation: the task in the user's own words, what is done
+  and checked (with paths, branches, commits), the decisions and who made them, what still runs (jobs, servers,
+  subagents), the next steps in order, and the traps you found. No secrets; at most 64 KiB.
+- Commit or save your work first, and start no new work after it: two sessions would edit one folder. Tell the user
+  where the successor runs (the command prints its tmux window). Your session keeps running; its messages now go to
+  the successor.
+- On an error nothing moved: read the step it names, and run it again. If it prints a command to start by hand, give
+  that to the user.
 
 ## Notices
 

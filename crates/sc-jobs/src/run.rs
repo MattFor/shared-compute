@@ -378,14 +378,26 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, Stop> {
 	let stop = Arc::new(AtomicBool::new(false));
 	let flag = stop.clone();
-	let work = tokio::task::spawn_blocking(move || f(&flag));
-	match or_kill(kill, work).await {
+	let mut work = tokio::task::spawn_blocking(move || f(&flag));
+	match or_kill(kill, &mut work).await {
 		Ok(r) => r.map_err(|e| Stop::Fail(format!("file work: {e}"))),
 		Err(k) => {
 			stop.store(true, Ordering::Relaxed);
+			// Nothing is written once the job counts as cancelled.
+			let _ = work.await;
 			Err(k.into())
 		}
 	}
+}
+
+/// [`blocking`] for work that changes no file of the job: a kill leaves it behind.
+pub(crate) async fn reading<T: Send + 'static>(
+	kill: &mut KillRx,
+	f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Stop> {
+	or_kill(kill, tokio::task::spawn_blocking(f))
+		.await?
+		.map_err(|e| Stop::Fail(format!("file work: {e}")))
 }
 
 /// How a stage or command stopped short.
@@ -536,12 +548,10 @@ pub(crate) fn ncpus() -> u32 {
 	std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
-/// `taskset` list for job slot `slot` with `n` CPUs each, wrapping around the CPUs there are.
-pub(crate) fn cpu_list(slot: u32, n: u32) -> String {
+/// `taskset` list of `n` CPUs from `first` on, wrapping around the CPUs there are.
+pub(crate) fn cpu_list(first: u32, n: u32) -> String {
 	let total = ncpus();
-	let cpus: Vec<String> = (0..n.min(total))
-		.map(|i| ((slot * n + i) % total).to_string())
-		.collect();
+	let cpus: Vec<String> = (0..n.min(total)).map(|i| ((first + i) % total).to_string()).collect();
 	cpus.join(",")
 }
 
@@ -582,6 +592,8 @@ pub(crate) struct Launch<'a> {
 	pub nice: i32,
 	pub cpus: Option<String>,
 	pub jobs: u32,
+	/// The most memory its scope gives the command, where it runs in one.
+	pub mem_mb: Option<u64>,
 	pub env: &'a BTreeMap<String, String>,
 	/// Run the command in this sandbox (only the job's own command, never a runner stage).
 	pub sandbox: Option<&'a Sandbox>,
@@ -685,6 +697,12 @@ impl Launch<'_> {
 				"--quiet".into(),
 				"--collect".into(),
 				format!("--unit={unit}"),
+			]);
+			if let Some(m) = self.mem_mb {
+				all.push(format!("--property=MemoryMax={m}M"));
+				all.push("--property=MemorySwapMax=0".into());
+			}
+			all.extend([
 				"--".into(),
 				// Proof the scope started: without it, `run_scoped` runs the command again unwrapped.
 				sh.to_string_lossy().into_owned(),
@@ -1019,7 +1037,7 @@ pub(crate) async fn execute_with(
 			None => j.launch.command_in_cgroup(&words, &cwd, cg),
 		};
 		let marked = j.launch.sandbox.is_none_or(Sandbox::uses_mark);
-		let r = run_scoped(build, cg, sink, kill, marked).await;
+		let r = run_scoped(build, cg, sink, kill, marked, j.launch.mem_mb).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
 		}
@@ -1134,7 +1152,7 @@ impl Stage<'_> {
 		.await;
 		let text = fill(template, self.vars);
 		let build = |cg| self.j.launch.config_shell_in_cgroup(&text, self.j.root, cg);
-		run_scoped(build, self.cg, sink, kill, true).await
+		run_scoped(build, self.cg, sink, kill, true, None).await
 	}
 }
 
@@ -1152,13 +1170,15 @@ static UNSCOPED: AtomicBool = AtomicBool::new(false);
 
 /// [`run_cmd`] for a command `build` puts in a job scope. When the user manager is gone, or `systemd-run` never
 /// reached the command, the command runs (again) without a scope, with the process group kill and the mark sweep:
-/// a job never fails because of its scope.
+/// a job never fails because of its scope. Where the scope holds it to `mem_mb` and the kernel ended something for
+/// memory meanwhile, a line on its stderr names the cap.
 async fn run_scoped<'c>(
 	build: impl Fn(Option<&'c os::CgroupKill>) -> (Command, Option<PathBuf>),
 	cg: Option<&'c os::CgroupKill>,
 	sink: &mut Sink,
 	kill: &mut KillRx,
 	marked: bool,
+	mem_mb: Option<u64>,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let alive = cg.filter(|c| c.alive());
 	let (cmd, scope) = build(alive);
@@ -1172,8 +1192,24 @@ async fn run_scoped<'c>(
 			.open(&token);
 		if let Ok(file) = file {
 			let _token = Token(token);
+			let ended = c.oom_kills();
 			let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
 			let started = file.metadata().ok().is_none_or(|m| m.len() > 0);
+			// The scope's own count goes with it; its slice's covers other scopes too, so only a failed job is told.
+			if let (Some(m), true) = (
+				mem_mb,
+				matches!(r, Ok((code, _)) if code != Some(0)) && c.oom_kills() > ended,
+			) {
+				let note = format!(
+					"shared-compute: the kernel ended a process for memory during this job, which gets the {m} MB it \
+					 asked for and no more here (jobs.enforce_mem)\n"
+				);
+				sink.send(JobMsg::Output {
+					stream: Stream::Stderr,
+					data: note.into_bytes(),
+				})
+				.await;
+			}
 			if started || matches!(r, Err(Stop::Kill(_))) {
 				return r;
 			}
@@ -1221,6 +1257,14 @@ mod tests {
 		let total = ncpus();
 		assert_eq!(cpu_list(0, 1), "0");
 		assert_eq!(cpu_list(1, 1), (1 % total).to_string());
+		assert_eq!(
+			cpu_list(total - 1, 2),
+			if total == 1 {
+				"0".into()
+			} else {
+				format!("{},0", total - 1)
+			}
+		);
 		assert_eq!(cpu_list(0, total + 5).split(',').count() as u32, total);
 	}
 
@@ -1243,6 +1287,7 @@ mod tests {
 			nice: 10,
 			cpus: None,
 			jobs: 1,
+			mem_mb: Some(512),
 			env: &env,
 			sandbox: None,
 			shell: Default::default(),
@@ -1257,6 +1302,11 @@ mod tests {
 		assert!(
 			args.iter()
 				.any(|a| a.starts_with(&format!("--unit={}", os::JOB_SCOPE_PREFIX)))
+		);
+		assert!(
+			args.windows(3)
+				.any(|w| w == ["--property=MemoryMax=512M", "--property=MemorySwapMax=0", "--"]),
+			"{args:?}"
 		);
 		assert!(args.windows(2).any(|w| w == ["-u", "XDG_RUNTIME_DIR"]));
 		assert!(args.windows(2).any(|w| w == ["-u", "INVOCATION_ID"]));

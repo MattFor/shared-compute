@@ -238,7 +238,8 @@ directly or kept by its executor, is bounded by `jobs.max_download_mb` and `file
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but
 `Cancel`, `Got`, `Resume` and `Window`, which are handled at once and never kept. The output of a detached job waits for
 its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
-and never for a group peer.
+and never for a group peer. Its results wait there too, in a folder of mode 700. While 256 such jobs wait, or one does and
+less than 5 GB is free, no new one is taken.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
@@ -441,7 +442,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
 
 - Jobs: only with `jobs` in the group's `allow` (its peers) or in its `introduced_allow` (the nodes they
   introduce), and sandboxed unless the group says `sandbox = false`. `max_jobs`, `cpus_per_job` and `max_runtime_s`
-  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. Jobs
+  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. A job that
+  asks for CPUs (`--cpus`) gets at most the group's `cpus_per_job`. The GPUs a job gets are named in its environment
+  only: a job that overwrites the variable can use the others. Jobs
   gathering manifests or waiting to start also share `jobs.pending_per_origin`, `jobs.pending_jobs` and
   `jobs.pending_manifest_mb`. Without `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from
@@ -916,7 +919,7 @@ A handoff opens agent sessions of another node here, and stages its transcripts 
 beforehand ([DESIGN.md](DESIGN.md#handoff)). It starts an agent with this user's rights, so it is bounded like a
 job from that node, and more:
 
-- **Who.** Only with `[handoff] enabled` on both ends. The target takes staged records, parts and a `Go` only from a
+- **Who.** Only with `[handoff] enabled` on the target, and on the source for every move but `handoff to`. The target takes staged records, parts and a `Go` only from a
   `[[peer]]` entry without `group` that has `jobs` and no `sandbox`: such a peer can already run any command here.
   A group's node, an introduced node and a sandboxed peer get nothing staged and open nothing. `NodeInfo.handoff_from`
   lists the peers it takes, so a node one version older never gets kinds 13 and 14.
@@ -956,7 +959,18 @@ job from that node, and more:
   staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage
   here, or `[handoff]` is off, what it staged goes within 30 s.
 - **Who changes it.** `[handoff]` is in `config.toml`. No hook and no MCP tool can change it or start a move:
-  `handoff now` is a CLI command, and the MCP file tools never reach shared-compute's own folders.
+  `handoff now` and `handoff to` are CLI commands, and the MCP file tools never reach shared-compute's own folders.
+- **A planned handover.** `handoff to NODE` goes only to a node that passes the same checks, and the target's own files
+  set the permission mode there too. An agent may run it, so an agent can start one more agent on such a node, or on
+  this one, where `[handoff]` need not be on. It could already run any command here, and jobs there. The brief is
+  another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
+  line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
+  record, and a replay gets that answer.
+- **Messages that follow.** For 7 days, or until a person types in the old session, its messages go to the successor.
+  Another node gets them as messages from the old session's node. Each names its first sender and, for a group's
+  member, the group, but the limits and wake rules there see only an own node. So a group member who writes to a session
+  that moved can wake its successor on a node where `[wake] from_groups` is off. A successor on the same node keeps the
+  first sender's limits.
 
 The source sends what its sessions hold (transcripts, uncommitted work, folder names) to the best own peer every
 30 s, and after each hook event, while the feature is on. Turn it on only between machines that may see each other's work.

@@ -51,6 +51,7 @@ pub(crate) async fn slow(path_env: &str, have_nvidia: bool) -> Slow {
 			Slow {
 				gpus,
 				on_battery: Some(on_battery),
+				..Default::default()
 			}
 		}
 		_ => Slow::default(),

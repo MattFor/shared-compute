@@ -32,6 +32,12 @@ pub enum ApiRequest {
 		/// Only the nodes of this group.
 		#[serde(default)]
 		group: Option<String>,
+		/// CPUs the job asks for (`RunRequest.cpus`).
+		#[serde(default)]
+		cpus: Option<u32>,
+		/// GPUs the job asks for (`RunRequest.gpus`).
+		#[serde(default)]
+		gpus: Option<u32>,
 	},
 	/// Send a chat message.
 	Send {
@@ -650,6 +656,12 @@ pub struct StatusInfo {
 	/// Whether non-podman jobs run in per-job cgroups killed through `cgroup.kill`.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub cgroup_kills: bool,
+	/// `jobs.enforce_mem` is on, and no job scope with a memory controller is available here: it has no effect.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub mem_unenforced: bool,
+	/// Takes no new jobs (`Drain`).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub draining: bool,
 	/// Parts of the config that the daemon read again and applies only after a restart.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub restart_for: Vec<String>,
@@ -1097,6 +1109,8 @@ pub struct JobSummary {
 	pub ms: u64,
 	/// A detached job (or a whole array): `jobs log` and `jobs wait` take its id.
 	pub detached: bool,
+	/// A stop of the daemon that asked for it cancels nothing of it: it goes on, or the next daemon starts it.
+	pub stays: bool,
 	/// The array it belongs to.
 	pub batch: Option<String>,
 	/// Its item of the array.

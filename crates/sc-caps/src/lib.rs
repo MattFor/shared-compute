@@ -39,6 +39,17 @@ pub fn desktop_env_live(env: &BTreeMap<String, String>) -> bool {
 /// How long one probe may run.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One GPU of this node, as its toolkit names it. Only this node's executor knows it: no other node is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuDevice {
+	/// The id of its capability (`gpu/nvidia/rtx-4090`).
+	pub cap: String,
+	/// The variable that limits a program to some devices.
+	pub var: &'static str,
+	/// Its name in that variable.
+	pub id: String,
+}
+
 /// Probes this node. Cheap facts are read on every call; tool versions and declared probes are cached
 /// (`refresh` re-runs them; declared probes are re-checked every 5 minutes by the daemon).
 pub struct Prober {
@@ -46,6 +57,7 @@ pub struct Prober {
 	workdir: PathBuf,
 	path_env: String,
 	cached: Vec<Capability>,
+	devices: Vec<GpuDevice>,
 	desktop: BTreeMap<String, String>,
 	x11: Mutex<Option<x11::X11>>,
 	sampler: Mutex<sys::Sampler>,
@@ -61,6 +73,7 @@ impl Prober {
 			workdir: cfg.workdir(paths),
 			path_env: path_env.to_string(),
 			cached: Vec::new(),
+			devices: Vec::new(),
 			desktop: BTreeMap::new(),
 			x11: Mutex::new(None),
 			sampler: Mutex::default(),
@@ -91,9 +104,10 @@ impl Prober {
 		while let Some(r) = set.join_next().await {
 			caps.extend(r.unwrap_or_default());
 		}
-		let (gpu_caps, battery) = gpus.await.unwrap_or_default();
-		caps.extend(gpu_caps);
-		self.slow_battery = battery;
+		let found = gpus.await.unwrap_or_default();
+		caps.extend(found.gpus);
+		self.devices = found.devices;
+		self.slow_battery = found.on_battery;
 		// Declared ones last: they replace a built-in capability with the same id.
 		let mut set = tokio::task::JoinSet::new();
 		for (i, c) in self.cfg.capabilities.iter().cloned().enumerate() {
@@ -116,6 +130,11 @@ impl Prober {
 			all.insert(c.id.clone(), c);
 		}
 		all.into_values().collect()
+	}
+
+	/// The GPUs of the last `refresh` that can be told apart.
+	pub fn gpu_devices(&self) -> Vec<GpuDevice> {
+		self.devices.clone()
 	}
 
 	/// Current load: CPUs, load average (on Windows the busy share of the CPUs instead), memory, free disk in the
@@ -949,14 +968,13 @@ async fn declared_cap(path_env: String, c: sc_config::CapabilityConfig, i: usize
 
 /// NVIDIA GPUs from `nvidia-smi` (and `gpu/cuda` when `nvcc` exists), the others from what the OS lists (see
 /// `sys::slow`), with the battery state when the OS gives it there.
-async fn gpus(path_env: String) -> (Vec<Capability>, Option<bool>) {
-	let mut caps = Vec::new();
+async fn gpus(path_env: String) -> sys::Slow {
+	let (mut caps, mut devices) = (Vec::new(), Vec::new());
 	if let Some(prog) = which("nvidia-smi", &path_env) {
-		let q = "--query-gpu=name,memory.total,memory.used,utilization.gpu,driver_version";
-		if let Some(o) = run(&prog, &[q, "--format=csv,noheader,nounits"], Some(&path_env), &[]).await
-			&& o.ok
-		{
-			caps.extend(parse_nvidia_smi(&o.stdout));
+		let q = "--query-gpu=name,memory.total,memory.used,utilization.gpu,driver_version,uuid";
+		// It fails as a whole when one card does: the lines of the others still count.
+		if let Some(o) = run(&prog, &[q, "--format=csv,noheader,nounits"], Some(&path_env), &[]).await {
+			(caps, devices) = parse_nvidia_smi(&o.stdout);
 		}
 	}
 	if let Some(prog) = which("nvcc", &path_env) {
@@ -969,7 +987,12 @@ async fn gpus(path_env: String) -> (Vec<Capability>, Option<bool>) {
 	let have_nvidia = caps.iter().any(|c| c.id.starts_with("gpu/nvidia/"));
 	let slow = sys::slow(&path_env, have_nvidia).await;
 	caps.extend(slow.gpus);
-	(caps, slow.on_battery)
+	devices.extend(slow.devices);
+	sys::Slow {
+		gpus: caps,
+		devices,
+		on_battery: slow.on_battery,
+	}
 }
 
 /// Identical cards share one capability with a `count` attribute.
@@ -985,14 +1008,18 @@ fn push_gpu(caps: &mut Vec<Capability>, c: Capability) {
 	}
 }
 
-/// `name, memory.total, memory.used, utilization.gpu, driver_version` lines.
-fn parse_nvidia_smi(csv: &str) -> Vec<Capability> {
-	let mut caps = Vec::new();
+/// `name, memory.total, memory.used, utilization.gpu, driver_version, uuid` lines. A card that fails has an error in
+/// place of its UUID, or a line of its own: it is left out.
+fn parse_nvidia_smi(csv: &str) -> (Vec<Capability>, Vec<GpuDevice>) {
+	let (mut caps, mut devices) = (Vec::new(), Vec::new());
 	for line in csv.lines() {
 		let f: Vec<&str> = line.split(',').map(str::trim).collect();
-		let [name, total, used, util, driver] = f[..] else {
+		let [name, total, used, util, driver, uuid] = f[..] else {
 			continue;
 		};
+		if !uuid.starts_with("GPU-") {
+			continue;
+		}
 		let model: Vec<&str> = name
 			.split_whitespace()
 			.filter(|w| !w.eq_ignore_ascii_case("nvidia") && !w.eq_ignore_ascii_case("geforce"))
@@ -1011,9 +1038,47 @@ fn parse_nvidia_smi(csv: &str) -> Vec<Capability> {
 		if !driver.is_empty() {
 			c.attrs.insert("driver".into(), driver.into());
 		}
+		devices.push(GpuDevice {
+			cap: c.id.clone(),
+			var: "CUDA_VISIBLE_DEVICES",
+			id: uuid.into(),
+		});
 		push_gpu(&mut caps, c);
 	}
-	caps
+	(caps, devices)
+}
+
+/// The AMD GPUs ROCm can use, from `root` (the KFD topology's `nodes`), numbered as ROCm numbers them: every node with
+/// a `gpu_id`, in order. Their capability ids are those of [`drm_gpus`].
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+fn kfd_gpus(root: &Path) -> Vec<GpuDevice> {
+	let mut nodes: Vec<(u32, PathBuf)> = std::fs::read_dir(root)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
+		.collect();
+	nodes.sort();
+	nodes
+		.iter()
+		.filter(|(_, p)| {
+			std::fs::read_to_string(p.join("gpu_id")).is_ok_and(|s| s.trim().parse::<u64>().is_ok_and(|id| id > 0))
+		})
+		.enumerate()
+		.filter_map(|(i, (_, p))| {
+			let props = std::fs::read_to_string(p.join("properties")).ok()?;
+			let prop = |k: &str| -> Option<u32> {
+				let mut words = props.lines().map(str::split_whitespace);
+				words.find_map(|mut w| (w.next() == Some(k)).then(|| w.next()?.parse().ok())?)
+			};
+			(prop("vendor_id") == Some(0x1002)).then_some(())?;
+			Some(GpuDevice {
+				cap: format!("gpu/amd/{}", slug(&format!("{:#06x}", prop("device_id")?))),
+				var: "ROCR_VISIBLE_DEVICES",
+				id: i.to_string(),
+			})
+		})
+		.collect()
 }
 
 /// GPUs under `root` (`/sys/class/drm`) by PCI vendor: AMD, Intel, and NVIDIA unless `nvidia-smi` already listed

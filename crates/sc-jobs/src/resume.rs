@@ -5,10 +5,11 @@ use crate::run::{FRAME_BYTES, Flow, Kill, KillTx, OUTPUT_CHUNK, or_stop, paced, 
 use crate::{FrameTx, Reachable, fsx, lock};
 use anyhow::{Context, Result};
 use sc_config::Paths;
+use sc_proto::api::ARRAY_MAX;
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Stream};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -175,11 +176,38 @@ pub(crate) struct Log {
 }
 
 /// A job's hold on its results: once it drops, no replay reads them (see [`Log::close`]).
-pub(crate) struct Results(Arc<Log>);
+pub(crate) struct Results(Option<Arc<Log>>);
+
+impl Results {
+	/// The job failed while it returned them: no replay reads them, and the chunks not acknowledged go out empty, so that
+	/// the frames before and after them still arrive.
+	pub(crate) fn fail(mut self) {
+		let Some(log) = self.0.take() else { return };
+		*lock(&log.results) = None;
+		let mut st = lock(&log.st);
+		let State { items, bytes, .. } = &mut *st;
+		for (_, item, w) in items.iter_mut().filter(|i| matches!(i.1, Item::Blob { .. })) {
+			let m = nothing();
+			*bytes = *bytes - *w + weight(&m);
+			*w = weight(&m);
+			*item = Item::Msg(Box::new(m));
+		}
+	}
+}
 
 impl Drop for Results {
 	fn drop(&mut self) {
-		self.0.close();
+		if let Some(log) = &self.0 {
+			log.close();
+		}
+	}
+}
+
+/// A frame that says nothing, in place of one that cannot be sent any more.
+fn nothing() -> JobMsg {
+	JobMsg::Output {
+		stream: Stream::Stderr,
+		data: Vec::new(),
 	}
 }
 
@@ -379,13 +407,29 @@ impl Log {
 	/// holds its workspace lock and its processes are dead as long as it lives.
 	pub(crate) fn results_from(self: &Arc<Self>, root: &Path) -> Results {
 		*lock(&self.results) = Some(root.to_path_buf());
-		Results(self.clone())
+		Results(Some(self.clone()))
+	}
+
+	/// The result files that a replay may still read.
+	pub(crate) fn result_files(&self) -> BTreeSet<String> {
+		let st = lock(&self.st);
+		let blob = |(_, i, _): &(u32, Item, usize)| match i {
+			Item::Blob { path, .. } => Some(path.clone()),
+			_ => None,
+		};
+		st.items.iter().filter_map(blob).collect()
+	}
+
+	/// The results were copied to `root`: once this returns, no replay reads them where they were.
+	pub(crate) fn results_moved(&self, root: &Path) {
+		if let Some(r) = &mut *lock(&self.results) {
+			*r = root.to_path_buf();
+		}
 	}
 
 	/// The job lets go of its results: once this returns, no replay reads them, every replay is stopped (and the
 	/// frames it took dropped with it), nothing is kept and a `Resume` is refused.
 	pub(crate) fn close(&self) {
-		*lock(&self.results) = None;
 		let mut st = lock(&self.st);
 		st.closed = true;
 		st.items = VecDeque::new();
@@ -395,6 +439,7 @@ impl Log {
 			t.abort();
 		}
 		drop(st);
+		*lock(&self.results) = None;
 		self.flow.wake();
 	}
 
@@ -473,6 +518,7 @@ impl Log {
 				let msg = JobMsg::Error {
 					reason: format!("job {} not taken up: {why}", job.short()),
 					lost: false,
+					unstarted: false,
 				};
 				// Outside the job's numbered frames (`seq` 0), and without custody.
 				let _ = tx.send((origin, JobFrame { job, seq: 0, msg })).await;
@@ -674,16 +720,26 @@ impl Log {
 					// Under the lock the end of the hold takes: a read is done before it, or not at all.
 					let read = move || {
 						let root = lock(&log.results);
-						let root = root.as_deref().ok_or("it ended")?;
+						let Some(root) = root.as_deref() else {
+							// Taken just before `Results::fail`, unless the job ended.
+							return if lock(&log.st).closed {
+								Err("it ended".into())
+							} else {
+								Ok(None)
+							};
+						};
 						read_at(&root.join(&p), offset, len)
+							.map(Some)
 							.map_err(|e| format!("reading {} again: {e}", p.escape_debug()))
 					};
-					let data = tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())??;
-					JobMsg::Blob {
-						path,
-						offset,
-						data,
-						last,
+					match tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?? {
+						Some(data) => JobMsg::Blob {
+							path,
+							offset,
+							data,
+							last,
+						},
+						None => nothing(),
 					}
 				}
 				Item::Output { stream, offset, len } => {
@@ -791,11 +847,13 @@ pub(crate) fn remove(paths: &Paths, job: JobId) {
 const MAX_RECORD: u64 = 256 << 20;
 /// Most records a start takes up; more are removed.
 const MAX_RECORDS: usize = 1024;
+/// The same for detached jobs, which would run again without theirs: room for the jobs of several arrays.
+const MAX_DETACHED: usize = 4 * ARRAY_MAX;
 
-/// Every record, with what it acknowledged. One that does not read, is too big or past [`MAX_RECORDS`] is removed,
-/// and so is what a crash left: a `.got` without its record, a file half written.
+/// Every record, with what it acknowledged. One that does not read, is too big or past [`MAX_RECORDS`] (detached:
+/// [`MAX_DETACHED`]) is removed, and so is what a crash left: a `.got` without its record, a file half written.
 pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
-	let mut out = Vec::new();
+	let (mut out, mut detached) = (Vec::new(), 0);
 	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
 		let orphan = name
@@ -809,11 +867,6 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 		let Some(job) = name.strip_suffix(".cbor").and_then(|j| j.parse::<JobId>().ok()) else {
 			continue;
 		};
-		if out.len() >= MAX_RECORDS {
-			tracing::warn!("more than {MAX_RECORDS} job records: removed job {}'s", job.short());
-			remove(paths, job);
-			continue;
-		}
 		let rec = read(&e.path(), MAX_RECORD).and_then(|b| from_cbor::<Record>(&b).ok());
 		let got = read(&file(paths, job, "got"), 16)
 			.and_then(|b| String::from_utf8(b).ok())
@@ -826,6 +879,17 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 					&& Path::new(&r.root).is_absolute()
 					&& Path::new(&r.cwd).is_absolute() =>
 			{
+				let (n, max) = if r.detached {
+					(detached, MAX_DETACHED)
+				} else {
+					(out.len() - detached, MAX_RECORDS)
+				};
+				if n >= max {
+					tracing::warn!("more than {max} job records: removed job {}'s", job.short());
+					remove(paths, job);
+					continue;
+				}
+				detached += usize::from(r.detached);
 				out.push((job, r, g))
 			}
 			_ => {

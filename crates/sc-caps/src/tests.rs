@@ -258,10 +258,21 @@ async fn only_tools_that_are_new_on_the_path_are_probed() {
 
 #[test]
 fn nvidia_and_drm_gpus() {
-	let csv =
-		"NVIDIA GeForce RTX 9999 SUPER, 8192, 1024, 7, 999.12\nNVIDIA GeForce RTX 9999 SUPER, 8192, 0, 0, 999.12\n";
-	let caps = parse_nvidia_smi(csv);
+	let csv = "NVIDIA GeForce RTX 9999 SUPER, 8192, 1024, 7, 999.12, GPU-aa\n\
+		NVIDIA GeForce RTX 9999 SUPER, 8192, 0, 0, 999.12, GPU-bb\n\
+		NVIDIA GeForce RTX 9999 SUPER, [Unknown Error], [Unknown Error], [Unknown Error], 999.12, [Unknown Error]\n\
+		Unable to determine the device handle for GPU 0000:42:00.0: Unknown Error\n";
+	let (caps, devices) = parse_nvidia_smi(csv);
 	assert_eq!(caps.len(), 1);
+	let ids: Vec<(&str, &str)> = devices.iter().map(|d| (d.cap.as_str(), d.id.as_str())).collect();
+	assert_eq!(
+		ids,
+		[
+			("gpu/nvidia/rtx-9999-super", "GPU-aa"),
+			("gpu/nvidia/rtx-9999-super", "GPU-bb")
+		],
+		"a card that fails is left out"
+	);
 	let g = &caps[0];
 	assert_eq!(g.id, "gpu/nvidia/rtx-9999-super");
 	assert_eq!(
@@ -310,6 +321,34 @@ fn nvidia_and_drm_gpus() {
 	assert_eq!(found[0].1.attrs["name"], "Some Radeon");
 }
 
+/// ROCm numbers the KFD nodes that are GPUs, in numeric order; a CPU node has no `gpu_id`.
+#[test]
+fn amd_devices_are_numbered_as_rocm_does() {
+	let d = tempfile::tempdir().unwrap();
+	let node = |n: u32, gpu_id: u32, vendor: u32, device: u32| {
+		let p = d.path().join(n.to_string());
+		std::fs::create_dir_all(&p).unwrap();
+		std::fs::write(p.join("gpu_id"), format!("{gpu_id}\n")).unwrap();
+		let props = format!("cpu_cores_count 0\nvendor_id {vendor}\ndevice_id {device}\n");
+		std::fs::write(p.join("properties"), props).unwrap();
+	};
+	node(0, 0, 0, 0);
+	node(1, 111, 0x1002, 0x73bf);
+	node(2, 222, 0x1002, 0x0040);
+	node(10, 333, 0x1002, 0x73bf);
+	let found = kfd_gpus(d.path());
+	let ids: Vec<(&str, &str)> = found.iter().map(|d| (d.cap.as_str(), d.id.as_str())).collect();
+	assert_eq!(
+		ids,
+		[
+			("gpu/amd/0x73bf", "0"),
+			("gpu/amd/0x0040", "1"),
+			("gpu/amd/0x73bf", "2")
+		]
+	);
+	assert!(kfd_gpus(&d.path().join("none")).is_empty());
+}
+
 #[test]
 fn ollama_list() {
 	let caps = parse_ollama_list(
@@ -336,7 +375,7 @@ async fn refresh_with_fake_tools() {
 	fake_tool(
 		bin.path(),
 		"nvidia-smi",
-		"echo 'NVIDIA GeForce RTX 9999, 6144, 2048, 50, 999.1'",
+		"printf 'NVIDIA GeForce RTX 9999, 6144, 2048, 50, 999.1, GPU-aa\\nNVIDIA A1, 9, 9, 0, 999.1, GPU-bb\\n'; exit 15",
 	);
 	fake_tool(
 		bin.path(),
@@ -383,6 +422,16 @@ async fn refresh_with_fake_tools() {
 	assert!(!caps.iter().any(|c| c.id == "tool/absent-tool"));
 	assert_eq!(find(&caps, "gpu/nvidia/rtx-9999").attrs["mem_free_mb"], "4096");
 	assert_eq!(find(&caps, "gpu/cuda").version.as_deref(), Some("99.4"));
+	let gpu = |cap: &str, id: &str| GpuDevice {
+		cap: cap.into(),
+		var: "CUDA_VISIBLE_DEVICES",
+		id: id.into(),
+	};
+	let devices = p.gpu_devices();
+	assert_eq!(
+		devices.iter().filter(|d| d.id.starts_with("GPU-")).collect::<Vec<_>>(),
+		[&gpu("gpu/nvidia/rtx-9999", "GPU-aa"), &gpu("gpu/nvidia/a1", "GPU-bb")]
+	);
 	find(&caps, "container/docker");
 	assert!(!caps.iter().any(|c| c.id == "container/podman"));
 	find(&caps, "ai/ollama/qwen3-8b");

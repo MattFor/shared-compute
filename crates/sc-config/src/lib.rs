@@ -113,6 +113,11 @@ impl Paths {
 	pub fn spool(&self) -> PathBuf {
 		self.state_dir.join("spool")
 	}
+
+	/// Detached jobs and arrays of this node, a folder each.
+	pub fn detached(&self) -> PathBuf {
+		self.state_dir.join("detached")
+	}
 	/// Introductions of this node's own mesh (outside groups), kept across restarts.
 	pub fn introduced(&self) -> PathBuf {
 		self.state_dir.join("introduced.txt")
@@ -1292,6 +1297,14 @@ impl Config {
 			(cpus / 2).max(1)
 		} else {
 			self.jobs.cpus_per_job.min(cpus.max(1))
+		}
+	}
+
+	/// Most CPUs one job may ask for, after defaults.
+	pub fn cpus_max(&self, cpus: u32) -> u32 {
+		match self.jobs.max_cpus_per_job {
+			0 => self.cpus_per_job(cpus),
+			n => n.min(cpus.max(1)),
 		}
 	}
 

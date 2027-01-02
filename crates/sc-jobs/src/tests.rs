@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[cfg(unix)]
+mod ask;
+#[cfg(unix)]
 mod load;
 #[cfg(unix)]
 mod resume;
@@ -986,6 +988,7 @@ async fn an_executors_reason_reaches_the_person_without_terminal_escapes() {
 			JobMsg::Error {
 				reason: format!("\x1b]0;owned\x07boom\n{}", "x".repeat(2000)),
 				lost: false,
+				unstarted: false,
 			},
 		]
 	});

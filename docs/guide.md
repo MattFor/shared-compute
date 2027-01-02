@@ -366,6 +366,23 @@ back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs
 Output or files that arrive faster than a node can take them slow the job down, and a paused `run` pauses it. With a
 node of an older version on either side they stop the job at the 64 MiB cap instead. The failure reason names the cap.
 
+On a big machine a job can name its share:
+
+```sh
+shared-compute run --cpus 64 -- make -j64                    # more CPUs than jobs.cpus_per_job
+shared-compute run --needs gpu/nvidia --gpus 2 -- python train.py
+shared-compute run --shared --out 'out/3.json' -- ./sweep 3  # next to other --shared jobs, in one copy of the files
+shared-compute where --gpus 2 --cpus 16                      # who could take it, and why the others cannot
+```
+
+- `--cpus N` goes up to the machine's `jobs.max_cpus_per_job`. Unset, that is its `jobs.cpus_per_job`.
+- `--gpus N` gives the job N GPUs of one model for itself. `CUDA_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` names them,
+  so the job sees no other. A job that needs `gpu/...` without a count gets one.
+- `--shared` jobs of the same files run at the same time in one copy of them. Only what `--out` names comes back. Jobs
+  that write the same path disturb each other. An ordinary job from the same folder waits until they are done.
+- With `jobs.enforce_mem = true` the kernel ends a job that uses more memory than its `--mem`. This needs systemd on
+  the machine that runs it.
+
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. `daemon --stop`
@@ -378,6 +395,38 @@ those on a node that does not keep them (DESIGN.md, Restarts). A job may run `da
 a job, its executor holds the job's results until the end: a job that returns more than about 130,000 small files,
 or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
 without stopping jobs, run `shared-compute daemon --reload`.
+
+### Detached jobs and arrays
+
+```sh
+id=$(shared-compute run --detach --needs gpu/nvidia --out 'model/*' -- python train.py)
+shared-compute jobs log --follow $id        # its output, from the start; also after the end
+shared-compute jobs wait $id                # returns at the end, with the job's exit code
+shared-compute run --detach --array 200 --parallel 20 --out 'out/{}.json' -- ./simulate --seed {}
+shared-compute run --detach --each urls.txt --no-inputs -- curl -fsS {}
+shared-compute cancel $id                   # an array's id ends all of its jobs
+```
+
+`--detach` hands the job to the daemon and prints its id. The job goes on when the terminal closes, when the daemon
+restarts or stops, and while this machine sleeps. When no machine has room it waits for one (`--queue SECS`: at most
+that long). Its files come back into the folder as with a plain `run`, also when nobody waits. An agent session that
+started it gets one message at the end (`--quiet`: none). `jobs.detach_grace_s` says how long another machine waits for
+this one. A job that runs on this machine itself ends with the daemon.
+
+`--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
+command must bear running twice. A command that fails is never run again.
+
+`--array N` starts N jobs, `--each FILE` one for each line of FILE (`-`: stdin), up to 10,000. They spread over every
+machine with room, at most `--parallel` at once. Each has its item in `SC_ITEM`, its number in `SC_INDEX` and their count
+in `SC_COUNT`. `{}` stands for the item in the words of the command and in `--out`, never in shell text: there, use
+`"$SC_ITEM"`. The jobs of an array share one copy of the files, so nothing comes back without `--out`. `jobs wait`
+exits with the code of the first job that failed (125: not by its command, 124: the time limit). `jobs` shows an array as
+one line with counts. `jobs log` of an array prints the output and the id of each job.
+
+Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
+there for `jobs.detach_days`.
+
+### Sandboxes of group jobs
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own
 workspace, cannot see your processes and have no network unless `[sandbox]` allows it. Set the group's
@@ -408,7 +457,7 @@ one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While
 stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
 to another machine. Waiting jobs start in the order they came, but none holds the others back for more than ten
 minutes. A job for a VM runner or a GPU of the machine takes
-that device's one slot instead, so a full machine still runs it. `shared-compute daemon --reload` switches `admit`.
+that device's one slot instead, so a full machine still runs it. Each GPU has a slot of its own. `shared-compute daemon --reload` switches `admit`.
 
 `max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
 delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of
@@ -419,6 +468,18 @@ about 2 GiB available.
 `room for 9 more jobs`, `full now`, or `in use: 8 of 32 CPUs kept free`. Whatever its `admit`, placement prefers an
 idle machine to one someone uses, and a busy machine in use sheds work first. Its own jobs stay on it while it has
 spare cores.
+
+### Before maintenance
+
+```sh
+shared-compute drain --wait 3600   # take no new jobs, and return when the running ones are done
+shared-compute drain --off         # take jobs again
+```
+
+A draining machine refuses new jobs, those of its own agents too. Jobs that wait there are refused at once and go to
+another machine. Running jobs go on. `--wait` ends with exit 1 when jobs are left after its time. It does not wait for a
+finished job that `jobs` shows as `held`: its machine is away, and a stop of this daemon loses its results. `status`, `nodes` and
+`where` show the state, and a restart of the daemon ends it.
 
 ### When a machine is busy
 
@@ -493,6 +554,33 @@ back to this machine. The agent may use every tool without asking,
 because nobody is there to answer. It needs only what any job needs there: the `jobs` permission and the agent's
 CLI on that machine's job `PATH`, logged in. Without `--on`, placement picks the machine, as for `run`. MCP clients
 have the same as `run_agent`.
+
+## Handing a session over
+
+One command gives the work of an agent session to another one. An agent whose context is nearly full runs it with the
+name of its own node, and a fresh successor starts in the next tmux window:
+
+```sh
+shared-compute handoff to desktop --brief-file - <<'EOF'
+Task, in the user's words: ...
+State, decisions, what still runs, next steps, traps: ...
+EOF
+```
+
+With the name of another own machine the session moves there. Claude Code resumes its conversation; every other agent,
+and any with `--fresh`, starts new from the record and the brief. That machine needs `[handoff] enabled = true`, `jobs`
+for this one, tmux and the agent. The project folder goes in a workspace pass where both machines share it
+([One project on several machines](#one-project-on-several-machines)), else the uncommitted work goes as a patch that
+the record names.
+
+- Outside an agent session, `--session AGENT:ID` names the one to hand over (`shared-compute sessions`).
+- The old session keeps running: close it when it is no longer needed. Its unread and later messages go to the successor
+  for 7 days, until a person types in the old one.
+- When something fails, the command says at which step, the old session is as it was, and the command can run again.
+- `shared-compute handoff now` moves every live session to the best own machine the same way.
+
+The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the
+successor names it.
 
 ## Runners (VMs, containers, devices)
 
@@ -610,7 +698,8 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
 
 - **Handoff** starts by itself only on Linux: at a low battery, and at a shutdown with runit, or with logind or elogind
   and `dbus-monitor`. The daemon's log says when the shutdown trigger is missing. `shared-compute handoff` works
-  everywhere.
+  everywhere, but a Windows node opens no sessions, since it has no tmux: `handoff to` itself prints the command that
+  starts the successor by hand there.
 
 ## Removal
 

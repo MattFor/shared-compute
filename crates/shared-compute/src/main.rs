@@ -123,9 +123,24 @@ enum Cmd {
 		/// Only the members of this group.
 		#[arg(long, value_name = "NAME")]
 		group: Option<String>,
+		/// CPUs the job would ask for (`run --cpus`).
+		#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+		cpus: Option<u32>,
+		/// GPUs the job would ask for (`run --gpus`).
+		#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+		gpus: Option<u32>,
 		/// Requirements.
-		#[arg(required = true)]
+		#[arg(required_unless_present_any = ["cpus", "gpus"])]
 		needs: Vec<String>,
+	},
+	/// Take no new jobs here, this machine's own agents' too; running ones go on. Ends with --off or a daemon restart.
+	Drain {
+		/// Take new jobs again.
+		#[arg(long)]
+		off: bool,
+		/// Return when no job is left here, or after SECS (exit 1).
+		#[arg(long, value_name = "SECS", conflicts_with = "off")]
+		wait: Option<u64>,
 	},
 	/// Live agent sessions (this node, or every node with --all).
 	Sessions {
@@ -212,11 +227,16 @@ enum Cmd {
 		#[arg(long)]
 		hidden: bool,
 	},
-	/// Recent and running jobs.
-	Jobs,
-	/// Stop a job.
+	/// Recent and running jobs; the output and the end of detached ones.
+	#[command(args_conflicts_with_subcommands = true)]
+	Jobs {
+		/// What to do (default: list them).
+		#[command(subcommand)]
+		cmd: Option<JobsCmd>,
+	},
+	/// Stop a job, or every job of an array.
 	Cancel {
-		/// Job id or a unique prefix.
+		/// Job or array id, or a unique prefix.
 		job: String,
 	},
 	/// Lend storage: move files to a node with free disk and back.
@@ -246,7 +266,7 @@ enum Cmd {
 		#[arg(long)]
 		active: bool,
 	},
-	/// Move this machine's live agent sessions to another own machine, as a shutdown does (`[handoff]`).
+	/// Hand agent sessions over to another own machine, or one to a successor here.
 	#[command(subcommand)]
 	Handoff(HandoffCmd),
 	/// Recent messages sent or delivered here.
@@ -334,8 +354,34 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum HandoffCmd {
-	/// Open every live session here on the best own machine now; the sessions here keep running.
+	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
 	Now,
+	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It keeps running here.
+	To(HandoffTo),
+}
+
+#[derive(Debug, clap::Args)]
+struct HandoffTo {
+	/// An own machine with `[handoff] enabled`, or this one.
+	node: String,
+	/// The session to hand over (AGENT:ID); default: the one this command runs in.
+	#[arg(long, value_name = "AGENT:ID")]
+	session: Option<String>,
+	/// What the successor must know: the task in the user's words, the state, decisions, next steps, traps.
+	#[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
+	brief: Option<String>,
+	/// Read the brief from FILE (`-`: stdin).
+	#[arg(long, value_name = "FILE")]
+	brief_file: Option<PathBuf>,
+	/// Agent to open; default: the session's own.
+	#[arg(long, value_name = "NAME")]
+	agent: Option<String>,
+	/// Start a new conversation from the record and the brief instead of resuming.
+	#[arg(long)]
+	fresh: bool,
+	/// Run no workspace pass first: the uncommitted work goes as a patch beside the record.
+	#[arg(long)]
+	no_sync: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -487,6 +533,16 @@ struct RunArgs {
 	/// Memory the job needs (16G, 512M, plain numbers are MB).
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	mem: Option<u64>,
+	/// CPUs the job needs (default: the node's jobs.cpus_per_job; at most its jobs.max_cpus_per_job).
+	#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+	cpus: Option<u32>,
+	/// GPUs of one model the job needs for itself alone; it sees no other.
+	#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+	gpus: Option<u32>,
+	/// Run next to other --shared jobs of the same files, in one copy of them; implies --no-return, --out still
+	/// brings files back.
+	#[arg(long)]
+	shared: bool,
 	/// Disk the job needs beyond its inputs.
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	disk: Option<u64>,
@@ -511,6 +567,25 @@ struct RunArgs {
 	/// Only show where it would run.
 	#[arg(long)]
 	dry_run: bool,
+	/// Hand the job to the daemon and print its id: it goes on without this command, and across restarts.
+	#[arg(long)]
+	detach: bool,
+	/// Run it again at most N times when its machine or a transfer was lost; the command must bear running twice.
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
+	retries: u32,
+	/// No message to this agent session at the end.
+	#[arg(long, requires = "detach")]
+	quiet: bool,
+	/// Run it N times: `{}` in CMD and --out, and SC_ITEM, are 0 to N-1. Files come back only with --out.
+	#[arg(long, value_name = "N", requires = "detach", conflicts_with = "each",
+		value_parser = clap::value_parser!(u32).range(1..=sc_proto::api::ARRAY_MAX as i64))]
+	array: Option<u32>,
+	/// Run it once for each line of FILE (`-`: stdin), as --array does; empty lines are left out.
+	#[arg(long, value_name = "FILE", requires = "detach")]
+	each: Option<PathBuf>,
+	/// Most jobs of the array at once (default: as many as the machines take).
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
+	parallel: u32,
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
@@ -520,6 +595,28 @@ struct RunArgs {
 	/// The command: several words run directly, one word with spaces runs with sh -c.
 	#[arg(required = true, trailing_var_arg = true, value_name = "CMD")]
 	cmd: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCmd {
+	/// Print the output of a detached job; of an array, that of each job that ran.
+	Log {
+		/// Job or array id, or a unique prefix.
+		job: String,
+		/// Go on until the job ends.
+		#[arg(long)]
+		follow: bool,
+	},
+	/// Wait until detached jobs or arrays ended. Exits with the code of the first one that failed (125: not by its
+	/// command), 124 at the time limit, else 0.
+	Wait {
+		/// Job or array ids, or unique prefixes.
+		#[arg(required = true, value_name = "JOB")]
+		jobs: Vec<String>,
+		/// Give up after SECS.
+		#[arg(long, value_name = "SECS")]
+		timeout: Option<u64>,
+	},
 }
 
 #[derive(Debug, Args)]
@@ -751,7 +848,21 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
-		Cmd::Where { needs, group } => return cmds::placement(&paths, ApiRequest::Caps { needs, group }, json).await,
+		Cmd::Where {
+			needs,
+			group,
+			cpus,
+			gpus,
+		} => {
+			let req = ApiRequest::Caps {
+				needs,
+				group,
+				cpus,
+				gpus,
+			};
+			return cmds::placement(&paths, req, json).await;
+		}
+		Cmd::Drain { off, wait } => return cmds::drain(&paths, !off, wait).await,
 		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
@@ -792,7 +903,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			guard::fence(&paths, hidden, [guard::pull_landing(dest.as_deref(), &path)?])?;
 			return jobs::pull(&paths, node, &path, dest).await;
 		}
-		Cmd::Jobs => cmds::jobs(&paths, json).await?,
+		Cmd::Jobs { cmd: None } => cmds::jobs(&paths, json).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Log { job, follow }),
+		} => jobs::log(&paths, &job, follow).await?,
+		Cmd::Jobs {
+			cmd: Some(JobsCmd::Wait { jobs, timeout }),
+		} => return jobs::wait(&paths, &jobs, timeout, json).await,
 		Cmd::Cancel { job } => {
 			let mut c = connect(&paths, true).await?;
 			let job = sc_mcp::resolve_job(&mut c, &job).await?;
@@ -807,6 +924,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
 		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
+		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
 		Cmd::Integrate {
 			agents: names,
 			write,
@@ -1142,6 +1260,7 @@ fn say_cancelled(jobs: &[sc_proto::api::JobSummary], doing: &str) {
 	for j in jobs
 		.iter()
 		.filter(|j| !matches!(j.state.as_str(), "exited" | "failed" | "cancelled"))
+		.filter(|j| !j.stays)
 	{
 		let on = if j.executor.is_empty() {
 			"not placed yet"
@@ -1541,7 +1660,7 @@ mod tests {
 			panic!("not run")
 		};
 		assert_eq!((r.group.as_deref(), r.on.as_deref()), (Some("team"), Some("beta")));
-		let Cmd::Where { group, needs } = parse(&["where", "--group", "team", "gpu/nvidia"]).cmd else {
+		let Cmd::Where { group, needs, .. } = parse(&["where", "--group", "team", "gpu/nvidia"]).cmd else {
 			panic!("not where")
 		};
 		assert_eq!(

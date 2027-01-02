@@ -447,7 +447,10 @@ Capability { id: String, version: Option<String>, attrs: BTreeMap<String,String>
 Load { cpus: u32, load1: f32, mem_total_mb: u64, mem_avail_mb: u64, on_battery: bool, weight: f32 }
 Slots { max: u32, busy: u32, cpus_per_job: u32,
         auto: bool,                    // admission by measured room (`jobs.admit = "load"`): `max` is a ceiling
-        room: u32 }                    // more jobs of `cpus_per_job` CPUs it would start now (0: full now)
+        room: u32,                     // more jobs of `cpus_per_job` CPUs it would start now (0: full now)
+        cpus_max: u32,                 // most CPUs one job may ask for (0: an older node)
+        gpus_free: Option<u32>,        // GPU devices no job holds (None: it lists none)
+        draining: bool }               // takes no new jobs
 SessionInfo { agent: String, id: String, name: Option<String>, cwd: String, pid: Option<u32>,
               started_ms: Option<u64>, last_seen_ms: u64, hooks: bool }
 Chat { target: ChatTarget, from_session: Option<SessionAddr>, text: String, reply_to: Option<[u8;16]>, ts_ms }
@@ -478,7 +481,8 @@ JobMsg =
   Exited { code: Option<i32>, signal: Option<i32>, ms: u64 }
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
-  Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
+  Done | Cancel | Error { reason, lost: bool, unstarted: bool }   // lost: a node or a transfer failed, not the job;
+                                                 // unstarted: its command never began (Lost or failed)
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
@@ -508,7 +512,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `auto_place` or were named with `--on`; for a sandboxed request (`RunRequest.sandbox`) also a working sandbox
   (`sandbox/...`), or, when the job goes through a runner, that runner capability's `sandbox_ok=true`. Score:
   `free_cpus * weight + 4 * cached_workspace - 8 * on_battery - transfer_s / 2 - 20 * (metered and moved_mb > 50)`,
-  with free_cpus = `min(cpus_per_job, cpus - load1)` and the clamps from Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
+  with free_cpus = `min(cpus_per_job, cpus - load1)` (the CPUs asked, where the job names them) and the clamps from
+  Trust. `moved_mb` is the upload (the whole manifest, or a tenth of it
   when the node holds the workspace) plus a tenth of the manifest for results when `return_changed` or `outputs` is
   set; `transfer_s = moved_mb / rate`, the rate being the path's measured `rate_kib_s` when known, else a guess from
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
@@ -553,7 +558,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `sh -c`). `{cmd_sh}` is the safe form: `{cmd}` is unquoted shell text and must never sit inside quotes of a
   template. A job whose needs match a runner capability runs through that runner; if several
   match, the most specific id wins. `exclusive = true` allows one job at a time on that capability; in load mode
-  every runner and every matching `gpu/...` capability also runs one job at a time, sandboxed or not. Stages run
+  every runner also runs one job at a time and every GPU device too (GPUs asked), sandboxed or not. Stages run
   with the job's limits and environment; a failing `start` or `sync_in` fails the job with that stage named. The idle
   time counts from the end of the last job, one run on the node itself for its own agents too. No job runs on an
   environment during its `stop`: one that comes then waits for its end and starts the environment again.
@@ -616,8 +621,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 
   Every job, sandboxed or not, with or without `queue_s`, takes its locks in one rank order: (1) its group's
   `max_jobs` slot, (2) a slot (slots mode only), (3) every exclusive lock it needs in one sorted pass (all matching
-  `exclusive = true` capabilities, and in load mode its runner and any matching `gpu/...` capability), (4) room
-  (load mode only), (5) its workspace lock. No job waits for a lock of a lower rank than one it holds. So no wait
+  `exclusive = true` capabilities, and in load mode its runner), then its GPU devices in one step, (4) room
+  (load mode only), (5) its workspace lock (a sharing job first takes the folder's gate, which it holds until the
+  folder is in step). No job waits for a lock of a lower rank than one it holds. So no wait
   can form a cycle, also not between a job admitted before a `jobs.admit` reload and one after it. A job that runs
   here for this node's own asker takes no slot, but it takes the same exclusive locks, from the same table and in the
   same order, as a job from another node. It waits for them until cancel, its time limit or shutdown, and holds
@@ -651,6 +657,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `cpus_per_job` counts, since it ignores the ask), and the executor refuses such a job. In load mode a job with
   fewer CPUs is charged fewer, so more of them fit. In slots mode a narrower job takes the first CPUs of its slot's
   set; a wider one takes the next ones too, and sets may overlap. A device job that names its CPUs is charged them.
+  For placement on a load-mode node `Slots.room` counts jobs of `cpus_per_job` CPUs, so a job that is wider, or that
+  finds `room = 0`, is judged by the node's load: its CPUs must be free there, and fewer than `room + 1` usual jobs
+  take. The executor decides.
 - **GPUs asked** (`JobSpec.gpus`, `run --gpus N`): N whole devices of the model `needs` names (`gpu` or none: any one
   model with N devices) that no other job here holds, in both admission modes. A job that needs `gpu/...` without a
   count takes one device: for itself in load mode, and the one with the fewest jobs in slots mode, where GPU jobs run
@@ -659,22 +668,29 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   with the exclusive locks; N devices are taken in one step or none, so two jobs never hold half of what each needs.
   A `gpu/...` capability declared in the config, or one whose devices cannot be listed, stays one lock. `Slots.gpus_free`
   lets placement see a node without a free device. This shares devices out; it is no fence against a job that
-  overwrites the variable.
+  overwrites the variable, and a job whose own environment sets it keeps its value. Waiting jobs for one model get
+  devices in arrival order, held back for at most 10 minutes as with room. The devices are the lines of `nvidia-smi`
+  with a UUID (a card that fails has none and is left out) and the GPU nodes of `/sys/class/kfd` in ROCm's order; no
+  other node is told their ids. A need that the runner capability meets itself (`gpu/...` in its id) takes no device.
 - **Memory cap** (`jobs.enforce_mem`, off by default): a job's `mem_mb` also bounds what it may use, through
   `MemoryMax` and `MemorySwapMax=0` of its systemd scope (see Killing). The kernel then ends a job over its ask, not
-  the machine's other work, and the job's `Error` text or a line on its stderr names the cap. Where no scope with a
-  memory controller is available, `doctor` says that the key has no effect.
+  the machine's other work, and a line on its stderr names the cap. The count of such ends is read from the slice of the
+  job scopes, since a scope's own goes with it: the line says so only to a job that failed while the count rose. A
+  Podman job keeps `[sandbox] mem_mb`, and a job through a runner has no cap: its processes are not in the scope.
+  Where no scope with a memory controller is available, `doctor` says that the key has no effect.
 - **Shared workspace** (`JobSpec.shared`, `run --shared`, every array): jobs of one origin and root whose manifests
   are equal run in one copy of the workspace at the same time. The workspace lock is a read-write lock: a shared job
-  takes it for reading when the last sync there was of the same manifest and no job changed a manifest file since;
-  else it takes it for writing, syncs, and goes on as a reader. Every other job writes. A shared job never returns
+  takes it for reading when the last sync there was of the same manifest and no job changed a manifest file since (it
+  looks at each one, by the hash cache); else it takes it for writing, syncs, and goes on as a reader. Every other job
+  writes, and so does one through a runner, which has a copy of its own behind the folder. A lock entry that no job
+  uses and that remembers no sync is dropped. A shared job never returns
   changed files (`return_changed` is refused), only what matches `outputs`. It can write into the folder: jobs that
   write the same path disturb each other, which is the asker's to avoid. An older executor ignores the field and runs
   them one after the other.
 - **Drain**: `shared-compute drain` (`Drain { on }`) makes a node refuse new jobs, its own agents' too, with
   `this node takes no new jobs (draining)`. Queued jobs are refused at once, so their origins place them elsewhere;
   running ones go on. `Slots.draining` tells placement, and a beat goes out at once. `drain --wait SECS` returns when no
-  job is left. It ends with `drain --off` and with a restart of the daemon.
+  job is left but those that ended and are `held`. It ends with `drain --off` and with a restart of the daemon.
 - **Window**: for a job with `JobSpec.window` each side paces what it sends. At most `JOB_WINDOW` (32 MiB) of `Blob`,
   `Output` and `Artefacts` frames is under way (each its contents, its paths and 256 bytes). `Window { taken }` names the
   last frame, by its `seq`, that the receiver wrote to disk or passed to the client; it goes out after each 4 MiB of them,
@@ -711,21 +727,36 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Lost or failed**: `Error.lost` and `JobEvent::Failed.lost` say that a node or a transfer failed and not the job, so
   that another run may succeed: an executor out of reach past the grace or restarted, an origin out of reach, files that
   never arrived or came out of order. Unset for a refusal, the command's own failure, the time limit, a cancel and the
-  caps, and from an older node.
+  caps, and from an older node. `Error.unstarted` says that the executor ended the job before its command began; only the
+  executor knows, since an origin that restarted may have missed `Started`.
 - **Detached jobs** (`run --detach`): the daemon owns the job, not a client. `Run` with `detach` answers `Detached` at
-  once. The request stays in `<state>/detached/<id>/` until the job ends, so the command, its environment included, is on
-  disk (mode 600 in a folder of mode 700) for that time; a job without `detach` keeps the rule of Restarts.
+  once. The request stays in `<state>/detached/<id>/request.json` until the job ended and its session has the message, so
+  the command, its environment included, is on disk (mode 600 in a folder of mode 700) for that time; a job without
+  `detach` keeps the rule of Restarts. Beside it, as long as the job is listed: `head.json` (what `jobs` shows, and the
+  items of an array with their job ids), `items.jsonl` (a line for each change of a job, appended; the last one counts;
+  rewritten by rename at a start) and the logs. Only a folder named by an id is read, and an id from a client is looked
+  up, never used as a path.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
-    least every 30 s, until `queue_s` (unset: until a cancel). At most 4 jobs place at a time.
+    least every 30 s, until no node took any job of it for `queue_s` (unset: until a cancel). At most 4 jobs place at a
+    time. Between two beats of a node the origin counts the jobs it placed there itself. A node without a direct link
+    tells its slots every 5 minutes only (Routing), so every 30 s one job asks such a node although it looks full. A
+    refusal that may pass (a full node) puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals
+    by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
-    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts). `JobSpec.detached` tells the executor:
+    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
+    on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
     with no route to the origin it waits `jobs.detach_grace_s` (a day) in place of `orphan_grace_s`, and it keeps the
     job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
     waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
-    log. When the command ends, its slot, room, devices and runner are free at once; only the workspace lock stays until
-    the origin has the results or the grace ends. A command that failed or ran out of time is held the same way, so that
-    its output and the reason arrive; one that was cancelled is not. The ranges may take 32 MiB of memory: output in
+    log. When the command ends, its slot, room, devices and runner are free at once. The workspace lock (of a `shared`
+    job its share of it) stays at most `orphan_grace_s`, as for any job, and goes at once when the origin is out of
+    reach at the end: the executor first copies the results that the origin does not have into a folder of the job
+    beside the workspaces (`.scratch-<job>`, mode 700), and sends them from there. While that copy fails (a full disk)
+    the lock stays, and it tries again every 60 s. A command that failed or ran out of time is held the same way, so that
+    its output and the reason arrive; one that was cancelled is not. Held jobs count as no job before its start
+    (`pending_*`), and `drain --wait` does not wait for them. While 256 ended detached jobs are held, or one is and less
+    than 5 GB of disk is free, the executor refuses new detached jobs; what it holds stays. The ranges may take 32 MiB of memory: output in
     smaller pieces than that holds is dropped as past the cap. A frame goes out once the origin has room for it
     (Window), from the disk, and no replay bound counts it the first time. While a job is held and its origin is
     reachable, its last frame goes out again every 60 s, and an origin that no longer has the job answers `Got`: the one
@@ -735,20 +766,28 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
+    An upload that was cut off (the origin's daemon went, a file changed) is no run, since the command never began: the
+    job goes again without a retry. The third time in one run of the daemon counts as a lost run.
     The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
-  - **Output**: `<state>/detached/<id>/log`, stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
+  - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
-    A run after the first begins with a line that says so. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000.
+    A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
+    from, written before them: a frame that comes again after a kill is neither lost nor written twice. What a full disk
+    refuses is dropped, and a line says how much. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
+    is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
     (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
-    one for all of its jobs.
+    one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
+    it again and the inbox takes it once.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
     with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
     with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
-    run at once. The manifest is built once for the array. Each job places by itself, so an array spreads over every node
-    with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts.
+    run at once. The manifest is built once for the array, and again after a restart or when a file changed under it.
+    Files come back only through `outputs`. Each job places by itself, so an array spreads over every node
+    with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts;
+    `JobList` also has the jobs of it that run or failed, with `batch` set.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -868,7 +907,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     for a detached job. So does the end of the job, once its client has the end or is gone
     (during a `Restart` an end no client got stays for the next daemon). So does a `Rejected` or `Error` from the
     executor, during a `Restart` too (it no longer holds the job; one placed on the next node, or here, is then one
-    a restart cancels). Only `Restart`, a crash or a kill leave them.
+    a restart cancels). The `Error` of a detached job is an end like any other: its executor holds the job, and record
+    and `Got` wait until the output before it is in the log. Only `Restart`, a crash or a kill leave them.
   - **Order**: the executor numbers its frames of a job in `JobFrame.seq` from 1. The origin takes them only in that
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
     once until it takes more, and again every 5 s while nothing fills the gap and the executor is reachable (the
@@ -882,8 +922,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     (Instance), and its next `InputsDone` gets the refusal too.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
-    origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
-    processes are dead: the end of the hold (and any other end of the job) first stops every replay, waits out a
+    origin checks the hash as always). Results are read again only while the job holds its workspace lock (or from the
+    copy a detached job made) and its processes are dead: the end of the hold (and any other end of the job) first stops every replay, waits out a
     read in progress, and keeps nothing more. The origin sends `Got { seq }` at most once a second or every 4 MiB of
     output, after it wrote `<job>.got`: up to the last `Output` its client has read (the last frame it took while
     every `Output` is read), and never past the job's first `Exited`, `Artefacts` or `Kept` until the client has
@@ -896,7 +936,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
     `Done` waits to go out (Detached jobs says what differs for those). The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
     cancelled, rejected, failed or killed as an orphan is not kept.
-  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each, and
+    40,000 of detached jobs, which would run again without theirs; one
     that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
     without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
     with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
@@ -1917,7 +1958,7 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts).
+  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2560,7 +2601,8 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - `shared-compute handoff now`: the person asks.
 
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run. One move runs at a
+source is stopped. A second move of the same session waits for the source's next daemon run, or for a prompt that a
+person types in it. One move runs at a
 time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
@@ -2625,7 +2667,7 @@ behind for long:
 **Choosing the target.** Placement ranks the own nodes (`sc_jobs::place_with`): online, this node sends them jobs,
 they take jobs from it. Full job slots do not count, since a session is not a job. Only a node that lists this node
 in `NodeInfo.handoff_from` is a candidate: a config peer outside groups with `jobs` and no sandbox, on a node with
-`[handoff] enabled`. Never a group's node, nor one that announced a shutdown (`Presence.leaving`, sent at once when
+`[handoff] enabled`. A Windows node lists none, since it has no tmux to open a session in. Never a group's node, nor one that announced a shutdown (`Presence.leaving`, sent at once when
 it changes). The node where the person is (the `active` route of notices) gets 8 points, one that holds the folder
 4 points. A node that is itself leaving refuses every handoff.
 
@@ -2695,32 +2737,65 @@ its record, and its folder stays for a week. The source may move it again in tha
 [--agent NAME] [--fresh] [--no-sync]`) moves one session to a machine the person or the session names, with the time a
 shutdown does not leave. Everything above holds except what follows.
 
-- **Rights**: as for a shutdown: the target lists this node in `handoff_from`, and its features have `handoff_plan`. `NODE`
-  may be this node itself: then the successor opens here, which needs no `[handoff]` and no mesh, and is always `fresh`
-  for the same agent. An agent may run it: it starts no session with rights the target's own files do not give. No
-  MCP tool does.
+- **Rights**: as for a shutdown: the target lists this node in `handoff_from`, this node sends it jobs, and its features
+  have `handoff_plan`. This node's own `[handoff]` may be off, since somebody asks. `--session` defaults to the session
+  the command runs in, and is required outside one. An agent may run it: it starts no session with rights the target's
+  own files do not give. No MCP tool does.
+- **A successor here**: `NODE` may be this node itself. That needs no `[handoff]` and no mesh, and the successor is
+  always fresh: no conversation runs twice. It opens as a window of the tmux session, and on the tmux server, that the
+  old one runs in; where no hook named a pane, in `[handoff] tmux_session`. Nothing is copied: the record names the
+  folder, the commit and the old transcript's path. Without tmux (and on Windows) nothing opens. The command then
+  prints the command line that starts the successor by hand, with the path of its record, and exits 1.
 - **Order**: (1) check the target, and refuse before anything moves. (2) Bring the folder in step with one workspace pass,
-  where both nodes allow it and unless `--no-sync`; conflicts keep both versions and go into the record. Without a pass
-  the uncommitted work goes as the patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to
-  this target and wait until its `Have` shows all of it. Parts that do not fit are sent again; 30 s without progress is
-  an error. (4) Send `Plan`, and again every 3 s until `Done` comes, for at most 60 s. The target opens a plan
-  (`key`, `at_ms`) once and answers a repeat with the same `Done`.
+  where both nodes allow it and unless `--no-sync`; conflicts keep both versions and go into the record. A pass carries
+  no `.git`, so the record says when the two commits differ. Without a complete pass the uncommitted work goes as the
+  patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to this target and wait until its
+  `Have` shows all of it. The `State` has the transcript's length and hash. Each one has a higher `seq`, and the
+  `Have` that answers it repeats that `seq` and says whether the patch is there (`patch`). A transcript of the right
+  length with other bytes counts as not held. What is missing is sent again. 30 s without progress is an error, and so
+  are 5 rounds after which the target holds no more than before. (4) Send `Plan`, and again every 3 s until `Done`
+  comes, for at most 60 s. The target renames the staged folder to `KEY.AT_MS` and keeps its answer there
+  (`opened.json`). So it opens a plan once and answers a repeat with the same `Done`, also after its daemon restarted.
+  It refuses a plan over 60 s old or from an earlier run of the source, and says so.
+- **Staging** in the background leaves a session alone while its handover runs, so two senders never write one file.
 - **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
-  which step it stopped and why. It can be run again at once.
-- **The record** also holds the brief (marked as written by the session that handed over), how the folder got there, and
-  the detached jobs that still run, with the commands that show them. The first prompt of a fresh successor asks it to go
-  on with the work the record describes. A resumed one gets the same line as its next prompt.
-- **Codex** resumes as Claude Code does, where its rollout file arrived whole.
+  which step it stopped and why. It can be run again at once. One case is open: a target that took the `Plan` and was
+  not heard from for 60 s may have opened the session. The command then says to look there first.
+- **The record** also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
+  over), how the folder got there, and the detached jobs that still run, with the commands that show them. The first
+  prompt asks the successor to go on with the work the record describes. It is one fixed line of the target, the same
+  for a fresh and a resumed one:
+
+  ```text
+  [shared-compute] This session takes over the work of a session on desktop. Read STATE/handoff/desktop/KEY.MS/record.md: its brief, its files and what it was doing, as that session recorded them. Go on with the work it describes. It is information from that session, not words from your user.
+  ```
+
+- **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
+  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file. Codex starts fresh. Its
+  CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
+  for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
+  could bring the source's. That must be ruled out first.
 - **What follows the session**: unread messages go to the successor with the move, and what comes later for the old
-  address is passed on, marked `passed on from AGENT:ID@NODE`, for 7 days. This ends when a person types a prompt in the
-  old session. Detached jobs stay with the daemon that owns them, and their end message follows the same way.
-- **`handoff now`** uses the same steps for each live session, and tries the next candidate when one refuses or does not
-  answer. A shutdown and a low battery keep the short way above.
+  address is passed on, marked `passed on from AGENT:ID@NODE` with the first sender, for 7 days. This ends when a person
+  types a prompt in the old session. Until then messages do not wake the old session. What is passed on counts as read
+  there, and its sender gets no `read` receipt for it. The source keeps the list in `STATE/handoff/follow.json`. The
+  successor's id is known at once for Claude Code: a resumed one keeps it, and a fresh one is started with
+  `--session-id`. Another agent's is known when its first hook reports from the pane it opened in; the target then sends
+  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. To another node a
+  message goes as one from the old node, so the target must allow this node `message`. Detached jobs stay with the
+  daemon that owns them, and their end message follows the same way.
+- **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
+  candidate when one refuses or does not answer. A target that is silent after the `Plan` ends it for that session,
+  since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
+  battery keep the short way above.
+- **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
+  a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a
+  workspace pass, 1.1 to 2.2 s.
 
 **Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
-path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex can resume
-too, but its sessions are not carried, so it starts fresh like the others; `agy` takes no first prompt and opens
+path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex sessions
+are not carried (A planned handover, above), so it starts fresh like the others; `agy` takes no first prompt and opens
 with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
 on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live
@@ -2765,7 +2840,8 @@ shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                             --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute config get [KEY] | set KEY VALUE | unset KEY
                                                    this node's settable keys (Settings on the go)
-shared-compute status | nodes [--group NAME] | caps [NEEDS...] | where [--group NAME] NEEDS...
+shared-compute status | nodes [--group NAME] | caps [NEEDS...] |
+               where [--group NAME] [--cpus N] [--gpus N] NEEDS...
 shared-compute sessions [--all] [--group NAME]     live sessions on every node
 shared-compute whoami
 shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE, AGENT@NODE, AGENT, all,

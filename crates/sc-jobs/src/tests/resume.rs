@@ -377,7 +377,14 @@ async fn an_origin_asks_for_its_running_jobs_when_their_node_is_back() {
 		crate::job_msg_name(&asked)
 	);
 	let reason = crate::not_held(job);
-	say(0, JobMsg::Error { reason, lost: true });
+	say(
+		0,
+		JobMsg::Error {
+			reason,
+			lost: true,
+			unstarted: false,
+		},
+	);
 	let ended = tokio::time::timeout(Duration::from_secs(10), run)
 		.await
 		.expect("it ends");
@@ -1521,6 +1528,7 @@ async fn a_refusal_leaves_no_record_behind() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
+		unstarted: false,
 	};
 	o.deliver("gamma", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
@@ -1570,6 +1578,7 @@ async fn an_origin_asks_again_for_a_gap_nobody_filled() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
+		unstarted: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 9, msg });
 	let err = run.await.unwrap().unwrap_err();
@@ -1593,6 +1602,7 @@ async fn a_job_that_fails_during_a_restart_keeps_no_record() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
+		unstarted: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());

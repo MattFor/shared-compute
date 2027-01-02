@@ -1,9 +1,10 @@
 //! Placement: which node runs a job, and through which runner.
 
 use crate::admit::reserve;
+use crate::gpu;
 use sc_config::{CapabilityConfig, Config};
 use sc_proto::api::{Candidate, NodeStatus, RunRequest};
-use sc_proto::{CapState, Capability, Load, PathInfo, Requirement};
+use sc_proto::{CapState, Capability, Load, NodeInfo, PathInfo, Requirement};
 
 /// Most CPUs placement credits a node with, whatever it reports.
 const MAX_CPUS: u32 = 256;
@@ -145,9 +146,15 @@ fn score(
 	}
 	let mut score = 0.0;
 	// A job a runner or GPU there runs is admitted by that device's own slot, not by the node's measured room.
-	// A sandboxed job gets no device bypass.
-	let device = (!req.sandbox)
-		.then(|| needs.ok().and_then(|n| own_device(&i.caps, n)).map(|c| c.id.clone()))
+	// A sandboxed job gets no device bypass, and one that names its CPUs needs room for them.
+	let gpu = || req.gpus.and_then(|_| gpu::models(&i.caps, &[]).first().copied());
+	let device = (!req.sandbox && req.cpus.is_none())
+		.then(|| {
+			needs
+				.ok()
+				.and_then(|n| own_device(&i.caps, n).or_else(gpu))
+				.map(|c| c.id.clone())
+		})
 		.flatten();
 	match needs {
 		Err(e) => exclude(&mut c, format!("bad requirement: {e}")),
@@ -165,6 +172,7 @@ fn score(
 			}
 			let runner = best_runner(&i.caps, needs);
 			c.runner = runner.map(|cap| cap.id.clone());
+			gpu_room(i, req, &gpu::needs(needs, runner), is_self, &mut c, &exclude);
 			if req.sandbox && asks_root(needs) {
 				exclude(&mut c, crate::NO_ROOT.into());
 			}
@@ -222,6 +230,24 @@ fn score(
 		n => n.min(cpus),
 	};
 	let s = &i.slots;
+	if s.draining {
+		exclude(&mut c, crate::DRAINING.into());
+	}
+	// An older node says no `cpus_max` and ignores the ask.
+	let most = match (s.cpus_max, s.cpus_per_job) {
+		(0, 0) => l.cpus,
+		(0, n) | (n, _) => n,
+	};
+	if let Some(n) = req.cpus.filter(|n| *n > most) {
+		exclude(&mut c, format!("asks {n} CPUs, one job gets at most {most} there"));
+	}
+	// A load that is not a number counts as fully busy; a negative one as idle.
+	let load1 = if l.load1.is_finite() {
+		f64::from(l.load1).max(0.0)
+	} else {
+		f64::from(cpus)
+	};
+	let width = req.cpus.map_or(per_job, |n| n.min(cpus - reserve(cpus, false)).max(1));
 	// A load-mode node's room leaves out what it keeps for a person; take that off where this node sees one.
 	let room = if seen.in_use {
 		let more_kept = reserve(cpus, true) - reserve(cpus, false);
@@ -229,9 +255,17 @@ fn score(
 	} else {
 		s.room
 	};
+	// `room` counts jobs of `cpus_per_job` CPUs: for one that names its own, the load says whether it may fit.
+	let fits = match req.cpus {
+		Some(_) if width > per_job || room == 0 => {
+			f64::from(width) <= f64::from(cpus - reserve(cpus, seen.in_use)) - load1
+				&& u64::from(width) < (u64::from(room) + 1) * u64::from(per_job.max(1))
+		}
+		_ => room > 0,
+	};
 	if s.max == 0 {
 		exclude(&mut c, "runs no jobs".into());
-	} else if s.busy >= s.max || (s.auto && room == 0 && device.is_none()) {
+	} else if s.busy >= s.max || (s.auto && !fits && device.is_none()) {
 		let why = if s.auto { "full now" } else { "no free slot" };
 		if req.queue_s.is_some() {
 			c.notes.push(format!("{why}: would queue"));
@@ -240,6 +274,8 @@ fn score(
 		}
 	} else if let Some(d) = device.as_ref().filter(|_| s.auto) {
 		c.notes.push(format!("{d} takes it by its own slot"));
+	} else if s.auto && req.cpus.is_some() {
+		c.notes.push(format!("room for its {width} CPUs"));
 	} else if s.auto {
 		let more = room.min(s.max - s.busy);
 		c.notes
@@ -262,13 +298,7 @@ fn score(
 		exclude(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
 	}
 
-	// A load that is not a number counts as fully busy; a negative one as idle.
-	let load1 = if l.load1.is_finite() {
-		f64::from(l.load1).max(0.0)
-	} else {
-		f64::from(cpus)
-	};
-	let mut free = f64::from(per_job).min(f64::from(cpus) - load1).max(0.0);
+	let mut free = f64::from(width).min(f64::from(cpus) - load1).max(0.0);
 	let kept = reserve(cpus, true);
 	if seen.in_use {
 		free = free.min(f64::from(cpus) - load1 - f64::from(kept)).max(0.0);
@@ -333,6 +363,46 @@ fn score(
 	}
 	c.score = score;
 	c
+}
+
+/// Whether node `i` has the GPUs `req` asks for, by the count of each model and the devices no job holds there. `needs`
+/// are its `gpu/...` ones.
+fn gpu_room(
+	i: &NodeInfo,
+	req: &RunRequest,
+	needs: &[&Requirement],
+	is_self: bool,
+	c: &mut Candidate,
+	exclude: &dyn Fn(&mut Candidate, String),
+) {
+	if req.gpus.is_none() && needs.is_empty() {
+		return;
+	}
+	let models = gpu::models(&i.caps, needs);
+	let n = req.gpus.unwrap_or(1);
+	let count = |c: &&Capability| c.attrs.get("count").and_then(|n| n.parse().ok()).unwrap_or(1);
+	let most: u32 = models.iter().map(count).max().unwrap_or(0);
+	if req.gpus.is_some() && n > most {
+		return exclude(c, format!("asks {n} GPUs of one model, there are {most}"));
+	}
+	let Some(free) = i.slots.gpus_free else {
+		// An older node, or GPUs it cannot tell apart: one is a lock there, more would be shared.
+		if n > 1 {
+			exclude(c, "hands out no set of GPUs".into());
+		}
+		return;
+	};
+	// In slots mode jobs without a count run side by side. Only these two kinds are counted in `gpus_free`.
+	let counted = |c: &&Capability| c.id.starts_with("gpu/nvidia/") || c.id.starts_with("gpu/amd/");
+	if (i.slots.auto || req.gpus.is_some()) && free < n && models.iter().any(counted) {
+		let why = format!("{free} GPUs free, asks {n}");
+		// This node's own job waits for its devices.
+		if is_self || req.queue_s.is_some() {
+			c.notes.push(format!("{why}: would queue"));
+		} else {
+			exclude(c, why);
+		}
+	}
 }
 
 /// How the path to a node reads in notes, and its throughput in MB/s: measured when known, else a guess from the
@@ -804,6 +874,110 @@ mod tests {
 				.collect::<Vec<_>>(),
 			["a"]
 		);
+	}
+
+	#[test]
+	fn asked_cpus_gpus_and_draining_leave_nodes_out_with_a_reason() {
+		let gpu = |id: &str, count: u32| {
+			let mut c = cap(id, false, CapState::Ready);
+			c.attrs.insert("count".into(), count.to_string());
+			c
+		};
+		let mut big = node("big", 128, vec![gpu("gpu/nvidia/a", 6), gpu("gpu/nvidia/b", 2)]);
+		(big.info.slots.cpus_per_job, big.info.slots.cpus_max) = (16, 64);
+		big.info.slots.gpus_free = Some(3);
+		// An older node names neither.
+		let mut old = node("old", 128, vec![gpu("gpu/nvidia/a", 8)]);
+		old.info.slots.cpus_per_job = 8;
+		let ask = |cpus, gpus| RunRequest {
+			cpus,
+			gpus,
+			..Default::default()
+		};
+		let mut full = big.clone();
+		(full.info.slots.gpus_free, full.info.slots.auto) = (Some(0), true);
+		(full.info.slots.max, full.info.slots.room) = (8, 8);
+		let here = |me: &str| {
+			let r = RunRequest {
+				needs: vec!["gpu/nvidia/a".into()],
+				..Default::default()
+			};
+			place(std::slice::from_ref(&full), me, &r, 0.0, &|_| false).remove(0)
+		};
+		assert!(
+			here("big").eligible,
+			"its own job waits for a device: {:?}",
+			here("big").notes
+		);
+		assert!(!here("me").eligible, "another node's goes elsewhere");
+		let nodes = [big, old];
+		let see = |r: &RunRequest| place(&nodes, "me", r, 0.0, &|_| false);
+		let why = |c: &[Candidate], n: &str| get(c, n).notes.join("; ");
+
+		let c = see(&ask(Some(64), None));
+		assert!(get(&c, "big").eligible && get(&c, "big").score > 50.0, "{c:?}");
+		assert!(!get(&c, "old").eligible);
+		assert!(
+			why(&c, "old").contains("asks 64 CPUs, one job gets at most 8 there"),
+			"{c:?}"
+		);
+
+		let c = see(&ask(None, Some(7)));
+		assert!(
+			why(&c, "big").contains("asks 7 GPUs of one model, there are 6"),
+			"{c:?}"
+		);
+		assert!(why(&c, "old").contains("hands out no set of GPUs"), "{c:?}");
+		let c = see(&ask(None, Some(4)));
+		assert!(
+			!get(&c, "big").eligible && why(&c, "big").contains("3 GPUs free, asks 4"),
+			"{c:?}"
+		);
+		let c = see(&RunRequest {
+			queue_s: Some(9),
+			..ask(None, Some(4))
+		});
+		assert!(
+			get(&c, "big").eligible && why(&c, "big").contains("would queue"),
+			"{c:?}"
+		);
+		let c = see(&ask(None, Some(1)));
+		assert!(get(&c, "big").eligible && get(&c, "old").eligible, "{c:?}");
+
+		let mut off = nodes[0].clone();
+		off.info.slots.draining = true;
+		let c = place(&[off], "me", &ask(None, None), 0.0, &|_| false);
+		assert!(!c[0].eligible && why(&c, "big").contains("draining"), "{c:?}");
+	}
+
+	#[test]
+	fn a_load_mode_node_has_room_for_narrow_jobs_and_for_wide_ones_it_could_hold() {
+		let mut n = node("n", 32, vec![]);
+		n.info.slots = Slots {
+			max: 32,
+			busy: 1,
+			cpus_per_job: 8,
+			auto: true,
+			room: 2,
+			cpus_max: 32,
+			..Default::default()
+		};
+		n.info.load.load1 = 8.0;
+		let fits = |n: &NodeStatus, cpus| {
+			let r = RunRequest {
+				cpus: Some(cpus),
+				..Default::default()
+			};
+			place(std::slice::from_ref(n), "me", &r, 0.0, &|_| false)[0].eligible
+		};
+		assert!(fits(&n, 4) && fits(&n, 16));
+		assert!(!fits(&n, 30), "8 of 32 are busy");
+		n.info.slots.room = 0;
+		assert!(
+			fits(&n, 4),
+			"less than one usual job is left, maybe enough for a narrow one"
+		);
+		assert!(!fits(&n, 8));
 	}
 
 	#[test]

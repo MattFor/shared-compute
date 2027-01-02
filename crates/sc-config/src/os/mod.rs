@@ -167,6 +167,22 @@ impl CgroupKill {
 		self.bus.as_ref().is_none_or(|b| b.exists())
 	}
 
+	/// Whether a scope here can hold a job to an amount of memory.
+	pub fn has_memory(&self) -> bool {
+		std::fs::read_to_string(self.slice.join("cgroup.controllers"))
+			.is_ok_and(|c| c.split_whitespace().any(|c| c == "memory"))
+	}
+
+	/// How many processes the kernel ended for memory in the slice of the job scopes, those of scopes that are gone
+	/// too. Other programs' scopes there count as well.
+	pub fn oom_kills(&self) -> u64 {
+		std::fs::read_to_string(self.slice.join("memory.events"))
+			.unwrap_or_default()
+			.lines()
+			.find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
+			.unwrap_or(0)
+	}
+
 	/// Where a job scope's wrapper notes that `scope` started: the runtime folder, which jobs do not clean up, or
 	/// the temp folder without one.
 	pub fn started_token(&self, scope: &Path) -> PathBuf {

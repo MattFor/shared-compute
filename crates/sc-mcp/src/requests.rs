@@ -2,6 +2,7 @@
 
 use anyhow::{Result, bail};
 use sc_client::Client;
+use sc_config::text::glob_escape;
 use sc_proto::api::{ApiRequest, ApiResponse, RunRequest};
 
 /// The file name `fetch` saves a URL as: its last path segment with anything unusual replaced.
@@ -31,13 +32,6 @@ pub fn fetch_name(url: &str) -> String {
 /// POSIX single quoting.
 pub fn sh_quote(s: &str) -> String {
 	format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// `name` as an `outputs` glob matching only itself (the executor's globs take backslash escapes).
-pub fn glob_escape(name: &str) -> String {
-	name.chars()
-		.flat_map(|c| ("*?[]{}\\".contains(c).then_some('\\')).into_iter().chain([c]))
-		.collect()
 }
 
 /// What `fetch` needs: a curl that knows `--proto` and `--proto-redir` (7.20.2 and later).

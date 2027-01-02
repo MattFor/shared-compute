@@ -53,7 +53,11 @@ pub(crate) fn walk(
 	}
 	let mut out = Vec::new();
 	for e in wb.build() {
-		let e = e.with_context(|| format!("walking {}", root.display()))?;
+		let e = match e {
+			// A folder that went meanwhile, as another job sharing the workspace may do.
+			Err(e) if root.is_dir() && e.io_error().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => continue,
+			e => e.with_context(|| format!("walking {}", root.display()))?,
+		};
 		let Some(ft) = e.file_type() else { continue };
 		if e.depth() == 0 || ft.is_dir() {
 			continue;
@@ -112,6 +116,22 @@ mod tests {
 		let p = root.join(rel);
 		fs::create_dir_all(p.parent().unwrap()).unwrap();
 		fs::write(p, text).unwrap();
+	}
+
+	#[test]
+	fn a_folder_that_goes_during_the_walk_is_left_out() {
+		let d = tempfile::tempdir().unwrap();
+		write(d.path(), "a", "1");
+		write(d.path(), "b/c", "2");
+		let keep = |p: &str| {
+			if p == "a" {
+				fs::remove_dir_all(d.path().join("b")).unwrap();
+			}
+			true
+		};
+		let found = walk(d.path(), false, &keep, &mut HashCache::memory()).unwrap();
+		assert_eq!(found.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a"]);
+		assert!(walk(&d.path().join("none"), false, &|_| true, &mut HashCache::memory()).is_err());
 	}
 
 	#[test]

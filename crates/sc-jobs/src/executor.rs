@@ -2,28 +2,31 @@
 
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
+use crate::gpu::{self, Gpus};
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
 use crate::run::{
-	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, blocking, or_kill, set_kill,
-	weight,
+	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, blocking, or_kill, reading,
+	set_kill, weight,
 };
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result, bail};
+use sc_caps::GpuDevice;
 use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_name, os};
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
 	Requirement, Slots, StashEntry, now_ms,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, watch};
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
@@ -41,6 +44,9 @@ const RECHECK: Duration = Duration::from_secs(5);
 const REPEAT: Duration = Duration::from_secs(60);
 /// Most bytes of files written in one piece of blocking work.
 pub(crate) const WRITE_BYTES: usize = 1 << 20;
+/// Most ended detached jobs held for origins that are away, and the free disk (MB) below which no job joins them.
+pub(crate) const HELD_MAX: usize = 256;
+const HELD_DISK_MB: u64 = 5 << 10;
 /// How long a waiting job holds later ones back (load mode): long enough for a wide job to get the room narrow ones
 /// free, short enough that a job that never fits (or a peer's job sent to stall others) stops blocking.
 pub(crate) const HOLD: Duration = Duration::from_secs(600);
@@ -81,6 +87,9 @@ struct Shared {
 	keeping: Mutex<Vec<Keeping>>,
 	/// Delegated Linux cgroup v2 setup probed once at daemon start (`None` when unavailable).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
+	gpus: Arc<Gpus>,
+	/// Takes no new jobs; waiting ones are refused when it turns true.
+	drain: watch::Sender<bool>,
 }
 
 /// Kept results being written: item id, the origin's group, bytes.
@@ -91,7 +100,7 @@ struct State {
 	jobs: HashMap<JobId, Entry>,
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-	workspaces: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+	workspaces: HashMap<PathBuf, Workspace>,
 	runners: HashMap<String, Arc<RunnerUse>>,
 	/// Jobs of each group holding one of its `max_jobs` slots here.
 	groups: HashMap<String, u32>,
@@ -115,6 +124,38 @@ impl State {
 			.take_while(|(t, _, _)| Some(*t) != turn)
 			.filter(|(_, at, hold)| *hold && now.saturating_duration_since(*at) < HOLD)
 			.count()
+	}
+}
+
+/// What a workspace folder holds: the digest of the manifest last synced there, `None` once another job may have
+/// changed it.
+type InStep = Option<[u8; 32]>;
+
+/// The locks of one workspace folder. Jobs that share it hold `lock` for reading, every other job for writing.
+#[derive(Clone, Default)]
+struct Workspace {
+	/// Held by a sharing job from its look at the folder to the end of its sync: those that come meanwhile then find
+	/// the folder in step, and none of them waits to write while the others run. Taken before `lock`.
+	gate: Arc<tokio::sync::Mutex<()>>,
+	lock: Arc<tokio::sync::RwLock<InStep>>,
+}
+
+/// A job's hold on its workspace.
+enum WsGuard {
+	Shared(#[allow(dead_code)] OwnedRwLockReadGuard<InStep>),
+	Alone(OwnedRwLockWriteGuard<InStep>),
+}
+
+/// Let other jobs read what `ws` synced. Blocking work that ended dropped its clone; were one left, the job would stay
+/// a writer.
+fn share(ws: WsHold, digest: InStep) -> WsHold {
+	match Arc::try_unwrap(ws) {
+		Ok(WsGuard::Alone(mut w)) => {
+			*w = digest;
+			Arc::new(WsGuard::Shared(w.downgrade()))
+		}
+		Ok(shared) => Arc::new(shared),
+		Err(ws) => ws,
 	}
 }
 
@@ -165,7 +206,7 @@ enum End {
 }
 
 /// A hold on a workspace, shared with the file work in it: work that a kill left behind keeps it until it ends.
-type WsHold = Arc<tokio::sync::OwnedMutexGuard<()>>;
+type WsHold = Arc<WsGuard>;
 
 impl From<Stop> for End {
 	fn from(s: Stop) -> Self {
@@ -193,24 +234,55 @@ fn lost(e: impl std::fmt::Display) -> End {
 #[derive(Clone)]
 pub struct LocalLocks(Arc<Shared>);
 
-/// Held exclusive locks; dropping them frees the capabilities.
-pub(crate) type Guards = Vec<tokio::sync::OwnedMutexGuard<()>>;
+/// The capabilities a job takes for itself: exclusive locks by id (sorted, deduplicated), and GPUs.
+#[derive(Default)]
+pub(crate) struct Want {
+	ids: Vec<String>,
+	gpus: Option<gpu::Ask>,
+}
+
+/// A held [`Want`]; dropping it frees the capabilities.
+#[derive(Default)]
+pub(crate) struct Guards {
+	_ids: Vec<tokio::sync::OwnedMutexGuard<()>>,
+	gpus: Option<gpu::Taken>,
+}
+
+impl Guards {
+	/// `env` with the variable that shows the job its GPUs only, unless the job sets it itself.
+	pub(crate) fn env(&self, mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
+		if let Some((k, v)) = self.gpus.as_ref().and_then(gpu::Taken::env) {
+			env.entry(k).or_insert(v);
+		}
+		env
+	}
+}
 
 impl LocalLocks {
-	/// The locks a job with `needs` takes here: the same table as for a job from another node.
-	pub(crate) fn ids(&self, needs: &[Requirement]) -> Vec<String> {
+	/// What a job with `needs` that asks for `gpus` takes here, from the same table as a job from another node.
+	pub(crate) fn want(&self, needs: &[Requirement], gpus: Option<u32>) -> Result<Want, String> {
 		let caps = lock(&self.0.caps).clone();
-		self.0.exclusive_locks(caps.as_deref(), needs, self.0.load())
+		self.0.want(caps.as_deref(), needs, gpus, self.0.load())
 	}
 
-	/// Take `ids` at once, or name the busy one.
-	pub(crate) fn try_take(&self, ids: &[String]) -> Result<Guards, String> {
-		try_exclusive(&self.0, ids)
+	/// Take `want` at once, or say what is busy.
+	pub(crate) fn try_take(&self, want: &Want) -> Result<Guards, String> {
+		try_exclusive(&self.0, want)
 	}
 
-	/// Wait for `ids`, in canonical order. It holds no slot, so rank 3 of [`acquire_slot`] is its only lock.
-	pub(crate) async fn take(&self, ids: &[String]) -> Guards {
-		lock_exclusive(&self.0, ids).await
+	/// Wait for `want`, in canonical order. It holds no slot, so rank 3 of [`acquire_slot`] is its only lock.
+	pub(crate) async fn take(&self, want: &Want) -> Guards {
+		lock_exclusive(&self.0, want).await
+	}
+
+	/// This node takes no new jobs, its own agents' too.
+	pub(crate) fn draining(&self) -> bool {
+		*self.0.drain.borrow()
+	}
+
+	/// Wait until this node drains.
+	pub(crate) async fn drained(&self) {
+		self.0.drained().await;
 	}
 
 	/// Use runner `id`, once an idle stop of it has ended.
@@ -273,6 +345,8 @@ impl Executor {
 				ended: Notify::new(),
 				keeping: Mutex::default(),
 				cgroup_kill: Mutex::new(None),
+				gpus: Arc::default(),
+				drain: watch::channel(false).0,
 			}),
 		}
 	}
@@ -285,6 +359,25 @@ impl Executor {
 	/// Whether non-podman jobs on this executor run in per-job cgroups killed through `cgroup.kill`.
 	pub fn cgroup_kills(&self) -> bool {
 		lock(&self.s.cgroup_kill).is_some()
+	}
+
+	/// Whether `jobs.enforce_mem` is on and cannot be kept: no job scope with a memory controller.
+	pub fn mem_unenforced(&self) -> bool {
+		self.s.cfg.jobs.enforce_mem
+			&& !lock(&self.s.cgroup_kill)
+				.as_ref()
+				.is_some_and(os::CgroupKill::has_memory)
+	}
+
+	/// How many workspace folders have locks.
+	#[cfg(all(test, unix))]
+	pub(crate) fn workspace_locks(&self) -> usize {
+		lock(&self.s.st).workspaces.len()
+	}
+
+	/// Take no new jobs from now on (`on`), or take them again. Waiting jobs are refused at once, running ones go on.
+	pub fn drain(&self, on: bool) {
+		self.s.drain.send_replace(on);
 	}
 
 	/// The newest reading of this machine, for admission by measured room: the daemon sends one every few seconds,
@@ -315,6 +408,12 @@ impl Executor {
 		*lock(&self.s.caps) = Some(caps);
 	}
 
+	/// The GPUs to share out to jobs. One whose capability is declared in the config stays one lock.
+	pub fn set_gpus(&self, mut devices: Vec<GpuDevice>) {
+		devices.retain(|d| !self.s.cfg.capabilities.iter().any(|c| c.id == d.cap));
+		self.s.gpus.set(devices);
+	}
+
 	/// The `PATH` of the jobs that start from now on.
 	pub fn set_path(&self, path_env: &str) {
 		*lock(&self.s.path_env) = path_env.into();
@@ -329,6 +428,8 @@ impl Executor {
 	/// this machine, so what it advertises never shows whether a person is here (groups never see presence).
 	pub fn slots(&self) -> Slots {
 		let cpus_per_job = self.s.cfg.cpus_per_job(run::ncpus());
+		let (cpus_max, gpus_free) = (self.s.cfg.cpus_max(run::ncpus()), self.s.gpus.free());
+		let draining = *self.s.drain.borrow();
 		if self.s.load() {
 			let (max, busy, room) = self.s.with_room(|rm, st, _| {
 				let ask = rm.ask(cpus_per_job, None);
@@ -345,7 +446,9 @@ impl Executor {
 				cpus_per_job,
 				auto: true,
 				room,
-				..Default::default()
+				cpus_max,
+				gpus_free,
+				draining,
 			};
 		}
 		let max = self.s.slots_max;
@@ -356,7 +459,9 @@ impl Executor {
 			cpus_per_job,
 			auto: false,
 			room: max - busy,
-			..Default::default()
+			cpus_max,
+			gpus_free,
+			draining,
 		}
 	}
 
@@ -388,7 +493,9 @@ impl Executor {
 					return;
 				}
 				let held_manifest_bytes = manifest_bytes(&spec.manifest);
-				if let Some(reason) = pending_refusal(&st, origin, &self.s.cfg.jobs, held_manifest_bytes) {
+				let refusal = pending_refusal(&st, origin, &self.s.cfg.jobs, held_manifest_bytes)
+					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached));
+				if let Some(reason) = refusal {
 					let tx = self.s.tx.clone();
 					drop(st);
 					reject_submission(tx, origin.to_string(), job, reason);
@@ -464,6 +571,7 @@ impl Executor {
 					let msg = JobMsg::Error {
 						reason: crate::not_held(job),
 						lost: true,
+						unstarted: false,
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -477,6 +585,7 @@ impl Executor {
 					let msg = JobMsg::Error {
 						reason: crate::not_held(job),
 						lost: true,
+						unstarted: false,
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -536,6 +645,25 @@ impl Executor {
 			.collect()
 	}
 
+	/// Whether a job waits to write a workspace that others read, for tests of the order.
+	#[cfg(all(test, unix))]
+	pub(crate) fn writer_waits(&self) -> bool {
+		lock(&self.s.st).workspaces.values().any(|w| w.lock.try_read().is_err())
+	}
+
+	/// Keep a job's results of no file, stopped or not, for tests of what a cancel leaves.
+	#[cfg(all(test, unix))]
+	pub(crate) fn keep_nothing(&self, stopped: bool) -> Result<StashEntry> {
+		let (job, root) = (JobId::random(), self.s.cfg.workdir(&self.s.paths));
+		keep(
+			&self.s,
+			("alpha", None),
+			job,
+			(&root, &[], false),
+			&AtomicBool::new(stopped),
+		)
+	}
+
 	/// Bytes of frames waiting for `job`, for tests of the bound.
 	#[cfg(all(test, unix))]
 	pub(crate) fn queued(&self, job: JobId) -> Option<usize> {
@@ -580,6 +708,7 @@ impl Executor {
 			nice: self.s.cfg.jobs.nice,
 			cpus: None,
 			jobs: 1,
+			mem_mb: None,
 			env: &env,
 			sandbox: None,
 			shell: self.s.cfg.jobs.shell,
@@ -615,6 +744,9 @@ impl Shared {
 		if self.cfg.jobs.max_jobs == Some(0) {
 			return Err("this node runs no jobs".into());
 		}
+		if *self.drain.borrow() {
+			return Err(crate::DRAINING.into());
+		}
 		if !is_name(origin) {
 			return Err(format!("bad origin name {origin:?}"));
 		}
@@ -647,8 +779,12 @@ impl Shared {
 		if asks_root(&needs) && (sandboxed || group.is_some()) {
 			return Err(crate::NO_ROOT.into());
 		}
-		let own = !sandboxed && self.device(caps, &needs).is_some();
-		let locks = self.exclusive_locks(caps, &needs, load);
+		let own = !sandboxed && self.own(caps, &needs, spec);
+		let most = lowered(self.cfg.cpus_max(run::ncpus()), group.map_or(0, |g| g.cpus_per_job));
+		if let Some(n) = spec.cpus.filter(|n| *n > most) {
+			return Err(format!("asks {n} CPUs, one job gets at most {most} here"));
+		}
+		let want = self.want(caps, &needs, spec.gpus, load)?;
 		let need_mem = if own {
 			spec.mem_mb.unwrap_or(0)
 		} else {
@@ -684,20 +820,37 @@ impl Shared {
 				return Err(group_full(g));
 			}
 			if load {
-				if let Some(busy) = self.busy_lock(&locks) {
-					return Err(format!("{busy} is busy"));
+				if let Some(busy) = self.busy_lock(&want) {
+					return Err(busy);
 				}
-				self.room_for(self.width(group), spec.mem_mb, own)?;
+				self.room_for(self.width(spec.cpus, group), spec.mem_mb, own)?;
 			} else if self.slots.available_permits() == 0 {
 				return Err("no free slot".into());
+			} else if let Some(g) = want.gpus.filter(|g| !self.gpus.fits(g)) {
+				return Err(g.busy());
 			}
 		}
 		Ok(())
 	}
 
-	/// CPUs a job of `group` is pinned to at most: `jobs.cpus_per_job`, lowered by the group's.
-	fn width(&self, group: Option<&GroupConfig>) -> u32 {
-		lowered(self.cfg.cpus_per_job(run::ncpus()), group.map_or(0, |g| g.cpus_per_job))
+	/// CPUs a job of `group` is pinned to: those it asks for, which [`Shared::check`] bounds, else `jobs.cpus_per_job`,
+	/// lowered by the group's.
+	fn width(&self, cpus: Option<u32>, group: Option<&GroupConfig>) -> u32 {
+		cpus.unwrap_or_else(|| lowered(self.cfg.cpus_per_job(run::ncpus()), group.map_or(0, |g| g.cpus_per_job)))
+	}
+
+	/// Wait until this node drains.
+	async fn drained(&self) {
+		let _ = self.drain.subscribe().wait_for(|d| *d).await;
+	}
+
+	/// `fut`, for which a job waits before it starts: a kill ends the wait, and so does a drain, by a refusal.
+	async fn queued<T>(&self, kill: &mut KillRx, fut: impl Future<Output = T>) -> Result<T, End> {
+		tokio::select! {
+			biased;
+			r = or_kill(kill, fut) => Ok(r?),
+			() = self.drained() => Err(End::Rejected(crate::DRAINING.into())),
+		}
 	}
 
 	fn now(&self) -> Instant {
@@ -717,10 +870,23 @@ impl Shared {
 		}
 	}
 
-	/// Sorted, deduplicated capability ids a job with `needs` locks, sandboxed or not: every declared
-	/// `exclusive = true` capability it matches, and in load mode (`load`) also the runner it runs through, its own
-	/// device and any matching `gpu/...` capability. Slots mode runs those side by side unless declared exclusive.
-	fn exclusive_locks(&self, caps: Option<&[Capability]>, needs: &[Requirement], load: bool) -> Vec<String> {
+	/// Whether an unsandboxed job runs on a device of its own, which admits it instead of the measured CPUs: a runner,
+	/// or GPUs. One that names its CPUs is admitted by them too.
+	fn own(&self, caps: Option<&[Capability]>, needs: &[Requirement], spec: &JobSpec) -> bool {
+		spec.cpus.is_none() && (spec.gpus.is_some() || self.device(caps, needs).is_some())
+	}
+
+	/// What a job with `needs` that asks for `gpus` takes for itself, sandboxed or not: every declared
+	/// `exclusive = true` capability it matches, in load mode (`load`) also the runner it runs through, and its GPUs.
+	/// Without a count, a GPU is the job's own in load mode; slots mode runs GPU and runner jobs side by side. Refuses
+	/// more GPUs than one model has here.
+	fn want(
+		&self,
+		caps: Option<&[Capability]>,
+		needs: &[Requirement],
+		gpus: Option<u32>,
+		load: bool,
+	) -> Result<Want, String> {
 		let mut ids: Vec<String> = self
 			.cfg
 			.capabilities
@@ -728,30 +894,49 @@ impl Shared {
 			.filter(|c| c.exclusive && needs.iter().any(|r| r.matches_id(&declared(c))))
 			.map(|c| c.id.clone())
 			.collect();
-		if load && let Some(r) = runner_for(&self.cfg, needs) {
+		let runner = runner_for(&self.cfg, needs);
+		if load && let Some(r) = runner {
 			ids.push(r.id.clone());
 		}
-		if load && let Some(d) = self.device(caps, needs) {
-			ids.push(d);
-		}
-		if load && let Some(caps) = caps {
-			for c in caps {
-				if c.id.starts_with("gpu/") && needs.iter().any(|r| r.matches(c)) {
-					ids.push(c.id.clone());
+		let mut ask = None;
+		let gpu_needs = gpu::needs(needs, runner.map(declared).as_ref());
+		if let Some(caps) = caps.filter(|_| gpus.is_some() || !gpu_needs.is_empty()) {
+			let models = gpu::models(caps, &gpu_needs);
+			let n = gpus.unwrap_or(1) as usize;
+			let counts = models.iter().map(|c| (c, self.gpus.count(&c.id)));
+			let devices: Vec<_> = counts.filter(|(_, n)| *n > 0).collect();
+			if let Some(most) = devices.iter().map(|(_, n)| *n).max() {
+				if n > most {
+					return Err(format!("asks {n} GPUs of one model, there are {most} here"));
 				}
+				ask = Some(gpu::Ask {
+					models: devices.iter().map(|(c, _)| c.id.clone()).collect(),
+					n,
+					alone: load || gpus.is_some(),
+				});
+			} else if gpus.is_some() && models.is_empty() {
+				return Err(format!("asks {n} GPUs, there is none here"));
+			} else if n > 1 {
+				return Err(format!("asks {n} GPUs, and the GPUs here cannot be told apart"));
+			} else if load || gpus.is_some() {
+				// No device to hand out: the capability itself is the lock.
+				let of_need = |c: &&Capability| c.id.starts_with("gpu/") && gpu_needs.iter().any(|r| r.matches(c));
+				ids.extend(caps.iter().filter(of_need).chain(models).map(|c| c.id.clone()));
 			}
 		}
 		ids.sort_unstable();
 		ids.dedup();
-		ids
+		Ok(Want { ids, gpus: ask })
 	}
 
-	/// The first lock in `ids` currently held by another job, if any.
-	fn busy_lock<'a>(&self, ids: &'a [String]) -> Option<&'a str> {
+	/// What of `want` another job holds now, if anything.
+	fn busy_lock(&self, want: &Want) -> Option<String> {
 		let st = lock(&self.st);
-		ids.iter()
-			.find(|id| st.exclusive.get(id.as_str()).is_some_and(|m| m.try_lock().is_err()))
-			.map(String::as_str)
+		let held = |id: &&String| st.exclusive.get(*id).is_some_and(|m| m.try_lock().is_err());
+		if let Some(id) = want.ids.iter().find(held) {
+			return Some(format!("{id} is busy"));
+		}
+		want.gpus.as_ref().filter(|g| !self.gpus.fits(g)).map(gpu::Ask::busy)
 	}
 
 	/// `jobs.min_mem_mb` and `jobs.max_load` against this machine: in load mode its newest reading, while fresh.
@@ -946,6 +1131,32 @@ impl Shared {
 		Ok(())
 	}
 
+	/// Why no more detached jobs are taken, if so: the ones that ended wait here for an origin that is away, with their
+	/// output and results on disk.
+	fn held_refusal(&self, st: &State) -> Option<String> {
+		let held = |e: &&Entry| e.summary.state == "held" && e.log.as_ref().is_some_and(|l| l.detached());
+		let held = st.jobs.values().filter(held).count();
+		let free = || {
+			[self.cfg.workdir(&self.paths), self.paths.spool()]
+				.iter()
+				.filter_map(|d| disk_free_mb(d))
+				.min()
+				.unwrap_or(u64::MAX)
+		};
+		if held >= HELD_MAX {
+			Some(format!(
+				"job refused: no room, {held} ended detached jobs wait here for their origin"
+			))
+		} else if held > 0 && free() < HELD_DISK_MB {
+			Some(format!(
+				"job refused: {} MB free, and {held} ended detached jobs wait here for their origin",
+				free()
+			))
+		} else {
+			None
+		}
+	}
+
 	fn mark_started(&self, job: JobId) {
 		if let Some(entry) = lock(&self.st).jobs.get_mut(&job) {
 			entry.started = true;
@@ -1055,6 +1266,12 @@ fn validate(spec: &JobSpec) -> Result<(), String> {
 	if spec.shell.as_deref().is_none_or(str::is_empty) && spec.argv.is_empty() {
 		return Err("nothing to run".into());
 	}
+	if spec.cpus == Some(0) || spec.gpus == Some(0) {
+		return Err("asks for 0 CPUs or GPUs".into());
+	}
+	if spec.shared && spec.return_changed {
+		return Err("a job that shares its workspace brings back no changed files, only its outputs".into());
+	}
 	if !spec.no_inputs
 		&& (spec.workspace.is_empty()
 			|| spec.workspace.len() > 128
@@ -1153,12 +1370,36 @@ async fn job_task(
 					done.await;
 				}
 			}
-			if let (Some(log), Some(_)) = (&log, &hold) {
+			if let (Some(log), Some(hold)) = (&log, &mut hold) {
 				log.end();
 				s.set_state(job, "held");
 				let mut k = kill.subscribe();
 				let held = acknowledged(&s, &origin, job, log);
-				let _ = tokio::time::timeout_at(until, run::or_kill(&mut k, held)).await;
+				tokio::pin!(held);
+				// A detached job waits for its origin for long, and the next job of the workspace never does.
+				let mut leave = (log.detached() && hold.scratch.0.is_none()).then(|| {
+					let soon = if (s.reachable)(&origin) {
+						s.cfg.jobs.orphan_grace_s
+					} else {
+						0
+					};
+					tokio::time::Instant::now() + Duration::from_secs(soon)
+				});
+				loop {
+					let next = leave.map_or(until, |l| l.min(until));
+					let wait = tokio::time::timeout_at(next, run::or_kill(&mut k, &mut held));
+					if wait.await.is_ok() || next == until {
+						break;
+					}
+					leave = match hold.leave_workspace(job, log, &mut k).await {
+						Ok(()) => None,
+						Err(Stop::Fail(e) | Stop::Lost(e)) => {
+							tracing::warn!("job {job:?} keeps its workspace: copying its results: {e}");
+							Some(tokio::time::Instant::now() + REPEAT)
+						}
+						Err(Stop::Kill(_)) => break,
+					};
+				}
 			}
 			drop(hold);
 			None
@@ -1197,10 +1438,19 @@ async fn job_task(
 				Stop::Fail(reason) => (reason, false),
 				Stop::Lost(reason) => (reason, true),
 			};
-			Some((kept, JobMsg::Error { reason, lost }))
+			let unstarted = lock(&s.st).jobs.get(&job).is_some_and(|e| !e.started);
+			let msg = JobMsg::Error {
+				reason,
+				lost,
+				unstarted,
+			};
+			Some((kept, msg))
 		}
 	};
+	drop(spec);
 	if let Some((kept, msg)) = end {
+		// It waits for its origin now and for nothing here: it is none of the jobs before their start.
+		s.mark_started(job);
 		let until = kept.then_some(until);
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
@@ -1215,13 +1465,17 @@ async fn job_task(
 	let _ = tokio::task::spawn_blocking(move || {
 		let max = s2.cfg.jobs.workspace_max_gb.saturating_mul(1 << 30);
 		let claim = |p: &Path| {
-			named_lock(&mut lock(&s2.st).workspaces, p.to_path_buf())
-				.try_lock_owned()
-				.ok()
+			let ws = lock(&s2.st).workspaces.entry(p.to_path_buf()).or_default().lock.clone();
+			let mut w = ws.try_write_owned().ok()?;
+			*w = None;
+			Some(w)
 		};
 		for p in evict(&s2.cfg.workdir(&s2.paths), max, &claim) {
 			tracing::info!("removed workspace {} (jobs.workspace_max_gb)", p.display());
 		}
+		// An entry no job holds (each has its `Arc`) says something only while the folder is in step.
+		let used = |w: &Workspace| Arc::strong_count(&w.lock) > 1 || w.lock.try_read().is_ok_and(|v| v.is_some());
+		lock(&s2.st).workspaces.retain(|_, w| used(w));
 	})
 	.await;
 }
@@ -1260,12 +1514,14 @@ async fn last_frame(
 		let mut out = false;
 		let send = async {
 			sink.send(msg.clone()).await;
-			if log.detached() && matches!(msg, JobMsg::Rejected { .. }) {
-				log.all_out().await;
-			} else if log.detached() {
-				log.end();
+			if log.detached() {
 				s.set_state(job, "held");
-				acknowledged(s, origin, job, log).await;
+				if matches!(msg, JobMsg::Rejected { .. }) {
+					log.all_out().await;
+				} else {
+					log.end();
+					acknowledged(s, origin, job, log).await;
+				}
 			}
 			out = true;
 		};
@@ -1452,8 +1708,10 @@ struct Scratch(Option<PathBuf>);
 /// slot (a job admitted in that instant finds its CPUs free).
 struct Hold<'a> {
 	_results: Option<crate::resume::Results>,
-	_ws: WsHold,
-	_scratch: Scratch,
+	/// A detached job lets go of it while it waits on.
+	ws: Option<WsHold>,
+	scratch: Scratch,
+	root: PathBuf,
 	_slots: Option<(Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>)>,
 }
 
@@ -1471,15 +1729,15 @@ struct SlotNeed<'a> {
 	width: u32,
 	load: bool,
 	own: bool,
-	locks: &'a [String],
+	locks: &'a Want,
 }
 
-/// Try to take every exclusive lock in `ids` (already sorted and deduplicated) without waiting.
-/// Drops any locks already taken if a later one is busy, returning that lock's id.
-fn try_exclusive(s: &Shared, ids: &[String]) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>, String> {
+/// Try to take all of `want` without waiting. Drops what it has if something is busy, and says what.
+fn try_exclusive(s: &Shared, want: &Want) -> Result<Guards, String> {
 	let mutexes: Vec<(&str, Arc<tokio::sync::Mutex<()>>)> = {
 		let mut st = lock(&s.st);
-		ids.iter()
+		want.ids
+			.iter()
 			.map(|id| (id.as_str(), named_lock(&mut st.exclusive, id.clone())))
 			.collect()
 	};
@@ -1487,23 +1745,34 @@ fn try_exclusive(s: &Shared, ids: &[String]) -> Result<Vec<tokio::sync::OwnedMut
 	for (id, m) in mutexes {
 		match m.try_lock_owned() {
 			Ok(g) => held.push(g),
-			Err(_) => return Err(id.to_string()),
+			Err(_) => return Err(format!("{id} is busy")),
 		}
 	}
-	Ok(held)
+	let gpus = match &want.gpus {
+		Some(g) => Some(s.gpus.take(g).ok_or_else(|| g.busy())?),
+		None => None,
+	};
+	Ok(Guards { _ids: held, gpus })
 }
 
-/// Wait for every exclusive lock in `ids` (already sorted and deduplicated) in canonical order.
-async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+/// Wait for all of `want`: its exclusive locks in canonical order, then its GPUs in one step.
+async fn lock_exclusive(s: &Shared, want: &Want) -> Guards {
 	let mutexes: Vec<Arc<tokio::sync::Mutex<()>>> = {
 		let mut st = lock(&s.st);
-		ids.iter().map(|id| named_lock(&mut st.exclusive, id.clone())).collect()
+		want.ids
+			.iter()
+			.map(|id| named_lock(&mut st.exclusive, id.clone()))
+			.collect()
 	};
 	let mut held = Vec::with_capacity(mutexes.len());
 	for m in mutexes {
 		held.push(m.lock_owned().await);
 	}
-	held
+	let gpus = match &want.gpus {
+		Some(g) => Some(s.gpus.wait(g).await),
+		None => None,
+	};
+	Guards { _ids: held, gpus }
 }
 
 /// Acquire a job's group slot, the exclusive locks in `need.locks` and its node slot.
@@ -1512,10 +1781,11 @@ async fn lock_exclusive(s: &Shared, ids: &[String]) -> Vec<tokio::sync::OwnedMut
 /// lock of a lower rank than one it holds, so no wait can form a cycle, also across a `jobs.admit` reload:
 ///   1. `GroupSlot` (group `max_jobs`)
 ///   2. the `slots` permit (slots mode only)
-///   3. `exclusive[id]`, sorted: every matching `exclusive = true` capability, and in load mode the runner and the
-///      GPU. Load mode takes them here (`need.locks`); slots mode in `run_job`, once it holds its permit.
+///   3. `exclusive[id]`, sorted: every matching `exclusive = true` capability, and in load mode the runner; then the
+///      GPUs, all in one step. Load mode takes them here (`need.locks`); slots mode in `run_job`, once it holds its
+///      permit.
 ///   4. `RoomSlot` (load mode only)
-///   5. `ws_lock` (workspace folder, in `run_job`)
+///   5. the workspace folder's gate (a sharing job only), then its lock (in `run_job`)
 ///
 /// In load mode a job waiting on an exclusive lock holds no `RoomSlot` (neither `max_jobs` nor memory) and its
 /// run-time timer has not started; without `queue_s` a busy lock refuses at once. In slots mode such a job holds its
@@ -1528,14 +1798,7 @@ async fn acquire_slot<'a>(
 	need: SlotNeed<'_>,
 	kill: &mut KillRx,
 	sink: &mut Sink,
-) -> Result<
-	(
-		Option<GroupSlot<'a>>,
-		Vec<tokio::sync::OwnedMutexGuard<()>>,
-		NodeSlot<'a>,
-	),
-	End,
-> {
+) -> Result<(Option<GroupSlot<'a>>, Guards, NodeSlot<'a>), End> {
 	// `None`: the group is full; `Some(None)`: the job has no group.
 	let gs: Option<Option<GroupSlot<'a>>> = match group {
 		Some(g) => s.take_group_slot(g).map(Some),
@@ -1551,7 +1814,7 @@ async fn acquire_slot<'a>(
 					why = Some(w);
 				}
 			},
-			Err(id) => why = Some(format!("{id} is busy")),
+			Err(w) => why = Some(w),
 		}
 	}
 	let Some(q) = spec.queue_s else {
@@ -1574,14 +1837,14 @@ async fn acquire_slot<'a>(
 			.await
 			.map(|n| (gs, ex, n))
 	};
-	let r = or_kill(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
+	let r = s.queued(kill, tokio::time::timeout(Duration::from_secs(q), wait)).await;
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
 	match r? {
 		Ok(x) => x,
 		Err(_) => Err(End::Rejected(if let Some(g) = group.filter(|g| s.group_full(g)) {
 			format!("{} within {q} s", group_full(g))
-		} else if let Some(id) = s.busy_lock(need.locks) {
-			format!("{id} is busy (waited {q} s)")
+		} else if let Some(busy) = s.busy_lock(need.locks) {
+			format!("{busy} (waited {q} s)")
 		} else if need.load {
 			match s.room_for(need.width, spec.mem_mb, need.own) {
 				Err(why) => format!("{why} (waited {q} s)"),
@@ -1639,18 +1902,21 @@ async fn run_job<'a>(
 	.map_err(End::Rejected)?;
 	let load = s.load();
 	let sandboxed = !matches!(mode, Mode::Plain);
-	let own = load && !sandboxed && s.device(caps.as_deref(), &needs).is_some();
-	let locks = s.exclusive_locks(caps.as_deref(), &needs, load);
+	let own = load && !sandboxed && s.own(caps.as_deref(), &needs, &spec);
+	let locks = s
+		.want(caps.as_deref(), &needs, spec.gpus, load)
+		.map_err(End::Rejected)?;
+	let nothing = Want::default();
 	let (group_slot, mut exclusive_guards, node_slot) = acquire_slot(
 		s,
 		job,
 		&spec,
 		group,
 		SlotNeed {
-			width: s.width(group),
+			width: s.width(spec.cpus, group),
 			load,
 			own,
-			locks: if load { &locks } else { &[] },
+			locks: if load { &locks } else { &nothing },
 		},
 		&mut kill,
 		sink,
@@ -1666,11 +1932,9 @@ async fn run_job<'a>(
 				}
 				i
 			};
-			// A group's lower `cpus_per_job` takes the first CPUs of the slot's usual set.
-			let width = s.cfg.cpus_per_job(run::ncpus());
-			let n = s.width(group);
-			let all = run::cpu_list(slot as u32, width);
-			let cpus = all.split(',').take(n as usize).collect::<Vec<_>>().join(",");
+			// A narrower job takes the first CPUs of the slot's usual set, a wider one the next ones too.
+			let n = s.width(spec.cpus, group);
+			let cpus = run::cpu_list(slot as u32 * s.cfg.cpus_per_job(run::ncpus()), n);
 			(Some(CpuSlot(s, slot)), cpus, n)
 		}
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
@@ -1679,7 +1943,7 @@ async fn run_job<'a>(
 	let mut timer = AbortOnDrop(run::kill_after(kill_tx, limit));
 	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
 	if !load {
-		exclusive_guards = or_kill(&mut kill, lock_exclusive(s, &locks)).await?;
+		exclusive_guards = s.queued(&mut kill, lock_exclusive(s, &locks)).await?;
 	}
 	s.set_state(job, "syncing");
 
@@ -1691,18 +1955,56 @@ async fn run_job<'a>(
 		(base.join(&spec.workspace), Scratch(None))
 	};
 	// Locked before it is made, so eviction never removes a folder a job is about to use.
-	let ws_lock = named_lock(&mut lock(&s.st).workspaces, root.clone());
-	let ws: WsHold = Arc::new(or_kill(&mut kill, ws_lock.lock_owned()).await?);
+	let ws_lock = lock(&s.st).workspaces.entry(root.clone()).or_default().clone();
+	// A runner syncs the folder on to a place of its own, which two jobs would change under each other.
+	let digest = (spec.shared && !spec.no_inputs && runner.is_none())
+		.then(|| manifest_digest(&spec.manifest))
+		.transpose()?;
+	let gate = match digest {
+		Some(_) => Some(s.queued(&mut kill, ws_lock.gate.clone().lock_owned()).await?),
+		None => None,
+	};
+	let hash_file = base.join(format!("{}.hashes.jsonl", spec.workspace));
+	let mut known = None;
+	if digest.is_some() {
+		let r = s.queued(&mut kill, ws_lock.lock.clone().read_owned()).await?;
+		if *r == digest {
+			let (spec, root, file) = (spec.clone(), root.clone(), hash_file.clone());
+			known = reading(&mut kill, move || {
+				let mut hashes = HashCache::load(&file);
+				in_step(&spec.manifest, &root, &mut hashes).then_some((hashes, r))
+			})
+			.await?;
+		}
+	}
+	let (mut hashes, ws) = match known {
+		Some((hashes, r)) => (hashes, WsGuard::Shared(r)),
+		None => {
+			let mut w = s.queued(&mut kill, ws_lock.lock.clone().write_owned()).await?;
+			*w = None;
+			(HashCache::memory(), WsGuard::Alone(w))
+		}
+	};
+	let mut ws: WsHold = Arc::new(ws);
 	fsx::private_dir(&root)
 		.and_then(|()| fsx::private_dir(&base))
 		.and_then(|()| fsx::private_dir(&s.cfg.workdir(&s.paths)))
 		.map_err(|e| fail(format!("creating the workspace: {e}")))?;
-	let mut hashes = HashCache::memory();
-	if !spec.no_inputs {
+	if let WsGuard::Shared(_) = *ws {
+		// Used now: eviction goes by this record's age.
+		let record = fs::File::options().write(true).open(record_of(&root));
+		if let Err(e) = record.and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+			tracing::debug!("marking a shared workspace as used: {e}");
+		}
+		let cached_files = spec.manifest.len() as u64;
+		sink.send(JobMsg::Accepted { cached_files }).await;
+		if let Some(l) = sink.log() {
+			l.inputs_in();
+		}
+	} else if !spec.no_inputs {
 		s.take_frames(job, true, &mut frx);
-		let cache = base.join(format!("{}.hashes.jsonl", spec.workspace));
 		let taken = Taken::new(spec.window, s.tx.clone(), origin, job, 0);
-		hashes = sync_in(job, &spec, (&root, cache, &ws), &mut frx, taken, &mut kill, sink).await?;
+		hashes = sync_in(job, &spec, (&root, hash_file, &ws), &mut frx, taken, &mut kill, sink).await?;
 		s.take_frames(job, false, &mut frx);
 		if let Some(l) = sink.log() {
 			l.inputs_in();
@@ -1710,11 +2012,19 @@ async fn run_job<'a>(
 	} else {
 		sink.send(JobMsg::Accepted { cached_files: 0 }).await;
 	}
+	if digest.is_some() {
+		ws = share(ws, digest);
+	}
+	drop(gate);
 
 	s.mark_started(job);
 	s.set_state(job, "running");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
-	let no_env = BTreeMap::new();
+	let env = exclusive_guards.env(if matches!(mode, Mode::Runner) {
+		BTreeMap::new()
+	} else {
+		spec.env.clone()
+	});
 	let sb = match &mode {
 		Mode::Sandbox(b) => Some(
 			Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job)
@@ -1730,11 +2040,10 @@ async fn run_job<'a>(
 			nice: s.cfg.jobs.nice,
 			cpus: Some(cpus),
 			jobs: n,
-			env: if matches!(mode, Mode::Runner) {
-				&no_env
-			} else {
-				&spec.env
-			},
+			mem_mb: spec
+				.mem_mb
+				.filter(|m| *m > 0 && s.cfg.jobs.enforce_mem && runner.is_none()),
+			env: &env,
 			sandbox: sb.as_ref(),
 			shell: s.cfg.jobs.shell,
 		},
@@ -1780,7 +2089,7 @@ async fn run_job<'a>(
 	s.set_state(job, "returning");
 	let files = {
 		let (spec, root, ws) = (spec.clone(), root.clone(), ws.clone());
-		blocking(&mut kill, move |_| {
+		reading(&mut kill, move || {
 			let _ws = ws;
 			let files = collect(&spec, &root, &mut hashes)?;
 			// Only a cache: a full disk must not cost a finished job its results.
@@ -1806,14 +2115,79 @@ async fn run_job<'a>(
 		None
 	} else {
 		let results = sink.log().map(|l| l.results_from(&root));
-		send_artefacts(sink, &root, &files, &mut kill).await?;
+		if let Err(e) = send_artefacts(sink, &root, &files, &mut kill).await {
+			if let (End::Stop(Stop::Fail(_) | Stop::Lost(_)), Some(r)) = (&e, results) {
+				r.fail();
+			}
+			return Err(e);
+		}
 		results
 	};
 	Ok(Hold {
 		_results: results,
-		_ws: ws,
-		_scratch: scratch,
+		ws: Some(ws),
+		scratch,
+		root,
 		_slots: slots,
+	})
+}
+
+impl Hold<'_> {
+	/// Let go of the workspace: copy the results that the origin does not have into a folder of the job beside it, where
+	/// a replay reads them from then on.
+	async fn leave_workspace(&mut self, job: JobId, log: &Arc<Log>, kill: &mut KillRx) -> Result<(), Stop> {
+		let dir = self.root.with_file_name(format!("{SCRATCH}{job}"));
+		let (log, root, aside) = (log.clone(), self.root.clone(), Scratch(Some(dir.clone())));
+		self.scratch = blocking(kill, move |stop| {
+			fsx::private_dir(&dir)?;
+			for p in log.result_files() {
+				if stop.load(Ordering::Relaxed) {
+					bail!("stopped")
+				}
+				let mut from = match fsx::open_nofollow(&root.join(&p)) {
+					Ok(f) => f,
+					// Another job that shares the folder removed it: a replay says so.
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+					Err(e) => return Err(e).with_context(|| p.clone()),
+				};
+				let to = fsx::prepare(&dir, &p)?;
+				std::io::copy(&mut from, &mut fs::File::create(to)?).with_context(|| p.clone())?;
+			}
+			log.results_moved(&dir);
+			Ok(aside)
+		})
+		.await?
+		.map_err(|e| Stop::Fail(format!("{e:#}")))?;
+		self.ws = None;
+		Ok(())
+	}
+}
+
+/// What tells two manifests apart.
+fn manifest_digest(files: &[FileEntry]) -> Result<[u8; 32], End> {
+	sc_proto::codec::to_cbor(&files)
+		.map(|b| Sha256::digest(b).into())
+		.map_err(fail)
+}
+
+/// Whether every file of `manifest` is in `root` as the last sync left it.
+fn in_step(manifest: &[FileEntry], root: &Path, hashes: &mut HashCache) -> bool {
+	manifest.iter().all(|e| {
+		let Some(abs) = fsx::existing(root, &e.path) else {
+			return false;
+		};
+		let Ok(m) = fs::symlink_metadata(&abs) else {
+			return e.link.is_some() && !os::SYMLINKS;
+		};
+		match &e.link {
+			Some(t) => m.is_symlink() && fs::read_link(&abs).is_ok_and(|x| x.as_os_str() == t.as_str()),
+			None => {
+				m.is_file()
+					&& m.len() == e.size
+					&& (!os::MODES || os::mode_of(&m) & 0o777 == e.mode & 0o777)
+					&& hashes.hash(&abs, &m).is_ok_and(|h| h[..] == e.hash[..])
+			}
+		}
 	})
 }
 
@@ -2299,6 +2673,10 @@ fn keep(
 		meta["group"] = g.name.as_str().into();
 	}
 	fs::write(partial.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+	// Past this the item stays, and no frame would name it.
+	if stop.load(Ordering::Relaxed) {
+		bail!("stopped")
+	}
 	fs::rename(&partial, &item)?;
 	unfinished.0 = None;
 	Ok(entry)

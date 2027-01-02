@@ -3,6 +3,7 @@
 use super::*;
 use sc_proto::api::Detach;
 use sc_proto::{FEATURE_JOB_WINDOW, JOB_WINDOW};
+use std::collections::BTreeMap;
 
 const MIB: usize = 1 << 20;
 
@@ -93,13 +94,13 @@ async fn a_paused_client_stops_no_job_however_much_it_prints() {
 		let sent = || way.lock().unwrap().sent;
 		// Nobody reads: it fills what there is between the two, and stops there.
 		eventually("the window to fill", || sent() > JOB_WINDOW / 4 * 3).await;
-		let (mut before, mut same) = (0, 0);
-		while same < 5 {
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			same = if sent() == before { same + 1 } else { 0 };
-			before = sent();
-		}
-		assert!(before < 60 * MIB, "{before} bytes went out while nobody read");
+		// What is under way then is at most one chunk short of it.
+		let full = || {
+			let w = way.lock().unwrap();
+			w.frames.iter().map(|x| 256 + x.1).sum::<usize>() + 256 + crate::run::OUTPUT_CHUNK > JOB_WINDOW
+		};
+		eventually("no room for a frame more", full).await;
+		assert!(sent() < 60 * MIB, "{} bytes went out while nobody read", sent());
 		assert_eq!(net.exec.running()[0].state, "running");
 		let (got, c) = read_all(&net.origin(), job, &mut rx).await;
 		run.await.unwrap().unwrap();
@@ -240,7 +241,11 @@ async fn a_new_run_of_the_executors_daemon_ends_its_jobs() {
 		assert!(matches!(frame(&mut out).await.1.msg, JobMsg::Submit(_)));
 		let refuse = || {
 			let (reason, lost) = (crate::not_held(job), true);
-			let msg = JobMsg::Error { reason, lost };
+			let msg = JobMsg::Error {
+				reason,
+				lost,
+				unstarted: false,
+			};
 			o.deliver("beta", JobFrame { job, seq: 0, msg });
 		};
 		o.node_instance("beta", 8);
@@ -338,30 +343,16 @@ async fn a_detached_job_outlives_the_stop_of_its_origin() {
 	eventually("the job to end without its origin", || state(&net.exec) == ["held"]).await;
 	assert_eq!(spooled(&net), [(bytes + "started\n".len()) as u64]);
 
-	// Its slot, the only one, is free; its workspace is not.
+	// Its slot, the only one, is free, and its workspace too.
 	let marker = net.root.parent().unwrap().join("marker");
-	let (other, same) = (JobId::random(), JobId::random());
-	net.exec.deliver(
-		"alpha",
-		JobFrame {
-			job: other,
-			seq: 1,
-			msg: JobMsg::Submit(resumable(&format!("echo x > '{}'", marker.display()))),
-		},
-	);
-	eventually("another job to run", || marker.exists()).await;
-	net.exec.cancel(other);
-	eventually("it to go", || net.exec.running().len() == 1).await;
-	let submit = JobSpec {
-		shell: Some("true".into()),
+	let other = JobSpec {
+		shell: Some(format!("echo other > a.txt; echo x > '{}'", marker.display())),
 		workspace: workspace_key("alpha", &net.root),
 		..spec(vec![])
 	};
-	let msg = JobMsg::Submit(submit);
-	net.exec.deliver("alpha", JobFrame { job: same, seq: 1, msg });
-	tokio::time::sleep(Duration::from_millis(300)).await;
-	assert_eq!(net.exec.running().len(), 2, "it waits for the workspace");
-	net.exec.cancel(same);
+	deliver(&net.exec, JobId::random(), 1, JobMsg::Submit(other));
+	eventually("another job in its workspace", || marker.exists()).await;
+	eventually("it to go", || net.exec.running().len() == 1).await;
 
 	net.sees.store(true, Ordering::SeqCst);
 	let o = net.restart();
@@ -402,6 +393,11 @@ async fn a_detached_jobs_failure_waits_for_its_origin() {
 	let (_, c) = read_all(&o, job, &mut rx).await;
 	assert!(run.await.unwrap().is_err());
 	assert_eq!(c.failed.as_deref(), Some("false: beta: timed out after 2 s"));
+	assert!(
+		net.records() > 0 && state(&net.exec) == ["held"],
+		"kept until it is written down"
+	);
+	o.ended(job, true).await;
 	eventually("beta to let it go", || net.exec.running().is_empty()).await;
 	assert_eq!(net.records(), 0);
 }
@@ -477,4 +473,277 @@ async fn an_origin_acknowledges_the_end_of_a_job_it_no_longer_has() {
 	o.stop();
 	say(9, JobMsg::Done);
 	assert!(out.try_recv().is_err(), "the next daemon may have a record of it");
+}
+
+/// A detached job on beta that leaves `out.bin` and `a.txt` in the workspace `w`, and waits for its origin.
+fn results(shared: bool) -> JobSpec {
+	JobSpec {
+		detached: true,
+		shared,
+		resume: true,
+		outputs: vec!["a.txt".into(), "sub/*".into()],
+		workspace: "w".into(),
+		shell: Some("mkdir -p sub; echo mine | tee a.txt > sub/b".into()),
+		..spec(vec![])
+	}
+}
+
+/// A detached job keeps no other from its workspace for longer than one that is not detached, and its results are still
+/// those it left: at once when its origin is away at its end, after `orphan_grace_s` when it does not acknowledge them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_detached_job_leaves_its_workspace() {
+	for (shared, away) in [(false, true), (true, true), (false, false), (true, false)] {
+		let net = detaching(|b| b.jobs.orphan_grace_s = if away { 600 } else { 1 });
+		let (job, sees) = (JobId::random(), net.sees.clone());
+		// alpha hears nothing of it: it has no such job.
+		*net.lose.lock().unwrap() = Box::new(|_, _| true);
+		sees.store(!away, Ordering::SeqCst);
+		deliver(&net.exec, job, 0, JobMsg::Submit(results(shared)));
+		eventually("its end", || state(&net.exec) == ["held"]).await;
+		let base = net.beta.workspaces().join("alpha");
+		let aside = base.join(format!(".scratch-{job}"));
+		let writer = JobSpec {
+			workspace: "w".into(),
+			shell: Some("echo other | tee a.txt > sub/b; rm a.txt".into()),
+			..spec(vec![])
+		};
+		deliver(&net.exec, JobId::random(), 0, JobMsg::Submit(writer));
+		eventually("the other job to run and go", || {
+			fs::read_to_string(base.join("w/sub/b")).is_ok_and(|s| s == "other\n") && state(&net.exec) == ["held"]
+		})
+		.await;
+		assert!(aside.join("a.txt").exists());
+
+		let back: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+		let b2 = back.clone();
+		*net.lose.lock().unwrap() = Box::new(move |_, f| {
+			if let JobMsg::Blob { path, data, .. } = &f.msg {
+				b2.lock().unwrap().insert(path.clone(), data.clone());
+			}
+			true
+		});
+		sees.store(true, Ordering::SeqCst);
+		deliver(&net.exec, job, 0, JobMsg::Resume { after: 0 });
+		eventually("its results", || back.lock().unwrap().len() == 2).await;
+		let want = [("a.txt", "mine\n"), ("sub/b", "mine\n")].map(|(p, d)| (p.to_string(), d.as_bytes().to_vec()));
+		assert_eq!(*back.lock().unwrap(), want.into(), "shared {shared}, away {away}");
+		deliver(&net.exec, job, 0, JobMsg::Got { seq: u32::MAX });
+		eventually("it to go", || net.exec.running().is_empty()).await;
+		assert!(!aside.exists(), "the copy goes with the job");
+	}
+}
+
+/// Ended jobs that wait for their origin are bounded, count as no job before its start, and none of them goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_holds_so_many_ended_detached_jobs() {
+	let home = tempfile::tempdir().unwrap();
+	let mut c = rcfg("beta", 8);
+	(c.jobs.pending_jobs, c.jobs.pending_per_origin) = (1, 1);
+	let (tx, _rx) = mpsc::channel(4096);
+	let e = Executor::new(
+		Arc::new(c),
+		Paths::from_home(home.path()),
+		std::env::var("PATH").unwrap(),
+		Arc::new(|_| false),
+		tx,
+	);
+	// It fails before its start.
+	let bad = || JobSpec {
+		detached: true,
+		shell: Some("true".into()),
+		resume: true,
+		workspace: "../x".into(),
+		..spec(vec![])
+	};
+	let held = || state(&e).iter().filter(|s| *s == "held").count();
+	for n in 0..crate::executor::HELD_MAX {
+		deliver(&e, JobId::random(), 0, JobMsg::Submit(bad()));
+		eventually("it to be held", || held() == n + 1).await;
+	}
+	deliver(&e, JobId::random(), 0, JobMsg::Submit(bad()));
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert_eq!(e.running().len(), crate::executor::HELD_MAX, "one more is refused");
+}
+
+/// A job that fails while it returns results still sends what came before.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_survives_results_that_fail() {
+	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
+	let (home, job) = (tempfile::tempdir().unwrap(), JobId::random());
+	let away: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| false);
+	let spool = crate::resume::Spool::new(home.path(), job, 1, away).unwrap();
+	let log = Arc::new(crate::resume::Log::new(
+		kill.clone(),
+		crate::run::Flow::new(false),
+		Some(spool),
+	));
+	let (tx, mut rx) = mpsc::channel(16);
+	let out = |s: &str| JobMsg::Output {
+		stream: Stream::Stdout,
+		data: s.into(),
+	};
+	log.send(&tx, "alpha", job, out("said")).await;
+	let results = log.results_from(home.path());
+	log.send(&tx, "alpha", job, input("gone.txt", b"x")).await;
+	results.fail();
+	log.send(&tx, "alpha", job, JobMsg::Done).await;
+	log.resume(0);
+	log.serve(&tx, "alpha", job, &|_| true).await.unwrap();
+	let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+		.map(|(_, f)| (f.seq, f.msg))
+		.collect();
+	assert_eq!(
+		sent.iter().map(|(s, m)| (*s, cbor(m))).collect::<Vec<_>>(),
+		[
+			(1, cbor(&out("said"))),
+			(
+				2,
+				cbor(&JobMsg::Output {
+					stream: Stream::Stderr,
+					data: vec![]
+				})
+			),
+			(3, cbor(&JobMsg::Done))
+		]
+	);
+}
+
+/// An upload cut off by a new daemon is no run of the job: the command never began.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_cut_off_by_a_restart_is_no_run() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	let job = JobId::random();
+	needing(&e, &mut rx, job).await;
+	deliver(&e, job, 1, input("a.txt", b"x"));
+	deliver(&e, job, 2, JobMsg::Resume { after: 2 });
+	let (seq, msg) = until_end(&mut rx).await.pop().unwrap();
+	assert!(matches!(
+		msg,
+		JobMsg::Error {
+			lost: true,
+			unstarted: true,
+			..
+		}
+	));
+
+	let paths = Paths::from_home(&home.path().join("alpha"));
+	let abs = home.path().to_string_lossy().into_owned();
+	let rec = crate::resume::Record {
+		executor: "beta".into(),
+		root: abs.clone(),
+		cwd: abs,
+		detached: true,
+		..Default::default()
+	};
+	crate::resume::save(&paths, job, &rec).unwrap();
+	crate::resume::acked(&paths, job, seq - 1).unwrap();
+	let (o, _, _out, _) = lone_origin(home.path());
+	o.take_up();
+	let (tx, mut events) = mpsc::channel(4);
+	let run = tokio::spawn(o.attach(job, tx).unwrap());
+	o.deliver("beta", JobFrame { job, seq, msg });
+	assert!(run.await.unwrap().unwrap_err().is::<crate::Unstarted>());
+	assert!(matches!(events.recv().await, Some(JobEvent::Failed { lost: true, .. })));
+}
+
+/// What one node said of a job says nothing of the next: a question that overtakes the `Submit` there ends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_node_starts_unheard() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, _paths, mut out, req) = lone_origin(home.path());
+	let node = |name| {
+		let mut n = status(name, 1, vec![]);
+		(n.info.job_resume, n.info.instance) = (true, 1);
+		n
+	};
+	let nodes = vec![status("alpha", 0, vec![]), node("beta"), node("gamma")];
+	let (o2, job) = (o.clone(), JobId::random());
+	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+	let (first, _) = frame(&mut out).await;
+	o.node_instance(&first, 2);
+	let msg = JobMsg::Rejected { reason: "busy".into() };
+	o.deliver(&first, JobFrame { job, seq: 1, msg });
+	let second = loop {
+		let (to, f) = frame(&mut out).await;
+		if matches!(f.msg, JobMsg::Submit(_)) {
+			break to;
+		}
+	};
+	assert_ne!(first, second);
+	let msg = JobMsg::Error {
+		reason: crate::not_held(job),
+		lost: true,
+		unstarted: false,
+	};
+	assert!(o.deliver(&second, JobFrame { job, seq: 0, msg }));
+	o.deliver(
+		&second,
+		JobFrame {
+			job,
+			seq: 1,
+			msg: JobMsg::Accepted { cached_files: 0 },
+		},
+	);
+	o.deliver(
+		&second,
+		JobFrame {
+			job,
+			seq: 2,
+			msg: JobMsg::Done,
+		},
+	);
+	run.await.unwrap().unwrap();
+}
+
+/// A start keeps the record of each detached job, more of them than it takes up of others.
+#[test]
+fn a_start_keeps_more_records_of_detached_jobs() {
+	for (detached, want) in [(true, 1100), (false, 1024)] {
+		let home = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(home.path());
+		let abs = home.path().to_string_lossy().into_owned();
+		let rec = crate::resume::Record {
+			executor: "beta".into(),
+			root: abs.clone(),
+			cwd: abs,
+			detached,
+			..Default::default()
+		};
+		for _ in 0..1100 {
+			crate::resume::save(&paths, JobId::random(), &rec).unwrap();
+		}
+		assert_eq!(crate::resume::load(&paths).len(), want);
+	}
+}
+
+/// A cancel leaves no work on files behind: what runs stops first, and a kept item that nobody will name is not made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_waits_for_file_work() {
+	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
+	let (mut k, ended) = (kill.subscribe(), Arc::new(AtomicBool::new(false)));
+	let (e2, (began, wait)) = (ended.clone(), std::sync::mpsc::channel());
+	let work = tokio::spawn(async move {
+		crate::run::blocking(&mut k, move |stop| {
+			began.send(()).unwrap();
+			while !stop.load(Ordering::Relaxed) {
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			std::thread::sleep(Duration::from_millis(100));
+			e2.store(true, Ordering::SeqCst);
+		})
+		.await
+		.is_err()
+	});
+	tokio::task::spawn_blocking(move || wait.recv().unwrap()).await.unwrap();
+	crate::run::set_kill(&kill, crate::run::Kill::Cancel);
+	assert!(work.await.unwrap() && ended.load(Ordering::SeqCst));
+
+	let home = tempfile::tempdir().unwrap();
+	let (e, _rx) = executor(home.path(), 60);
+	assert!(e.keep_nothing(true).is_err());
+	let stash = Paths::from_home(home.path()).stash_dir().join("alpha");
+	assert_eq!(fs::read_dir(&stash).map_or(0, |d| d.count()), 0);
+	assert!(e.keep_nothing(false).is_ok());
+	assert_eq!(fs::read_dir(&stash).unwrap().count(), 1);
 }
