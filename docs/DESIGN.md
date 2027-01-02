@@ -1008,7 +1008,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       back before it says `Ready`. The copies of the ranks are not from one moment, so a program compares them (by a step
       number in the checkpoint) before it goes on. They stay until all ended with 0. `--checkpoint-from` does not go with it.
     - **Files** come back only through `outputs`, where `{}` is the rank, as it is in `argv`. When two ranks bring
-      the same path, the first one stays, and the note of the job and its message say what did not come back.
+      the same new path, the last one stays, as in an array. Of a path that the folder had at the start the first one stays, and
+      the note of the job and its message say that the other did not come back.
     - **A restart of the origin**: a job that runs is taken up. One whose members were not all ready starts a new try.
 - **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
   known does not run. Only a caller can know that a command always gives the same, so a result is kept, used and shared

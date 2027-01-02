@@ -176,7 +176,8 @@ fn the_first_member_that_fails_ends_the_others() {
 	assert_ne!(wait(d, &[&id]).code, Some(0));
 	assert_eq!(listed(d, &id)["state"], "cancelled");
 
-	// Two ranks with one result: what did not come back is said of the whole job.
+	// Two ranks change one file: what did not come back is said of the whole job.
+	std::fs::write(ws.join("same.txt"), "before").unwrap();
 	let script = "echo $SC_RANK > same.txt";
 	let args = ["--machines", "2", "--out", "same.txt", "--", "sh", "-c", script];
 	let id = detach(d, &ws, &args);

@@ -510,7 +510,7 @@ The first machine that fails ends the others, and the job has its exit code. Whe
 run left, all start again on the machines that fit then, also when the program on another machine failed first: it often
 fails because a peer is gone. With `--checkpoint` each rank finds its own folder again. The
 folders may be from slightly different moments, so the program must compare the step that each one holds. Files come back only with `--out`, where `{}` is the rank. Give each
-rank a path of its own: of two files with one path, the first stays, and `jobs` says so. Machines
+rank a path of its own: of two files with one path, only one stays. Machines
 of a group, and machines that need a container for the job, take no part.
 
 Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
