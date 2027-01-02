@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod window;
+
 /// An executor alone that holds a finished job for `grace_s`, with its outgoing frames collected.
 /// `cfg` with `jobs.resume` on, as by default, whatever a test helper sets.
 fn rcfg(name: &str, max_jobs: u32) -> Config {
@@ -66,7 +68,7 @@ fn cbor(m: &JobMsg) -> Vec<u8> {
 
 fn refusal(f: &JobFrame) -> &str {
 	match &f.msg {
-		JobMsg::Error { reason } if f.seq == 0 => reason,
+		JobMsg::Error { reason, .. } if f.seq == 0 => reason,
 		m => panic!("expected a refusal, got {} (seq {})", crate::job_msg_name(m), f.seq),
 	}
 }
@@ -375,7 +377,7 @@ async fn an_origin_asks_for_its_running_jobs_when_their_node_is_back() {
 		crate::job_msg_name(&asked)
 	);
 	let reason = crate::not_held(job);
-	say(0, JobMsg::Error { reason });
+	say(0, JobMsg::Error { reason, lost: true });
 	let ended = tokio::time::timeout(Duration::from_secs(10), run)
 		.await
 		.expect("it ends");
@@ -384,7 +386,7 @@ async fn an_origin_asks_for_its_running_jobs_when_their_node_is_back() {
 
 /// One `Resume` for the frames after `after`, served, and what it sent taken.
 async fn serve_once(
-	log: &crate::resume::Log,
+	log: &Arc<crate::resume::Log>,
 	tx: &crate::FrameTx,
 	rx: &mut mpsc::Receiver<(String, JobFrame)>,
 	job: JobId,
@@ -562,7 +564,7 @@ async fn a_resume_while_the_job_takes_its_inputs_ends_it() {
 	deliver(&e, job, 2, JobMsg::Resume { after: 0 });
 	let sent = until_end(&mut rx).await;
 	match &sent.last().unwrap().1 {
-		JobMsg::Error { reason } => assert!(reason.contains("restarted while it sent"), "{reason}"),
+		JobMsg::Error { reason, .. } => assert!(reason.contains("restarted while it sent"), "{reason}"),
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
@@ -605,7 +607,7 @@ async fn a_resume_past_the_need_ends_the_job_at_once() {
 	let need = needing(&e, &mut rx, job).await.last().unwrap().0;
 	deliver(&e, job, 1, JobMsg::Resume { after: need });
 	match until_end(&mut rx).await.last().unwrap() {
-		(_, JobMsg::Error { reason }) => assert!(reason.contains("restarted while it sent"), "{reason}"),
+		(_, JobMsg::Error { reason, .. }) => assert!(reason.contains("restarted while it sent"), "{reason}"),
 		(_, m) => panic!("{}", crate::job_msg_name(m)),
 	}
 }
@@ -623,7 +625,7 @@ async fn a_resume_while_the_job_takes_its_manifest_ends_it_at_once() {
 	deliver(&e, job, 0, JobMsg::Submit(s));
 	deliver(&e, job, 1, JobMsg::Resume { after: 0 });
 	match until_end(&mut rx).await.last().unwrap() {
-		(_, JobMsg::Error { reason }) => assert!(reason.contains("while it sent this job's manifest"), "{reason}"),
+		(_, JobMsg::Error { reason, .. }) => assert!(reason.contains("while it sent this job's manifest"), "{reason}"),
 		(_, m) => panic!("{}", crate::job_msg_name(m)),
 	}
 }
@@ -642,7 +644,7 @@ async fn unacknowledged_frames_past_the_cap_stop_the_job() {
 	);
 	let sent = until_end(&mut rx).await;
 	match &sent.last().unwrap().1 {
-		JobMsg::Error { reason } => assert!(reason.contains("alpha acknowledged none"), "{reason}"),
+		JobMsg::Error { reason, .. } => assert!(reason.contains("alpha acknowledged none"), "{reason}"),
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
@@ -654,7 +656,7 @@ async fn unacknowledged_frames_past_the_cap_stop_the_job() {
 async fn a_log_past_the_cap_keeps_nothing_more() {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
 	let k = kill.subscribe();
-	let log = Arc::new(crate::resume::Log::new(kill));
+	let log = Arc::new(crate::resume::Log::new(kill, crate::run::Flow::new(false), None));
 	let dir = tempfile::tempdir().unwrap();
 	let _results = log.results_from(dir.path());
 	let (tx, mut rx) = mpsc::channel(16);
@@ -700,7 +702,7 @@ async fn a_kill_stops_the_results() {
 	deliver(&e, job, 0, JobMsg::Cancel);
 	let sent = until_end(&mut rx).await;
 	match &sent.last().unwrap().1 {
-		JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
+		JobMsg::Error { reason, .. } => assert_eq!(reason, "cancelled"),
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
@@ -800,7 +802,7 @@ async fn a_cancel_after_a_late_limit_still_cancels() {
 	tokio::time::sleep(Duration::from_millis(1500)).await;
 	deliver(&e, job, 0, JobMsg::Cancel);
 	match until_end(&mut rx).await.pop().unwrap().1 {
-		JobMsg::Error { reason } => assert_eq!(reason, "cancelled"),
+		JobMsg::Error { reason, .. } => assert_eq!(reason, "cancelled"),
 		m => panic!("{}", crate::job_msg_name(&m)),
 	}
 }
@@ -864,7 +866,7 @@ async fn an_unreachable_origin_ends_a_job_whose_last_output_waits() {
 	here.store(false, Ordering::SeqCst);
 	tokio::time::sleep(Duration::from_millis(2500)).await;
 	match until_end(&mut rx).await.pop().unwrap().1 {
-		JobMsg::Error { reason } => assert!(reason.contains("unreachable"), "{reason}"),
+		JobMsg::Error { reason, .. } => assert!(reason.contains("unreachable"), "{reason}"),
 		m => panic!("{}", crate::job_msg_name(&m)),
 	}
 }
@@ -912,7 +914,7 @@ async fn a_replay_reads_no_result_after_the_hold_ends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_the_hold_stops_a_waiting_replay() {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
-	let log = Arc::new(crate::resume::Log::new(kill));
+	let log = Arc::new(crate::resume::Log::new(kill, crate::run::Flow::new(false), None));
 	let dir = tempfile::tempdir().unwrap();
 	let results = log.results_from(dir.path());
 	let (tx, mut rx) = mpsc::channel(1);
@@ -951,10 +953,20 @@ struct Restarts {
 	nodes: Vec<NodeStatus>,
 	/// `Got`s and `Resume`s alpha sent.
 	asks: Arc<Mutex<Vec<&'static str>>>,
+	/// Sees every frame, by the node that sent it; one it returns true for is lost.
+	lose: Arc<Mutex<Lose>>,
 }
+
+type Lose = Box<dyn FnMut(&str, &JobFrame) -> bool + Send>;
 
 impl Restarts {
 	fn new(alpha_grace: u64, beta_grace: u64, job_resume: bool) -> Self {
+		let (mut alpha, mut beta) = (rcfg("alpha", 0), rcfg("beta", 2));
+		(alpha.jobs.orphan_grace_s, beta.jobs.orphan_grace_s) = (alpha_grace, beta_grace);
+		Self::with(alpha, beta, job_resume)
+	}
+
+	fn with(alpha_cfg: Config, beta_cfg: Config, job_resume: bool) -> Self {
 		let home = tempfile::tempdir().unwrap();
 		let root = home.path().join("project");
 		fs::create_dir_all(&root).unwrap();
@@ -962,8 +974,6 @@ impl Restarts {
 			Paths::from_home(&home.path().join("alpha")),
 			Paths::from_home(&home.path().join("beta")),
 		);
-		let (mut alpha_cfg, mut beta_cfg) = (rcfg("alpha", 0), rcfg("beta", 2));
-		(alpha_cfg.jobs.orphan_grace_s, beta_cfg.jobs.orphan_grace_s) = (alpha_grace, beta_grace);
 		let (btx, mut brx) = mpsc::channel::<(String, JobFrame)>(64);
 		let sees = Arc::new(AtomicBool::new(true));
 		let s2 = sees.clone();
@@ -983,10 +993,14 @@ impl Restarts {
 			Arc::new(|_: &str| true),
 		));
 		let current = Arc::new(Mutex::new(placeholder));
-		let c2 = current.clone();
+		let lose: Arc<Mutex<Lose>> = Arc::new(Mutex::new(Box::new(|_, _| false)));
+		let (c2, l2) = (current.clone(), lose.clone());
 		tokio::spawn(async move {
 			while let Some((to, f)) = brx.recv().await {
 				assert_eq!(to, "alpha");
+				if l2.lock().unwrap()("beta", &f) {
+					continue;
+				}
 				let o = c2.lock().unwrap().clone();
 				o.deliver("beta", f);
 			}
@@ -1002,6 +1016,7 @@ impl Restarts {
 			sees,
 			nodes: vec![status("alpha", 0, vec![]), b],
 			asks: Arc::default(),
+			lose,
 		};
 		r.restart();
 		r
@@ -1017,14 +1032,16 @@ impl Restarts {
 			Arc::new(|_: &str| true),
 		));
 		*self.current.lock().unwrap() = o.clone();
-		let (e, asks) = (self.exec.clone(), self.asks.clone());
+		let (e, asks, lose) = (self.exec.clone(), self.asks.clone(), self.lose.clone());
 		tokio::spawn(async move {
 			while let Some((to, f)) = arx.recv().await {
 				assert_eq!(to, "beta");
 				if let JobMsg::Got { .. } | JobMsg::Resume { .. } = f.msg {
 					asks.lock().unwrap().push(crate::job_msg_name(&f.msg));
 				}
-				e.deliver("alpha", f);
+				if !lose.lock().unwrap()("alpha", &f) {
+					e.deliver("alpha", f);
+				}
 			}
 		});
 		o
@@ -1501,7 +1518,10 @@ async fn a_refusal_leaves_no_record_behind() {
 	);
 	assert!(!record.exists(), "no record of beta's try");
 	assert_eq!(o.hand_over().len(), 1, "a restart cancels it");
-	let msg = JobMsg::Error { reason: "over".into() };
+	let msg = JobMsg::Error {
+		reason: "over".into(),
+		lost: false,
+	};
 	o.deliver("gamma", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
 }
@@ -1547,7 +1567,10 @@ async fn an_origin_asks_again_for_a_gap_nobody_filled() {
 			m => panic!("{}", crate::job_msg_name(&m)),
 		}
 	}
-	let msg = JobMsg::Error { reason: "over".into() };
+	let msg = JobMsg::Error {
+		reason: "over".into(),
+		lost: false,
+	};
 	o.deliver("beta", JobFrame { job, seq: 9, msg });
 	let err = run.await.unwrap().unwrap_err();
 	assert!(format!("{err:#}").contains("over"), "{err:#}");
@@ -1567,7 +1590,10 @@ async fn a_job_that_fails_during_a_restart_keeps_no_record() {
 	out.recv().await.unwrap();
 	assert_eq!(fs::read_dir(paths.running_jobs()).unwrap().count(), 2);
 	assert!(o.hand_over().is_empty(), "kept for the next daemon");
-	let msg = JobMsg::Error { reason: "over".into() };
+	let msg = JobMsg::Error {
+		reason: "over".into(),
+		lost: false,
+	};
 	o.deliver("beta", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
 	assert_eq!(fs::read_dir(paths.running_jobs()).unwrap().count(), 0);

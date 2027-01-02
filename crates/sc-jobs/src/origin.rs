@@ -1,20 +1,22 @@
 //! The origin: jobs this node asked for, wherever they run.
 
-use crate::executor::{Guards, LocalLocks, RunnerInUse};
+use crate::executor::{Guards, LocalLocks, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
-use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, set_kill, to_event};
+use crate::run::{
+	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, set_kill, to_event, weight,
+};
 use crate::sandbox::{self, Mode, Sandbox};
-use crate::{FrameTx, Reachable, lock, outputs_globs, slug, workspace_key};
+use crate::{FrameTx, Lost, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
 use sc_config::{CapabilityConfig, Config, Paths};
 use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
-	Capability, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MsgId, Requirement,
-	StashEntry, now_ms, split_list,
+	Capability, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MsgId,
+	Requirement, StashEntry, now_ms, split_list,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,6 +40,8 @@ const MAX_BAD_NEEDS: usize = 3;
 /// A gap asked for and not filled this long is asked for again: the `Resume` or what it brought went on a link that
 /// dropped.
 const REASK: Duration = Duration::from_secs(5);
+/// How long a `Submit` may take to reach an executor that restarted meanwhile: custody sends it again until then.
+const SUBMIT_WAIT: Duration = Duration::from_secs(30);
 
 /// Which nodes a person is using now, asked once for each placement (the daemon answers from their presence).
 pub type InUse = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
@@ -60,14 +64,31 @@ struct Shared {
 	locks: Mutex<Option<LocalLocks>>,
 	/// The daemon stops for a `Restart`: jobs with a record are left for the next one.
 	handover: AtomicBool,
-	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
-	ends: Mutex<HashMap<JobId, (String, u32)>>,
+	/// The daemon stops: detached jobs with a record are left for the next one.
+	stopping: AtomicBool,
+	/// Jobs that failed here while the daemon stops and keep their record.
+	left_behind: Mutex<HashSet<JobId>>,
+	/// Jobs that took `Done` while their executor holds them, until their client has the end.
+	ends: Mutex<HashMap<JobId, Ended>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
 
+/// A job that took `Done`: its executor, its last frame, and whether it is detached.
+struct Ended {
+	node: String,
+	seq: u32,
+	detached: bool,
+}
+
 struct Entry {
 	executor: String,
+	/// The run of the executor's daemon it went to (`NodeInfo.instance`); `None` when an older node, or one whose
+	/// `NodeInfo` had not come yet, did not say.
+	instance: Option<u64>,
+	/// What is under way to the executor.
+	flow: Arc<Flow>,
+	detached: bool,
 	frames: Option<FrameQ>,
 	kill: KillTx,
 	summary: JobSummary,
@@ -76,6 +97,12 @@ struct Entry {
 	next: u32,
 	/// When a `Resume` for the frames after `next - 1` went out.
 	asked: Option<Instant>,
+	/// A frame of the job came from the executor: it got the `Submit`.
+	heard: bool,
+	/// When another run of the executor's daemon than `instance` showed.
+	moved: Option<Instant>,
+	/// The `Error` of a detached job that came before frames lost on the way, which its executor still holds.
+	late: Option<(u32, JobMsg)>,
 	/// A record of it is on disk: a new daemon can take it up.
 	resumable: bool,
 	/// The last `Output` its reader wrote out ([`UNREPORTED`] until the reader reports).
@@ -95,12 +122,18 @@ impl Entry {
 	fn new(kill: KillTx, summary: JobSummary, root: PathBuf) -> Self {
 		Self {
 			executor: String::new(),
+			instance: None,
+			flow: Flow::new(false),
+			detached: false,
 			frames: None,
 			kill,
 			summary,
 			root,
 			next: 0,
 			asked: None,
+			heard: false,
+			moved: None,
+			late: None,
 			resumable: false,
 			shown: Arc::new(AtomicU32::new(UNREPORTED)),
 			waiting: None,
@@ -249,6 +282,8 @@ impl Origin {
 				in_use: Mutex::new(None),
 				locks: Mutex::new(None),
 				handover: AtomicBool::new(false),
+				stopping: AtomicBool::new(false),
+				left_behind: Mutex::new(HashSet::new()),
 				ends: Mutex::new(HashMap::new()),
 				cgroup_kill: Mutex::new(None),
 			}),
@@ -310,11 +345,11 @@ impl Origin {
 
 	/// Take up the jobs a daemon before this one left (DESIGN.md, Jobs, Restarts): each asks its executor for its
 	/// frames again and waits, listed `resuming`, for a client ([`Origin::attach`]); without one within
-	/// `jobs.orphan_grace_s` it is cancelled. Call once at start.
+	/// `jobs.orphan_grace_s` it is cancelled, unless it is detached ([`Origin::detached_waiting`]). Call once at start.
 	pub fn take_up(&self) {
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
 		if !self.s.cfg.jobs.resume {
-			return resume::remove_all(&self.s.paths);
+			return resume::remove_all(&self.s.paths, &HashSet::new());
 		}
 		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
 		for (job, rec, acked) in resume::load(&self.s.paths) {
@@ -329,10 +364,12 @@ impl Origin {
 				started_ms: rec.started_ms,
 				..Default::default()
 			};
-			let executor = rec.executor.clone();
+			let (executor, detached) = (rec.executor.clone(), rec.detached);
 			let mut e = Entry::new(kill.clone(), summary, PathBuf::from(&rec.root));
 			// Its own `Resume` goes below; a gap after it asks again.
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
+			(e.instance, e.detached) = ((rec.instance != 0).then_some(rec.instance), detached);
+			(e.flow, e.heard) = (Flow::new(rec.window), true);
 			e.waiting = Some(Waiting { rec, acked, frx });
 			lock(&self.s.jobs).insert(job, e);
 			tracing::info!("taking up job {} on {executor}", job.short());
@@ -341,16 +378,29 @@ impl Origin {
 				let mut sink = Sink::remote(s.tx.clone(), &executor, job);
 				sink.send(JobMsg::Resume { after: acked }).await;
 				let mut k = kill.subscribe();
-				let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				if detached {
+					run::killed(&mut k).await;
+				} else {
+					let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				}
 				let waiting = lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take());
 				if waiting.is_some() {
-					tracing::info!("job {} cancelled: no client took it up", job.short());
+					tracing::info!("job {} cancelled before a client took it up", job.short());
 					sink.send(JobMsg::Cancel).await;
 					lock(&s.jobs).remove(&job);
 					resume::remove(&s.paths, job);
 				}
 			});
 		}
+	}
+
+	/// The detached jobs [`Origin::take_up`] took up that nobody attached to. They wait without a limit.
+	pub fn detached_waiting(&self) -> Vec<JobId> {
+		lock(&self.s.jobs)
+			.iter()
+			.filter(|(_, e)| e.detached && e.waiting.is_some())
+			.map(|(j, _)| *j)
+			.collect()
 	}
 
 	/// Claim a job [`Origin::take_up`] took up for one client, at once: a second gets an error and changes nothing.
@@ -384,6 +434,12 @@ impl Origin {
 }
 
 impl Shared {
+	/// Whether a stop leaves `e` to the next daemon: the one place that decides it. Only a job with a record, at a
+	/// `Restart` every one, at any other stop the detached ones.
+	fn left(&self, e: &Entry) -> bool {
+		e.resumable && (self.handover.load(Ordering::SeqCst) || (e.detached && self.stopping.load(Ordering::SeqCst)))
+	}
+
 	/// Ask `executor` for `job`'s frames after `after`; when the ask went out, if it did.
 	fn ask(&self, executor: &str, job: JobId, after: u32) -> Option<Instant> {
 		let resume = JobFrame {
@@ -423,7 +479,8 @@ impl Shared {
 			events: &events,
 			caps: Vec::new(),
 		};
-		let mut sink = Sink::remote(self.tx.clone(), &rec.executor, job);
+		let flow = self.flow(job)?;
+		let mut sink = Sink::paced(self.tx.clone(), &rec.executor, job, flow, None);
 		let acks = Acks::new(&self.paths, job, acked, shown, true);
 		let r = match self
 			.converse(&ctx, &rec.executor, &rec.spec(), frx, &mut sink, Some(acks))
@@ -454,42 +511,64 @@ impl Origin {
 	/// cancels pass them by. Returns the jobs a stop cancels: every other one.
 	pub fn hand_over(&self) -> Vec<JobSummary> {
 		self.s.handover.store(true, Ordering::SeqCst);
-		let kept: HashSet<String> = lock(&self.s.jobs)
+		self.stop()
+	}
+
+	/// The daemon stops: cancels pass by the detached jobs with a record, which are left to the next daemon. Returns the
+	/// jobs the stop cancels.
+	pub fn stop(&self) -> Vec<JobSummary> {
+		self.s.stopping.store(true, Ordering::SeqCst);
+		let left: HashSet<String> = lock(&self.s.jobs)
 			.iter()
-			.filter(|(_, e)| e.resumable)
+			.filter(|(_, e)| self.s.left(e))
 			.map(|(j, _)| j.to_string())
 			.collect();
-		self.running().into_iter().filter(|j| !kept.contains(&j.job)).collect()
+		self.running().into_iter().filter(|j| !left.contains(&j.job)).collect()
 	}
 
 	/// Jobs a stop waits for: all but the ones left to the next daemon.
 	pub fn stopping(&self) -> usize {
-		let keep = self.s.handover.load(Ordering::SeqCst);
-		lock(&self.s.jobs).values().filter(|e| !(keep && e.resumable)).count()
+		lock(&self.s.jobs).values().filter(|e| !self.s.left(e)).count()
 	}
 
-	/// A stop that is not a `Restart`: no record is left for the next daemon, and no executor holds a job for it.
+	/// A stop that is not a `Restart`: only detached jobs leave a record for the next daemon, and no executor holds
+	/// another one for it.
 	pub fn forget(&self) {
-		if !self.s.handover.load(Ordering::SeqCst) {
-			resume::remove_all(&self.s.paths);
-			for (job, (node, seq)) in lock(&self.s.ends).drain() {
-				let _ = self.s.tx.try_send((node, got(job, seq)));
-			}
+		if self.s.handover.load(Ordering::SeqCst) {
+			return;
+		}
+		let mut keep: HashSet<JobId> = lock(&self.s.jobs)
+			.iter()
+			.filter(|(_, e)| self.s.left(e))
+			.map(|(j, _)| *j)
+			.collect();
+		keep.extend(lock(&self.s.left_behind).iter());
+		let mut ends = lock(&self.s.ends);
+		keep.extend(ends.iter().filter(|(_, e)| e.detached).map(|(j, _)| *j));
+		resume::remove_all(&self.s.paths, &keep);
+		for (job, e) in ends.drain().filter(|(_, e)| !e.detached) {
+			let _ = self.s.tx.try_send((e.node, got(job, e.seq)));
 		}
 	}
 
 	/// `job`'s kept results are recorded and its client has its end (`delivered`) or is gone: the record goes, then
 	/// its executor may let it go. Until then a new daemon would take the end up again (DESIGN.md, Jobs, Restarts).
 	pub async fn ended(&self, job: JobId, delivered: bool) {
-		// A client cut off by a `Restart` comes back to the next daemon, which gives it the end again.
-		if !delivered && self.s.handover.load(Ordering::SeqCst) {
-			return;
-		}
-		let Some((node, seq)) = lock(&self.s.ends).remove(&job) else {
-			return;
+		let e = {
+			let mut ends = lock(&self.s.ends);
+			let Some(e) = ends.get(&job) else { return };
+			// A client cut off by a `Restart` comes back to the next daemon, which gives it the end again; so does
+			// what keeps a detached job after any stop.
+			let handover = self.s.handover.load(Ordering::SeqCst);
+			if !delivered && (handover || (e.detached && self.s.stopping.load(Ordering::SeqCst))) {
+				return;
+			}
+			ends.remove(&job)
 		};
-		resume::remove(&self.s.paths, job);
-		let _ = self.s.tx.send((node, got(job, seq))).await;
+		if let Some(e) = e {
+			resume::remove(&self.s.paths, job);
+			let _ = self.s.tx.send((e.node, got(job, e.seq))).await;
+		}
 	}
 
 	/// `run --dry-run`: every node ranked for `req` exactly as a run would rank them, the excluded ones with why.
@@ -509,43 +588,109 @@ impl Origin {
 		}
 	}
 
+	/// `node` runs as `instance` of its daemon now: a job that went to another run of it is gone there, unless its
+	/// `Submit` was still on the way. So each asks whether it is held, in whatever state it is, with a `Window`, which
+	/// changes nothing for one that is; the refusal ends it. An older node has no number (0), and [`Origin::node_up`] is
+	/// all it has.
+	pub fn node_instance(&self, node: &str, instance: u64) {
+		if instance == 0 {
+			return;
+		}
+		for (job, e) in lock(&self.s.jobs)
+			.iter_mut()
+			.filter(|(_, e)| e.executor == node && e.frames.is_some())
+		{
+			if e.instance.replace(instance).is_none_or(|i| i == instance) {
+				continue;
+			}
+			tracing::info!("{node} restarted: asking it for job {}", job.short());
+			e.moved = Some(Instant::now());
+			// The job's own `Window`s ask again, if this one is lost.
+			let msg = JobMsg::Window { taken: 0 };
+			let _ = self.s.tx.try_send((node.into(), JobFrame { job: *job, seq: 0, msg }));
+		}
+	}
+
 	/// A frame for one of this node's jobs arrived from `executor`. A job with a record takes its frames in the
-	/// executor's order only: a repeat goes, a gap asks for the frames again (DESIGN.md, Jobs, Restarts).
-	pub fn deliver(&self, executor: &str, frame: JobFrame) {
+	/// executor's order only: a repeat goes, a gap asks for the frames again (DESIGN.md, Jobs, Restarts). Whether the
+	/// frame is for a job this node has there.
+	pub fn deliver(&self, executor: &str, mut frame: JobFrame) -> bool {
 		let mut jobs = lock(&self.s.jobs);
 		let Some(e) = jobs
 			.get_mut(&frame.job)
 			.filter(|e| e.executor == executor && e.frames.is_some())
 		else {
-			return tracing::debug!("dropping a frame for job {:?} from {executor}", frame.job);
+			// Its executor holds a detached job for long: one that is over here, with its `Got` lost, lets go.
+			if frame.seq > 0
+				&& matches!(frame.msg, JobMsg::Done | JobMsg::Error { .. })
+				&& !jobs.contains_key(&frame.job)
+				&& !lock(&self.s.ends).contains_key(&frame.job)
+				&& !self.s.stopping.load(Ordering::SeqCst)
+			{
+				let _ = self.s.tx.try_send((executor.into(), got(frame.job, frame.seq)));
+			}
+			tracing::debug!("dropping a frame for job {:?} from {executor}", frame.job);
+			return false;
 		};
-		// An `Error` ends the job wherever it stands: what it skips would not change that.
-		if e.next > 0 && frame.seq > 0 && !matches!(frame.msg, JobMsg::Error { .. }) {
+		e.heard |= frame.seq > 0;
+		if let JobMsg::Error { reason, lost: true } = &mut frame.msg
+			&& frame.seq == 0
+		{
+			// The `Submit` may still be on its way, and the end of a job without a record too, if its executor did not
+			// restart: one that did ends the job, at the latest this long after it showed.
+			match e.moved {
+				Some(t) if !e.heard && t.elapsed() < SUBMIT_WAIT => return true,
+				None if e.next == 0 || !e.heard => return true,
+				Some(_) => *reason = "its daemon restarted and lost the job: run it again".into(),
+				None => {}
+			}
+		}
+		match &frame.msg {
+			JobMsg::Window { taken } => {
+				e.flow.taken(*taken);
+				return true;
+			}
+			// An upload that waits for room stops.
+			JobMsg::Error { .. } | JobMsg::Rejected { .. } => e.flow.end(),
+			_ => {}
+		}
+		let error = matches!(frame.msg, JobMsg::Error { .. });
+		let late = error && e.detached && frame.seq > e.next;
+		if late {
+			e.late = Some((frame.seq, frame.msg.clone()));
+		}
+		// Any other `Error` ends the job wherever it stands: what it skips would not change that.
+		if e.next > 0 && frame.seq > 0 && (!error || late) {
 			if frame.seq < e.next {
-				return;
+				return true;
 			}
 			if frame.seq > e.next {
 				if e.asked.is_none() {
 					e.asked = self.s.ask(executor, frame.job, e.next - 1);
 				}
-				return;
+				return true;
 			}
 			(e.next, e.asked) = (e.next + 1, None);
 		}
+		// The executor let go of the job after all: the reason it gave first says more than that.
+		let (seq, msg) = match e.late.take_if(|_| error && frame.seq == 0) {
+			Some(late) => late,
+			None => (frame.seq, frame.msg),
+		};
 		if let Some(f) = &e.frames
-			&& !f.push(frame.seq, frame.msg)
+			&& !f.push(seq, msg)
 		{
 			set_kill(&e.kill, Kill::Overflow);
 		}
+		true
 	}
 
-	/// Cancel one of this node's jobs. While the daemon stops for a `Restart`, a job with a record runs on.
+	/// Cancel one of this node's jobs. While the daemon stops, one that is left to the next daemon runs on.
 	pub fn cancel(&self, job: JobId) -> bool {
-		let keep = self.s.handover.load(Ordering::SeqCst);
 		lock(&self.s.jobs)
 			.get(&job)
 			.map(|e| {
-				if !(keep && e.resumable) {
+				if !self.s.left(e) {
 					set_kill(&e.kill, Kill::Cancel)
 				}
 			})
@@ -592,6 +737,10 @@ impl Shared {
 		Ok(lock(&self.jobs).get(&job).context("job vanished")?.kill.subscribe())
 	}
 
+	fn flow(&self, job: JobId) -> Result<Arc<Flow>> {
+		Ok(lock(&self.jobs).get(&job).context("job vanished")?.flow.clone())
+	}
+
 	fn update(&self, job: JobId, f: impl FnOnce(&mut Entry)) {
 		if let Some(e) = lock(&self.jobs).get_mut(&job) {
 			f(e);
@@ -604,20 +753,28 @@ impl Shared {
 		self.update(job, |e| e.resumable = false);
 	}
 
-	/// A job's end: its entry and record go, and a failure reaches its reader. A failure while the daemon hands its
-	/// jobs over (the mesh going down) keeps the record for the next daemon.
+	/// A job's end: its entry and record go, and a failure reaches its reader. A failure of a job that the stop leaves to
+	/// the next daemon (the mesh going down) keeps the record.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
-		lock(&self.jobs).remove(&job);
 		// A job that took `Done` keeps its record until its client has the end (`Origin::ended`).
 		let ending = r.is_ok() && lock(&self.ends).contains_key(&job);
-		if !ending && (r.is_ok() || !self.handover.load(Ordering::SeqCst)) {
+		let left = {
+			let mut jobs = lock(&self.jobs);
+			let e = jobs.remove(&job);
+			let left = r.is_err() && e.is_some_and(|e| self.left(&e) && e.kill.borrow().is_none());
+			if left {
+				lock(&self.left_behind).insert(job);
+			}
+			left
+		};
+		if !ending && !left {
 			resume::remove(&self.paths, job);
 		}
 		if let Err(e) = &r {
 			let _ = events
 				.send(JobEvent::Failed {
 					reason: format!("{e:#}"),
-					lost: false,
+					lost: e.is::<Lost>(),
 				})
 				.await;
 		}
@@ -767,8 +924,13 @@ impl Shared {
 				)
 			}
 			spec.ts_ms = now_ms();
-			spec.resume = self.cfg.jobs.resume && nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
-			match self.attempt(&ctx, &c.node, &spec).await? {
+			let info = nodes.iter().find(|n| n.info.name == c.node).map(|n| &n.info);
+			spec.resume = self.cfg.jobs.resume && info.is_some_and(|i| i.job_resume);
+			spec.window = info.is_some_and(|i| i.features.iter().any(|f| f == FEATURE_JOB_WINDOW));
+			match self
+				.attempt(&ctx, &c.node, info.map_or(0, |i| i.instance), &spec)
+				.await?
+			{
 				Outcome::Done => return Ok(()),
 				Outcome::Rejected(r) => refused.push(format!("{}: {r}", c.node)),
 			}
@@ -863,7 +1025,7 @@ impl Shared {
 			Ok(()) => Ok(()),
 			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {limit} s"),
 			Err(Stop::Kill(_)) => bail!("cancelled"),
-			Err(Stop::Fail(r)) => bail!(r),
+			Err(Stop::Fail(r) | Stop::Lost(r)) => bail!(r),
 		}
 	}
 
@@ -963,8 +1125,8 @@ impl Shared {
 		}
 	}
 
-	/// One executor's part of the job, from `Submit` to `Done`.
-	async fn attempt(&self, ctx: &Ctx<'_>, node: &str, spec: &JobSpec) -> Result<Outcome> {
+	/// One executor's part of the job, from `Submit` to `Done`. `instance`: the run of its daemon.
+	async fn attempt(&self, ctx: &Ctx<'_>, node: &str, instance: u64, spec: &JobSpec) -> Result<Outcome> {
 		let (ftx, frx) = run::frame_queue();
 		let frames = submit_frames(spec)?;
 		let mut acks = None;
@@ -985,19 +1147,24 @@ impl Shared {
 				return_changed: spec.return_changed,
 				no_inputs: spec.no_inputs,
 				keep_remote: spec.keep_remote,
+				window: spec.window,
+				detached: spec.detached,
+				instance,
 				manifest: spec.manifest.clone(),
 			};
 			resume::save(&self.paths, ctx.job, &rec).context("keeping a record of the job")?;
 			acks = Some(Acks::new(&self.paths, ctx.job, 0, shown, false));
 		}
+		let flow = Flow::new(spec.window);
 		self.update(ctx.job, |e| {
 			e.executor = node.into();
+			(e.instance, e.detached, e.flow) = ((instance != 0).then_some(instance), spec.detached, flow.clone());
 			e.frames = Some(ftx);
 			(e.next, e.asked, e.resumable) = (u32::from(spec.resume), None, spec.resume);
 			e.summary.executor = node.into();
 			e.summary.state = "submitted".into();
 		});
-		let mut sink = Sink::remote(self.tx.clone(), node, ctx.job);
+		let mut sink = Sink::paced(self.tx.clone(), node, ctx.job, flow, None);
 		for m in frames {
 			sink.send(m).await;
 		}
@@ -1024,14 +1191,29 @@ impl Shared {
 		};
 		let globs = outputs_globs(&spec.outputs)?;
 		let rules = KeptRules::of(spec);
-		let mut hashes: Option<HashCache> = None;
-		let mut inc = Incoming::default();
+		let mut results = Results {
+			target: target.clone(),
+			cache: self.paths.hash_cache(),
+			hashes: None,
+			inc: Incoming::default(),
+			was: HashMap::new(),
+			again,
+		};
+		let flow = self.flow(ctx.job)?;
+		let from = acks.as_ref().map_or(0, |a| a.taken);
+		let mut taken = Taken::new(spec.window, self.tx.clone(), node, ctx.job, from);
 		let mut sent: HashSet<String> = HashSet::new();
 		let mut bad_needs = 0;
 		// Bytes and entries taken back so far.
 		let mut back = (0u64, 0u64);
 		let mut accepted = false;
-		let grace = Duration::from_secs(self.cfg.jobs.orphan_grace_s);
+		// A detached job whose executor holds it for long waits for it as long.
+		let grace = Duration::from_secs(if spec.detached && acks.is_some() {
+			self.cfg.jobs.detach_grace_s
+		} else {
+			self.cfg.jobs.orphan_grace_s
+		});
+		let gone = || Lost(format!("lost {node} for {} s", grace.as_secs()));
 		let mut last_seen = Instant::now();
 		let mut tick = tokio::time::interval(POLL);
 		let events = ctx.events;
@@ -1044,11 +1226,12 @@ impl Shared {
 				let (seq, msg) = tokio::select! {
 					m = frx.recv_seq() => m.context("the job's frames stopped")?,
 					_ = tick.tick() => {
+						taken.nothing_came();
 						if (self.reachable)(node) {
 							last_seen = Instant::now();
 							self.ask_again(ctx.job, node);
 						} else if last_seen.elapsed() >= grace {
-							bail!("lost {node} for {} s", grace.as_secs())
+							bail!(gone())
 						}
 						continue;
 					}
@@ -1057,6 +1240,7 @@ impl Shared {
 				if let Some(a) = acks.as_mut() {
 					a.take(seq, &msg);
 				}
+				let (mut upto, mut bytes) = (seq, weight(&msg));
 				match msg {
 					JobMsg::Rejected { reason } if !accepted => {
 						// The next node may run it here or without a record.
@@ -1095,15 +1279,31 @@ impl Shared {
 							},
 						)
 						.await?;
-						for e in files {
-							let sent = run::or_kill(&mut kill, run::send_file(sink, &ctx.root, &e.path, e.size));
-							let Ok(sent) = sent.await else { bail!("killed") };
-							if let Err(err) = sent {
-								sink.send(JobMsg::Cancel).await;
-								bail!("sending {}: {err}", e.path)
+						let upload = async {
+							for e in files {
+								if let Err(err) = run::send_file(sink, &ctx.root, &e.path, e.size).await {
+									sink.send(JobMsg::Cancel).await;
+									bail!("sending {}: {err}", e.path)
+								}
 							}
+							sink.send(JobMsg::InputsDone).await;
+							Ok(())
+						};
+						// It may wait for room: an executor that is gone, or ended the job, never makes any.
+						let unreachable = async {
+							while last_seen.elapsed() < grace {
+								if (self.reachable)(node) {
+									last_seen = Instant::now();
+								}
+								tokio::time::sleep(POLL).await;
+							}
+						};
+						tokio::select! {
+							r = upload => r?,
+							_ = flow.ended() => {}
+							_ = unreachable => bail!(gone()),
+							_ = run::killed(&mut kill) => bail!("killed"),
 						}
-						sink.send(JobMsg::InputsDone).await;
 					}
 					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
 						match &m {
@@ -1122,108 +1322,57 @@ impl Shared {
 						}
 					}
 					JobMsg::Artefacts { files } => {
-						for mut e in files {
-							let path = e.path.clone();
-							let was = by_path.get(path.as_str()).copied();
-							let verdict = if spec.keep_remote {
-								Err("this job keeps its results there (--keep-remote)".into())
-							} else {
-								artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
+						let files = files
+							.into_iter()
+							.map(|e| {
+								if spec.keep_remote {
+									return (e, Err("this job keeps its results there (--keep-remote)".into()));
+								}
+								let was = by_path.get(e.path.as_str()).copied();
+								let asked = artefact_ok(&e, &rules, &globs, was).and_then(|asked| {
 									let next = (back.0.saturating_add(e.size), back.1 + 1);
 									within(&self.cfg, next.0, next.1)?;
 									back = next;
 									Ok(asked)
-								})
-							};
-							match verdict {
-								Err(why) => {
-									pass(events, &mut kill, JobEvent::Skipped { path, reason: why }).await?;
+								});
+								if let (Ok(_), Some(w)) = (&asked, was) {
+									results.was.insert(e.path.clone(), w.clone());
 								}
-								Ok(asked) => match &e.link {
-									Some(t) => {
-										let cache =
-											hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
-										let r = if again && landed(&target, &e, cache) {
-											Ok(())
-										} else if changed_locally(&target, was, cache) {
-											Err(anyhow!("changed here during the job"))
-										} else {
-											write_link(&target, &e.path, t)
-										};
-										pass(
-											events,
-											&mut kill,
-											match r {
-												Ok(()) => JobEvent::Artefact { path, size: 0 },
-												Err(err) => JobEvent::Skipped {
-													path,
-													reason: format!("{err:#}"),
-												},
-											},
-										)
-										.await?;
-									}
-									None => {
-										// Exec bits only where the manifest had them, unless `outputs` asked for it.
-										let here = local_at(&target, &e.path).ok().flatten();
-										e.mode =
-											mode_here(e.mode, here.as_ref(), asked, was.map_or(0, |w| w.mode & 0o111));
-										let cache =
-											hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
-										if again && landed(&target, &e, cache) {
-											let size = e.size;
-											pass(events, &mut kill, JobEvent::Artefact { path, size }).await?;
-										} else {
-											inc.expect(e)
-										}
-									}
-								},
-							}
+								(e, asked)
+							})
+							.collect();
+						let done;
+						(results, done) = run::blocking(&mut kill, move |stop| {
+							let ev = results.announced(files, stop);
+							(results, ev)
+						})
+						.await
+						.map_err(stopped)?;
+						for e in done {
+							pass(events, &mut kill, e).await?;
 						}
 					}
-					JobMsg::Blob {
-						path,
-						offset,
-						data,
-						last,
-					} => {
-						if !inc.expects(&path) {
-							tracing::debug!("ignoring Blob for job {:?}: not announced or refused", ctx.job);
-							continue;
+					m @ JobMsg::Blob { .. } => {
+						let mut blobs = vec![m];
+						while bytes < WRITE_BYTES
+							&& let Some((seq, m)) = frx.next_blob()
+						{
+							if let Some(a) = acks.as_mut() {
+								a.take(seq, &m);
+							}
+							(upto, bytes) = (seq, bytes + weight(&m));
+							blobs.push(m);
 						}
-						let arrived = match inc.blob(&target, &path, offset, &data, last) {
-							Ok(a) => a,
-							Err(err) => {
-								pass(
-									events,
-									&mut kill,
-									JobEvent::Skipped {
-										path,
-										reason: format!("{err:#}"),
-									},
-								)
-								.await?;
-								continue;
-							}
-						};
-						let Some(a) = arrived else { continue };
-						let cache = hashes.get_or_insert_with(|| HashCache::load(&self.paths.hash_cache()));
-						let size = a.entry.size;
-						let event = if changed_locally(&target, by_path.get(path.as_str()).copied(), cache) {
-							JobEvent::Skipped {
-								path,
-								reason: "changed here during the job".into(),
-							}
-						} else {
-							match a.place() {
-								Ok(()) => JobEvent::Artefact { path, size },
-								Err(err) => JobEvent::Skipped {
-									path,
-									reason: format!("{err:#}"),
-								},
-							}
-						};
-						pass(events, &mut kill, event).await?;
+						let done;
+						(results, done) = run::blocking(&mut kill, move |stop| {
+							let ev = results.write(blobs, stop);
+							(results, ev)
+						})
+						.await
+						.map_err(stopped)?;
+						for e in done {
+							pass(events, &mut kill, e).await?;
+						}
 					}
 					JobMsg::Kept { entry } => {
 						if !spec.keep_remote {
@@ -1239,26 +1388,40 @@ impl Shared {
 					}
 					JobMsg::Done => {
 						// Without a record nothing shows that a link lost them.
-						for path in inc.missing() {
+						for path in results.inc.missing() {
 							let reason = "it never arrived".into();
 							pass(events, &mut kill, JobEvent::Skipped { path, reason }).await?;
 						}
 						// Its `Got` waits until the client has the end: the executor holds the job until then.
 						if let Some(a) = &acks {
-							lock(&self.ends).insert(ctx.job, (node.to_string(), a.taken));
+							let end = Ended {
+								node: node.into(),
+								seq: a.taken,
+								detached: spec.detached,
+							};
+							lock(&self.ends).insert(ctx.job, end);
 						}
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 						return Ok(Outcome::Done);
 					}
-					JobMsg::Error { reason } => {
+					JobMsg::Error { reason, lost } => {
 						// Over there too, even while this daemon hands its jobs over.
 						if acks.is_some() {
 							self.unheld(ctx.job);
+							// The executor of a detached job holds it until this.
+							if spec.detached && seq > 0 {
+								sink.send(JobMsg::Got { seq }).await;
+							}
 						}
-						bail!("{node}: {}", said(&reason))
+						let why = format!("{node}: {}", said(&reason));
+						if lost {
+							bail!(Lost(why))
+						}
+						bail!(why)
 					}
 					other => tracing::debug!("ignoring {} for job {:?}", crate::job_msg_name(&other), ctx.job),
 				}
+				taken.took(upto, bytes);
 			}
 		}
 		.await;
@@ -1286,6 +1449,121 @@ impl Shared {
 			}
 			(r, _) => r,
 		}
+	}
+}
+
+fn stopped(s: Stop) -> anyhow::Error {
+	match s {
+		Stop::Kill(k) => anyhow!("killed: {k:?}"),
+		Stop::Fail(r) => anyhow!(r),
+		Stop::Lost(r) => Lost(r).into(),
+	}
+}
+
+/// The results that come back, and what they are checked against. Its methods work on files: they belong on the blocking
+/// pool, and leave the rest once `stop` is set.
+struct Results {
+	target: PathBuf,
+	/// Where this node's hash cache is, and the cache once a file needed it.
+	cache: PathBuf,
+	hashes: Option<HashCache>,
+	inc: Incoming,
+	/// The announced files as the job's manifest had them.
+	was: HashMap<String, FileEntry>,
+	/// Taken up by a new daemon: results already in place count as brought back.
+	again: bool,
+}
+
+impl Results {
+	/// Take in an `Artefacts` list: links are made, files that may come are expected. Each with whether `outputs` asked
+	/// for it, or why it may not come.
+	fn announced(&mut self, files: Vec<(FileEntry, Result<bool, String>)>, stop: &AtomicBool) -> Vec<JobEvent> {
+		let mut done = Vec::new();
+		for (mut e, verdict) in files {
+			if stop.load(Ordering::Relaxed) {
+				break;
+			}
+			let (path, size) = (e.path.clone(), if e.link.is_some() { 0 } else { e.size });
+			let asked = match verdict {
+				Ok(asked) => asked,
+				Err(reason) => {
+					done.push(JobEvent::Skipped { path, reason });
+					continue;
+				}
+			};
+			let was = self.was.get(&path);
+			if e.link.is_none() {
+				// Exec bits only where the manifest had them, unless `outputs` asked for it.
+				let here = local_at(&self.target, &path).ok().flatten();
+				e.mode = mode_here(e.mode, here.as_ref(), asked, was.map_or(0, |w| w.mode & 0o111));
+			}
+			let cache = self.hashes.get_or_insert_with(|| HashCache::load(&self.cache));
+			if self.again && landed(&self.target, &e, cache) {
+				done.push(JobEvent::Artefact { path, size });
+				continue;
+			}
+			let Some(t) = &e.link else {
+				self.inc.expect(e);
+				continue;
+			};
+			let r = if changed_locally(&self.target, was, cache) {
+				Err(anyhow!("changed here during the job"))
+			} else {
+				write_link(&self.target, &path, t)
+			};
+			done.push(landing(path, size, r));
+		}
+		done
+	}
+
+	/// Write the chunks of `blobs`, in order, each file in place once it is whole.
+	fn write(&mut self, blobs: Vec<JobMsg>, stop: &AtomicBool) -> Vec<JobEvent> {
+		let mut done = Vec::new();
+		for b in blobs {
+			if stop.load(Ordering::Relaxed) {
+				break;
+			}
+			let JobMsg::Blob {
+				path,
+				offset,
+				data,
+				last,
+			} = b
+			else {
+				continue;
+			};
+			if !self.inc.expects(&path) {
+				tracing::debug!("ignoring a Blob: not announced or refused");
+				continue;
+			}
+			let a = match self.inc.blob(&self.target, &path, offset, &data, last) {
+				Ok(Some(a)) => a,
+				Ok(None) => continue,
+				Err(err) => {
+					done.push(landing(path, 0, Err(err)));
+					continue;
+				}
+			};
+			let cache = self.hashes.get_or_insert_with(|| HashCache::load(&self.cache));
+			let size = a.entry.size;
+			let r = if changed_locally(&self.target, self.was.get(&path), cache) {
+				Err(anyhow!("changed here during the job"))
+			} else {
+				a.place()
+			};
+			done.push(landing(path, size, r));
+		}
+		done
+	}
+}
+
+fn landing(path: String, size: u64, r: Result<()>) -> JobEvent {
+	match r {
+		Ok(()) => JobEvent::Artefact { path, size },
+		Err(e) => JobEvent::Skipped {
+			path,
+			reason: format!("{e:#}"),
+		},
 	}
 }
 

@@ -5,16 +5,16 @@ use crate::sandbox::Sandbox;
 use base64::Engine;
 use sc_config::{CapabilityConfig, JobShell, os};
 use sc_proto::api::JobEvent;
-use sc_proto::{BLOB_CHUNK, JobFrame, JobId, JobMsg, Stream};
-use std::collections::BTreeMap;
+use sc_proto::{BLOB_CHUNK, JOB_WINDOW, JobFrame, JobId, JobMsg, Stream};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Largest `Output` chunk.
 pub const OUTPUT_CHUNK: usize = 64 << 10;
@@ -31,8 +31,8 @@ pub(crate) enum Kill {
 	Overflow,
 }
 
-/// Bytes of frames from the far side one job may have waiting, on either side. Job frames have no flow control, so
-/// a side past it stops the job ([`Kill::Overflow`]) rather than hold more.
+/// Bytes of frames from the far side one job may have waiting, on either side: the guard against a sender that
+/// does not pace itself by [`Flow`]. A side past it stops the job ([`Kill::Overflow`]) rather than hold more.
 pub(crate) const FRAME_BYTES: usize = 64 << 20;
 
 /// What a frame holds here, about: its payload plus a fixed cost, so that many small frames count too.
@@ -62,13 +62,16 @@ pub(crate) struct FrameQ {
 pub(crate) struct FrameRx {
 	rx: mpsc::UnboundedReceiver<(usize, u32, JobMsg)>,
 	held: Arc<AtomicUsize>,
+	/// Taken from `rx` while looking for a `Blob`, and the next frame.
+	next: Option<(usize, u32, JobMsg)>,
 }
 
 /// A queue for one job's frames from the far side, bounded by what they hold.
 pub(crate) fn frame_queue() -> (FrameQ, FrameRx) {
 	let (tx, rx) = mpsc::unbounded_channel();
 	let held = Arc::new(AtomicUsize::new(0));
-	(FrameQ { tx, held: held.clone() }, FrameRx { rx, held })
+	let (q, next) = (held.clone(), None);
+	(FrameQ { tx, held: q }, FrameRx { rx, held, next })
 }
 
 impl FrameQ {
@@ -98,17 +101,218 @@ impl FrameRx {
 		self.recv_seq().await.map(|(_, m)| m)
 	}
 
+	/// The next frame if it is a `Blob` and here already.
+	pub(crate) fn next_blob(&mut self) -> Option<(u32, JobMsg)> {
+		if self.next.is_none() {
+			self.next = self.rx.try_recv().ok();
+		}
+		let (w, seq, m) = self.next.take_if(|f| matches!(f.2, JobMsg::Blob { .. }))?;
+		self.held.fetch_sub(w, Ordering::Relaxed);
+		Some((seq, m))
+	}
+
 	/// The next frame with its `seq`, `None` once every sender is gone.
 	pub(crate) async fn recv_seq(&mut self) -> Option<(u32, JobMsg)> {
-		let (w, seq, m) = self.rx.recv().await?;
+		let (w, seq, m) = match self.next.take() {
+			Some(f) => f,
+			None => self.rx.recv().await?,
+		};
 		self.held.fetch_sub(w, Ordering::Relaxed);
 		Some((seq, m))
 	}
 
 	/// Drop every frame waiting now.
 	pub(crate) fn clear(&mut self) {
-		while let Ok((w, ..)) = self.rx.try_recv() {
+		while let Some((w, ..)) = self.next.take().or_else(|| self.rx.try_recv().ok()) {
 			self.held.fetch_sub(w, Ordering::Relaxed);
+		}
+	}
+}
+
+/// A receiver says what it took after this much of it, and again while nothing comes: after [`IDLE`], then twice as
+/// long each time up to [`IDLE_MAX`].
+const REPORT_BYTES: usize = 4 << 20;
+const IDLE: Duration = Duration::from_secs(5);
+const IDLE_MAX: Duration = Duration::from_secs(60);
+
+/// Whether a frame waits for room in the [`Flow`]: those that carry data. Control frames never do, so a cancel, an end
+/// or a `Need` passes however slow the far side is.
+pub(crate) fn paced(m: &JobMsg) -> bool {
+	matches!(
+		m,
+		JobMsg::Blob { .. } | JobMsg::Output { .. } | JobMsg::Artefacts { .. }
+	)
+}
+
+/// What one side of a job has under way (DESIGN.md, Jobs, Window): at most `JOB_WINDOW`, counted as [`weight`] does.
+pub(crate) struct Flow {
+	most: usize,
+	st: Mutex<UnderWay>,
+	changed: Notify,
+}
+
+#[derive(Default)]
+struct UnderWay {
+	/// Paced frames after `taken`, in `seq` order: `seq` and weight.
+	frames: VecDeque<(u32, usize)>,
+	bytes: usize,
+	/// The last frame sent, and the last one the far side took.
+	last: u32,
+	taken: u32,
+	/// The far side has nothing to take: one more frame may go, which shows it what was lost on the way.
+	probe: bool,
+	/// The far side ended the job.
+	over: bool,
+}
+
+impl Flow {
+	/// Paced when the far side sends `Window`s (`JobSpec.window`), else without a limit.
+	pub(crate) fn new(window: bool) -> Arc<Self> {
+		Arc::new(Self {
+			most: if window { JOB_WINDOW } else { usize::MAX },
+			st: Mutex::default(),
+			changed: Notify::new(),
+		})
+	}
+
+	/// Whether the far side paces this one.
+	pub(crate) fn on(&self) -> bool {
+		self.most != usize::MAX
+	}
+
+	/// Whether a frame of weight `w` may go now.
+	pub(crate) fn fits(&self, w: usize) -> bool {
+		let st = crate::lock(&self.st);
+		st.probe || st.bytes == 0 || st.bytes.saturating_add(w) <= self.most
+	}
+
+	/// Frame `seq` goes out; `w` is its weight when it is paced.
+	pub(crate) fn sent(&self, seq: u32, w: Option<usize>) {
+		let mut st = crate::lock(&self.st);
+		st.last = seq;
+		if let Some(w) = w.filter(|_| self.on()) {
+			st.probe = false;
+			st.frames.push_back((seq, w));
+			st.bytes += w;
+		}
+	}
+
+	/// The far side took every frame up to `seq` that reached it. One it cannot have taken changes nothing.
+	pub(crate) fn taken(&self, seq: u32) {
+		{
+			let mut st = crate::lock(&self.st);
+			if seq > st.last || seq < st.taken {
+				return;
+			}
+			st.probe = seq == st.taken && !st.frames.is_empty();
+			st.taken = seq;
+			st.drop_taken();
+		}
+		self.wake();
+	}
+
+	/// The frames after `after` go out again, and count as under way again only as they do.
+	pub(crate) fn again(&self, after: u32) {
+		let mut st = crate::lock(&self.st);
+		while st.frames.back().is_some_and(|f| f.0 > after) {
+			st.bytes -= st.frames.pop_back().map_or(0, |f| f.1);
+		}
+		(st.last, st.taken) = (after, st.taken.min(after));
+	}
+
+	/// Look again at what a [`Flow::wait`] waits for.
+	pub(crate) fn wake(&self) {
+		self.changed.notify_waiters();
+	}
+
+	/// Wait until `ready`, looked at again whenever this changes.
+	pub(crate) async fn wait(&self, ready: impl Fn() -> bool) {
+		loop {
+			// Made before the check: `notify_waiters` wakes every future made before it, polled or not.
+			let changed = self.changed.notified();
+			if ready() {
+				return;
+			}
+			changed.await;
+		}
+	}
+
+	/// The far side ended the job: nothing sent from now on matters.
+	pub(crate) fn end(&self) {
+		crate::lock(&self.st).over = true;
+		self.wake();
+	}
+
+	/// Resolves once the far side ended the job.
+	pub(crate) async fn ended(&self) {
+		self.wait(|| crate::lock(&self.st).over).await;
+	}
+}
+
+impl UnderWay {
+	fn drop_taken(&mut self) {
+		while self.frames.front().is_some_and(|f| f.0 <= self.taken) {
+			self.bytes -= self.frames.pop_front().map_or(0, |f| f.1);
+		}
+	}
+}
+
+/// The receiving side of a [`Flow`]: says what it took. Never waits for the outgoing queue: what does not fit there is
+/// said with the next frame, or once nothing comes.
+pub(crate) struct Taken {
+	on: bool,
+	tx: FrameTx,
+	dest: String,
+	job: JobId,
+	seq: u32,
+	bytes: usize,
+	at: Instant,
+	idle: Duration,
+}
+
+impl Taken {
+	/// `on`: the sender paces itself (`JobSpec.window`). `seq`: the last frame taken already.
+	pub(crate) fn new(on: bool, tx: FrameTx, dest: &str, job: JobId, seq: u32) -> Self {
+		Self {
+			on,
+			tx,
+			dest: dest.into(),
+			job,
+			seq,
+			bytes: 0,
+			at: Instant::now(),
+			idle: IDLE,
+		}
+	}
+
+	/// Frame `seq` of weight `w` is written or passed on.
+	pub(crate) fn took(&mut self, seq: u32, w: usize) {
+		if seq == 0 {
+			return;
+		}
+		(self.seq, self.at, self.idle) = (seq, Instant::now(), IDLE);
+		self.bytes += w;
+		if self.bytes >= REPORT_BYTES {
+			self.say();
+		}
+	}
+
+	/// Nothing waits to be taken: say again what was, once that lasted long enough.
+	pub(crate) fn nothing_came(&mut self) {
+		if self.at.elapsed() >= self.idle {
+			self.say();
+			(self.at, self.idle) = (Instant::now(), (2 * self.idle).min(IDLE_MAX));
+		}
+	}
+
+	pub(crate) fn say(&mut self) {
+		let frame = JobFrame {
+			job: self.job,
+			seq: 0,
+			msg: JobMsg::Window { taken: self.seq },
+		};
+		if self.on && self.tx.try_send((self.dest.clone(), frame)).is_ok() {
+			self.bytes = 0;
 		}
 	}
 }
@@ -156,7 +360,7 @@ pub(crate) async fn or_kill<T>(kill: &mut KillRx, fut: impl Future<Output = T>) 
 
 /// [`or_kill`] once the command ended: the time limit is the command's, and stops nothing after it. False when a kill
 /// came first.
-async fn or_stop(kill: &mut KillRx, fut: impl Future<Output = ()>) -> bool {
+pub(crate) async fn or_stop(kill: &mut KillRx, fut: impl Future<Output = ()>) -> bool {
 	let stop = async {
 		let _ = kill.wait_for(|k| k.is_some_and(|k| k != Kill::Timeout)).await;
 	};
@@ -166,11 +370,31 @@ async fn or_stop(kill: &mut KillRx, fut: impl Future<Output = ()>) -> bool {
 	}
 }
 
+/// Run file work `f` on the blocking pool, and wait for it unless a kill comes first. `f` then finds its flag set between
+/// two files and stops there; what it owns (a hold on a workspace) stays held until it ended.
+pub(crate) async fn blocking<T: Send + 'static>(
+	kill: &mut KillRx,
+	f: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Result<T, Stop> {
+	let stop = Arc::new(AtomicBool::new(false));
+	let flag = stop.clone();
+	let work = tokio::task::spawn_blocking(move || f(&flag));
+	match or_kill(kill, work).await {
+		Ok(r) => r.map_err(|e| Stop::Fail(format!("file work: {e}"))),
+		Err(k) => {
+			stop.store(true, Ordering::Relaxed);
+			Err(k.into())
+		}
+	}
+}
+
 /// How a stage or command stopped short.
 #[derive(Debug)]
 pub(crate) enum Stop {
 	Kill(Kill),
 	Fail(String),
+	/// A transfer or a node failed, not the job: another run may succeed.
+	Lost(String),
 }
 
 impl From<Kill> for Stop {
@@ -186,7 +410,8 @@ pub(crate) enum Sink {
 		dest: String,
 		job: JobId,
 		seq: u32,
-		/// Kept for an origin that may take the job up again; it numbers the frames then.
+		flow: Arc<Flow>,
+		/// Kept for an origin that may take the job up again; it numbers and paces the frames then.
 		log: Option<Arc<crate::resume::Log>>,
 	},
 	Local {
@@ -196,17 +421,19 @@ pub(crate) enum Sink {
 }
 
 impl Sink {
+	/// Control frames, or a side that is not paced.
 	pub fn remote(tx: FrameTx, dest: &str, job: JobId) -> Self {
-		Self::logged(tx, dest, job, None)
+		Self::paced(tx, dest, job, Flow::new(false), None)
 	}
 
-	/// [`Sink::remote`], every frame kept in `log` until the origin has it.
-	pub fn logged(tx: FrameTx, dest: &str, job: JobId, log: Option<Arc<crate::resume::Log>>) -> Self {
+	/// [`Sink::remote`] paced by `flow`, every frame kept in `log` (made with the same `flow`) until the origin has it.
+	pub fn paced(tx: FrameTx, dest: &str, job: JobId, flow: Arc<Flow>, log: Option<Arc<crate::resume::Log>>) -> Self {
 		Sink::Remote {
 			tx,
 			dest: dest.into(),
 			job,
 			seq: 0,
+			flow,
 			log,
 		}
 	}
@@ -219,6 +446,7 @@ impl Sink {
 		}
 	}
 
+	/// Send `msg`, once there is room for it when it is [`paced`].
 	pub async fn send(&mut self, msg: JobMsg) {
 		match self {
 			Sink::Remote {
@@ -228,8 +456,20 @@ impl Sink {
 				log: Some(log),
 				..
 			} => log.send(tx, dest, *job, msg).await,
-			Sink::Remote { tx, dest, job, seq, .. } => {
+			Sink::Remote {
+				tx,
+				dest,
+				job,
+				seq,
+				flow,
+				..
+			} => {
+				let w = paced(&msg).then(|| weight(&msg));
+				if let Some(w) = w {
+					flow.wait(|| flow.fits(w)).await;
+				}
 				*seq += 1;
+				flow.sent(*seq, w);
 				let _ = tx
 					.send((
 						dest.clone(),
@@ -789,13 +1029,7 @@ pub(crate) async fn execute_with(
 		{
 			sb.prepare().await.map_err(Stop::Fail)?;
 		}
-		sink.send(JobMsg::Exited {
-			code,
-			signal,
-			ms: t.elapsed().as_millis() as u64,
-		})
-		.await;
-		return Ok(());
+		return exited(sink, kill, (code, signal), t).await;
 	};
 	// `{cwd}` goes into stage text as it is: only characters no shell reads specially.
 	if !runner_safe(j.cwd) {
@@ -839,16 +1073,26 @@ pub(crate) async fn execute_with(
 	}
 	let t = Instant::now();
 	let (code, signal) = st.run("run", &r.run, sink, kill).await?;
-	sink.send(JobMsg::Exited {
-		code,
-		signal,
-		ms: t.elapsed().as_millis() as u64,
-	})
-	.await;
+	exited(sink, kill, (code, signal), t).await?;
 	if let Some(s) = &r.sync_out {
 		must("sync_out", st.run("sync_out", s, sink, kill).await?)?;
 	}
 	Ok(())
+}
+
+/// Say how the command that began at `t` ended. It may wait behind output sent again to a reader that is paused, so a
+/// kill ends the wait.
+async fn exited(
+	sink: &mut Sink,
+	kill: &mut KillRx,
+	(code, signal): (Option<i32>, Option<i32>),
+	t: Instant,
+) -> Result<(), Stop> {
+	let ms = t.elapsed().as_millis() as u64;
+	if or_stop(kill, sink.send(JobMsg::Exited { code, signal, ms })).await {
+		return Ok(());
+	}
+	Err(Stop::Kill(kill.borrow().unwrap_or(Kill::Cancel)))
 }
 
 /// A relative path whose segments are only `[A-Za-z0-9._-]` (empty: the root).

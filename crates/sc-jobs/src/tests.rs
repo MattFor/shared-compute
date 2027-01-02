@@ -306,7 +306,8 @@ async fn remote_job_output_exit_code_and_clean_env() {
 	);
 	assert_eq!(output(&evs, Stream::Stderr), "oops\n");
 	assert_eq!(exit_code(&evs), Some(3));
-	assert!(n.origin.running().is_empty() && n.exec.running().is_empty());
+	assert!(n.origin.running().is_empty());
+	eventually("beta to let the job go", || n.exec.running().is_empty()).await;
 }
 
 #[cfg(unix)]
@@ -683,7 +684,7 @@ async fn executor_refuses_traversal_and_symlink_escapes() {
 		},
 	);
 	match answer(&mut rx).await {
-		JobMsg::Error { reason } => assert!(reason.contains("symlink"), "{reason}"),
+		JobMsg::Error { reason, .. } => assert!(reason.contains("symlink"), "{reason}"),
 		other => panic!("{other:?}"),
 	}
 	let ws = Paths::from_home(home.path()).workspaces().join("alpha/abc123");
@@ -984,6 +985,7 @@ async fn an_executors_reason_reaches_the_person_without_terminal_escapes() {
 			JobMsg::Accepted { cached_files: 0 },
 			JobMsg::Error {
 				reason: format!("\x1b]0;owned\x07boom\n{}", "x".repeat(2000)),
+				lost: false,
 			},
 		]
 	});
@@ -1577,7 +1579,7 @@ async fn inputs_for_an_unknown_job_are_answered() {
 	let job = JobId::random();
 	deliver(&e, job, 2, blob(0, 10));
 	deliver(&e, job, 3, JobMsg::InputsDone);
-	let JobMsg::Error { reason } = answer(&mut rx).await else {
+	let JobMsg::Error { reason, .. } = answer(&mut rx).await else {
 		panic!("no error")
 	};
 	assert_eq!(reason, crate::not_held(job));
@@ -2512,7 +2514,7 @@ async fn a_running_job_drops_the_frames_it_did_not_ask_for() {
 	assert_eq!(e.queued(job), Some(0), "nothing held for it");
 	assert!(e.cancel(job));
 	loop {
-		if let JobMsg::Error { reason } = answer(&mut rx).await {
+		if let JobMsg::Error { reason, .. } = answer(&mut rx).await {
 			assert_eq!(reason, "cancelled");
 			break;
 		}
@@ -2543,7 +2545,7 @@ async fn a_job_flooded_while_it_reads_frames_is_stopped() {
 	assert!(e.queued(job).unwrap() <= crate::run::FRAME_BYTES);
 	loop {
 		match answer(&mut rx).await {
-			JobMsg::Error { reason } => {
+			JobMsg::Error { reason, .. } => {
 				assert!(reason.contains("alpha sent more than this node holds"), "{reason}");
 				break;
 			}

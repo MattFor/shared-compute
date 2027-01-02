@@ -62,6 +62,18 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 	}
 }
 
+/// Why a job failed when a node or a transfer failed, not the job: another run may succeed (`JobEvent::Failed.lost`).
+#[derive(Debug)]
+pub(crate) struct Lost(pub String);
+
+impl std::fmt::Display for Lost {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for Lost {}
+
 /// What an executor answers a `Resume` for a job it does not hold for the asking node: the same whether the job is
 /// another node's, ended, or never ran here, so the answer says nothing about other nodes' jobs.
 pub fn not_held(job: sc_proto::JobId) -> String {

@@ -114,10 +114,10 @@ Want(String)
 ```
 
 - `Envelope`: below. `Ack { id }`: hop-level receipt (the next hop has it). `Close { reason }`.
-- `Hello.features`: what this end of the link takes. `beat` is the only one: the node takes `Beat` and `Want`
+- `Hello.features`: what this end of the link takes. `beat`: the node takes `Beat` and `Want`
   frames. A node sends either frame only on a link whose peer listed `beat`; a node one version older lists nothing
   and would drop the link on a frame it cannot read. The handshake authenticates `Hello`, so the list holds for the
-  link's lifetime.
+  link's lifetime. The same list goes in `NodeInfo.features`, where `job_window` counts (see Jobs, Window).
 - `Beat`: the sender's own heartbeat, unsigned (see Routing). The link authenticates it, so it speaks only for the
   link's peer: it has no name in it, is never relayed, and its `links` count for routing only as the peer's own.
   `ts_ms` is the sender's clock, so beats and its signed gossip order on one clock.
@@ -436,7 +436,8 @@ NodeInfo {
   notes_signed: bool,                  // this node signs every note and removal it writes (see Notes)
   workspace_from: Vec<String>,         // config peers outside groups this node serves workspaces to
   job_resume: bool,                    // keeps and resends job frames for an origin that restarts (Jobs, Restarts)
-  features: Vec<String>,               // "beat": it takes link beats (see Routing); set by the mesh
+  features: Vec<String>,               // "beat": it takes link beats (see Routing); "job_window": it paces job frames
+                                       // (see Jobs, Window); set by the mesh
   sessions: Vec<SessionInfo>,
   prekeys: Vec<PreKey { id, key, created_ms, sig }>,   // see Encryption
   migration: bytes,                    // see Encryption, Migration from protocol 2
@@ -477,9 +478,10 @@ JobMsg =
   Exited { code: Option<i32>, signal: Option<i32>, ms: u64 }
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
-  Done | Cancel | Error { reason }
+  Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
+  Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
 JobSpec {
   argv: Vec<String>,              // run directly; or
   shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
@@ -495,6 +497,8 @@ JobSpec {
   ts_ms: u64,                     // when the origin made it (freshness)
   sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
   resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
+  window: bool,                   // both sides pace their frames (Window)
+  detached: bool,                 // no client waits for it: longer grace, output on disk (Detached jobs)
 }
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
@@ -671,19 +675,43 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `this node takes no new jobs (draining)`. Queued jobs are refused at once, so their origins place them elsewhere;
   running ones go on. `Slots.draining` tells placement, and a beat goes out at once. `drain --wait SECS` returns when no
   job is left. It ends with `drain --off` and with a restart of the daemon.
-- **Window**: for a job with `JobSpec.window` each side paces what it sends. At most `JOB_WINDOW` (32 MiB) of `Blob` and
-  `Output` data is under way; the receiver sends `Window { taken }` after each 4 MiB it wrote to disk or passed to the
-  client, and the sender waits for room. So a slow disk, a slow link or a paused reader slows the job down and no longer
-  stops it at the 64 MiB of Frames held, which stays as the guard against a sender that ignores the window. A command
-  whose output waits blocks on its pipe, as with a local one. The origin sets `window` only towards a node with the
-  feature `job_window`. `taken` only ever grows: a lower one, or one above what was sent, changes nothing. A `Window`
-  travels without custody, and every `Window` carries the whole count, so a lost one costs nothing once the next comes;
-  a receiver with nothing new to take sends its count again every 5 s while it waits for data. `Resume` resets what is
-  under way to what goes out again. Received files are written on the blocking pool, never on a runtime worker.
+- **Window**: for a job with `JobSpec.window` each side paces what it sends. At most `JOB_WINDOW` (32 MiB) of `Blob`,
+  `Output` and `Artefacts` frames is under way (each its contents, its paths and 256 bytes). `Window { taken }` names the
+  last frame, by its `seq`, that the receiver wrote to disk or passed to the client; it goes out after each 4 MiB of them,
+  and the sender waits for room. So a slow disk, a slow link or a paused reader slows the job down and no longer stops it
+  at the 64 MiB of Frames held, which stays as the guard against a sender that ignores the window. A command whose output
+  waits blocks on its pipe, as with a local one. The origin sets `window` only towards a node with the feature
+  `job_window`, so an older node on either side runs the job as before. File work (reading and hashing a workspace,
+  writing received files, keeping results) is done on the blocking pool, never on a runtime worker, and a cancel does not
+  wait for it: it stops between two files, and the workspace stays locked until it did.
+  - **Why a `seq`**: a count of bytes would stay wrong for ever after one lost frame, and a new daemon at the origin does
+    not know it. A `taken` below the last one, or above what was sent, changes nothing.
+  - **Why it cannot stall**: a `Window` travels with `seq` 0 and without custody, so it may be lost. A receiver with
+    nothing to take says its `taken` again after 5 s, then twice as long each time, up to 60 s. A `taken` that is not new
+    while frames are under way lets one more frame out. That frame shows the receiver the gap: a job with a record asks
+    for the lost frames (Restarts), any other gets a chunk out of order and ends with a transfer that failed. `Resume`
+    takes what goes out again off the count until it does.
+  - **Why it cannot deadlock**: only the three frames that carry data wait for room. Every control frame, and above all
+    `Window`, `Got`, `Resume`, `Cancel` and `Error`, goes out without it, and the receiving node handles `Window`, `Got`
+    and `Resume` where they arrive, not behind the job's queue. A sender waits for room before it numbers or keeps the
+    frame and holds no lock, so a replay can pass it. A replay does hold the order of the frames while it waits; the wait
+    ends with room, with a newer `Resume`, when the link is down, and with a kill, which drops the kept frames before the
+    job's last frame asks for that order. An upload that waits ends with the executor's `Error` or `Rejected`, and with
+    the grace for an executor out of reach.
 - **Instance**: `NodeInfo.instance` is a random number of one run of a daemon. An origin notes the executor's when it
-  submits. When another number arrives, the executor restarted and has none of its jobs: a job with a record gets its
-  `Resume` in every state (the refusal ends it), and a job without one ends with `NODE restarted and lost the job`. So
-  `run` never waits without end for a job that is gone. 0 (an older node) says nothing.
+  submits, and in the job's record. When another number arrives (`MeshEvent::Instance`), the executor restarted and has
+  none of the jobs it got before. The origin asks for each, in whatever state it is, with a `Window { taken: 0 }`: that
+  changes nothing for a job that is held, and an executor answers it with a refusal (`Error`, `seq` 0) for one that is
+  not. The refusal ends the job with `NODE: its daemon restarted and lost the job`. So `run` never waits without end for
+  a job that is gone. The number alone proves nothing: custody may bring the `Submit` only to the new run, which then has
+  the job. So until a first frame of the job came, a refusal counts only 30 s after the new number. With the number
+  unchanged, a refusal ends only a job with a record, which its executor holds until the end is acknowledged: the end of
+  any other may still be on its way. A lost question is asked again by the idle `Window`s of the job. 0 (an older node)
+  says nothing.
+- **Lost or failed**: `Error.lost` and `JobEvent::Failed.lost` say that a node or a transfer failed and not the job, so
+  that another run may succeed: an executor out of reach past the grace or restarted, an origin out of reach, files that
+  never arrived or came out of order. Unset for a refusal, the command's own failure, the time limit, a cancel and the
+  caps, and from an older node.
 - **Detached jobs** (`run --detach`): the daemon owns the job, not a client. `Run` with `detach` answers `Detached` at
   once. The request stays in `<state>/detached/<id>/` until the job ends, so the command, its environment included, is on
   disk (mode 600 in a folder of mode 700) for that time; a job without `detach` keeps the rule of Restarts.
@@ -696,7 +724,14 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
     waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
     log. When the command ends, its slot, room, devices and runner are free at once; only the workspace lock stays until
-    the origin has the results or the grace ends. Without `job_resume` at either end, or for a group peer's job, a
+    the origin has the results or the grace ends. A command that failed or ran out of time is held the same way, so that
+    its output and the reason arrive; one that was cancelled is not. The ranges may take 32 MiB of memory: output in
+    smaller pieces than that holds is dropped as past the cap. A frame goes out once the origin has room for it
+    (Window), from the disk, and no replay bound counts it the first time. While a job is held and its origin is
+    reachable, its last frame goes out again every 60 s, and an origin that no longer has the job answers `Got`: the one
+    it sent may be lost. A start removes the files that a daemon before it left. At the origin, a stop removes no record
+    of a detached job, the next daemon keeps it without a limit until something attaches to it, and a lost route fails it
+    only after `detach_grace_s`. Without `job_resume` at either end, or for a group peer's job, a
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
@@ -809,14 +844,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   the job's end or kill; `daemon --restart` run by a job does the same for its own copy (Starting the daemon). Nothing else a job
   starts escapes this way. Known limit: such a daemon keeps the job's environment, working folder, nice value and
   CPU pinning, and finds `systemd-run` on the job's `PATH`.
-- **Frames held**: job frames have no flow control, so each side holds at most 64 MiB of one job's frames from the
+- **Frames held**: each side holds at most 64 MiB of one job's frames from the
   other (payload plus 256 bytes a frame, so many small frames count too); one more stops the job, and the origin
-  sends `Cancel` with a reason that names the 64 MiB cap. Output or files that arrive faster than this node can
-  take them stop the job at that cap. The executor takes frames only while it reads them, from `Submit` until the
+  sends `Cancel` with a reason that names the 64 MiB cap. With a Window an honest node never gets there. From one
+  without it, output or files that arrive faster than this node can take them stop the job at that cap. The executor takes frames only while it reads them, from `Submit` until the
   manifest is complete and from its first `Need` until the last `InputsDone`; at other times it drops every frame
   but `Cancel`. The origin reads frames while it passes events on, so a reader that stops reading a job's events
-  (a paused pipe) has that job stopped once 64 MiB wait. An honest executor writing inputs to a disk slower than
-  the link can reach the bound too, after 64 MiB of backlog.
+  (a paused pipe) pauses the job, or without a Window has it stopped once 64 MiB wait.
 - **Restarts**: on by default (`jobs.resume = true`); both nodes need it. With it, a job survives a restart
   of the daemon that asked for it (an update, a crash and auto-start) when its executor says `NodeInfo.job_resume`
   (a node says so only with the key on). The origin then sets `JobSpec.resume` (only with the key on), and both
@@ -829,8 +863,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `jobs` lists it, the start time and the manifest as submitted (so the Artefacts rules and "changed here during
     the job" still hold). The command is the label, or the first 80 characters of `shell` or `argv`, as
     `jobs.jsonl` keeps it, so a job taken up is listed and recorded as before. Never the whole `argv` or `shell`,
-    nor `env` or output. `<job>.got` beside it holds the last `seq` the origin acknowledged. A stop (`--stop`,
-    `Shutdown` or a signal) deletes both. So does the end of the job, once its client has the end or is gone
+    nor `env` or output. Also whether it is paced (Window) and detached, and the executor's Instance. `<job>.got`
+    beside it holds the last `seq` the origin acknowledged. A stop (`--stop`, `Shutdown` or a signal) deletes both, but
+    for a detached job. So does the end of the job, once its client has the end or is gone
     (during a `Restart` an end no client got stays for the next daemon). So does a `Rejected` or `Error` from the
     executor, during a `Restart` too (it no longer holds the job; one placed on the next node, or here, is then one
     a restart cancels). Only `Restart`, a crash or a kill leave them.
@@ -838,11 +873,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     order and drops a repeat. A frame that skips ahead makes it send `Resume { after }` with the last `seq` it took,
     once until it takes more, and again every 5 s while nothing fills the gap and the executor is reachable (the
     `Resume` or what it brought went on a link that dropped). A frame with `seq` 0 (a refusal) always passes, and so
-    does an `Error`: it ends the job, whatever it skips. A `Resume` that a later `Got` overtook asks for frames the
+    does an `Error`: it ends the job, whatever it skips. Only a detached job asks for what an `Error` skips first: its
+    executor holds it. A `Resume` that a later `Got` overtook asks for frames the
     executor let go: it sends from the first one it holds.
   - **An executor that restarts** has none of its jobs any more. When a node is reachable again, the origin sends
     `Resume` for each job with a record that runs there: a job that is gone is refused, and so ends at the origin too.
-    A job that takes its inputs is not asked for, since a `Resume` ends it. Its next `InputsDone` gets the refusal.
+    A job that waits or takes its inputs is not asked for so, since a `Resume` may end it: a new number asks for it
+    (Instance), and its next `InputsDone` gets the refusal too.
   - **Kept frames**: the executor keeps every frame it sent until the origin acknowledges it: `Output` and control
     frames whole, a `Blob` of the results as its path and range, read again from the workspace when sent again (the
     origin checks the hash as always). Results are read again only while the job holds its workspace lock and its
@@ -857,7 +894,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     sends no input twice (the files may have changed since, the job's own results among them).
   - **The end**: the executor keeps a job that ended, with its slot, workspace lock and scratch folder, until `Got`
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
-    `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
+    `Done` waits to go out (Detached jobs says what differs for those). The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
     cancelled, rejected, failed or killed as an orphan is not kept.
   - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
     that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
@@ -882,12 +919,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     executor without `job_resume`, or placed before this node had the executor's `NodeInfo` (a daemon that just
     started may have only its placeholder).
   - **Bounds**: unacknowledged frames count in the executor's 64 MiB of Frames held, a result chunk as 256 bytes
-    plus its path. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
+    plus its path. With a Window the command's output waits at 48 MiB of them, so that a client that is paused never
+    stops a job; after the exit nothing waits for a `Got`, which comes only with the end. One more stops the job, in its results too: the executor drops what it kept and keeps nothing
     more, the job ends with an `Error` that names the cap, and a `Resume` is refused. So a job with `resume` returns
     at most about 130,000 to 160,000 small files (each counts about 416 bytes plus twice its path: its entry in
     `Artefacts` and its one chunk), or about 240,000 chunks of 256 KiB (60 GiB). A cancel, the orphan kill, the cap and
     a stop also stop the results while they go out; the time limit is for the command only and ends with it. A job
-    kept after its end holds its slot, so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
+    kept after its end holds its slot (a detached one does not), so at most `jobs.max_jobs` wait, each for at most `jobs.orphan_grace_s`. An
     origin that never comes back: the orphan kill at `jobs.orphan_grace_s`, as before. One replay runs at a time for
     a job: a `Resume` that comes while it runs replaces what it serves, so a burst costs a field each, and no live
     frame goes out between the two. A replay stops while the link to the origin is down and goes on from there when
@@ -1900,7 +1938,8 @@ replies to `Status` within 500 ms; a dying daemon can still accept a bare connec
 clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
 client ends, a daemon that listens but has not answered yet counts as started: it starts slowly on a loaded machine.
 
-`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word), asks the
+`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word; neither
+cancels a detached job with a record: `Origin::cancel` passes it by from then on), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
 loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
 `jobs.orphan_grace_s` when that frame is lost in the shutdown. Before the links close, the daemon waits up to 3 s

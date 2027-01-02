@@ -327,7 +327,9 @@ impl Incoming {
 		if offset != p.got || p.got + data.len() as u64 > e.size {
 			self.open.remove(path);
 			self.want.remove(path);
-			bail!("{path}: chunk out of order or past the announced size")
+			bail!(crate::Lost(format!(
+				"{path}: chunk out of order or past the announced size"
+			)))
 		}
 		p.tmp.write_all(data)?;
 		p.hasher.update(data);
@@ -338,7 +340,7 @@ impl Incoming {
 		let p = self.open.remove(path).context("open file")?;
 		let e = self.want.remove(path).context("expected file")?;
 		if p.got != e.size || p.hasher.finalize().as_slice() != e.hash.as_slice() {
-			bail!("{path} changed while it was being sent")
+			bail!(crate::Lost(format!("{path} changed while it was being sent")))
 		}
 		Ok(Some(Arrived {
 			entry: e,

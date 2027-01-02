@@ -101,6 +101,10 @@ pub enum JobMsg {
 	Error {
 		/// What and where (`sync_in: exit 1`, `no space left`, ...).
 		reason: String,
+		/// The node or a transfer failed, not the job: another run may succeed (`JobEvent::Failed.lost`). Unset from
+		/// an older node.
+		#[serde(default)]
+		lost: bool,
 	},
 	/// origin -> executor: every frame up to `seq` reached the job's reader, so the executor may forget them. Sent
 	/// only to an executor whose `NodeInfo.job_resume` is set, for a job with `JobSpec.resume`.
@@ -114,17 +118,18 @@ pub enum JobMsg {
 		/// The last `JobFrame.seq` the origin has.
 		after: u32,
 	},
-	/// Either way: the receiver of this job's `Blob`s and `Output`s has written or passed on this many bytes of them
-	/// since the job began, so the sender may have [`JOB_WINDOW`] more under way. Sent only for a job with
-	/// `JobSpec.window`, without custody.
+	/// Either way: the receiver wrote or passed on every frame of this job up to `taken` that reached it, so the
+	/// sender may have [`JOB_WINDOW`] after it under way. Sent only for a job with `JobSpec.window`, without custody
+	/// and with `JobFrame.seq` 0.
 	Window {
-		/// Bytes of `data` taken in all.
-		taken: u64,
+		/// The sender's `JobFrame.seq` of the last frame taken (0: none yet).
+		taken: u32,
 	},
 }
 
-/// Most bytes of `Blob` and `Output` data one side of a job has under way before a `Window` frees more.
-pub const JOB_WINDOW: u64 = 32 << 20;
+/// Most bytes of `Blob`, `Output` and `Artefacts` frames (each its contents and 256 bytes) one side of a job has under
+/// way before a `Window` frees more.
+pub const JOB_WINDOW: usize = 32 << 20;
 
 /// Output stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +197,7 @@ pub struct JobSpec {
 	/// No client waits for this job: it outlives its origin's absence (DESIGN.md, Jobs, Detached jobs). Honoured
 	/// with `resume`, and never for a group peer.
 	pub detached: bool,
-	/// Both sides pace `Blob` and `Output` frames by `JobMsg::Window`. Set only towards a node with
+	/// Both sides pace `Blob`, `Output` and `Artefacts` frames by `JobMsg::Window`. Set only towards a node with
 	/// [`crate::FEATURE_JOB_WINDOW`].
 	pub window: bool,
 }

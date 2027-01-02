@@ -3,8 +3,11 @@
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::place::{asks_root, declared, own_device, runner_for};
-use crate::resume::Log;
-use crate::run::{self, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, or_kill, set_kill};
+use crate::resume::{Log, Spool};
+use crate::run::{
+	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, blocking, or_kill, set_kill,
+	weight,
+};
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result, bail};
@@ -34,6 +37,10 @@ const BATCH_BYTES: usize = 256 << 10;
 const PARTS_WAIT: Duration = Duration::from_secs(60);
 /// A job waiting for room looks again at least this often (and at once when a job ends or a reading arrives).
 const RECHECK: Duration = Duration::from_secs(5);
+/// The end of a detached job its origin has not acknowledged goes out again this often.
+const REPEAT: Duration = Duration::from_secs(60);
+/// Most bytes of files written in one piece of blocking work.
+pub(crate) const WRITE_BYTES: usize = 1 << 20;
 /// How long a waiting job holds later ones back (load mode): long enough for a wide job to get the room narrow ones
 /// free, short enough that a job that never fits (or a peer's job sent to stall others) stops blocking.
 pub(crate) const HOLD: Duration = Duration::from_secs(600);
@@ -126,6 +133,8 @@ struct Entry {
 	started: bool,
 	kill: KillTx,
 	summary: JobSummary,
+	/// What is under way to the origin.
+	flow: Arc<Flow>,
 	/// The frames sent and not yet acknowledged, for an origin that may take the job up again (`JobSpec.resume`).
 	log: Option<Arc<Log>>,
 }
@@ -155,6 +164,9 @@ enum End {
 	Stop(Stop),
 }
 
+/// A hold on a workspace, shared with the file work in it: work that a kill left behind keeps it until it ends.
+type WsHold = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 impl From<Stop> for End {
 	fn from(s: Stop) -> Self {
 		End::Stop(s)
@@ -169,6 +181,11 @@ impl From<Kill> for End {
 
 fn fail(e: impl std::fmt::Display) -> End {
 	End::Stop(Stop::Fail(format!("{e:#}")))
+}
+
+/// The origin or a transfer failed, not the job.
+fn lost(e: impl std::fmt::Display) -> End {
+	End::Stop(Stop::Lost(format!("{e:#}")))
 }
 
 /// The executor's side of the jobs that [`crate::Origin`] runs here for its own asker: the exclusive locks, the
@@ -230,6 +247,8 @@ impl Executor {
 		let max = slots_max as usize;
 		let pins = run::ncpus() as usize;
 		clear_scratch(&cfg.workdir(&paths));
+		// The output of detached jobs that ended with the daemon before this one.
+		let _ = fs::remove_dir_all(paths.spool());
 		Self {
 			s: Arc::new(Shared {
 				load_jobs: in_mode(Admit::Load),
@@ -378,8 +397,17 @@ impl Executor {
 				let (ftx, frx) = run::frame_queue();
 				let kill: KillTx = Arc::new(watch::channel(None).0);
 				// Off here, or a group's job: no job is held, whatever the origin asked.
-				let log = (spec.resume && self.s.cfg.jobs.resume && group.is_none())
-					.then(|| Arc::new(Log::new(kill.clone())));
+				let hold = spec.resume && self.s.cfg.jobs.resume && group.is_none();
+				let flow = Flow::new(spec.window);
+				let log = hold.then(|| {
+					let spool = spec.detached.then(|| {
+						let max = self.s.cfg.jobs.detach_log_mb;
+						Spool::new(&self.s.paths.spool(), job, max, self.s.reachable.clone())
+							.inspect_err(|e| tracing::warn!("job {job:?} runs as one that is not detached: {e:#}"))
+							.ok()
+					});
+					Arc::new(Log::new(kill.clone(), flow.clone(), spool.flatten()))
+				});
 				let summary = JobSummary {
 					job: job.to_string(),
 					origin: origin.into(),
@@ -399,7 +427,8 @@ impl Executor {
 						started: false,
 						kill: kill.clone(),
 						summary,
-						log: log.clone(),
+						flow,
+						log,
 					},
 				);
 				drop(st);
@@ -420,19 +449,21 @@ impl Executor {
 						l.got(seq);
 					}
 				}
+				(Some(e), JobMsg::Window { taken }) => e.flow.taken(taken),
 				(Some(e @ Entry { log: Some(log), .. }), JobMsg::Resume { after }) => {
 					// A job taking its inputs cannot take them again: its task ends it on this.
 					if e.open {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
 					}
 					if log.resume(after) {
-						serve(&self.s, log, job, origin, &e.kill);
+						log.start(self.s.tx.clone(), origin.into(), job, self.s.reachable.clone());
 					}
 				}
 				(_, JobMsg::Resume { .. }) => {
 					// No task for each: a burst of these costs nothing but the refusals the queue takes.
 					let msg = JobMsg::Error {
 						reason: crate::not_held(job),
+						lost: true,
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -441,10 +472,11 @@ impl Executor {
 						set_kill(&e.kill, Kill::Overflow);
 					}
 				}
-				// This daemon started again while the job took its inputs: its origin now waits for a job that is gone.
-				(None, JobMsg::InputsDone) => {
+				// This daemon started again: the job's origin sends files for a job that is gone, or asks about it.
+				(None, JobMsg::InputsDone | JobMsg::Window { .. }) => {
 					let msg = JobMsg::Error {
 						reason: crate::not_held(job),
+						lost: true,
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -461,7 +493,7 @@ impl Executor {
 			if let Some(log) = &e.log
 				&& log.wake()
 			{
-				serve(&self.s, log, *job, node, &e.kill);
+				log.start(self.s.tx.clone(), node.into(), *job, self.s.reachable.clone());
 			}
 		}
 	}
@@ -962,30 +994,6 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 	None
 }
 
-/// Start the task that serves `log`'s `Resume`s for `job`; a replay that cannot go on ends the job.
-fn serve(s: &Shared, log: &Arc<Log>, job: JobId, origin: &str, kill: &KillTx) {
-	let (l, tx, origin, kill, reach) = (
-		log.clone(),
-		s.tx.clone(),
-		origin.to_string(),
-		kill.clone(),
-		s.reachable.clone(),
-	);
-	log.spawn(async move {
-		if let Err(why) = l.serve(&tx, &origin, job, &*reach).await {
-			tracing::info!("job {job:?} from {origin} not taken up: {why}");
-			refuse(&tx, &origin, job, format!("job {} not taken up: {why}", job.short())).await;
-			set_kill(&kill, Kill::Cancel);
-		}
-	});
-}
-
-/// An `Error` outside the job's numbered frames (`seq` 0), sent without custody: a refusal of a `Resume`.
-async fn refuse(tx: &FrameTx, origin: &str, job: JobId, reason: String) {
-	let msg = JobMsg::Error { reason };
-	let _ = tx.send((origin.into(), JobFrame { job, seq: 0, msg })).await;
-}
-
 fn reject_submission(tx: FrameTx, origin: String, job: JobId, reason: String) {
 	tokio::spawn(async move {
 		let mut sink = Sink::remote(tx, &origin, job);
@@ -1112,23 +1120,31 @@ async fn job_task(
 	frx: FrameRx,
 	kill: KillTx,
 ) {
-	let log = lock(&s.st).jobs.get(&job).and_then(|e| e.log.clone());
-	let mut sink = Sink::logged(s.tx.clone(), &origin, job, log.clone());
-	let grace = Duration::from_secs(s.cfg.jobs.orphan_grace_s);
+	let (log, flow) = match lock(&s.st).jobs.get(&job) {
+		Some(e) => (e.log.clone(), e.flow.clone()),
+		None => return,
+	};
+	let mut sink = Sink::paced(s.tx.clone(), &origin, job, flow, log.clone());
+	let detached = log.as_ref().is_some_and(|l| l.detached());
+	let grace = Duration::from_secs(if detached {
+		s.cfg.jobs.detach_grace_s
+	} else {
+		s.cfg.jobs.orphan_grace_s
+	});
 	let watcher = tokio::spawn(watch_origin(s.reachable.clone(), origin.clone(), grace, kill.clone()));
 	let asker = Asker {
 		origin: &origin,
 		group: group.as_ref(),
 	};
 	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
-	let ended = tokio::time::Instant::now();
+	// The grace counts from the job's end.
+	let until = tokio::time::Instant::now() + grace;
 	watcher.abort();
-	match res {
+	let end = match res {
 		Ok(hold) => {
 			// A job its origin cannot take up again lets go before its answer, as it always did.
 			let mut hold = log.is_some().then_some(hold);
-			// The grace counts from the job's end: past it the hold goes, even while `Done` waits to go out.
-			let until = ended + grace;
+			// Past the grace the hold goes, even while `Done` waits to go out: what it waits behind goes with it.
 			{
 				let done = sink.send(JobMsg::Done);
 				tokio::pin!(done);
@@ -1141,50 +1157,52 @@ async fn job_task(
 				log.end();
 				s.set_state(job, "held");
 				let mut k = kill.subscribe();
-				let _ = tokio::time::timeout_at(until, run::or_kill(&mut k, log.released())).await;
+				let held = acknowledged(&s, &origin, job, log);
+				let _ = tokio::time::timeout_at(until, run::or_kill(&mut k, held)).await;
 			}
 			drop(hold);
+			None
 		}
-		Err(End::Rejected(reason)) => sink.send(JobMsg::Rejected { reason }).await,
-		Err(End::Stop(Stop::Kill(Kill::Orphan))) => {
-			let why = format!("origin unreachable for {} s, killed", grace.as_secs());
-			tracing::info!("job {job:?} from {origin}: {why}");
-			// It arrives once the link is back: an origin that slept has not counted this time itself.
-			sink.send(JobMsg::Error { reason: why }).await
-		}
-		Err(End::Stop(Stop::Kill(Kill::Cancel))) => {
-			sink.send(JobMsg::Error {
-				reason: "cancelled".into(),
-			})
-			.await
-		}
-		Err(End::Stop(Stop::Kill(Kill::Timeout))) => {
-			let limit = time_limit(&s.cfg, &spec, group.as_ref());
-			sink.send(JobMsg::Error {
-				reason: format!("timed out after {limit} s"),
-			})
-			.await
-		}
-		Err(End::Stop(Stop::Kill(Kill::Overflow))) if log.as_ref().is_some_and(|l| l.overflowed()) => {
-			sink.send(JobMsg::Error {
-				reason: format!(
-					"job stopped: {origin} acknowledged none of the last {} MiB of this job's frames (its daemon is \
-					 gone or does not keep up, or the results pass what this node keeps for a restart of it)",
-					run::FRAME_BYTES >> 20
+		// Whether its frames may still matter to the origin, and its last one.
+		Err(End::Rejected(reason)) => Some((true, JobMsg::Rejected { reason })),
+		Err(End::Stop(stop)) => {
+			let kept = matches!(stop, Stop::Kill(Kill::Timeout) | Stop::Fail(_) | Stop::Lost(_));
+			let (reason, lost) = match stop {
+				Stop::Kill(Kill::Orphan) => {
+					let why = format!("origin unreachable for {} s, killed", grace.as_secs());
+					tracing::info!("job {job:?} from {origin}: {why}");
+					// It arrives once the link is back: an origin that slept has not counted this time itself.
+					(why, true)
+				}
+				Stop::Kill(Kill::Cancel) => ("cancelled".into(), false),
+				Stop::Kill(Kill::Timeout) => {
+					let limit = time_limit(&s.cfg, &spec, group.as_ref());
+					(format!("timed out after {limit} s"), false)
+				}
+				Stop::Kill(Kill::Overflow) if log.as_ref().is_some_and(|l| l.overflowed()) => (
+					format!(
+						"job stopped: {origin} acknowledged none of the last {} MiB of this job's frames (its daemon is \
+						 gone or does not keep up, or the results pass what this node keeps for a restart of it)",
+						run::FRAME_BYTES >> 20
+					),
+					false,
 				),
-			})
-			.await
-		}
-		Err(End::Stop(Stop::Kill(Kill::Overflow))) => {
-			sink.send(JobMsg::Error {
-				reason: format!(
-					"job stopped: {origin} sent more than this node holds for one job ({} MiB waiting)",
-					run::FRAME_BYTES >> 20
+				Stop::Kill(Kill::Overflow) => (
+					format!(
+						"job stopped: {origin} sent more than this node holds for one job ({} MiB waiting)",
+						run::FRAME_BYTES >> 20
+					),
+					false,
 				),
-			})
-			.await
+				Stop::Fail(reason) => (reason, false),
+				Stop::Lost(reason) => (reason, true),
+			};
+			Some((kept, JobMsg::Error { reason, lost }))
 		}
-		Err(End::Stop(Stop::Fail(reason))) => sink.send(JobMsg::Error { reason }).await,
+	};
+	if let Some((kept, msg)) = end {
+		let until = kept.then_some(until);
+		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
 	lock(&s.st).jobs.remove(&job);
 	s.ended.notify_one();
@@ -1206,6 +1224,58 @@ async fn job_task(
 		}
 	})
 	.await;
+}
+
+/// Until the origin acknowledged every frame of an ended job. The origin of a detached one is told its end again now and
+/// then: it answers for a job that is over there, since the `Got` of it may be lost.
+async fn acknowledged(s: &Shared, origin: &str, job: JobId, log: &Log) {
+	let released = log.released();
+	tokio::pin!(released);
+	while tokio::time::timeout(REPEAT, &mut released).await.is_err() {
+		if log.detached() && (s.reachable)(origin) {
+			log.repeat_last(&s.tx, origin, job);
+		}
+	}
+}
+
+/// Send `msg`, the last frame of a job that did not end well. Until `until`, if given, the frames before it go first: a
+/// detached job waits for its origin to have them all, one that is rejected or not detached until they are out. Then, or
+/// at a cancel, the log lets go of them: one that waits for room in the window must not hold this one back.
+#[allow(clippy::too_many_arguments)]
+async fn last_frame(
+	s: &Shared,
+	origin: &str,
+	job: JobId,
+	sink: &mut Sink,
+	log: Option<&Log>,
+	kill: &KillTx,
+	until: Option<tokio::time::Instant>,
+	msg: JobMsg,
+) {
+	let Some(log) = log else {
+		return sink.send(msg).await;
+	};
+	if let Some(until) = until {
+		let mut k = kill.subscribe();
+		let mut out = false;
+		let send = async {
+			sink.send(msg.clone()).await;
+			if log.detached() && matches!(msg, JobMsg::Rejected { .. }) {
+				log.all_out().await;
+			} else if log.detached() {
+				log.end();
+				s.set_state(job, "held");
+				acknowledged(s, origin, job, log).await;
+			}
+			out = true;
+		};
+		let _ = tokio::time::timeout_at(until, run::or_stop(&mut k, send)).await;
+		if out {
+			return;
+		}
+	}
+	log.close();
+	sink.send(msg).await;
 }
 
 /// The record of the paths synced into workspace `ws`: beside it (`<origin>/<key>.manifest.json`, next to the hash
@@ -1374,16 +1444,17 @@ impl Drop for CpuSlot<'_> {
 /// Removes a scratch folder when the job ends.
 struct Scratch(Option<PathBuf>);
 
-/// What a finished job keeps while its origin may still take it up: its slots, its workspace and scratch folder
-/// (the results are read again from there). Its exclusive locks are gone. It waits only for `Got`, the grace, a kill
+/// What a finished job keeps while its origin may still take it up: its slots (a detached job gave them back when its
+/// command ended), its workspace and scratch folder (the results are read again from there). Its exclusive locks are
+/// gone. It waits only for `Got`, the grace, a kill
 /// and its own log's order (held by a replay only while it sends), so the rank order of `acquire_slot` holds. Fields
 /// drop in order: the results first (no replay reads them after the workspace lock), the CPU slot before the node
 /// slot (a job admitted in that instant finds its CPUs free).
 struct Hold<'a> {
 	_results: Option<crate::resume::Results>,
-	_ws: tokio::sync::OwnedMutexGuard<()>,
+	_ws: WsHold,
 	_scratch: Scratch,
-	_slots: (Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>),
+	_slots: Option<(Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>)>,
 }
 
 impl Drop for Scratch {
@@ -1541,7 +1612,7 @@ struct Asker<'a> {
 }
 
 async fn run_job<'a>(
-	s: &'a Shared,
+	s: &'a Arc<Shared>,
 	job: JobId,
 	asker: Asker<'_>,
 	spec: Arc<JobSpec>,
@@ -1621,19 +1692,17 @@ async fn run_job<'a>(
 	};
 	// Locked before it is made, so eviction never removes a folder a job is about to use.
 	let ws_lock = named_lock(&mut lock(&s.st).workspaces, root.clone());
-	let ws = or_kill(&mut kill, ws_lock.lock_owned()).await?;
+	let ws: WsHold = Arc::new(or_kill(&mut kill, ws_lock.lock_owned()).await?);
 	fsx::private_dir(&root)
 		.and_then(|()| fsx::private_dir(&base))
 		.and_then(|()| fsx::private_dir(&s.cfg.workdir(&s.paths)))
 		.map_err(|e| fail(format!("creating the workspace: {e}")))?;
-	let mut hashes = if spec.no_inputs {
-		HashCache::memory()
-	} else {
-		HashCache::load(&base.join(format!("{}.hashes.jsonl", spec.workspace)))
-	};
+	let mut hashes = HashCache::memory();
 	if !spec.no_inputs {
 		s.take_frames(job, true, &mut frx);
-		sync_in(job, &spec, &root, &mut hashes, &mut frx, &mut kill, sink).await?;
+		let cache = base.join(format!("{}.hashes.jsonl", spec.workspace));
+		let taken = Taken::new(spec.window, s.tx.clone(), origin, job, 0);
+		hashes = sync_in(job, &spec, (&root, cache, &ws), &mut frx, taken, &mut kill, sink).await?;
 		s.take_frames(job, false, &mut frx);
 		if let Some(l) = sink.log() {
 			l.inputs_in();
@@ -1687,6 +1756,12 @@ async fn run_job<'a>(
 	let r = run::execute_with(&j, sink, &mut kill, cg.as_ref()).await;
 	drop(in_use);
 	drop(exclusive_guards);
+	let mut slots = Some((cpu_slot, node_slot, group_slot));
+	// Its origin may be away for long: only the workspace waits for it, not the next job.
+	if sink.log().is_some_and(|l| l.detached()) {
+		slots = None;
+		s.ended.notify_one();
+	}
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
 	// command ended (its output drain, a sandbox's cleanup, `Exited` waiting to go out) stops nothing.
@@ -1703,21 +1778,31 @@ async fn run_job<'a>(
 	});
 
 	s.set_state(job, "returning");
-	let (files, mut hashes) = {
-		let (spec, root) = (spec.clone(), root.clone());
-		tokio::task::spawn_blocking(move || collect(&spec, &root, &mut hashes).map(|f| (f, hashes)))
-			.await
-			.map_err(fail)?
-			.map_err(|e| fail(format!("collecting results: {e:#}")))?
+	let files = {
+		let (spec, root, ws) = (spec.clone(), root.clone(), ws.clone());
+		blocking(&mut kill, move |_| {
+			let _ws = ws;
+			let files = collect(&spec, &root, &mut hashes)?;
+			// Only a cache: a full disk must not cost a finished job its results.
+			if let Err(e) = hashes.save(&root) {
+				tracing::warn!("job {job:?}: the hash cache was not written: {e:#}");
+			}
+			anyhow::Ok(files)
+		})
+		.await?
+		.map_err(|e| fail(format!("collecting results: {e:#}")))?
 	};
-	// Only a cache: a full disk must not cost a finished job its results.
-	if let Err(e) = hashes.save(&root) {
-		tracing::warn!("job {job:?}: the hash cache was not written: {e:#}");
-	}
 	// Dropped before `ws` on every way out: results are read again only under the workspace lock, processes dead.
 	let results = if spec.keep_remote {
-		let entry = keep(s, &asker, job, &root, &files, spec.no_inputs).map_err(|e| fail(format!("keeping: {e:#}")))?;
-		sink.send(JobMsg::Kept { entry }).await;
+		let (s, origin, group) = (s.clone(), origin.to_string(), group.cloned());
+		let (root, scratch, ws) = (root.clone(), spec.no_inputs, ws.clone());
+		let entry = blocking(&mut kill, move |stop| {
+			let _ws = ws;
+			keep(&s, (&origin, group.as_ref()), job, (&root, &files, scratch), stop)
+		})
+		.await?
+		.map_err(|e| fail(format!("keeping: {e:#}")))?;
+		or_kill(&mut kill, sink.send(JobMsg::Kept { entry })).await?;
 		None
 	} else {
 		let results = sink.log().map(|l| l.results_from(&root));
@@ -1728,7 +1813,7 @@ async fn run_job<'a>(
 		_results: results,
 		_ws: ws,
 		_scratch: scratch,
-		_slots: (cpu_slot, node_slot, group_slot),
+		_slots: slots,
 	})
 }
 
@@ -1768,28 +1853,31 @@ async fn gather(
 			}
 			// The parts are the old daemon's frames: no new one sends them again.
 			Ok(Some(JobMsg::Resume { .. })) => {
-				return Err(fail(
+				return Err(lost(
 					"the origin's daemon restarted while it sent this job's manifest: run the job again",
 				));
 			}
 			Ok(Some(other)) => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
-			Ok(None) => return Err(fail("the job's frames stopped")),
+			Ok(None) => return Err(lost("the job's frames stopped")),
 			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
 		}
 	}
 	Ok(Arc::new(full))
 }
 
-/// Bring the workspace in line with the spec's manifest: delete what left it, keep what matches, ask for the rest.
-async fn sync_in(
-	job: JobId,
-	spec: &JobSpec,
-	root: &Path,
-	hashes: &mut HashCache,
-	frx: &mut FrameRx,
-	kill: &mut KillRx,
-	sink: &mut Sink,
-) -> Result<(), End> {
+/// What the workspace has and lacks of a manifest.
+struct Inputs {
+	hashes: HashCache,
+	need: Vec<FileEntry>,
+	cached: u64,
+	/// Links left out: this OS makes none.
+	no_links: u64,
+}
+
+/// Bring the workspace `root` in line with the spec's manifest, as far as its own files go: delete what left it, keep
+/// what matches, name the rest.
+fn plan_sync(spec: &JobSpec, root: &Path, cache: &Path, stop: &AtomicBool) -> Result<Inputs, End> {
+	let mut hashes = HashCache::load(cache);
 	let record = record_of(root);
 	// Older versions kept the record inside the workspace, where a job can swap it for a link: it is read (never
 	// through a link) only until the record beside the workspace exists, and removed (a link itself, not its target).
@@ -1809,9 +1897,12 @@ async fn sync_in(
 			let _ = fs::remove_file(&abs);
 		}
 	}
-	let mut need: Vec<&FileEntry> = Vec::new();
+	let mut need: Vec<FileEntry> = Vec::new();
 	let (mut cached, mut no_links) = (0, 0);
 	for e in &spec.manifest {
+		if stop.load(Ordering::Relaxed) {
+			return Err(Kill::Cancel.into());
+		}
 		let abs = fsx::prepare(root, &e.path).map_err(fail)?;
 		let mut meta = fs::symlink_metadata(&abs).ok();
 		// A folder whose files all went, and that is a file or a link now.
@@ -1844,7 +1935,7 @@ async fn sync_in(
 					let _ = sc_config::set_mode(&abs, e.mode & 0o777);
 				}
 			}
-			_ => need.push(e),
+			_ => need.push(e.clone()),
 		}
 	}
 	let paths: Vec<&str> = spec.manifest.iter().map(|e| e.path.as_str()).collect();
@@ -1852,6 +1943,37 @@ async fn sync_in(
 		tempfile::NamedTempFile::new_in(record.parent().ok_or_else(|| fail("no workspace folder"))?).map_err(fail)?;
 	std::io::Write::write_all(&mut tmp, &serde_json::to_vec(&paths).map_err(fail)?).map_err(fail)?;
 	tmp.persist(&record).map_err(fail)?;
+	Ok(Inputs {
+		hashes,
+		need,
+		cached,
+		no_links,
+	})
+}
+
+/// [`plan_sync`] for the workspace held by `ws`, then ask for the files it lacks and take them. Returns its hash cache.
+async fn sync_in(
+	job: JobId,
+	spec: &Arc<JobSpec>,
+	(root, cache, ws): (&Path, PathBuf, &WsHold),
+	frx: &mut FrameRx,
+	mut taken: Taken,
+	kill: &mut KillRx,
+	sink: &mut Sink,
+) -> Result<HashCache, End> {
+	let Inputs {
+		hashes,
+		need,
+		cached,
+		no_links,
+	} = {
+		let (spec, root, ws) = (spec.clone(), root.to_path_buf(), ws.clone());
+		blocking(kill, move |stop| {
+			let _ws = ws;
+			plan_sync(&spec, &root, &cache, stop)
+		})
+		.await??
+	};
 	sink.send(JobMsg::Accepted { cached_files: cached }).await;
 	if no_links > 0 {
 		let note = format!(
@@ -1869,7 +1991,6 @@ async fn sync_in(
 	let mut batches: Vec<Vec<String>> = Vec::new();
 	let mut bytes = BATCH_BYTES;
 	for e in need {
-		inc.expect(e.clone());
 		if bytes + e.path.len() > BATCH_BYTES {
 			batches.push(Vec::new());
 			bytes = 0;
@@ -1878,6 +1999,7 @@ async fn sync_in(
 		if let Some(b) = batches.last_mut() {
 			b.push(e.path.clone());
 		}
+		inc.expect(e);
 	}
 	let rounds = batches.len();
 	let mut first_need = None;
@@ -1887,40 +2009,78 @@ async fn sync_in(
 	}
 	let (mut done, mut some) = (0, false);
 	while done < rounds {
-		match or_kill(kill, frx.recv())
-			.await?
-			.ok_or_else(|| fail("the job's frames stopped"))?
-		{
-			JobMsg::Blob {
-				path,
-				offset,
-				data,
-				last,
-			} => {
+		let next = tokio::select! {
+			m = frx.recv_seq() => m.ok_or_else(|| lost("the job's frames stopped"))?,
+			_ = tokio::time::sleep(POLL) => {
+				taken.nothing_came();
+				continue;
+			}
+			k = run::killed(kill) => return Err(k.into()),
+		};
+		let (mut seq, mut w) = (next.0, weight(&next.1));
+		match next.1 {
+			m @ JobMsg::Blob { .. } => {
 				some = true;
-				if data.len() > BLOB_CHUNK {
-					return Err(fail(format!("{path}: chunk too large")));
-				}
-				if let Some(a) = inc
-					.blob(root, &path, offset, &data, last)
-					.map_err(|e| fail(format!("{e:#}")))?
+				let mut blobs = vec![m];
+				while w < WRITE_BYTES
+					&& let Some((s, m)) = frx.next_blob()
 				{
-					a.place().map_err(|e| fail(format!("{e:#}")))?;
+					(seq, w) = (s, w + weight(&m));
+					blobs.push(m);
 				}
+				let (root, ws) = (root.to_path_buf(), ws.clone());
+				inc = blocking(kill, move |stop| {
+					let _ws = ws;
+					write_inputs(&mut inc, &root, blobs, stop).map(|()| inc)
+				})
+				.await??;
 			}
 			JobMsg::InputsDone => (done, some) = (done + 1, true),
 			// Before any input the new daemon answers the `Need` sent again. After some it would send them twice, and
 			// a `Need` it says it took is not sent again: both nodes would wait.
 			JobMsg::Resume { after } if some || first_need.is_some_and(|n| after >= n) => {
-				return Err(fail(
+				return Err(lost(
 					"the origin's daemon restarted while it sent this job's files: run the job again",
 				));
 			}
 			other => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 		}
+		taken.took(seq, w);
 	}
 	if inc.pending() > 0 {
-		return Err(fail(format!("{} files never arrived", inc.pending())));
+		return Err(lost(format!("{} files never arrived", inc.pending())));
+	}
+	Ok(hashes)
+}
+
+/// Write the chunks of `blobs` under `root`, in order, each file in place once it is whole.
+fn write_inputs(inc: &mut Incoming, root: &Path, blobs: Vec<JobMsg>, stop: &AtomicBool) -> Result<(), End> {
+	for b in blobs {
+		let JobMsg::Blob {
+			path,
+			offset,
+			data,
+			last,
+		} = b
+		else {
+			continue;
+		};
+		if stop.load(Ordering::Relaxed) {
+			return Err(Kill::Cancel.into());
+		}
+		if data.len() > BLOB_CHUNK {
+			return Err(fail(format!("{path}: chunk too large")));
+		}
+		let arrived = inc.blob(root, &path, offset, &data, last).map_err(|e| {
+			if e.is::<crate::Lost>() {
+				lost(e)
+			} else {
+				fail(format!("{e:#}"))
+			}
+		})?;
+		if let Some(a) = arrived {
+			a.place().map_err(|e| fail(format!("{e:#}")))?;
+		}
 	}
 	Ok(())
 }
@@ -1983,7 +2143,7 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry], kill:
 			end += 1;
 		}
 		let batch = &files[start..end];
-		sink.send(JobMsg::Artefacts { files: batch.to_vec() }).await;
+		or_kill(kill, sink.send(JobMsg::Artefacts { files: batch.to_vec() })).await?;
 		for e in batch.iter().filter(|e| e.link.is_none()) {
 			or_kill(kill, run::send_file(sink, root, &e.path, e.size))
 				.await?
@@ -2074,9 +2234,14 @@ impl Drop for Kept<'_> {
 }
 
 /// Turn the artefacts into a stashed item held here for the origin (layout shared with sc-stash), recorded under its
-/// group so it counts against that group's `stash_max_gb`.
-fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry], scratch: bool) -> Result<StashEntry> {
-	let origin = asker.origin;
+/// group so it counts against that group's `stash_max_gb`. `scratch`: `root` goes with the job, so its files move.
+fn keep(
+	s: &Shared,
+	(origin, group): (&str, Option<&GroupConfig>),
+	job: JobId,
+	(root, files, scratch): (&Path, &[FileEntry], bool),
+	stop: &AtomicBool,
+) -> Result<StashEntry> {
 	let dir = if s.cfg.stash.dir.is_empty() {
 		s.paths.stash_dir()
 	} else {
@@ -2087,8 +2252,8 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 	// Checked and taken in one step, so jobs that finish together never share the same room.
 	let _room = {
 		let mut k = lock(&s.keeping);
-		kept_room(&s.cfg, &dir, asker.group, (bytes, files.len() as u64), &k)?;
-		k.push((id.clone(), asker.group.map(|g| g.name.clone()), bytes));
+		kept_room(&s.cfg, &dir, group, (bytes, files.len() as u64), &k)?;
+		k.push((id.clone(), group.map(|g| g.name.clone()), bytes));
 		Kept(&s.keeping, id.clone())
 	};
 	// Under a name the stash clears at start until it is whole, and removed on any error before that.
@@ -2102,6 +2267,9 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 		fsx::private_dir(d)?;
 	}
 	for e in files {
+		if stop.load(Ordering::Relaxed) {
+			bail!("stopped")
+		}
 		let dst = fsx::prepare(&fdir, &e.path)?;
 		let src = root.join(&e.path);
 		if let Some(t) = &e.link {
@@ -2127,7 +2295,7 @@ fn keep(s: &Shared, asker: &Asker, job: JobId, root: &Path, files: &[FileEntry],
 		kept: true,
 	};
 	let mut meta = serde_json::json!({ "entry": entry, "files": files });
-	if let Some(g) = asker.group {
+	if let Some(g) = group {
 		meta["group"] = g.name.as_str().into();
 	}
 	fs::write(partial.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;

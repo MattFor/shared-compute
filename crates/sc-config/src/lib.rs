@@ -109,6 +109,10 @@ impl Paths {
 	pub fn running_jobs(&self) -> PathBuf {
 		self.state_dir.join("running")
 	}
+	/// Output of detached jobs running here that their origin does not have yet: one file each.
+	pub fn spool(&self) -> PathBuf {
+		self.state_dir.join("spool")
+	}
 	/// Introductions of this node's own mesh (outside groups), kept across restarts.
 	pub fn introduced(&self) -> PathBuf {
 		self.state_dir.join("introduced.txt")

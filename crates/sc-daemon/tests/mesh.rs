@@ -586,7 +586,7 @@ async fn three_nodes_end_to_end() {
 				&& let Ok(JobFrame {
 					job: j,
 					seq: 0,
-					msg: JobMsg::Error { reason },
+					msg: JobMsg::Error { reason, .. },
 				}) = from_cbor(&dl.body)
 				&& j == job
 			{

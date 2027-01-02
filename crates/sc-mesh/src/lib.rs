@@ -12,9 +12,9 @@ use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, 
 use sc_proto::pq;
 use sc_proto::sign::{decode, open};
 use sc_proto::{
-	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS,
-	MAX_FRAME, MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE,
-	Signed, Slots, kind, now_ms,
+	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, FEATURE_JOB_WINDOW, Frame, Heartbeat, Hello, Identity,
+	LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey,
+	Presence, PublicKey, SOFTWARE, Signed, Slots, kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -134,6 +134,8 @@ pub enum MeshEvent {
 	NodeUp(String),
 	/// A node stopped being reachable.
 	NodeDown(String),
+	/// A node's `NodeInfo.instance`, when the first one came and each time another one did (its daemon restarted).
+	Instance(String, u64),
 	/// A config peer's protocol 2 key gave way to its v2 key in `config.toml` (its old key signed the new one):
 	/// reload the config.
 	KeyPinned(String),
@@ -278,6 +280,8 @@ struct Node {
 	/// The envelope `info` came in, replayed to new neighbours.
 	info_env: Option<Envelope>,
 	info_ts: u64,
+	/// The `instance` of `info` last told in a [`MeshEvent::Instance`].
+	instance: u64,
 	/// A `NodeInfo` older than [`GOSSIP_MAX_AGE_MS`], held until the node's own heartbeat names its `seq`.
 	pending: Option<(NodeInfo, Envelope, u64, MsgId)>,
 	hb: Option<Heartbeat>,
@@ -306,6 +310,7 @@ impl Node {
 			info: None,
 			info_env: None,
 			info_ts: 0,
+			instance: 0,
 			pending: None,
 			hb: None,
 			hb_ts: 0,
@@ -3004,7 +3009,15 @@ impl Mesh {
 			}
 		}
 		self.want(st, link, from, false);
-		st.recompute(self.me())
+		let mut ev = st.recompute(self.me());
+		if let Some(n) = st.nodes.get_mut(from)
+			&& let Some(now) = n.info.as_ref().map(|i| i.instance)
+			&& now != n.instance
+		{
+			n.instance = now;
+			ev.push(MeshEvent::Instance(from.into(), now));
+		}
+		ev
 	}
 
 	/// A beat from link `link`'s peer, taken as that peer's own signed heartbeat would be: the link authenticated it,
@@ -3320,10 +3333,10 @@ impl Mesh {
 		}
 	}
 
-	/// `[FEATURE_BEAT]`, or nothing while this node acts as an older one (tests).
+	/// What this build supports, or nothing while this node acts as an older one (tests).
 	fn features(&self) -> Vec<String> {
 		if self.st().beat {
-			vec![FEATURE_BEAT.into()]
+			vec![FEATURE_BEAT.into(), FEATURE_JOB_WINDOW.into()]
 		} else {
 			Vec::new()
 		}

@@ -19,7 +19,7 @@ use sc_tunnel::Tunnels;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -37,6 +37,13 @@ const PATHS_EVERY: Duration = Duration::from_secs(60);
 const GROUP_REFUSAL_KEEP: Duration = Duration::from_secs(600);
 /// How often admission by measured room reads this machine (a reading older than 10 s counts as none).
 const METER_EVERY: Duration = Duration::from_secs(2);
+
+/// This run of the daemon (`NodeInfo.instance`): the jobs it got die with it. Never 0, which says nothing.
+static INSTANCE: LazyLock<u64> = LazyLock::new(|| {
+	sc_proto::pq::random()
+		.map_or_else(|_| now_ms(), u64::from_le_bytes)
+		.max(1)
+});
 
 /// Everything the daemon's tasks share.
 pub(crate) struct Node {
@@ -673,6 +680,7 @@ impl Node {
 		match ev {
 			MeshEvent::Delivery(d) => self.on_delivery(d).await,
 			MeshEvent::NodeDown(n) => self.tunnels.peer_down(&n),
+			MeshEvent::Instance(n, i) => self.origin.node_instance(&n, i),
 			MeshEvent::NodeUp(n) => {
 				self.executor.node_up(&n);
 				self.origin.node_up(&n);
@@ -865,6 +873,7 @@ impl Node {
 			info!(from = %from, "refused to take a job up: no jobs permission");
 			let msg = JobMsg::Error {
 				reason: sc_jobs::not_held(f.job),
+				lost: false,
 			};
 			self.send_bg(
 				from,
@@ -878,9 +887,10 @@ impl Node {
 			);
 			return;
 		}
-		// Each side ignores jobs it does not know.
-		self.executor.deliver(from, f.clone());
-		self.origin.deliver(from, f);
+		// Each side ignores jobs it does not know; the executor answers some frames for those.
+		if !self.origin.deliver(from, f.clone()) {
+			self.executor.deliver(from, f);
+		}
 	}
 
 	/// The live `[[group]]` entry of group `g` (an origin's, as this node sees it), whose limits apply to what its
@@ -1185,6 +1195,7 @@ pub(crate) fn info_of(
 		workspace_from: sc_workspace::workspace_from(cfg),
 		handoff_from: crate::handoff::handoff_from(cfg),
 		job_resume: cfg.jobs.resume,
+		instance: *INSTANCE,
 		sessions,
 		..Default::default()
 	}
