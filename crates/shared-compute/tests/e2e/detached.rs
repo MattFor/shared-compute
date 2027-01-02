@@ -407,7 +407,7 @@ fn files_that_do_not_open_cost_neither_a_run_nor_output() {
 fn a_lost_node_is_left_out_of_the_next_run() {
 	let m = Mesh::new(|n, c| {
 		c.jobs.max_jobs = Some(u32::from(matches!(n.name, "a" | "b")));
-		(c.jobs.orphan_grace_s, c.jobs.detach_grace_s, c.jobs.lost_after_s) = (3, 3, 3);
+		(c.jobs.orphan_grace_s, c.jobs.detach_grace_s, c.jobs.lost_after_s) = (3, 3, 3600);
 	});
 	let (a, d) = (m.node("a"), m.node("d"));
 	let (ws, marks) = folders(d);
@@ -438,6 +438,8 @@ fn a_lost_node_is_left_out_of_the_next_run() {
 	assert_eq!(listed(d, &id)["executor"], "a");
 	a.kill();
 	std::fs::write(&gate, "").unwrap();
+	// Of a wait that goes on.
+	d.ok(&["config", "set", "jobs.lost_after_s", "1"]);
 	until("the job to be lost", || {
 		listed(d, &id)["note"]
 			.as_str()
