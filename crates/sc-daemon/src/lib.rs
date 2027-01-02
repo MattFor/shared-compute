@@ -86,6 +86,7 @@ async fn run_as(paths: Paths, detach: bool, keepers: bool) -> Result<()> {
 	if detach {
 		return spawn_detached(&paths).await;
 	}
+	sc_config::os::more_files();
 	let open = || {
 		let mut o = std::fs::OpenOptions::new();
 		o.create(true).truncate(false).write(true).open(paths.lock())

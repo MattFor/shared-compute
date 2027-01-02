@@ -254,6 +254,23 @@ pub fn spawn_detached_session(c: &mut std::process::Command) -> std::io::Result<
 	c.spawn()
 }
 
+/// Let this program and what it starts have up to 10,240 files open, where the system allows it: macOS gives a program
+/// 256 and systemd 1,024, and more than 10,240 is an error on macOS.
+pub fn more_files() {
+	use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+	let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+	let want = maximum.unwrap_or(u64::MAX).min(10_240);
+	if current.is_some_and(|c| c < want) {
+		let _ = setrlimit(
+			Resource::Nofile,
+			Rlimit {
+				current: Some(want),
+				maximum,
+			},
+		);
+	}
+}
+
 /// Move this process into a new session and process group of its own (`setsid`), leaving the caller's session and
 /// process group. Ignores `EPERM` if already a process group leader.
 pub fn detach_session() {

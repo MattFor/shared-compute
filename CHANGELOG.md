@@ -62,12 +62,14 @@
 - Tunnels and `jobs wait` give up on a silent machine sooner.
 - A member of a group can introduce 64 machines, up from 32.
 - `jobs` shows why a job waits or failed.
+- The daemon and its jobs may have up to 10,240 files open. Before, macOS gave them 256 and systemd 1,024.
 - The systemd unit keeps jobs alive when the daemon fails. `scripts/install PATH --autostart systemd` updates it.
 
 ### Fixed
 
 - `run` no longer waits without end when the daemon of the other machine restarts.
 - An internal error in one job or link no longer stops the daemon.
+- Results of two jobs that change one file at the same moment no longer replace each other without a note.
 - A damaged state file or a full disk no longer stops the daemon from starting. The file moves to `damaged` in the state
   folder.
 - One slow machine no longer holds up the traffic to all others, and no longer blocks messages through a relay.

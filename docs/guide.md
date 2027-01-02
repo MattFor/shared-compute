@@ -847,6 +847,7 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
 - **Probes**: CPU, memory, disk, GPUs (`system_profiler` on macOS, `Win32_VideoController` on Windows), the battery
   and the OS version are found on both. Windows has no load average: its share of busy CPU time stands in. The kind
   of network link (cable, Wi-Fi, cellular) is only known on Linux.
+- **Open files**: the daemon raises its own limit to 10,240, and its jobs inherit it. macOS starts programs with 256.
 - **Presence**: idle time comes from `ioreg` on macOS; on Windows only from `[presence] idle_command`. A Wayland session
   tells no idle time to other programs either, so set `source = "command"` there. On GNOME:
 

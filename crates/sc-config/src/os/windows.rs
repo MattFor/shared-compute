@@ -323,6 +323,9 @@ pub fn spawn_detached_session(c: &mut std::process::Command) -> std::io::Result<
 	spawn_detached(c)
 }
 
+/// Windows has no such limit.
+pub fn more_files() {}
+
 /// Nothing: Windows detached daemons already break away when started by [`spawn_detached`].
 pub fn detach_session() {}
 
