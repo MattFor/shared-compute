@@ -52,6 +52,7 @@ pub(crate) struct Node {
 	pub mesh: Mesh,
 	pub executor: Executor,
 	pub origin: Origin,
+	pub detached: crate::detached::Detached,
 	pub stash: Arc<Stash>,
 	pub notes: sc_notes::Notes,
 	pub workspaces: Arc<sc_workspace::Workspaces>,

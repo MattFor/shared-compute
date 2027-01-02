@@ -26,6 +26,13 @@ pub fn is_hidden(c: char) -> bool {
 		)
 }
 
+/// `name` as an `outputs` glob matching only itself (those globs take backslash escapes).
+pub fn glob_escape(name: &str) -> String {
+	name.chars()
+		.flat_map(|c| ("*?[]{}\\".contains(c).then_some('\\')).into_iter().chain([c]))
+		.collect()
+}
+
 /// `s` as one line of at most `max` characters: line breaks and tabs become spaces, other hidden characters go.
 pub fn one_line(s: &str, max: usize) -> String {
 	s.chars()

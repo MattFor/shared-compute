@@ -8,7 +8,7 @@ use sc_config::Paths;
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -430,6 +430,8 @@ pub(crate) struct Record {
 	pub return_changed: bool,
 	pub no_inputs: bool,
 	pub keep_remote: bool,
+	/// The daemon owns the job: it waits for no client, and a stop leaves it.
+	pub detached: bool,
 	/// As submitted: the Artefacts rules and "changed here during the job" judge against it.
 	pub manifest: Vec<FileEntry>,
 }
@@ -539,7 +541,12 @@ fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
 	(b.len() as u64 <= max).then_some(b)
 }
 
-/// Remove every record: a stop that is not a `Restart`.
-pub(crate) fn remove_all(paths: &Paths) {
-	let _ = fs::remove_dir_all(paths.running_jobs());
+/// Remove every record but those of `keep`: a stop that is not a `Restart`.
+pub(crate) fn remove_all_but(paths: &Paths, keep: &HashSet<JobId>) {
+	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
+		let job = e.path().file_stem().and_then(|j| j.to_str()?.parse::<JobId>().ok());
+		if !job.is_some_and(|j| keep.contains(&j)) {
+			let _ = fs::remove_file(e.path());
+		}
+	}
 }

@@ -700,13 +700,22 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `Resume` in every state (the refusal ends it), and a job without one ends with `NODE restarted and lost the job`. So
   `run` never waits without end for a job that is gone. 0 (an older node) says nothing.
 - **Detached jobs** (`run --detach`): the daemon owns the job, not a client. `Run` with `detach` answers `Detached` at
-  once. The request stays in `<state>/detached/<id>/` until the job ends, so the command, its environment included, is on
-  disk (mode 600 in a folder of mode 700) for that time; a job without `detach` keeps the rule of Restarts.
+  once. The request stays in `<state>/detached/<id>/request.json` until the job ended and its session has the message, so
+  the command, its environment included, is on disk (mode 600 in a folder of mode 700) for that time; a job without
+  `detach` keeps the rule of Restarts. Beside it, as long as the job is listed: `head.json` (what `jobs` shows, and the
+  items of an array with their job ids), `items.jsonl` (a line for each change of a job, appended; the last one counts;
+  rewritten by rename at a start) and the logs. Only a folder named by an id is read, and an id from a client is looked
+  up, never used as a path.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
-    least every 30 s, until `queue_s` (unset: until a cancel). At most 4 jobs place at a time.
+    least every 30 s, until no node took any job of it for `queue_s` (unset: until a cancel). At most 4 jobs place at a
+    time. Between two beats of a node the origin counts the jobs it placed there itself. A node without a direct link
+    tells its slots every 5 minutes only (Routing), so every 30 s one job asks such a node although it looks full. A
+    refusal that may pass (a full node) puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals
+    by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
-    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts). `JobSpec.detached` tells the executor:
+    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
+    on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
     with no route to the origin it waits `jobs.detach_grace_s` (a day) in place of `orphan_grace_s`, and it keeps the
     job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
     waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
@@ -717,18 +726,24 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
     The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
-  - **Output**: `<state>/detached/<id>/log`, stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
+  - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
-    A run after the first begins with a line that says so. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000.
+    A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
+    from, written before them: a frame that comes again after a kill is neither lost nor written twice. What a full disk
+    refuses is dropped, and a line says how much. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
+    is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
     (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
-    one for all of its jobs.
+    one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
+    it again and the inbox takes it once.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
     with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
     with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
-    run at once. The manifest is built once for the array. Each job places by itself, so an array spreads over every node
-    with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts.
+    run at once. The manifest is built once for the array, and again after a restart or when a file changed under it.
+    Files come back only through `outputs`. Each job places by itself, so an array spreads over every node
+    with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts;
+    `JobList` also has the jobs of it that run or failed, with `batch` set.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -1894,7 +1909,7 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts).
+  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond

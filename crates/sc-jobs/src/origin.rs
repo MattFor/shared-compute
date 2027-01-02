@@ -60,8 +60,12 @@ struct Shared {
 	locks: Mutex<Option<LocalLocks>>,
 	/// The daemon stops for a `Restart`: jobs with a record are left for the next one.
 	handover: AtomicBool,
+	/// The daemon stops: detached jobs with a record are left for the next one.
+	stopping: AtomicBool,
 	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
 	ends: Mutex<HashMap<JobId, (String, u32)>>,
+	/// The detached ones among `ends`.
+	detached_ends: Mutex<HashSet<JobId>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
@@ -177,6 +181,82 @@ impl Acks {
 	}
 }
 
+/// The node or a transfer was lost: another run may succeed.
+#[derive(Debug)]
+struct Lost(String);
+
+impl std::fmt::Display for Lost {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for Lost {}
+
+/// No node takes the job now: a later try may find one.
+#[derive(Debug)]
+pub struct NotNow {
+	/// Each node, and why not.
+	pub why: String,
+	/// Nodes that placement chose refused it.
+	pub refused: bool,
+}
+
+impl std::fmt::Display for NotNow {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.why)
+	}
+}
+
+impl std::error::Error for NotNow {}
+
+/// The job ended while its executor took its inputs: its command never began.
+#[derive(Debug)]
+pub struct Unstarted {
+	why: String,
+	/// An input was not sent, so another run may succeed.
+	lost: bool,
+}
+
+impl std::fmt::Display for Unstarted {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.why)
+	}
+}
+
+impl std::error::Error for Unstarted {}
+
+/// The manifest of one folder, built once for many jobs (an array) instead of once for each.
+#[derive(Default)]
+pub struct Files(tokio::sync::Mutex<Option<Listed>>);
+
+/// When a manifest was built, and its entries.
+type Listed = (Instant, Arc<Vec<FileEntry>>);
+
+impl Files {
+	async fn of(&self, root: &Path, cache: PathBuf) -> Result<Arc<Vec<FileEntry>>> {
+		let mut held = self.0.lock().await;
+		if let Some((_, files)) = &*held {
+			return Ok(files.clone());
+		}
+		let files = Arc::new(listed(root.to_path_buf(), cache).await?);
+		*held = Some((Instant::now(), files.clone()));
+		Ok(files)
+	}
+
+	/// The folder changed: the next job builds the manifest again, unless one did since `since`.
+	pub async fn forget(&self, since: Instant) {
+		let mut held = self.0.lock().await;
+		if held.as_ref().is_some_and(|(at, _)| *at < since) {
+			*held = None;
+		}
+	}
+}
+
+async fn listed(root: PathBuf, cache: PathBuf) -> Result<Vec<FileEntry>> {
+	tokio::task::spawn_blocking(move || crate::manifest::build(&root, &cache)).await?
+}
+
 enum Outcome {
 	Done,
 	Rejected(String),
@@ -249,7 +329,9 @@ impl Origin {
 				in_use: Mutex::new(None),
 				locks: Mutex::new(None),
 				handover: AtomicBool::new(false),
+				stopping: AtomicBool::new(false),
 				ends: Mutex::new(HashMap::new()),
+				detached_ends: Mutex::new(HashSet::new()),
 				cgroup_kill: Mutex::new(None),
 			}),
 		}
@@ -279,6 +361,7 @@ impl Origin {
 			command: req.listed(),
 			state: "placing".into(),
 			started_ms: now_ms(),
+			detached: req.detach.is_some(),
 			..Default::default()
 		};
 		lock(&self.s.jobs)
@@ -303,8 +386,20 @@ impl Origin {
 		nodes: Vec<NodeStatus>,
 		events: mpsc::Sender<JobEvent>,
 	) -> Result<()> {
+		self.run_with(job, req, nodes, events, None).await
+	}
+
+	/// [`Origin::run`] with the manifest from `files`, which other jobs of the same folder use too.
+	pub async fn run_with(
+		&self,
+		job: JobId,
+		req: RunRequest,
+		nodes: Vec<NodeStatus>,
+		events: mpsc::Sender<JobEvent>,
+		files: Option<&Files>,
+	) -> Result<()> {
 		self.begin(job, &req);
-		let r = self.s.run(job, &req, nodes, &events).await;
+		let r = self.s.run(job, &req, nodes, &events, files).await;
 		self.s.finish(job, r, &events).await
 	}
 
@@ -314,7 +409,7 @@ impl Origin {
 	pub fn take_up(&self) {
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
 		if !self.s.cfg.jobs.resume {
-			return resume::remove_all(&self.s.paths);
+			return resume::remove_all_but(&self.s.paths, &HashSet::new());
 		}
 		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
 		for (job, rec, acked) in resume::load(&self.s.paths) {
@@ -327,9 +422,11 @@ impl Origin {
 				command: rec.command.clone(),
 				state: "resuming".into(),
 				started_ms: rec.started_ms,
+				detached: rec.detached,
 				..Default::default()
 			};
 			let executor = rec.executor.clone();
+			let detached = rec.detached;
 			let mut e = Entry::new(kill.clone(), summary, PathBuf::from(&rec.root));
 			// Its own `Resume` goes below; a gap after it asks again.
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
@@ -341,7 +438,11 @@ impl Origin {
 				let mut sink = Sink::remote(s.tx.clone(), &executor, job);
 				sink.send(JobMsg::Resume { after: acked }).await;
 				let mut k = kill.subscribe();
-				let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				if detached {
+					run::killed(&mut k).await;
+				} else {
+					let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				}
 				let waiting = lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take());
 				if waiting.is_some() {
 					tracing::info!("job {} cancelled: no client took it up", job.short());
@@ -462,17 +563,38 @@ impl Origin {
 		self.running().into_iter().filter(|j| !kept.contains(&j.job)).collect()
 	}
 
+	/// The daemon stops: cancels pass the detached jobs with a record by, and [`Origin::forget`] keeps their records.
+	pub fn leave_detached(&self) {
+		self.s.stopping.store(true, Ordering::SeqCst);
+	}
+
+	/// Detached jobs taken up that nobody attached to.
+	pub fn detached_waiting(&self) -> Vec<JobId> {
+		lock(&self.s.jobs)
+			.iter()
+			.filter(|(_, e)| e.summary.detached && e.waiting.is_some())
+			.map(|(j, _)| *j)
+			.collect()
+	}
+
 	/// Jobs a stop waits for: all but the ones left to the next daemon.
 	pub fn stopping(&self) -> usize {
-		let keep = self.s.handover.load(Ordering::SeqCst);
-		lock(&self.s.jobs).values().filter(|e| !(keep && e.resumable)).count()
+		lock(&self.s.jobs).values().filter(|e| !self.s.left(e)).count()
 	}
 
 	/// A stop that is not a `Restart`: no record is left for the next daemon, and no executor holds a job for it.
 	pub fn forget(&self) {
 		if !self.s.handover.load(Ordering::SeqCst) {
-			resume::remove_all(&self.s.paths);
-			for (job, (node, seq)) in lock(&self.s.ends).drain() {
+			let held = lock(&self.s.detached_ends).clone();
+			let mut keep = held.clone();
+			keep.extend(
+				lock(&self.s.jobs)
+					.iter()
+					.filter(|(_, e)| self.s.left(e))
+					.map(|(j, _)| *j),
+			);
+			resume::remove_all_but(&self.s.paths, &keep);
+			for (job, (node, seq)) in lock(&self.s.ends).drain().filter(|(j, _)| !held.contains(j)) {
 				let _ = self.s.tx.try_send((node, got(job, seq)));
 			}
 		}
@@ -488,13 +610,14 @@ impl Origin {
 		let Some((node, seq)) = lock(&self.s.ends).remove(&job) else {
 			return;
 		};
+		lock(&self.s.detached_ends).remove(&job);
 		resume::remove(&self.s.paths, job);
 		let _ = self.s.tx.send((node, got(job, seq))).await;
 	}
 
 	/// `run --dry-run`: every node ranked for `req` exactly as a run would rank them, the excluded ones with why.
 	pub async fn plan(&self, req: &RunRequest, nodes: &[NodeStatus]) -> Result<Vec<Candidate>> {
-		Ok(self.s.prepare(req, nodes).await?.cands)
+		Ok(self.s.prepare(req, nodes, None).await?.cands)
 	}
 
 	/// `node` is reachable again, perhaps as a new run of its daemon that knows none of its jobs: each job with a
@@ -541,11 +664,10 @@ impl Origin {
 
 	/// Cancel one of this node's jobs. While the daemon stops for a `Restart`, a job with a record runs on.
 	pub fn cancel(&self, job: JobId) -> bool {
-		let keep = self.s.handover.load(Ordering::SeqCst);
 		lock(&self.s.jobs)
 			.get(&job)
 			.map(|e| {
-				if !(keep && e.resumable) {
+				if !self.s.left(e) {
 					set_kill(&e.kill, Kill::Cancel)
 				}
 			})
@@ -588,6 +710,12 @@ impl Origin {
 }
 
 impl Shared {
+	/// Whether the daemon, which stops, leaves `e` to the next one.
+	fn left(&self, e: &Entry) -> bool {
+		e.resumable
+			&& (self.handover.load(Ordering::SeqCst) || (e.summary.detached && self.stopping.load(Ordering::SeqCst)))
+	}
+
 	fn kill_rx(&self, job: JobId) -> Result<watch::Receiver<Option<Kill>>> {
 		Ok(lock(&self.jobs).get(&job).context("job vanished")?.kill.subscribe())
 	}
@@ -607,17 +735,17 @@ impl Shared {
 	/// A job's end: its entry and record go, and a failure reaches its reader. A failure while the daemon hands its
 	/// jobs over (the mesh going down) keeps the record for the next daemon.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
-		lock(&self.jobs).remove(&job);
+		let left = lock(&self.jobs).remove(&job).is_some_and(|e| self.left(&e));
 		// A job that took `Done` keeps its record until its client has the end (`Origin::ended`).
 		let ending = r.is_ok() && lock(&self.ends).contains_key(&job);
-		if !ending && (r.is_ok() || !self.handover.load(Ordering::SeqCst)) {
+		if !ending && (r.is_ok() || !(left || self.handover.load(Ordering::SeqCst))) {
 			resume::remove(&self.paths, job);
 		}
 		if let Err(e) = &r {
 			let _ = events
 				.send(JobEvent::Failed {
 					reason: format!("{e:#}"),
-					lost: false,
+					lost: e.is::<Lost>() || e.downcast_ref::<Unstarted>().is_some_and(|u| u.lost),
 				})
 				.await;
 		}
@@ -631,7 +759,7 @@ impl Shared {
 	}
 
 	/// The folders, the manifest and the ranked nodes a run starts from.
-	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus]) -> Result<Plan> {
+	async fn prepare(&self, req: &RunRequest, nodes: &[NodeStatus], files: Option<&Files>) -> Result<Plan> {
 		let me = &self.cfg.name;
 		let root = PathBuf::from(&req.root);
 		if !root.is_absolute() {
@@ -650,11 +778,10 @@ impl Shared {
 		if !cwd.is_empty() {
 			fsx::check_rel(&cwd).context("cwd")?;
 		}
-		let manifest = if req.no_inputs {
-			Vec::new()
-		} else {
-			let (r, c) = (root.clone(), self.paths.hash_cache());
-			tokio::task::spawn_blocking(move || crate::manifest::build(&r, &c)).await??
+		let manifest = match files {
+			_ if req.no_inputs => Vec::new(),
+			Some(f) => Arc::unwrap_or_clone(f.of(&root, self.paths.hash_cache()).await?),
+			None => listed(root.clone(), self.paths.hash_cache()).await?,
 		};
 		let total: u64 = manifest.iter().map(|e| e.size).sum();
 		let ws = workspace_key(me, &root);
@@ -685,11 +812,12 @@ impl Shared {
 		req: &RunRequest,
 		nodes: Vec<NodeStatus>,
 		events: &mpsc::Sender<JobEvent>,
+		files: Option<&Files>,
 	) -> Result<()> {
 		let me = self.cfg.name.clone();
 		let mut kill = self.kill_rx(job)?;
 		// A cancel ends a job still placing: a big manifest takes a while to build.
-		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes))
+		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes, files))
 			.await
 			.map_err(|_| anyhow!("cancelled"))??;
 		let Plan {
@@ -777,7 +905,11 @@ impl Shared {
 				Outcome::Rejected(r) => refused.push(format!("{}: {r}", c.node)),
 			}
 		}
-		bail!("every node refused the job ({})", refused.join("; "))
+		Err(NotNow {
+			why: format!("every node refused the job ({})", refused.join("; ")),
+			refused: true,
+		}
+		.into())
 	}
 
 	/// The `PATH` the probes used: a service manager gives the daemon a shorter one.
@@ -989,11 +1121,15 @@ impl Shared {
 		};
 		match run::or_kill(&mut kill, wait).await {
 			Ok(true) => Ok(Some(best)),
-			Ok(false) => bail!(
-				"{} did not come online within {} s after its wake command",
-				best.node,
-				WAKE_WAIT.as_secs()
-			),
+			Ok(false) => Err(NotNow {
+				why: format!(
+					"{} did not come online within {} s after its wake command",
+					best.node,
+					WAKE_WAIT.as_secs()
+				),
+				refused: false,
+			}
+			.into()),
 			Err(_) => bail!("cancelled"),
 		}
 	}
@@ -1020,6 +1156,7 @@ impl Shared {
 				return_changed: spec.return_changed,
 				no_inputs: spec.no_inputs,
 				keep_remote: spec.keep_remote,
+				detached: spec.detached,
 				manifest: spec.manifest.clone(),
 			};
 			resume::save(&self.paths, ctx.job, &rec).context("keeping a record of the job")?;
@@ -1065,7 +1202,7 @@ impl Shared {
 		let mut bad_needs = 0;
 		// Bytes and entries taken back so far.
 		let mut back = (0u64, 0u64);
-		let mut accepted = false;
+		let (mut accepted, mut started) = (false, again);
 		let grace = Duration::from_secs(self.cfg.jobs.orphan_grace_s);
 		let mut last_seen = Instant::now();
 		let mut tick = tokio::time::interval(POLL);
@@ -1083,7 +1220,7 @@ impl Shared {
 							last_seen = Instant::now();
 							self.ask_again(ctx.job, node);
 						} else if last_seen.elapsed() >= grace {
-							bail!("lost {node} for {} s", grace.as_secs())
+							return Err(Lost(format!("lost {node} for {} s", grace.as_secs())).into());
 						}
 						continue;
 					}
@@ -1135,12 +1272,14 @@ impl Shared {
 							let Ok(sent) = sent.await else { bail!("killed") };
 							if let Err(err) = sent {
 								sink.send(JobMsg::Cancel).await;
-								bail!("sending {}: {err}", e.path)
+								let why = format!("sending {}: {err}", e.path);
+								return Err(Unstarted { why, lost: true }.into());
 							}
 						}
 						sink.send(JobMsg::InputsDone).await;
 					}
 					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
+						started |= !matches!(m, JobMsg::Output { .. });
 						match &m {
 							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
 							JobMsg::Exited { code, .. } => {
@@ -1280,6 +1419,9 @@ impl Shared {
 						}
 						// Its `Got` waits until the client has the end: the executor holds the job until then.
 						if let Some(a) = &acks {
+							if lock(&self.jobs).get(&ctx.job).is_some_and(|e| e.summary.detached) {
+								lock(&self.detached_ends).insert(ctx.job);
+							}
 							lock(&self.ends).insert(ctx.job, (node.to_string(), a.taken));
 						}
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
@@ -1290,7 +1432,14 @@ impl Shared {
 						if acks.is_some() {
 							self.unheld(ctx.job);
 						}
-						bail!("{node}: {}", said(&reason))
+						let why = format!("{node}: {}", said(&reason));
+						if seq == 0 {
+							return Err(Lost(why).into());
+						}
+						if !started {
+							return Err(Unstarted { why, lost: false }.into());
+						}
+						bail!(why)
 					}
 					other => tracing::debug!("ignoring {} for job {:?}", crate::job_msg_name(&other), ctx.job),
 				}
@@ -1338,14 +1487,16 @@ fn no_node(cands: &[Candidate]) -> anyhow::Error {
 		.iter()
 		.map(|c| format!("{}: {}", c.node, c.notes.join(", ")))
 		.collect();
-	anyhow!(
-		"no node can run this job ({})",
-		if why.is_empty() {
-			"no nodes known".into()
-		} else {
-			why.join("; ")
-		}
-	)
+	let why = if why.is_empty() {
+		"no nodes known".into()
+	} else {
+		why.join("; ")
+	};
+	NotNow {
+		why: format!("no node can run this job ({why})"),
+		refused: false,
+	}
+	.into()
 }
 
 /// Whether an artefact may be written here: a safe path, something this job asked for, and nothing that would run

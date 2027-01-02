@@ -105,6 +105,15 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Big machines: `--cpus N` and `--gpus N` name the job's share (`where` takes both); `--shared` runs jobs of the same
   files side by side in one copy of them, and only `--out` brings files back.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
+- `run --detach -- CMD` (MCP `run_job` with `detach: true`) for work that must outlive this session, this terminal or a
+  restart: hours of training, a long build, a night of tests. It prints an id at once. `jobs log ID [--follow]` shows the
+  output, `jobs wait ID` returns its exit code, and a message comes to this session at the end: do not poll.
+  `--retries N` runs it again when its machine was lost; only for a command that bears running twice.
+- Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
+  `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
+  with `--out`.
+- Handing over with a detached job running: give the successor the id. Any session on this machine reads it (`jobs log`,
+  `jobs wait`, MCP `job_result`); the end message goes only to the session that started it.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
 - When this machine is busy and `where` ranks another node above it, send builds and test suites there:
   `run --no-return -- cargo test` for tests, `run --out 'target/release/*' -- cargo build --release` for build
