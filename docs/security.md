@@ -913,7 +913,7 @@ A handoff opens agent sessions of another node here, and stages its transcripts 
 beforehand ([DESIGN.md](DESIGN.md#handoff)). It starts an agent with this user's rights, so it is bounded like a
 job from that node, and more:
 
-- **Who.** Only with `[handoff] enabled` on both ends. The target takes staged records, parts and a `Go` only from a
+- **Who.** Only with `[handoff] enabled` on the target, and on the source for every move but `handoff to`. The target takes staged records, parts and a `Go` only from a
   `[[peer]]` entry without `group` that has `jobs` and no `sandbox`: such a peer can already run any command here.
   A group's node, an introduced node and a sandboxed peer get nothing staged and open nothing. `NodeInfo.handoff_from`
   lists the peers it takes, so a node one version older never gets kinds 13 and 14.
@@ -953,7 +953,18 @@ job from that node, and more:
   staged session no list named for a week goes, and so do opened sessions' folders. When a peer may no longer stage
   here, or `[handoff]` is off, what it staged goes within 30 s.
 - **Who changes it.** `[handoff]` is in `config.toml`. No hook and no MCP tool can change it or start a move:
-  `handoff now` is a CLI command, and the MCP file tools never reach shared-compute's own folders.
+  `handoff now` and `handoff to` are CLI commands, and the MCP file tools never reach shared-compute's own folders.
+- **A planned handover.** `handoff to NODE` goes only to a node that passes the same checks, and the target's own files
+  set the permission mode there too. An agent may run it, so an agent can start one more agent on such a node, or on
+  this one, where `[handoff]` need not be on. It could already run any command here, and jobs there. The brief is
+  another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
+  line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
+  record, and a replay gets that answer.
+- **Messages that follow.** For 7 days, or until a person types in the old session, its messages go to the successor.
+  Another node gets them as messages from the old session's node. Each names its first sender and, for a group's
+  member, the group, but the limits and wake rules there see only an own node. So a group member who writes to a session
+  that moved can wake its successor on a node where `[wake] from_groups` is off. A successor on the same node keeps the
+  first sender's limits.
 
 The source sends what its sessions hold (transcripts, uncommitted work, folder names) to the best own peer every
 30 s, and after each hook event, while the feature is on. Turn it on only between machines that may see each other's work.
