@@ -675,6 +675,44 @@ async fn the_next_node_starts_unheard() {
 	run.await.unwrap().unwrap();
 }
 
+/// The answer to an older question does not stand for the one that asks whether the job ever began, which costs no run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_error_does_not_answer_for_the_submit() {
+	for never in [true, false] {
+		let home = tempfile::tempdir().unwrap();
+		let (o, _paths, mut out, mut req) = lone_origin(home.path());
+		req.detach = Some(Box::default());
+		let mut beta = status("beta", 1, vec![]);
+		(beta.info.job_resume, beta.info.instance) = (true, 1);
+		beta.info.features = vec![sc_proto::FEATURE_JOB_WINDOW.into()];
+		let nodes = vec![status("alpha", 0, vec![]), beta];
+		let (o2, job) = (o.clone(), JobId::random());
+		let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+		frame(&mut out).await;
+		let say = |seq, msg| o.deliver("beta", JobFrame { job, seq, msg });
+		say(1, JobMsg::Accepted { cached_files: 0 });
+		o.node_instance("beta", 2);
+		let error = || JobMsg::Error {
+			reason: crate::not_held(job),
+			lost: true,
+		};
+		for _ in 0..3 {
+			say(0, error());
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert!(!run.is_finished());
+		let msg = JobMsg::Rejected {
+			reason: "x".into(),
+			later: Some(true),
+			never,
+		};
+		say(0, msg);
+		let e = run.await.unwrap().unwrap_err();
+		let unstarted = e.downcast_ref::<crate::Unstarted>();
+		assert!(unstarted.is_some_and(|u| u.lost) == never, "{never}: {e:#}");
+	}
+}
+
 /// A cancel leaves no work on files behind: what runs stops first, and a kept item that nobody will name is not made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_waits_for_file_work() {

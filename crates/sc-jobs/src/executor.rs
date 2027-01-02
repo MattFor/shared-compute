@@ -859,18 +859,22 @@ impl Executor {
 				}
 				// This daemon started again: the job's origin sends files for a job that is gone, or asks about it.
 				(None, msg @ (JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. })) => {
-					let never = matches!(msg, JobMsg::Window { sent: Some(sent), .. } if self.s.never(&mut st, origin, sent, job));
-					let msg = if never {
-						JobMsg::Rejected {
-							reason: format!("its daemon restarted before job {} began", job.short()),
-							later: Some(true),
-							never,
+					let msg = match msg {
+						JobMsg::Window { sent: Some(sent), .. } => {
+							let never = self.s.never(&mut st, origin, sent, job);
+							JobMsg::Rejected {
+								reason: match never {
+									true => format!("its daemon restarted before job {} began", job.short()),
+									false => crate::not_held(job),
+								},
+								later: Some(true),
+								never,
+							}
 						}
-					} else {
-						JobMsg::Error {
+						_ => JobMsg::Error {
 							reason: crate::not_held(job),
 							lost: true,
-						}
+						},
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}

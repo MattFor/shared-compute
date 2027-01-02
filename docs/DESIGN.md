@@ -832,7 +832,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     folder. The daemon adds its instance to that list at its start, and a job before its command begins without a keeper,
     or before its folder goes while its origin has not acknowledged the end. A list that does not read or cannot be
     written, or has 50,000 lines, begins again and says nothing of the daemons before. In every other case the answer is
-    `Error`, a lost run: twice is worse than a failure. After `never` the executor refuses a `Submit` of the job up to that
+    `Rejected` without `never`, a lost run: twice is worse than a failure. An `Error` within 5 s of the question may be the
+    answer to an older one and is passed over. A job that got `never` three times failed: its inputs may be what ends the
+    daemon. After `never` the executor refuses a `Submit` of the job up to that
     `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
 
     DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders

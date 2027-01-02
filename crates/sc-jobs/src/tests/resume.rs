@@ -151,7 +151,7 @@ async fn a_new_daemon_says_which_jobs_never_began() {
 		deliver(&new, job, 0, JobMsg::Window { taken: 0, sent });
 		match frame(&mut out).await.1.msg {
 			JobMsg::Rejected { never: true, later, .. } => later == Some(true),
-			JobMsg::Error { lost: true, .. } => false,
+			JobMsg::Rejected { never: false, .. } => false,
 			m => panic!("{}", crate::job_msg_name(&m)),
 		}
 	};
