@@ -363,6 +363,24 @@ between jobs, so only changed files travel and incremental builds stay increment
 changed files come back afterwards (`--no-return` turns that off). New files, hidden paths and ignored files come
 back only when they match `--out`, so a job cannot plant a `.envrc` or `build.rs` in your tree.
 `--queue SECS` waits for a free slot, `--timeout SECS` caps the run.
+
+On a big machine a job can name its share:
+
+```sh
+shared-compute run --cpus 64 -- make -j64                    # more CPUs than jobs.cpus_per_job
+shared-compute run --needs gpu/nvidia --gpus 2 -- python train.py
+shared-compute run --shared --out 'out/3.json' -- ./sweep 3  # next to other --shared jobs, in one copy of the files
+shared-compute where --gpus 2 --cpus 16                      # who could take it, and why the others cannot
+```
+
+- `--cpus N` goes up to the machine's `jobs.max_cpus_per_job`. Unset, that is its `jobs.cpus_per_job`.
+- `--gpus N` gives the job N GPUs of one model for itself. `CUDA_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` names them,
+  so the job sees no other. A job that needs `gpu/...` without a count gets one.
+- `--shared` jobs of the same files run at the same time in one copy of them. Only what `--out` names comes back. Jobs
+  that write the same path disturb each other. An ordinary job from the same folder waits until they are done.
+- With `jobs.enforce_mem = true` the kernel ends a job that uses more memory than its `--mem`. This needs systemd on
+  the machine that runs it.
+
 Output or files that arrive faster than this node can take them stop the job at the 64 MiB cap. The failure reason
 names the cap.
 
@@ -408,7 +426,7 @@ one idle reading. One CPU (an eighth of a big machine) never goes to jobs. While
 stays free: new jobs wait, and running jobs go on. Without room, a job with `--queue` waits, and one without it goes
 to another machine. Waiting jobs start in the order they came, but none holds the others back for more than ten
 minutes. A job for a VM runner or a GPU of the machine takes
-that device's one slot instead, so a full machine still runs it. `shared-compute daemon --reload` switches `admit`.
+that device's one slot instead, so a full machine still runs it. Each GPU has a slot of its own. `shared-compute daemon --reload` switches `admit`.
 
 `max_jobs` stays the ceiling; unset, it is the CPU count. A config written by an older `init` holds `max_jobs = 2`:
 delete that line or raise it. A smaller `cpus_per_job` lets more jobs start at once. Each job asks for 1 GiB of
@@ -419,6 +437,17 @@ about 2 GiB available.
 `room for 9 more jobs`, `full now`, or `in use: 8 of 32 CPUs kept free`. Whatever its `admit`, placement prefers an
 idle machine to one someone uses, and a busy machine in use sheds work first. Its own jobs stay on it while it has
 spare cores.
+
+### Before maintenance
+
+```sh
+shared-compute drain --wait 3600   # take no new jobs, and return when the running ones are done
+shared-compute drain --off         # take jobs again
+```
+
+A draining machine refuses new jobs, those of its own agents too. Jobs that wait there are refused at once and go to
+another machine. Running jobs go on. `--wait` ends with exit 1 when jobs are left after its time. `status`, `nodes` and
+`where` show the state, and a restart of the daemon ends it.
 
 ### When a machine is busy
 

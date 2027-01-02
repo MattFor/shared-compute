@@ -74,7 +74,18 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 		row(["software", &s.software]),
 		row(["links", &list(up)]),
 		row(["down", &list(down)]),
-		row(["jobs", &format!("{} running here", s.running_jobs)]),
+		row([
+			"jobs",
+			&format!(
+				"{} running here{}",
+				s.running_jobs,
+				if s.draining {
+					", no new ones (draining: `shared-compute drain --off` ends it)"
+				} else {
+					""
+				}
+			),
+		]),
 		row(["outbox", &format!("{} waiting", s.outbox)]),
 		row([
 			"listen",
@@ -173,10 +184,42 @@ pub async fn nodes(paths: &Paths, group: Option<String>, json: bool) -> Result<(
 	Ok(())
 }
 
-/// `busy/max`, and `auto` where the node admits by measured room (`max` is then its ceiling).
+/// `busy/max`, `auto` where the node admits by measured room (`max` is then its ceiling), and `draining`.
 fn jobs_cell(s: &sc_proto::Slots) -> String {
 	let auto = if s.auto { " auto" } else { "" };
-	format!("{}/{}{auto}", s.busy, s.max)
+	let draining = if s.draining { " draining" } else { "" };
+	format!("{}/{}{auto}{draining}", s.busy, s.max)
+}
+
+/// `drain [--off] [--wait SECS]`: exit 1 when jobs are left after `wait` seconds.
+pub async fn drain(paths: &Paths, on: bool, wait: Option<u64>) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	crate::expect_ok(c.request(&ApiRequest::Drain { on }).await?)?;
+	out::note(if on {
+		"this node takes no new jobs, until `shared-compute drain --off` or a restart of the daemon"
+	} else {
+		"this node takes new jobs again"
+	});
+	let Some(secs) = wait else { return Ok(0) };
+	let me = node_name(paths, &mut c).await?;
+	let (start, limit) = (std::time::Instant::now(), std::time::Duration::from_secs(secs));
+	loop {
+		let ApiResponse::JobList { mut jobs } = c.request(&ApiRequest::Jobs).await? else {
+			return Err(anyhow!("unexpected answer to jobs"));
+		};
+		jobs.retain(|j| j.executor == me && !["exited", "failed", "cancelled"].contains(&j.state.as_str()));
+		if jobs.is_empty() {
+			out::note("no job is left here");
+			return Ok(0);
+		}
+		let left = limit.saturating_sub(start.elapsed());
+		if left.is_zero() {
+			let ids: Vec<String> = jobs.iter().map(|j| j.job.chars().take(8).collect()).collect();
+			eprintln!("still here after {secs} s: {}", ids.join(", "));
+			return Ok(1);
+		}
+		tokio::time::sleep(left.min(std::time::Duration::from_secs(1))).await;
+	}
 }
 
 pub async fn caps(paths: &Paths, needs: &[String], json: bool) -> Result<()> {
@@ -618,6 +661,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 			"cgroup kills not in use (process group and mark sweep)".into()
 		},
 	);
+	if st.mem_unenforced {
+		println!("WARN  memory     jobs.enforce_mem has no effect: no systemd scope with a memory controller here");
+	}
 	if let Some(off) = &st.wake_off {
 		line(false, "wake", off.clone());
 	}

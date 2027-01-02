@@ -123,9 +123,24 @@ enum Cmd {
 		/// Only the members of this group.
 		#[arg(long, value_name = "NAME")]
 		group: Option<String>,
+		/// CPUs the job would ask for (`run --cpus`).
+		#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+		cpus: Option<u32>,
+		/// GPUs the job would ask for (`run --gpus`).
+		#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+		gpus: Option<u32>,
 		/// Requirements.
-		#[arg(required = true)]
+		#[arg(required_unless_present_any = ["cpus", "gpus"])]
 		needs: Vec<String>,
+	},
+	/// Take no new jobs here, this machine's own agents' too; running ones go on. Ends with --off or a daemon restart.
+	Drain {
+		/// Take new jobs again.
+		#[arg(long)]
+		off: bool,
+		/// Return when no job is left here, or after SECS (exit 1).
+		#[arg(long, value_name = "SECS", conflicts_with = "off")]
+		wait: Option<u64>,
 	},
 	/// Live agent sessions (this node, or every node with --all).
 	Sessions {
@@ -487,6 +502,16 @@ struct RunArgs {
 	/// Memory the job needs (16G, 512M, plain numbers are MB).
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	mem: Option<u64>,
+	/// CPUs the job needs (default: the node's jobs.cpus_per_job; at most its jobs.max_cpus_per_job).
+	#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+	cpus: Option<u32>,
+	/// GPUs of one model the job needs for itself alone; it sees no other.
+	#[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+	gpus: Option<u32>,
+	/// Run next to other --shared jobs of the same files, in one copy of them; implies --no-return, --out still
+	/// brings files back.
+	#[arg(long)]
+	shared: bool,
 	/// Disk the job needs beyond its inputs.
 	#[arg(long, value_name = "SIZE", value_parser = parse_size)]
 	disk: Option<u64>,
@@ -751,7 +776,21 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Status => cmds::status(&paths, json).await?,
 		Cmd::Nodes { group } => cmds::nodes(&paths, group, json).await?,
 		Cmd::Caps { needs } => cmds::caps(&paths, &needs, json).await?,
-		Cmd::Where { needs, group } => return cmds::placement(&paths, ApiRequest::Caps { needs, group }, json).await,
+		Cmd::Where {
+			needs,
+			group,
+			cpus,
+			gpus,
+		} => {
+			let req = ApiRequest::Caps {
+				needs,
+				group,
+				cpus,
+				gpus,
+			};
+			return cmds::placement(&paths, req, json).await;
+		}
+		Cmd::Drain { off, wait } => return cmds::drain(&paths, !off, wait).await,
 		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
@@ -1541,7 +1580,7 @@ mod tests {
 			panic!("not run")
 		};
 		assert_eq!((r.group.as_deref(), r.on.as_deref()), (Some("team"), Some("beta")));
-		let Cmd::Where { group, needs } = parse(&["where", "--group", "team", "gpu/nvidia"]).cmd else {
+		let Cmd::Where { group, needs, .. } = parse(&["where", "--group", "team", "gpu/nvidia"]).cmd else {
 			panic!("not where")
 		};
 		assert_eq!(

@@ -438,7 +438,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
 
 - Jobs: only with `jobs` in the group's `allow` (its peers) or in its `introduced_allow` (the nodes they
   introduce), and sandboxed unless the group says `sandbox = false`. `max_jobs`, `cpus_per_job` and `max_runtime_s`
-  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. Jobs
+  bound them as a group, keyed on the group this node puts each member in, never on what a member sends. A job that
+  asks for CPUs (`--cpus`) gets at most the group's `cpus_per_job`. The GPUs a job gets are named in its environment
+  only: a job that overwrites the variable can use the others. Jobs
   gathering manifests or waiting to start also share `jobs.pending_per_origin`, `jobs.pending_jobs` and
   `jobs.pending_manifest_mb`. Without `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from

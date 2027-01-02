@@ -67,6 +67,7 @@ pub(crate) fn list() -> Value {
 	let strings = |d: &str| json!({"type": "array", "items": {"type": "string"}, "description": d});
 	let string = |d: &str| json!({"type": "string", "description": d});
 	let boolean = |d: &str| json!({"type": "boolean", "description": d});
+	let count = |d: &str| json!({"type": "integer", "minimum": 1, "description": d});
 	let background = || {
 		boolean(
 			"Return as soon as the job is placed, with its id; collect the outcome with job_result. Use it for work \
@@ -125,6 +126,8 @@ pub(crate) fn list() -> Value {
 			machine that lets jobs use root (Windows: administrator): its `run` attribute is what to type before a command.",
 			json!({
 				"needs": strings("Requirements; empty lists every machine that takes jobs."),
+				"cpus": count("CPUs the job would ask for."),
+				"gpus": count("GPUs of one model the job would ask for."),
 				"group": string("Only the machines of this group (see list_groups); the others show as out."),
 			}), &[]),
 		tool("run_job", "Run a job on another machine", change, true,
@@ -138,6 +141,10 @@ pub(crate) fn list() -> Value {
 				"argv": strings("Or the command as words, run directly."),
 				"cwd": string("Absolute working folder; its git top level (else itself) is synced."),
 				"needs": strings("Requirements (see find_environment)."),
+				"cpus": count("CPUs the job needs, when not the machine's usual share."),
+				"gpus": count("GPUs of one model the job needs for itself alone; it sees no other."),
+				"shared": boolean("Run next to other shared jobs of the same files, in one copy of them; only `outputs` \
+					come back then."),
 				"on": string("Run on this node only (never this machine)."),
 				"group": string("Run only on a machine of this group (see list_groups)."),
 				"outputs": strings("Globs of files to bring back besides changed ones: new, hidden or ignored files."),
@@ -274,6 +281,15 @@ fn strs(args: &Value, k: &str) -> Vec<String> {
 
 fn flag(args: &Value, k: &str, default: bool) -> bool {
 	args.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// A count from 1, when given.
+fn num(args: &Value, k: &str) -> Result<Option<u32>> {
+	let n = args.get(k).filter(|v| !v.is_null()).map(|v| {
+		let n = v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+		n.ok_or_else(|| anyhow!("{k} must be a whole number from 1"))
+	});
+	n.transpose()
 }
 
 /// Local paths a tool reads: absolute, and outside the fence. `cli` is the command that does it from a shell.
@@ -423,6 +439,8 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		"find_environment" => ApiRequest::Caps {
 			needs: strs(args, "needs"),
 			group: known_group(&mut c, args).await?,
+			cpus: num(args, "cpus")?,
+			gpus: num(args, "gpus")?,
 		},
 		"list_jobs" => ApiRequest::Jobs,
 		"stash_list" => ApiRequest::StashList,
@@ -735,6 +753,7 @@ fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
 	let cwd = sc_config::os::canonical(&cwd).map_err(|e| anyhow!("cwd {cwd}: {e}"))?;
 	fence.check(&cwd, CLI)?;
 	fence.check(&root, CLI)?;
+	let shared = flag(args, "shared", false);
 	Ok(RunRequest {
 		root: root.to_string_lossy().into_owned(),
 		cwd: cwd.to_string_lossy().into_owned(),
@@ -742,7 +761,10 @@ fn run_request(fence: &Fence, args: &Value) -> Result<RunRequest> {
 		shell,
 		needs: strs(args, "needs"),
 		outputs: strs(args, "outputs"),
-		return_changed: true,
+		return_changed: !shared,
+		cpus: num(args, "cpus")?,
+		gpus: num(args, "gpus")?,
+		shared,
 		on: s(args, "on"),
 		timeout_s: args.get("timeout_s").and_then(Value::as_u64),
 		no_inputs: flag(args, "no_inputs", false),
@@ -757,7 +779,7 @@ fn node_summary(n: &sc_proto::api::NodeStatus) -> Value {
 		"name": i.name, "online": n.online, "hops": n.hops, "os": i.os, "arch": i.arch,
 		"cpus": i.load.cpus, "load1": i.load.load1, "mem_avail_mb": i.load.mem_avail_mb,
 		"mem_total_mb": i.load.mem_total_mb, "disk_free_mb": i.load.disk_free_mb,
-		"jobs": format!("{}/{}", i.slots.busy, i.slots.max), "sessions": i.sessions.len(),
+		"jobs": format!("{}/{}", i.slots.busy, i.slots.max), "draining": i.slots.draining, "sessions": i.sessions.len(),
 		"caps": i.caps.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
 		"group": n.group, "introduced_by": n.introduced_by,
 	})
@@ -917,6 +939,30 @@ mod tests {
 			]
 		);
 		assert!(failed.is_none());
+	}
+
+	#[test]
+	fn a_job_asks_for_cpus_gpus_and_a_shared_copy() {
+		let d = tempfile::tempdir().unwrap();
+		let fence = Fence::new(&Paths::from_home(d.path()));
+		let cwd = d.path().join("work");
+		std::fs::create_dir(&cwd).unwrap();
+		let ask = |more: Value| {
+			let mut args = json!({"command": "make", "cwd": cwd});
+			args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+			run_request(&fence, &args)
+		};
+		let r = ask(json!({"cpus": 64, "gpus": 2, "shared": true})).unwrap();
+		assert_eq!(
+			(r.cpus, r.gpus, r.shared, r.return_changed),
+			(Some(64), Some(2), true, false)
+		);
+		let r = ask(json!({"cpus": null})).unwrap();
+		assert_eq!((r.cpus, r.gpus, r.shared, r.return_changed), (None, None, false, true));
+		for bad in [json!({"cpus": 0}), json!({"gpus": "two"}), json!({"gpus": -1})] {
+			let e = ask(bad).unwrap_err().to_string();
+			assert!(e.contains("whole number from 1"), "{e}");
+		}
 	}
 
 	#[test]

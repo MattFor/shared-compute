@@ -3992,12 +3992,13 @@ fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
 	assert!(timeout == "40" && label.len() == 32, "{seen}");
 }
 
-/// `doctor` says whether cgroup kills are in use: never without the user bus, as the probe finds them with it.
+/// `doctor` says whether cgroup kills are in use: never without the user bus, as the probe finds them with it. Then
+/// `jobs.enforce_mem` has no effect, which it says too.
 #[cfg(target_os = "linux")]
 #[test]
 fn doctor_reports_cgroup_kills_state() {
 	let root = scratch();
-	let a = Node::lone(root.path(), |_| {});
+	let a = Node::lone(root.path(), |c| c.jobs.enforce_mem = true);
 	let _stops = Stops(&a);
 	let line = || {
 		let out = a.ok(&["doctor"]).stdout;
@@ -4008,6 +4009,8 @@ fn doctor_reports_cgroup_kills_state() {
 	};
 	let off = line();
 	assert!(off.contains("cgroup kills not in use"), "{off}");
+	let out = a.ok(&["doctor"]).stdout;
+	assert!(out.contains("jobs.enforce_mem has no effect"), "{out}");
 	a.ok(&["daemon", "--stop"]);
 	a.start_with_bus();
 	let path = std::env::var("PATH").unwrap_or_default();

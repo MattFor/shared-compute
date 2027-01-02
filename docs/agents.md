@@ -114,7 +114,7 @@ The commands an agent needs most:
 ```sh
 shared-compute status                       # this node, its links, what is down and why
 shared-compute nodes                        # every node, online or not
-shared-compute where NEEDS...               # where a job with these needs would run
+shared-compute where NEEDS...               # where a job with these needs (--cpus N, --gpus N) would run
 shared-compute run --needs NEED -- CMD...   # run it there, files synced both ways
 shared-compute agent --on NODE "task"       # a headless coding agent in NODE's home folder; prints its answer
 shared-compute send TARGET "text"

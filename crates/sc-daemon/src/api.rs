@@ -104,11 +104,18 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			Err(e) => error(format!("{e:#}")),
 		},
-		ApiRequest::Caps { needs, group } => match node.check_group_filter(group.as_deref(), None) {
+		ApiRequest::Caps {
+			needs,
+			group,
+			cpus,
+			gpus,
+		} => match node.check_group_filter(group.as_deref(), None) {
 			Ok(()) => {
 				let req = RunRequest {
 					needs,
 					group,
+					cpus,
+					gpus,
 					dry_run: true,
 					..Default::default()
 				};
@@ -360,10 +367,21 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::Traffic { events }
 		}
-		ApiRequest::HandoffTo { .. }
-		| ApiRequest::Drain { .. }
-		| ApiRequest::JobLog { .. }
-		| ApiRequest::JobWait { .. } => ApiResponse::Error {
+		ApiRequest::Drain { on } => {
+			node.executor.drain(on);
+			tracing::info!(
+				"{}",
+				if on {
+					"draining: no new jobs"
+				} else {
+					"takes jobs again"
+				}
+			);
+			node.beat().await;
+			node.republish.notify_one();
+			ApiResponse::Ok
+		}
+		ApiRequest::HandoffTo { .. } | ApiRequest::JobLog { .. } | ApiRequest::JobWait { .. } => ApiResponse::Error {
 			message: "not built yet".into(),
 		},
 		ApiRequest::Handoff => {

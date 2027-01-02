@@ -16,7 +16,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	let here = std::env::current_dir()?;
 	let cwd = sc_config::os::canonical(&here)?;
 	let root = sc_mcp::find_root(&cwd);
-	if !(a.no_inputs && a.no_return && a.outputs.is_empty() && !a.keep_remote) {
+	if !(a.no_inputs && (a.no_return || a.shared) && a.outputs.is_empty() && !a.keep_remote) {
 		refuse_home(&root)?;
 		crate::guard::fence(paths, a.hidden, [root.clone()])?;
 	}
@@ -28,12 +28,15 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		shell,
 		needs: a.needs,
 		outputs: a.outputs,
-		return_changed: !a.no_return,
+		return_changed: !a.no_return && !a.shared,
 		on: a.on,
 		group: a.group,
 		timeout_s: a.timeout,
 		mem_mb: a.mem,
 		disk_mb: a.disk,
+		cpus: a.cpus,
+		gpus: a.gpus,
+		shared: a.shared,
 		no_inputs: a.no_inputs,
 		keep_remote: a.keep_remote,
 		queue_s: a.queue,

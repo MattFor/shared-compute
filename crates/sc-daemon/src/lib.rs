@@ -263,6 +263,7 @@ async fn serve(
 		reachable.clone(),
 		job_tx.clone(),
 	);
+	executor.set_gpus(prober.gpu_devices());
 	executor.set_caps(caps.clone());
 	let cgroup_kill = tokio::task::spawn_blocking({
 		let p = path_env.clone();

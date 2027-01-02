@@ -102,6 +102,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   files come back into the tree; new, hidden (`.envrc`, `.cargo/...`) or ignored files come back only with
   `--out GLOB`, and an executable bit only where the file already had one or `--out` names it.
 - Files changed locally during the job are not overwritten; the run reports them.
+- Big machines: `--cpus N` and `--gpus N` name the job's share (`where` takes both); `--shared` runs jobs of the same
+  files side by side in one copy of them, and only `--out` brings files back.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
 - When this machine is busy and `where` ranks another node above it, send builds and test suites there:

@@ -703,6 +703,81 @@ fn push_and_stash() {
 	assert!(Path::new(&paths[0]).is_absolute() && Path::new(&paths[0]).ends_with("a.txt"));
 }
 
+/// What a job asks for reaches the daemon; `drain` sets the state, and waits for the jobs that run here only.
+#[test]
+fn asked_resources_and_drain_reach_the_daemon() {
+	let polls = std::sync::atomic::AtomicU32::new(0);
+	let f = fake("", move |req| match req {
+		ApiRequest::Caps { .. } => vec![ApiResponse::Placement {
+			candidates: vec![sc_proto::api::Candidate {
+				node: "beta".into(),
+				eligible: true,
+				..Default::default()
+			}],
+		}],
+		ApiRequest::Drain { .. } => vec![ApiResponse::Ok],
+		ApiRequest::Status => vec![ApiResponse::Status(sc_proto::api::StatusInfo {
+			name: "alpha".into(),
+			draining: true,
+			..Default::default()
+		})],
+		ApiRequest::Jobs => {
+			let job = |n, executor: &str, state: &str| sc_proto::api::JobSummary {
+				job: job_id(n).to_string(),
+				executor: executor.into(),
+				state: state.into(),
+				..Default::default()
+			};
+			// A job elsewhere and one that ended never count; the one here ends by the third look.
+			let mut jobs = vec![job(1, "beta", "running"), job(2, "alpha", "exited")];
+			if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+				jobs.push(job(3, "alpha", "running"));
+			}
+			vec![ApiResponse::JobList { jobs }]
+		}
+		_ => vec![ApiResponse::Error {
+			message: "unexpected".into(),
+		}],
+	});
+	let o = sc(f.path(), &["where", "--cpus", "64", "--gpus", "2"], "", &[]);
+	assert!(o.status.success(), "{}", text(&o.stderr));
+	assert!(!sc(f.path(), &["where"], "", &[]).status.success(), "nothing asked");
+	assert!(!sc(f.path(), &["where", "--gpus", "0"], "", &[]).status.success());
+	let o = sc(f.path(), &["drain", "--wait", "0"], "", &[]);
+	assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+	assert!(
+		text(&o.stderr).contains("still here after 0 s: 03030303"),
+		"{}",
+		text(&o.stderr)
+	);
+	let o = sc(f.path(), &["drain", "--wait", "20"], "", &[]);
+	assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+	assert!(text(&sc(f.path(), &["status"], "", &[]).stdout).contains("draining"));
+	assert!(sc(f.path(), &["drain", "--off"], "", &[]).status.success());
+	assert!(
+		!sc(f.path(), &["drain", "--off", "--wait", "1"], "", &[])
+			.status
+			.success()
+	);
+	let seen = f.seen();
+	let drains: Vec<bool> = seen
+		.iter()
+		.filter_map(|r| match r {
+			ApiRequest::Drain { on } => Some(*on),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(drains, [true, true, false]);
+	assert!(seen.iter().any(|r| matches!(
+		r,
+		ApiRequest::Caps {
+			cpus: Some(64),
+			gpus: Some(2),
+			..
+		}
+	)));
+}
+
 fn presence_fake(active: Option<&str>) -> Fake {
 	let active = active.map(String::from);
 	fake("", move |_| {
@@ -1969,7 +2044,11 @@ fn mcp_every_tool_through_tools_call() {
 		"{t}"
 	);
 	assert!(!t.contains("cpus_per_job"), "limits left at 0 are left out: {t}");
-	ok(call(&mut m, "find_environment", json!({"needs": ["os/linux"]})));
+	ok(call(
+		&mut m,
+		"find_environment",
+		json!({"needs": ["os/linux"], "cpus": 64, "gpus": 2}),
+	));
 	ok(call(&mut m, "list_jobs", json!({})));
 	ok(call(&mut m, "stash_list", json!({})));
 	assert_eq!(
@@ -2043,7 +2122,7 @@ fn mcp_every_tool_through_tools_call() {
 	assert!(fails(call(&mut m, "job_result", json!({"job": "ffff"}))).contains("list_jobs"));
 	let r = m.request(
 		"tools/call",
-		json!({"name": "run_job", "arguments": {"argv": ["make"], "cwd": cwd}, "_meta": {"progressToken": "tok-1"}}),
+		json!({"name": "run_job", "arguments": {"argv": ["make"], "cwd": cwd, "cpus": 4, "gpus": 1, "shared": true}, "_meta": {"progressToken": "tok-1"}}),
 	);
 	assert_eq!(r["result"]["isError"], false);
 	assert!(
