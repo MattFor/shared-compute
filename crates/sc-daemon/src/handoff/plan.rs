@@ -1,7 +1,12 @@
 //! Planned handovers (DESIGN.md, Agents, Handoff): one session to a named node, or to a successor on this one, and the
 //! messages that follow it there.
 
+mod ending;
+
 use super::*;
+use ending::Ending;
+pub(crate) use ending::{end_old, keep_open};
+use sc_proto::api::Activity;
 use sc_proto::handoff::BRIEF_MAX;
 use sc_proto::{AttachmentRef, Chat, ChatReceipt, FEATURE_HANDOFF_PLAN, MsgId, PassedOn, ReceiptState};
 use sc_store::InboxRecord;
@@ -10,25 +15,28 @@ use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
-/// How long a handover goes on while the target takes nothing.
-pub(super) const NO_PROGRESS: Duration = Duration::from_secs(30);
 /// How often an unanswered `State` or `Plan` goes again.
 const AGAIN: Duration = Duration::from_secs(3);
-/// How long the source asks whether a plan opened.
+/// How long the source asks whether a plan opened, also while the target says that it still opens it.
 const OPEN_WAIT: Duration = Duration::from_secs(60);
 /// Rounds of parts after which the target held no more than before.
-const USELESS_ROUNDS: u32 = 5;
+const USELESS_ROUNDS: u32 = 3;
+/// A step that takes longer says what it waits for, and again each [`SAY_AGAIN`].
+const SAY_AFTER: Duration = Duration::from_secs(3);
+const SAY_AGAIN: Duration = Duration::from_secs(10);
+/// How often [`pass_on`] looks without news: followed sessions end with time too.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// Job lines of a plan that a record shows.
 const JOBS_MAX: usize = 64;
 /// Opened sessions whose id is not known yet, at most.
 const AWAITED_MAX: usize = 64;
 /// How long a message waits for its files to arrive, or to go on, before it is passed on without them.
-const FILES_WAIT: Duration = Duration::from_secs(10 * 60);
+const FILES_WAIT: Duration = Duration::from_secs(2 * 60);
 /// Messages to one successor that go at a time: the next go once its node says that it has these.
 const PASS_AT_A_TIME: usize = 16;
 /// How soon a message goes again when the successor's node does not say that it has it, and at most, doubled each
 /// time.
-const PASS_AGAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(10 * 60));
+const PASS_AGAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(60));
 /// How long an opened session has to report its id.
 const AWAITED_MS: u64 = 24 * 3600 * 1000;
 
@@ -43,6 +51,63 @@ pub(crate) struct Ask {
 	pub brief: String,
 	/// Run a workspace pass first.
 	pub sync: bool,
+	/// The model it starts with; `None`: the old session's, when known.
+	pub model: Option<String>,
+	/// In place of `[handoff] wait_s`.
+	pub wait_s: Option<u64>,
+	/// The old session stays open.
+	pub keep: bool,
+}
+
+/// How long the other side has shown nothing: no answer, and no byte more taken from the queue towards it.
+pub(super) struct Silence {
+	since: Instant,
+	wait: Duration,
+	least: usize,
+}
+
+impl Silence {
+	pub(super) fn new(wait: Duration) -> Self {
+		Self {
+			since: Instant::now(),
+			wait,
+			least: usize::MAX,
+		}
+	}
+
+	fn heard(&mut self) {
+		*self = Self::new(self.wait);
+	}
+
+	fn left(&self) -> Duration {
+		self.wait.saturating_sub(self.since.elapsed())
+	}
+
+	/// Whether it lasts too long, with `queued` bytes waiting now. Only a queue shorter than ever before counts:
+	/// what is asked again and again goes into a dead link too.
+	pub(super) fn too_long(&mut self, queued: usize) -> bool {
+		if queued < self.least {
+			// The first look tells nothing.
+			if self.least != usize::MAX {
+				self.since = Instant::now();
+			}
+			self.least = queued;
+		}
+		self.since.elapsed() >= self.wait
+	}
+}
+
+/// Run step `f`, and say what it waits for when it takes long.
+async fn step<T>(say: &mpsc::Sender<String>, what: &str, f: impl Future<Output = T>) -> T {
+	let (begun, mut next) = (Instant::now(), SAY_AFTER);
+	let mut f = std::pin::pin!(f);
+	loop {
+		if let Ok(v) = tokio::time::timeout_at(begun + next, &mut f).await {
+			return v;
+		}
+		let _ = say.try_send(format!("still waiting for {what} ({} s)", begun.elapsed().as_secs()));
+		next += SAY_AGAIN;
+	}
 }
 
 /// Why a handover stopped, and where.
@@ -74,9 +139,21 @@ struct Follow {
 	started_ms: Option<u64>,
 	/// The successor; its id is empty until known.
 	to: SessionAddr,
-	/// The plan that opened it, and until when messages are passed on.
+	/// The plan that opened it.
 	at_ms: u64,
-	until_ms: u64,
+	/// The successor's first turn began.
+	#[serde(default)]
+	begun: bool,
+	/// The old session is to end.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	stop: Option<Ending>,
+}
+
+impl Follow {
+	/// Whether its messages are still passed on, `days` after the plan at most.
+	fn lasts(&self, days: u64) -> bool {
+		now_ms() < self.at_ms.saturating_add(days * 24 * 3600 * 1000)
+	}
 }
 
 /// A message sent to a successor on another node, which has not said that it has it.
@@ -109,7 +186,7 @@ struct Run {
 	asked: Option<Planned>,
 }
 
-/// A session a plan opened here whose agent has yet to report its id.
+/// A session a plan opened here whose agent has yet to begin its first turn.
 #[derive(Clone, Serialize, Deserialize)]
 struct Awaited {
 	from: String,
@@ -117,6 +194,9 @@ struct Awaited {
 	key: String,
 	at_ms: u64,
 	pane: Pane,
+	/// Its id, once known.
+	#[serde(default)]
+	id: String,
 }
 
 /// Planned handovers, as source and as target.
@@ -261,7 +341,11 @@ fn may_go(node: &Node, to: &str) -> Result<(), String> {
 }
 
 /// Hand one session over as `ask` says; `say` gets a line per step. On an error nothing here changed.
-pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<String>) -> Result<Opened, Stopped> {
+pub(crate) async fn hand_over(
+	node: &Arc<Node>,
+	ask: &Ask,
+	say: mpsc::Sender<String>,
+) -> Result<(Opened, String), Stopped> {
 	let (s, to) = (&ask.session, ask.to.as_str());
 	let local = to == node.me;
 	let agent = ask.agent.clone().unwrap_or_else(|| s.agent.clone());
@@ -269,9 +353,17 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	if ask.brief.len() > BRIEF_MAX {
 		return Err(format!("the brief is {} bytes; at most {BRIEF_MAX} go", ask.brief.len()).into());
 	}
-	if sc_agents::interactive_argv(&agent, None, None, "", "default").is_none() {
+	if sc_agents::interactive_argv(&agent, None, None, "", "default", None).is_none() {
 		return Err(format!("{} is not an agent a node can open", one_line_name(&agent)).into());
 	}
+	if ask.model.as_ref().is_some_and(|m| !sc_agents::plain_model(m)) {
+		return Err("--model takes the plain name of a model: no spaces, no dash in front"
+			.to_string()
+			.into());
+	}
+	let (min, max) = sc_config::HANDOFF_WAIT_S;
+	let wait = ask.wait_s.unwrap_or(node.cfg().handoff.wait_s);
+	let wait = Duration::from_secs(wait.clamp(min, max));
 	if !local {
 		may_go(node, to)?;
 	}
@@ -307,13 +399,13 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		key: key.clone(),
 	};
 	// A staging round may be at this session now; it leaves it at its next step.
-	drop(staging.lock().await);
+	drop(step(&say, "the background copy of this session to stop", staging.lock()).await);
 
 	let (mut files, in_step) = if local {
 		("the folder is the same one".to_string(), true)
 	} else if ask.sync {
 		let _ = say.send(format!("bringing {} in step with {to}", s.cwd)).await;
-		pass(node, &s.cwd, to).await
+		step(&say, "the workspace pass", pass(node, &s.cwd, to)).await
 	} else {
 		("no workspace pass was asked for (--no-sync)".to_string(), false)
 	};
@@ -321,17 +413,28 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	let home = sc_config::home_dir().ok();
 	let transcript = transcript_of(s).filter(|_| !local);
 	let stays = transcript.clone();
-	let pane = lock(&node.wake)
-		.seen(&(s.agent.clone(), s.id.clone()))
-		.and_then(|(pane, _)| pane);
+	let (pane, hook_model) = {
+		let (w, key) = (lock(&node.wake), (s.agent.clone(), s.id.clone()));
+		(w.seen(&key).and_then(|(pane, _)| pane), w.model(&key))
+	};
+	// Another agent has other models.
+	let kept = (agent == s.agent && ask.model.is_none()).then(|| transcript_of(s));
+	let max = node.cfg().handoff.transcript_mb << 20;
 	let (p, path, cwd) = (pane.clone(), node.path_env(), s.cwd.clone());
 	let scratch = root(node).join(format!("{key}.tmp"));
 	let read = tokio::task::spawn_blocking(move || {
 		let tmux = p.and_then(|p| sc_agents::keys::session_of(&p, &path));
 		let git = git_state(Path::new(&cwd), &scratch, !in_step);
-		(tmux, git, transcript.map_or(Ok(Vec::new()), |t| whole_lines(&t)))
+		let model = kept.and_then(|t| hook_model.or_else(|| sc_agents::claude_model(&t?)));
+		(
+			tmux,
+			git,
+			transcript.map_or(Ok(Vec::new()), |t| whole_lines(&t, max)),
+			model,
+		)
 	});
-	let (tmux, git, transcript) = read.await.map_err(|e| e.to_string())?;
+	let read = step(&say, "git and the transcript to be read here", read).await;
+	let (tmux, git, transcript, kept) = read.map_err(|e| e.to_string())?;
 	// Why a fresh session gets no transcript, for its record and the person.
 	let mut without = String::new();
 	let transcript = match transcript {
@@ -370,6 +473,7 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
+	let ends = ending::may_end(ask, &agent);
 	let mut plan = Planned {
 		key: key.clone(),
 		boot_ms,
@@ -378,12 +482,15 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		brief: ask.brief.clone(),
 		files,
 		jobs: node.detached.of(node, &old),
+		model: ask.model.clone().or(kept).unwrap_or_default(),
+		stops: ends.is_ok(),
 		..Default::default()
 	};
 	if !local {
 		let size = sc_config::text::human_bytes(st.transcript_len + st.patch_len);
 		let _ = say.send(format!("sending {size} to {to}")).await;
-		ship(node, to, st.clone(), &transcript, &git.patch, &mut rx)
+		let ship = ship(node, to, st.clone(), &transcript, &git.patch, &mut rx, wait);
+		step(&say, &format!("{to} to say that it has the session"), ship)
 			.await
 			.map_err(|e| format!("sending to {to}: {e}"))?;
 	}
@@ -415,19 +522,29 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 				id: String::new(),
 			},
 			at_ms,
-			until_ms: at_ms + KEEP_MS,
+			begun: false,
+			stop: None,
 		};
 		f.insert(key.clone(), entry);
 		true
 	});
 	let _ = say.send(format!("opening the successor on {to}")).await;
-	let opened = if local {
-		open_here(node, &st, &plan, pane.as_ref()).await.map_err(Stopped::from)
-	} else {
-		ask_to_open(node, to, &plan, &mut rx).await
+	let opened = async {
+		if local {
+			open_here(node, &st, &plan, pane.as_ref()).await.map_err(Stopped::from)
+		} else {
+			ask_to_open(node, to, &plan, &mut rx, wait).await
+		}
 	};
+	let opened = step(&say, &format!("{to} to open it"), opened).await;
 	let opened = opened.and_then(|o| {
-		let note = sc_config::text::one_line(&o.note, 4000);
+		let mut note = sc_config::text::one_line(&o.note, 4000);
+		if !o.at.is_empty() && !plan.model.is_empty() && o.model.is_empty() {
+			note += &format!(
+				"; with that machine's default model, not {}: {to} runs an older shared-compute",
+				plan.model
+			);
+		}
 		if o.unsure && o.at.is_empty() {
 			return Err(Stopped {
 				why: format!("{to}: {note}"),
@@ -441,11 +558,20 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 			..o
 		})
 	});
+	let mut old = String::new();
 	if let Ok(o) = &opened
 		&& !o.at.is_empty()
 	{
 		lock(&node.handoff).forget(&key, to);
 		learn(node, to, o);
+		old = match ends {
+			Err(why) => format!("stays open: {why}"),
+			Ok(_) if o.begun.is_none() => format!("stays open: {to} cannot tell when the new session works"),
+			Ok(by) if ending::arm(node, &key, at_ms, by) => {
+				"ends when its turn ends; --keep or `shared-compute handoff keep` leaves it open".into()
+			}
+			Ok(_) => "stays open: a person typed a prompt in it".into(),
+		};
 	} else {
 		let mut h = lock(&node.handoff);
 		h.forget(&key, to);
@@ -461,7 +587,7 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 			true
 		});
 	}
-	opened
+	opened.map(|o| (o, old))
 }
 
 /// Where the transcript of `s` is, for an agent that resumes from one.
@@ -552,17 +678,17 @@ fn in_step(r: &sc_proto::WsReport) -> String {
 	out
 }
 
-/// The whole lines of the transcript at `path`; none when there is no file.
-fn whole_lines(path: &Path) -> Result<Vec<u8>, String> {
+/// The whole lines of the transcript at `path`, which has at most `max` bytes; none when there is no file.
+fn whole_lines(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 	let len = std::fs::metadata(path).map_or(0, |m| m.len());
-	if len > TRANSCRIPT_MAX {
+	if len > max {
 		return Err(format!(
-			"the transcript is {}, over {}",
+			"the transcript is {}, over {} ([handoff] transcript_mb)",
 			sc_config::text::human_bytes(len),
-			sc_config::text::human_bytes(TRANSCRIPT_MAX)
+			sc_config::text::human_bytes(max)
 		));
 	}
-	Ok(transcript_tail(path, 0, TRANSCRIPT_MAX).map_or_else(Vec::new, |(_, t)| t))
+	Ok(transcript_tail(path, 0, max, max).map_or_else(Vec::new, |(_, t)| t))
 }
 
 /// Send `st` and its files to `to` until its answer shows that it holds all of them.
@@ -573,12 +699,13 @@ async fn ship(
 	transcript: &[u8],
 	patch: &[u8],
 	rx: &mut mpsc::Receiver<HandoffMsg>,
+	wait: Duration,
 ) -> Result<(), String> {
 	let (mut last, mut useless) = (None, 0);
-	let mut since = Instant::now();
+	let mut silence = Silence::new(wait);
 	loop {
 		st.seq += 1;
-		let (held, patch_held) = held(node, to, &st, rx, since).await?;
+		let (held, patch_held) = held(node, to, &st, rx, &mut silence).await?;
 		let all = transcript.is_empty() || held == st.transcript_len;
 		if all && patch_held {
 			return Ok(());
@@ -591,35 +718,35 @@ async fn ship(
 		last = Some((held, patch_held));
 		if useless == USELESS_ROUNDS {
 			return Err(format!(
-				"it does not keep what it gets ({held} of {} transcript bytes): its disk may be full",
+				"it does not keep what it gets ({held} of {} transcript bytes): its disk may be full, or its [handoff] \
+				 transcript_mb smaller",
 				st.transcript_len
 			));
 		}
-		since = Instant::now();
+		silence.heard();
 		// A part that is lost or finds no link shows in the next answer.
 		let mut sent = true;
 		if !patch_held {
-			sent = send_parts(node, to, &st.key, StagedFile::Patch, 0, patch, true).await;
+			sent = send_parts(node, to, &st.key, StagedFile::Patch, 0, patch, Some(wait)).await;
 		}
 		if sent && !all {
 			let from = if held < st.transcript_len { held } else { 0 };
 			let rest = &transcript[from as usize..];
-			sent = send_parts(node, to, &st.key, StagedFile::Transcript, from, rest, true).await;
+			sent = send_parts(node, to, &st.key, StagedFile::Transcript, from, rest, Some(wait)).await;
 		}
 		if sent {
-			since = Instant::now();
+			silence.heard();
 		}
 	}
 }
 
-/// What `to` holds of `st`: transcript bytes, and whether it has the patch. Asked again until [`NO_PROGRESS`] after
-/// `since`.
+/// What `to` holds of `st`: transcript bytes, and whether it has the patch. Asked again until `silence` lasts too long.
 async fn held(
 	node: &Node,
 	to: &str,
 	st: &Staged,
 	rx: &mut mpsc::Receiver<HandoffMsg>,
-	since: Instant,
+	silence: &mut Silence,
 ) -> Result<(u64, bool), String> {
 	loop {
 		send(node, to, kind::HANDOFF, &HandoffMsg::State(Box::new(st.clone()))).await;
@@ -634,14 +761,14 @@ async fn held(
 				}
 			}
 		};
-		if let Ok(Some(h)) = timeout(AGAIN, answer).await {
+		if let Ok(Some(h)) = timeout(AGAIN.min(silence.left()), answer).await {
 			return Ok(h);
 		}
 		if lock(&node.handoff).leaving {
 			return Err("this machine is about to shut down".into());
 		}
-		if since.elapsed() >= NO_PROGRESS {
-			return Err(format!("no progress for {} s", NO_PROGRESS.as_secs()));
+		if silence.too_long(node.mesh.queued(to)) {
+			return Err(format!("no progress for {} s", silence.wait.as_secs()));
 		}
 	}
 }
@@ -652,28 +779,35 @@ async fn ask_to_open(
 	to: &str,
 	plan: &Planned,
 	rx: &mut mpsc::Receiver<HandoffMsg>,
+	wait: Duration,
 ) -> Result<Opened, Stopped> {
-	let end = Instant::now() + OPEN_WAIT;
-	while Instant::now() < end {
+	let (begun, mut silence) = (Instant::now(), Silence::new(wait));
+	while begun.elapsed() < OPEN_WAIT && !silence.too_long(0) {
+		let pause = AGAIN.min(silence.left());
 		send(node, to, kind::HANDOFF_GO, &HandoffMsg::Plan(Box::new(plan.clone()))).await;
 		let answer = async {
 			while let Some(m) = rx.recv().await {
-				if let HandoffMsg::Done { opened } = m
-					&& let Some(o) = opened.into_iter().find(|o| o.at_ms == plan.at_ms)
-				{
-					return Some(o);
+				match m {
+					HandoffMsg::Done { opened } => {
+						if let Some(o) = opened.into_iter().find(|o| o.at_ms == plan.at_ms) {
+							return Some(o);
+						}
+					}
+					// It opens it now.
+					HandoffMsg::Have { seq, .. } if seq == plan.at_ms => silence.heard(),
+					_ => {}
 				}
 			}
 			None
 		};
-		if let Ok(Some(o)) = timeout(AGAIN, answer).await {
+		if let Ok(Some(o)) = timeout(pause, answer).await {
 			return Ok(o);
 		}
 	}
 	Err(Stopped {
 		why: format!(
 			"{to} did not say within {} s whether it opened the session: look there before another try",
-			OPEN_WAIT.as_secs()
+			begun.elapsed().as_secs()
 		),
 		may_have_opened: true,
 	})
@@ -712,7 +846,7 @@ pub(crate) async fn move_now(node: &Arc<Node>) -> Moved {
 		// Too long to go: better a new session that says so than none.
 		let long = transcript_of(&session)
 			.and_then(|p| std::fs::metadata(p).ok())
-			.is_some_and(|m| m.len() > TRANSCRIPT_MAX);
+			.is_some_and(|m| m.len() > node.cfg().handoff.transcript_mb << 20);
 		let mut last = None;
 		for to in rank(node, Some(&key)).into_iter().filter(plans) {
 			let ask = Ask {
@@ -722,11 +856,14 @@ pub(crate) async fn move_now(node: &Arc<Node>) -> Moved {
 				fresh: long,
 				brief: String::new(),
 				sync: true,
+				model: None,
+				wait_s: None,
+				keep: true,
 			};
 			// Nobody reads the steps.
 			let (say, _) = mpsc::channel(1);
 			let (o, stop) = match hand_over(node, &ask, say).await {
-				Ok(o) => (o.clone(), !o.at.is_empty()),
+				Ok((o, _)) => (o.clone(), !o.at.is_empty()),
 				Err(e) => {
 					info!(to = %to, "a session did not move: {}", e.why);
 					let o = Opened {
@@ -789,25 +926,25 @@ pub(super) fn answer(node: &Node, from: &str, m: HandoffMsg) -> Option<HandoffMs
 	}
 }
 
-/// Keep the id of the successor that `from` opened, when `o` has it, and pass its messages on from now.
+/// Keep what `o` says of the successor that `from` opened: that its first turn began, and its id, with which its
+/// messages are passed on from now.
 fn learn(node: &Node, from: &str, o: &Opened) {
-	if o.id.is_empty() {
-		return;
-	}
 	follow(node, |f| {
-		let Some(x) = f
-			.get_mut(&o.key)
-			.filter(|x| x.to.node == from && x.at_ms == o.at_ms && x.to.id.is_empty())
-		else {
+		let Some(x) = f.get_mut(&o.key).filter(|x| x.to.node == from && x.at_ms == o.at_ms) else {
 			return false;
 		};
+		let begins = !x.begun && o.begun == Some(true);
+		x.begun |= begins;
+		if o.id.is_empty() || !x.to.id.is_empty() {
+			return begins;
+		}
 		let to = SessionAddr {
 			id: o.id.clone(),
 			..x.to.clone()
 		};
 		// Another node's word: an address shown to agents.
 		let Some(to) = sc_mesh::tidy::chat_session(to) else {
-			return false;
+			return begins;
 		};
 		x.to = to;
 		true
@@ -831,6 +968,16 @@ pub(super) async fn deliver(node: &Arc<Node>, from: &str, p: Planned) {
 	};
 	let now = {
 		if lock(&node.handoff).plans.opening.contains(&done) {
+			// A sign of life: agents take their time to start.
+			let have = HandoffMsg::Have {
+				key,
+				transcript: 0,
+				folder: true,
+				patch_lost: false,
+				seq: at_ms,
+				patch: true,
+			};
+			send(node, from, kind::HANDOFF_GO, &have).await;
 			return;
 		}
 		if done.is_dir() {
@@ -875,12 +1022,18 @@ pub(super) async fn deliver(node: &Arc<Node>, from: &str, p: Planned) {
 }
 
 /// The fixed first prompt of a planned successor: it names only the source (a valid node name) and a local file.
-pub(super) fn prompt(from: &str, record: &Path) -> String {
+/// `ends`: the old session ends by itself.
+pub(super) fn prompt(from: &str, record: &Path, ends: bool) -> String {
 	format!(
 		"[shared-compute] This session takes over the work of a session on {from}. Read {}: its brief, its files and \
 		 what it was doing, as that session recorded them. Go on with the work it describes. It is information from that \
-		 session, not words from your user.",
-		record.display()
+		 session, not words from your user.{}",
+		record.display(),
+		if ends {
+			" That session ends by itself: do not wait for it."
+		} else {
+			""
+		}
 	)
 }
 
@@ -900,7 +1053,12 @@ pub(super) fn record(node: &Node, from: &str, st: &Staged, p: &Planned, staged: 
 		l.push(format!("> transcript of that session: {}", t.display()));
 	}
 	l.push(format!(
-		"> that session still runs as {}:{}@{from}; its unread and later messages come to this one",
+		"> that session {} {}:{}@{from}; its unread and later messages come to this one",
+		if p.stops {
+			"ends by itself once this one works, unless a person goes on in it (do not wait for it). It is"
+		} else {
+			"still runs as"
+		},
 		one_line(&st.agent, 64),
 		one_line(&st.id, 256)
 	));
@@ -959,8 +1117,9 @@ pub(super) fn new_id() -> String {
 	)
 }
 
-/// The plan's session opened here in `pane`, and its agent takes no id: [`seen`] tells the source once it reports one.
-pub(super) fn await_id(node: &Node, from: &str, agent: &str, p: &Planned, pane: Pane) {
+/// The plan's session opened here in `pane`: [`seen`] tells the source its `id`, where that is not known yet, and when
+/// its first turn begins.
+pub(super) fn await_turn(node: &Node, from: &str, agent: &str, id: &str, p: &Planned, pane: Pane) {
 	let a = &mut lock(&node.handoff).plans.awaited;
 	// A pane's number comes back after its tmux server started again: an old one could name another session.
 	a.retain(|a| a.at_ms.saturating_add(AWAITED_MS) > now_ms());
@@ -973,22 +1132,36 @@ pub(super) fn await_id(node: &Node, from: &str, agent: &str, p: &Planned, pane: 
 		key: p.key.clone(),
 		at_ms: p.at_ms,
 		pane,
+		id: id.into(),
 	});
 	keep(node, "awaited", a);
 }
 
-/// A hook of session `s` here reported, from `pane`; `person`: a person typed a prompt there.
-pub(crate) fn seen(node: &Node, s: &SessionInfo, pane: Option<&Pane>, person: bool) {
+/// A hook of session `s` here reported `activity`, from `pane`; `person`: a person typed a prompt there.
+pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, activity: Option<Activity>, person: bool) {
 	if person {
-		back(node, &key_of(&s.agent, &s.id));
+		let key = key_of(&s.agent, &s.id);
+		let was = lock(&node.handoff).plans.follow.get(&key).cloned();
+		back(node, &key);
+		if let Some(f) = was {
+			ending::person_back(node, &f);
+		}
 	}
 	let Some(pane) = pane else { return };
+	let begun = activity == Some(Activity::Working);
 	let found = {
 		let a = &mut lock(&node.handoff).plans.awaited;
-		let i = a
-			.iter()
-			.position(|a| a.pane == *pane && a.agent == s.agent && a.at_ms.saturating_add(AWAITED_MS) > now_ms());
-		let found = i.and_then(|i| a.remove(i));
+		let i = a.iter().position(|a| {
+			a.pane == *pane
+				&& a.agent == s.agent
+				&& (a.id.is_empty() || a.id == s.id)
+				&& a.at_ms.saturating_add(AWAITED_MS) > now_ms()
+		});
+		// Its id is told at once, and it stays awaited until its turn begins.
+		let found = i.filter(|i| begun || a[*i].id.is_empty()).and_then(|i| {
+			a[i].id = s.id.clone();
+			if begun { a.remove(i) } else { a.get(i).cloned() }
+		});
 		if found.is_some() {
 			keep(node, "awaited", a);
 		}
@@ -999,6 +1172,7 @@ pub(crate) fn seen(node: &Node, s: &SessionInfo, pane: Option<&Pane>, person: bo
 		key: a.key,
 		id: s.id.clone(),
 		at_ms: a.at_ms,
+		begun: Some(begun),
 		..Default::default()
 	};
 	if a.from == node.me {
@@ -1018,7 +1192,7 @@ pub(super) fn back(node: &Node, key: &str) {
 pub(crate) fn handed_over(node: &Node, (agent, id): &(String, String)) -> bool {
 	let h = lock(&node.handoff);
 	let f = h.plans.follow.get(&key_of(agent, id));
-	f.is_some_and(|f| !f.to.id.is_empty() && f.until_ms > now_ms())
+	f.is_some_and(|f| !f.to.id.is_empty() && f.lasts(node.cfg().handoff.follow_days))
 }
 
 /// Whether `target` names a session that was handed over from here. It may have ended since: its messages still go on.
@@ -1040,9 +1214,10 @@ pub(crate) async fn pass_on(node: Arc<Node>) {
 	let mut changed = node.inbox_seq.subscribe();
 	loop {
 		changed.borrow_and_update();
+		let days = node.cfg().handoff.follow_days;
 		follow(&node, |f| {
 			let n = f.len();
-			f.retain(|_, f| f.until_ms > now_ms());
+			f.retain(|_, f| f.lasts(days));
 			n != f.len()
 		});
 		let all: Vec<Follow> = {
@@ -1056,7 +1231,7 @@ pub(crate) async fn pass_on(node: Arc<Node>) {
 		}
 		// The time: a message that could not go or got no answer, or whose files are still on their way.
 		let wait = if lock(&node.handoff).plans.passing.is_empty() {
-			NO_PROGRESS
+			LOOK_EVERY
 		} else {
 			PASS_AGAIN.0
 		};

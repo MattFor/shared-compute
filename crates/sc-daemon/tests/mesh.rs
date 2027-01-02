@@ -256,6 +256,8 @@ async fn three_nodes_end_to_end() {
 			person: false,
 			notes: false,
 			reason: None,
+			model: None,
+			background: 0,
 		})
 		.await,
 		ApiResponse::Ok
@@ -849,6 +851,8 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		person: false,
 		notes: false,
 		reason: None,
+		model: None,
+		background: 0,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1240,15 +1244,150 @@ async fn a_with_a_member_and_a_peer(
 	(a, bg, bn, ta, [g, n])
 }
 
+/// A target that stays silent is given up after `wait_s`, one that says it still opens the session is not, and an older
+/// one that knows nothing of models is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handover_waits_for_signs_of_life_only() {
+	use sc_proto::handoff::{HandoffMsg, Opened};
+	let (a, g, mut n, ta, _homes) = a_with_a_member_and_a_peer(|_, _| {}).await;
+	n._feeds.0.send_replace(NodeInfo {
+		name: "n".into(),
+		features: vec![sc_proto::FEATURE_HANDOFF_PLAN.into()],
+		handoff_from: vec!["a".into()],
+		..Default::default()
+	});
+	sees(&a, "n", |i| !i.handoff_from.is_empty()).await;
+	let old = SessionAddr {
+		agent: "claude".into(),
+		..addr("a", "0e3f4c2a-1111-4222-8333-444455556666")
+	};
+	let reply = a
+		.ask(ApiRequest::Register {
+			session: SessionInfo {
+				agent: "claude".into(),
+				..session("a", &old.id)
+			},
+			activity: None,
+			pane: None,
+			hint: None,
+			person: false,
+			notes: false,
+			reason: None,
+			model: None,
+			background: 0,
+		})
+		.await;
+	assert!(matches!(reply, ApiResponse::Ok), "{reply:?}");
+	let ask = ApiRequest::HandoffTo {
+		node: "n".into(),
+		session: old,
+		agent: None,
+		fresh: true,
+		brief: String::new(),
+		sync: false,
+		model: Some("haiku".into()),
+		wait_s: Some(5),
+		keep: true,
+	};
+	let hand_over = async |ask: &ApiRequest| {
+		let mut c = Client::connect(&a.paths, false, WAIT).await.unwrap();
+		let begun = std::time::Instant::now();
+		c.start(ask).await.unwrap();
+		let mut notes = Vec::new();
+		loop {
+			match c.next().await.unwrap().unwrap() {
+				ApiResponse::Note { message } => notes.push(message),
+				end => return (notes, end, begun.elapsed()),
+			}
+		}
+	};
+
+	let (notes, end, took) = hand_over(&ask).await;
+	let want = "still waiting for n to say that it has the session (3 s)";
+	assert!(notes.iter().any(|n| n == want), "{notes:?}");
+	assert!(
+		matches!(&end, ApiResponse::Error { message } if message == "sending to n: no progress for 5 s"),
+		"{end:?}"
+	);
+	assert!(took < Duration::from_secs(9), "{took:?}");
+
+	let target = async {
+		loop {
+			let Some(MeshEvent::Delivery(d)) = n.rx.recv().await else {
+				continue;
+			};
+			let have = |key, transcript, seq| HandoffMsg::Have {
+				key,
+				transcript,
+				folder: true,
+				patch_lost: false,
+				seq,
+				patch: true,
+			};
+			static PLANS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+			match d.kind {
+				kind::HANDOFF | kind::HANDOFF_GO => match from_cbor(&d.body).unwrap() {
+					HandoffMsg::State(st) => n.send(kind::HANDOFF, &have(st.key, st.transcript_len, st.seq)).await,
+					// 9 s from the first one on.
+					HandoffMsg::Plan(p) if PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 => {
+						assert_eq!(p.model, "haiku");
+						n.send(kind::HANDOFF_GO, &have(p.key, 0, p.at_ms)).await;
+					}
+					HandoffMsg::Plan(p) => {
+						let o = Opened {
+							key: p.key,
+							at: "tmux:work:1".into(),
+							note: "new session".into(),
+							at_ms: p.at_ms,
+							..Default::default()
+						};
+						n.send(kind::HANDOFF_GO, &HandoffMsg::Done { opened: vec![o] }).await;
+						std::future::pending::<()>().await;
+					}
+					_ => {}
+				},
+				_ => {}
+			}
+		}
+	};
+	let (notes, end, took) = tokio::select! {
+		r = hand_over(&ask) => r,
+		() = target => unreachable!(),
+	};
+	assert!(
+		notes
+			.iter()
+			.any(|n| n.starts_with("still waiting for n to open it (3 s)")),
+		"{notes:?}"
+	);
+	assert!(took > Duration::from_secs(5), "{took:?}");
+	let ApiResponse::Handoff { opened, .. } = &end else {
+		panic!("{end:?}")
+	};
+	assert!(
+		opened[0]
+			.note
+			.starts_with("new session; with that machine's default model, not haiku: n runs an older"),
+		"{end:?}"
+	);
+	n.mesh.shutdown().await;
+	g.mesh.shutdown().await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
 /// The old session ended, and its node started again: only its own messages go on, each until the other node says that
 /// it has it, and one from a group's member is marked so that it wakes nobody there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_is_passed_on_until_the_other_node_has_it() {
 	let (old, new) = (addr("a", "old"), addr("n", "new"));
-	let (a, g, mut n, ta, _homes) = a_with_a_member_and_a_peer(|a, _| {
+	let (a, g, mut n, ta, _homes) = a_with_a_member_and_a_peer(|a, c| {
 		let hour = 3600 * 1000;
+		// Longer ago than messages follow by default.
+		c.handoff.follow_days = 9;
+		let at = now_ms() - 8 * 24 * hour;
 		let follow = serde_json::json!({"k": {"agent": "tester", "id": "old", "started_ms": now_ms() - hour,
-			"to": new, "at_ms": now_ms(), "until_ms": now_ms() + hour}});
+			"to": new, "at_ms": at}});
 		let dir = a.paths.state_dir.join("handoff");
 		std::fs::create_dir_all(&dir).unwrap();
 		std::fs::write(dir.join("follow.json"), follow.to_string()).unwrap();
@@ -2508,6 +2647,8 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 				person: false,
 				notes: false,
 				reason: None,
+				model: None,
+				background: 0,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");

@@ -188,6 +188,7 @@ fn show(j: &JobSummary) {
 /// A client once the daemon that went away is back, for up to [`AWAY`]. It starts none: a stop may be meant.
 async fn back(paths: &Paths, lost: anyhow::Error) -> Result<sc_client::Client> {
 	let until = tokio::time::Instant::now() + AWAY;
+	eprintln!("the daemon went away; waiting up to {} s for it", AWAY.as_secs());
 	while tokio::time::Instant::now() < until {
 		if let Ok(c) = connect(paths, false).await {
 			return Ok(c);
@@ -200,8 +201,9 @@ async fn back(paths: &Paths, lost: anyhow::Error) -> Result<sc_client::Client> {
 	)))
 }
 
-/// How long `jobs log --follow` and `jobs wait` wait for a daemon that went away.
-const AWAY: Duration = Duration::from_secs(120);
+/// How long `jobs log --follow` and `jobs wait` wait for a daemon that went away: a restart takes a few seconds, and
+/// the jobs go on without it.
+const AWAY: Duration = Duration::from_secs(30);
 
 /// `jobs wait`.
 pub async fn wait(paths: &Paths, jobs: &[String], timeout: Option<u64>, json: bool) -> Result<i32> {

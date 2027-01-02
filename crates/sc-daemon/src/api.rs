@@ -168,6 +168,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			person,
 			notes,
 			reason,
+			model,
+			background,
 		} => {
 			if let Some(r) = reason {
 				tracing::debug!(agent = %session.agent, "hook found no agent process: {}", sc_config::text::one_line(&r, 200));
@@ -190,8 +192,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
 			match node.register(session.clone()) {
 				Ok(()) => {
-					crate::handoff::seen(node, &session, pane.as_ref(), person);
+					crate::handoff::seen(node, &session, pane.as_ref(), activity, person);
 					crate::wake::report(node, &session, activity, pane, person);
+					{
+						let (mut w, key) = (lock(&node.wake), (session.agent.clone(), session.id.clone()));
+						w.set_background(&key, background);
+						if let Some(m) = model {
+							w.set_model(&key, m);
+						}
+					}
 					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
 					match hint {
@@ -213,7 +222,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			pane,
 			wait_s,
 			at_ms,
-		} => crate::wake::waiter(node, session, activity, pane, wait_s, at_ms, r).await,
+			background,
+		} => {
+			let event = crate::wake::WaiterEvent {
+				activity,
+				at_ms,
+				background,
+			};
+			crate::wake::waiter(node, session, event, pane, wait_s, r).await
+		}
 		ApiRequest::WaiterForeground { session, at_ms } => {
 			crate::wake::foreground(node, &session, at_ms);
 			ApiResponse::Ok
@@ -413,6 +430,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			fresh,
 			brief,
 			sync,
+			model,
+			wait_s,
+			keep,
 		} => {
 			let session = match crate::handoff::session_here(node, &session) {
 				Ok(s) => s,
@@ -425,6 +445,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				fresh,
 				brief,
 				sync,
+				model,
+				wait_s,
+				keep,
 			};
 			let (tx, mut rx) = mpsc::channel(16);
 			// A task of its own: a client that goes away does not stop a handover half way.
@@ -434,10 +457,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				send(w, &ApiResponse::Note { message }).await?;
 			}
 			match task.await {
-				Ok(Ok(o)) => ApiResponse::Handoff {
+				Ok(Ok((o, old))) => ApiResponse::Handoff {
 					target: o.node.clone(),
 					opened: vec![o],
 					note: String::new(),
+					old,
 				},
 				Ok(Err(e)) => error(e.why),
 				Err(e) => error(format!("the handover stopped: {e}")),
@@ -449,7 +473,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				target: m.target,
 				opened: m.opened,
 				note: m.note,
+				old: String::new(),
 			}
+		}
+		ApiRequest::HandoffKeep { session } => {
+			crate::handoff::keep_open(node, &session).map_or_else(error, |()| ApiResponse::Ok)
 		}
 		ApiRequest::Shutdown => {
 			send(w, &ApiResponse::Ok).await?;

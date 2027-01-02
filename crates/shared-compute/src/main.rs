@@ -356,8 +356,15 @@ enum Cmd {
 enum HandoffCmd {
 	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
 	Now,
-	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It keeps running here.
+	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It ends with its turn
+	/// once the successor works.
 	To(HandoffTo),
+	/// Leave a session open that was to end after its handover.
+	Keep {
+		/// The session (AGENT:ID); default: the one this command runs in.
+		#[arg(long, value_name = "AGENT:ID")]
+		session: Option<String>,
+	},
 }
 
 #[derive(Debug, clap::Args)]
@@ -376,12 +383,24 @@ struct HandoffTo {
 	/// Agent to open; default: the session's own.
 	#[arg(long, value_name = "NAME")]
 	agent: Option<String>,
+	/// Model the successor starts with, as its agent names it; default: the one this session runs on where that is
+	/// known (Claude Code, Codex), else that machine's default.
+	#[arg(long, value_name = "NAME")]
+	model: Option<String>,
+	/// Stop after SECS without a sign of life of the target; default: `[handoff] wait_s`.
+	#[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(
+		sc_config::HANDOFF_WAIT_S.0..=sc_config::HANDOFF_WAIT_S.1
+	))]
+	wait: Option<u64>,
 	/// Start a new conversation from the record and the brief instead of resuming.
 	#[arg(long)]
 	fresh: bool,
 	/// Run no workspace pass first: the uncommitted work goes as a patch beside the record.
 	#[arg(long)]
 	no_sync: bool,
+	/// Leave this session open after the handover.
+	#[arg(long)]
+	keep: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -979,6 +998,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
 		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
 		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
+		Cmd::Handoff(HandoffCmd::Keep { session }) => return cmds::handoff_keep(&paths, session).await,
 		Cmd::Integrate {
 			agents: names,
 			write,

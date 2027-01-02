@@ -65,7 +65,7 @@ pub(super) struct Pair {
 	pub c: Option<(Node, Tmux)>,
 	pub ta: Tmux,
 	pub tb: Tmux,
-	pane: String,
+	pub pane: String,
 	/// `TMUX` as tmux named it: tmux before 3.7 makes the `.` a `_`.
 	pub session: String,
 	pub proj: PathBuf,

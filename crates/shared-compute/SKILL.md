@@ -236,8 +236,11 @@ EOF
   and checked (with paths, branches, commits), the decisions and who made them, what still runs (jobs, servers,
   subagents), the next steps in order, and the traps you found. No secrets; at most 64 KiB.
 - Commit or save your work first, and start no new work after it: two sessions would edit one folder. Tell the user
-  where the successor runs (the command prints its tmux window). Your session keeps running; its messages now go to
-  the successor.
+  where the successor runs (the command prints its tmux window). Your session's messages now go to the successor.
+- The last line of the command says what becomes of your session. Mostly it ends with this turn, once the successor
+  works: write your last message and stop. `--keep`, or `shared-compute handoff keep` later, leaves it open; so does
+  work you still have in the background. Start what must go on with `run --detach`.
+- `--model NAME` picks the successor's model; without it a Claude Code or Codex successor keeps yours.
 - On an error nothing moved: read the step it names, and run it again. If it prints a command to start by hand, give
   that to the user.
 

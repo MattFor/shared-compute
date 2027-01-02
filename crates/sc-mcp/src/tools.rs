@@ -349,7 +349,10 @@ const SECTIONS: [&str; 6] = ["jobs", "handoff", "files", "stash", "notes", "work
 
 /// Whether the `settings` tool has `k`: never a folder list, which says what this node shares.
 fn adjustable(k: &Key) -> bool {
-	k.name.split_once('.').is_some_and(|(s, _)| SECTIONS.contains(&s)) && k.kind != Kind::Folders
+	k.name.split_once('.').is_some_and(|(s, _)| SECTIONS.contains(&s))
+		&& k.kind != Kind::Folders
+		// On battery a high value moves every session at once, and no MCP tool starts a move.
+		&& k.name != "handoff.battery_percent"
 }
 
 /// `settings`: its text, and whether the config file changed.
@@ -1065,7 +1068,8 @@ mod tests {
 		let mut refused = 0;
 		for k in settable::KEYS {
 			let section = k.name.split('.').next().unwrap();
-			let open = ["jobs", "handoff", "files", "stash", "notes", "workspace"].contains(&section)
+			let open = k.name != "handoff.battery_percent"
+				&& ["jobs", "handoff", "files", "stash", "notes", "workspace"].contains(&section)
 				&& k.name != "workspace.folders";
 			assert_eq!(
 				list.lines().any(|l| l.starts_with(&format!("{} = ", k.name))),

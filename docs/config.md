@@ -224,6 +224,9 @@ for a successor on this node.
 | `session`                | string          | `""`         | With `session` in `tell`: the address that gets a message per moved session (`claude@laptop`, `AGENT:ID@NODE`).                                                                                                                                                                                     |
 | `command`                | string          | `""`         | With `command` in `tell`: a shell command run per moved session, with the notice in the `SC_*` variables of `[notify]` (`SC_TOPIC` is `session-moved`).                                                                                                                                             |
 | `claude_permission_mode` | string          | `"settings"` | The permission mode a moved Claude Code session starts in: `settings` (the default mode of this machine's Claude Code), or one of `default` (called `manual` in newer releases), `manual`, `plan`, `acceptEdits`, `auto`, `dontAsk` and `bypassPermissions`. Read on the node the session moves to. |
+| `wait_s`                 | integer         | `15`         | Seconds without a sign of life of the other machine after which `handoff to` stops (5 to 55). `--wait` sets it for one call.                                                                                                                                                                        |
+| `follow_days`            | integer         | `7`          | Days in which messages for a session that was handed over go to its successor, counted from the handover (1 to 90).                                                                                                                                                                                 |
+| `transcript_mb`          | integer         | `64`         | Longest transcript this node sends or takes, in MB (1 to 512). It is held in memory while it goes. A longer one goes only with `--fresh`, without the transcript.                                                                                                                                   |
 
 What each value of `tell` does, on the node the session moves to:
 
@@ -261,7 +264,8 @@ tell = ["tmux", "notice"]
 
 The target needs tmux and the agent's command on `PATH`, and must list this node in its own way: a `[[peer]]` entry
 without `group`, with `jobs` in `allow` and no `sandbox`, and `[handoff] enabled`. This node must send it jobs
-(`send` has `jobs`). No hook and no MCP tool can change this section.
+(`send` has `jobs`). Agents may change `battery_percent`, `wait_s`, `follow_days` and `transcript_mb` of their own node
+([Settings on the go](#settings-on-the-go)); the rest stays with the person.
 
 What it costs while on, per live session (computed from the design, not measured): an idle session sends nothing. A
 working session sends its new transcript lines to the best peer each round (every 10 to 30 s), a record of about
@@ -556,6 +560,10 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `limits.files_mb_per_node`: 0 to 65536
 - `limits.notices_per_minute`: 0 to 600
 - `limits.notify_commands`: 1 to 16
+- `handoff.battery_percent`: 0 to 100
+- `handoff.wait_s`: 5 to 55
+- `handoff.follow_days`: 1 to 90
+- `handoff.transcript_mb`: 1 to 512
 - `files.max_mb`: 0 to 65536
 - `files.max_files`: 0 to 1000000
 - `files.keep_days`: 0 to 3650

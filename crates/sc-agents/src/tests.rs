@@ -1011,3 +1011,120 @@ fn claude_default_mode_is_taken_only_as_one_named_word_from_a_small_settings_fil
 		);
 	}
 }
+
+#[test]
+fn a_model_goes_on_the_command_line_before_the_prompt_and_only_by_a_plain_name() {
+	let argv = |a, model| interactive_argv(a, None, None, "go", "default", model).unwrap();
+	let long = "m".repeat(101);
+	for a in ["claude", "codex", "copilot", "cursor", "vibe", "agy"] {
+		assert_eq!(argv(a, Some("opus[1m]"))[1..3], ["--model", "opus[1m]"], "{a}");
+		for bad in ["-x", "--yolo", "a b", "", "a\nb", "$(x)", long.as_str()] {
+			assert_eq!(argv(a, Some(bad)), argv(a, None), "{a} {bad:?}");
+		}
+	}
+	let resumed = interactive_argv("claude", Some("0e3f"), None, "go", "plan", Some("haiku")).unwrap();
+	assert_eq!(
+		resumed,
+		[
+			"claude",
+			"--model",
+			"haiku",
+			"--permission-mode",
+			"plan",
+			"--resume",
+			"0e3f",
+			"go"
+		]
+	);
+}
+
+#[test]
+fn the_model_of_a_session_comes_from_its_main_thread() {
+	let input = |v: serde_json::Value| hook_model("claude", &v);
+	assert_eq!(input(json!({"model": "sonnet[1m]"})).as_deref(), Some("sonnet[1m]"));
+	assert_eq!(input(json!({"model": "haiku", "agent_id": "x"})), None, "a subagent's");
+	assert_eq!(input(json!({"model": "-p"})), None);
+	assert_eq!(hook_model("copilot", &json!({"model": "x"})), None);
+
+	let d = tempfile::tempdir().unwrap();
+	let f = d.path().join("t.jsonl");
+	let line = |model: &str, side: bool| {
+		format!(
+			"{}\n",
+			json!({"type": "assistant", "isSidechain": side, "message": {"model": model}})
+		)
+	};
+	let all = [
+		line("claude-old", false),
+		line("claude-haiku-5-5", false),
+		line("claude-side", true),
+		line("<synthetic>", false),
+		"{\"type\":\"user\",\"message\":{\"model\":\"typed\"}}\n{\"half".into(),
+	];
+	std::fs::write(&f, all.concat()).unwrap();
+	assert_eq!(claude_model(&f).as_deref(), Some("claude-haiku-5-5"));
+	// A long one: only its end is read, which begins within a line.
+	std::fs::write(&f, format!("{}{}", "x".repeat(3 << 20), all.concat())).unwrap();
+	assert_eq!(claude_model(&f).as_deref(), Some("claude-haiku-5-5"));
+	std::fs::write(&f, "{}\n").unwrap();
+	assert_eq!(claude_model(&f), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_has_an_owner_only_when_its_record_and_the_process_table_agree() {
+	let f = Fake::new();
+	// The fake processes start 5 s after a boot at 1000 s.
+	let record = |pid: u32, id: &str, started: u64, entrypoint: &str| {
+		f.file(
+			&format!(".claude/sessions/{pid}.json"),
+			&json!({"sessionId": id, "startedAt": started, "kind": "interactive", "entrypoint": entrypoint,
+				"status": "idle", "statusUpdatedAt": 9})
+			.to_string(),
+		)
+	};
+	let of = |agent: &str, id: &str| owner_in(&ProcFs(&f.proc), agent, id, &f.home);
+	f.process(100, 1, "claude", &["claude"], "/work", &[]);
+	record(100, "one", 1_006_000, "cli");
+	let o = of("claude", "one").unwrap();
+	assert_eq!((o.by.pid, o.by.started_ms), (100, 1_005_000));
+	assert_eq!((o.status.as_str(), o.since_ms), ("idle", 9));
+	let later = |ms: u64| Owner {
+		started_ms: o.by.started_ms + ms,
+		..o.by
+	};
+	assert!(o.by.is(&later(1000)) && !o.by.is(&later(60_000)));
+
+	assert!(of("codex", "one").unwrap_err().contains("only a Claude Code session"));
+	assert!(of("claude", "two").unwrap_err().contains("no process"));
+	// A record that a crash left, whose number another Claude Code has now.
+	record(100, "one", 900_000, "cli");
+	assert!(of("claude", "one").unwrap_err().contains("no process"));
+	// The number of another program.
+	f.process(200, 1, "vim", &["vim"], "/work", &[]);
+	record(200, "vim", 1_006_000, "cli");
+	assert!(of("claude", "vim").unwrap_err().contains("no process"));
+	record(100, "one", 1_006_000, "sdk-cli");
+	assert!(of("claude", "one").unwrap_err().contains("terminal of its own"));
+	record(100, "one", 1_006_000, "cli");
+	f.process(300, 1, "claude", &["claude", "--resume", "one"], "/work", &[]);
+	record(300, "one", 1_006_000, "cli");
+	assert!(of("claude", "one").unwrap_err().contains("more than one"));
+	std::fs::write(f.proc.join("300/status"), uid_line(1001)).unwrap();
+	std::fs::remove_dir_all(f.proc.join("100")).unwrap();
+	assert!(of("claude", "one").unwrap_err().contains("another user"));
+}
+
+#[test]
+fn the_stop_hook_names_background_work() {
+	let n = |agent: &str, v: Value| background_work(agent, &v);
+	assert_eq!(n("claude", json!({"background_tasks": [], "session_crons": []})), 0);
+	assert_eq!(
+		n(
+			"claude",
+			json!({"background_tasks": [{"id": "b"}], "session_crons": [{}]})
+		),
+		2
+	);
+	assert_eq!(n("claude", json!({})), 0);
+}

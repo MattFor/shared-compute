@@ -35,6 +35,17 @@ fn holds(n: &Node, session: &str, text: &str) -> Option<String> {
 		.map(String::from)
 }
 
+/// A hook of Claude Code session `id` on `n`, in `pane` of the server `t`, whose input has `more` too.
+fn event(n: &Node, t: &Tmux, pane: &str, id: &str, event: &str, more: Value) {
+	let mut input = json!({"session_id": id, "cwd": n.path("proj"), "hook_event_name": event});
+	input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+	let mut hook = n.command(&["hook", "claude", event], false);
+	hook.env("TMUX", format!("{},1,0", t.0.display()))
+		.env("TMUX_PANE", pane);
+	let o = finish(hook, &input.to_string(), WAIT);
+	assert_eq!(o.code, Some(0), "{}", all(&o));
+}
+
 /// The processes that carry b's end of a link.
 fn links(n: &Node) -> Vec<u32> {
 	let cmd = |p: &u32| {
@@ -78,6 +89,7 @@ impl Alone {
 		c.jobs.probe_tools.clear();
 		c.presence.source = "none".into();
 		c.hints.pressure = false;
+		c.notify.fallback_command = "printf '%s: %s\\n' \"$SC_TOPIC\" \"$SC_BODY\" >> \"$HOME/notices\"".into();
 		c.save(&p).unwrap();
 		let t = Tmux(root.path().join("a.sock"));
 		// With the node's environment: a window of this server gets it, and it must not be the tester's.
@@ -113,12 +125,14 @@ impl Alone {
 
 	/// A person's prompt in the session.
 	fn prompt(&self) {
-		let input = json!({"session_id": ID, "cwd": self.proj, "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
-		let mut hook = self.a.command(&["hook", "claude", "UserPromptSubmit"], false);
-		hook.env("TMUX", format!("{},1,0", self.t.0.display()))
-			.env("TMUX_PANE", &self.pane);
-		let o = finish(hook, &input.to_string(), WAIT);
-		assert_eq!(o.code, Some(0), "{}", all(&o));
+		event(
+			&self.a,
+			&self.t,
+			&self.pane,
+			ID,
+			"UserPromptSubmit",
+			json!({"prompt": "hi"}),
+		);
 	}
 }
 
@@ -145,7 +159,8 @@ fn a_session_hands_over_to_a_successor_here_and_its_messages_follow() {
 		all(&o)
 	);
 	assert!(
-		o.stdout.ends_with("the session here (claude:0e3f4c2a@a) still runs\n"),
+		o.stdout
+			.ends_with("the session here (claude:0e3f4c2a@a) stays open: no process here is surely its own\n"),
 		"{}",
 		all(&o)
 	);
@@ -235,10 +250,18 @@ fn handoff_to_takes_the_session_it_runs_in_and_says_how_to_start_one_by_hand() {
 		all(&o)
 	);
 	assert!(o.stdout.contains("record.md"), "{}", all(&o));
-	assert!(!o.stdout.contains("still runs"), "{}", all(&o));
+	assert!(!o.stdout.contains("the session here"), "{}", all(&o));
 	// Nothing opened, so nothing follows.
 	assert!(holds(a, OLD, "unread").is_some());
 
+	let o = a.sc(&["handoff", "to", "a", "--session", OLD, "--model", "a b"]);
+	assert!(
+		o.stderr.contains("--model takes the plain name of a model"),
+		"{}",
+		all(&o)
+	);
+	let o = a.sc(&["handoff", "to", "a", "--session", OLD, "--wait", "4"]);
+	assert!(o.stderr.contains("5..=55"), "{}", all(&o));
 	let o = a.sc(&["handoff", "to", "nowhere", "--session", OLD]);
 	assert!(o.stderr.contains("there is no node nowhere"), "{}", all(&o));
 	let o = a.sc(&["handoff", "to", "a", "--session", "claude:ffff"]);
@@ -267,6 +290,9 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 	}
 	assert!(find_file(&c.path("state/handoff"), "transcript.jsonl").is_none());
 	a.ok(&["send", OLD, "sent before"]);
+	let mut all_turns = std::fs::read_to_string(&p.transcript).unwrap();
+	all_turns += "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku-5-5\"}}\n";
+	std::fs::write(&p.transcript, all_turns).unwrap();
 	let started = Instant::now();
 	let o = a.ok(&["handoff", "to", "c", "--session", OLD, "--brief", "Go on."]);
 	eprintln!(
@@ -281,7 +307,7 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 	let args = args(c);
 	assert!(
 		args.contains(&format!(
-			"\n--permission-mode\nauto\n--resume\n{ID}\n[shared-compute] This session takes over"
+			"\n--model\nclaude-haiku-5-5\n--permission-mode\nauto\n--resume\n{ID}\n[shared-compute] This session takes over"
 		)),
 		"{args}"
 	);
@@ -524,10 +550,30 @@ fn messages_wait_until_the_successors_node_has_room() {
 
 #[test]
 fn handoff_now_starts_a_new_session_when_the_transcript_is_too_long() {
-	let Some(p) = Pair::new() else { return };
+	// b takes less than a sends.
+	let Some(p) = Pair::build(false, |n, c| {
+		if n == "b" {
+			c.handoff.transcript_mb = 1;
+		}
+	}) else {
+		return;
+	};
 	p.prompt();
-	let f = std::fs::File::options().write(true).open(&p.transcript).unwrap();
-	f.set_len((64 << 20) + 1).unwrap();
+	std::fs::write(&p.transcript, "{\"n\":1}\n".repeat(200_000)).unwrap();
+	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
+	assert!(
+		o.stderr.contains("or its [handoff] transcript_mb smaller"),
+		"{}",
+		all(&o)
+	);
+	// It holds at once.
+	p.a.ok(&["config", "set", "handoff.transcript_mb", "1"]);
+	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
+	assert!(
+		o.stderr.contains("over 1.0 MB ([handoff] transcript_mb)"),
+		"{}",
+		all(&o)
+	);
 	let o = p.a.ok(&["handoff", "now"]);
 	assert!(o.stdout.contains("(new session; the transcript is "), "{}", all(&o));
 	assert!(o.stdout.contains("so it stayed on a)"), "{}", all(&o));
@@ -560,13 +606,18 @@ fn another_agent_starts_fresh_and_gets_the_messages_once_its_hook_names_it() {
 		OLD,
 		"--agent",
 		"codex",
+		"--model",
+		"gpt-x",
 		"--brief",
 		"Go on.",
 	]);
 	assert!(o.stdout.contains("(new session)"), "{}", all(&o));
 	until("codex to start", || b.path("codex-args").is_file());
 	let first = std::fs::read_to_string(b.path("codex-args")).unwrap();
-	assert!(first.starts_with("[shared-compute] This session takes over"), "{first}");
+	assert!(
+		first.starts_with("--model\ngpt-x\n[shared-compute] This session takes over"),
+		"{first}"
+	);
 	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
 	assert!(record.contains("> transcript of that session: "), "{record}");
 	assert!(!record.contains("permission mode"), "{record}");
@@ -643,4 +694,317 @@ fn a_shared_workspace_goes_in_a_pass_instead_of_the_patch() {
 		record.contains("> uncommitted work: went with the workspace pass\n"),
 		"{record}"
 	);
+}
+
+/// A stand-in Claude Code that runs session `ID` from the shell of a pane and ends as the real one does at SIGTERM: it
+/// completes its transcript first.
+#[cfg(target_os = "linux")]
+struct Old<'a> {
+	n: &'a Node,
+	t: &'a Tmux,
+	pane: &'a str,
+	pid: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Old<'a> {
+	fn start(n: &'a Node, t: &'a Tmux, pane: &'a str, transcript: &Path) -> Self {
+		let (claude, run, record) = (n.claude(), n.path("old.sh"), n.path("old.json"));
+		let _ = std::fs::remove_file(&record);
+		// Under load the process may start late: its record must not be older than it.
+		let started = sc_proto::now_ms() + 60_000;
+		script(
+			run.clone(),
+			&format!(
+				"PATH=/usr/bin:/bin\nr={dir}/$$.json\ntrap 'echo \"{{\\\"end\\\":1}}\" >> {transcript}; rm -f $r; exit 0' \
+				 TERM\nwhile :; do\nprintf '{{\"sessionId\":\"{ID}\",\"entrypoint\":\"cli\",\"kind\":\"interactive\",\
+				 \"startedAt\":{started},\"status\":\"%s\",\"statusUpdatedAt\":1}}' \"$(cat {status})\" > $r.new\n\
+				 mv $r.new $r\necho $$ > {record}\nsleep 0.05\ndone\n",
+				dir = q(&n.path(".claude/sessions").display().to_string()),
+				transcript = q(&transcript.display().to_string()).replace('\'', "\""),
+				status = q(&n.path("status").display().to_string()),
+				record = q(&record.display().to_string()),
+			),
+		);
+		let me = Self { n, t, pane, pid: 0 };
+		me.status("busy");
+		t.run(&["respawn-pane", "-k", "-t", pane, "/bin/sh"]);
+		let cmd = format!("{} {}", claude.display(), run.display());
+		t.run(&["send-keys", "-t", pane, &cmd, "Enter"]);
+		let pid = || std::fs::read_to_string(&record).ok()?.trim().parse().ok();
+		until("the old session to run", || pid().is_some());
+		Self {
+			pid: pid().unwrap(),
+			..me
+		}
+	}
+
+	/// What its record says it does; the next look of the daemon finds it.
+	fn status(&self, s: &str) {
+		let f = self.n.path("status");
+		std::fs::write(f.with_extension("new"), s).unwrap();
+		std::fs::rename(f.with_extension("new"), f).unwrap();
+	}
+
+	/// Its turn ends with these background tasks.
+	fn stop(&self, tasks: Value) {
+		let more = json!({"background_tasks": tasks, "session_crons": []});
+		event(self.n, self.t, self.pane, ID, "Stop", more);
+		std::thread::sleep(Duration::from_millis(200));
+		self.status("idle");
+	}
+
+	fn runs(&self) -> bool {
+		Path::new(&format!("/proc/{}", self.pid)).exists()
+	}
+
+	/// Hand it over to a new session here, and say what the command said and the new session's id and pane.
+	fn hand_over(&self, more: &[&str]) -> (Out, String, String) {
+		let cmd = ["handoff", "to", "a", "--session", OLD, "--brief", "Go on."];
+		let o = self.n.ok(&[&cmd[..], more].concat());
+		let args = args(self.n);
+		let id = args.lines().skip_while(|l| *l != "--session-id").nth(1).unwrap();
+		let panes = self.t.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+		let pane = panes.lines().find(|p| *p != self.pane).unwrap();
+		(o, id.to_string(), pane.to_string())
+	}
+
+	/// The first prompt of the new session.
+	fn begins(&self, id: &str, pane: &str) {
+		let more = json!({"prompt": "[shared-compute] This session takes over"});
+		event(self.n, self.t, pane, id, "UserPromptSubmit", more);
+	}
+
+	/// It stays open and says why, to the person too, and its message stays with it.
+	fn stays(&self, why: &str) {
+		until("the old session to say that it stays", || {
+			holds(self.n, OLD, "stays open: ").is_some_and(|t| t.contains(why))
+		});
+		until("the notice", || {
+			let all = std::fs::read_to_string(self.n.path("notices")).unwrap_or_default();
+			all.lines().any(|l| l.starts_with("session-kept: ") && l.contains(why))
+		});
+		assert!(self.runs(), "it ended");
+		let o = self.n.sc(&["handoff", "keep", "--session", OLD]);
+		assert!(o.stderr.contains("was not going to end"), "{}", all(&o));
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn old_transcript(p: &Alone) -> PathBuf {
+	sc_agents::claude_transcript(&p.a.home, &p.proj.display().to_string(), ID)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_session_ends_once_its_successor_works_and_its_turn_is_over() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (o, id, pane) = old.hand_over(&[]);
+	assert!(
+		o.stdout.ends_with(
+			"the session here (claude:0e3f4c2a@a) ends when its turn ends; --keep or `shared-compute handoff keep` leaves \
+			 it open\n"
+		),
+		"{}",
+		all(&o)
+	);
+	let args = args(&p.a);
+	assert!(
+		args.contains("not words from your user. That session ends by itself: do not wait for it."),
+		"{args}"
+	);
+	let record = std::fs::read_to_string(find_file(&p.a.path("state/handoff"), "record.md").unwrap()).unwrap();
+	assert!(
+		record.contains("> that session ends by itself once this one works"),
+		"{record}"
+	);
+
+	// Its turn is over, and nothing shows that the successor works.
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs(), "it ended before its successor began");
+	// Its successor works, and a turn runs again (a tool's event).
+	event(&p.a, &p.t, &p.pane, ID, "PostToolUse", json!({"tool_name": "Bash"}));
+	old.begins(&id, &pane);
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs(), "it ended within its turn");
+	// The daemon stops and starts again in between.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	p.start();
+	old.begins(&id, &pane);
+	old.status("busy");
+	old.stop(json!([]));
+	until("it to end", || !old.runs());
+
+	let text = std::fs::read_to_string(old_transcript(&p)).unwrap();
+	assert_eq!(text, "{\"n\":1}\n{\"end\":1}\n", "its transcript is not whole");
+	let state = [
+		"display-message",
+		"-p",
+		"-t",
+		&p.pane,
+		"#{pane_dead} #{pane_current_command}",
+	];
+	until("its shell to have the pane again", || {
+		p.t.run(&state).starts_with("0 ") && !p.t.run(&state).contains("claude")
+	});
+	assert!(holds(&p.a, OLD, "stays open").is_none());
+	// Its messages still go on.
+	p.a.ok(&["send", OLD, "sent later"]);
+	until("the later message to follow", || {
+		holds(&p.a, &format!("claude:{id}"), "sent later").is_some()
+	});
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_session_stays_open_when_a_person_goes_on_in_it() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = old.hand_over(&[]);
+	old.begins(&id, &pane);
+	// The prompt's hook shows the message, which is then read.
+	let more = json!({"session_id": ID, "cwd": p.proj, "hook_event_name": "UserPromptSubmit", "prompt": "wait"});
+	let o = finish(
+		p.a.command(&["hook", "claude", "UserPromptSubmit"], false),
+		&more.to_string(),
+		WAIT,
+	);
+	assert!(
+		o.stdout.contains("stays open: a person typed a prompt in it"),
+		"{}",
+		all(&o)
+	);
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs());
+	until("the notice", || {
+		let all = std::fs::read_to_string(p.a.path("notices")).unwrap_or_default();
+		all.contains("session-kept: a person typed")
+	});
+	let o = p.a.sc(&["handoff", "keep", "--session", OLD]);
+	assert!(o.stderr.contains("was not going to end"), "{}", all(&o));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_session_stays_open_with_background_work_in_it() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = old.hand_over(&[]);
+	old.begins(&id, &pane);
+	old.stop(json!([{"id": "b1", "type": "shell", "status": "running"}]));
+	old.stays("background work still runs in it");
+	// The message goes to no successor.
+	assert!(holds(&p.a, &format!("claude:{id}"), "stays open").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_session_stays_open_when_its_successor_ended() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = old.hand_over(&[]);
+	old.begins(&id, &pane);
+	p.t.run(&["kill-pane", "-t", &pane]);
+	// A daemon that starts again knows the successor no more, as after its process ended.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	p.start();
+	old.stop(json!([]));
+	assert!(
+		holds_within(3 * WAIT, || holds(&p.a, OLD, "stays open").is_some()),
+		"it waits for ever"
+	);
+	old.stays("its successor ended");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_session_stays_open_when_its_successor_never_began() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	old.hand_over(&[]);
+	old.stop(json!([]));
+	// Five minutes pass.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	let f = p.a.path("state/handoff/follow.json");
+	let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+	for x in v.as_object_mut().unwrap().values_mut() {
+		x["stop"]["opened_ms"] = json!(x["stop"]["opened_ms"].as_u64().unwrap() - 300_000);
+	}
+	std::fs::write(f, v.to_string()).unwrap();
+	p.start();
+	old.stays("its successor did not begin within 5 min");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_that_was_started_again_is_not_ended() {
+	let Some(p) = Alone::new() else { return };
+	let first = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (_, id, pane) = first.hand_over(&[]);
+	first.begins(&id, &pane);
+	// The same number, and another start: what a process that took the number over looks like.
+	p.a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&p.a.home).is_empty());
+	let f = p.a.path("state/handoff/follow.json");
+	let mut v: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+	for x in v.as_object_mut().unwrap().values_mut() {
+		x["stop"]["started_ms"] = json!(x["stop"]["started_ms"].as_u64().unwrap() - 60_000);
+	}
+	std::fs::write(f, v.to_string()).unwrap();
+	p.start();
+	first.stop(json!([]));
+	first.stays("it was started again");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_is_kept_on_request() {
+	let Some(p) = Alone::new() else { return };
+	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
+	let (o, ..) = old.hand_over(&["--keep"]);
+	assert!(o.stdout.ends_with(" stays open: --keep\n"), "{}", all(&o));
+	let record = std::fs::read_to_string(find_file(&p.a.path("state/handoff"), "record.md").unwrap()).unwrap();
+	assert!(record.contains("> that session still runs as claude:"), "{record}");
+	let keep = ["handoff", "keep", "--session", OLD];
+	let o = p.a.sc(&keep);
+	assert!(o.stderr.contains("was not going to end"), "{}", all(&o));
+
+	let window = p.t.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+	p.t.run(&["kill-pane", "-t", window.lines().find(|x| *x != p.pane).unwrap()]);
+	std::fs::remove_file(p.a.path("claude-args")).unwrap();
+	let (o, id, pane) = old.hand_over(&[]);
+	assert!(o.stdout.contains("ends when its turn ends"), "{}", all(&o));
+	let o = p.a.ok(&keep);
+	assert!(o.stdout.contains("stays open"), "{}", all(&o));
+	old.begins(&id, &pane);
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs());
+	assert!(holds(&p.a, OLD, "stays open").is_none(), "nobody asked why");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_ends_once_its_successor_on_another_node_works() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	let pane = p.pane.clone();
+	let old = Old::start(&p.a, &p.ta, &pane, &p.transcript);
+	let o = p.a.ok(&["handoff", "to", "b", "--session", OLD, "--brief", "Go on."]);
+	assert!(o.stdout.contains("ends when its turn ends"), "{}", all(&o));
+	old.stop(json!([]));
+	std::thread::sleep(Duration::from_secs(4));
+	assert!(old.runs(), "it ended before its successor began");
+	let there = p.tb.run(&["list-panes", "-a", "-F", "#{pane_id}"]);
+	let more = json!({"prompt": "[shared-compute] This session takes over"});
+	event(&p.b, &p.tb, there.lines().next().unwrap(), ID, "UserPromptSubmit", more);
+	until("it to end", || !old.runs());
+	let text = std::fs::read_to_string(&p.transcript).unwrap();
+	assert!(text.ends_with("{\"n\":2}\n{\"end\":1}\n"), "{text}");
 }

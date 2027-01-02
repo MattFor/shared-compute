@@ -41,6 +41,34 @@ const MARKER_LINES: usize = 2;
 /// lines may sit under the composer).
 const TYPED_LINES: usize = 5;
 
+/// Whether Claude Code's composer in `pane` holds text that was not sent, as far as the screen shows one.
+pub fn unsent(pane: &Pane, path: &str) -> bool {
+	sys::tmux(pane, path, &["capture-pane", "-p", "-e", "-t", &pane.pane]).is_ok_and(|s| composed(&s))
+}
+
+/// Whether `screen`, with its colours, ends in a composer with text: the last line that starts with the prompt sign
+/// below a rule. Dim text there is the agent's own suggestion.
+fn composed(screen: &str) -> bool {
+	let plain = |l: &str| {
+		let mut out = String::new();
+		let mut rest = l;
+		while let Some((before, after)) = rest.split_once('\x1b') {
+			out += before;
+			rest = after.split_once('m').map_or("", |(_, r)| r);
+		}
+		out + rest
+	};
+	let lines: Vec<&str> = screen.lines().collect();
+	let composer = lines
+		.windows(2)
+		.rfind(|w| plain(w[0]).starts_with("──") && plain(w[1]).starts_with('❯'));
+	composer.is_some_and(|w| {
+		let text = plain(w[1]);
+		let suggested = w[1].contains("\x1b[2m") || w[1].contains("\x1b[0;2m");
+		!suggested && !text.trim_start_matches('❯').trim().is_empty()
+	})
+}
+
 /// Whether one of the last [`MARKER_LINES`] non-empty lines of `screen` holds `marker`.
 pub fn at_prompt(screen: &str, marker: &str) -> bool {
 	!marker.is_empty()
@@ -416,6 +444,18 @@ mod marker_tests {
 		assert_eq!(newest_key(clients, 1_100_000), Some((40_000, 12)), "13 only attached");
 		assert_eq!(newest_key("1099 1099 13\n", 1_100_000), None);
 		assert_eq!(newest_key("", 1_100_000), None);
+	}
+
+	#[test]
+	fn a_text_in_the_composer_counts_and_a_suggestion_does_not() {
+		let screen = |line: &str| {
+			format!("❯ an old prompt\n● An answer\n\x1b[38;5;8m──────\n{line}\n──────\n  ? for shortcuts\n")
+		};
+		assert!(composed(&screen("❯ half a tho")));
+		assert!(composed(&screen("\x1b[39m❯\u{a0}half\x1b[0m")));
+		assert!(!composed(&screen("❯ ")) && !composed(&screen("\x1b[39m❯\u{a0}\x1b[0m")));
+		assert!(!composed(&screen("❯\u{a0}\x1b[2mTry \"fix it\"\x1b[0m")));
+		assert!(!composed("$ claude\n❯ no rule above\n"));
 	}
 
 	#[test]

@@ -89,6 +89,8 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			person,
 			notes: shows,
 			reason,
+			model: sc_agents::hook_model(a.name(), input),
+			background: sc_agents::background_work(a.name(), input),
 		})
 		.await
 		.ok()?
@@ -182,6 +184,7 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 		return None;
 	}
 	let activity = a.activity(event).filter(|x| *x != Activity::Working)?;
+	let background = sc_agents::background_work(a.name(), &json);
 	// Compaction may run mid-turn: no wake from it.
 	if activity == Activity::Started && json.get("source").and_then(Value::as_str) == Some("compact") {
 		return None;
@@ -204,14 +207,14 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 	std::thread::sleep(delay.saturating_sub(start.elapsed()));
 	(session.pid, session.hooks) = (Some(pid), true);
 	// A Claude Code too old to run this hook in the background would wait on it, up to a week.
-	let background = activity != Activity::Stopped || sc_agents::claude_hook_in_background(pid, &home);
+	let in_background = activity != Activity::Stopped || sc_agents::claude_hook_in_background(pid, &home);
 	let rt = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()
 		.ok()?;
 	rt.block_on(async {
 		let paths = Paths::resolve().ok()?;
-		if !background {
+		if !in_background {
 			// Said once to the daemon, which logs it and shows it in `doctor`.
 			let mut c = sc_client::Client::connect(&paths, false, Duration::from_millis(300))
 				.await
@@ -237,6 +240,7 @@ fn waiter_run(agent: &str, event: &str) -> Option<()> {
 					activity,
 					wait_s: left.as_secs().max(1),
 					at_ms,
+					background,
 				};
 				match c.request(&req).await {
 					Ok(ApiResponse::Woken { messages, note }) => break (c, messages, note),
