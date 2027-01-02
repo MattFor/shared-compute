@@ -47,8 +47,12 @@ pub const MAX_SERVED: usize = 64;
 
 /// A connection to a job's port waits this long for its program to listen: a big one takes a while to start.
 const JOB_LISTENS: Duration = Duration::from_secs(60);
+/// A connection made before its program ended is accepted within this.
+const LATE: Duration = Duration::from_millis(50);
 /// How often it looks.
 const JOB_LOOK: Duration = Duration::from_millis(100);
+/// How long the connections of a job may outlive its command, to deliver what it sent last.
+const JOB_SENT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// A target with this prefix is the port that a job opened ([`Tunnels::open_job`]), never an address.
 pub const JOB_TARGET: &str = "job/";
 
@@ -83,10 +87,22 @@ pub struct JobOpen {
 impl Drop for JobOpen {
 	fn drop(&mut self) {
 		lock(&self.inner.jobs).remove(&self.job);
-		// What the job left running may hold its end open. `pump` ends, and tells the far side.
-		for c in lock(&self.inner.conns).values().filter(|c| c.job == Some(self.job)) {
-			c.end("the job ended");
-		}
+		let of = |c: &Conn| c.job == Some(self.job);
+		let conns = lock(&self.inner.conns);
+		let open: Vec<_> = conns.iter().filter(|(_, c)| of(c)).map(|(k, _)| k.clone()).collect();
+		drop(conns);
+		let Ok(rt) = tokio::runtime::Handle::try_current() else {
+			return;
+		};
+		let inner = self.inner.clone();
+		rt.spawn(async move {
+			tokio::time::sleep(JOB_SENT).await;
+			// What the job left running may hold its end open. `pump` ends, and tells the far side.
+			let conns = lock(&inner.conns);
+			open.iter()
+				.filter_map(|k| conns.get(k))
+				.for_each(|c| c.end("the job ended"));
+		});
 	}
 }
 
@@ -199,16 +215,35 @@ impl Tunnels {
 		listener: TcpListener,
 		node: String,
 		target: String,
+		stop: oneshot::Receiver<()>,
+		notes: Notes,
+	) -> Result<()> {
+		self.serve_until(listener, node, target, stop, notes, Duration::ZERO)
+			.await
+	}
+
+	/// [`Tunnels::serve`], whose connections have `linger` after `stop` to deliver what was sent before it.
+	async fn serve_until(
+		&self,
+		listener: TcpListener,
+		node: String,
+		target: String,
 		mut stop: oneshot::Receiver<()>,
 		notes: Notes,
+		linger: Duration,
 	) -> Result<()> {
 		if node == self.inner.cfg.name {
 			bail!("{node} is this node: connect to {target} directly")
 		}
 		let (mut live, mut ids) = (JoinSet::new(), HashSet::new());
+		let mut end = None;
 		loop {
+			// Those that wait for the accept come within a moment.
+			let last = end.is_some() && live.is_empty();
 			tokio::select! {
-				_ = &mut stop => break,
+				_ = &mut stop, if end.is_none() => end = Some(tokio::time::Instant::now() + linger),
+				() = tokio::time::sleep(LATE), if last => break,
+				() = until(end), if !last => break,
 				Some(Ok(conn)) = live.join_next() => {
 					ids.remove(&conn);
 				}
@@ -256,7 +291,7 @@ impl Tunnels {
 	}
 
 	/// Carry each connection to `port` of the loopback (0: any free one) to the port that `job` opened on `node`, until
-	/// the sender is dropped. Call it inside the runtime.
+	/// the sender is dropped. What was sent before that still arrives. Call it inside the runtime.
 	pub fn reach_job(&self, job: JobId, node: &str, port: u16) -> std::io::Result<(u16, oneshot::Sender<()>)> {
 		let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
 		l.set_nonblocking(true)?;
@@ -271,7 +306,7 @@ impl Tunnels {
 		});
 		let (t, node, target) = (self.clone(), node.to_string(), format!("{JOB_TARGET}{job}"));
 		tokio::spawn(async move {
-			if let Err(e) = t.serve(l, node, target, stopped, notes).await {
+			if let Err(e) = t.serve_until(l, node, target, stopped, notes, JOB_SENT).await {
 				tracing::warn!("the way to rank 0 of job {}: {e:#}", job.short());
 			}
 		});
@@ -525,6 +560,14 @@ impl Link {
 			.map_err(|_| anyhow!("the daemon is shutting down"))?;
 		*seq = seq.wrapping_add(1);
 		Ok(())
+	}
+}
+
+/// Until `end`; for ever without one.
+async fn until(end: Option<tokio::time::Instant>) {
+	match end {
+		Some(t) => tokio::time::sleep_until(t).await,
+		None => std::future::pending().await,
 	}
 }
 
@@ -963,6 +1006,37 @@ mod tests {
 		assert_eq!(wait_for(far.read(&mut buf)).await.unwrap_or(0), 0, "open ones end");
 		no_conns(&a, &b).await;
 		refused("the job ended").await;
+	}
+
+	/// What a program sends just before it ends arrives, from rank 0 and to it, as over a network.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_last_words_of_a_job_arrive() {
+		let (a, b) = pair("");
+		for n in 0..20 {
+			let job = JobId::random();
+			let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let open = b.open_job(job, l.local_addr().unwrap().port(), &["a".into()]);
+			let (way, held) = a.reach_job(job, "b", 0).unwrap();
+			// Its program connects, sends and ends before anything was carried.
+			let mut c = TcpStream::connect(("127.0.0.1", way)).await.unwrap();
+			c.write_all(&vec![7; 300_000]).await.unwrap();
+			drop((c, held));
+			let (mut far, _) = wait_for(l.accept()).await.unwrap();
+			let mut got = Vec::new();
+			wait_for(far.read_to_end(&mut got)).await.unwrap();
+			assert_eq!(got.len(), 300_000, "round {n}: to rank 0");
+			drop(far);
+
+			let (way, _held) = a.reach_job(job, "b", 0).unwrap();
+			let mut c = TcpStream::connect(("127.0.0.1", way)).await.unwrap();
+			let (mut far, _) = wait_for(l.accept()).await.unwrap();
+			far.write_all(&vec![8; 300_000]).await.unwrap();
+			drop((far, open));
+			let mut got = Vec::new();
+			wait_for(c.read_to_end(&mut got)).await.unwrap();
+			assert_eq!(got.len(), 300_000, "round {n}: from rank 0");
+		}
+		no_conns(&a, &b).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]

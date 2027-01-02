@@ -1014,7 +1014,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     - **The way to rank 0**: rank 0's executor picks a free port of 127.0.0.1, where its command may listen. Each other
       executor listens on a port of its own 127.0.0.1 and carries each connection there through the mesh, as a tunnel
       with the target `job/ID` (Tunnels). A connection waits up to 60 s for rank 0 to listen. The way lasts as long as
-      the command, and then its open connections end. When a member's daemon restarts, its open connections end and the same port opens again.
+      the command. Then no new connection opens, and the open ones have 30 s to deliver what the command sent last. When a member's daemon restarts, its open connections end and the same port opens again.
     - **The end**: 0 when every member ended with 0. The first member that ends otherwise ends the others, and the job has
       its code. `cancel` of the job or of one member ends all. The job ended, or runs again, only once each member's
       node has ended its command or was silent for it.
