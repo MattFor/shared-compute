@@ -16,7 +16,7 @@ use sc_proto::{
 };
 use sc_stash::Stash;
 use sc_store::{InboxRecord, Store};
-use sc_tunnel::Tunnels;
+use sc_tunnel::{JOB_TARGET, Tunnels};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
@@ -774,7 +774,10 @@ impl Node {
 			}
 			kind::TUNNEL => {
 				let Ok(f) = from_cbor::<TunnelFrame>(&body) else { return };
-				if matches!(f.msg, TunnelMsg::Open { .. }) && !may(Permission::Tunnel) {
+				// A job's port has its own list of nodes, which the tunnels check.
+				let address =
+					|m: &TunnelMsg| matches!(m, TunnelMsg::Open { target } if !target.starts_with(JOB_TARGET));
+				if address(&f.msg) && !may(Permission::Tunnel) {
 					info!(from = %from, "refused a tunnel: no tunnel permission");
 					let reason = format!("{from} may not open tunnels on {}", self.me);
 					let msg = TunnelMsg::Error { reason };

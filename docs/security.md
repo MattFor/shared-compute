@@ -221,6 +221,9 @@ Each `[[peer]]` entry says what that peer may do on this node. Nothing is implie
   and is deleted after `files.keep_days`. `pull` is a job on the far node, so it needs `jobs` there.
 - File lists from the network are checked before anything is written: no absolute paths, `..`, duplicates or links
   that leave the item. A list too long for one frame is held in memory, within fixed limits, until it is complete.
+- A job on several machines (`run --machines`) opens one port of 127.0.0.1 on each of them for as long as it runs. It
+  leads to the program of rank 0, needs no `tunnel` right, and takes connections through the mesh only from the machines
+  of that job. Every program and user of these machines can reach it, as with any loopback port.
 - A tunnel target `127.0.0.1:PORT` makes a service that listens only on loopback reachable to that peer. List only
   what you mean to share. A peer without `tunnel` gets one answer for every target, so it learns nothing about
   `tunnel.allow` or what listens here. A peer with `tunnel` learns which targets are on the list, and for those

@@ -507,6 +507,8 @@ JobMsg =
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
   Adjust { timeout_s: u64 }       // origin -> executor: a new time limit for the running command (Changes on the go)
   Adjusted { timeout_s: u64 }     // executor -> origin: the limit that holds now
+  Ready { host: String }          // executor -> origin: a member has all but its start; its address (Several machines)
+  Go { hosts: Vec<String> }       // origin -> executor: all are ready, start; their addresses by rank
 JobSpec {
   argv: Vec<String>,              // run directly; or
   shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
@@ -524,7 +526,9 @@ JobSpec {
   resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
   window: bool,                   // both sides pace their frames (Window)
   detached: bool,                 // no client waits for it: longer grace, output on disk (Detached jobs)
+  together: Option<Together>,     // one member of a job on several machines (Several machines)
 }
+Together { first: Option<[u8;16]>, rank: u32, members: Vec<String>, gather_s: u64 }   // first: the job of rank 0
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
 ```
 
@@ -920,6 +924,34 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     Files come back only through `outputs`. Each job places by itself, so an array spreads over every node
     with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts;
     `JobList` also has the jobs of it that run or failed, with `batch` set.
+  - **Several machines** (`--machines N|all`, `Detach.machines`, MCP `machines`; 2 to 64): one job whose command runs once
+    on each of N nodes, started together and ended together. Its members are listed as the jobs of an array; the item is
+    the rank, 0 to N-1, and each has an own id. `all` is every node that fits at the start; that number then stays.
+    - **Where**: own nodes only, each at most once, in the order of placement: the best is rank 0. Each must announce
+      `job_together` and meet the needs, `--cpus`, `--gpus` and `--mem`. A capability that needs a runner leaves a node
+      out: the container has a network of its own. So does a sandbox without network, and one of podman. When fewer than
+      N could ever take part, the job is refused with the reason of each node. When they are only busy, it waits as any
+      detached job does. It keeps no room while it waits, and wakes no machine. Not with `--array`, `--each`,
+      `--parallel`, `--cache`, `--on` or `--group`.
+    - **All or none**: each executor takes the slot, the files and the devices, and says `Ready`, again every 5 s. It
+      starts nothing. When all are ready, the origin writes the start to disk and sends each `Go`. When not all are ready
+      within `jobs.gather_s` (120), every member is cancelled and the job waits for a pause of 2 s doubling to 300 s,
+      times a random part from a half to one and a half. So two origins that each hold a node the other needs do not
+      block each other. One origin gathers one such job at a time. An executor without a `Go` lets go by itself 30 s
+      after `gather_s`, as lost. A try without a start is no run.
+    - **Environment**: `SC_RANK`, `SC_MACHINES`, `SC_NODES` (names by rank, with commas), `SC_HOSTS` (the address of each
+      on its default route, in the same order; empty where unknown), `SC_MASTER_ADDR` (127.0.0.1) and `SC_MASTER_PORT`.
+    - **The way to rank 0**: rank 0's executor picks a free port of 127.0.0.1, where its command may listen. Each other
+      executor listens on a port of its own 127.0.0.1 and carries each connection there through the mesh, as a tunnel
+      with the target `job/ID` (Tunnels). A connection waits up to 60 s for rank 0 to listen. The way lasts as long as
+      the command. When a member's daemon restarts, its open connections end and the same port opens again.
+    - **The end**: 0 when every member ended with 0. The first member that ends otherwise ends the others, and the job has
+      its code. `cancel` of the job or of one member ends all. The job ended, or runs again, only once each member's
+      node has ended its command or was silent for it.
+    - **Runs**: `--retries` counts for the whole job. When a node or a transfer was lost, every member starts again, on
+      the nodes that fit then. A member that fails by itself is the end.
+    - **Files** come back only through `outputs`, where `{}` is the rank, as it is in `argv`.
+    - **A restart of the origin**: a job that runs is taken up. One whose members were not all ready starts a new try.
 - **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
   known does not run. Only a caller can know that a command always gives the same, so a result is kept, used and shared
   only between jobs that all asked for it.
@@ -1336,6 +1368,11 @@ with the same "may not open tunnels" and never looks at the target. With `tunnel
 `tunnel.allow` gets "not in tunnel.allow" without a connection attempt; only for a target on the list does the
 peer learn whether something listens. A side that sees a frame out of order, over its window or larger than
 `CHUNK` drops the connection and sends `Error`, so the other side closes too instead of waiting.
+
+A target `job/ID` is the port that this node picked for rank 0 of a running job (Several machines). It needs neither
+`tunnel` nor `tunnel.allow`: only the nodes that the job's origin named as members may open it, and that origin may run
+any command here. Every other node, and every unknown id, gets the same "no job here". No host or port comes from the
+other side.
 
 One peer may have at most 64 connections open through this node at once; its next `Open` gets "too many tunnel
 connections". A connection has no idle timeout, by design: a forwarded database or ssh session may rest for hours.
@@ -2383,6 +2420,7 @@ max_download_mb = 2048          # and at most files.max_files entries per job ba
 orphan_grace_s = 60
 lost_after_s = 300              # silence of its node, until a detached job with a retry left runs again elsewhere
 detach_grace_s = 86400          # the same for a detached job
+gather_s = 120                  # the machines of one job (`run --machines`) may take this long to get ready
 detach_log_mb = 1024
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
@@ -3231,12 +3269,12 @@ shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--d
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared] [--cache[=MAX_AGE]]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
-                    [--parallel N] [--priority N]] -- CMD...
+                    [--parallel N] [--machines N|all] [--priority N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
-shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
+shared-compute jobs log JOB [--follow] [--item ITEM] | jobs wait JOB... [--timeout SECS]
                                                    output and end of a detached job (Jobs, Detached jobs)
 shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--priority N] [--timeout DUR]
                    [--tell | --quiet]

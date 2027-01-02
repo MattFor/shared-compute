@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::Config;
-use sc_proto::{MsgId, TunnelFrame, TunnelMsg};
+use sc_proto::{JobId, MsgId, TunnelFrame, TunnelMsg};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -45,7 +45,15 @@ const REASON_CHARS: usize = 200;
 /// Connections one peer may have open through this node at once.
 pub const MAX_SERVED: usize = 64;
 
+/// A connection to a job's port waits this long for its program to listen: a big one takes a while to start.
+const JOB_LISTENS: Duration = Duration::from_secs(60);
+/// How often it looks.
+const JOB_LOOK: Duration = Duration::from_millis(100);
+/// A target with this prefix is the port that a job opened ([`Tunnels::open_job`]), never an address.
+pub const JOB_TARGET: &str = "job/";
+
 /// Both ends of every tunnel on this node.
+#[derive(Clone)]
 pub struct Tunnels {
 	inner: Arc<Inner>,
 }
@@ -56,6 +64,26 @@ struct Inner {
 	reachable: Reachable,
 	/// Live connections by far node and connection id, both roles.
 	conns: Mutex<HashMap<(String, MsgId), Conn>>,
+	/// The ports that jobs of this node opened.
+	jobs: Mutex<HashMap<JobId, JobPort>>,
+}
+
+/// A port of the loopback that a running job opened, and the nodes that may connect to it.
+struct JobPort {
+	port: u16,
+	from: Vec<String>,
+}
+
+/// Keeps a job's port open.
+pub struct JobOpen {
+	inner: Arc<Inner>,
+	job: JobId,
+}
+
+impl Drop for JobOpen {
+	fn drop(&mut self) {
+		lock(&self.inner.jobs).remove(&self.job);
+	}
 }
 
 /// A connection as `deliver` sees it.
@@ -102,6 +130,7 @@ impl Tunnels {
 				tx: tx.into(),
 				reachable,
 				conns: Mutex::default(),
+				jobs: Mutex::default(),
 			}),
 		}
 	}
@@ -120,7 +149,7 @@ impl Tunnels {
 		let (mut rx, _credit, link) = self.inner.register(key.clone(), false);
 		let r = async {
 			link.send(TunnelMsg::Open { target: target.into() }).await?;
-			opened(node, &mut rx).await
+			opened(node, &mut rx, OPEN_TIMEOUT).await
 		}
 		.await;
 		// Still ours: opened, or no answer yet; either way the far side must let go of the target.
@@ -204,8 +233,40 @@ impl Tunnels {
 		Ok(())
 	}
 
-	/// A tunnel frame arrived from `from` (for `Open`, the daemon already checked `tunnel` permission; the target
-	/// allow-list is checked here).
+	/// Let the nodes `from` connect to `port` of this machine's loopback as to `job`, until the answer is dropped. They
+	/// need no `tunnel` permission: whoever started the job here named them.
+	pub fn open_job(&self, job: JobId, port: u16, from: &[String]) -> JobOpen {
+		let from = from.to_vec();
+		lock(&self.inner.jobs).insert(job, JobPort { port, from });
+		let inner = self.inner.clone();
+		JobOpen { inner, job }
+	}
+
+	/// Carry each connection to `port` of the loopback (0: any free one) to the port that `job` opened on `node`, until
+	/// the sender is dropped. Call it inside the runtime.
+	pub fn reach_job(&self, job: JobId, node: &str, port: u16) -> std::io::Result<(u16, oneshot::Sender<()>)> {
+		let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+		l.set_nonblocking(true)?;
+		let port = l.local_addr()?.port();
+		let l = TcpListener::from_std(l)?;
+		let (stop, stopped) = oneshot::channel();
+		let (notes, mut said) = mpsc::channel::<String>(8);
+		tokio::spawn(async move {
+			while let Some(n) = said.recv().await {
+				tracing::info!("{n}");
+			}
+		});
+		let (t, node, target) = (self.clone(), node.to_string(), format!("{JOB_TARGET}{job}"));
+		tokio::spawn(async move {
+			if let Err(e) = t.serve(l, node, target, stopped, notes).await {
+				tracing::warn!("the way to rank 0 of job {}: {e:#}", job.short());
+			}
+		});
+		Ok((port, stop))
+	}
+
+	/// A tunnel frame arrived from `from` (for `Open`, the daemon already checked `tunnel` permission, unless the target
+	/// is a job's; the target allow-list and the members of the job are checked here).
 	pub fn deliver(&self, from: &str, frame: TunnelFrame) {
 		let key = (from.to_string(), frame.conn);
 		if let TunnelMsg::Open { target } = frame.msg {
@@ -282,7 +343,15 @@ impl Tunnels {
 			.iter()
 			.filter(|((n, _), c)| *n == key.0 && c.served)
 			.count();
-		let refused = if !inner.cfg.tunnel.allow.contains(&target) {
+		let job = target.strip_prefix(JOB_TARGET).map(|id| {
+			let id = id.parse::<JobId>().ok()?;
+			let jobs = lock(&inner.jobs);
+			jobs.get(&id).filter(|j| j.from.contains(&key.0)).map(|j| j.port)
+		});
+		let refused = if job == Some(None) {
+			// The same whether there is no such job or this node is none of its machines.
+			format!("no job here has {} as one of its machines under that id", key.0)
+		} else if job.is_none() && !inner.cfg.tunnel.allow.contains(&target) {
 			format!("{target} is not in tunnel.allow")
 		} else if served >= MAX_SERVED {
 			format!(
@@ -303,10 +372,15 @@ impl Tunnels {
 		let (rx, credit, link) = inner.register(key.clone(), true);
 		tokio::spawn(async move {
 			let r = async {
-				let sock = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
-					.await
-					.map_err(|_| anyhow!("connecting to {target} timed out"))?
-					.with_context(|| format!("connecting to {target}"))?;
+				let sock = match job.flatten() {
+					Some(port) => tokio::time::timeout(JOB_LISTENS, listens(port))
+						.await
+						.map_err(|_| anyhow!("rank 0 does not listen on its port"))?,
+					None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target))
+						.await
+						.map_err(|_| anyhow!("connecting to {target} timed out"))?
+						.with_context(|| format!("connecting to {target}"))?,
+				};
 				link.send(TunnelMsg::Opened).await?;
 				pump(sock, rx, credit, &link).await
 			}
@@ -316,13 +390,23 @@ impl Tunnels {
 	}
 }
 
+/// Connect to `port` of the loopback once something listens there.
+async fn listens(port: u16) -> TcpStream {
+	loop {
+		if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
+			return s;
+		}
+		tokio::time::sleep(JOB_LOOK).await;
+	}
+}
+
 /// The far side's answer to `Open`: `Opened`, or why not.
-async fn opened(node: &str, rx: &mut mpsc::Receiver<TunnelMsg>) -> Result<()> {
-	match tokio::time::timeout(OPEN_TIMEOUT, rx.recv()).await {
+async fn opened(node: &str, rx: &mut mpsc::Receiver<TunnelMsg>, most: Duration) -> Result<()> {
+	match tokio::time::timeout(most, rx.recv()).await {
 		Ok(Some(TunnelMsg::Opened)) => Ok(()),
 		Ok(Some(TunnelMsg::Error { reason })) => Err(far(format!("{node} refused: {}", clean(&reason)))),
 		Ok(_) => Err(far(format!("{node} dropped the connection"))),
-		Err(_) => Err(far(format!("no answer from {node} in {} s", OPEN_TIMEOUT.as_secs()))),
+		Err(_) => Err(far(format!("no answer from {node} in {} s", most.as_secs()))),
 	}
 }
 
@@ -336,7 +420,11 @@ impl Inner {
 				return Err(far(format!("no route to {node}")));
 			}
 			link.send(TunnelMsg::Open { target: target.clone() }).await?;
-			opened(&node, &mut rx).await?;
+			let most = match target.starts_with(JOB_TARGET) {
+				true => OPEN_TIMEOUT + JOB_LISTENS,
+				false => OPEN_TIMEOUT,
+			};
+			opened(&node, &mut rx, most).await?;
 			pump(sock, rx, credit, &link).await
 		}
 		.await;
