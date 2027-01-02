@@ -2000,3 +2000,33 @@ fn a_submit_from_before_the_answer_is_refused_for_as_long_as_it_is_valid() {
 	assert!(late(1, upto, 200) && late(199, upto, 200));
 	assert!(!late(1, upto, 199) && !late(199, upto, 199), "the next one goes");
 }
+
+/// A file that the origin refuses by the rules is named, and its content stays where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_nobody_asked_for_is_named_and_not_sent() {
+	let r = Restarts::new(60, 60, true);
+	fs::write(r.root.join("known.txt"), "old").unwrap();
+	let sent = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+	let s2 = sent.clone();
+	*r.lose.lock().unwrap() = Box::new(move |from, f| {
+		if let JobMsg::Blob { path, .. } = &f.msg
+			&& from == "beta"
+		{
+			s2.lock().unwrap().insert(path.clone());
+		}
+		false
+	});
+	let mut req = r.req("echo new > known.txt; echo 1 > big.bin; echo 2 > .hidden; echo 3 > asked.txt");
+	req.outputs = vec!["asked.txt".into()];
+	let (_, run, mut rx) = r.start(req);
+	let evs = super::load::rest(&mut rx, Vec::new()).await;
+	run.await.unwrap().unwrap();
+	assert_eq!(
+		sent.lock().unwrap().iter().collect::<Vec<_>>(),
+		["asked.txt", "known.txt"]
+	);
+	let skipped = |e: &JobEvent| matches!(e, JobEvent::Skipped { path, .. } if path == "big.bin");
+	assert!(evs.iter().any(skipped), "{evs:?}");
+	assert_eq!(fs::read_to_string(r.root.join("known.txt")).unwrap(), "new\n");
+	assert!(r.root.join("asked.txt").exists() && !r.root.join("big.bin").exists());
+}

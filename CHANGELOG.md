@@ -56,6 +56,7 @@
 - `config set` applies every key at once. No key needs a restart of the daemon any more.
 - Large job inputs and outputs move about four times as fast on a fast link.
 - Plain output of a job arrives several times as fast.
+- A new file that no `--out` names stays on the other machine. Before, its content travelled and was thrown away.
 - A machine with several equal GPUs runs one GPU job on each. Before, it ran one at a time, or all on the same GPU.
 - A paused terminal or a slow disk slows a job down. Before, the job stopped at 64 MiB of waiting data.
 - `handoff now` waits until everything has arrived, and tries the next machine when one cannot open the session.

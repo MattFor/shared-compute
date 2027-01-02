@@ -2868,7 +2868,7 @@ fn mode_here(sent: u32, here: Option<&fs::Metadata>, asked: bool, exec: u32) -> 
 
 /// The artefact rules (DESIGN.md, Artefacts) for a checked path: `asked` when an `outputs` glob matches it, `known`
 /// when the origin has that file already. `Ok(true)` when `outputs` asked for it.
-fn returned(path: &str, link: bool, asked: bool, known: bool, rules: &KeptRules) -> Result<bool, String> {
+pub(crate) fn returned(path: &str, link: bool, asked: bool, known: bool, rules: &KeptRules) -> Result<bool, String> {
 	if asked {
 		return Ok(true);
 	}
@@ -2912,7 +2912,7 @@ pub struct KeptRules {
 }
 
 impl KeptRules {
-	fn of(spec: &JobSpec) -> Self {
+	pub(crate) fn of(spec: &JobSpec) -> Self {
 		Self {
 			outputs: spec.outputs.clone(),
 			return_changed: spec.return_changed,

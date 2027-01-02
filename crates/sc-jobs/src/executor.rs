@@ -6,6 +6,7 @@ use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
 use crate::keep::{self, Control, Keepers, Orders, View};
 use crate::live::Live;
+use crate::origin::{KeptRules, returned};
 use crate::past::{self, Past};
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
@@ -3235,7 +3236,7 @@ async fn bring_back<'a>(
 		None
 	} else {
 		let results = sink.log().map(|l| l.results_from(&root));
-		if let Err(e) = send_artefacts(sink, &root, &files, kill).await {
+		if let Err(e) = send_artefacts(sink, &root, spec, &files, kill).await {
 			if let (End::Stop(Stop::Fail(_) | Stop::Lost(_)), Some(r)) = (&e, results) {
 				r.fail();
 			}
@@ -3627,8 +3628,21 @@ fn collect(spec: &JobSpec, root: &Path, hashes: &mut HashCache) -> Result<Vec<Fi
 }
 
 /// Send the results; a kill (a cancel, the orphan kill, the 64 MiB a log keeps, a stop) stops them, the time limit
-/// never: it ends with the command.
-async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry], kill: &mut KillRx) -> Result<(), End> {
+/// never: it ends with the command. What the origin refuses by the rules is only named.
+async fn send_artefacts(
+	sink: &mut Sink,
+	root: &Path,
+	spec: &JobSpec,
+	files: &[FileEntry],
+	kill: &mut KillRx,
+) -> Result<(), End> {
+	let (rules, known) = (KeptRules::of(spec), spec.manifest.iter().map(|e| e.path.as_str()));
+	let (globs, known) = (rules.globs().map_err(fail)?, known.collect::<HashSet<_>>());
+	// Windows refuses more of a job without inputs, and the origin may be another system.
+	let goes = |e: &FileEntry| {
+		let asked = globs.is_match(&e.path);
+		cfg!(windows) && spec.no_inputs || returned(&e.path, false, asked, known.contains(&*e.path), &rules).is_ok()
+	};
 	let mut start = 0;
 	while start < files.len() {
 		if let Some(k) = *kill.borrow() {
@@ -3642,7 +3656,7 @@ async fn send_artefacts(sink: &mut Sink, root: &Path, files: &[FileEntry], kill:
 		}
 		let batch = &files[start..end];
 		or_kill(kill, sink.send(JobMsg::Artefacts { files: batch.to_vec() })).await?;
-		for e in batch.iter().filter(|e| e.link.is_none()) {
+		for e in batch.iter().filter(|e| e.link.is_none() && goes(e)) {
 			or_kill(kill, run::send_file(sink, root, &e.path, e.size))
 				.await?
 				.map_err(|err| fail(format!("{}: {err}", e.path)))?;

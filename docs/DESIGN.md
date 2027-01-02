@@ -621,7 +621,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   it when the manifest did not list it (a new `build.rs`, `.envrc`, `.venv/bin/activate`), or when any part of its
   path starts with `.` (`.cargo/config.toml`, `.claude/settings.json`), and it never sets an executable bit the
   manifest's copy did not have: what comes back unasked can change files the user already had, never add code that
-  runs here. A file that the executor announced and that did not arrive whole before `Done` is reported as skipped. A
+  runs here. The executor names a file that these rules refuse, and does not send its content. A file that the executor announced and that did not arrive whole before `Done` is reported as skipped. A
   returned symlink, like a file, never replaces something that changed locally during the job. A file
   that replaces one keeps that file's read and write bits; a new file gets no group or other write bit; an exec bit
   lands only where reading is allowed. A name with a control character never comes back, on any OS. One job brings
