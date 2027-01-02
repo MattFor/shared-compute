@@ -864,6 +864,13 @@ impl Origin {
 				None => {}
 			}
 		}
+		// "Never began here" speaks for one run of that daemon, and the job went to the one before.
+		if e.moved.is_some() && frame.seq == 0 && matches!(frame.msg, JobMsg::Rejected { .. }) {
+			frame.msg = JobMsg::Error {
+				reason: "its daemon restarted and lost the job: run it again".into(),
+				lost: true,
+			};
+		}
 		match &frame.msg {
 			JobMsg::Window { taken } => {
 				e.flow.taken(*taken);
@@ -1743,11 +1750,12 @@ impl Shared {
 							self.unheld(ctx.job);
 						}
 						let why = format!("{node}: {}", said(&reason));
+						// One without a number does not say how far the job was.
+						if seq > 0 && !started {
+							bail!(Unstarted { why, lost })
+						}
 						if lost {
 							bail!(Lost(why))
-						}
-						if !started {
-							bail!(Unstarted { why, lost })
 						}
 						bail!(why)
 					}

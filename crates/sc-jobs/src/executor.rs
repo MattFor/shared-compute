@@ -31,6 +31,10 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSema
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+/// Most jobs in each half of `State::gone`, and in `State::never`.
+const GONE_MAX: usize = 50_000;
+/// "It never began here" holds for this long: a `Submit` still on its way, or one that the answer overtook, is refused.
+const NEVER_HOLDS: Duration = Duration::from_secs(30);
 /// How often an executor checks that a job's origin is still reachable.
 const POLL: Duration = Duration::from_millis(250);
 /// The folder of a job without inputs starts with this, beside its origin's workspaces.
@@ -99,6 +103,11 @@ type Keeping = (String, Option<String>, u64);
 #[derive(Default)]
 struct State {
 	jobs: HashMap<JobId, Entry>,
+	/// Jobs over here whose command began, by origin, the newest in the first half: see [`never_began`].
+	// shortcut: it forgets after 50,000 later jobs; keep those its origin never acknowledged when one may come back then.
+	gone: [HashSet<(String, JobId)>; 2],
+	/// Jobs this node said lately never began here, and when: see [`NEVER_HOLDS`].
+	never: HashMap<(String, JobId), Instant>,
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 	workspaces: HashMap<PathBuf, Workspace>,
@@ -564,7 +573,12 @@ impl Executor {
 				}
 				let held_manifest_bytes = manifest_bytes(&spec.manifest);
 				let refusal = pending_refusal(&st, origin, &self.s.cfg().jobs, held_manifest_bytes)
-					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached));
+					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached))
+					.or_else(|| {
+						let said = st.never.get(&(origin.to_string(), job))?;
+						(said.elapsed() < NEVER_HOLDS)
+							.then(|| Refusal::later("its origin was just told that it never began here"))
+					});
 				if let Some(reason) = refusal {
 					let tx = self.s.tx.clone();
 					drop(st);
@@ -647,12 +661,17 @@ impl Executor {
 						log.start(self.s.tx.clone(), origin.into(), job, self.s.reachable.clone());
 					}
 				}
-				(_, JobMsg::Resume { .. }) => {
-					// No task for each: a burst of these costs nothing but the refusals the queue takes.
-					let msg = JobMsg::Error {
-						reason: crate::not_held(job),
-						lost: true,
+				(e, JobMsg::Resume { after }) => {
+					let msg = if e.is_none() && after == 0 && never_began(&mut st, origin, job) {
+						// The origin has no word of it: its `Submit` or the refusal was lost.
+						Refusal::later(format!("job {} never began here", job.short())).msg()
+					} else {
+						JobMsg::Error {
+							reason: crate::not_held(job),
+							lost: true,
+						}
 					};
+					// No task for each: a burst of these costs nothing but the refusals the queue takes.
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
 				(Some(e), msg) => {
@@ -1311,6 +1330,18 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 	(held.saturating_add(new_manifest_bytes) > max).then(|| manifests_full(jobs, new_manifest_bytes))
 }
 
+/// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none does for
+/// [`NEVER_HOLDS`].
+fn never_began(st: &mut State, origin: &str, job: JobId) -> bool {
+	let it = (origin.to_string(), job);
+	st.never.retain(|_, said| said.elapsed() < NEVER_HOLDS);
+	let never = !st.gone.iter().any(|g| g.contains(&it)) && st.never.len() < GONE_MAX;
+	if never {
+		st.never.insert(it, Instant::now());
+	}
+	never
+}
+
 fn reject_submission(tx: FrameTx, origin: String, job: JobId, why: Refusal) {
 	tokio::spawn(async move {
 		let mut sink = Sink::remote(tx, &origin, job);
@@ -1472,6 +1503,7 @@ async fn job_task(
 		group: group.as_ref(),
 	};
 	let res = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink).await;
+	let began = lock(&s.st).jobs.get(&job).is_some_and(|e| e.started);
 	let ended = tokio::time::Instant::now();
 	let over = s.cfg.over(ended, |j| grace_s(j, detached));
 	tokio::pin!(over);
@@ -1573,7 +1605,17 @@ async fn job_task(
 		let until = kept.then_some(over);
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
-	lock(&s.st).jobs.remove(&job);
+	{
+		let mut st = lock(&s.st);
+		st.jobs.remove(&job);
+		if began {
+			if st.gone[0].len() >= GONE_MAX {
+				st.gone.swap(0, 1);
+				st.gone[0].clear();
+			}
+			st.gone[0].insert((origin.clone(), job));
+		}
+	}
 	s.ended.notify_one();
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {

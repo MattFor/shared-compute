@@ -495,12 +495,23 @@ async fn only_the_jobs_origin_takes_it_up_and_the_refusal_says_nothing_more() {
 			msg: JobMsg::Resume { after: 0 },
 		},
 	);
+	let never = |f: &JobFrame, job: JobId| {
+		let JobMsg::Rejected { reason, later } = &f.msg else {
+			panic!("{}", crate::job_msg_name(&f.msg))
+		};
+		assert_eq!(
+			(reason, later),
+			(&format!("job {} never began here", job.short()), &Some(true))
+		);
+	};
 	let (to, f) = frame(&mut rx).await;
-	assert_eq!((to.as_str(), refusal(&f)), ("gamma", crate::not_held(job).as_str()));
+	assert_eq!(to, "gamma");
+	never(&f, job);
 	let other = JobId::random();
 	deliver(&e, other, 1, JobMsg::Resume { after: 0 });
 	let (to, f) = frame(&mut rx).await;
-	assert_eq!((to.as_str(), refusal(&f)), ("alpha", crate::not_held(other).as_str()));
+	assert_eq!(to, "alpha");
+	never(&f, other);
 
 	// Another node's `Got` lets nothing go.
 	e.deliver(
@@ -1634,8 +1645,18 @@ async fn a_job_taken_up_says_whether_its_command_began() {
 		reason: "the origin's daemon restarted while it sent this job's files: run the job again".into(),
 		lost: false,
 	};
+	let cut = || JobMsg::Error {
+		reason: "2 files never arrived".into(),
+		lost: true,
+	};
 	for (frames, unstarted) in [
 		(vec![(1, accepted()), (2, over())], true),
+		(vec![(1, accepted()), (2, cut())], true),
+		(vec![(1, accepted()), (2, started()), (3, cut())], false),
+		// It holds no such job, and may have run it.
+		(vec![(0, cut())], false),
+		// It gave up sending its frames again, and the command may run.
+		(vec![(1, accepted()), (0, over())], false),
 		// The executor cannot send the lost frame again.
 		(vec![(1, accepted()), (3, over()), (0, over())], false),
 		(vec![(1, accepted()), (2, started()), (3, over())], false),
@@ -1783,4 +1804,84 @@ fn a_start_takes_up_every_detached_job() {
 	let loaded = crate::resume::load(&paths);
 	let detached = loaded.iter().filter(|l| l.1.detached).count();
 	assert_eq!((detached, loaded.len() - detached), (1_200, 1_024));
+}
+
+/// A daemon that goes around the `Submit`, or before it has the answer, lost no run: the next one hears that the command
+/// never began, whatever the executor had said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_answer_went_with_its_daemon_never_began() {
+	// `Submit` never left; the refusal of a full node was lost.
+	for full in [false, true] {
+		let r = Restarts::new(60, 60, true);
+		let lost = Arc::new(AtomicBool::new(false));
+		let l2 = lost.clone();
+		*r.lose.lock().unwrap() = Box::new(move |_, f| {
+			let it = match f.msg {
+				JobMsg::Submit(_) => !full,
+				JobMsg::Rejected { .. } => full,
+				_ => false,
+			};
+			l2.fetch_or(it, Ordering::SeqCst);
+			it
+		});
+		if full {
+			r.exec.drain(true);
+		}
+		let mut req = r.req("touch ran");
+		req.detach = Some(Default::default());
+		let (job, run, _rx) = r.start(req.clone());
+		eventually("the frame to be lost", || lost.load(Ordering::SeqCst)).await;
+		run.abort();
+		*r.lose.lock().unwrap() = Box::new(|_, _| false);
+		let (run, _rx) = r.take_up(job);
+		let e = run.await.unwrap().unwrap_err();
+		assert!(
+			e.downcast_ref::<crate::NotNow>().is_some_and(|n| n.later),
+			"{full}: {e:#}"
+		);
+		// The answer may come twice, or overtake a `Submit`: it holds for a while.
+		r.exec.drain(false);
+		let o = r.origin();
+		let e = o.run(job, req, r.nodes.clone(), mpsc::channel(64).0).await.unwrap_err();
+		assert!(format!("{e:#}").contains("just told"), "{e:#}");
+	}
+}
+
+/// A command that began is a lost run, however little its origin heard: its executor let go of the job, or is another run
+/// of its daemon now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_began_is_lost_though_its_origin_heard_nothing() {
+	let r = Restarts::new(60, 0, true);
+	*r.lose.lock().unwrap() = Box::new(|from, _| from == "beta");
+	let ran = r.root.join("ran");
+	let mut req = r.req(&format!("touch '{}'", ran.display()));
+	(req.no_inputs, req.return_changed) = (true, false);
+	let (job, run, _rx) = r.start(req);
+	eventually("it to end and go", || ran.exists() && r.exec.running().is_empty()).await;
+	run.abort();
+	*r.lose.lock().unwrap() = Box::new(|_, _| false);
+	let (run, _rx) = r.take_up(job);
+	let e = run.await.unwrap().unwrap_err();
+	assert!(!e.is::<crate::NotNow>() && !e.is::<crate::Unstarted>(), "{e:#}");
+
+	let home = tempfile::tempdir().unwrap();
+	let (o, paths, _out, req) = lone_origin(home.path());
+	let rec = crate::resume::Record {
+		executor: "beta".into(),
+		root: req.root.clone(),
+		cwd: req.cwd.clone(),
+		instance: 1,
+		..Default::default()
+	};
+	crate::resume::save(&paths, job, &rec).unwrap();
+	o.take_up();
+	let run = o.attach(job, mpsc::channel(64).0).unwrap();
+	o.node_instance("beta", 2);
+	let msg = JobMsg::Rejected {
+		reason: "never began here".into(),
+		later: Some(true),
+	};
+	o.deliver("beta", JobFrame { job, seq: 0, msg });
+	let e = run.await.unwrap_err();
+	assert!(!e.is::<crate::NotNow>(), "{e:#}");
 }

@@ -807,7 +807,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
-    A job whose daemon went while it sent the files never began: it goes again, and that is no run.
+    A job whose command never began goes again, and that is no run: its daemon went before the `Submit` left, before it
+    had the refusal or while it sent the files, or the files did not arrive. After 3 such tries with files it has failed
+    or counts as a lost run. Only an `Error` with a number, and no gap before it, says that the command never began.
     The next run waits 2 s, doubling up to 60 s, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
@@ -1053,8 +1055,13 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     frames again and again gets 16 replays, each kept in the outbox at most once. An honest origin acknowledges
     what a replay brings, so a link that drops often does not end a long job. Results are acknowledged only at the
     end: the 4.25 GiB holds the results of a job at the default `max_download_mb` twice, with their envelopes. A
-    `Resume` for a job it does not hold for that origin gets `Error` with `seq` 0, without custody, the same text
-    whether the job is another node's or none.
+    `Resume` for a job it does not hold for that origin gets an answer with `seq` 0, without custody, the same
+    whether the job is another node's or none. That is `Rejected` (`later`) for an `after` of 0 when no command of that
+    job began under this daemon: the `Submit` or the refusal was lost with the origin's daemon, and a detached job goes
+    again without a run counted. For 30 s after that answer the executor refuses a `Submit` of the job: one still on its way, or one that the
+    answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
+    began, or more. An origin that knows of a
+    newer `instance` of the executor takes the `Rejected` for a lost run too.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 

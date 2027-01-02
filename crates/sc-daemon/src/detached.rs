@@ -517,8 +517,12 @@ impl Batch {
 			return None;
 		} else if disk_full(e) {
 			return Some(REFUSED_MS.1);
-		} else if e.is::<Unstarted>() && (array || taken_up) {
-			// A file that changed since the array's manifest was built, or a daemon that went while it sent the files.
+		} else if e
+			.downcast_ref::<Unstarted>()
+			.is_some_and(|u| u.lost || array || taken_up)
+		{
+			// An input that did not arrive, a file that changed since the array's manifest was built, or a daemon that
+			// went while it sent the files.
 			true
 		} else {
 			return None;
@@ -2552,6 +2556,12 @@ mod tests {
 		assert!(fresh(&[]).again(0, &unstarted(), false, true).is_some());
 		assert!(fresh(&["a"]).again(0, &unstarted(), false, false).is_some());
 		assert!(fresh(&[]).again(0, &unstarted(), false, false).is_none());
+		let (why, lost) = ("x".into(), true);
+		let cut = anyhow::Error::from(Unstarted { why, lost });
+		assert!(
+			fresh(&[]).again(0, &cut, false, false).is_some(),
+			"its files did not arrive"
+		);
 		assert!(fresh(&[]).again(0, &unstarted(), true, true).is_none(), "it began");
 		let mut b = fresh(&[]);
 		b.set(&[0], |t| t.at = At::Running).unwrap();
