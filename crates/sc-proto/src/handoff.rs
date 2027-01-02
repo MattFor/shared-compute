@@ -76,6 +76,9 @@ pub struct Opened {
 	/// The node asked to open it, filled in by the source for its person.
 	#[serde(skip_serializing_if = "String::is_empty")]
 	pub node: String,
+	/// `Planned::model`, when the session was started with it. An older node leaves it empty.
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub model: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -102,6 +105,8 @@ pub struct Planned {
 	pub files: String,
 	/// Detached jobs of the session that still run or wait, one line each.
 	pub jobs: Vec<String>,
+	/// The model to start the agent with: a plain name, which the target checks. Empty: that machine's default.
+	pub model: String,
 }
 
 /// Longest `Planned::brief`, in bytes.

@@ -104,6 +104,9 @@ pub enum ApiRequest {
 		/// environment value.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		reason: Option<String>,
+		/// The model the session runs on, when the hook's input names it.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		model: Option<String>,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -348,6 +351,12 @@ pub enum ApiRequest {
 		brief: String,
 		/// Bring the folder in step with a workspace pass first, where both nodes allow it.
 		sync: bool,
+		/// The model to start the agent with; `None`: the old session's, when known.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		model: Option<String>,
+		/// Seconds without a sign of life of the target after which it stops; `None`: `[handoff] wait_s`.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		wait_s: Option<u64>,
 	},
 	/// Take no new jobs here (`on`), or take them again; running ones go on. Until the daemon restarts.
 	Drain {

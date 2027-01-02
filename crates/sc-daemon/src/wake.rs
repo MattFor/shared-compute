@@ -44,6 +44,8 @@ struct Sess {
 	/// Its agent process.
 	pid: Option<u32>,
 	pane: Option<Pane>,
+	/// The model it runs on, as its hooks last named it.
+	model: Option<String>,
 	/// The live waiter's number.
 	waiter: Option<u64>,
 	/// Wakes within the last hour, oldest first.
@@ -68,6 +70,7 @@ impl Sess {
 			at_ms: 0,
 			pid: None,
 			pane: None,
+			model: None,
 			waiter: None,
 			wakes: VecDeque::new(),
 			boot: None,
@@ -229,6 +232,18 @@ impl Wake {
 	/// A session's tmux pane and when its hooks last reported (wall clock, ms), as handoff stages it.
 	pub(crate) fn seen(&self, k: &Key) -> Option<(Option<Pane>, u64)> {
 		self.sessions.get(k).map(|s| (s.pane.clone(), s.at_ms))
+	}
+
+	/// The model a session runs on, when its hooks named it.
+	pub(crate) fn model(&self, k: &Key) -> Option<String> {
+		self.sessions.get(k)?.model.clone()
+	}
+
+	/// A hook of session `k` named its model.
+	pub(crate) fn set_model(&mut self, k: &Key, model: String) {
+		if let Some(s) = self.sessions.get_mut(k).filter(|_| sc_agents::plain_model(&model)) {
+			s.model = Some(model);
+		}
 	}
 
 	/// Why native wake was last found off here, for `status`.

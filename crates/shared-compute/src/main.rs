@@ -376,6 +376,15 @@ struct HandoffTo {
 	/// Agent to open; default: the session's own.
 	#[arg(long, value_name = "NAME")]
 	agent: Option<String>,
+	/// Model the successor starts with, as its agent names it; default: the one this session runs on where that is
+	/// known (Claude Code, Codex), else that machine's default.
+	#[arg(long, value_name = "NAME")]
+	model: Option<String>,
+	/// Stop after SECS without a sign of life of the target; default: `[handoff] wait_s`.
+	#[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(
+		sc_config::HANDOFF_WAIT_S.0..=sc_config::HANDOFF_WAIT_S.1
+	))]
+	wait: Option<u64>,
 	/// Start a new conversation from the record and the brief instead of resuming.
 	#[arg(long)]
 	fresh: bool,

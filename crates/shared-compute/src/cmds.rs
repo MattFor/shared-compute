@@ -380,6 +380,7 @@ async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
 			person: false,
 			notes: false,
 			reason: None,
+			model: None,
 		})
 		.await;
 }
@@ -605,6 +606,8 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 		fresh: to.fresh,
 		brief,
 		sync: !to.no_sync,
+		model: to.model,
+		wait_s: to.wait,
 	})
 	.await?;
 	loop {

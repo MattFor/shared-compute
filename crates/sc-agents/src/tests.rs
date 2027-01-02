@@ -1011,3 +1011,61 @@ fn claude_default_mode_is_taken_only_as_one_named_word_from_a_small_settings_fil
 		);
 	}
 }
+
+#[test]
+fn a_model_goes_on_the_command_line_before_the_prompt_and_only_by_a_plain_name() {
+	let argv = |a, model| interactive_argv(a, None, None, "go", "default", model).unwrap();
+	let long = "m".repeat(101);
+	for a in ["claude", "codex", "copilot", "cursor", "vibe", "agy"] {
+		assert_eq!(argv(a, Some("opus[1m]"))[1..3], ["--model", "opus[1m]"], "{a}");
+		for bad in ["-x", "--yolo", "a b", "", "a\nb", "$(x)", long.as_str()] {
+			assert_eq!(argv(a, Some(bad)), argv(a, None), "{a} {bad:?}");
+		}
+	}
+	let resumed = interactive_argv("claude", Some("0e3f"), None, "go", "plan", Some("haiku")).unwrap();
+	assert_eq!(
+		resumed,
+		[
+			"claude",
+			"--model",
+			"haiku",
+			"--permission-mode",
+			"plan",
+			"--resume",
+			"0e3f",
+			"go"
+		]
+	);
+}
+
+#[test]
+fn the_model_of_a_session_comes_from_its_main_thread() {
+	let input = |v: serde_json::Value| hook_model("claude", &v);
+	assert_eq!(input(json!({"model": "sonnet[1m]"})).as_deref(), Some("sonnet[1m]"));
+	assert_eq!(input(json!({"model": "haiku", "agent_id": "x"})), None, "a subagent's");
+	assert_eq!(input(json!({"model": "-p"})), None);
+	assert_eq!(hook_model("copilot", &json!({"model": "x"})), None);
+
+	let d = tempfile::tempdir().unwrap();
+	let f = d.path().join("t.jsonl");
+	let line = |model: &str, side: bool| {
+		format!(
+			"{}\n",
+			json!({"type": "assistant", "isSidechain": side, "message": {"model": model}})
+		)
+	};
+	let all = [
+		line("claude-old", false),
+		line("claude-haiku-5-5", false),
+		line("claude-side", true),
+		line("<synthetic>", false),
+		"{\"type\":\"user\",\"message\":{\"model\":\"typed\"}}\n{\"half".into(),
+	];
+	std::fs::write(&f, all.concat()).unwrap();
+	assert_eq!(claude_model(&f).as_deref(), Some("claude-haiku-5-5"));
+	// A long one: only its end is read, which begins within a line.
+	std::fs::write(&f, format!("{}{}", "x".repeat(3 << 20), all.concat())).unwrap();
+	assert_eq!(claude_model(&f).as_deref(), Some("claude-haiku-5-5"));
+	std::fs::write(&f, "{}\n").unwrap();
+	assert_eq!(claude_model(&f), None);
+}

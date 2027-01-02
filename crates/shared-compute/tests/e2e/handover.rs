@@ -239,6 +239,14 @@ fn handoff_to_takes_the_session_it_runs_in_and_says_how_to_start_one_by_hand() {
 	// Nothing opened, so nothing follows.
 	assert!(holds(a, OLD, "unread").is_some());
 
+	let o = a.sc(&["handoff", "to", "a", "--session", OLD, "--model", "a b"]);
+	assert!(
+		o.stderr.contains("--model takes the plain name of a model"),
+		"{}",
+		all(&o)
+	);
+	let o = a.sc(&["handoff", "to", "a", "--session", OLD, "--wait", "4"]);
+	assert!(o.stderr.contains("5..=55"), "{}", all(&o));
 	let o = a.sc(&["handoff", "to", "nowhere", "--session", OLD]);
 	assert!(o.stderr.contains("there is no node nowhere"), "{}", all(&o));
 	let o = a.sc(&["handoff", "to", "a", "--session", "claude:ffff"]);
@@ -267,6 +275,9 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 	}
 	assert!(find_file(&c.path("state/handoff"), "transcript.jsonl").is_none());
 	a.ok(&["send", OLD, "sent before"]);
+	let mut all_turns = std::fs::read_to_string(&p.transcript).unwrap();
+	all_turns += "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku-5-5\"}}\n";
+	std::fs::write(&p.transcript, all_turns).unwrap();
 	let started = Instant::now();
 	let o = a.ok(&["handoff", "to", "c", "--session", OLD, "--brief", "Go on."]);
 	eprintln!(
@@ -281,7 +292,7 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 	let args = args(c);
 	assert!(
 		args.contains(&format!(
-			"\n--permission-mode\nauto\n--resume\n{ID}\n[shared-compute] This session takes over"
+			"\n--model\nclaude-haiku-5-5\n--permission-mode\nauto\n--resume\n{ID}\n[shared-compute] This session takes over"
 		)),
 		"{args}"
 	);
@@ -524,10 +535,30 @@ fn messages_wait_until_the_successors_node_has_room() {
 
 #[test]
 fn handoff_now_starts_a_new_session_when_the_transcript_is_too_long() {
-	let Some(p) = Pair::new() else { return };
+	// b takes less than a sends.
+	let Some(p) = Pair::build(false, |n, c| {
+		if n == "b" {
+			c.handoff.transcript_mb = 1;
+		}
+	}) else {
+		return;
+	};
 	p.prompt();
-	let f = std::fs::File::options().write(true).open(&p.transcript).unwrap();
-	f.set_len((64 << 20) + 1).unwrap();
+	std::fs::write(&p.transcript, "{\"n\":1}\n".repeat(200_000)).unwrap();
+	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
+	assert!(
+		o.stderr.contains("or its [handoff] transcript_mb smaller"),
+		"{}",
+		all(&o)
+	);
+	// It holds at once.
+	p.a.ok(&["config", "set", "handoff.transcript_mb", "1"]);
+	let o = p.a.sc(&["handoff", "to", "b", "--session", OLD]);
+	assert!(
+		o.stderr.contains("over 1.0 MB ([handoff] transcript_mb)"),
+		"{}",
+		all(&o)
+	);
 	let o = p.a.ok(&["handoff", "now"]);
 	assert!(o.stdout.contains("(new session; the transcript is "), "{}", all(&o));
 	assert!(o.stdout.contains("so it stayed on a)"), "{}", all(&o));
@@ -560,13 +591,18 @@ fn another_agent_starts_fresh_and_gets_the_messages_once_its_hook_names_it() {
 		OLD,
 		"--agent",
 		"codex",
+		"--model",
+		"gpt-x",
 		"--brief",
 		"Go on.",
 	]);
 	assert!(o.stdout.contains("(new session)"), "{}", all(&o));
 	until("codex to start", || b.path("codex-args").is_file());
 	let first = std::fs::read_to_string(b.path("codex-args")).unwrap();
-	assert!(first.starts_with("[shared-compute] This session takes over"), "{first}");
+	assert!(
+		first.starts_with("--model\ngpt-x\n[shared-compute] This session takes over"),
+		"{first}"
+	);
 	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
 	assert!(record.contains("> transcript of that session: "), "{record}");
 	assert!(!record.contains("permission mode"), "{record}");

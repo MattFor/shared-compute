@@ -578,6 +578,10 @@ the record names.
 - The old session keeps running: close it when it is no longer needed. Its unread and later messages go to the successor
   for 7 days, until a person types in the old one.
 - When something fails, the command says at which step, the old session is as it was, and the command can run again.
+- `--model NAME` picks the model the successor starts with. Without it, a Claude Code or Codex session keeps the one it
+  runs on.
+- When the other machine stays silent for 15 s, the handover stops and says so: nothing here changed. `--wait SECS` (5 to
+  55) sets another time for one call, and `shared-compute config set handoff.wait_s SECS` for all.
 - `shared-compute handoff now` moves every live session to the best own machine the same way.
 
 The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the

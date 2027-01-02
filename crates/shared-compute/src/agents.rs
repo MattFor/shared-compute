@@ -89,6 +89,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			person,
 			notes: shows,
 			reason,
+			model: sc_agents::hook_model(a.name(), input),
 		})
 		.await
 		.ok()?

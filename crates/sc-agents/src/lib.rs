@@ -7,7 +7,7 @@ use sc_proto::api::{Activity, InboxItem, Pane};
 use sc_proto::{SessionInfo, now_ms};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
-use std::io::{BufRead, Read, Seek};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// One coding agent.
@@ -135,15 +135,17 @@ pub fn agent_names() -> Vec<&'static str> {
 /// (a UUID) where the agent takes one (Claude Code). Claude Code starts in permission mode
 /// `claude_mode` (a value of this machine's config): resumed without it, it would take the mode its transcript
 /// recorded. The others get no permission flags and run with this machine's own defaults, since none resumes.
-/// `None` for an agent this does not know. Antigravity takes no first prompt.
+/// With `model`, a [`plain_model`], it runs on that one. `None` for an agent this does not know. Antigravity takes no
+/// first prompt.
 pub fn interactive_argv(
 	name: &str,
 	resume: Option<&str>,
 	new_id: Option<&str>,
 	prompt: &str,
 	claude_mode: &str,
+	model: Option<&str>,
 ) -> Option<Vec<String>> {
-	let v: Vec<&str> = match (name, resume) {
+	let mut v: Vec<&str> = match (name, resume) {
 		// An id that starts with a hex digit can never be read as an option.
 		("claude", Some(id)) if id.starts_with(|c: char| c.is_ascii_hexdigit()) => {
 			vec!["claude", "--permission-mode", claude_mode, "--resume", id, prompt]
@@ -161,7 +163,45 @@ pub fn interactive_argv(
 		("antigravity" | "agy", _) => vec!["agy"],
 		_ => return None,
 	};
+	if let Some(m) = model.filter(|m| plain_model(m)) {
+		// Every one of these takes it, before the prompt.
+		v.splice(1..1, ["--model", m]);
+	}
 	Some(v.into_iter().map(String::from).collect())
+}
+
+/// Whether `s` can be a model's name and nothing else on a command line: at most 100 letters, digits and `-_.:/@[]`,
+/// a letter or digit first.
+pub fn plain_model(s: &str) -> bool {
+	s.len() <= 100
+		&& s.starts_with(|c: char| c.is_ascii_alphanumeric())
+		&& s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+}
+
+/// The model the main thread of a session runs on, when its agent's hook `input` names it (Claude Code, with the tag
+/// of its context size, and Codex: HOOKS.md).
+pub fn hook_model(agent: &str, input: &Value) -> Option<String> {
+	let m = input.get("model")?.as_str()?;
+	(matches!(agent, "claude" | "codex") && subagent(input).is_none() && plain_model(m)).then(|| m.to_string())
+}
+
+/// The model that wrote the last answer in the Claude Code transcript at `path`, when its last MiB has one.
+pub fn claude_model(path: &Path) -> Option<String> {
+	const LAST: u64 = 1 << 20;
+	let mut f = std::fs::File::open(path).ok()?;
+	let from = f.metadata().ok()?.len().saturating_sub(LAST);
+	f.seek(SeekFrom::Start(from)).ok()?;
+	let mut buf = Vec::new();
+	f.take(LAST).read_to_end(&mut buf).ok()?;
+	buf.rsplit(|b| *b == b'\n').find_map(|line| {
+		let v: Value = serde_json::from_slice(line).ok()?;
+		let own = v["type"] == "assistant" && v["isSidechain"] != true;
+		// An error that Claude Code itself wrote has the model `<synthetic>`.
+		v["message"]["model"]
+			.as_str()
+			.filter(|m| own && plain_model(m))
+			.map(String::from)
+	})
 }
 
 /// Where Claude Code keeps the transcript of session `id` started in folder `cwd` inside config folder `cfg_dir`.

@@ -168,6 +168,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			person,
 			notes,
 			reason,
+			model,
 		} => {
 			if let Some(r) = reason {
 				tracing::debug!(agent = %session.agent, "hook found no agent process: {}", sc_config::text::one_line(&r, 200));
@@ -192,6 +193,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Ok(()) => {
 					crate::handoff::seen(node, &session, pane.as_ref(), person);
 					crate::wake::report(node, &session, activity, pane, person);
+					if let Some(m) = model {
+						lock(&node.wake).set_model(&(session.agent.clone(), session.id.clone()), m);
+					}
 					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
 					match hint {
@@ -412,6 +416,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			fresh,
 			brief,
 			sync,
+			model,
+			wait_s,
 		} => {
 			let session = match crate::handoff::session_here(node, &session) {
 				Ok(s) => s,
@@ -424,6 +430,8 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				fresh,
 				brief,
 				sync,
+				model,
+				wait_s,
 			};
 			let (tx, mut rx) = mpsc::channel(16);
 			// A task of its own: a client that goes away does not stop a handover half way.

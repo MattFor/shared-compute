@@ -137,6 +137,7 @@ impl Home {
 			person: false,
 			notes: true,
 			reason: None,
+			model: None,
 		};
 		match self.ask(req).await {
 			ApiResponse::Registered { notes, .. } => notes.into_iter().map(|n| n.text).collect(),

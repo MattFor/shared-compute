@@ -3,6 +3,9 @@
 use super::*;
 use sc_proto::api::{Candidate, NodeStatus};
 
+/// `[handoff] transcript_mb` as it comes.
+const LONGEST: u64 = 64 << 20;
+
 fn cand(node: &str, score: f64, eligible: bool) -> Candidate {
 	Candidate {
 		node: node.into(),
@@ -92,40 +95,52 @@ fn only_whole_new_lines_of_a_transcript_go_and_a_shorter_file_starts_again() {
 	let d = tempfile::tempdir().unwrap();
 	let p = d.path().join("t.jsonl");
 	std::fs::write(&p, "one\ntwo\nthr").unwrap();
-	assert_eq!(transcript_tail(&p, 0, ROUND_BYTES), Some((0, b"one\ntwo\n".to_vec())));
-	assert_eq!(transcript_tail(&p, 4, ROUND_BYTES), Some((4, b"two\n".to_vec())));
-	assert_eq!(transcript_tail(&p, 8, ROUND_BYTES), None);
+	assert_eq!(
+		transcript_tail(&p, 0, ROUND_BYTES, LONGEST),
+		Some((0, b"one\ntwo\n".to_vec()))
+	);
+	assert_eq!(
+		transcript_tail(&p, 4, ROUND_BYTES, LONGEST),
+		Some((4, b"two\n".to_vec()))
+	);
+	assert_eq!(transcript_tail(&p, 8, ROUND_BYTES, LONGEST), None);
 	// At most `max` bytes, cut back to a whole line.
-	assert_eq!(transcript_tail(&p, 0, 6), Some((0, b"one\n".to_vec())));
+	assert_eq!(transcript_tail(&p, 0, 6, LONGEST), Some((0, b"one\n".to_vec())));
 	// Written anew and shorter than what was sent: from the start.
 	std::fs::write(&p, "x\n").unwrap();
-	assert_eq!(transcript_tail(&p, 8, ROUND_BYTES), Some((0, b"x\n".to_vec())));
-	assert_eq!(transcript_tail(&d.path().join("missing"), 0, ROUND_BYTES), None);
+	assert_eq!(transcript_tail(&p, 8, ROUND_BYTES, LONGEST), Some((0, b"x\n".to_vec())));
+	assert_eq!(
+		transcript_tail(&d.path().join("missing"), 0, ROUND_BYTES, LONGEST),
+		None
+	);
 }
 
 #[test]
 fn a_part_is_written_only_where_it_fits_and_only_for_a_known_session() {
 	let d = tempfile::tempdir().unwrap();
 	let dir = d.path();
-	assert_eq!(take_part(dir, StagedFile::Transcript, 0, b"a\n"), Err(0));
+	assert_eq!(take_part(dir, StagedFile::Transcript, 0, b"a\n", LONGEST), Err(0));
 	std::fs::write(dir.join("state.json"), "{}").unwrap();
-	assert_eq!(take_part(dir, StagedFile::Transcript, 0, b"a\n"), Ok(()));
-	assert_eq!(take_part(dir, StagedFile::Transcript, 2, b"b\n"), Ok(()));
+	assert_eq!(take_part(dir, StagedFile::Transcript, 0, b"a\n", LONGEST), Ok(()));
+	assert_eq!(take_part(dir, StagedFile::Transcript, 2, b"b\n", LONGEST), Ok(()));
 	// A gap: the answer says how much is held.
-	assert_eq!(take_part(dir, StagedFile::Transcript, 9, b"c\n"), Err(4));
+	assert_eq!(take_part(dir, StagedFile::Transcript, 9, b"c\n", LONGEST), Err(4));
 	// Sent again from an earlier offset: the file is cut there.
-	assert_eq!(take_part(dir, StagedFile::Transcript, 2, b"z\n"), Ok(()));
+	assert_eq!(take_part(dir, StagedFile::Transcript, 2, b"z\n", LONGEST), Ok(()));
 	assert_eq!(std::fs::read(dir.join("transcript.jsonl")).unwrap(), b"a\nz\n");
 	// A patch starts again at 0.
-	take_part(dir, StagedFile::Patch, 0, b"long patch").unwrap();
-	take_part(dir, StagedFile::Patch, 0, b"short").unwrap();
+	take_part(dir, StagedFile::Patch, 0, b"long patch", LONGEST).unwrap();
+	take_part(dir, StagedFile::Patch, 0, b"short", LONGEST).unwrap();
 	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"short");
 	// A changed patch goes on after the bytes both share; an empty part cuts it.
-	take_part(dir, StagedFile::Patch, 3, b"ve").unwrap();
+	take_part(dir, StagedFile::Patch, 3, b"ve", LONGEST).unwrap();
 	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"shove");
-	take_part(dir, StagedFile::Patch, 2, b"").unwrap();
+	take_part(dir, StagedFile::Patch, 2, b"", LONGEST).unwrap();
 	assert_eq!(std::fs::read(dir.join("work.patch")).unwrap(), b"sh");
-	assert_eq!(take_part(dir, StagedFile::Patch, 0, &vec![0; PATCH_MAX + 1]), Err(2));
+	assert_eq!(
+		take_part(dir, StagedFile::Patch, 0, &vec![0; PATCH_MAX + 1], LONGEST),
+		Err(2)
+	);
 }
 
 #[test]
@@ -372,7 +387,7 @@ fn a_go_acts_only_fresh_from_the_newest_run_and_once() {
 	assert!(claim(d.path(), &key, 7, now + 1).is_none(), "a replay");
 	// A part or `Keep` that arrives after the claim changes nothing of the session being opened.
 	assert_eq!(
-		take_part(&d.path().join(&key), StagedFile::Transcript, 0, b"late\n"),
+		take_part(&d.path().join(&key), StagedFile::Transcript, 0, b"late\n", LONGEST),
 		Err(0)
 	);
 	keep_only(d.path(), &BTreeSet::new());
@@ -555,7 +570,7 @@ fn the_patch_applies_whatever_the_diff_settings_of_the_repository() {
 fn a_resume_id_never_reaches_the_agent_as_an_option() {
 	// The id comes from the source's record; hex digits and `-` pass the check in `open`.
 	for id in ["-d", "-c", "--add-dir"] {
-		if let Some(argv) = sc_agents::interactive_argv("claude", Some(id), None, "p", "default") {
+		if let Some(argv) = sc_agents::interactive_argv("claude", Some(id), None, "p", "default", None) {
 			assert!(!argv.iter().any(|a| a == id), "{argv:?}");
 		}
 	}
@@ -635,7 +650,7 @@ fn a_new_session_gets_a_uuid_and_the_command_by_hand_survives_a_shell() {
 	let parts: Vec<usize> = id.split('-').map(str::len).collect();
 	assert_eq!(parts, [8, 4, 4, 4, 12]);
 	assert!(id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) && &id[14..15] == "4");
-	let argv = sc_agents::interactive_argv("claude", None, Some(&id), "it's here", "plan").unwrap();
+	let argv = sc_agents::interactive_argv("claude", None, Some(&id), "it's here", "plan", None).unwrap();
 	assert_eq!(argv[..5], ["claude", "--permission-mode", "plan", "--session-id", &id]);
 	if cfg!(unix) {
 		let cmd = plan::by_hand("/p", &argv);
@@ -1117,6 +1132,26 @@ fn a_session_goes_one_way_at_a_time() {
 	assert!(h.moves("k"), "a shutdown leaves it behind");
 	h.moved.insert("k".into());
 	assert!(!h.moves("k"), "its target was asked already");
+}
+
+/// What a slow link still carries counts as a sign of life; what is asked again and again into a dead one does not.
+#[test]
+fn only_a_queue_that_empties_breaks_the_silence() {
+	let wait = Duration::from_millis(40);
+	let pause = || std::thread::sleep(Duration::from_millis(15));
+	let mut s = plan::Silence::new(wait);
+	for queued in (0..8).rev() {
+		assert!(!s.too_long(queued), "{queued}");
+		pause();
+	}
+	let mut s = plan::Silence::new(wait);
+	let mut dead = false;
+	for n in 0..20 {
+		// A record of 9 goes in and out of the queue.
+		dead |= s.too_long(if n % 2 == 0 { 9 } else { 0 });
+		pause();
+	}
+	assert!(dead, "a dead link was waited for");
 }
 
 #[test]
