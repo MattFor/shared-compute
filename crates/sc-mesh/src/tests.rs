@@ -1653,8 +1653,11 @@ async fn a_stuck_next_hop_does_not_stop_the_link_behind_it() {
 			.await
 			.unwrap();
 	});
-	bulk.await.unwrap();
+	let limit = Duration::from_secs(40);
+	tokio::time::timeout(limit, bulk).await.expect("a sends on").unwrap();
 	assert_eq!(delivery_in(&mut b, 40).await.body, b"for b", "b reads on");
+	// What paces a handover of b towards c: none of this is b's own.
+	assert!(b.mesh.queued("c") < 1 << 20, "{} bytes", b.mesh.queued("c"));
 	shut.send_replace(false);
 	for n in 0..FRAMES {
 		assert_eq!(delivery(&mut c).await.body[..4], n.to_be_bytes(), "in order");
@@ -1681,10 +1684,83 @@ async fn big_and_small_frames_keep_their_order_and_a_forged_big_one_is_dropped()
 	}
 }
 
+/// What all links hold for others has one limit. Past it a link still takes a frame at a time, so a slow one stops no
+/// other, and what leaves or dies with its link makes room again.
+#[tokio::test]
+async fn relayed_frames_share_one_room_for_the_whole_node() {
+	let all = Arc::<AtomicUsize>::default();
+	let links: Vec<_> = (0..64).map(|_| Queue::new(all.clone())).collect();
+	let push = |q: &Queue| {
+		q.try_push(vec![0; MAX_FRAME], Class::Relay, Tally::Other)
+			.unwrap()
+			.is_none()
+	};
+	let filled: usize = links.iter().map(|q| (0..).take_while(|_| push(q)).count()).sum();
+	assert!(
+		(RELAY_TOTAL..=RELAY_TOTAL + 64 * MAX_FRAME).contains(&(filled * MAX_FRAME)),
+		"{filled} MiB"
+	);
+	assert_eq!(all.load(Ordering::Relaxed), filled * MAX_FRAME);
+	let last = links.last().unwrap();
+	assert!(!push(last));
+	assert!(last.pop().await.is_some());
+	assert!(push(last) && !push(last), "one frame went, one fits");
+	drop(links);
+	assert_eq!(all.load(Ordering::Relaxed), 0);
+}
+
+/// The data of one whole job window fits a link's room for others, sealed and signed.
+#[tokio::test]
+async fn one_job_window_fits_the_room_for_relayed_frames() {
+	let (ix, ib) = (ident("x"), ident("b"));
+	let b = start(&ib, cfg(&ib, vec![peer(&ix, &[Permission::Message])]));
+	let chunk = 64 << 10;
+	let one = encode(&Frame::Envelope(sealed(&ix, &b, kind::JOB, &vec![0; chunk]))).unwrap();
+	assert!(
+		one.len() * (sc_proto::JOB_WINDOW as usize / chunk) <= RELAY_BYTES,
+		"{}",
+		one.len()
+	);
+}
+
+/// Small frames are sealed on the async threads, so at most half of these do it at the same time.
+#[tokio::test]
+async fn small_seals_leave_async_threads_free() {
+	let t = full(&[&ident("a"), &ident("b")]);
+	link(&t[0], &t[1]);
+	until("a to reach b", || t[0].ready("b")).await;
+	let seal = || tokio::time::timeout(Duration::ZERO, t[0].mesh.seal("b", kind::JOB, b"x".to_vec()));
+	let all = t[0]
+		.mesh
+		.inner
+		.small
+		.acquire_many(half_the_cpus() as u32)
+		.await
+		.unwrap();
+	assert!(seal().await.is_err(), "waits for its turn");
+	drop(all);
+	assert!(seal().await.unwrap().is_ok());
+}
+
+/// Pings and their answers measure the path, not what is queued; a flood of pings gets no such place.
+#[tokio::test]
+async fn pings_and_pongs_go_ahead_of_what_is_queued() {
+	let q = Queue::new(Arc::default());
+	q.try_push(vec![0; 9], Class::Bulk, Tally::Other).unwrap();
+	let ka = tokio::spawn(keepalive(q.clone(), Arc::default(), Arc::default(), Arc::default()));
+	until("a ping", || q.lock().items.len() == 2).await;
+	ka.abort();
+	assert_eq!(q.lock().items[0].1, Class::Urgent, "the ping");
+	(0..100).for_each(|n| q.push_pong(n).unwrap());
+	let st = q.lock();
+	let bulk = st.items.iter().position(|(_, c, _)| *c == Class::Bulk);
+	assert_eq!((bulk, st.items.len()), (Some(8), 102));
+}
+
 /// What is relayed has its own room on a link: this node's frames still fit when it is full, and the other way round.
 #[test]
 fn relayed_frames_and_own_ones_have_their_own_room() {
-	let q = Queue::new();
+	let q = Queue::new(Arc::default());
 	let push = |class| q.try_push(vec![0; 1 << 20], class, Tally::Other).unwrap().is_none();
 	let fill = |class| (0..).take_while(|_| push(class)).count();
 	assert_eq!(
@@ -1704,7 +1780,7 @@ fn relayed_frames_and_own_ones_have_their_own_room() {
 
 #[test]
 fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
-	let q = Queue::new();
+	let q = Queue::new(Arc::default());
 	let f = |n| encode(&Frame::Ping(n)).unwrap();
 	let t = Tally::Other;
 	for i in 0..QUEUE_FRAMES as u64 {
@@ -1723,7 +1799,7 @@ fn full_queue_drops_old_gossip_keeps_control_and_holds_bulk() {
 
 #[tokio::test]
 async fn a_handoff_go_leaves_before_staged_parts_queued_ahead_of_it() {
-	let q = Queue::new();
+	let q = Queue::new(Arc::default());
 	let f = |n| encode(&Frame::Ping(n)).unwrap();
 	// A staging round fills the link with transcript parts; then the machine shuts down.
 	for i in 0..8 {
@@ -2631,7 +2707,7 @@ async fn a_failed_lan_address_does_not_hide_the_next_one() {
 #[tokio::test]
 async fn a_probed_link_that_stays_silent_closes() {
 	let link = |answers: bool| async move {
-		let (q, probe) = (Queue::new(), Arc::new(Notify::new()));
+		let (q, probe) = (Queue::new(Arc::default()), Arc::new(Notify::new()));
 		let last_rx = Arc::new(AtomicU64::new(now_ms() - 1000));
 		probe.notify_one();
 		let ka = tokio::spawn(keepalive(q.clone(), last_rx.clone(), Arc::default(), probe));

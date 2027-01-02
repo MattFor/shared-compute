@@ -224,10 +224,15 @@ the clock was set is not rejected forever.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
   wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames. Unicasts of other
-  nodes that are passed on have a room of their own beside it, 32 MiB a link: about what one job has under way
-  (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
-  on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
-  of an older node) fills it.
+  nodes that are passed on have a room of their own beside it, 36 MiB a link: the data one job has under way
+  (`JOB_WINDOW`, 32 MiB) with its seals and signatures. When that is full too, the relay stops reading the link the
+  next one came in on, messages and beats on it included, until the next hop takes more. A stream without a window of
+  its own fills it (a stash or a push, a job of an older node), and so do several jobs through one slow link.
+- All links of a node together hold at most 128 MiB for other nodes. Once that is used up, each link still takes 1 MiB
+  (the largest frame), and more only as others drain. So nothing is dropped: streams over links that drain go on,
+  slower, and a link whose next hop is stuck stops the links that send to it sooner. A link that ends frees its part.
+- `Ping`, `Pong` and a handoff's `Go` go ahead of all that is queued, so a round trip measures the path and not the
+  queue. Past 8 such frames waiting, a `Pong` takes its turn.
 - Jobs, stash, tunnels and workspaces each give every destination its own queue of 32 frames (`sc-proto::lanes`), and
   the daemon carries each on a task of its own. So a slow node holds only the senders of its own frames. A lane goes
   after 10 s without a frame. At most 1,024 are open for each of the four; a frame for one more is refused, like one
@@ -235,7 +240,8 @@ the clock was set is not rejected forever.
 - Up to 8 frames of one lane (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
   as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
   (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
-  threads, on at most half the CPUs for all links together.
+  threads, on at most half the CPUs for all links together. Smaller ones are sealed on the async threads, at most on
+  half of them at the same time.
 - Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
   changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
   has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
