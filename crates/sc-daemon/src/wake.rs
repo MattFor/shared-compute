@@ -238,9 +238,9 @@ impl Wake {
 	}
 
 	/// When the session's last turn ended (wall clock, ms) and the background work it then had; `None` while one runs,
-	/// and when its hooks did not say.
+	/// and when its hooks did not say. A start event is no end: a compaction in the middle of a turn fires one.
 	pub(crate) fn turn_over(&self, k: &Key) -> Option<(u64, u32)> {
-		let s = self.sessions.get(k).filter(|s| s.activity != Activity::Working)?;
+		let s = self.sessions.get(k).filter(|s| s.activity == Activity::Stopped)?;
 		Some((s.at_ms, s.background))
 	}
 
@@ -512,6 +512,8 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 	if !lock(&node.wake).room_for_waiter(&key) || node.register(session.clone()).is_err() {
 		return ApiResponse::End;
 	}
+	// The stop hook of an agent with waiters is the waiter alone. Its turn ended with an answer (`sc_agents::worked`).
+	crate::handoff::seen(node, &session, pane.as_ref(), activity == Activity::Stopped, false);
 	let me = {
 		let mut w = lock(&node.wake);
 		let r = Report {
@@ -831,6 +833,21 @@ mod tests {
 			pane: None,
 			person: false,
 			waiter: false,
+		}
+	}
+
+	#[test]
+	fn a_compaction_within_a_turn_does_not_end_it() {
+		let (mut w, k) = (Wake::default(), ("claude".to_string(), "s".to_string()));
+		for (activity, over) in [
+			(Activity::Started, false),
+			(Activity::Working, false),
+			(Activity::Started, false),
+			(Activity::Working, false),
+			(Activity::Stopped, true),
+		] {
+			w.report(k.clone(), hook(activity, None));
+			assert_eq!(w.turn_over(&k).is_some(), over, "{activity:?}");
 		}
 	}
 

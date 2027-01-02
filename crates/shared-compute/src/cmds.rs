@@ -382,6 +382,7 @@ async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
 			reason: None,
 			model: None,
 			background: 0,
+			worked: false,
 		})
 		.await;
 }

@@ -170,6 +170,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			reason,
 			model,
 			background,
+			worked,
 		} => {
 			if let Some(r) = reason {
 				tracing::debug!(agent = %session.agent, "hook found no agent process: {}", sc_config::text::one_line(&r, 200));
@@ -192,7 +193,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
 			match node.register(session.clone()) {
 				Ok(()) => {
-					crate::handoff::seen(node, &session, pane.as_ref(), activity, person);
+					crate::handoff::seen(node, &session, pane.as_ref(), worked, person);
 					crate::wake::report(node, &session, activity, pane, person);
 					{
 						let (mut w, key) = (lock(&node.wake), (session.agent.clone(), session.id.clone()));

@@ -79,8 +79,8 @@ pub struct Opened {
 	/// `Planned::model`, when the session was started with it. An older node leaves it empty.
 	#[serde(skip_serializing_if = "String::is_empty")]
 	pub model: String,
-	/// Whether the successor's first turn began, as its hooks say: `false` promises a second `Done` once it did. An
-	/// older node leaves it out, and so does one that cannot tell.
+	/// Whether the successor did something, as its hooks say (a tool ran, or a turn ended with an answer): `false`
+	/// promises a second `Done` once it did. An older node leaves it out, and so does one that cannot tell.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub begun: Option<bool>,
 }

@@ -41,32 +41,50 @@ const MARKER_LINES: usize = 2;
 /// lines may sit under the composer).
 const TYPED_LINES: usize = 5;
 
-/// Whether Claude Code's composer in `pane` holds text that was not sent, as far as the screen shows one.
-pub fn unsent(pane: &Pane, path: &str) -> bool {
-	sys::tmux(pane, path, &["capture-pane", "-p", "-e", "-t", &pane.pane]).is_ok_and(|s| composed(&s))
+/// Whether Claude Code's composer in `pane` holds text that was not sent; `None` when the screen shows no composer.
+pub fn unsent(pane: &Pane, path: &str) -> Option<bool> {
+	composed(&sys::tmux(pane, path, &["capture-pane", "-p", "-e", "-t", &pane.pane]).ok()?)
 }
 
-/// Whether `screen`, with its colours, ends in a composer with text: the last line that starts with the prompt sign
-/// below a rule. Dim text there is the agent's own suggestion.
-fn composed(screen: &str) -> bool {
-	let plain = |l: &str| {
-		let mut out = String::new();
-		let mut rest = l;
-		while let Some((before, after)) = rest.split_once('\x1b') {
-			out += before;
-			rest = after.split_once('m').map_or("", |(_, r)| r);
+/// Whether the composer `screen`, with its colours, ends in has text; `None` without one. It is what stands below the
+/// last rule that a line with the prompt sign follows (`!` while it takes a shell command), up to the next rule. Text that
+/// starts dim is the agent's own suggestion; a dim hint after typed text is not.
+fn composed(screen: &str) -> Option<bool> {
+	let mut dim = false;
+	let lines: Vec<Vec<(char, bool)>> = screen.lines().map(|l| shown(l, &mut dim)).collect();
+	let rule = |l: &[(char, bool)]| l.len() > 1 && l[..2].iter().all(|(c, _)| *c == '─');
+	let signed = |l: &[(char, bool)]| l.first().is_some_and(|(c, _)| matches!(c, '❯' | '!'));
+	let at = lines.windows(2).rposition(|w| rule(&w[0]) && signed(&w[1]))? + 1;
+	let text = lines[at..].iter().take_while(|l| !rule(l)).flatten().skip(1);
+	Some(
+		text.into_iter()
+			.find(|(c, _)| !c.is_whitespace())
+			.is_some_and(|(_, dim)| !dim),
+	)
+}
+
+/// The characters of a line that tmux gave with its colours, each with whether it is dim; `dim` goes on from line to
+/// line.
+fn shown(line: &str, dim: &mut bool) -> Vec<(char, bool)> {
+	let mut parts = line.split('\x1b');
+	let first = parts.next().unwrap_or_default();
+	let mut out: Vec<(char, bool)> = first.chars().map(|c| (c, *dim)).collect();
+	for p in parts {
+		let (codes, text) = p.split_once('m').unwrap_or((p, ""));
+		let codes = codes.trim_start_matches('[');
+		// A colour comes in a sequence of its own (`38;5;2`), whose numbers say nothing else.
+		if !["38;", "48;", "58;"].iter().any(|c| codes.starts_with(c)) {
+			for c in codes.split(';') {
+				match c {
+					"2" => *dim = true,
+					"" | "0" | "22" => *dim = false,
+					_ => {}
+				}
+			}
 		}
-		out + rest
-	};
-	let lines: Vec<&str> = screen.lines().collect();
-	let composer = lines
-		.windows(2)
-		.rfind(|w| plain(w[0]).starts_with("──") && plain(w[1]).starts_with('❯'));
-	composer.is_some_and(|w| {
-		let text = plain(w[1]);
-		let suggested = w[1].contains("\x1b[2m") || w[1].contains("\x1b[0;2m");
-		!suggested && !text.trim_start_matches('❯').trim().is_empty()
-	})
+		out.extend(text.chars().map(|c| (c, *dim)));
+	}
+	out
 }
 
 /// Whether one of the last [`MARKER_LINES`] non-empty lines of `screen` holds `marker`.
@@ -451,11 +469,30 @@ mod marker_tests {
 		let screen = |line: &str| {
 			format!("❯ an old prompt\n● An answer\n\x1b[38;5;8m──────\n{line}\n──────\n  ? for shortcuts\n")
 		};
-		assert!(composed(&screen("❯ half a tho")));
-		assert!(composed(&screen("\x1b[39m❯\u{a0}half\x1b[0m")));
-		assert!(!composed(&screen("❯ ")) && !composed(&screen("\x1b[39m❯\u{a0}\x1b[0m")));
-		assert!(!composed(&screen("❯\u{a0}\x1b[2mTry \"fix it\"\x1b[0m")));
-		assert!(!composed("$ claude\n❯ no rule above\n"));
+		for typed in [
+			"❯ half a tho",
+			"\x1b[39m❯\u{a0}half\x1b[0m",
+			// A command and the hint for its argument, as Claude Code 2.1.358 draws them, and with a dim hint.
+			"\x1b[39m❯\u{a0}\x1b[38;5;153m/add-dir  \x1b[38;5;248m<path>\x1b[39m",
+			"\x1b[39m❯\u{a0}/model \x1b[2m[model]\x1b[0m",
+			// The colour 2 is not dim.
+			"❯ \x1b[38;5;2mgreen\x1b[39m",
+			// A shell command, and a text whose first line is empty.
+			"!\u{a0}\x1b[39mls -la",
+			"❯\u{a0}\n  second line",
+		] {
+			assert_eq!(composed(&screen(typed)), Some(true), "{typed:?}");
+		}
+		for none in [
+			"❯ ",
+			"\x1b[39m❯\u{a0}\x1b[0m",
+			"❯\u{a0}\x1b[2mTry \"fix it\"\x1b[0m",
+			"❯\u{a0}\x1b[0;2mrun it again\x1b[0m",
+			"!\u{a0}\x1b[2m\x1b[39mTry \"fix it\"\x1b[0m",
+		] {
+			assert_eq!(composed(&screen(none)), Some(false), "{none:?}");
+		}
+		assert_eq!(composed("$ claude\n❯ no rule above\n"), None);
 	}
 
 	#[test]

@@ -110,6 +110,9 @@ pub enum ApiRequest {
 		/// Background tasks and scheduled prompts the session still has, when a stop hook's input names them.
 		#[serde(default)]
 		background: u32,
+		/// The event shows that the session's model did something: a tool ran, or a turn ended with an answer.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		worked: bool,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.

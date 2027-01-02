@@ -1116,6 +1116,25 @@ fn a_session_has_an_owner_only_when_its_record_and_the_process_table_agree() {
 }
 
 #[test]
+fn a_tool_or_a_turn_that_ended_well_shows_work_and_a_prompt_does_not() {
+	let w = |agent: &str, event: &str, v: Value| worked(adapter(agent).unwrap().as_ref(), event, &v);
+	for a in adapters() {
+		for e in a.prompt_events().iter().chain(a.start_events()) {
+			assert!(!worked(a.as_ref(), e, &json!({})), "{} {e}", a.name());
+		}
+		// A tool event, where the agent has one.
+		for e in a.hook_events().iter().filter(|e| e.to_lowercase().contains("tool")) {
+			assert!(worked(a.as_ref(), e, &json!({})), "{} {e}", a.name());
+		}
+	}
+	assert!(!w("antigravity", "PreInvocation", json!({})));
+	assert!(w("claude", "Stop", json!({})) && !w("claude", "StopFailure", json!({"error": "model_not_found"})));
+	assert!(w("copilot", "agentStop", json!({"stopReason": "end_turn"})) && !w("copilot", "agentStop", json!({})));
+	assert!(w("cursor", "stop", json!({"status": "completed"})) && !w("cursor", "stop", json!({"status": "error"})));
+	assert!(!w("codex", "Stop", json!({})));
+}
+
+#[test]
 fn the_stop_hook_names_background_work() {
 	let n = |agent: &str, v: Value| background_work(agent, &v);
 	assert_eq!(n("claude", json!({"background_tasks": [], "session_crons": []})), 0);

@@ -258,6 +258,7 @@ async fn three_nodes_end_to_end() {
 			reason: None,
 			model: None,
 			background: 0,
+			worked: false,
 		})
 		.await,
 		ApiResponse::Ok
@@ -853,6 +854,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		reason: None,
 		model: None,
 		background: 0,
+		worked: false,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1275,6 +1277,7 @@ async fn a_handover_waits_for_signs_of_life_only() {
 			reason: None,
 			model: None,
 			background: 0,
+			worked: false,
 		})
 		.await;
 	assert!(matches!(reply, ApiResponse::Ok), "{reply:?}");
@@ -2649,6 +2652,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 				reason: None,
 				model: None,
 				background: 0,
+				worked: false,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");

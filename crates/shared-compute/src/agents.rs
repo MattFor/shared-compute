@@ -91,6 +91,7 @@ async fn hook_async(a: &dyn AgentAdapter, event: &str, input: &Value) -> Option<
 			reason,
 			model: sc_agents::hook_model(a.name(), input),
 			background: sc_agents::background_work(a.name(), input),
+			worked: sc_agents::worked(a, event, input),
 		})
 		.await
 		.ok()?
