@@ -1279,6 +1279,18 @@ pub(crate) async fn run_plain(launch: &Launch<'_>, text: &str, dir: &Path) -> bo
 mod tests {
 	use super::*;
 
+	/// The first limit covers the wait before the command, a new one counts from the command's start.
+	#[test]
+	fn a_new_limit_counts_from_the_start_of_the_command() {
+		let l = limit(5);
+		let first = l.borrow().from;
+		std::thread::sleep(Duration::from_millis(2));
+		l.send_modify(Limit::began);
+		assert_eq!(l.borrow().from, first);
+		l.send_modify(|l| l.change(9));
+		assert!(l.borrow().secs == 9 && l.borrow().from > first);
+	}
+
 	#[test]
 	fn fill_is_one_pass() {
 		let v = [("cwd", "{cmd}"), ("cmd", "echo {cwd}"), ("cmd_sh", "'x'")];
