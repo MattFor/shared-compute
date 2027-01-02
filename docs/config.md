@@ -228,7 +228,7 @@ for a successor on this node.
 | `claude_permission_mode` | string          | `"settings"` | The permission mode a moved Claude Code session starts in: `settings` (the default mode of this machine's Claude Code), or one of `default` (called `manual` in newer releases), `manual`, `plan`, `acceptEdits`, `auto`, `dontAsk` and `bypassPermissions`. Read on the node the session moves to. |
 | `wait_s`                 | integer         | `15`         | Seconds without a sign of life of the other machine after which `handoff to` stops (5 to 55). `--wait` sets it for one call.                                                                                                                                                                        |
 | `follow_days`            | integer         | `7`          | Days in which messages for a session that was handed over go to its successor, counted from the handover (1 to 90).                                                                                                                                                                                 |
-| `transcript_mb`          | integer         | `64`         | Longest transcript this node sends or takes, in MB (1 to 512). It is held in memory while it goes. A longer one goes only with `--fresh`, without the transcript.                                                                                                                                   |
+| `transcript_mb`          | integer         | `64`         | Longest transcript this node sends or takes, in MB (1 to 512). It is held in memory while it goes. With a longer one the successor starts new; `handoff to` of a Claude Code session then needs `--fresh`.                                                                                          |
 | `end_old`                | boolean         | `true`       | End the Claude Code session here once its successor works, after every move but a shutdown. `--keep` leaves it open for one call.                                                                                                                                                                   |
 
 With `end_old` on, a Claude Code session ends after `handoff to`, `handoff now` and a move at a low battery. It ends only
@@ -261,7 +261,8 @@ sessions, set `claude_permission_mode = "default"`. Any other named mode applies
 agents start fresh with no permission flags, so their own settings on this machine apply.
 
 A moved Codex session resumes with the `sandbox_mode`, `approval_policy` and `approvals_reviewer` at the top level of this
-machine's Codex `config.toml`. Without them it gets `read-only`, `on-request` and `user`, never what it had on the source.
+machine's Codex `config.toml`. Without them, or with `default_permissions` or `profile` there, it gets `read-only`,
+`on-request` and `user`, never what it had on the source.
 
 For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
 where the person is:

@@ -244,6 +244,11 @@ impl Wake {
 		Some((s.at_ms, s.background))
 	}
 
+	/// Whether the last hook of session `k` showed a turn that runs.
+	pub(crate) fn working(&self, k: &Key) -> bool {
+		self.sessions.get(k).is_some_and(|s| s.activity == Activity::Working)
+	}
+
 	/// A hook event of session `k` named its background work.
 	pub(crate) fn set_background(&mut self, k: &Key, n: u32) {
 		if let Some(s) = self.sessions.get_mut(k) {

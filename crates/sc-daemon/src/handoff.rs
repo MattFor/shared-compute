@@ -6,8 +6,8 @@ mod plan;
 
 use crate::node::{Node, lock};
 pub(crate) use plan::{
-	Ask, cut, end_old, follows, hand_over, handed_over, keep_open, move_now, pass_on, received, seen, session_here,
-	shut_down,
+	Ask, cut, end_old, follows, hand_over, handed_over, keep_open, left_open, move_now, pass_on, received, seen,
+	session_here, shut_down,
 };
 use sc_config::{Permission, is_name, is_tmux_session};
 use sc_proto::api::{Pane, RunRequest};
@@ -735,6 +735,9 @@ fn git_state(cwd: &Path, tmp: &Path, work: bool) -> Git {
 	}
 	out
 }
+
+/// By then an agent that cannot resume has ended (Codex: 5 s on a busy machine).
+const RESUME_FAILS: Duration = Duration::from_secs(10);
 
 /// How long one git command may take.
 const GIT_WAIT: Duration = Duration::from_secs(30);
@@ -1594,6 +1597,7 @@ async fn open(
 		// It lives here again, so it may move from here again and its messages stay.
 		plan::back(node, &st.key);
 	}
+	let resumed_in = pane.clone().filter(|_| resumed);
 	let mut begun = None;
 	if let (Some(p), Some(pane)) = (plan, pane) {
 		plan::await_turn(node, from, agent, &id, p, pane);
@@ -1617,6 +1621,30 @@ async fn open(
 		id: if id.is_empty() { st.id.clone() } else { id.clone() },
 		..st.clone()
 	};
+	if let Some(pane) = resumed_in {
+		let (n, f, s, d, path) = (
+			node.clone(),
+			from.to_string(),
+			successor.clone(),
+			dir.to_path_buf(),
+			node.path_env(),
+		);
+		tokio::spawn(async move {
+			tokio::time::sleep(RESUME_FAILS).await;
+			let there = tokio::task::spawn_blocking(move || sc_agents::keys::session_of(&pane, &path)).await;
+			if matches!(there, Ok(None)) {
+				tell(
+					&n,
+					&f,
+					&s,
+					&d,
+					"",
+					"it resumed and ended at once, and its window is gone",
+				)
+				.await;
+			}
+		});
+	}
 	// The caller of a planned handover hears at once: a notice may take seconds to show.
 	let (n, f, a, h) = (node.clone(), from.to_string(), at.clone(), how.clone());
 	let telling = async move { tell(&n, &f, &successor, &cwd, &a, &h).await };

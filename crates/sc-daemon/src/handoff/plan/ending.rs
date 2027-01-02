@@ -17,6 +17,9 @@ const PATIENCE_MS: u64 = 30 * 1000;
 const END_WAIT: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(1);
 
+/// Why a session stays open that a person went on in.
+pub(super) const PERSON: &str = "a person typed a prompt in it";
+
 /// The end that waits for a session handed over from here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Ending {
@@ -132,7 +135,7 @@ pub(super) fn arm(node: &Node, key: &str, at_ms: u64, by: Owner) -> Result<(), &
 		return Err("`handoff keep`");
 	}
 	let Some(f) = plans.follow.get_mut(key).filter(|f| f.at_ms == at_ms) else {
-		return Err("a person typed a prompt in it");
+		return Err(PERSON);
 	};
 	f.stop = Some(Ending {
 		pid: by.pid,
@@ -185,7 +188,7 @@ pub(crate) fn keep_open(node: &Node, a: &SessionAddr) -> Result<(), String> {
 /// A person works in the old session of `f` again.
 pub(super) fn person_back(node: &Arc<Node>, f: &Follow) {
 	if f.stop.is_some() {
-		stays(node, f, "a person typed a prompt in it");
+		stays(node, f, PERSON);
 	}
 }
 
@@ -310,8 +313,28 @@ async fn end(node: &Arc<Node>, key: &str, f: &Follow, by: Owner) {
 	});
 }
 
+/// Keep why the old session of `f` stays open, for `status`.
+pub(super) fn stays_open(node: &Node, f: &Follow, why: &str) {
+	follow(node, |all| {
+		let f = all.get_mut(&key_of(&f.agent, &f.id)).filter(|x| x.at_ms == f.at_ms);
+		f.map(|f| f.open = Some(why.into())).is_some()
+	});
+}
+
+/// An automatic move found the old session of `f` at work: its successor does the same work now.
+pub(super) fn stop_now(node: &Arc<Node>, f: &Follow) {
+	stays_open(node, f, AT_WORK);
+	let advice = "Its successor there goes on with the same work: stop now, and leave everything as it is.";
+	say(node, f, AT_WORK, advice);
+}
+
 /// The old session of `f` stays open: say why, in it and to the person.
-fn stays(node: &Arc<Node>, f: &Follow, why: &str) {
+pub(super) fn stays(node: &Arc<Node>, f: &Follow, why: &str) {
+	stays_open(node, f, why);
+	say(node, f, why, "Two sessions hold this work now: go on in one of them.");
+}
+
+fn say(node: &Arc<Node>, f: &Follow, why: &str, advice: &str) {
 	info!(agent = %f.agent, id = %f.id, "a session that was handed over stays open: {why}");
 	let old = SessionAddr {
 		node: node.me.clone(),
@@ -325,8 +348,7 @@ fn stays(node: &Arc<Node>, f: &Follow, why: &str) {
 			// Its own: such a message goes to no successor and wakes nobody.
 			from_session: Some(old.clone()),
 			text: format!(
-				"[shared-compute] This session was handed over to {} and stays open: {why}. Two sessions hold this work \
-				 now: go on in one of them.",
+				"[shared-compute] This session was handed over to {} and stays open: {why}. {advice}",
 				f.to.node
 			),
 			ts_ms: now_ms(),

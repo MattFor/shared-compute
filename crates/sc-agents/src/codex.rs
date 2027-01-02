@@ -30,17 +30,19 @@ pub fn codex_dir(home: &Path) -> PathBuf {
 	agent_dir(home, "CODEX_HOME", ".codex")
 }
 
-/// The rollout of session `id` in Codex's folder `dir`.
+/// The newest rollout of session `id`, a whole UUID, in Codex's folder `dir`.
 pub fn codex_rollout_in(dir: &Path, id: &str) -> Option<PathBuf> {
 	let end = format!("-{id}.jsonl");
 	let all = rollout_files(dir).into_iter().filter(|f| file_name(f).ends_with(&end));
-	all.max_by_key(|f| mtime_ms(f)).filter(|_| !id.is_empty())
+	// The end of an id is the end of other files' names too.
+	all.max_by_key(|f| mtime_ms(f)).filter(|_| id.len() == 36)
 }
 
-/// The rollout of session `id` of the user at `home`, extra account folders included.
+/// The newest rollout of session `id` of the user at `home`, extra account folders included.
 pub(crate) fn rollout_of(home: &Path, id: &str) -> Option<PathBuf> {
 	let dirs = agent_dirs(home, "codex", "CODEX_HOME", ".codex");
-	dirs.iter().find_map(|d| codex_rollout_in(d, id))
+	let all = dirs.iter().filter_map(|d| codex_rollout_in(d, id));
+	all.max_by_key(|f| mtime_ms(f))
 }
 
 /// Where a rollout of session `id` that comes from another machine now goes in Codex's folder `dir`. Codex finds it by
@@ -86,8 +88,12 @@ pub fn codex_goes_on(rollout: &[u8], id: &str, version: &str, dir: &Path) -> Res
 	if meta["model_provider"].as_str().unwrap_or("openai") != uses.unwrap_or("openai") {
 		return Err("the Codex here uses another model provider".into());
 	}
+	// These say more than the keys below, and could say less is allowed.
+	let other = ["profile", "default_permissions"]
+		.iter()
+		.any(|k| config.contains_key(*k));
 	let pick = |key: &str, known: &[&'static str]| {
-		let set = config.get(key).and_then(toml::Value::as_str);
+		let set = config.get(key).and_then(toml::Value::as_str).filter(|_| !other);
 		known.iter().find(|k| Some(**k) == set).copied().unwrap_or(known[0])
 	};
 	let rights = CodexRights {
@@ -188,6 +194,10 @@ mod tests {
 		);
 		let all = "sandbox_mode = 'danger-full-access'\napproval_policy = 'never'\napprovals_reviewer = 'auto_review'";
 		assert_eq!(rights(all), ["danger-full-access", "never", "auto_review"]);
+		assert_eq!(
+			rights(&format!("default_permissions = ':read-only'\n{all}")),
+			["read-only", "on-request", "user"]
+		);
 
 		let here = codex_goes_on(&r, ID, "0.181.0-alpha.2", d.path()).unwrap();
 		let here = CodexRights {
@@ -228,6 +238,34 @@ mod tests {
 		std::fs::write(&f, "x").unwrap();
 		assert_eq!(codex_rollout_in(d.path(), ID), Some(f));
 		assert_eq!(codex_rollout_in(d.path(), ""), None);
-		assert_eq!(codex_rollout_in(d.path(), &ID[1..]), None);
+		// It ends the name too.
+		assert_eq!(codex_rollout_in(d.path(), &ID[24..]), None);
+	}
+
+	#[test]
+	fn the_newest_copy_of_all_accounts_counts() {
+		let home = tempfile::tempdir().unwrap();
+		let write = |f: PathBuf, age_s: u64| {
+			std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+			let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+			std::fs::File::create(&f).unwrap().set_modified(at).unwrap();
+			f
+		};
+		let (main, extra) = (home.path(), home.path().join(".config/agent-accounts"));
+		let rollout = |dir: PathBuf| codex_new_rollout(&dir, ID);
+		let claude = |dir: PathBuf, cwd: &str| crate::claude_transcript_in(&dir, cwd, ID);
+		for (a, b) in [(50, 9), (9, 50)] {
+			let old = [
+				write(rollout(main.join(".codex")), a),
+				write(rollout(extra.join("codex/work")), b),
+			];
+			assert_eq!(rollout_of(main, ID).as_ref(), Some(&old[usize::from(a > b)]));
+			let old = [
+				write(claude(main.join(".claude"), "/p"), a),
+				// It started in another folder there.
+				write(claude(extra.join("claude/work"), "/q"), b),
+			];
+			assert_eq!(crate::claude_transcript_of(main, "/p", ID), old[usize::from(a > b)]);
+		}
 	}
 }

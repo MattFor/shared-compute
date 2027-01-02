@@ -100,7 +100,7 @@ pub(crate) async fn serve(node: Arc<Node>, stream: ServerStream) {
 async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
 	sc_config::fault::inject("api");
 	let answer = match req {
-		ApiRequest::Status => ApiResponse::Status(node.status()),
+		ApiRequest::Status => ApiResponse::Status(Box::new(node.status())),
 		ApiRequest::Nodes => ApiResponse::Nodes { nodes: node.nodes() },
 		ApiRequest::Sessions { all, group: None } => ApiResponse::Sessions {
 			sessions: node.all_sessions(all),
@@ -451,6 +451,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				Err(e) => return send(w, &error(e)).await,
 			};
 			let ask = crate::handoff::Ask {
+				auto: false,
 				to,
 				session,
 				agent,
