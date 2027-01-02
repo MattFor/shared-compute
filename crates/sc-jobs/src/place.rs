@@ -172,7 +172,7 @@ fn score(
 			}
 			let runner = best_runner(&i.caps, needs);
 			c.runner = runner.map(|cap| cap.id.clone());
-			gpu_room(i, req, &gpu::needs(needs, runner), &mut c, &exclude);
+			gpu_room(i, req, &gpu::needs(needs, runner), is_self, &mut c, &exclude);
 			if req.sandbox && asks_root(needs) {
 				exclude(&mut c, crate::NO_ROOT.into());
 			}
@@ -371,6 +371,7 @@ fn gpu_room(
 	i: &NodeInfo,
 	req: &RunRequest,
 	needs: &[&Requirement],
+	is_self: bool,
 	c: &mut Candidate,
 	exclude: &dyn Fn(&mut Candidate, String),
 ) {
@@ -395,7 +396,8 @@ fn gpu_room(
 	let counted = |c: &&Capability| c.id.starts_with("gpu/nvidia/") || c.id.starts_with("gpu/amd/");
 	if (i.slots.auto || req.gpus.is_some()) && free < n && models.iter().any(counted) {
 		let why = format!("{free} GPUs free, asks {n}");
-		if req.queue_s.is_some() {
+		// This node's own job waits for its devices.
+		if is_self || req.queue_s.is_some() {
 			c.notes.push(format!("{why}: would queue"));
 		} else {
 			exclude(c, why);
@@ -892,6 +894,22 @@ mod tests {
 			gpus,
 			..Default::default()
 		};
+		let mut full = big.clone();
+		(full.info.slots.gpus_free, full.info.slots.auto) = (Some(0), true);
+		(full.info.slots.max, full.info.slots.room) = (8, 8);
+		let here = |me: &str| {
+			let r = RunRequest {
+				needs: vec!["gpu/nvidia/a".into()],
+				..Default::default()
+			};
+			place(std::slice::from_ref(&full), me, &r, 0.0, &|_| false).remove(0)
+		};
+		assert!(
+			here("big").eligible,
+			"its own job waits for a device: {:?}",
+			here("big").notes
+		);
+		assert!(!here("me").eligible, "another node's goes elsewhere");
 		let nodes = [big, old];
 		let see = |r: &RunRequest| place(&nodes, "me", r, 0.0, &|_| false);
 		let why = |c: &[Candidate], n: &str| get(c, n).notes.join("; ");

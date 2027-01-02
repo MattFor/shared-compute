@@ -593,6 +593,12 @@ impl Executor {
 			.collect()
 	}
 
+	/// Whether a job waits to write a workspace that others read, for tests of the order.
+	#[cfg(all(test, unix))]
+	pub(crate) fn writer_waits(&self) -> bool {
+		lock(&self.s.st).workspaces.values().any(|w| w.lock.try_read().is_err())
+	}
+
 	/// Bytes of frames waiting for `job`, for tests of the bound.
 	#[cfg(all(test, unix))]
 	pub(crate) fn queued(&self, job: JobId) -> Option<usize> {
@@ -1826,6 +1832,11 @@ async fn run_job<'a>(
 		HashCache::load(&hash_file)
 	};
 	if let WsGuard::Shared(_) = ws {
+		// Used now: eviction goes by this record's age.
+		let record = fs::File::options().write(true).open(record_of(&root));
+		if let Err(e) = record.and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+			tracing::debug!("marking a shared workspace as used: {e}");
+		}
 		let cached_files = spec.manifest.len() as u64;
 		sink.send(JobMsg::Accepted { cached_files }).await;
 		if let Some(l) = sink.log() {
@@ -1873,7 +1884,9 @@ async fn run_job<'a>(
 			nice: s.cfg.jobs.nice,
 			cpus: Some(cpus),
 			jobs: n,
-			mem_mb: spec.mem_mb.filter(|_| s.cfg.jobs.enforce_mem && runner.is_none()),
+			mem_mb: spec
+				.mem_mb
+				.filter(|m| *m > 0 && s.cfg.jobs.enforce_mem && runner.is_none()),
 			env: &env,
 			sandbox: sb.as_ref(),
 			shell: s.cfg.jobs.shell,

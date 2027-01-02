@@ -306,8 +306,7 @@ async fn shared_jobs_overlap_in_one_copy_and_a_writer_gets_its_turn() {
 		queue_s: Some(25),
 		..n.req(&format!("echo w >> '{d}/order'; echo changed > a.txt"))
 	});
-	eventually("the writer to wait", || n.exec.running().len() == 2).await;
-	tokio::time::sleep(Duration::from_millis(300)).await;
+	eventually("the writer to wait", || n.exec.writer_waits()).await;
 	let (h3, mut r3) = n.start(shared(&n, &format!("echo r2 >> '{d}/order'; cat a.txt")));
 	eventually("the second reader to wait", || n.exec.running().len() == 3).await;
 	assert!(!n.home.path().join("order").exists());
@@ -326,6 +325,23 @@ async fn shared_jobs_overlap_in_one_copy_and_a_writer_gets_its_turn() {
 		"one\n",
 		"the writer's change was synced away"
 	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_copy_in_use_is_not_the_oldest_one() {
+	let n = net(cfg("alpha", 0), cfg("beta", 4));
+	write(&n.root, "a.txt", "one\n");
+	assert_eq!(stdout(&n, shared(&n, "cat a.txt")).await, "one");
+	let record = fs::read_dir(n.beta.workspaces().join("alpha"))
+		.unwrap()
+		.map(|e| e.unwrap().path())
+		.find(|p| p.to_string_lossy().ends_with(".manifest.json"))
+		.unwrap();
+	let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+	let f = fs::File::options().write(true).open(&record).unwrap();
+	f.set_modified(old).unwrap();
+	assert_eq!(stdout(&n, shared(&n, "cat a.txt")).await, "one");
+	assert!(fs::metadata(&record).unwrap().modified().unwrap() > old + Duration::from_secs(1800));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -437,7 +453,10 @@ async fn a_draining_node_refuses_its_own_jobs() {
 	let first = here.start(JobId::random(), dev_req(&n, 0, &wait));
 	eventually("the first to run", || n.home.path().join("stop.in").exists()).await;
 	let second = here.start(JobId::random(), dev_req(&n, 1, "true"));
-	eventually("the second to wait", || here.origin.running().len() == 2).await;
+	eventually("the second to wait", || {
+		here.origin.running().iter().any(|j| j.state == "queued")
+	})
+	.await;
 	n.exec.drain(true);
 	let e = format!("{:#}", second.await.unwrap().unwrap_err());
 	assert!(e.contains("draining"), "{e}");

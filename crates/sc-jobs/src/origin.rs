@@ -961,7 +961,9 @@ impl Shared {
 				nice: self.cfg.jobs.nice,
 				cpus: Some(run::cpu_list(0, n)),
 				jobs: n,
-				mem_mb: spec.mem_mb.filter(|_| self.cfg.jobs.enforce_mem && runner.is_none()),
+				mem_mb: spec
+					.mem_mb
+					.filter(|m| *m > 0 && self.cfg.jobs.enforce_mem && runner.is_none()),
 				env: if matches!(mode, Mode::Runner) {
 					&no_env
 				} else {
