@@ -2251,7 +2251,10 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 					// It arrives once the link is back: an origin that slept has not counted this time itself.
 					(why, true)
 				}
-				Stop::Kill(Kill::Cancel) if s.stops.load(Ordering::SeqCst) => ("its daemon was stopped".into(), true),
+				// Or the daemon before this one was, and its keeper took longer to end the job.
+				Stop::Kill(Kill::Cancel) if s.stops.load(Ordering::SeqCst) || kill.borrow().is_none() => {
+					("its daemon was stopped".into(), true)
+				}
 				Stop::Kill(Kill::Cancel) => ("cancelled".into(), false),
 				Stop::Kill(Kill::Timeout) => {
 					let limit = lock(&s.st).jobs.get(&job).map_or(0, |e| e.limit.borrow().secs);
