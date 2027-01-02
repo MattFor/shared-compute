@@ -6,7 +6,6 @@ mod ending;
 use super::*;
 use ending::Ending;
 pub(crate) use ending::{end_old, keep_open};
-use sc_proto::api::Activity;
 use sc_proto::handoff::BRIEF_MAX;
 use sc_proto::{AttachmentRef, Chat, ChatReceipt, FEATURE_HANDOFF_PLAN, MsgId, PassedOn, ReceiptState};
 use sc_store::InboxRecord;
@@ -141,7 +140,7 @@ struct Follow {
 	to: SessionAddr,
 	/// The plan that opened it.
 	at_ms: u64,
-	/// The successor's first turn began.
+	/// The successor did something ([`sc_agents::worked`]).
 	#[serde(default)]
 	begun: bool,
 	/// The old session is to end.
@@ -179,6 +178,10 @@ impl Passing {
 
 /// A planned handover that runs from here.
 struct Run {
+	/// The old session's agent and id.
+	of: (String, String),
+	/// `handoff keep` came while it ran: the old session stays open.
+	keep: bool,
 	to: String,
 	/// Where the target's answers go.
 	tx: mpsc::Sender<HandoffMsg>,
@@ -186,7 +189,7 @@ struct Run {
 	asked: Option<Planned>,
 }
 
-/// A session a plan opened here whose agent has yet to begin its first turn.
+/// A session a plan opened here whose agent has yet to do something.
 #[derive(Clone, Serialize, Deserialize)]
 struct Awaited {
 	from: String,
@@ -212,6 +215,8 @@ pub(super) struct Plans {
 	opening: BTreeSet<PathBuf>,
 	/// Target side; kept in `STATE/handoff/awaited.json`.
 	awaited: VecDeque<Awaited>,
+	/// Those that were to end when the daemon stopped: they stay open, which [`end_old`] says.
+	let_go: Vec<(Follow, Ending)>,
 }
 
 impl Plans {
@@ -220,8 +225,12 @@ impl Plans {
 			let b = std::fs::read(p).ok();
 			b.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 		}
+		let mut follow: BTreeMap<String, Follow> = read(root.join("follow.json"));
+		// No hook could tell of a prompt that a person typed while the daemon was away.
+		let let_go = follow.values_mut().filter_map(|f| Some((f.clone(), f.stop.take()?)));
 		Self {
-			follow: read(root.join("follow.json")),
+			let_go: let_go.collect(),
+			follow,
 			awaited: read(root.join("awaited.json")),
 			..Default::default()
 		}
@@ -230,6 +239,8 @@ impl Plans {
 	#[cfg(test)]
 	pub(super) fn run(&mut self, key: &str) {
 		let run = Run {
+			of: ("claude".into(), key.into()),
+			keep: false,
 			to: "laptop".into(),
 			tx: mpsc::channel(1).0,
 			asked: None,
@@ -387,6 +398,8 @@ pub(crate) async fn hand_over(
 			return Err("this session is being handed over already".to_string().into());
 		}
 		let run = Run {
+			of: (s.agent.clone(), s.id.clone()),
+			keep: false,
 			to: to.into(),
 			tx,
 			asked: None,
@@ -473,7 +486,7 @@ pub(crate) async fn hand_over(
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
-	let ends = ending::may_end(ask, &agent);
+	let ends = ending::may_end(ask, &agent, pane.is_some());
 	let mut plan = Planned {
 		key: key.clone(),
 		boot_ms,
@@ -567,10 +580,10 @@ pub(crate) async fn hand_over(
 		old = match ends {
 			Err(why) => format!("stays open: {why}"),
 			Ok(_) if o.begun.is_none() => format!("stays open: {to} cannot tell when the new session works"),
-			Ok(by) if ending::arm(node, &key, at_ms, by) => {
-				"ends when its turn ends; --keep or `shared-compute handoff keep` leaves it open".into()
-			}
-			Ok(_) => "stays open: a person typed a prompt in it".into(),
+			Ok(by) => match ending::arm(node, &key, at_ms, by) {
+				Ok(()) => "ends when its turn ends; --keep or `shared-compute handoff keep` leaves it open".into(),
+				Err(why) => format!("stays open: {why}"),
+			},
 		};
 	} else {
 		let mut h = lock(&node.handoff);
@@ -926,8 +939,8 @@ pub(super) fn answer(node: &Node, from: &str, m: HandoffMsg) -> Option<HandoffMs
 	}
 }
 
-/// Keep what `o` says of the successor that `from` opened: that its first turn began, and its id, with which its
-/// messages are passed on from now.
+/// Keep what `o` says of the successor that `from` opened: that it did something, and its id, with which its messages are
+/// passed on from now.
 fn learn(node: &Node, from: &str, o: &Opened) {
 	follow(node, |f| {
 		let Some(x) = f.get_mut(&o.key).filter(|x| x.to.node == from && x.at_ms == o.at_ms) else {
@@ -1118,7 +1131,7 @@ pub(super) fn new_id() -> String {
 }
 
 /// The plan's session opened here in `pane`: [`seen`] tells the source its `id`, where that is not known yet, and when
-/// its first turn begins.
+/// it did something.
 pub(super) fn await_turn(node: &Node, from: &str, agent: &str, id: &str, p: &Planned, pane: Pane) {
 	let a = &mut lock(&node.handoff).plans.awaited;
 	// A pane's number comes back after its tmux server started again: an old one could name another session.
@@ -1137,8 +1150,9 @@ pub(super) fn await_turn(node: &Node, from: &str, agent: &str, id: &str, p: &Pla
 	keep(node, "awaited", a);
 }
 
-/// A hook of session `s` here reported `activity`, from `pane`; `person`: a person typed a prompt there.
-pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, activity: Option<Activity>, person: bool) {
+/// A hook of session `s` here reported from `pane`; `worked`: its model did something; `person`: a person typed a
+/// prompt there.
+pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, worked: bool, person: bool) {
 	if person {
 		let key = key_of(&s.agent, &s.id);
 		let was = lock(&node.handoff).plans.follow.get(&key).cloned();
@@ -1148,7 +1162,6 @@ pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, activ
 		}
 	}
 	let Some(pane) = pane else { return };
-	let begun = activity == Some(Activity::Working);
 	let found = {
 		let a = &mut lock(&node.handoff).plans.awaited;
 		let i = a.iter().position(|a| {
@@ -1157,10 +1170,10 @@ pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, activ
 				&& (a.id.is_empty() || a.id == s.id)
 				&& a.at_ms.saturating_add(AWAITED_MS) > now_ms()
 		});
-		// Its id is told at once, and it stays awaited until its turn begins.
-		let found = i.filter(|i| begun || a[*i].id.is_empty()).and_then(|i| {
+		// Its id is told at once, and it stays awaited until it did something.
+		let found = i.filter(|i| worked || a[*i].id.is_empty()).and_then(|i| {
 			a[i].id = s.id.clone();
-			if begun { a.remove(i) } else { a.get(i).cloned() }
+			if worked { a.remove(i) } else { a.get(i).cloned() }
 		});
 		if found.is_some() {
 			keep(node, "awaited", a);
@@ -1172,7 +1185,7 @@ pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, activ
 		key: a.key,
 		id: s.id.clone(),
 		at_ms: a.at_ms,
-		begun: Some(begun),
+		begun: Some(worked),
 		..Default::default()
 	};
 	if a.from == node.me {

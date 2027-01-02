@@ -187,8 +187,9 @@ session gets one message at the end. `job_result`, `list_jobs`, `adjust_job` and
 session. Like every job of an MCP tool it never runs on this node, also after a daemon restart or a lost run.
 
 `settings` reads and sets what `config set` does, by the same table of keys and bounds, in the sections `jobs`,
-`handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list and every other section. The daemon logs
-each change with the old and the new value.
+`handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list, every other section, and a key that is
+off (`0` or `false`), which only `config set` switches on again. The daemon logs each change with the old and the new
+value.
 
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message

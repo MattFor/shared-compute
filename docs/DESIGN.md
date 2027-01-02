@@ -2214,7 +2214,11 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
 - **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
   `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
   no folder list, no `handoff.battery_percent` (on battery a high value moves every session at once), and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
-  what others, and messages, may do to this node. Every change is in the daemon's log with the old and the new value.
+  what others, and messages, may do to this node. What is off in the config in force (0 or `false`), `settings` neither
+  sets nor resets: it may be the person who closed it, and the error names `config set`. The table says for each key
+  whether its 0 or `false` means off (`Key.shuts`), such as `jobs.max_jobs`, `stash.max_gb` and `notes.enabled`, or has
+  another meaning, such as `jobs.cpus_per_job`; a test lists the second kind. Every change is in the daemon's log with the
+  old and the new value.
 - No MCP tool and no hook changes who is trusted, and no mesh message changes a setting or a right. On another own machine, a job there runs
   `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
   node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
@@ -2943,21 +2947,29 @@ shutdown does not leave. Everything above holds except what follows.
 - **The old session ends by itself**, so that one piece of work has one session. `--keep` leaves it open, and so does
   `shared-compute handoff keep [--session AGENT:ID]` later. Only `handoff to` does this; `handoff now`, a shutdown and a
   low battery leave it running. It ends only when all of this holds:
-  - `Done` says that the successor opened (never an `unsure` one), and its first prompt hook was seen. The first `Done`
-    then has `begun: false`, and a second one says `begun: true`, also from another node. A target that is older leaves
-    `begun` out, so the old session stays open.
-  - The old session's own turn is over: its stop hook reported after its last prompt or tool event, and Claude Code's
-    record of the session says `idle`, for 2 s at least. The command mostly runs inside that turn, and the agent
-    finishes its last message.
+  - `Done` says that the successor opened (never an `unsure` one), and the successor did something: a tool ran, or a turn
+    ended with an answer (`sc_agents::worked`, `Register.worked`). Its first prompt hook shows nothing: it fires before the
+    first request to the model, which fails without a right to that model, usage left or network. Claude Code ends a turn
+    that failed with `StopFailure`, never with `Stop`, and while it tries again no hook fires (measured on 2.1.358). A stop
+    of Copilot counts with `stopReason: end_turn`, one of Cursor with `status: completed`; of the others only a tool
+    counts. The first `Done` has `begun: false`, and a second one says `begun: true`, also from another node. A target that
+    is older leaves `begun` out, so the old session stays open.
+  - The old session's own turn is over: its stop hook was the last to report, and Claude Code's record of the session
+    says `idle`, for 2 s at least. A start event does not end a turn, since a compaction within one fires it. The
+    command mostly runs inside that turn, and the agent finishes its last message.
   - The successor is still live, by the sessions its node names.
   - No background work is seen in it: the stop hook's `background_tasks` and `session_crons` are empty, and the record
     does not say `shell`.
-  - No text waits in its composer unsent, as far as its tmux pane shows it.
+  - Its tmux pane shows its composer, and no unsent text in it. The composer is what stands between the last rule that
+    a `❯` or, for a shell command, a `!` follows and the next rule. Only a text that starts dim is the agent's suggestion.
 - **It stays open** when a person types a prompt in it, when background work runs in it at the end of its turn, when the
-  successor did not begin within 5 min or ended, or when 30 s after the turn the successor's node is unreachable or
-  a text still waits in the composer. A message in the old session and a notice (topic `session-kept`) then say why, once.
-  The message goes to no successor and wakes nobody. The list of sessions to end is in `follow.json`, so a daemon that
-  starts again goes on with it; the stop waiter reports the end of the turn to it once more.
+  successor did nothing within 5 min or ended, or when 30 s after the turn the successor's node is unreachable, a
+  text still waits in the composer or the pane shows no composer. A message in the old session and a notice (topic
+  `session-kept`) then say why, once. The message goes to no successor and wakes nobody. It stays open too when the daemon
+  here starts again before the end: no hook could tell of a prompt typed meanwhile. So `follow.json` loses every `stop`
+  at the start, and the message says so.
+- **`handoff keep` wins** until the signal goes: also while the successor still opens (`Run.keep`), and until the last
+  check, which takes the end out of the list as its last step.
 - **How it ends**: the process gets SIGTERM, which Claude Code answers by writing the rest of its transcript and ending
   (measured on 2.1.358: 0.5 s; `claude --resume ID` then goes on from it). Nothing stronger follows: a process that is
   there 15 s later stays. Its tmux pane and the shell in it stay; a window that a handover opened runs no shell, so it
@@ -2966,8 +2978,8 @@ shutdown does not leave. Everything above holds except what follows.
   user, and a start no later than the record's. It is the same one as at the handover, by pid and start. All this is checked
   again with the process held by a pidfd (Linux), right before the signal.
 - **Where it cannot**: only Claude Code sessions end. No other agent's record was shown to prove the same. A headless or
-  embedded session, one without such a process, and every session on Windows, which has no such signal, stay open. The
-  answer of the command says so, with the reason.
+  embedded session, one without such a process, one in no tmux pane, where nothing shows its composer, and every session
+  on Windows, which has no such signal, stay open. The answer of the command says so, with the reason.
 - **What is said**: the command's last line says that the session ends when its turn ends and how to keep it, or why it
   stays open. `Planned.stops` tells the target, whose record and first prompt then say that the old session ends by itself,
   so the successor does not wait for it.

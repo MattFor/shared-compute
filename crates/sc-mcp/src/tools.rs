@@ -223,7 +223,7 @@ pub(crate) fn list() -> Value {
 			"The settings of this machine's node that an agent may change, in the sections jobs, handoff, files, stash, \
 			notes and workspace: without `key`, all with value, default and bounds; with `key`, that one; with `value` \
 			too, set it. A change holds at once and stays. Change one only when the work needs it, and say so to the \
-			user.",
+			user. What a 0 or false switched off, only the user switches on again.",
 			json!({
 				"key": string("SECTION.KEY, such as jobs.lost_after_s."),
 				"value": {"type": ["string", "number", "boolean"], "description": "The new value, inside its bounds."},
@@ -392,7 +392,11 @@ fn settings(paths: &Paths, args: &Value) -> Result<(String, bool)> {
 	if value.is_some() && reset {
 		bail!("give a value or reset, not both");
 	}
-	let changed = (value.is_some() || reset) && Config::set_key(paths, k, value.as_deref())?;
+	let change = value.is_some() || reset;
+	if change && k.is_off(&Config::load(paths)?) {
+		bail!("{name} is off here, and only the person switches it on: `shared-compute config set {name} VALUE`");
+	}
+	let changed = change && Config::set_key(paths, k, value.as_deref())?;
 	Ok((setting(k, &Config::load(paths)?, &Config::default()), changed))
 }
 
@@ -1146,6 +1150,40 @@ mod tests {
 				.1
 		);
 		assert_eq!(Config::load(&paths).unwrap().jobs.lost_after_s, 300);
+	}
+
+	#[test]
+	fn settings_switches_nothing_on_that_is_off() {
+		let d = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(d.path());
+		sc_config::init(&paths, Some("alpha")).unwrap();
+		let now = |k: &Key| settable::current(&Config::load(&paths).unwrap(), k.name);
+		for k in settable::KEYS.iter().filter(|k| adjustable(k)) {
+			let zero = if k.kind == Kind::Bool { "false" } else { "0" };
+			if k.parse(zero).is_err() {
+				continue;
+			}
+			Config::set_key(&paths, k, Some(zero)).unwrap();
+			let off = now(k);
+			// As `k.other` gives it: another value inside its bounds.
+			let other = json!({"key": k.name, "value": k.other(off.as_ref())});
+			let changes = [other, json!({"key": k.name, "reset": true})];
+			for args in changes {
+				let done = settings(&paths, &args);
+				if k.shuts {
+					let e = done.unwrap_err().to_string();
+					assert!(
+						e.contains(&format!("`shared-compute config set {} VALUE`", k.name)),
+						"{e}"
+					);
+					assert_eq!(now(k), off, "{args}");
+				} else {
+					done.unwrap();
+				}
+			}
+			settings(&paths, &json!({"key": k.name})).unwrap();
+			Config::set_key(&paths, k, None).unwrap();
+		}
 	}
 
 	#[test]

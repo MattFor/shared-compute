@@ -194,6 +194,23 @@ pub fn background_work(agent: &str, input: &Value) -> u32 {
 	}
 }
 
+/// Whether hook `event` of agent `a` shows that its model did something: a tool ran, or a turn ended with an answer. A
+/// prompt event shows nothing: it comes before the first request to the model, which may fail.
+pub fn worked(a: &dyn AgentAdapter, event: &str, input: &Value) -> bool {
+	let says = |k: &str, v: &str| input.get(k).and_then(Value::as_str) == Some(v);
+	if a.stop_events().iter().any(|e| e.eq_ignore_ascii_case(event)) {
+		return match a.name() {
+			// A turn that an API error ends fires `StopFailure` in its place (measured on 2.1.358).
+			"claude" => true,
+			"copilot" => says("stopReason", "end_turn"),
+			"cursor" => says("status", "completed"),
+			// Not known to tell an error from an answer.
+			_ => false,
+		};
+	}
+	event.to_ascii_lowercase().replace('_', "").starts_with("posttool")
+}
+
 /// The process that runs a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {

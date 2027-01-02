@@ -5,7 +5,7 @@ use super::*;
 use sc_agents::{Owned, Owner};
 use sc_proto::api::InboxItem;
 
-/// How long a successor may take to begin its first turn.
+/// How long a successor may take to do something.
 const BEGIN_MS: u64 = 5 * 60 * 1000;
 /// Quiet after the turn: a hook of another program, or a prompt typed during the turn, may start the next one.
 const SETTLE_MS: u64 = 2000;
@@ -45,8 +45,8 @@ struct Look<'a> {
 	old: &'a Result<Owned, String>,
 	/// When the old session's turn ended, and the background work it had then; `None` while one runs.
 	turn: Option<(u64, u32)>,
-	/// Text waits in its composer.
-	unsent: bool,
+	/// Whether text waits in its composer; `None` when nobody can see.
+	unsent: Option<bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,7 +66,7 @@ fn judge(e: &Ending, l: &Look) -> Next {
 	};
 	if !l.begun {
 		return if past(e.opened_ms, BEGIN_MS) {
-			stay("its successor did not begin within 5 min")
+			stay("its successor did nothing within 5 min")
 		} else {
 			Next::Wait
 		};
@@ -85,10 +85,11 @@ fn judge(e: &Ending, l: &Look) -> Next {
 	if !idle || !past(at, SETTLE_MS) {
 		return Next::Wait;
 	}
-	let held = match () {
-		() if !l.live => "its successor ended, or its machine is not reachable",
-		() if l.unsent => "a text that was not sent waits in it",
-		() => return Next::End,
+	let held = match l.unsent {
+		_ if !l.live => "its successor ended, or its machine is not reachable",
+		Some(true) => "a text that was not sent waits in it",
+		None => "its pane does not show whether a text waits in it",
+		Some(false) => return Next::End,
 	};
 	if past(at.max(e.opened_ms), PATIENCE_MS) {
 		stay(held)
@@ -97,8 +98,8 @@ fn judge(e: &Ending, l: &Look) -> Next {
 	}
 }
 
-/// The process that `ask` may end once the successor works, or why its session stays open.
-pub(super) fn may_end(ask: &Ask, successor: &str) -> Result<Owner, String> {
+/// The process that `ask` may end once the successor works, or why its session stays open. `pane`: it runs in one.
+pub(super) fn may_end(ask: &Ask, successor: &str, pane: bool) -> Result<Owner, String> {
 	if ask.keep {
 		return Err("--keep".into());
 	}
@@ -112,24 +113,32 @@ pub(super) fn may_end(ask: &Ask, successor: &str) -> Result<Owner, String> {
 		));
 	}
 	let home = sc_config::home_dir().map_err(|e| e.to_string())?;
-	sc_agents::owner(&ask.session.agent, &ask.session.id, &home).map(|o| o.by)
+	let by = sc_agents::owner(&ask.session.agent, &ask.session.id, &home)?.by;
+	if !pane {
+		return Err("it runs in no tmux pane, so nothing shows whether a text waits in it".into());
+	}
+	Ok(by)
 }
 
-/// Let session `key` end, whose plan `at_ms` opened its successor; `false` when its messages stay with it again.
-pub(super) fn arm(node: &Node, key: &str, at_ms: u64, by: Owner) -> bool {
-	let mut armed = false;
-	follow(node, |f| {
-		if let Some(f) = f.get_mut(key).filter(|f| f.at_ms == at_ms) {
-			f.stop = Some(Ending {
-				pid: by.pid,
-				started_ms: by.started_ms,
-				opened_ms: now_ms(),
-			});
-			armed = true;
-		}
-		armed
+/// Let session `key` end, whose plan `at_ms` opened its successor; else why it stays open.
+pub(super) fn arm(node: &Node, key: &str, at_ms: u64, by: Owner) -> Result<(), &'static str> {
+	let mut h = lock(&node.handoff);
+	let plans = &mut h.plans;
+	if plans.running.get(key).is_some_and(|r| r.keep) {
+		return Err("`handoff keep`");
+	}
+	let Some(f) = plans.follow.get_mut(key).filter(|f| f.at_ms == at_ms) else {
+		return Err("a person typed a prompt in it");
+	};
+	f.stop = Some(Ending {
+		pid: by.pid,
+		started_ms: by.started_ms,
+		opened_ms: now_ms(),
 	});
-	armed
+	keep(node, "follow", &plans.follow);
+	drop(h);
+	node.inbox_seq.send_modify(|n| *n += 1);
+	Ok(())
 }
 
 /// Take the end back, when one waits.
@@ -143,19 +152,30 @@ fn disarm(node: &Node, key: &str, at_ms: u64) -> bool {
 	was
 }
 
-/// `handoff keep`: the session here that `a` names, by its id or a start of it, stays open.
+/// `handoff keep`: the session here that `a` names, by its id or a start of it, stays open. It may be on its way still.
 pub(crate) fn keep_open(node: &Node, a: &SessionAddr) -> Result<(), String> {
-	let named: Vec<(String, u64)> = {
-		let h = lock(&node.handoff);
-		let named = |f: &Follow| a.node == node.me && f.agent == a.agent && f.id.starts_with(&a.id);
-		let all = h.plans.follow.iter().filter(|(_, f)| f.stop.is_some() && named(f));
-		all.map(|(k, f)| (k.clone(), f.at_ms)).collect()
+	let mut h = lock(&node.handoff);
+	let plans = &mut h.plans;
+	let named = |agent: &str, id: &str| a.node == node.me && agent == a.agent && id.starts_with(&a.id);
+	let ending = plans
+		.follow
+		.iter()
+		.filter(|(_, f)| f.stop.is_some() && named(&f.agent, &f.id));
+	let running = plans.running.iter().filter(|(_, r)| named(&r.of.0, &r.of.1));
+	let keys: BTreeSet<String> = ending.map(|(k, _)| k).chain(running.map(|(k, _)| k)).cloned().collect();
+	let key = match keys.len() {
+		0 => return Err(format!("{a} was not going to end")),
+		1 => keys.first().expect("there is one"),
+		_ => return Err(format!("more than one session here starts with {}:{}", a.agent, a.id)),
 	};
-	match &named[..] {
-		[(key, at_ms)] if disarm(node, key, *at_ms) => Ok(()),
-		[_, _, ..] => Err(format!("more than one session here starts with {}:{}", a.agent, a.id)),
-		_ => Err(format!("{a} was not going to end")),
+	if let Some(r) = plans.running.get_mut(key) {
+		r.keep = true;
 	}
+	if let Some(f) = plans.follow.get_mut(key) {
+		f.stop = None;
+		keep(node, "follow", &plans.follow);
+	}
+	Ok(())
 }
 
 /// A person works in the old session of `f` again.
@@ -167,6 +187,17 @@ pub(super) fn person_back(node: &Arc<Node>, f: &Follow) {
 
 /// End the sessions handed over from here, each when it may.
 pub(crate) async fn end_old(node: Arc<Node>) {
+	let let_go = std::mem::take(&mut lock(&node.handoff).plans.let_go);
+	if !let_go.is_empty() {
+		keep(&node, "follow", &lock(&node.handoff).plans.follow);
+	}
+	for (f, _) in let_go.iter().filter(|(_, e)| sc_config::os::pid_alive(e.pid)) {
+		stays(
+			&node,
+			f,
+			"the shared-compute daemon here started again, and saw no prompt typed meanwhile",
+		);
+	}
 	let mut changed = node.inbox_seq.subscribe();
 	loop {
 		changed.borrow_and_update();
@@ -199,8 +230,10 @@ async fn look_at(node: &Arc<Node>, key: &str, f: &Follow, e: &Ending) {
 		(w.turn_over(&of), w.seen(&of).and_then(|(pane, _)| pane))
 	};
 	let live = |s: &SessionInfo| s.node == f.to.node && s.agent == f.to.agent && s.id == f.to.id;
-	let live = node.all_sessions(f.to.node != node.me).iter().any(live);
-	let (e, begun, path) = (e.clone(), f.begun, node.path_env());
+	// A node counts as online for a while after its link went down.
+	let there = f.to.node == node.me || node.mesh.reachable(&f.to.node);
+	let live = there && node.all_sessions(f.to.node != node.me).iter().any(live);
+	let (e, by, begun, path) = (e.clone(), e.by(), f.begun, node.path_env());
 	let next = tokio::task::spawn_blocking(move || {
 		let old = sc_agents::owner(&of.0, &of.1, &home);
 		let look = |unsent| Look {
@@ -211,50 +244,48 @@ async fn look_at(node: &Arc<Node>, key: &str, f: &Follow, e: &Ending) {
 			turn,
 			unsent,
 		};
-		match judge(&e, &look(false)) {
-			Next::End if pane.is_some_and(|p| sc_agents::keys::unsent(&p, &path)) => judge(&e, &look(true)),
+		match judge(&e, &look(Some(false))) {
+			// The screen is read only when all else speaks for the end.
+			Next::End => judge(&e, &look(pane.and_then(|p| sc_agents::keys::unsent(&p, &path)))),
 			next => next,
 		}
 	});
 	match next.await {
-		Ok(Next::End) if disarm(node, key, f.at_ms) => {
-			tokio::spawn(end(node.clone(), key.to_string(), f.clone()));
-		}
+		Ok(Next::End) => end(node, key, f, by).await,
 		Ok(Next::Stay(why)) if disarm(node, key, f.at_ms) => stays(node, f, &why),
 		_ => {}
 	}
 }
 
-/// Ask the process of the old session of `f` to end.
-async fn end(node: Arc<Node>, key: String, f: Follow) {
-	let Some(by) = f.stop.as_ref().map(Ending::by) else {
-		return;
-	};
-	let (n, x) = (node.clone(), f.clone());
+/// Ask process `by` of the old session of `f` to end. What speaks against it until the signal goes leaves the end
+/// waiting, for the next look, or took it back.
+async fn end(node: &Arc<Node>, key: &str, f: &Follow, by: Owner) {
+	let (n, k, x) = (node.clone(), key.to_string(), f.clone());
 	let asked = tokio::task::spawn_blocking(move || {
-		sc_config::os::ask_to_end(by.pid, || {
+		let mut taken = false;
+		let asked = sc_config::os::ask_to_end(by.pid, || {
 			let home = sc_config::home_dir().ok();
 			let old = home.and_then(|h| sc_agents::owner(&x.agent, &x.id, &h).ok());
-			// A person's prompt took the entry away.
-			let follows = lock(&n.handoff)
-				.plans
-				.follow
-				.get(&key)
-				.is_some_and(|y| y.at_ms == x.at_ms);
-			follows && old.is_some_and(|o| o.by.is(&by) && o.status == "idle")
-		})
+			// Last: `handoff keep` and a person's prompt win until here.
+			taken = old.is_some_and(|o| o.by.is(&by) && o.status == "idle") && disarm(&n, &k, x.at_ms);
+			taken
+		});
+		(taken, asked)
 	});
-	if !asked.await.unwrap_or(false) {
-		return stays(&node, &f, "it was at work again when it was to end");
+	let Ok((true, asked)) = asked.await else { return };
+	if asked {
+		info!(agent = %f.agent, id = %f.id, to = %f.to.node, "asked a session that was handed over to end");
 	}
-	info!(agent = %f.agent, id = %f.id, to = %f.to.node, "asked a session that was handed over to end");
-	let begun = Instant::now();
-	while sc_config::os::pid_alive(by.pid) {
-		if begun.elapsed() > END_WAIT {
-			return stays(&node, &f, "it was asked to end and did not");
+	let (node, f) = (node.clone(), f.clone());
+	tokio::spawn(async move {
+		let begun = Instant::now();
+		while sc_config::os::pid_alive(by.pid) {
+			if begun.elapsed() > END_WAIT {
+				return stays(&node, &f, "it was asked to end and did not");
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
 		}
-		tokio::time::sleep(Duration::from_millis(200)).await;
-	}
+	});
 }
 
 /// The old session of `f` stays open: say why, in it and to the person.
@@ -337,7 +368,7 @@ mod tests {
 			live: true,
 			old,
 			turn: Some((T, 0)),
-			unsent: false,
+			unsent: Some(false),
 		};
 		f(&mut l);
 		judge(&e, &l)
@@ -354,7 +385,7 @@ mod tests {
 		assert_eq!(at(1, &idle, |_| ()), Next::Wait, "the next turn may begin at once");
 
 		assert_eq!(at(299, &idle, |l| l.begun = false), Next::Wait);
-		assert!(stays(&at(300, &idle, |l| l.begun = false), "did not begin"));
+		assert!(stays(&at(300, &idle, |l| l.begun = false), "did nothing"));
 
 		// A turn has no longest time.
 		assert_eq!(at(9999, &old("busy"), |l| l.turn = None), Next::Wait);
@@ -370,9 +401,14 @@ mod tests {
 		assert!(stays(&at(2, &old("shell"), |_| ()), "background work"));
 		assert!(stays(&at(2, &idle, |l| l.turn = Some((T, 1))), "background work"));
 
-		for f in [|l: &mut Look| l.live = false, |l: &mut Look| l.unsent = true] {
+		for (live, unsent, why) in [
+			(false, Some(false), "its successor ended"),
+			(true, Some(true), "was not sent"),
+			(true, None, "does not show"),
+		] {
+			let f = |l: &mut Look| (l.live, l.unsent) = (live, unsent);
 			assert_eq!(at(29, &idle, f), Next::Wait);
-			assert!(matches!(at(30, &idle, f), Next::Stay(_)));
+			assert!(stays(&at(30, &idle, f), why), "{why}");
 		}
 	}
 

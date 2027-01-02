@@ -20,7 +20,8 @@ permissions yourself; they are the user's. Add `--json` to any read command for 
 When a limit of this node stands in the way of the user's task (a download cap, a job count, a folder list), you may
 change it with `shared-compute config set KEY VALUE` (`config get` lists the keys and bounds). Change only what the
 task needs, and tell the user the key, the old and the new value. It refuses every other key: never work around that.
-MCP `settings` does the same for jobs, handoff, files, stash, notes and workspaces. For one job, use `jobs set` instead.
+MCP `settings` does the same for jobs, handoff, files, stash, notes and workspaces. What is off (0 or `false`) may be off
+because the user closed it: ask before you switch it on. For one job, use `jobs set` instead.
 
 `shared-compute doctor` shows which agents have the hooks and the MCP server. `shared-compute integrate --write
 AGENT` adds them; run it only when the user asks.
