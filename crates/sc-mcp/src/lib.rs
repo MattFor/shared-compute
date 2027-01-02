@@ -350,7 +350,7 @@ impl JobOutcome {
 			}
 			JobEvent::Skipped { .. } => self.more_skipped += 1,
 			JobEvent::Kept { entry } => self.kept = Some(entry.clone()),
-			JobEvent::Failed { reason } => self.failed = Some(reason.clone()),
+			JobEvent::Failed { reason, .. } => self.failed = Some(reason.clone()),
 			JobEvent::Syncing { .. } | JobEvent::Output { .. } | JobEvent::Queued { .. } => {}
 		}
 	}
@@ -543,7 +543,10 @@ mod tests {
 		assert_eq!(o.code(), 3);
 		o.exited = Some((None, Some(9), 1));
 		assert_eq!(o.code(), 137);
-		o.apply(&ApiResponse::Job(JobEvent::Failed { reason: "lost".into() }));
+		o.apply(&ApiResponse::Job(JobEvent::Failed {
+			reason: "lost".into(),
+			lost: false,
+		}));
 		assert_eq!(o.code(), 125);
 	}
 

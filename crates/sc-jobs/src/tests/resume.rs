@@ -1116,7 +1116,7 @@ impl Client {
 			JobEvent::Artefact { path, .. } => {
 				self.files.insert(path);
 			}
-			JobEvent::Failed { reason } => self.failed = Some(reason),
+			JobEvent::Failed { reason, .. } => self.failed = Some(reason),
 			_ => {}
 		}
 		true

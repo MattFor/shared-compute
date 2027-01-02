@@ -1069,6 +1069,9 @@ pub enum JobEvent {
 	Failed {
 		/// Why.
 		reason: String,
+		/// The node or a transfer was lost, so another run may succeed (`Detach.retries`).
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		lost: bool,
 	},
 }
 
@@ -1131,7 +1134,11 @@ mod tests {
 		assert!(matches!(r, ApiRequest::Sessions { all: true, group: None }));
 		let r: ApiRequest = serde_json::from_str(r#"{"op":"status"}"#).unwrap();
 		assert!(matches!(r, ApiRequest::Status));
-		let s = serde_json::to_string(&ApiResponse::Job(JobEvent::Failed { reason: "x".into() })).unwrap();
+		let s = serde_json::to_string(&ApiResponse::Job(JobEvent::Failed {
+			reason: "x".into(),
+			lost: false,
+		}))
+		.unwrap();
 		assert!(
 			s.contains(r#""type":"job""#) && s.contains(r#""event":"failed""#),
 			"{s}"

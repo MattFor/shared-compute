@@ -390,6 +390,7 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		v.push(match r.argv.first().map(String::as_str) {
 			Some("fail") => ApiResponse::Job(JobEvent::Failed {
 				reason: "no route".into(),
+				lost: false,
 			}),
 			Some("kill") => ApiResponse::Job(JobEvent::Exited {
 				code: None,

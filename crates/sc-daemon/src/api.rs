@@ -832,6 +832,7 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 						req.root,
 						WORKSPACE_WAIT.as_secs()
 					),
+					lost: false,
 				}),
 			)
 			.await?;
@@ -957,6 +958,7 @@ async fn follow(
 				unrecorded = true;
 				JobEvent::Failed {
 					reason: format!("{e:#}"),
+					lost: false,
 				}
 			}
 		};

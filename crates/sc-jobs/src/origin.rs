@@ -617,6 +617,7 @@ impl Shared {
 			let _ = events
 				.send(JobEvent::Failed {
 					reason: format!("{e:#}"),
+					lost: false,
 				})
 				.await;
 		}
