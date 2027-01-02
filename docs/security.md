@@ -349,7 +349,7 @@ What it does not cover:
   (`jobs.workspace_max_gb` is enforced after the job). CPU is bounded by `nice`, `ionice` and `taskset`; a podman
   container keeps its client's `nice` value and CPUs and adds `--cpus`, a CPU time quota.
 - The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job outlives a daemon that
-  dies, but only up to its own `--timeout` (the job's timeout or `jobs.max_runtime_s`), and the next daemon start for
+  dies, but only up to its own `--timeout` (`jobs.max_runtime_s`, or less for a group), and the next daemon start for
   that node removes any container it left behind (matched by a label unique to that node's state folder).
 - podman without a systemd user session: rootless podman then falls back to `cgroupfs` and ignores the memory, pid
   and CPU limits without an error, even with `--cgroup-manager=systemd`. The probe counts podman as a sandbox only

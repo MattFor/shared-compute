@@ -61,7 +61,7 @@ fn count(
 }
 
 /// Read `job`'s events to the end, as a client does: bytes of output, the exit code, the files, why it failed.
-async fn read_all(o: &Origin, job: JobId, rx: &mut mpsc::Receiver<JobEvent>) -> (usize, Client) {
+pub(super) async fn read_all(o: &Origin, job: JobId, rx: &mut mpsc::Receiver<JobEvent>) -> (usize, Client) {
 	let (mut c, mut bytes) = (Client::default(), 0);
 	while let Some(e) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
 		.await

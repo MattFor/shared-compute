@@ -797,7 +797,12 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     may still run there until the grace ends: a retried command must bear running twice.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
-    soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. A job without a retry
+    soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
+    kept in `<state>/given-up/<job>`, so a later daemon sends the `Cancel` too. It goes without custody, since one that
+    comes late would end the next run there, and again every 2 s with a `Window`, until the node answers that it does not
+    hold the job. The job does not go to that node before, nor while its `Submit` may still arrive. After 8 days this node
+    forgets it: the other one ended the run itself by then. A node that is reachable is not silent, and the time counts
+    anew from a restart of the daemon. A job without a retry
     left stays `away` until `detach_grace_s`, since its node may still finish it. Its session then gets one message that
     names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now.
   - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
@@ -805,8 +810,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
     that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
     origin sends `Adjust` (feature `job_adjust`); the executor counts from the command's start, keeps its own and the
-    group's limits, and answers `Adjusted` with what holds now. A limit that is already past ends the job as any time limit
-    does. An older node keeps the old limit, and the answer says so.
+    group's limits, and answers `Adjusted` with what holds now. Only the job's origin gets one. A limit that is already past
+    ends the job as any time limit does. An older node keeps the old limit, and so does one that is away: the answer says
+    so. No answer within 5 s is an error.
   - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
     ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
     unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
@@ -1054,8 +1060,8 @@ machines the operator does not control (group peers); the owner's own machines k
   else of the machine exists inside, the home folder included (its toolchains too: bind them with `ro_binds`).
   The environment inside is `--clearenv` plus `PATH`, `LANG`, `TERM`, the build-parallelism variables,
   `HOME=/tmp` and the spec's `env`. `nice`, `ionice` and `taskset` wrap `bwrap` as for any job.
-- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with `--timeout` set to the job's runtime limit
-  (its `timeout_s`, else `jobs.max_runtime_s`, lowered by any group limit), `--label shared-compute.node=<hash of this
+- **podman**: `podman run --rm --pull=never --user 0 --name sc-JOB` with `--timeout` set to the longest limit the job may
+  get (`jobs.max_runtime_s`, lowered by any group limit; an `Adjust` goes no further), `--label shared-compute.node=<hash of this
   node's state folder>`, the workspace as a volume at its own path, `--network none`
   unless allowed, `--cap-drop all`, `--security-opt no-new-privileges`, `--security-opt label=disable` (no SELinux
   relabelling of the workspace), `--http-proxy=false` (the daemon's proxy settings stay out), `--cpus N`,
@@ -2002,7 +2008,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs).
+  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `given-up/` (see A node
+  that went silent).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 mod admit;
 mod executor;
 pub mod fsx;
+mod given_up;
 mod gpu;
 #[cfg(test)]
 mod hostile;
@@ -27,6 +28,7 @@ mod tests;
 
 pub use admit::Reading;
 pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS};
+pub use given_up::CANCEL_GIVEN_UP;
 pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;

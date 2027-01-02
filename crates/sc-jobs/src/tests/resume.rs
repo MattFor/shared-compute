@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod silent;
 mod window;
 
 /// An executor alone that holds a finished job for `grace_s`, with its outgoing frames collected.

@@ -6,8 +6,8 @@ use crate::gpu::{self, Gpus};
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
 use crate::run::{
-	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, Sink, Stop, Taken, blocking, or_kill, reading,
-	set_kill, weight,
+	self, Flow, FrameQ, FrameRx, Job, Kill, KillRx, KillTx, Launch, LimitTx, Sink, Stop, Taken, blocking, or_kill,
+	reading, set_kill, weight,
 };
 use crate::sandbox::{self, Mode, Sandbox};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
@@ -174,10 +174,25 @@ struct Entry {
 	started: bool,
 	kill: KillTx,
 	summary: JobSummary,
+	/// What it asks for its time limit, and the limit in force.
+	timeout_s: Option<u64>,
+	limit: LimitTx,
+	/// The most of it here: its group's `max_runtime_s` (0: none), and what its container was started with.
+	group_s: u64,
+	boxed_s: Option<u64>,
 	/// What is under way to the origin.
 	flow: Arc<Flow>,
 	/// The frames sent and not yet acknowledged, for an origin that may take the job up again (`JobSpec.resume`).
 	log: Option<Arc<Log>>,
+}
+
+impl Entry {
+	/// Seconds its command may run.
+	fn time_limit(&self, cfg: &Config) -> u64 {
+		let max = lowered(cfg.jobs.max_runtime_s, self.group_s);
+		let max = self.boxed_s.map_or(max, |b| max.min(b));
+		self.timeout_s.map_or(max, |t| t.min(max))
+	}
 }
 
 /// A runner's jobs hold `lock` for reading, its idle stop for writing: no job runs on a VM that goes down.
@@ -576,6 +591,10 @@ impl Executor {
 						started: false,
 						kill: kill.clone(),
 						summary,
+						timeout_s: spec.timeout_s,
+						limit: run::limit(0),
+						group_s: group.map_or(0, |g| g.max_runtime_s),
+						boxed_s: None,
 						flow,
 						log,
 					},
@@ -591,7 +610,7 @@ impl Executor {
 					kill,
 				));
 			}
-			msg => match (st.jobs.get(&job).filter(|e| e.origin == origin), msg) {
+			msg => match (st.jobs.get_mut(&job).filter(|e| e.origin == origin), msg) {
 				(Some(e), JobMsg::Cancel) => set_kill(&e.kill, Kill::Cancel),
 				(Some(e), JobMsg::Got { seq }) => {
 					if let Some(l) = &e.log {
@@ -599,7 +618,14 @@ impl Executor {
 					}
 				}
 				(Some(e), JobMsg::Window { taken }) => e.flow.taken(taken),
-				(Some(e @ Entry { log: Some(log), .. }), JobMsg::Resume { after }) => {
+				(Some(e), JobMsg::Adjust { timeout_s }) => {
+					e.timeout_s = (timeout_s > 0).then_some(timeout_s);
+					let timeout_s = e.time_limit(&self.s.cfg);
+					e.limit.send_modify(|l| l.change(timeout_s));
+					let msg = JobMsg::Adjusted { timeout_s };
+					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
+				}
+				(Some(ref e @ &mut Entry { log: Some(ref log), .. }), JobMsg::Resume { after }) => {
 					// A job taking its inputs cannot take them again: its task ends it on this.
 					if e.open {
 						let _ = e.frames.push(0, JobMsg::Resume { after });
@@ -622,7 +648,7 @@ impl Executor {
 					}
 				}
 				// This daemon started again: the job's origin sends files for a job that is gone, or asks about it.
-				(None, JobMsg::InputsDone | JobMsg::Window { .. }) => {
+				(None, JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. }) => {
 					let msg = JobMsg::Error {
 						reason: crate::not_held(job),
 						lost: true,
@@ -1460,7 +1486,7 @@ async fn job_task(
 				}
 				Stop::Kill(Kill::Cancel) => ("cancelled".into(), false),
 				Stop::Kill(Kill::Timeout) => {
-					let limit = time_limit(&s.cfg, &spec, group.as_ref());
+					let limit = lock(&s.st).jobs.get(&job).map_or(0, |e| e.limit.borrow().secs);
 					(format!("timed out after {limit} s"), false)
 				}
 				Stop::Kill(Kill::Overflow) if log.as_ref().is_some_and(|l| l.overflowed()) => (
@@ -1647,12 +1673,6 @@ fn group_full(g: &GroupConfig) -> String {
 /// The node's own limit `own`, lowered by a group's `limit` (0: no lower limit).
 fn lowered<T: Ord + Default>(own: T, limit: T) -> T {
 	if limit == T::default() { own } else { own.min(limit) }
-}
-
-/// Seconds a job may run: its `timeout_s`, within `jobs.max_runtime_s` and its group's `max_runtime_s`.
-fn time_limit(cfg: &Config, spec: &JobSpec, group: Option<&GroupConfig>) -> u64 {
-	let max = lowered(cfg.jobs.max_runtime_s, group.map_or(0, |g| g.max_runtime_s));
-	spec.timeout_s.map_or(max, |t| t.min(max))
 }
 
 /// Gives a group's `max_jobs` slot back when the job ends.
@@ -1977,8 +1997,19 @@ async fn run_job<'a>(
 		}
 		NodeSlot::Room(r) => (None, r.list.clone(), r.width),
 	};
-	let limit = time_limit(&s.cfg, &spec, group);
-	let mut timer = AbortOnDrop(run::kill_after(kill_tx, limit));
+	let (limit, boxed_s) = {
+		let mut st = lock(&s.st);
+		let Some(e) = st.jobs.get_mut(&job) else {
+			return Err(fail("job ended before its start"));
+		};
+		// A new limit may be as long as the node allows, and a container never outlives its own.
+		let most = lowered(s.cfg.jobs.max_runtime_s, e.group_s);
+		e.boxed_s = matches!(mode, Mode::Sandbox(_)).then_some(most);
+		let secs = e.time_limit(&s.cfg);
+		e.limit = run::limit(secs);
+		(e.limit.clone(), most)
+	};
+	let mut timer = AbortOnDrop(run::kill_after(kill_tx, &limit));
 	// Slots mode: wait for exclusive capabilities with the slot held and the time limit running.
 	if !load {
 		exclusive_guards = s.queued(&mut kill, lock_exclusive(s, &locks)).await?;
@@ -2068,7 +2099,7 @@ async fn run_job<'a>(
 			Sandbox::new(b.clone(), &s.cfg.sandbox, &root, job)
 				.with_node(&s.cfg.name)
 				.with_state_dir(&s.paths.state_dir)
-				.with_timeout(limit),
+				.with_timeout(boxed_s),
 		),
 		_ => None,
 	};
@@ -2100,6 +2131,7 @@ async fn run_job<'a>(
 		r.started();
 	}
 	let cg = lock(&s.cgroup_kill).clone();
+	limit.send_modify(run::Limit::began);
 	let r = run::execute_with(&j, sink, &mut kill, cg.as_ref()).await;
 	drop(in_use);
 	drop(exclusive_guards);

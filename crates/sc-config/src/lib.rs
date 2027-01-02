@@ -118,6 +118,10 @@ impl Paths {
 		self.state_dir.join("spool")
 	}
 
+	/// Runs of jobs this node gave up on a silent node, which that node still has to hear: one file for each job.
+	pub fn given_up(&self) -> PathBuf {
+		self.state_dir.join("given-up")
+	}
 	/// Detached jobs and arrays of this node, a folder each.
 	pub fn detached(&self) -> PathBuf {
 		self.state_dir.join("detached")

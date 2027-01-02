@@ -783,6 +783,8 @@ pub(crate) struct Record {
 	pub keep_remote: bool,
 	/// The executor paces its frames (`JobSpec.window`).
 	pub window: bool,
+	/// The executor reads `JobMsg::Adjust`.
+	pub adjust: bool,
 	/// No client waits for it: a stop leaves it, and no grace for a client ends it.
 	pub detached: bool,
 	/// The run of the executor's daemon it went to (`NodeInfo.instance`).
@@ -814,7 +816,7 @@ fn file(paths: &Paths, job: JobId, ext: &str) -> PathBuf {
 }
 
 /// Write `bytes` to `p` by rename, mode 600, in a folder only this user reads.
-fn put(p: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn put(p: &Path, bytes: &[u8]) -> Result<()> {
 	let d = p.parent().context("no folder")?;
 	fsx::private_dir(d)?;
 	let mut tmp = tempfile::NamedTempFile::new_in(d)?;
@@ -895,7 +897,7 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 }
 
 /// The bytes of `p`, if it holds at most `max`.
-fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read(p: &Path, max: u64) -> Option<Vec<u8>> {
 	let mut b = Vec::new();
 	fs::File::open(p).ok()?.take(max + 1).read_to_end(&mut b).ok()?;
 	(b.len() as u64 <= max).then_some(b)
