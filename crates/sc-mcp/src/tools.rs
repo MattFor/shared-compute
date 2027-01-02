@@ -13,7 +13,9 @@ use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, s
 use anyhow::{Result, anyhow, bail};
 use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, RunRequest, StashEvent};
+use sc_proto::api::{
+	ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, PRIORITY_MAX, RunRequest, StashEvent,
+};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -161,6 +163,9 @@ pub(crate) fn list() -> Value {
 					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
 					`outputs`."),
 				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
+				"priority": {"type": "integer", "minimum": -PRIORITY_MAX, "maximum": PRIORITY_MAX, "description": "With \
+					detach: starts before this machine's waiting detached jobs with a lower one (default 0). Equal ones \
+					take turns by session, so leave it out unless the order matters."},
 				"lost_after_s": {"type": "integer", "minimum": 0, "description": "With detach and retries: seconds \
 					its machine may be silent until the job runs again elsewhere (0: none)."},
 				"after": strings("With detach: ids of detached jobs or arrays that must end with exit code 0 before \
@@ -208,6 +213,8 @@ pub(crate) fn list() -> Value {
 					until a job with a retry left runs again elsewhere (0: none)."},
 				"parallel": {"type": "integer", "minimum": 0, "description": "Most jobs of the array at once (0: as \
 					many as the machines take); what runs goes on."},
+				"priority": {"type": "integer", "minimum": -PRIORITY_MAX, "maximum": PRIORITY_MAX, "description": "Starts \
+					before this machine's waiting detached jobs with a lower one."},
 				"timeout_s": {"type": "integer", "minimum": 0, "description": "Time limit in seconds from the start of \
 					the command (0: the machine's own)."},
 				"tell": boolean("true: this session gets the message at its end; false: nobody does."),
@@ -341,6 +348,15 @@ fn whole<T: TryFrom<u64>>(args: &Value, k: &str) -> Result<Option<T>> {
 		n.ok_or_else(|| anyhow!("{k} must be a whole number from 0"))
 	});
 	n.transpose()
+}
+
+/// The `priority` argument, when given; the daemon holds it to its bounds.
+fn priority(args: &Value) -> Result<Option<i32>> {
+	let p = args.get("priority").filter(|v| !v.is_null()).map(|v| {
+		let n = v.as_i64().and_then(|n| i32::try_from(n).ok());
+		n.ok_or_else(|| anyhow!("priority must be a whole number"))
+	});
+	p.transpose()
 }
 
 /// Sections of the config the `settings` tool reads and sets. The others bound what other nodes, and messages, may do
@@ -591,6 +607,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				retries: whole(args, "retries")?,
 				lost_after_s: whole(args, "lost_after_s")?,
 				parallel: whole(args, "parallel")?,
+				priority: priority(args)?,
 				timeout_s: whole(args, "timeout_s")?,
 				tell,
 				session: if tell == Some(true) {
@@ -642,17 +659,19 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					retries: whole(args, "retries")?.unwrap_or(0),
 					items: strs(args, "items"),
 					parallel: whole(args, "parallel")?.unwrap_or(0),
+					priority: priority(args)?.unwrap_or(0),
+					quiet: false,
 					tell: my_session(paths, &mut c).await,
 					lost_after_s: whole(args, "lost_after_s")?,
 					after,
 				});
 				return jobs::detach(&mut c, req).await;
 			}
-			if ["retries", "items", "parallel", "lost_after_s", "after"]
+			if ["retries", "items", "parallel", "priority", "lost_after_s", "after"]
 				.iter()
 				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
 			{
-				bail!("retries, items, parallel, lost_after_s and after go with detach: true");
+				bail!("retries, items, parallel, priority, lost_after_s and after go with detach: true");
 			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;

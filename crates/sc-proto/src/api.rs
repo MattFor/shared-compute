@@ -1027,7 +1027,14 @@ pub struct Detach {
 	pub lost_after_s: Option<u64>,
 	/// Detached jobs and arrays of this node that must end with exit code 0 before this one starts.
 	pub after: Vec<JobId>,
+	/// The session gets no message; the job still counts as its own.
+	pub quiet: bool,
+	/// Places before this node's waiting jobs with a lower one; at most [`PRIORITY_MAX`] either way.
+	pub priority: i32,
 }
+
+/// Highest `Detach.priority`; the lowest is its negative.
+pub const PRIORITY_MAX: i32 = 100;
 
 /// What `JobSet` changes of a job that did not end; `None` leaves it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,6 +1046,8 @@ pub struct JobChange {
 	pub lost_after_s: Option<u64>,
 	/// `Detach.parallel`.
 	pub parallel: Option<u32>,
+	/// `Detach.priority`.
+	pub priority: Option<i32>,
 	/// Seconds its command may run, from its start; 0: the node's own limit.
 	pub timeout_s: Option<u64>,
 	/// Whether its session gets a message when it ends.

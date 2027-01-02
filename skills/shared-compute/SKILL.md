@@ -115,6 +115,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Change a job instead of stopping it: `jobs set ID` (MCP `adjust_job`) with `--timeout 6h` when it needs longer,
   `--parallel N` to speed an array up or make room, `--retries N --lost-after 0` to leave a silent machine now. A message
   that a machine went silent holds the exact command: run it only when the command bears running twice.
+- Sessions take turns for free slots. `--priority N` (also in `jobs set`) goes before all lower ones of this machine: use
+  a negative one for bulk work nobody waits for, and a positive one only when the user waits for the result.
 - Steps that follow each other: `run --detach --after ID -- CMD` starts once job or array ID ended with 0, and fails when
   it did not. Start the whole chain at once and do not wait in between.
 - What failed in an array runs again with `jobs items ID --failed | run --detach --each - -- CMD`, each command with

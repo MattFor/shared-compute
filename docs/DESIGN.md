@@ -822,7 +822,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now. The message comes after
     the job's `lost_after_s`, or that of the config where the job has 0. The note of a job that is `away` says what
     becomes of it.
-  - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
+  - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel`, `priority` and the message at the end of a
     detached job or array, and the time limit of any job this node asked for. They hold at once, for a job that is `away`
     too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
     that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
@@ -831,6 +831,15 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     ends the job as any time limit does. An older node keeps the old limit, and the answer says so. A node that is away
     keeps it too; of a detached job it gets the new one when it is back. No answer within 5 s is an error. `--tell` takes
     the session that asks (`JobChange.session`), else the one before. One job of an array has no settings of its own.
+  - **Order**: among the detached jobs that wait on this node, one with a higher `priority` (-100 to 100, default 0;
+    `--priority N`, `jobs set`) places first. Within one priority the sessions take turns, then the jobs and arrays of a
+    session, then the order of arrival holds. Jobs that no session started share one turn. So an array of thousands
+    holds another session's job back by about one end of a job, and still goes on itself. Between priorities the order
+    is strict: while more important jobs fill every slot, the others wait. Nothing that runs is stopped, and a job that
+    no node takes now holds nothing back. A try that a node refuses counts as a turn, so no job that is always refused
+    keeps the others waiting. The priority stays on this node: no other node hears of it, and it says nothing
+    about another node's jobs. A plain `run` is not in this order: it asks the nodes at once, and with `--queue` waits in
+    the queue of one.
   - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
     ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
     unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
@@ -845,7 +854,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
-    (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
+    (`Detach.tell`; `--quiet`, `Detach.quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
     one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
     it again and the inbox takes it once. A message that the inbox cannot keep is tried again, at least every 30 s.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
@@ -3007,14 +3016,15 @@ shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--d
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
-                    [--parallel N]] -- CMD...
+                    [--parallel N] [--priority N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
                                                    output and end of a detached job (Jobs, Detached jobs)
-shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
+shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--priority N] [--timeout DUR]
+                   [--tell | --quiet]
 shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
                                                    each when one of them is empty or has a line break
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
