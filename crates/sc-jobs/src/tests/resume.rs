@@ -960,6 +960,7 @@ async fn a_replay_reads_no_result_after_the_hold_ends() {
 		shell: Some(shell.into()),
 		workspace: "w".into(),
 		return_changed: true,
+		outputs: vec!["**".into()],
 		resume: true,
 		..spec(vec![])
 	};
