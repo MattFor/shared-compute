@@ -504,6 +504,7 @@ JobMsg =
   Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
+  Checkpoint(Saved)               // both directions: a part of a job's checkpoint (Checkpoints)
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
   Adjust { timeout_s: u64 }       // origin -> executor: a new time limit for the running command (Changes on the go)
   Adjusted { timeout_s: u64 }     // executor -> origin: the limit that holds now
@@ -525,6 +526,7 @@ JobSpec {
   sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
   resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
   window: bool,                   // both sides pace their frames (Window)
+  checkpoint: Option<u64>,        // the job has one, and the origin holds a copy of so many bytes (Checkpoints)
   detached: bool,                 // no client waits for it: longer grace, output on disk (Detached jobs)
   together: Option<Together>,     // one member of a job on several machines (Several machines)
 }
@@ -787,9 +789,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
     least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
     have it. At most 4 jobs place at a time. Between two beats of a node the origin counts the jobs it placed there
-    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 30 s one job asks such
-    a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
-    puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
+    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 10 s one job asks such
+    a node although it looks full, and the next one at once when the node took it. A refusal that passes with time (`later`, of a node that refused or of one left out)
+    puts the job back to `waiting`, for 1 s doubling to 5 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
     a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. So does a job
     that runs on the origin itself, where it has a keeper (below); without one it ends with its daemon, and counts as
@@ -822,9 +824,18 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     - a group peer's job, which is never detached for its executor;
     - one whose keeper did not start within 30 s: the daemon runs it itself, and the log says so.
 
-    Those end with the daemon, as a plain job does. So does a job before its command: queued, or taking its inputs. It counts as a lost run, which a
-    retry runs again. A
-    plain `run` never has a keeper, so its speed is that of before.
+    Those end with the daemon, as a plain job does, and count as a lost run, which a retry runs again. A plain `run`
+    never has a keeper, so its speed is that of before.
+
+    **Never began here**: a detached job that was queued, or taking its inputs, when its executor's daemon went began no
+    command, so it runs again at once and no run is lost. The origin asks with `Window.sent`: the instance of the
+    daemon that got the `Submit`, and its `ts_ms`. The next daemon answers `Rejected.never` only when that is sure:
+    `<state>/spool/past` names that instance, in this boot of the machine; it does not name the job; and the job has no
+    folder. The daemon adds its instance to that list at its start, and a job before its command begins without a keeper,
+    or before its folder goes while its origin has not acknowledged the end. A list that does not read or cannot be
+    written, or has 50,000 lines, begins again and says nothing of the daemons before. In every other case the answer is
+    `Error`, a lost run: twice is worse than a failure. After `never` the executor refuses a `Submit` of the job up to that
+    `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
 
     DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
     from nothing else:
@@ -872,6 +883,43 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     or counts as a lost run. Only an `Error` with a number, and no gap before it, says that the command never began.
     The next run waits 2 s, doubling up to 60 s, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
+  - **Checkpoints** (`Detach.checkpoint`, `run --detach --checkpoint`): the next run goes on where the last one stopped. The
+    command gets `SC_CHECKPOINT`, a folder of its own outside the workspace (`.checkpoint-<job>/now` beside the
+    workspaces, mode 700, writable in a sandbox), and `SC_RUN`, the number of its run from 1. Each item of an array has
+    its own. Without `--retries` such a job has one.
+    - **Store**: the origin keeps one copy for each job in `<state>/checkpoints/<job>/`: `files/<sha-256>`, the contents,
+      and `list`, the paths, sizes, modes and links (CBOR). A new copy brings its missing contents first, each checked
+      against its hash; then `list` is replaced by rename, and contents that it does not name go. So a transfer that
+      breaks at any point leaves the copy before, and an unchanged file is never sent again. No path of another node is
+      ever a path here. `checkpoint_max_mb` is for each job, and nothing bounds their sum.
+    - **Saving**: every `jobs.checkpoint_s` of the executor (300, 30 to 86400), when something changed, and at the end of a
+      run that did not exit with 0, before its last frame, while the origin is reachable and the transfer moves (30 s
+      without an answer end it). The executor puts a hard link (else a copy) of each new file aside in
+      `.checkpoint-<job>/out/<sha-256>` and hashes that one, so a program that writes a new file and renames it, or removes
+      the old one, never disturbs the transfer. A file that changes while it is read keeps its version of the copy
+      before, or is left out, until the next turn. Files are read one after the other, so nothing ties the versions of two
+      files together. A path, a name or a link that results may not have costs the whole new copy, since one without a file
+      that the job counts on would be worse than an older one. Devices, sockets and pipes are left out.
+    - **Restoring**: before the command starts the executor asks for the copy, checks it, and writes it into the folder. It
+      waits for the copy as long as the run may wait for its origin. Only a copy that came damaged three times is given up:
+      the origin removes it, the log says so, and the run starts from nothing.
+    - **Messages**: `JobMsg::Checkpoint(Saved)`, all with `seq` 0 and without custody: `Want` (send me the copy), `List`
+      (the copy `n`, in parts of at most `LIST_PART_BYTES`), `Ask` (contents by hash, from an offset), `Data` (at most 4 MiB
+      for one `Ask`), `Kept` and `Refused`. The receiver asks, so it sets the pace, and it asks again after 10 s. The same
+      code receives on both sides. A job that runs on its origin has both sides there, without messages.
+    - **Restarts**: the folder of a job with a keeper stays, and the next daemon goes on with the saving. The number of a
+      copy begins at the clock's seconds, so no two daemons give the same one.
+    - **Limits**: `jobs.checkpoint_max_mb` (1024; 0: no checkpoints here) at the origin and at the executor, each from its own
+      config, 10,000 entries, and the rules for paths and links that results have. Past a limit the older copy stays, and
+      the log of the job says so once.
+    - **Rights**: the origin takes a copy only from the node that it sent the current run to, and gives one only to that
+      node. This holds for a group's node too. A run that was given up changes no copy.
+    - **End**: the copy goes when the job exits with 0. Else it stays as long as the job is listed, and `--checkpoint-from ID`
+      (`Detach.checkpoint_from`) starts a new job with it: of a plain job or of one job of an array, whose node is this one.
+      A start removes the copies of jobs that are not listed.
+    - **Old nodes**: placement leaves out a node without the feature `job_checkpoint`, which a node with
+      `checkpoint_max_mb = 0` does not announce, and a runner's environment, where the folder would not be. Nothing new is
+      sent to them.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
     soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
@@ -951,7 +999,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       its code. `cancel` of the job or of one member ends all. The job ended, or runs again, only once each member's
       node has ended its command or was silent for it.
     - **Runs**: `--retries` counts for the whole job. When a node or a transfer was lost, every member starts again, on
-      the nodes that fit then. A member that fails by itself is the end.
+      the nodes that fit then. A member that fails by itself is the end. With `--checkpoint` each rank gets its own copy
+      back before it says `Ready`. The copies of the ranks are not from one moment, so a program compares them (by a step
+      number in the checkpoint) before it goes on. `--checkpoint-from` does not go with it.
     - **Files** come back only through `outputs`, where `{}` is the rank, as it is in `argv`.
     - **A restart of the origin**: a job that runs is taken up. One whose members were not all ready starts a new try.
 - **Known results** (`run --cache[=MAX_AGE]`, `RunRequest.cache_s`, MCP `cache`; 7 days by default): a job whose result is
@@ -982,7 +1032,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **The store**: `<state>/results/<job id>/` (mode 700) with `out` (the output), a file for each result, and `meta`, written last with its own hash:
     a folder without a good `meta` is removed. `meta` has the command as `jobs` lists it, never an `--env` value. `jobs.cache_gb`
     (5; 0 turns all of this off) bounds the sum, and the oldest go first, also while less than `jobs.detach_min_free_gb`
-    is free; a job that runs stops keeping its result then. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` does not go with `--cache`.
+    is free; a job that runs stops keeping its result then. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` and `--checkpoint` do not go with `--cache`.
   - **Without `--cache`**: nothing is kept. When the same job runs now, or one ended with 0 in the last hour of this daemon,
     a `Note` with `hint` set says so; a detached job has it in its note. It costs one hash over the manifest that the run has anyway.
   - `JobCache` lists the results and `JobCacheClear` removes one or all (`jobs cache`, `jobs cache clear [JOB]`).
@@ -1182,7 +1232,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     again without a run counted. For 30 s after that answer the executor refuses a `Submit` of the job: one still on its way, or one that the
     answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
     began, or more. An origin that knows of a
-    newer `instance` of the executor takes the `Rejected` for a lost run too.
+    newer `instance` of the executor asks about a detached job again with `Window.sent` (Keepers, Never began here), and
+    takes the `Rejected` of any other for a lost run.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
@@ -2204,7 +2255,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
   Restarts), `usage/` (what jobs used, a file for each month, see Usage), `detached/` (a folder for each detached job
   or array, see Jobs, Detached jobs), `spool/` (a folder for each detached job that runs here: its keeper's, see
-  there), `given-up/` (see A node that went silent).
+  there), `given-up/` (see A node that went silent), `checkpoints/` (the
+  copy of each detached job that has one, see Checkpoints).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2425,6 +2477,8 @@ lost_after_s = 300              # silence of its node, until a detached job with
 detach_grace_s = 86400          # the same for a detached job
 gather_s = 120                  # the machines of one job (`run --machines`) may take this long to get ready
 detach_log_mb = 1024
+checkpoint_s = 300              # how often a job's checkpoint goes to its origin, when it changed
+checkpoint_max_mb = 1024        # the largest one taken or sent here; 0: none
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
@@ -3272,7 +3326,7 @@ shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--d
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared] [--cache[=MAX_AGE]]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
-                    [--parallel N] [--machines N|all] [--priority N]] -- CMD...
+                    [--parallel N] [--machines N|all] [--priority N] [--checkpoint | --checkpoint-from ID]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]

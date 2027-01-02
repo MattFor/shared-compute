@@ -613,8 +613,15 @@ struct RunArgs {
 	#[arg(long)]
 	detach: bool,
 	/// Run it again at most N times when its machine or a transfer was lost; the command must bear running twice.
-	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
-	retries: u32,
+	#[arg(long, value_name = "N", requires = "detach")]
+	retries: Option<u32>,
+	/// Give the command a folder, SC_CHECKPOINT, that its next run finds as it was, on whichever machine, and SC_RUN,
+	/// the number of its run; one retry when --retries is not given.
+	#[arg(long, requires = "detach", conflicts_with = "cache")]
+	checkpoint: bool,
+	/// Begin with the checkpoint of detached job ID, which did not exit with 0; implies --checkpoint.
+	#[arg(long, value_name = "ID", requires = "detach", conflicts_with_all = ["array", "each", "machines", "cache"])]
+	checkpoint_from: Option<String>,
 	/// With a retry left, run it again elsewhere when its machine was silent for DUR: 90s, 10m, 2h (0: at once;
 	/// default: jobs.lost_after_s).
 	#[arg(long, value_name = "DUR", requires = "detach", value_parser = parse_duration_or_0)]

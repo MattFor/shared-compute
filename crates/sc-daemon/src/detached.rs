@@ -11,7 +11,9 @@ use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_jobs::{Extra, Files, Member, NotNow, Unstarted};
-use sc_proto::api::{ARRAY_MAX, ApiResponse, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest};
+use sc_proto::api::{
+	ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest,
+};
 use sc_proto::usage::{Used, gpus_held};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
@@ -519,12 +521,14 @@ impl Batch {
 			for g in &mut req.outputs {
 				*g = g.replace("{}", &literal);
 			}
-			if self.head.together {
-				return Some(req);
+			if !self.head.together {
+				req.env.insert("SC_ITEM".into(), item.clone());
+				req.env.insert("SC_INDEX".into(), i.to_string());
+				req.env.insert("SC_COUNT".into(), self.items.len().to_string());
 			}
-			req.env.insert("SC_ITEM".into(), item.clone());
-			req.env.insert("SC_INDEX".into(), i.to_string());
-			req.env.insert("SC_COUNT".into(), self.items.len().to_string());
+		}
+		if req.detach.as_ref().is_some_and(|d| d.checkpoint) {
+			req.env.insert("SC_RUN".into(), (self.items[i].runs + 1).to_string());
 		}
 		Some(req)
 	}
@@ -867,6 +871,17 @@ impl Detached {
 		}
 	}
 
+	/// The jobs whose checkpoint may still be of use: those that did not exit with 0. `None`: some did not read.
+	pub fn may_go_on(&self) -> Option<HashSet<JobId>> {
+		if !self.unread.is_empty() {
+			return None;
+		}
+		let st = lock(&self.st);
+		let open = |b: &Batch, i: usize| b.items[i].at != At::Exited || b.items[i].code != Some(0);
+		let all = st.index.iter().filter(|(_, (b, i))| open(&st.batches[b], *i));
+		Some(all.map(|(j, _)| *j).collect())
+	}
+
 	/// The folders of jobs that did not read, left as they are.
 	pub fn unread(&self) -> &[String] {
 		&self.unread
@@ -1056,12 +1071,34 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 	}
 	lost_after(d.lost_after_s)?;
 	priority(d.priority)?;
+	let checkpoint = d.checkpoint || d.checkpoint_from.is_some();
+	if checkpoint && node.cfg().jobs.checkpoint_max_mb == 0 {
+		bail!("this node keeps no checkpoints (jobs.checkpoint_max_mb = 0)")
+	}
+	if checkpoint && req.cache_s.is_some() {
+		bail!("--cache does not go with a checkpoint: where the command begins is not part of the job that it looks up")
+	}
+	// Says to placement, the origin and the executor that the job is detached.
+	req.detach = Some(Box::new(Detach {
+		checkpoint,
+		..Default::default()
+	}));
 	let together = d.machines.is_some();
 	let items = match d.machines {
 		Some(n) => together::ranks(node, &req, &d, n)?,
 		None => d.items,
 	};
 	let id = JobId::random();
+	if let Some(from) = d.checkpoint_from {
+		if !items.is_empty() {
+			bail!("an array or a job on several machines cannot begin with the checkpoint of one job")
+		}
+		let copied = node.origin.copy_checkpoint(from, id).await;
+		if let Err(e) = copied {
+			node.origin.forget_checkpoints(vec![id]);
+			return Err(e.context(format!("the checkpoint of job {}", from.short())));
+		}
+	}
 	let head = Head {
 		command: req.listed(),
 		created_ms: now_ms(),
@@ -1089,8 +1126,6 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 	if !head.items.is_empty() {
 		(req.shared, req.return_changed) = (true, false);
 	}
-	// Says to the origin and the executor that the job is detached.
-	req.detach = Some(Box::default());
 	let dir = node.detached.dir.join(id.to_string());
 	let batch = tokio::task::spawn_blocking(move || -> Result<Batch> {
 		sc_config::os::private_dirs(fs::DirBuilder::new().recursive(true)).create(&dir)?;
@@ -1848,7 +1883,7 @@ fn strays(node: &Node) -> bool {
 fn tidy(node: &Arc<Node>) {
 	let d = &node.detached;
 	let oldest = now_ms().saturating_sub(u64::from(node.cfg().jobs.detach_days) * 24 * 3600 * 1000);
-	let mut gone = Vec::new();
+	let (mut gone, mut jobs_gone) = (Vec::new(), Vec::new());
 	{
 		let mut st = lock(&d.st);
 		let awaited = st.awaited();
@@ -1867,10 +1902,12 @@ fn tidy(node: &Arc<Node>) {
 			{
 				st.index.retain(|_, (batch, _)| *batch != id);
 				gone.push(b.dir);
+				jobs_gone.extend(b.head.jobs);
 			}
 		}
 	}
 	if !gone.is_empty() {
+		node.origin.forget_checkpoints(jobs_gone);
 		tokio::task::spawn_blocking(move || {
 			for dir in gone {
 				if let Err(e) = fs::remove_dir_all(&dir) {
@@ -2031,12 +2068,18 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 			continue;
 		}
 		if !matches!(ev, JobEvent::Placed { .. } | JobEvent::Failed { .. }) {
-			d.item(batch, i, |b, i| {
+			let first = d.item(batch, i, |b, i| {
 				// One member that a node took is no start yet.
-				if !b.head.together && !std::mem::replace(&mut b.items[i].taken, true) {
+				let first = !b.head.together && !std::mem::replace(&mut b.items[i].taken, true);
+				if first {
 					b.idle = None;
 				}
+				first
 			});
+			// The node that looked full had room, and may have more.
+			if first == Some(true) && !matches!(ev, JobEvent::Queued { .. }) && lock(&d.st).tried.take().is_some() {
+				d.poke.notify_one();
+			}
 		}
 		match ev {
 			JobEvent::Placed { node: at, .. } => {
@@ -2238,6 +2281,9 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 		// The executor forgets the job next: after a power cut the end must still be there.
 		if let Some(dir) = d.item(batch, i, |b, _| b.dir.clone()) {
 			let _ = tokio::task::spawn_blocking(move || sync(&dir)).await;
+		}
+		if d.item(batch, i, |b, i| (b.items[i].at, b.items[i].code)) == Some((At::Exited, Some(0))) {
+			node.origin.forget_checkpoints(vec![job]);
 		}
 	}
 	if !matches!(end, End::Left) {

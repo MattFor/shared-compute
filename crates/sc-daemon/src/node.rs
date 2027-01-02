@@ -40,7 +40,7 @@ const GROUP_REFUSAL_KEEP: Duration = Duration::from_secs(600);
 const METER_EVERY: Duration = Duration::from_secs(2);
 
 /// This run of the daemon (`NodeInfo.instance`): the jobs it got die with it. Never 0, which says nothing.
-static INSTANCE: LazyLock<u64> = LazyLock::new(|| {
+pub(crate) static INSTANCE: LazyLock<u64> = LazyLock::new(|| {
 	sc_proto::pq::random()
 		.map_or_else(|_| now_ms(), u64::from_le_bytes)
 		.max(1)

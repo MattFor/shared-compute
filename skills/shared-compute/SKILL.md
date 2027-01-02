@@ -115,6 +115,9 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   restart: hours of training, a long build, a night of tests. It prints an id at once. `jobs log ID [--follow]` shows the
   output, `jobs wait ID` returns its exit code, and a message comes to this session at the end: do not poll.
   `--retries N` runs it again when its machine was lost; only for a command that bears running twice.
+- Hours of work that can save its state: `--checkpoint` (MCP `checkpoint: true`). The command keeps its state in the folder
+  `$SC_CHECKPOINT`, as a new file that it then renames, and reads it there at its start; `$SC_RUN` is the number of its run.
+  The next run finds it on whichever machine. `--checkpoint-from ID` begins a new job with the state of one that failed.
 - Change a job instead of stopping it: `jobs set ID` (MCP `adjust_job`) with `--timeout 6h` when it needs longer,
   `--parallel N` to speed an array up or make room, `--retries N --lost-after 0` to leave a silent machine now. A message
   that a machine went silent holds the exact command: run it only when the command bears running twice.

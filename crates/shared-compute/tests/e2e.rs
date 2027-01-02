@@ -4216,6 +4216,10 @@ mod settings;
 #[path = "e2e/keepers.rs"]
 mod keepers;
 
+#[cfg(target_os = "linux")]
+#[path = "e2e/checkpoint.rs"]
+mod checkpoint;
+
 #[cfg(unix)]
 #[path = "e2e/failure.rs"]
 mod failure;

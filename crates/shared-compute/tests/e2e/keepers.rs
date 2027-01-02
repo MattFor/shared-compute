@@ -39,7 +39,7 @@ fn seen(n: &Node, keepers: bool) -> Vec<Seen> {
 }
 
 /// `kill -9` of the daemon of `n`, and of the links to it, but not of its keepers.
-fn crash(n: &Node) {
+pub(super) fn crash(n: &Node) {
 	let old = seen(n, false);
 	assert!(!old.is_empty(), "{} runs no daemon", n.name);
 	old.iter().for_each(Seen::kill);
@@ -390,8 +390,6 @@ fn an_array_outlives_the_daemons_of_its_nodes() {
 		&[
 			"--array",
 			&count,
-			"--retries",
-			"3",
 			"--parallel",
 			"8",
 			"--no-inputs",
@@ -528,8 +526,6 @@ fn no_kill_of_an_executor_runs_an_item_twice() {
 		&[
 			"--array",
 			"60",
-			"--retries",
-			"9",
 			"--on",
 			"b",
 			"--no-inputs",

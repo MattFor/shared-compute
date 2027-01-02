@@ -1,10 +1,12 @@
 //! The executor: runs jobs other nodes (or this one) asked for.
 
 use crate::admit::{self, Charge, Reading, Room};
+use crate::checkpoint::{self, Folder, Out, Pace, Saving};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
 use crate::keep::{self, Control, Keepers, Orders, View};
 use crate::live::Live;
+use crate::past::{self, Past};
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
 use crate::run::{
@@ -21,7 +23,7 @@ use sc_proto::api::JobSummary;
 use sc_proto::usage::{Spent, Used, gpus_held};
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Slots, StashEntry, Together, now_ms,
+	Requirement, Saved, Sent, Slots, StashEntry, Together, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
@@ -111,6 +113,8 @@ struct Shared {
 	ways: OnceLock<Arc<dyn Ways>>,
 	/// The daemon stops, and leaves the jobs under a keeper to the next one.
 	leaving: AtomicBool,
+	/// What tells the next daemon which jobs never began here; unset, no job is said to.
+	past: OnceLock<Past>,
 }
 
 /// Kept results being written: item id, the origin's group, bytes.
@@ -122,8 +126,9 @@ struct State {
 	/// Jobs over here whose command began, by origin, the newest in the first half: see [`never_began`].
 	// shortcut: it forgets after 50,000 later jobs; keep those its origin never acknowledged when one may come back then.
 	gone: [HashSet<(String, JobId)>; 2],
-	/// Jobs this node said lately never began here, and when: see [`NEVER_HOLDS`].
-	never: HashMap<(String, JobId), Instant>,
+	/// Jobs this node said lately never began here, when, and the `JobSpec.ts_ms` up to which that holds: see
+	/// [`NEVER_HOLDS`].
+	never: HashMap<(String, JobId), (Instant, u64)>,
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 	workspaces: HashMap<PathBuf, Workspace>,
@@ -214,6 +219,8 @@ struct Entry {
 	kept: Option<KeptAt>,
 	/// The addresses of a job's members once it may start (`JobMsg::Go`).
 	go: watch::Sender<Option<Vec<String>>>,
+	/// What its origin says of its checkpoint.
+	saves: Option<mpsc::Sender<Saved>>,
 }
 
 /// Where a job with a keeper is: the keeper's folder and what it was asked, and the job's scratch folder, if any.
@@ -381,6 +388,7 @@ impl Refusal {
 		JobMsg::Rejected {
 			reason: self.why,
 			later: Some(self.later),
+			never: false,
 		}
 	}
 }
@@ -571,6 +579,7 @@ impl Executor {
 				keepers: OnceLock::new(),
 				ways: OnceLock::new(),
 				leaving: AtomicBool::new(false),
+				past: OnceLock::new(),
 			}),
 		}
 	}
@@ -757,8 +766,8 @@ impl Executor {
 				let refusal = pending_refusal(&st, origin, &self.s.cfg().jobs, held_manifest_bytes)
 					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached))
 					.or_else(|| {
-						let said = st.never.get(&(origin.to_string(), job))?;
-						(said.elapsed() < NEVER_HOLDS)
+						let (said, upto) = st.never.get(&(origin.to_string(), job))?;
+						(said.elapsed() < NEVER_HOLDS && spec.ts_ms <= *upto)
 							.then(|| Refusal::later("its origin was just told that it never began here"))
 					});
 				if let Some(reason) = refusal {
@@ -808,6 +817,7 @@ impl Executor {
 						log,
 						kept: None,
 						go: watch::Sender::new(None),
+						saves: None,
 					},
 				);
 				drop(st);
@@ -827,7 +837,12 @@ impl Executor {
 						l.got(seq);
 					}
 				}
-				(Some(e), JobMsg::Window { taken }) => e.flow.taken(taken),
+				(Some(e), JobMsg::Window { taken, .. }) => e.flow.taken(taken),
+				(Some(e), JobMsg::Checkpoint(m)) => {
+					if let Some(to) = &e.saves {
+						let _ = to.try_send(m);
+					}
+				}
 				(Some(e), JobMsg::Adjust { timeout_s }) => {
 					e.timeout_s = (timeout_s > 0).then_some(timeout_s);
 					let timeout_s = e.time_limit(&self.s.cfg());
@@ -846,7 +861,7 @@ impl Executor {
 					}
 				}
 				(e, JobMsg::Resume { after }) => {
-					let msg = if e.is_none() && after == 0 && never_began(&mut st, origin, job) {
+					let msg = if e.is_none() && after == 0 && never_began(&mut st, origin, job, u64::MAX) {
 						// The origin has no word of it: its `Submit` or the refusal was lost.
 						Refusal::later(format!("job {} never began here", job.short())).msg()
 					} else {
@@ -864,10 +879,19 @@ impl Executor {
 					}
 				}
 				// This daemon started again: the job's origin sends files for a job that is gone, or asks about it.
-				(None, JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. }) => {
-					let msg = JobMsg::Error {
-						reason: crate::not_held(job),
-						lost: true,
+				(None, msg @ (JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. })) => {
+					let never = matches!(msg, JobMsg::Window { sent: Some(sent), .. } if self.s.never(&mut st, origin, sent, job));
+					let msg = if never {
+						JobMsg::Rejected {
+							reason: format!("its daemon restarted before job {} began", job.short()),
+							later: Some(true),
+							never,
+						}
+					} else {
+						JobMsg::Error {
+							reason: crate::not_held(job),
+							lost: true,
+						}
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -983,8 +1007,17 @@ impl Executor {
 	}
 
 	/// Go on with the jobs that the daemon before this one gave to a keeper (DESIGN.md, Jobs, Keepers). What they hold is
-	/// taken before this returns, so call it once, before any other job can come, and after the settings above.
-	pub fn take_over(&self) {
+	/// taken before this returns, so call it once, before any other job can come, and after the settings above. This
+	/// daemon is `instance` (`NodeInfo.instance`), and the machine booted at `boot_s`.
+	pub fn take_over(&self, instance: u64, boot_s: u64) {
+		let spool = self.s.paths.spool();
+		match fsx::private_dir(&spool)
+			.map_err(Into::into)
+			.and_then(|()| Past::load(&spool, instance, boot_s))
+		{
+			Ok(p) => _ = self.s.past.set(p),
+			Err(e) => tracing::warn!("a job that waits when this daemon ends will count as lost: {e:#}"),
+		}
 		for job in keep::kept_jobs(&self.s.paths) {
 			let dir = self.s.paths.spool().join(job.to_string());
 			let owner = keep::left::<Owner>(&dir);
@@ -998,6 +1031,7 @@ impl Executor {
 			};
 			if let Err(e) = taken {
 				tracing::warn!("job {} of the daemon before this one is lost: {e:#}", job.short());
+				self.s.began(job);
 				keep::end(&dir, job, cg.as_ref());
 			}
 		}
@@ -1055,6 +1089,26 @@ impl Shared {
 	/// Whether a stop leaves `e` to the next daemon.
 	fn left(&self, e: &Entry) -> bool {
 		e.kept.is_some() && self.leaving.load(Ordering::SeqCst)
+	}
+
+	/// `job` began, and its folder does not show it, or goes before its origin has the end.
+	fn began(&self, job: JobId) {
+		if let Some(p) = self.past.get() {
+			p.began(job);
+		}
+	}
+
+	/// Whether `job`, which this daemon does not have and whose `Submit` is `sent`, surely never began here. That one may
+	/// still come, and is refused then: see [`NEVER_HOLDS`].
+	fn never(&self, st: &mut State, origin: &str, sent: Sent, job: JobId) -> bool {
+		if !self.past.get().is_some_and(|p| p.never(sent.to, job)) {
+			return false;
+		}
+		match fs::symlink_metadata(self.paths.spool().join(job.to_string())) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+			_ => return false,
+		}
+		never_began(st, origin, job, sent.ts_ms)
 	}
 
 	/// See [`Executor::take_over`].
@@ -1118,6 +1172,7 @@ impl Shared {
 					scratch: aside.clone(),
 				}),
 				go: watch::Sender::new(None),
+				saves: None,
 			},
 		);
 		tracing::info!("job {} of {origin} goes on under its keeper", job.short());
@@ -1146,6 +1201,7 @@ impl Shared {
 			Err(e) => {
 				let reason = format!("this node's daemon failed at it: {e:#}");
 				let (at, msg) = (at.clone(), JobMsg::Error { reason, lost: true });
+				self.began(job);
 				let end = move || {
 					keep::end(&at.dir, job, cg.as_ref());
 					let _ = fs::remove_dir_all(at.scratch);
@@ -1296,6 +1352,15 @@ impl Shared {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
 		let runner = runner_for(&cfg, &needs);
+		if let Some(held) = spec.checkpoint {
+			let max = cfg.jobs.checkpoint_max_mb;
+			if max == 0 || runner.is_some() {
+				return Err("a job with a checkpoint does not run here".into());
+			}
+			if held > max.saturating_mul(1 << 20) {
+				return Err(format!("its checkpoint is past {max} MB (jobs.checkpoint_max_mb)").into());
+			}
+		}
 		let mode = sandbox::mode(&cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		if let Some(t) = &spec.together {
 			if group.is_some() {
@@ -1760,6 +1825,20 @@ impl Shared {
 		}
 	}
 
+	/// The other side of the checkpoint of `job` and what comes from there, and what its saving goes by.
+	fn saves(&self, origin: &str, job: JobId) -> (Out, mpsc::Receiver<Saved>, Pace) {
+		let (to, rx) = mpsc::channel(checkpoint::QUEUE);
+		if let Some(e) = lock(&self.st).jobs.get_mut(&job) {
+			e.saves = Some(to);
+		}
+		let pace = Pace {
+			cfg: self.cfg.clone(),
+			origin: origin.into(),
+			reachable: Some(self.reachable.clone()),
+		};
+		(Out::Far(self.tx.clone(), origin.into(), job), rx, pace)
+	}
+
 	/// Tell the ledger of a job whose command ran.
 	fn tell_spent<T>(&self, origin: &str, group: Option<&GroupConfig>, what: What, sink: &Sink, res: &Result<T, End>) {
 		let Some((ran, ms)) = sink.ran().and_then(|r| Some((r, r.ms()?))) else {
@@ -1834,14 +1913,14 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 	(held.saturating_add(new_manifest_bytes) > max).then(|| manifests_full(jobs, new_manifest_bytes))
 }
 
-/// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none does for
-/// [`NEVER_HOLDS`].
-fn never_began(st: &mut State, origin: &str, job: JobId) -> bool {
+/// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none of a `Submit` from
+/// `upto` or before does for [`NEVER_HOLDS`].
+fn never_began(st: &mut State, origin: &str, job: JobId, upto: u64) -> bool {
 	let it = (origin.to_string(), job);
-	st.never.retain(|_, said| said.elapsed() < NEVER_HOLDS);
+	st.never.retain(|_, (said, _)| said.elapsed() < NEVER_HOLDS);
 	let never = !st.gone.iter().any(|g| g.contains(&it)) && st.never.len() < GONE_MAX;
 	if never {
-		st.never.insert(it, Instant::now());
+		st.never.insert(it, (Instant::now(), upto));
 	}
 	never
 }
@@ -2159,6 +2238,9 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
 	let at = lock(&s.st).jobs.get(&job).and_then(|e| e.kept.clone());
+	if at.is_some() && !log.as_ref().is_some_and(|l| l.is_released()) {
+		s.began(job);
+	}
 	drop(gone);
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
@@ -2765,6 +2847,16 @@ async fn run_job<'a>(
 	}
 	drop(gate);
 
+	// A keeper's job leaves the folder to the next daemon.
+	let folder = spec.checkpoint.map(|_| Folder::of(&base, job));
+	let _folder = Scratch(folder.clone(), sink.log().cloned());
+	let mut saves = None;
+	if let Some(held) = spec.checkpoint {
+		let (out, mut rx, pace) = s.saves(origin, job);
+		let max = now.jobs.checkpoint_max_mb;
+		let got = checkpoint::begin(&base, (job, held), &out, &mut rx, max);
+		saves = Some((or_kill(&mut kill, got).await?.map_err(lost)?, out, rx, pace));
+	}
 	let mut env = if matches!(mode, Mode::Runner) {
 		BTreeMap::new()
 	} else {
@@ -2779,10 +2871,13 @@ async fn run_job<'a>(
 	s.mark_started(job);
 	s.set_state(job, "running");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
-	let env = exclusive_guards.env(env);
+	let mut env = exclusive_guards.env(env);
+	let folder = folder.map(|f| Folder::now(&f));
+	checkpoint::env(&mut env, folder.as_deref());
 	let sb = match &mode {
 		Mode::Sandbox(b) => Some(
 			Sandbox::new(b.clone(), &now.sandbox, &root, job)
+				.with_dir(folder)
 				.with_node(&now.name)
 				.with_state_dir(&s.paths.state_dir)
 				.with_timeout(boxed_s),
@@ -2849,13 +2944,19 @@ async fn run_job<'a>(
 			}
 		};
 	}
+	let saving = saves.map(|(f, out, rx, pace)| Saving::start(f, out, rx, pace));
 	let r = match &mut kept {
 		Some(k) => {
 			// The keeper has the time limit.
 			timer.0.abort();
 			follow(s, job, origin, k, sink, &mut kill).await
 		}
-		None => run::execute_with(&j, sink, &mut kill, cg.as_ref()).await,
+		None => {
+			if spec.detached {
+				s.began(job);
+			}
+			run::execute_with(&j, sink, &mut kill, cg.as_ref()).await.map(|_| ())
+		}
 	};
 	drop((in_use, way));
 	drop(exclusive_guards);
@@ -2864,6 +2965,9 @@ async fn run_job<'a>(
 	if log.is_some() {
 		slots = None;
 		s.ended.notify_one();
+	}
+	if let Some(saving) = saving {
+		saving.end(r.as_ref().ok().and_then(|()| sink.ran()?.code)).await;
 	}
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
@@ -2959,6 +3063,11 @@ async fn go_on<'a>(
 	} = t;
 	let (spec, root) = (Arc::new(h.spec), h.root);
 	let own = if spec.no_inputs { Some(root.clone()) } else { None };
+	let folder = root.parent().filter(|_| spec.checkpoint.is_some());
+	let folder = folder.map(|base| Folder::of(base, job));
+	if let Some(f) = folder.as_ref().filter(|_| left.end.is_some() || claim.ws.is_none()) {
+		let _ = fs::remove_dir_all(f);
+	}
 	match left.end {
 		Some(JobMsg::Error { reason, lost: true }) => return Err(lost(reason)),
 		Some(JobMsg::Error { reason, .. }) => return Err(fail(reason)),
@@ -2994,9 +3103,16 @@ async fn go_on<'a>(
 		),
 	});
 	let way = h.way.as_ref().and_then(|w| w.again(s.ways.get()));
+	let saving = folder.map(|f| {
+		let (out, rx, pace) = s.saves(origin, job);
+		Saving::start(Folder::again(f), out, rx, pace)
+	});
 	let r = follow(s, job, origin, &mut kept, sink, &mut kill).await;
 	drop((claim.runner, claim.guards, slots, way));
 	s.ended.notify_one();
+	if let Some(saving) = saving {
+		saving.end(r.as_ref().ok().and_then(|()| sink.ran()?.code)).await;
+	}
 	r?;
 	let hashes = match spec.no_inputs {
 		true => HashCache::memory(),
@@ -3635,7 +3751,9 @@ fn clear_scratch(workdir: &Path, but: &[JobId]) {
 	let dirs = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
 	for e in dirs(workdir).flat_map(|o| dirs(&o.path())) {
 		let name = e.file_name().to_string_lossy().into_owned();
-		if let Some(job) = name.strip_prefix(SCRATCH)
+		if let Some(job) = name
+			.strip_prefix(SCRATCH)
+			.or_else(|| name.strip_prefix(checkpoint::FOLDER))
 			&& !but.iter().any(|j| j.to_string() == job)
 		{
 			let _ = fs::remove_dir_all(e.path());
@@ -3643,12 +3761,18 @@ fn clear_scratch(workdir: &Path, but: &[JobId]) {
 	}
 }
 
-/// Remove the output of detached jobs that no keeper has: a folder each, or a file of an older version.
+/// Remove the output of detached jobs that no keeper has: a folder each, or a file of an older version. One whose
+/// keeper starts just now stays: [`Executor::take_over`] finds it.
 fn clear_spool(dir: &Path, but: &[JobId]) {
 	for e in fs::read_dir(dir).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
-		if name != keep::DAEMON && !but.iter().any(|j| j.to_string() == name) {
-			let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
+		if [keep::DAEMON, past::FILE].contains(&&*name) || but.iter().any(|j| j.to_string() == name) {
+			continue;
+		}
+		if !e.path().is_dir() {
+			let _ = fs::remove_file(e.path());
+		} else if keep::unbegun(&e.path()) {
+			let _ = fs::remove_dir_all(e.path());
 		}
 	}
 }

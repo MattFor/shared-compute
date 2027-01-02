@@ -265,7 +265,7 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
 	timer.abort();
 	watcher.abort();
 	let how = match r {
-		Ok(()) => How::Done,
+		Ok(_) => How::Done,
 		Err(Stop::Kill(Kill::Orphan)) if alone.load(Ordering::Relaxed) => {
 			How::Lost("no daemon ran on this node for jobs.detach_grace_s, killed".into())
 		}
@@ -684,6 +684,16 @@ pub(crate) fn left<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
 		return None;
 	}
 	from_cbor(&fs::read(dir.join(JOB)).ok()?).ok()
+}
+
+/// Whether the job in `dir` has no keeper and gets none.
+pub(crate) fn unbegun(dir: &Path) -> bool {
+	// A keeper reads its orders under the lock.
+	let lock = lock_file(&dir.join(LOCK), true);
+	matches!(lock, Ok(Some(_))) && !started(dir) && {
+		let _ = fs::remove_file(dir.join(ORDERS));
+		!dir.join(ORDERS).exists()
+	}
 }
 
 /// What the mark of each command of the job in `dir` begins with. Not its id: another node on this machine may run the

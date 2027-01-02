@@ -180,7 +180,7 @@ fn the_first_member_that_fails_ends_the_others() {
 #[test]
 fn a_member_that_is_lost_starts_all_again_and_a_restart_of_the_origin_none() {
 	let m = Mesh::new(|n, c| {
-		c.jobs.lost_after_s = 2;
+		(c.jobs.lost_after_s, c.jobs.checkpoint_s) = (2, 1);
 		(c.jobs.orphan_grace_s, c.jobs.detach_grace_s) = (10, 60);
 		if n.name == "d" {
 			c.jobs.gather_s = 20;
@@ -190,13 +190,20 @@ fn a_member_that_is_lost_starts_all_again_and_a_restart_of_the_origin_none() {
 	let (ws, marks) = folders(d);
 	joins(d, &["a", "b"]);
 	let (gate, ran) = (marks.join("gate"), marks.join("ran"));
-	let script = format!("echo $SC_RANK >> '{}'; echo started; {}", ran.display(), hold(&gate));
-	let id = detach(
-		d,
-		&ws,
-		&["--machines", "2", "--retries", "1", "--", "sh", "-c", &script],
+	let script = format!(
+		"cd $SC_CHECKPOINT; echo $SC_RANK >> '{}'; echo started, $(cat at 2>/dev/null || echo new); \
+		 echo rank $SC_RANK > at; {}",
+		ran.display(),
+		hold(&gate)
 	);
+	let id = detach(d, &ws, &["--machines", "2", "--checkpoint", "--", "sh", "-c", &script]);
 	let on = running(d, &id);
+	until("the checkpoint of each rank", || {
+		members(d, &id).iter().all(|j| {
+			let copy = format!("state/checkpoints/{}/list", j["job"].as_str().unwrap());
+			d.path(&copy).exists()
+		})
+	});
 	d.kill();
 	d.start();
 	until("the job to be taken up", || listed(d, &id)["state"] == "running");
@@ -217,6 +224,13 @@ fn a_member_that_is_lost_starts_all_again_and_a_restart_of_the_origin_none() {
 		all.iter().all(|j| j["attempt"] == 2 && j["executor"] != **gone),
 		"{all:?}"
 	);
+	for rank in 0..2 {
+		let log = d.ok(&["jobs", "log", &id, "--item", &rank.to_string()]).stdout;
+		assert!(
+			log.starts_with("started, new\n") && log.contains(&format!("started, rank {rank}\n")),
+			"each goes on with its own: {log}"
+		);
+	}
 	let mut ranks = lines(&ran);
 	ranks.sort_unstable();
 	assert_eq!(ranks, ["0", "0", "1", "1"], "each rank ran twice");

@@ -6,7 +6,7 @@ use crate::{FrameTx, Reachable, fsx, keep, lock};
 use anyhow::{Context, Result};
 use sc_config::Paths;
 use sc_proto::codec::{from_cbor, to_cbor};
-use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Stream};
+use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Sent, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
@@ -923,6 +923,11 @@ impl Log {
 		let _ = self.released.subscribe().wait_for(|r| *r).await;
 	}
 
+	/// Whether the job ended and the origin has every frame.
+	pub(crate) fn is_released(&self) -> bool {
+		*self.released.borrow()
+	}
+
 	/// Send every kept frame after `after` again, in order, before any new one; stop early for a newer `Resume` or
 	/// once `reachable` says the link is down (the frames would go nowhere; [`Log::wake`] goes on from there). Each
 	/// frame is taken and paid for as it goes, so over the job's life replays send at most `free` ([`REPLAY_FREE`])
@@ -1124,11 +1129,23 @@ pub(crate) struct Record {
 	pub detached: bool,
 	/// The run of the executor's daemon it went to (`NodeInfo.instance`).
 	pub instance: u64,
+	/// `JobSpec.ts_ms` of the `Submit`.
+	pub ts_ms: u64,
+	/// The job has a checkpoint.
+	pub checkpoint: bool,
 	/// As submitted: the Artefacts rules and "changed here during the job" judge against it.
 	pub manifest: Vec<FileEntry>,
 }
 
 impl Record {
+	/// What a question about the `Submit` names: of a detached job only, and not for an older node.
+	pub(crate) fn sent(&self) -> Option<Sent> {
+		(self.detached && self.instance != 0).then_some(Sent {
+			to: self.instance,
+			ts_ms: self.ts_ms,
+		})
+	}
+
 	/// The spec the results are judged by: no command, no environment.
 	pub(crate) fn spec(&self) -> JobSpec {
 		JobSpec {

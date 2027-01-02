@@ -392,7 +392,7 @@ async fn serve(
 	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable.clone());
 	executor.set_ways(Arc::new(JobWays(tunnels.clone(), reachable.clone())));
 	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
-	executor.take_over();
+	executor.take_over(*node::INSTANCE, sysinfo::System::boot_time());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	origin.set_cgroup_kill(cgroup_kill);
 	origin.set_locks(executor.local_locks());
@@ -402,6 +402,9 @@ async fn serve(
 		let (dir, mb) = (paths.detached(), cfg.jobs.detach_log_mb);
 		tokio::task::spawn_blocking(move || detached::Detached::load(dir, mb)).await?
 	};
+	if let Some(jobs) = detached.may_go_on() {
+		origin.keep_checkpoints(&jobs);
+	}
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the

@@ -112,6 +112,9 @@ pub(crate) struct Sandbox {
 	backend: Backend,
 	cfg: SandboxConfig,
 	root: PathBuf,
+	/// Another folder that the job may write.
+	#[serde(default)]
+	also: Option<PathBuf>,
 	name: String,
 	node: String,
 	node_tag: Option<String>,
@@ -125,11 +128,18 @@ impl Sandbox {
 			backend,
 			cfg: cfg.clone(),
 			root: root.to_path_buf(),
+			also: None,
 			name: format!("sc-{job}"),
 			node: "this node".into(),
 			node_tag: None,
 			timeout_s: None,
 		}
+	}
+
+	/// The job may also write in `dir`.
+	pub fn with_dir(mut self, dir: Option<PathBuf>) -> Self {
+		self.also = dir;
+		self
 	}
 
 	/// Name this executing node in error messages (such as a missing podman image).
@@ -188,13 +198,11 @@ impl Sandbox {
 				for a in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"] {
 					w.push(a.into());
 				}
-				w.extend([
-					s(&self.root),
-					s(&self.root),
-					"--chdir".into(),
-					s(dir),
-					"--clearenv".into(),
-				]);
+				w.extend([s(&self.root), s(&self.root)]);
+				if let Some(d) = &self.also {
+					w.extend(["--bind".into(), s(d), s(d)]);
+				}
+				w.extend(["--chdir".into(), s(dir), "--clearenv".into()]);
 				// Inside the sandbox: its user namespace counts only the job's own processes against --nproc. The
 				// job's variables follow the limits (through `env`), so nothing of theirs (LD_PRELOAD) runs first.
 				let bound = |p: &str| which(l.path_env, p).filter(|p| binds.iter().any(|b| p.starts_with(b)));
@@ -247,6 +255,9 @@ impl Sandbox {
 				]
 				.map(String::from)
 				.to_vec();
+				if let Some(d) = &self.also {
+					w.extend(["--volume".into(), format!("{0}:{0}", s(d))]);
+				}
 				if !self.cfg.network {
 					w.extend(["--network".into(), "none".into()]);
 				}
@@ -535,6 +546,24 @@ mod tests {
 			}
 			None => assert!(has(&args, &["--setenv", "LD_PRELOAD", "./evil.so"])),
 		}
+	}
+
+	#[test]
+	fn the_folder_of_a_checkpoint_is_writable_inside() {
+		let env = BTreeMap::new();
+		let args = |b: Backend| {
+			let sb = Sandbox::new(b, &SandboxConfig::default(), Path::new("/w/ws"), JobId([0; 16]));
+			let sb = sb.with_dir(Some("/w/c/now".into()));
+			sb.wrap(&launch(&env, &sb), &["make"], Path::new("/w/ws"), &[])
+		};
+		assert!(has(
+			&args(Backend::Bwrap("bwrap".into())),
+			&["--bind", "/w/c/now", "/w/c/now"]
+		));
+		assert!(has(
+			&args(Backend::Podman("podman".into())),
+			&["--volume", "/w/c/now:/w/c/now"]
+		));
 	}
 
 	#[test]

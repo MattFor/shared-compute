@@ -311,7 +311,10 @@ impl Taken {
 		let frame = JobFrame {
 			job: self.job,
 			seq: 0,
-			msg: JobMsg::Window { taken: self.seq },
+			msg: JobMsg::Window {
+				taken: self.seq,
+				sent: None,
+			},
 		};
 		if self.on && self.tx.try_send((self.dest.clone(), frame)).is_ok() {
 			self.bytes = 0;
@@ -1244,7 +1247,7 @@ pub(crate) async fn execute_with(
 	sink: &mut Sink,
 	kill: &mut KillRx,
 	cg: Option<&os::CgroupKill>,
-) -> Result<(), Stop> {
+) -> Result<Option<i32>, Stop> {
 	let cwd = crate::fsx::make_dir(j.root, j.cwd).map_err(|e| Stop::Fail(format!("cwd: {e:#}")))?;
 	let words: Vec<&str> = match j.shell {
 		Some(s) => vec!["sh", "-c", s],
@@ -1281,7 +1284,7 @@ pub(crate) async fn execute_with(
 		{
 			sb.prepare().await.map_err(Stop::Fail)?;
 		}
-		return exited(sink, kill, (code, signal), t, used).await;
+		return exited(sink, kill, (code, signal), t, used).await.map(|()| code);
 	};
 	// `{cwd}` goes into stage text as it is: only characters no shell reads specially.
 	if !runner_safe(j.cwd) {
@@ -1330,7 +1333,7 @@ pub(crate) async fn execute_with(
 	if let Some(s) = &r.sync_out {
 		must("sync_out", st.run("sync_out", s, sink, kill).await?)?;
 	}
-	Ok(())
+	Ok(code)
 }
 
 /// Say how the command that began at `t` ended. It may wait behind output sent again to a reader that is paused, so a

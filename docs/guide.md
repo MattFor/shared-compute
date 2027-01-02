@@ -434,7 +434,7 @@ The machine that runs a detached job does not need its daemon for it. A small pr
 the job goes on when that daemon crashes, is killed, restarts or is updated. The next daemon takes the job over and
 sends the output and files that came meanwhile. A job on this machine itself goes on the same way, also after
 `daemon --stop`: end it with `shared-compute cancel ID`. `daemon --stop` still cancels the jobs of other machines, and
-names them. A job in podman, a job on Windows and a job before its command starts end with the daemon as before: `--retries` runs them again. When no
+names them. A job in podman and a job on Windows end with the daemon as before: `--retries` runs them again. A job whose command did not start yet runs again by itself, and uses no retry. When no
 daemon came for `jobs.detach_grace_s`, the command is ended.
 
 `--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
@@ -442,6 +442,26 @@ command must bear running twice. A command that fails is never run again. The ne
 for `jobs.lost_after_s` (5 minutes), or for the time `--lost-after` gives (`--lost-after 30s`). Nothing of the lost run
 comes back, also when its machine does. Without a retry left the job waits for its machine, up to `jobs.detach_grace_s`.
 Its session then gets one message with the command that runs the job elsewhere at once.
+
+`--checkpoint` lets the next run go on where the last one stopped, on whichever machine it runs. It gives the command two
+variables: `SC_CHECKPOINT`, a folder to save its state in, and `SC_RUN`, the number of its run from 1:
+
+```sh
+shared-compute run --detach --checkpoint -- sh -c 'python train.py --resume-from "$SC_CHECKPOINT"'
+```
+
+- The folder is empty in the first run. Each later run finds the newest full copy of it.
+- What changed goes to the machine that started the job every `jobs.checkpoint_s` (5 minutes), and once more when the
+  command failed, was cancelled or came to its time limit. An unchanged file is not sent again.
+- To save, write a new file and rename it (`mv new state`). A file that changes while it is read waits for the next turn.
+- Files are read one after the other. A state of several files goes into a new folder for each step, and one small file,
+  written last, names that folder. The step before stays until the next one is complete.
+- Without `--retries` the job has one retry. Each job of an array has a folder of its own.
+- A copy may have `jobs.checkpoint_max_mb` (1 GB) and 10,000 files, on both machines. Past that, the older copy stays, and
+  the log of the job says so. The same holds for a link that leaves the folder.
+- After exit code 0 the copy goes. Otherwise it stays as long as `jobs` lists the job.
+  `run --detach --checkpoint-from ID -- CMD` starts a new job with it.
+- A machine with an older version, or with `jobs.checkpoint_max_mb = 0`, and a virtual machine take no such job.
 
 `jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`,
 `--priority`, `--timeout` and `--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
@@ -487,7 +507,8 @@ shared-compute run --detach --machines 2 --needs gpu/nvidia -- \
 ```
 
 The first machine that fails ends the others, and the job has its exit code. When a machine is lost and `--retries` has a
-run left, all start again on the machines that fit then. Files come back only with `--out`, where `{}` is the rank. Machines
+run left, all start again on the machines that fit then. With `--checkpoint` each rank finds its own folder again. The
+folders may be from slightly different moments, so the program must compare the step that each one holds. Files come back only with `--out`, where `{}` is the rank. Machines
 of a group, and machines that need a container for the job, take no part.
 
 Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays

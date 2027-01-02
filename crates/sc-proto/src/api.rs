@@ -1158,6 +1158,10 @@ pub struct Detach {
 	pub quiet: bool,
 	/// Places before this node's waiting jobs with a lower one; at most [`PRIORITY_MAX`] either way.
 	pub priority: i32,
+	/// The command gets `SC_CHECKPOINT`, a folder that the next run finds again, and `SC_RUN` (DESIGN.md, Checkpoints).
+	pub checkpoint: bool,
+	/// Begin with the checkpoint of this job, which implies `checkpoint`. Not with `items` or `machines`.
+	pub checkpoint_from: Option<JobId>,
 	/// One job on this many machines of this node's owner at once ([`crate::MACHINES`]), which start together; 0:
 	/// every one that fits now. Not with `items`.
 	pub machines: Option<u32>,

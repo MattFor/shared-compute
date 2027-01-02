@@ -60,7 +60,13 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		for j in &a.after {
 			after.push(sc_mcp::resolve_job(&mut c, j).await?);
 		}
-		let (retries, parallel) = (a.retries, a.parallel);
+		let checkpoint_from = match &a.checkpoint_from {
+			Some(j) => Some(sc_mcp::resolve_job(&mut c, j).await?),
+			None => None,
+		};
+		let checkpoint = a.checkpoint || checkpoint_from.is_some();
+		let retries = a.retries.unwrap_or(checkpoint.into());
+		let parallel = a.parallel;
 		req.detach = Some(Box::new(Detach {
 			retries,
 			items,
@@ -71,6 +77,8 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			quiet: a.quiet,
 			priority: a.priority,
 			machines: a.machines,
+			checkpoint,
+			checkpoint_from,
 		}));
 		let (id, count) = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, jobs } => (id, jobs.len()),

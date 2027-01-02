@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod admit;
+mod checkpoint;
 mod executor;
 pub mod fsx;
 mod given_up;
@@ -28,6 +29,7 @@ mod meter;
 #[path = "meter_none.rs"]
 mod meter;
 mod origin;
+mod past;
 mod place;
 mod resume;
 mod run;
@@ -89,6 +91,7 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Adjusted { .. } => "Adjusted",
 		JobMsg::Ready { .. } => "Ready",
 		JobMsg::Go { .. } => "Go",
+		JobMsg::Checkpoint(_) => "Checkpoint",
 	}
 }
 
