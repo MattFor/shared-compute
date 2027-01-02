@@ -471,7 +471,8 @@ JobFrame { job: [u8;16], seq: u32, msg: JobMsg }
 JobMsg =
   Submit(JobSpec)                 // origin -> executor
   ManifestPart { files }          // origin -> executor: more of the manifest, after a Submit with manifest_parts
-  Accepted { cached_files: u64 } | Rejected { reason } | Queued { ahead: u32 }
+  Accepted { cached_files: u64 } | Queued { ahead: u32 }
+  Rejected { reason, later: Option<bool> }   // later: the reason passes with time (None: an older node)
   Need { paths: Vec<String> }     // executor asks for files whose (path, hash) it lacks
   Blob { path, offset: u64, data: bytes, last: bool }   // both directions (inputs, then artefacts)
   InputsDone                      // origin -> executor: every needed file sent
@@ -514,7 +515,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
   unknown 10. A big upload over Wi-Fi or a relay thus loses to a smaller machine on cable, while a cached workspace
   hardly pays. `notes` show the path and its cost (`lan/ethernet 100 MB/s: -2.8`). The origin itself competes like
-  any other node (no transfer). The best score wins; on `Rejected` the next one is tried.
+  any other node (no transfer). The best score wins; on `Rejected` the next one is tried. `Rejected.later` says whether
+  the reason passes with time: the node is full or drains, a device is busy, its pending jobs are at their limit,
+  memory, disk or load is short, or the submit came late. A manifest over `pending_manifest_mb` by itself does not pass.
+  `Candidate.later` says the same of a node that placement left out. Only an older node, which sends no `later`, is
+  judged by its text.
 - **In use and room**: a node is in use while the presence it shares shows a person active within this node's
   `presence.active_s` (the test notice routing uses, `Presence::active_within`). An in-use node keeps the in-use
   reserve of Admission out of its free CPUs (`free_cpus <= cpus - load1 - reserve`) and loses 2 points; the note
@@ -708,11 +713,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   up, never used as a path.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
-    least every 30 s, until no node took any job of it for `queue_s` (unset: until a cancel). At most 4 jobs place at a
-    time. Between two beats of a node the origin counts the jobs it placed there itself. A node without a direct link
-    tells its slots every 5 minutes only (Routing), so every 30 s one job asks such a node although it looks full. A
-    refusal that may pass (a full node) puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals
-    by every node it has failed.
+    least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
+    have it. At most 4 jobs place at a time. Between two beats of a node the origin counts the jobs it placed there
+    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 30 s one job asks such
+    a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
+    puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
     a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
     on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:

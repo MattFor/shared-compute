@@ -10,7 +10,7 @@ use crate::api::{self, Reader};
 use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use sc_jobs::{Files, NotNow, Unstarted};
+use sc_jobs::{Extra, Files, NotNow, Unstarted};
 use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
@@ -1121,7 +1121,13 @@ async fn run(node: Arc<Node>, r: Run) {
 	}
 	let (tx, rx) = mpsc::channel(256);
 	let n = node.clone();
-	let run = tokio::spawn(async move { n.origin.run_with(r.job, r.req, r.nodes, tx, r.files.as_deref()).await });
+	let run = tokio::spawn(async move {
+		let extra = Extra {
+			files: r.files.as_deref(),
+			mark: None,
+		};
+		n.origin.run_with(r.job, r.req, r.nodes, tx, extra).await
+	});
 	follow(node, f, run, rx).await;
 }
 
@@ -1157,28 +1163,6 @@ enum End {
 	Lost(String),
 	/// The daemon stops: the next one goes on.
 	Left,
-}
-
-/// A refusal that may pass: the node is full, short of something or stops now. The rest (a need it lacks, a request
-/// it finds bad) every try repeats.
-fn passes(why: &str) -> bool {
-	const NOW: [&str; 14] = [
-		"no free slot",
-		"no room",
-		" is busy",
-		"above jobs.max_load",
-		"the most jobs.max_jobs allows",
-		"already runs its limit",
-		" MB available",
-		" MB free",
-		" is full",
-		"would be exceeded",
-		"stale submit",
-		"never arrived",
-		"takes no new jobs",
-		"stopping",
-	];
-	NOW.iter().any(|n| why.contains(n))
 }
 
 fn disk_full(e: &anyhow::Error) -> bool {
@@ -1308,7 +1292,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 				(strikes < STRIKES).then(|| pause(REFUSED_MS, refusals))
 			};
 			let again = if let Some(no) = e.downcast_ref::<NotNow>() {
-				strike(no.refused && !no.why.split("; ").any(passes))
+				strike(!no.later)
 			} else if !started && disk_full(&e) {
 				Some(REFUSED_MS.1)
 			} else if let Some(files) = f.files.as_ref().filter(|_| array && e.is::<Unstarted>()) {
@@ -1875,22 +1859,5 @@ mod tests {
 			text.starts_with("12345123\n[") && text.matches("is not kept").count() == 1,
 			"{text}"
 		);
-	}
-
-	#[test]
-	fn a_full_node_is_asked_again_and_a_bad_request_is_not() {
-		for why in [
-			"server: no free slot",
-			"server: 3 jobs running, the most jobs.max_jobs allows",
-		] {
-			assert!(passes(why), "{why}");
-		}
-		for why in [
-			"server: this node runs no jobs",
-			"server: lacks gpu/nvidia",
-			"server: root is not allowed",
-		] {
-			assert!(!passes(why), "{why}");
-		}
 	}
 }

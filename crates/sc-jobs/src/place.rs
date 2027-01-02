@@ -137,6 +137,12 @@ fn score(
 		..Default::default()
 	};
 	let exclude = |c: &mut Candidate, why: String| {
+		(c.eligible, c.later) = (false, false);
+		c.notes.push(why);
+	};
+	// What passes with time; any other reason outweighs it.
+	let not_now = |c: &mut Candidate, why: String| {
+		c.later |= c.eligible;
 		c.eligible = false;
 		c.notes.push(why);
 	};
@@ -172,7 +178,7 @@ fn score(
 			}
 			let runner = best_runner(&i.caps, needs);
 			c.runner = runner.map(|cap| cap.id.clone());
-			gpu_room(i, req, &gpu::needs(needs, runner), &mut c, &exclude);
+			gpu_room(i, req, &gpu::needs(needs, runner), &mut c, &exclude, &not_now);
 			if req.sandbox && asks_root(needs) {
 				exclude(&mut c, crate::NO_ROOT.into());
 			}
@@ -231,7 +237,7 @@ fn score(
 	};
 	let s = &i.slots;
 	if s.draining {
-		exclude(&mut c, crate::DRAINING.into());
+		not_now(&mut c, crate::DRAINING.into());
 	}
 	// An older node says no `cpus_max` and ignores the ask.
 	let most = match (s.cpus_max, s.cpus_per_job) {
@@ -270,7 +276,7 @@ fn score(
 		if req.queue_s.is_some() {
 			c.notes.push(format!("{why}: would queue"));
 		} else {
-			exclude(&mut c, why.into());
+			not_now(&mut c, why.into());
 		}
 	} else if let Some(d) = device.as_ref().filter(|_| s.auto) {
 		c.notes.push(format!("{d} takes it by its own slot"));
@@ -288,6 +294,8 @@ fn score(
 		// By measured room, a job that queues waits for memory too, unless the node never has as much.
 		if s.auto && req.queue_s.is_some() && m <= l.mem_total_mb {
 			c.notes.push(format!("{why}: would queue"));
+		} else if m <= l.mem_total_mb {
+			not_now(&mut c, why);
 		} else {
 			exclude(&mut c, why);
 		}
@@ -295,7 +303,7 @@ fn score(
 	if let Some(d) = req.disk_mb
 		&& l.disk_free_mb < d
 	{
-		exclude(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
+		not_now(&mut c, format!("needs {d} MB disk, {} MB free", l.disk_free_mb));
 	}
 
 	let mut free = f64::from(width).min(f64::from(cpus) - load1).max(0.0);
@@ -373,6 +381,7 @@ fn gpu_room(
 	needs: &[&Requirement],
 	c: &mut Candidate,
 	exclude: &dyn Fn(&mut Candidate, String),
+	not_now: &dyn Fn(&mut Candidate, String),
 ) {
 	if req.gpus.is_none() && needs.is_empty() {
 		return;
@@ -398,7 +407,7 @@ fn gpu_room(
 		if req.queue_s.is_some() {
 			c.notes.push(format!("{why}: would queue"));
 		} else {
-			exclude(c, why);
+			not_now(c, why);
 		}
 	}
 }
@@ -741,6 +750,30 @@ mod tests {
 		r.sandbox = true;
 		let c = place(&nodes, "me", &r, 0.0, &|_| false);
 		assert!(get(&c, "yes").notes.iter().any(|n| n == crate::NO_ROOT), "{c:?}");
+	}
+
+	#[test]
+	fn a_node_left_out_says_whether_that_passes() {
+		let asks = |needs: &[&str], mem_mb| RunRequest {
+			mem_mb: Some(mem_mb),
+			..req(needs)
+		};
+		let free = node("n", 8, vec![]);
+		let mut full = free.clone();
+		full.info.slots.busy = 2;
+		let mut drains = full.clone();
+		drains.info.slots.draining = true;
+		for (n, r, eligible, later) in [
+			(&free, asks(&[], 1), true, false),
+			(&full, asks(&[], 1), false, true),
+			(&drains, asks(&[], 1), false, true),
+			(&free, asks(&[], 8_001), false, true),
+			(&free, asks(&[], 16_001), false, false),
+			(&full, asks(&["tool/x"], 1), false, false),
+		] {
+			let c = &place(std::slice::from_ref(n), "me", &r, 0.0, &|_| false)[0];
+			assert_eq!((c.eligible, c.later), (eligible, later), "{:?}", c.notes);
+		}
 	}
 
 	#[test]

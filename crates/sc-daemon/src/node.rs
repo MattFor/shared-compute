@@ -836,21 +836,22 @@ impl Node {
 				(Ok(_), true) if spec.keep_remote && group.is_some() && !may_store => Err(format!(
 					"{from} may not keep results on {}: it may not store files there (run without --keep-remote)",
 					self.me
-				)),
+				)
+				.into()),
 				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
-				(Err(e), true) => Err(e.clone()),
-				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),
+				(Err(e), true) => Err(e.clone().into()),
+				(_, false) => Err(format!("{from} may not run jobs on {}", self.me).into()),
 			};
 			match verdict {
 				Ok(()) => self.executor.deliver_group(from, f, limits.ok().flatten().as_ref()),
-				Err(reason) => {
-					if reason == sc_jobs::GROUP_SANDBOX_REFUSAL {
-						*lock(&self.group_refusal) = Some((Instant::now(), reason.clone()));
-						warn!("refused a group job: {reason}");
+				Err(r) => {
+					if r.why == sc_jobs::GROUP_SANDBOX_REFUSAL {
+						*lock(&self.group_refusal) = Some((Instant::now(), r.why.clone()));
+						warn!("refused a group job: {}", r.why);
 					} else {
-						info!(from = %from, "refused a job: {reason}");
+						info!(from = %from, "refused a job: {}", r.why);
 					}
-					let msg = JobMsg::Rejected { reason };
+					let msg = r.msg();
 					self.send_bg(
 						from,
 						kind::JOB,
