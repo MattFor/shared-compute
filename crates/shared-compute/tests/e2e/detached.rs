@@ -3,7 +3,7 @@
 use super::*;
 
 /// d's folder for jobs, and one outside every node's synced files where jobs leave marks and wait for gates.
-fn folders(d: &Node) -> (PathBuf, PathBuf) {
+pub(super) fn folders(d: &Node) -> (PathBuf, PathBuf) {
 	let (ws, marks) = (d.path("ws"), d.path("marks"));
 	std::fs::create_dir(&ws).unwrap();
 	std::fs::create_dir(&marks).unwrap();
@@ -11,7 +11,7 @@ fn folders(d: &Node) -> (PathBuf, PathBuf) {
 }
 
 /// `run --detach ARGS` in `ws`: the id.
-fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
+pub(super) fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
 	let mut all = vec!["run", "--detach"];
 	all.extend(args);
 	let o = d.sc_in(ws, &all);
@@ -22,24 +22,24 @@ fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
 }
 
 /// The line of `jobs` for `id`.
-fn listed(d: &Node, id: &str) -> Value {
+pub(super) fn listed(d: &Node, id: &str) -> Value {
 	let all = d.json(&["jobs"]);
 	let hit = all.as_array().unwrap().iter().find(|j| j["job"] == id);
 	hit.cloned().unwrap_or_else(|| panic!("{id} is not in {all}"))
 }
 
-fn wait(d: &Node, args: &[&str]) -> Out {
+pub(super) fn wait(d: &Node, args: &[&str]) -> Out {
 	let mut all = vec!["jobs", "wait", "--timeout", "90"];
 	all.extend(args);
 	finish(d.command(&all, false), "", 4 * WAIT)
 }
 
 /// Shell text that waits for the file `gate`.
-fn hold(gate: &Path) -> String {
+pub(super) fn hold(gate: &Path) -> String {
 	format!("while [ ! -e '{}' ]; do sleep 0.1; done", gate.display())
 }
 
-fn lines(p: &Path) -> Vec<String> {
+pub(super) fn lines(p: &Path) -> Vec<String> {
 	std::fs::read_to_string(p)
 		.unwrap_or_default()
 		.lines()
@@ -48,7 +48,7 @@ fn lines(p: &Path) -> Vec<String> {
 }
 
 /// Until `who` sees `on` with `job_resume`: a job placed before that has no record.
-fn resumes(who: &Node, on: &[&str]) {
+pub(super) fn resumes(who: &Node, on: &[&str]) {
 	until(&format!("{} to see {on:?} say job_resume", who.name), || {
 		let v = who.json(&["nodes"]);
 		on.iter().all(|on| {

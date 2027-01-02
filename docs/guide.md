@@ -460,6 +460,32 @@ one line with counts. `jobs log` of an array prints the output and the id of eac
 Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
 there for `jobs.detach_days`.
 
+### Results that are known
+
+```sh
+shared-compute run --cache -- cargo test                       # a second run with the same files returns at once
+shared-compute run --cache=2h --out report.html -- ./report    # only a result of the last 2 hours counts
+shared-compute jobs cache                                      # what is kept
+shared-compute jobs cache clear [JOB]
+```
+
+`--cache` says that the command always gives the same from the same files. When the same job ended with 0 before, its
+output is printed, its files come back by the usual rules, and nothing runs. When another session runs the same job with
+`--cache` now, this one follows it: output from the start, exit code and files. If the first caller stops, the job goes
+on for the second. A failure is never kept. The default age is 7 days.
+
+Two jobs are the same when all of these are equal: the command, every synced file (path, content, mode), the folder in
+the project, `--env`, `--needs`, `--out`, `--no-return`, `--no-inputs`, `--cpus`, `--gpus` and `--on`. The result must also come from a
+machine with the OS, architecture, runner and group of one that could take the job now. The folder itself does not count, so
+two worktrees share results. With `--detach` and arrays, each job is looked up by itself.
+
+Not seen: files that ignore rules leave out, the clock, the network, and the versions of installed tools. Do not use
+`--cache` for a command that depends on them. A job that runs on this machine, in the folder itself, is kept only when no
+file changed meanwhile except those that `--out` names. `--out` also decides which new files a known result brings.
+
+Results are in `<state>/results/`, at most `jobs.cache_gb` (5; 0 turns this off), the oldest removed first. Without
+`--cache` nothing is kept, and a line says when the same job runs now or ended with 0 in the last hour.
+
 ### Sandboxes of group jobs
 
 Group jobs run sandboxed by default: in bubblewrap where it works, else podman. They see and change only their own

@@ -186,6 +186,10 @@ call returns its id at once, and the job outlives the server, the session and th
 session gets one message at the end. `job_result`, `list_jobs`, `adjust_job` and `cancel_job` take its id from any
 session. Like every job of an MCP tool it never runs on this node, also after a daemon restart or a lost run.
 
+`run_job` with `cache: true` (or the most seconds of age) uses a known result of the same job, or follows it while it
+runs ([guide.md](guide.md#results-that-are-known)). Without `cache`, the result says when the same job runs now or ended well in the
+last hour. A known result can come from a job that ran on this node; nothing runs here for it.
+
 `settings` reads and sets what `config set` does, by the same table of keys and bounds, in the sections `jobs`,
 `handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list, every other section, and a key that is
 off (`0` or `false`), which only `config set` switches on again. The daemon logs each change with the old and the new

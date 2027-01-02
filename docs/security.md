@@ -240,6 +240,14 @@ holds at most 64 MiB of frames from the other; more stops the job, and a running
 its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
 and never for a group peer. Its results wait there too, in a folder of mode 700. While `jobs.detach_held_jobs`
 such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no new one is taken.
+
+`run --cache` keeps the output and the result files of a job that ended with 0 on the node that asked, in
+`<state>/results/` (folders of mode 700, files of mode 600), at most `jobs.cache_gb` in all. Output that shows a secret is
+kept like any other: `jobs cache clear [JOB]` removes it, and a job without `--cache` keeps nothing. `--env` values are only hashed,
+together with the whole job, and the command is stored as `jobs` lists it. Each entry is checked against its hashes
+before use. A result made on a group's node serves only a job that may go to that group, and lands by the same rules as files
+that such a node sends. Another node cannot list, read or add results.
+
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept

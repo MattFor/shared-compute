@@ -125,6 +125,10 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
   `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
   with `--out`.
+- `run --cache -- CMD` (MCP `cache: true`) for a command that always gives the same from the same files, such as a build or
+  a test suite: when any session here ran it with `--cache` on equal files, the output and files come at once and nothing
+  runs; while it runs, this session follows it. Not for what reads the clock, the network, ignored files or a new tool version.
+  `--cache=2h` limits the age. A line that the same job ended before is the hint to use it.
 - Handing over with a detached job running: give the successor the id. Any session on this machine reads it (`jobs log`,
   `jobs wait`, MCP `job_result`); the end message goes only to the session that started it.
 - Run locally what runs fine locally. Use the mesh when this machine lacks the OS, GPU, tool, memory or disk.
