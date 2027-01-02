@@ -60,7 +60,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 		for j in &a.after {
 			after.push(sc_mcp::resolve_job(&mut c, j).await?);
 		}
-		let (retries, parallel, count) = (a.retries, a.parallel, items.len());
+		let (retries, parallel) = (a.retries, a.parallel);
 		req.detach = Some(Box::new(Detach {
 			retries,
 			items,
@@ -70,18 +70,30 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			after,
 			quiet: a.quiet,
 			priority: a.priority,
+			machines: a.machines,
 		}));
-		let id = match c.request(&ApiRequest::Run(req)).await? {
-			ApiResponse::Detached { id, .. } => id,
+		let (id, count) = match c.request(&ApiRequest::Run(req)).await? {
+			ApiResponse::Detached { id, jobs } => (id, jobs.len()),
 			ApiResponse::Job(_) => bail!("the daemon is too old for --detach: restart it"),
 			other => return Err(unexpected(other)),
 		};
+		if a.machines.is_some() && count == 0 {
+			let _ = c.request(&ApiRequest::Cancel { job: id }).await;
+			bail!("the daemon is too old for --machines: restart it")
+		}
 		if json {
 			out::json(&serde_json::json!({ "job": id }))?;
 		} else {
 			println!("{id}");
 		}
-		let (id, what) = (id.short(), if count > 0 { "array" } else { "job" });
+		let (id, what) = (
+			id.short(),
+			match (a.machines, count) {
+				(Some(_), n) => format!("job on {n} machines"),
+				(_, 0) => "job".into(),
+				_ => "array".into(),
+			},
+		);
 		out::note(&format!(
 			"{what} {id} goes on by itself: `shared-compute jobs log {id}` shows its output, `shared-compute jobs wait \
 			 {id}` waits for its end, `shared-compute cancel {id}` stops it"
@@ -283,14 +295,25 @@ pub async fn wait(paths: &Paths, jobs: &[String], timeout: Option<u64>, json: bo
 }
 
 /// `jobs log`.
-pub async fn log(paths: &Paths, job: &str, follow: bool) -> Result<()> {
+pub async fn log(paths: &Paths, job: &str, follow: bool, item: Option<&str>) -> Result<()> {
 	let mut c = connect(paths, true).await?;
 	let id = sc_mcp::resolve_job(&mut c, job).await?;
 	let groups = group_nodes(&mut c).await;
-	let all = sc_mcp::wait_jobs(&mut c, &[id], 0).await?;
+	let mut all = sc_mcp::wait_jobs(&mut c, &[id], 0).await?;
+	if let Some(item) = item {
+		all.retain(|j| j.batch.is_some() && j.item.as_deref() == Some(item));
+		all.truncate(1);
+		match all.first_mut() {
+			Some(j) => j.batch = None,
+			None => bail!("{job} has no job with item {item}: `shared-compute jobs items {job}` prints them"),
+		}
+	}
 	let array = all.iter().any(|j| j.batch.is_some());
 	if array && follow {
-		bail!("{job} is an array of {} jobs: --follow takes one job", all.len() - 1);
+		bail!(
+			"{job} is {} jobs: --follow takes one of them, with --item",
+			all.len() - 1
+		);
 	}
 	for j in all.iter().filter(|j| !array || (j.batch.is_some() && j.attempt > 0)) {
 		if array {

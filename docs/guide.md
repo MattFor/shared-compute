@@ -464,6 +464,32 @@ in `SC_COUNT`. `{}` stands for the item in the words of the command and in `--ou
 exits with the code of the first job that failed (125: not by its command, 124: the time limit). `jobs` shows an array as
 one line with counts. `jobs log` of an array prints the output and the id of each job.
 
+#### One job on several machines
+
+```sh
+shared-compute run --detach --machines 3 --out 'part-{}.bin' -- python train.py
+shared-compute run --detach --machines all --needs gpu/nvidia --retries 2 -- ./solve
+shared-compute jobs log $id --item 0        # the output of rank 0
+```
+
+`--machines N` starts the command once on each of N own machines at the same moment, as one job. `all` takes every
+machine that fits now. Each has its rank in `SC_RANK` (0 to N-1), and `SC_MACHINES`, `SC_NODES` and `SC_HOSTS` say how
+many there are, their names and their addresses, by rank. No machine starts before all have a slot, the files and the
+GPUs. When they are not ready within `jobs.gather_s` (120), all let go and the job tries again later.
+
+`SC_MASTER_ADDR:SC_MASTER_PORT` reaches rank 0 from every machine, on any network: the program of rank 0 listens there,
+and the mesh carries the connections. Programs that connect every machine with every other one (MPI, NCCL, gloo) need
+machines in one network, and use `SC_HOSTS`:
+
+```sh
+shared-compute run --detach --machines 2 --needs gpu/nvidia -- \
+  'torchrun --nnodes $SC_MACHINES --node-rank $SC_RANK --master-addr ${SC_HOSTS%%,*} --master-port 29500 train.py'
+```
+
+The first machine that fails ends the others, and the job has its exit code. When a machine is lost and `--retries` has a
+run left, all start again on the machines that fit then. Files come back only with `--out`, where `{}` is the rank. Machines
+of a group, and machines that need a container for the job, take no part.
+
 Until the job ends, its whole command is on disk in `<state>/detached/`, readable only by this user. The output stays
 there for `jobs.detach_days`.
 

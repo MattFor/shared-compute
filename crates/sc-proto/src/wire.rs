@@ -58,6 +58,8 @@ pub const FEATURE_HANDOFF_PLAN: &str = "handoff_plan";
 pub const FEATURE_JOB_ADJUST: &str = "job_adjust";
 /// `NodeInfo.features`: answers `kind::USAGE`.
 pub const FEATURE_USAGE: &str = "usage";
+/// `NodeInfo.features`: runs a job with `JobSpec.together`.
+pub const FEATURE_JOB_TOGETHER: &str = "job_together";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]

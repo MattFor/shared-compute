@@ -1158,6 +1158,9 @@ pub struct Detach {
 	pub quiet: bool,
 	/// Places before this node's waiting jobs with a lower one; at most [`PRIORITY_MAX`] either way.
 	pub priority: i32,
+	/// One job on this many machines of this node's owner at once ([`crate::MACHINES`]), which start together; 0:
+	/// every one that fits now. Not with `items`.
+	pub machines: Option<u32>,
 }
 
 /// Highest `Detach.priority`; the lowest is its negative.

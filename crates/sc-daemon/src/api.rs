@@ -1017,7 +1017,7 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 	let id = job.to_string();
 	let (tx, rx) = mpsc::channel(256);
 	// Claimed before anything else: a second client gets an error and changes nothing.
-	let run = match node.origin.attach(job, tx) {
+	let run = match node.origin.attach(job, tx, None) {
 		Ok(run) => run,
 		Err(e) => return send(w, &error(format!("{e:#}"))).await,
 	};

@@ -629,6 +629,12 @@ struct RunArgs {
 	#[arg(long, value_name = "N", requires = "detach", conflicts_with = "each",
 		value_parser = clap::value_parser!(u32).range(1..=sc_proto::api::ARRAY_MAX as i64))]
 	array: Option<u32>,
+	/// Run it on N of the user's own machines at once, as one job that starts on all together: SC_RANK says which,
+	/// SC_MASTER_ADDR and SC_MASTER_PORT reach rank 0. `all`: every machine that fits now. Files come back only with
+	/// --out, where `{}` is the rank, as in CMD.
+	#[arg(long, value_name = "N|all", requires = "detach", value_parser = parse_machines,
+		conflicts_with_all = ["array", "each", "parallel", "cache", "on", "group"])]
+	machines: Option<u32>,
 	/// Run it once for each line of FILE (`-`: stdin), as --array does; empty lines are left out. A file with NUL
 	/// bytes holds one item before each.
 	#[arg(long, value_name = "FILE", requires = "detach")]
@@ -661,6 +667,9 @@ enum JobsCmd {
 		/// Go on until the job ends.
 		#[arg(long)]
 		follow: bool,
+		/// Only the job of an array with this item, or the one with this rank of a job on several machines.
+		#[arg(long)]
+		item: Option<String>,
 	},
 	/// Wait until detached jobs or arrays ended. Exits with the code of the first one that failed (125: not by its
 	/// command), 124 at the time limit, else 0.
@@ -831,6 +840,19 @@ fn parse_by(s: &str) -> Result<sc_proto::usage::UsageBy, String> {
 /// [`parse_duration`], and `0`.
 fn parse_duration_or_0(s: &str) -> Result<u64, String> {
 	if s.trim() == "0" { Ok(0) } else { parse_duration(s) }
+}
+
+/// `--machines`: a number the daemon bounds, or `all` (0).
+fn parse_machines(s: &str) -> Result<u32, String> {
+	let (least, most) = sc_proto::MACHINES;
+	match s {
+		"all" => Ok(0),
+		_ => s
+			.parse()
+			.ok()
+			.filter(|n| (least..=most).contains(&(*n as usize)))
+			.ok_or_else(|| format!("{least} to {most}, or all")),
+	}
 }
 
 /// An absolute version of `p` (relative to the current folder), without resolving symlinks.
@@ -1029,8 +1051,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Jobs { cmd: None } => cmds::jobs(&paths, json).await?,
 		Cmd::Jobs {
-			cmd: Some(JobsCmd::Log { job, follow }),
-		} => jobs::log(&paths, &job, follow).await?,
+			cmd: Some(JobsCmd::Log { job, follow, item }),
+		} => jobs::log(&paths, &job, follow, item.as_deref()).await?,
 		Cmd::Jobs {
 			cmd: Some(JobsCmd::Wait { jobs, timeout }),
 		} => return jobs::wait(&paths, &jobs, timeout, json).await,

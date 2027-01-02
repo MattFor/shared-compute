@@ -385,10 +385,16 @@ pub(crate) async fn result(jobs: &Jobs, job: Option<String>, wait_s: u64) -> Res
 
 /// Hand `req` to the daemon as a detached job or an array.
 pub(crate) async fn detach(c: &mut Client, req: RunRequest) -> Result<String> {
+	let several = req.detach.as_ref().is_some_and(|d| d.machines.is_some());
 	match c.request(&ApiRequest::Run(req)).await? {
 		ApiResponse::Detached { id, jobs } => {
+			if several && jobs.is_empty() {
+				let _ = c.request(&ApiRequest::Cancel { job: id }).await;
+				bail!("the daemon is too old for a job on several machines: it needs a restart")
+			}
 			let what = match jobs.len() {
 				0 => "detached job".into(),
+				n if several => format!("one job on {n} machines"),
 				n => format!("array of {n} jobs"),
 			};
 			Ok(format!(

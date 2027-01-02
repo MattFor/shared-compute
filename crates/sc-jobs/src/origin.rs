@@ -13,6 +13,7 @@ use crate::run::{
 	weight,
 };
 use crate::sandbox::{self, Mode, Sandbox};
+use crate::together::{self, Gather, Way, WayAt};
 use crate::{FrameTx, Lost, Reachable, lock, outputs_globs, slug, workspace_key};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::os;
@@ -139,7 +140,7 @@ struct Waiting {
 	here: Option<Box<HereView>>,
 }
 
-type HereView = (View, (Guards, Option<RunnerInUse>));
+type HereView = (View, (Guards, Option<RunnerInUse>), Option<Way>);
 
 /// What a later daemon needs of a detached job that a keeper runs here, in place.
 #[derive(Default, Serialize, Deserialize)]
@@ -151,6 +152,8 @@ pub(crate) struct Here {
 	locks: Vec<String>,
 	gpus: GpusHeld,
 	runner: Option<String>,
+	/// Its port of rank 0.
+	way: Option<WayAt>,
 }
 
 impl Entry {
@@ -322,10 +325,18 @@ pub struct Extra<'a> {
 	pub files: Option<&'a Files>,
 	/// Writes down that the job goes to this node now, and whether a record of it is kept. On an error it does not go.
 	pub mark: Option<&'a Mark<'a>>,
+	/// The job is one of several that start together, with its rank.
+	pub together: Option<Member>,
 }
+
+/// The barrier of a job on several machines, and the rank of one of them.
+pub type Member = (Arc<Gather>, u32);
 
 /// See [`Extra::mark`].
 pub type Mark<'a> = dyn Fn(&str, bool) -> Result<()> + Send + Sync + 'a;
+
+/// How long the cancel of a member of a job on several machines waits for the first word of its node.
+const HEAR: Duration = Duration::from_secs(5);
 
 enum Outcome {
 	Done,
@@ -377,6 +388,7 @@ struct Ctx<'a> {
 	caps: Vec<Capability>,
 	/// Where the results are written down for another job (DESIGN.md, Jobs, Known results).
 	tape: Option<Arc<Tape>>,
+	together: Option<Member>,
 }
 
 pub(super) fn requested_files<'a>(
@@ -597,6 +609,8 @@ impl Origin {
 				Some(l) if !kept.over() => l.hold(&h.locks, &h.gpus, h.runner.as_deref()),
 				_ => Default::default(),
 			};
+			let way = h.way.as_ref().filter(|_| !kept.over());
+			let way = way.and_then(|w| w.again(locks.as_ref().and_then(LocalLocks::ways)));
 			let kill: KillTx = Arc::new(watch::channel(None).0);
 			let summary = JobSummary {
 				job: job.to_string(),
@@ -614,7 +628,7 @@ impl Origin {
 				rec: Record::default(),
 				acked: 0,
 				frx: run::frame_queue().1,
-				here: Some(Box::new((kept, held))),
+				here: Some(Box::new((kept, held, way))),
 			});
 			lock(&s.jobs).insert(job, e);
 			lock(&s.here).insert(job, dir.clone());
@@ -647,6 +661,7 @@ impl Origin {
 		&self,
 		job: JobId,
 		events: mpsc::Sender<JobEvent>,
+		together: Option<Member>,
 	) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
 		let (Waiting { rec, acked, frx, here }, shown) = {
 			let mut jobs = lock(&self.s.jobs);
@@ -668,14 +683,14 @@ impl Origin {
 		let s = self.s.clone();
 		Ok(async move {
 			let Some(here) = here else {
-				return s.follow(job, rec, acked, frx, shown, events).await;
+				return s.follow(job, rec, acked, (frx, shown), events, together).await;
 			};
-			let (mut kept, held) = *here;
+			let (mut kept, held, way) = *here;
 			let r = match s.kill_rx(job) {
 				Ok(mut kill) => s.keep_following(job, &mut kept, &events, &mut kill).await,
 				Err(_) => Err(Stop::Kill(Kill::Cancel)),
 			};
-			drop(held);
+			drop((held, way));
 			let r = s.over_here(job, r);
 			s.finish(job, r, &events).await
 		})
@@ -794,9 +809,9 @@ impl Shared {
 		job: JobId,
 		rec: Record,
 		acked: u32,
-		frx: FrameRx,
-		shown: Arc<AtomicU32>,
+		(frx, shown): (FrameRx, Arc<AtomicU32>),
 		events: mpsc::Sender<JobEvent>,
+		together: Option<Member>,
 	) -> Result<()> {
 		let ctx = Ctx {
 			job,
@@ -805,6 +820,7 @@ impl Shared {
 			events: &events,
 			caps: Vec::new(),
 			tape: None,
+			together,
 		};
 		let flow = self.flow(job)?;
 		let mut sink = Sink::paced(self.tx.clone(), &rec.executor, job, flow, None);
@@ -1130,6 +1146,11 @@ impl Origin {
 			.is_some()
 	}
 
+	/// Whether `node` may still have a run of `job` that this node does not wait for any more.
+	pub fn gave_up(&self, job: JobId, node: &str) -> bool {
+		self.s.given_up.has(job, node)
+	}
+
 	/// The root folders of the jobs this node asked for that still run: their results land there.
 	pub fn roots(&self) -> Vec<PathBuf> {
 		lock(&self.s.jobs)
@@ -1343,6 +1364,10 @@ impl Shared {
 			.await
 			.map_err(|_| anyhow!("cancelled"))??;
 		plan.ending = ending;
+		// Its members are the same job but for the rank.
+		if extra.together.is_some() {
+			return self.run_plan(job, req, nodes, plan, events, extra).await;
+		}
 		let bounds = self.bounds();
 		if req.keep_remote && req.cache_s.is_some() {
 			bail!("--cache keeps the results here: it does not go with --keep-remote")
@@ -1649,6 +1674,7 @@ impl Shared {
 			shared: req.shared,
 			detached: req.detach.is_some(),
 			window: false,
+			together: extra.together.as_ref().map(|(g, rank)| g.of(*rank)),
 		};
 		let ctx = Ctx {
 			job,
@@ -1661,6 +1687,7 @@ impl Shared {
 				.map(|n| n.info.caps.clone())
 				.unwrap_or_default(),
 			tape,
+			together: extra.together,
 		};
 		let (mut refused, mut later) = (Vec::new(), cands.iter().any(|c| c.later));
 		for c in cands.into_iter().filter(|c| c.eligible) {
@@ -1784,6 +1811,19 @@ impl Shared {
 		};
 		let runner = runner_for(&cfg, &needs);
 		let mode = sandbox::mode(&cfg, &path_env, Some(&ctx.caps), spec.sandbox, runner).map_err(|e| anyhow!(e))?;
+		let way = match &spec.together {
+			Some(t) => {
+				let open = || together::open(locks.as_ref().and_then(LocalLocks::ways), t, 0);
+				match together::check(t, &cfg, &mode, runner)
+					.map_err(Refusal::from)
+					.and_then(|()| open())
+				{
+					Ok(w) => Some(w),
+					Err(why) => return Ok(Outcome::Rejected(why)),
+				}
+			}
+			None => None,
+		};
 		let me = cfg.name.clone();
 		let limit = {
 			let mut jobs = lock(&self.jobs);
@@ -1854,7 +1894,16 @@ impl Shared {
 		let r = match taken {
 			// Held until the processes have ended.
 			Ok(Ok((held, _runner, wanted))) => {
-				env = held.env(j.launch.env.clone());
+				let mut own = j.launch.env.clone();
+				if let (Some((g, rank)), Some(t), Some(way)) = (&ctx.together, &spec.together, &way) {
+					g.ready(*rank, together::host());
+					match run::or_kill(&mut kill, g.started()).await {
+						Ok(hosts) => own = way.env(t, &hosts, own),
+						Err(k) => return self.over_here(ctx.job, Err(Stop::Kill(k))).map(|()| Outcome::Done),
+					}
+					limit.send_modify(|l| *l = run::Limit::fresh(l.secs));
+				}
+				env = held.env(own);
 				j.launch.env = &env;
 				limit.send_modify(run::Limit::began);
 				let kept = if spec.detached {
@@ -1869,6 +1918,7 @@ impl Shared {
 						locks: wanted,
 						gpus: held.gpus(),
 						runner: runner.map(|c| c.id.clone()),
+						way: way.as_ref().zip(spec.together.as_ref()).map(|(w, t)| w.at(t)),
 					};
 					self.give(ctx, &j, &limit, here).await
 				} else {
@@ -2100,6 +2150,12 @@ impl Shared {
 		let mut last_seen = Instant::now();
 		let mut tick = tokio::time::interval(POLL);
 		let events = ctx.events;
+		// It is ready and has no answer yet.
+		let mut ready = false;
+		let go = async || match &ctx.together {
+			Some((g, _)) => g.started().await,
+			None => std::future::pending().await,
+		};
 		// Any kill, seen here or while an event waits for a slow reader, ends the loop and is handled after it.
 		let r = async {
 			loop {
@@ -2116,6 +2172,13 @@ impl Shared {
 						} else if last_seen.elapsed() >= self.grace(ctx.job, spec) {
 							bail!(gone(last_seen.elapsed(), heard))
 						}
+						continue;
+					}
+					hosts = go(), if ready => {
+						ready = false;
+						// Past the window: a lost one is asked for again.
+						let msg = JobMsg::Go { hosts };
+						let _ = self.tx.send((node.into(), JobFrame { job: ctx.job, seq: 0, msg })).await;
 						continue;
 					}
 					_ = run::killed(&mut kill) => bail!("killed"),
@@ -2141,6 +2204,12 @@ impl Shared {
 					JobMsg::Accepted { .. } => {
 						accepted = true;
 						self.update(ctx.job, |e| e.summary.state = "syncing".into());
+					}
+					JobMsg::Ready { host } => {
+						if let Some((g, rank)) = &ctx.together {
+							g.ready(*rank, host);
+							ready = true;
+						}
 					}
 					JobMsg::Queued { ahead } => {
 						tracing::info!("job {:?} queued on {node} behind {ahead}", ctx.job);
@@ -2334,7 +2403,16 @@ impl Shared {
 		let k = *kill.borrow();
 		match (r, k) {
 			(Err(_), Some(k)) => {
-				self.cancel_at(node, ctx.job);
+				if ctx.together.is_some() && !lock(&self.jobs).get(&ctx.job).is_some_and(|e| self.left(e)) {
+					// Without an answer to the `Submit` the node counts as having it for minutes.
+					if !heard && (self.reachable)(node) {
+						heard = matches!(tokio::time::timeout(HEAR, frx.recv_seq()).await, Ok(Some(_)));
+					}
+					// The same job may go there again soon: this one must be over first.
+					self.given_up.add(ctx.job, node, spec.window, heard);
+				} else {
+					self.cancel_at(node, ctx.job);
+				}
 				match k {
 					Kill::Overflow => bail!(
 						"job stopped: {node} sent more than this node holds for one job ({} MiB waiting); it sent too \

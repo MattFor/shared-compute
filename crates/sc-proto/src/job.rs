@@ -146,7 +146,36 @@ pub enum JobMsg {
 		/// Seconds from the start of the command.
 		timeout_s: u64,
 	},
+	/// executor -> origin: everything but the command is done, and it waits for `Go`. Only for a job with
+	/// `JobSpec.together`; said again until `Go` comes.
+	Ready {
+		/// The address other machines of its network reach this node at; empty: not known.
+		host: String,
+	},
+	/// origin -> executor: every member is ready, start. Sent only to a node with [`crate::FEATURE_JOB_TOGETHER`],
+	/// with `JobFrame.seq` 0.
+	Go {
+		/// The `host` of each member's `Ready`, by rank.
+		hosts: Vec<String>,
+	},
 }
+
+/// The place of a job among those that make up one job on several machines (DESIGN.md, Jobs, Several machines).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Together {
+	/// The job of rank 0: what a tunnel to its port names.
+	pub first: Option<JobId>,
+	/// Which of `members` this one is, from 0.
+	pub rank: u32,
+	/// The node of each member, by rank.
+	pub members: Vec<String>,
+	/// Seconds the members may take to get ready.
+	pub gather_s: u64,
+}
+
+/// Fewest and most machines of one job.
+pub const MACHINES: (usize, usize) = (2, 64);
 
 /// Most bytes of `Blob`, `Output` and `Artefacts` frames (each its contents and 256 bytes) one side of a job has under
 /// way before a `Window` frees more.
@@ -221,6 +250,9 @@ pub struct JobSpec {
 	/// Both sides pace `Blob`, `Output` and `Artefacts` frames by `JobMsg::Window`. Set only towards a node with
 	/// [`crate::FEATURE_JOB_WINDOW`].
 	pub window: bool,
+	/// One of several that start at the same moment, each on a node of its own. Set only towards a node with
+	/// [`crate::FEATURE_JOB_TOGETHER`]; never for a group peer.
+	pub together: Option<Together>,
 }
 
 /// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.

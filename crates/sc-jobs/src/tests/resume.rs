@@ -1107,7 +1107,7 @@ impl Restarts {
 			["resuming"]
 		);
 		let (tx, rx) = mpsc::channel(4);
-		(tokio::spawn(o.attach(job, tx).unwrap()), rx)
+		(tokio::spawn(o.attach(job, tx, None).unwrap()), rx)
 	}
 
 	fn records(&self) -> usize {
@@ -1311,7 +1311,7 @@ async fn output_taken_up_is_acknowledged_only_once_a_client_has_it() {
 	second.take_up();
 	// As the daemon reads a socket: room for 256 events nobody has read yet.
 	let (tx, mut events) = mpsc::channel(256);
-	let run = tokio::spawn(second.attach(job, tx).unwrap());
+	let run = tokio::spawn(second.attach(job, tx, None).unwrap());
 	eventually("the output to be passed on", || events.len() >= 128).await;
 	assert_eq!(net.acked(job), before, "nothing the client did not write out");
 	second.cancel(job);
@@ -1409,7 +1409,7 @@ async fn a_job_taken_up_without_a_client_is_cancelled_after_the_grace() {
 	eventually("the job to be given up", || second.running().is_empty()).await;
 	assert_eq!(net.records(), 0);
 	eventually("beta to cancel it", || net.exec.running().is_empty()).await;
-	assert!(second.attach(job, mpsc::channel(1).0).is_err());
+	assert!(second.attach(job, mpsc::channel(1).0, None).is_err());
 }
 
 /// An executor one version older says no `job_resume`: no record, no `Got`, no `Resume`; the job runs as before.
@@ -1675,7 +1675,7 @@ async fn a_job_taken_up_says_whether_its_command_began() {
 		let job = JobId::random();
 		crate::resume::save(&paths, job, &rec).unwrap();
 		o.take_up();
-		let run = o.attach(job, mpsc::channel(64).0).unwrap();
+		let run = o.attach(job, mpsc::channel(64).0, None).unwrap();
 		for (seq, msg) in frames {
 			o.deliver("beta", JobFrame { job, seq, msg });
 		}
@@ -1877,7 +1877,7 @@ async fn a_job_that_began_is_lost_though_its_origin_heard_nothing() {
 	};
 	crate::resume::save(&paths, job, &rec).unwrap();
 	o.take_up();
-	let run = o.attach(job, mpsc::channel(64).0).unwrap();
+	let run = o.attach(job, mpsc::channel(64).0, None).unwrap();
 	o.node_instance("beta", 2);
 	let msg = JobMsg::Rejected {
 		reason: "never began here".into(),

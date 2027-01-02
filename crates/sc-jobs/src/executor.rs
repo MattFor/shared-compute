@@ -12,6 +12,7 @@ use crate::run::{
 	reading, set_kill, weight,
 };
 use crate::sandbox::{self, Mode, Sandbox};
+use crate::together::{self, WayAt, Ways};
 use crate::{FrameTx, Reachable, lock, outputs_globs, slug};
 use anyhow::{Context, Result, bail};
 use sc_caps::GpuDevice;
@@ -20,7 +21,7 @@ use sc_proto::api::JobSummary;
 use sc_proto::usage::{Spent, Used, gpus_held};
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Slots, StashEntry, now_ms,
+	Requirement, Slots, StashEntry, Together, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,6 +107,8 @@ struct Shared {
 	drain: watch::Sender<bool>,
 	/// What starts the keepers of detached jobs; without it each runs in this daemon.
 	keepers: OnceLock<Keepers>,
+	/// What connects the members of a job on several machines.
+	ways: OnceLock<Arc<dyn Ways>>,
 	/// The daemon stops, and leaves the jobs under a keeper to the next one.
 	leaving: AtomicBool,
 }
@@ -209,6 +212,8 @@ struct Entry {
 	log: Option<Arc<Log>>,
 	/// Once it has a keeper: the job goes on without this daemon.
 	kept: Option<KeptAt>,
+	/// The addresses of a job's members once it may start (`JobMsg::Go`).
+	go: watch::Sender<Option<Vec<String>>>,
 }
 
 /// Where a job with a keeper is: the keeper's folder and what it was asked, and the job's scratch folder, if any.
@@ -248,6 +253,8 @@ pub(crate) struct Record {
 	cpus: Vec<usize>,
 	charge: (u32, u64),
 	boxed_s: Option<u64>,
+	/// Its port of rank 0.
+	way: Option<WayAt>,
 }
 
 /// The GPUs of a job, and whether it has them for itself.
@@ -481,6 +488,11 @@ impl LocalLocks {
 		self.0.keepers.get()
 	}
 
+	/// What connects the members of a job on several machines.
+	pub(crate) fn ways(&self) -> Option<&Arc<dyn Ways>> {
+		self.0.ways.get()
+	}
+
 	/// What a job holds that a keeper runs since a daemon before this one.
 	pub(crate) fn hold(
 		&self,
@@ -557,6 +569,7 @@ impl Executor {
 				spent: Mutex::default(),
 				drain: watch::channel(false).0,
 				keepers: OnceLock::new(),
+				ways: OnceLock::new(),
 				leaving: AtomicBool::new(false),
 			}),
 		}
@@ -565,6 +578,12 @@ impl Executor {
 	/// Who hears what each job used that ran here for another node, once it ended.
 	pub fn set_spent(&self, f: SpentFn) {
 		*lock(&self.s.spent) = Some(f);
+	}
+
+	/// What connects the members of a job on several machines, here and for jobs run here by [`crate::Origin`]. Set it
+	/// before [`Executor::take_over`]; without it this node takes rank 0 only.
+	pub fn set_ways(&self, w: Arc<dyn Ways>) {
+		let _ = self.s.ways.set(w);
 	}
 
 	/// Set the delegated Linux cgroup v2 kill setup probed once at daemon start (`None` when unavailable).
@@ -788,6 +807,7 @@ impl Executor {
 						flow,
 						log,
 						kept: None,
+						go: watch::Sender::new(None),
 					},
 				);
 				drop(st);
@@ -815,6 +835,7 @@ impl Executor {
 					let msg = JobMsg::Adjusted { timeout_s };
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
+				(Some(e), JobMsg::Go { hosts }) => _ = e.go.send_replace(Some(hosts)),
 				(Some(ref e @ &mut Entry { log: Some(ref log), .. }), JobMsg::Resume { after }) => {
 					// A job taking its inputs cannot take them again: its task ends it on this.
 					if e.open {
@@ -1096,6 +1117,7 @@ impl Shared {
 					control: kept.control(),
 					scratch: aside.clone(),
 				}),
+				go: watch::Sender::new(None),
 			},
 		);
 		tracing::info!("job {} of {origin} goes on under its keeper", job.short());
@@ -1275,6 +1297,12 @@ impl Shared {
 		}
 		let runner = runner_for(&cfg, &needs);
 		let mode = sandbox::mode(&cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
+		if let Some(t) = &spec.together {
+			if group.is_some() {
+				return Err("a job on several machines runs on the machines of one owner only".into());
+			}
+			together::check(t, &cfg, &mode, runner)?;
+		}
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
 		let waits = load && spec.queue_s.is_some();
@@ -2663,6 +2691,9 @@ async fn run_job<'a>(
 		exclusive_guards = s.queued(&mut kill, lock_exclusive(s, &locks)).await?;
 	}
 	s.set_state(job, "syncing");
+	// Before the inputs: a refusal counts only until then.
+	let way = spec.together.as_ref();
+	let way = way.map(|t| together::open(s.ways.get(), t, 0)).transpose()?;
 
 	let base = now.workdir(&s.paths).join(origin);
 	let (root, scratch) = if spec.no_inputs {
@@ -2734,14 +2765,21 @@ async fn run_job<'a>(
 	}
 	drop(gate);
 
-	s.mark_started(job);
-	s.set_state(job, "running");
-	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
-	let env = exclusive_guards.env(if matches!(mode, Mode::Runner) {
+	let mut env = if matches!(mode, Mode::Runner) {
 		BTreeMap::new()
 	} else {
 		spec.env.clone()
-	});
+	};
+	if let (Some(t), Some(way)) = (&spec.together, &way) {
+		let hosts = muster(s, job, t, &mut kill, sink).await?;
+		env = way.env(t, &hosts, env);
+		// Its time limit is for the command, not for the other machines.
+		limit.send_modify(|l| *l = run::Limit::fresh(l.secs));
+	}
+	s.mark_started(job);
+	s.set_state(job, "running");
+	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
+	let env = exclusive_guards.env(env);
 	let sb = match &mode {
 		Mode::Sandbox(b) => Some(
 			Sandbox::new(b.clone(), &now.sandbox, &root, job)
@@ -2800,6 +2838,7 @@ async fn run_job<'a>(
 			runner: runner.map(|c| c.id.clone()),
 			cpu_slot: cpu_slot.as_ref().map(|c| c.1),
 			boxed_s: matches!(mode, Mode::Sandbox(_)).then_some(boxed_s),
+			way: way.as_ref().zip(spec.together.as_ref()).map(|(w, t)| w.at(t)),
 			..s.record(job, &node_slot)
 		};
 		kept = match s.give(keepers, job, log, &j, cg.as_ref(), &limit, owner).await {
@@ -2818,7 +2857,7 @@ async fn run_job<'a>(
 		}
 		None => run::execute_with(&j, sink, &mut kill, cg.as_ref()).await,
 	};
-	drop(in_use);
+	drop((in_use, way));
 	drop(exclusive_guards);
 	let mut slots = Some((cpu_slot, node_slot, group_slot));
 	// Its origin may be away for long: only the workspace waits for it, not the next job.
@@ -2843,6 +2882,33 @@ async fn run_job<'a>(
 
 	let folder = (root, scratch, ws, hashes);
 	bring_back(s, job, (origin, group), &spec, folder, slots, &mut kill, sink).await
+}
+
+/// Tell the origin that this member of a job on several machines is ready, until it says that all are: their addresses.
+async fn muster(s: &Shared, job: JobId, t: &Together, kill: &mut KillRx, sink: &mut Sink) -> Result<Vec<String>, End> {
+	s.set_state(job, "ready");
+	let mut go = match lock(&s.st).jobs.get(&job) {
+		Some(e) => e.go.subscribe(),
+		None => return Err(fail("job ended before its start")),
+	};
+	let host = together::host();
+	let all = async {
+		loop {
+			sink.send(JobMsg::Ready { host: host.clone() }).await;
+			if let Ok(Ok(h)) = tokio::time::timeout(together::SAY_AGAIN, go.wait_for(Option::is_some)).await {
+				return h.clone().unwrap_or_default();
+			}
+		}
+	};
+	let most = Duration::from_secs(t.gather_s) + together::MARGIN;
+	match or_kill(kill, tokio::time::timeout(most, all)).await? {
+		Ok(hosts) => Ok(hosts),
+		// A silent origin does not hold this machine.
+		Err(_) => Err(lost(format!(
+			"no word within {} s that all machines are ready",
+			most.as_secs()
+		))),
+	}
 }
 
 /// Send what a job's keeper says, until the job is over.
@@ -2927,8 +2993,9 @@ async fn go_on<'a>(
 			}),
 		),
 	});
+	let way = h.way.as_ref().and_then(|w| w.again(s.ways.get()));
 	let r = follow(s, job, origin, &mut kept, sink, &mut kill).await;
-	drop((claim.runner, claim.guards, slots));
+	drop((claim.runner, claim.guards, slots, way));
 	s.ended.notify_one();
 	r?;
 	let hashes = match spec.no_inputs {

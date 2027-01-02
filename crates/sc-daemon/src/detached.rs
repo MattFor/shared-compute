@@ -10,7 +10,7 @@ use crate::api::{self, Reader};
 use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use sc_jobs::{Extra, Files, NotNow, Unstarted};
+use sc_jobs::{Extra, Files, Member, NotNow, Unstarted};
 use sc_proto::api::{ARRAY_MAX, ApiResponse, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest};
 use sc_proto::usage::{Used, gpus_held};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
+
+mod together;
 
 /// Jobs that place at a time.
 const PLACING: usize = 4;
@@ -107,6 +109,10 @@ struct Item {
 	peak_mb: Option<u64>,
 	/// The run whose silent node its session was told of.
 	told: u32,
+	/// A member of a job on several machines: its run ended with its node, not by itself, so the job may run again.
+	lost: bool,
+	/// The same: its node's address (`JobMsg::Ready`), since the members were let go.
+	host: String,
 	/// A task of this daemon runs it.
 	#[serde(skip)]
 	live: bool,
@@ -155,6 +161,8 @@ struct Head {
 	after: Vec<JobId>,
 	/// The time limit `jobs set` gave it (0: the node's own); `None`: that of the request.
 	timeout_s: Option<u64>,
+	/// One job on several machines: its items are the ranks.
+	together: bool,
 }
 
 impl Head {
@@ -164,7 +172,7 @@ impl Head {
 			format!("{} retries", self.retries),
 			format!("lost after {} s", self.lost_after_s.unwrap_or(lost_after_s)),
 		];
-		if !self.items.is_empty() {
+		if !self.items.is_empty() && !self.together {
 			all.push(match self.parallel {
 				0 => "any number at once".into(),
 				n => format!("{n} at once"),
@@ -213,6 +221,8 @@ struct Batch {
 	why: String,
 	/// Since when it waits with no job of it on a node.
 	idle: Option<Instant>,
+	/// The try under way of a job on several machines.
+	band: together::Band,
 }
 
 impl Batch {
@@ -236,6 +246,7 @@ impl Batch {
 			turn: 0,
 			why: String::new(),
 			idle: None,
+			band: Default::default(),
 		}
 	}
 
@@ -244,14 +255,42 @@ impl Batch {
 	}
 
 	fn ended(&self) -> bool {
-		self.items.iter().all(|i| i.at.ended())
+		// Until its last member is over, a job on several machines may run again.
+		self.items
+			.iter()
+			.all(|i| i.at.ended() && !(self.head.together && i.live))
+	}
+
+	/// Whether the job of item `i` is over for good.
+	fn over(&self, i: usize) -> bool {
+		if self.head.together {
+			self.ended()
+		} else {
+			self.items[i].at.ended()
+		}
 	}
 
 	fn due(&self, now: u64) -> bool {
+		let next = if self.head.together {
+			let all = self.active == 0 && self.queue.len() == self.items.len();
+			self.queue.last().filter(|_| all)
+		} else {
+			self.queue.first()
+		};
 		self.req.is_some()
 			&& self.ready
 			&& (self.head.parallel == 0 || self.active < self.head.parallel)
-			&& self.queue.first().is_some_and(|q| q.0 <= now)
+			&& next.is_some_and(|q| q.0 <= now)
+	}
+
+	/// Fail what waits, for `note`. False: that could not be written down.
+	fn give_up(&mut self, note: &str) -> bool {
+		let (which, now): (Vec<usize>, _) = (self.queue.iter().map(|q| q.1).collect(), now_ms());
+		let wrote = self.set(&which, |t| (t.at, t.note, t.ended_ms) = (At::Failed, note.into(), now));
+		if wrote.is_ok() {
+			self.queue.clear();
+		}
+		wrote.is_ok()
 	}
 
 	/// Change items and write them down; on an error nothing changed.
@@ -355,7 +394,12 @@ impl Batch {
 
 	/// The first item that did not exit with 0, once every item ended.
 	fn first_bad(&self) -> Option<&Item> {
-		self.items.iter().find(|t| t.at != At::Exited || t.code != Some(0))
+		let mut bad = self.items.iter().filter(|t| t.at != At::Exited || t.code != Some(0));
+		if self.head.together {
+			// The one that ended the others.
+			return bad.min_by_key(|t| (t.at == At::Cancelled, t.ended_ms));
+		}
+		bad.next()
 	}
 
 	/// The one line of `jobs`: an array's has the counts as its note, and the first failure as its state and code.
@@ -372,7 +416,10 @@ impl Batch {
 			Some(t) if t.at == At::Failed => ("failed", None),
 			Some(_) => ("cancelled", None),
 		};
-		let mut note = format!("{} jobs: {}", self.items.len(), self.told());
+		let mut note = match self.head.together {
+			true => self.machines(),
+			false => format!("{} jobs: {}", self.items.len(), self.told()),
+		};
 		if state == "waiting" && !self.why.is_empty() {
 			note = format!("{note}; {}", self.why);
 		}
@@ -429,6 +476,9 @@ impl Batch {
 				"Detached job {id} ({command}) {how}{run}.{note} `shared-compute jobs log {id}` on {me} shows its output."
 			);
 		}
+		if self.head.together {
+			return self.told_together(me, &id);
+		}
 		let mut text = format!(
 			"Array {id} ({command}) ended, {} jobs: {}.",
 			self.items.len(),
@@ -468,6 +518,9 @@ impl Batch {
 			}
 			for g in &mut req.outputs {
 				*g = g.replace("{}", &literal);
+			}
+			if self.head.together {
+				return Some(req);
 			}
 			req.env.insert("SC_ITEM".into(), item.clone());
 			req.env.insert("SC_INDEX".into(), i.to_string());
@@ -893,11 +946,23 @@ impl Detached {
 
 	/// Cancel a job or a whole array; `None`: no such job, `false`: it ended already.
 	pub async fn cancel(&self, node: &Arc<Node>, job: JobId) -> Option<Result<bool>> {
-		let (batch, which) = self.find(job)?;
+		let (batch, mut which) = self.find(job)?;
 		let (live, dir) = {
 			let mut st = lock(&self.st);
 			let b = st.batches.get_mut(&batch)?;
+			if b.head.together && !b.ended() {
+				which = (0..b.items.len()).collect();
+				// Those that ended do not start it again.
+				if let Err(e) = b.set(&which, |t| t.lost = false) {
+					return Some(Err(e).context("writing down the cancel"));
+				}
+				b.band.why = "cancelled".into();
+			}
+			let whole = b.head.together && !b.ended();
 			let open: Vec<usize> = which.into_iter().filter(|i| !b.items[*i].at.ended()).collect();
+			if open.is_empty() && whole {
+				return Some(Ok(true));
+			}
 			if open.is_empty() {
 				return Some(Ok(false));
 			}
@@ -991,14 +1056,19 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 	}
 	lost_after(d.lost_after_s)?;
 	priority(d.priority)?;
+	let together = d.machines.is_some();
+	let items = match d.machines {
+		Some(n) => together::ranks(node, &req, &d, n)?,
+		None => d.items,
+	};
 	let id = JobId::random();
 	let head = Head {
 		command: req.listed(),
 		created_ms: now_ms(),
-		jobs: if d.items.is_empty() {
+		jobs: if items.is_empty() {
 			vec![id]
 		} else {
-			d.items.iter().map(|_| JobId::random()).collect()
+			items.iter().map(|_| JobId::random()).collect()
 		},
 		retries: d.retries,
 		parallel: d.parallel,
@@ -1010,9 +1080,10 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 			node: node.me.clone(),
 			..s
 		}),
-		items: d.items,
+		items,
 		lost_after_s: d.lost_after_s,
 		after: d.after,
+		together,
 		..Default::default()
 	};
 	if !head.items.is_empty() {
@@ -1102,6 +1173,9 @@ pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<Jo
 			..running().with_context(|| format!("job {} ended already", job.short()))?
 		});
 	};
+	if head.together && c.parallel.is_some() {
+		bail!("the machines of one job all run at once: it has no --parallel")
+	}
 	head.retries = c.retries.unwrap_or(head.retries);
 	head.parallel = c.parallel.unwrap_or(head.parallel);
 	head.priority = c.priority.unwrap_or(head.priority);
@@ -1469,11 +1543,12 @@ struct Run {
 	files: Option<Arc<Files>>,
 	/// Where room is set aside for it; empty: nowhere.
 	on: String,
-	permit: OwnedSemaphorePermit,
+	permit: Option<OwnedSemaphorePermit>,
+	together: Option<Member>,
 }
 
-/// The next job a node takes now, if one may place.
-fn pick(node: &Arc<Node>) -> Option<Run> {
+/// The next job a node takes now, if one may place; of a job on several machines, every member.
+fn pick(node: &Arc<Node>) -> Option<Vec<Run>> {
 	let d = &node.detached;
 	if d.stopping.load(Ordering::SeqCst) {
 		return None;
@@ -1493,8 +1568,24 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 		let mut guard = lock(&d.st);
 		let st = &mut *guard;
 		st.rooms.apply(&node.me, &mut nodes);
+		let gathers = st.batches.values().any(|b| b.band.gathers() && b.active > 0);
 		for id in st.order(now) {
 			let Some(b) = st.batches.get_mut(&id) else { continue };
+			if b.head.together {
+				match together::gather(node, id, b, &nodes, gathers) {
+					together::Picked::Gone(runs) => {
+						for r in &runs {
+							st.rooms.take(&node.me, &r.on, r.job);
+						}
+						st.turn += 1;
+						b.turn = st.turn;
+						return Some(runs);
+					}
+					together::Picked::Waits => {}
+					together::Picked::Failed => gave_up = true,
+				}
+				continue;
+			}
 			let (Some(&(at, i)), Some(base)) = (b.queue.first(), b.req.clone()) else {
 				continue;
 			};
@@ -1533,16 +1624,8 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 					.collect();
 				b.why = format!("no node takes it now ({})", why.join("; "));
 				if let Some(q) = b.expired() {
-					let which: Vec<usize> = b.queue.iter().map(|q| q.1).collect();
 					let note = format!("{} within {q} s", b.why);
-					if b.set(&which, |t| {
-						(t.at, t.note, t.ended_ms) = (At::Failed, note.clone(), now);
-					})
-					.is_ok()
-					{
-						b.queue.clear();
-						gave_up = true;
-					}
+					gave_up |= b.give_up(&note);
 				}
 				continue;
 			};
@@ -1568,7 +1651,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 		d.news();
 	}
 	let (batch, i, job, req, nodes, files, on) = found?;
-	Some(Run {
+	Some(vec![Run {
 		batch,
 		i,
 		job,
@@ -1576,8 +1659,9 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 		nodes,
 		files,
 		on,
-		permit,
-	})
+		permit: Some(permit),
+		together: None,
+	}])
 }
 
 /// Place and watch the detached jobs until the daemon stops.
@@ -1588,11 +1672,13 @@ pub(crate) async fn task(node: Arc<Node>) {
 	let (mut tidied, mut swept): (Option<Instant>, _) = (None, false);
 	let began = Instant::now();
 	loop {
-		swept = swept || strays(d);
+		swept = swept || strays(&node);
 		d.gates();
-		while let Some(r) = pick(&node) {
-			let id = (r.batch, r.i, r.job);
-			runs.spawn(whole(node.clone(), id, run(node.clone(), r)));
+		while let Some(picked) = pick(&node) {
+			for r in picked {
+				let id = (r.batch, r.i, r.job);
+				runs.spawn(whole(node.clone(), id, run(node.clone(), r)));
+			}
 		}
 		while let Some(r) = runs.try_join_next() {
 			if let Err(e) = r {
@@ -1650,7 +1736,8 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			continue;
 		}
 		let (tx, mut rx) = mpsc::channel(256);
-		let run = match node.origin.attach(job, tx) {
+		let together = d.item(batch, i, |b, i| b.member(i)).flatten();
+		let run = match node.origin.attach(job, tx, together) {
 			Ok(run) => tokio::spawn(run),
 			Err(e) => {
 				warn!("detached job {} not taken up: {e:#}", job.short());
@@ -1707,12 +1794,23 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 
 /// What the daemon before this one had under way and left no record of: a run that was submitted is lost, one that was
 /// not waits. False: some of it is not written down yet.
-fn strays(d: &Detached) -> bool {
+fn strays(node: &Node) -> bool {
+	let (d, mut cancels) = (&node.detached, Vec::new());
 	if d.stopping.load(Ordering::SeqCst) {
 		return false;
 	}
 	let mut all = true;
 	for (id, b) in lock(&d.st).batches.iter_mut().filter(|(_, b)| b.req.is_some()) {
+		if b.head.together {
+			match b.mend() {
+				Ok(live) => cancels.extend(live),
+				Err(e) => {
+					warn!("detached job {}: {e}", id.short());
+					all = false;
+				}
+			}
+			continue;
+		}
 		let open: Vec<usize> = b
 			.items
 			.iter()
@@ -1738,6 +1836,9 @@ fn strays(d: &Detached) -> bool {
 				break;
 			}
 		}
+	}
+	for j in cancels {
+		node.origin.cancel(j);
 	}
 	d.changed.send_modify(|n| *n = n.wrapping_add(1));
 	all
@@ -1815,7 +1916,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		job: r.job,
 		on: r.on,
 		since: Instant::now(),
-		permit: Some(r.permit),
+		permit: r.permit,
 		taken_up: false,
 		files: r.files.clone(),
 		used: (None, None),
@@ -1828,7 +1929,7 @@ async fn run(node: Arc<Node>, r: Run) {
 	}
 	node.origin.shown(r.job, 0);
 	// Cancelled before the origin knew the job.
-	if d.item(r.batch, r.i, |b, i| b.items[i].at.ended()) == Some(true) {
+	if d.item(r.batch, r.i, |b, i| b.items[i].at.ended() || b.band.broken()) == Some(true) {
 		node.origin.cancel(r.job);
 	}
 	let (tx, rx) = mpsc::channel(256);
@@ -1843,6 +1944,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		let extra = Extra {
 			files: r.files.as_deref(),
 			mark: Some(&mark),
+			together: r.together,
 		};
 		n.origin.run_with(r.job, r.req, r.nodes, tx, extra).await
 	});
@@ -1930,7 +2032,8 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		}
 		if !matches!(ev, JobEvent::Placed { .. } | JobEvent::Failed { .. }) {
 			d.item(batch, i, |b, i| {
-				if !std::mem::replace(&mut b.items[i].taken, true) {
+				// One member that a node took is no start yet.
+				if !b.head.together && !std::mem::replace(&mut b.items[i].taken, true) {
 					b.idle = None;
 				}
 			});
@@ -2020,7 +2123,11 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		Err(_) if d.stopping.load(Ordering::SeqCst) => End::Left,
 		Err(e) => {
 			let note = sc_config::text::one_line(&format!("{e:#}"), 500);
-			let again = d.item(batch, i, |b, i| b.again(i, &e, started, f.taken_up)).flatten();
+			let again = |b: &mut Batch, i| match b.head.together {
+				true => b.member_again(i, &e, lost, &note),
+				false => b.again(i, &e, started, f.taken_up),
+			};
+			let again = d.item(batch, i, again).flatten();
 			if let Some(files) = f.files.as_ref().filter(|_| e.is::<Unstarted>()) {
 				files.forget(f.since).await;
 			}
@@ -2077,8 +2184,14 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 	let d = &node.detached;
 	let (batch, i, job) = (f.batch, f.i, f.job);
 	let mut said = false;
+	let member = d.item(batch, i, |b, _| b.head.together) == Some(true);
+	let silent = member && together::went_silent(node, &f).await;
+	let mut others = Vec::new();
 	loop {
 		let wrote = d.item(batch, i, |b, i| {
+			if b.head.together {
+				return b.member_over(i, &end, &f, silent).map(|live| others = live);
+			}
 			// Cancelled meanwhile: that stays, unless the command ended first.
 			if b.items[i].at.ended() {
 				return Ok(());
@@ -2117,6 +2230,9 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 		}
 		tokio::time::sleep(WRITE_AGAIN).await;
 	}
+	for j in others {
+		node.origin.cancel(j);
+	}
 	if let End::Over { at, code, .. } = &end {
 		asked(node, &f, *at, *code);
 		// The executor forgets the job next: after a power cut the end must still be there.
@@ -2126,6 +2242,9 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 	}
 	if !matches!(end, End::Left) {
 		node.origin.ended(job, true).await;
+	}
+	if member && !matches!(end, End::Left) {
+		together::settled(node, batch, i).await;
 	}
 	{
 		let nodes = node.nodes();
@@ -2355,7 +2474,7 @@ pub(crate) async fn wait(node: &Arc<Node>, jobs: &[JobId], wait_s: u64, r: &mut 
 						message: format!("no detached job {} here: `shared-compute jobs` lists them", j.short()),
 					});
 				};
-				open |= i.map_or_else(|| !b.ended(), |i| !b.items[i].at.ended());
+				open |= i.map_or_else(|| !b.ended(), |i| !b.over(i));
 			}
 		}
 		if !open || tokio::time::Instant::now() >= until {
@@ -2432,8 +2551,8 @@ pub(crate) async fn log(
 		let ended = {
 			let st = lock(&d.st);
 			st.index.get(&job).is_none_or(|(b, i)| {
-				let t = &st.batches[b].items[*i];
-				t.at.ended() && !t.live
+				let b = &st.batches[b];
+				b.over(*i) && !b.items[*i].live
 			})
 		};
 		let p = path.clone();

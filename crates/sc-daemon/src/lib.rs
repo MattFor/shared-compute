@@ -162,6 +162,24 @@ async fn run_as(paths: Paths, detach: bool, keepers: bool) -> Result<()> {
 	r
 }
 
+/// The tunnels of this node as the jobs on several machines use them.
+struct JobWays(Tunnels, Reachable);
+
+impl sc_jobs::Ways for JobWays {
+	fn open(&self, first: JobId, port: u16, members: &[String]) -> sc_jobs::Held {
+		Box::new(self.0.open_job(first, port, members))
+	}
+
+	fn reach(&self, first: JobId, node: &str, port: u16) -> std::io::Result<(u16, sc_jobs::Held)> {
+		let (port, stop) = self.0.reach_job(first, node, port)?;
+		Ok((port, Box::new(stop)))
+	}
+
+	fn reachable(&self, node: &str) -> bool {
+		(self.1)(node)
+	}
+}
+
 /// One daemon per identity key: two with their own state folders would take each other's links down. The file holds
 /// the state folder of the daemon that has it. Only a lock that is held refuses: where none can be taken (a read-only
 /// folder, a file system without locks), the daemon runs without.
@@ -371,6 +389,8 @@ async fn serve(
 			Err(e) => warn!("detached jobs end with this daemon: {e}"),
 		}
 	}
+	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable.clone());
+	executor.set_ways(Arc::new(JobWays(tunnels.clone(), reachable.clone())));
 	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
 	executor.take_over();
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
@@ -415,7 +435,6 @@ async fn serve(
 		hb_rx,
 	);
 	let _ = mesh_cell.set(mesh.clone());
-	let tunnels = Tunnels::new(cfg.clone(), tunnel_tx, reachable);
 	let (stash_q, stash_q_rx) = mpsc::channel(64);
 	let inbox_seq = Arc::new(watch::channel(0u64).0);
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));

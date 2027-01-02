@@ -10,14 +10,14 @@
 use crate::fence::Fence;
 use crate::jobs::{self, Progress, TAIL_LINES};
 use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
 use sc_proto::api::{
 	ApiRequest, ApiResponse, CACHE_S, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, PRIORITY_MAX, RunRequest,
 	StashEvent,
 };
-use sc_proto::{ChatTarget, Notice};
+use sc_proto::{ChatTarget, MACHINES, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -168,6 +168,11 @@ pub(crate) fn list() -> Value {
 					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
 					`outputs`."),
 				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
+				"machines": {"type": ["integer", "string"], "minimum": MACHINES.0, "maximum": MACHINES.1,
+					"description": "With detach: one job on this many of the user's own machines at once (or \"all\" \
+					that fit now), started together and ended together. Each has SC_RANK, SC_MACHINES, SC_NODES and \
+					SC_HOSTS; SC_MASTER_ADDR:SC_MASTER_PORT reaches the port where rank 0 listens, on any network. \
+					Files come back only through `outputs`, where {} is the rank."},
 				"priority": {"type": "integer", "minimum": -PRIORITY_MAX, "maximum": PRIORITY_MAX, "description": "With \
 					detach: starts before this machine's waiting detached jobs with a lower one (default 0). Equal ones \
 					take turns by session, so leave it out unless the order matters."},
@@ -362,6 +367,19 @@ fn whole<T: TryFrom<u64>>(args: &Value, k: &str) -> Result<Option<T>> {
 		n.ok_or_else(|| anyhow!("{k} must be a whole number from 0"))
 	});
 	n.transpose()
+}
+
+/// The `machines` argument: a number, or `all` (0).
+fn machines(args: &Value) -> Result<Option<u32>> {
+	if s(args, "machines").as_deref() == Some("all") {
+		return Ok(Some(0));
+	}
+	let n = whole(args, "machines").context("or \"all\"")?;
+	let (least, most) = MACHINES;
+	if n.is_some_and(|n: u32| !(least..=most).contains(&(n as usize))) {
+		bail!("machines is {least} to {most}, or \"all\"")
+	}
+	Ok(n)
 }
 
 /// The `priority` argument, when given; the daemon holds it to its bounds.
@@ -693,14 +711,23 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					tell: my_session(paths, &mut c).await,
 					lost_after_s: whole(args, "lost_after_s")?,
 					after,
+					machines: machines(args)?,
 				}));
 				return jobs::detach(&mut c, req).await;
 			}
-			if ["retries", "items", "parallel", "priority", "lost_after_s", "after"]
-				.iter()
-				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+			if [
+				"retries",
+				"items",
+				"parallel",
+				"machines",
+				"priority",
+				"lost_after_s",
+				"after",
+			]
+			.iter()
+			.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
 			{
-				bail!("retries, items, parallel, priority, lost_after_s and after go with detach: true");
+				bail!("retries, items, parallel, machines, priority, lost_after_s and after go with detach: true");
 			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;

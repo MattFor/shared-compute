@@ -356,6 +356,8 @@ pub struct JobsConfig {
 	pub lost_after_s: u64,
 	/// The same for a detached job of a node outside groups, and how long its results wait for that node.
 	pub detach_grace_s: u64,
+	/// Seconds the machines of one job (`run --machines`) may take to get ready, before all let go and try again.
+	pub gather_s: u64,
 	/// Most output kept of one detached job, in MB, here and where it runs.
 	pub detach_log_mb: u64,
 	/// Most detached jobs that ended here and wait for their origin, before a new one is refused.
@@ -450,6 +452,7 @@ impl Default for JobsConfig {
 			orphan_grace_s: 60,
 			lost_after_s: 300,
 			detach_grace_s: 86_400,
+			gather_s: 120,
 			detach_log_mb: 1024,
 			detach_held_jobs: 256,
 			detach_min_free_gb: 5,

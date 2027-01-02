@@ -358,7 +358,7 @@ async fn a_detached_job_outlives_the_stop_of_its_origin() {
 	tokio::time::sleep(Duration::from_millis(1500)).await;
 	assert_eq!(o.detached_waiting(), [job], "no grace for a client");
 	let (tx, mut rx) = mpsc::channel(4);
-	let run = tokio::spawn(o.attach(job, tx).unwrap());
+	let run = tokio::spawn(o.attach(job, tx, None).unwrap());
 	assert!(o.detached_waiting().is_empty());
 	let (got, c2) = read_all(&o, job, &mut rx).await;
 	run.await.unwrap().unwrap();
@@ -386,7 +386,7 @@ async fn a_detached_jobs_failure_waits_for_its_origin() {
 	let o = net.restart();
 	o.take_up();
 	let (tx, mut rx) = mpsc::channel(4);
-	let run = tokio::spawn(o.attach(job, tx).unwrap());
+	let run = tokio::spawn(o.attach(job, tx, None).unwrap());
 	let (_, c) = read_all(&o, job, &mut rx).await;
 	assert!(run.await.unwrap().is_err());
 	assert_eq!(c.failed.as_deref(), Some("false: beta: timed out after 2 s"));

@@ -127,6 +127,9 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
   `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
   with `--out`.
+- One program that spans machines (distributed training, a solver, a cluster test): `run --detach --machines N -- CMD`
+  (MCP `machines`). All start together, `SC_RANK` says which one it is, and `SC_MASTER_ADDR:SC_MASTER_PORT` reaches the
+  program of rank 0 on any network. The first failure ends all. Independent jobs are an array instead.
 - `run --cache -- CMD` (MCP `cache: true`) for a command that always gives the same from the same files, such as a build or
   a test suite: when any session here ran it with `--cache` on equal files, the output and files come at once and nothing
   runs; while it runs, this session follows it. Not for what reads the clock, the network, ignored files or a new tool version.

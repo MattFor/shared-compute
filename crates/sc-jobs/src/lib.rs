@@ -34,15 +34,17 @@ mod run;
 mod sandbox;
 #[cfg(test)]
 mod tests;
+mod together;
 
 pub use admit::Reading;
 pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS, SpentFn};
 pub use given_up::CANCEL_GIVEN_UP;
 pub use keep::{end_others, keep, kept_jobs};
-pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted, WAKE_WAIT};
+pub use origin::{Extra, Files, InUse, KeptRules, Mark, Member, NotNow, Origin, Unstarted, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 pub use sandbox::{cleanup_leftover_containers, node_tag};
+pub use together::{Gather, Held, Ways};
 
 /// What a job's command and the processes it started used, as far as it is known.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +87,8 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Window { .. } => "Window",
 		JobMsg::Adjust { .. } => "Adjust",
 		JobMsg::Adjusted { .. } => "Adjusted",
+		JobMsg::Ready { .. } => "Ready",
+		JobMsg::Go { .. } => "Go",
 	}
 }
 

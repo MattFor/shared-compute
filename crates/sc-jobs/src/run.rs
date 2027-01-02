@@ -358,6 +358,12 @@ pub(crate) fn limit_after(secs: u64, spent: Duration) -> LimitTx {
 }
 
 impl Limit {
+	/// One of `secs` from now.
+	pub(crate) fn fresh(secs: u64) -> Self {
+		let (from, began) = (Instant::now(), None);
+		Self { secs, from, began }
+	}
+
 	/// The command starts now. The first limit covers what came before it, a new one only the command.
 	pub(crate) fn began(&mut self) {
 		self.began = Some(Instant::now());
