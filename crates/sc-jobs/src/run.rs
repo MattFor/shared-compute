@@ -675,11 +675,40 @@ pub(crate) fn ncpus() -> u32 {
 	std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
-/// `taskset` list of `n` CPUs from `first` on, wrapping around the CPUs there are.
+/// The CPUs that this process may use now. Another program can take some for itself at any time (a cpuset for a VM), and
+/// `taskset` fails when none of its list is left.
+pub(crate) fn cpus() -> Vec<usize> {
+	let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+	let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:"));
+	list.and_then(parse_cpus)
+		.unwrap_or_else(|| (0..ncpus() as usize).collect())
+}
+
+/// `8-15,24` as numbers.
+fn parse_cpus(list: &str) -> Option<Vec<usize>> {
+	let mut all = Vec::new();
+	for part in list.trim().split(',') {
+		let (from, to) = part.split_once('-').unwrap_or((part, part));
+		all.extend(from.parse().ok()?..=to.parse::<usize>().ok()?);
+	}
+	(!all.is_empty()).then_some(all)
+}
+
+/// `taskset` list of `n` CPUs from place `first` on, wrapping around the CPUs there are.
 pub(crate) fn cpu_list(first: u32, n: u32) -> String {
-	let total = ncpus();
-	let cpus: Vec<String> = (0..n.min(total)).map(|i| ((first + i) % total).to_string()).collect();
-	cpus.join(",")
+	let all = cpus();
+	let some = all
+		.iter()
+		.cycle()
+		.skip(first as usize % all.len())
+		.take(all.len().min(n as usize));
+	some.map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Whether one CPU of a `taskset` list is left.
+fn any_left(list: &str) -> bool {
+	let now = cpus();
+	parse_cpus(list).is_some_and(|l| l.iter().any(|c| now.contains(c)))
 }
 
 /// A program on `path_env`, if there is one.
@@ -867,7 +896,7 @@ impl Launch<'_> {
 		if let Some(p) = wrap("ionice") {
 			all.extend([p.to_string_lossy().into_owned(), "-c3".into()]);
 		}
-		if let (Some(p), Some(c)) = (wrap("taskset"), &self.cpus) {
+		if let (Some(p), Some(c)) = (wrap("taskset"), self.cpus.as_ref().filter(|c| any_left(c))) {
 			all.extend([p.to_string_lossy().into_owned(), "-c".into(), c.clone()]);
 		}
 		let cmd = match self.sandbox {
@@ -1510,18 +1539,22 @@ mod tests {
 
 	#[test]
 	fn cpu_lists_wrap() {
-		let total = ncpus();
-		assert_eq!(cpu_list(0, 1), "0");
-		assert_eq!(cpu_list(1, 1), (1 % total).to_string());
+		let all = cpus();
+		let (total, last) = (all.len() as u32, all[all.len() - 1]);
+		assert_eq!(cpu_list(0, 1), all[0].to_string());
+		assert_eq!(cpu_list(1, 1), all[1 % all.len()].to_string());
 		assert_eq!(
 			cpu_list(total - 1, 2),
 			if total == 1 {
-				"0".into()
+				last.to_string()
 			} else {
-				format!("{},0", total - 1)
+				format!("{last},{}", all[0])
 			}
 		);
 		assert_eq!(cpu_list(0, total + 5).split(',').count() as u32, total);
+		assert!(any_left(&format!("{},{last}", last + 1)) && !any_left(&(last + 1).to_string()));
+		assert_eq!(parse_cpus("\t8-10,24\n"), Some(vec![8, 9, 10, 24]));
+		assert_eq!((parse_cpus(""), parse_cpus("a-3")), (None, None));
 	}
 
 	#[cfg(unix)]

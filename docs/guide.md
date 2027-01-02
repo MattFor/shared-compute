@@ -512,7 +512,7 @@ the project, `--env`, `--needs`, `--out`, `--no-return`, `--no-inputs`, `--cpus`
 machine with the OS, architecture, runner and group of one that could take the job now. The folder itself does not count, so
 two worktrees share results. With `--detach` and arrays, each job is looked up by itself.
 
-Not seen: files that ignore rules leave out, the clock, the network, and the versions of installed tools. Do not use
+Not seen: files that ignore rules leave out, `.git` (so `git describe`), the clock, the network, and the versions of installed tools. Do not use
 `--cache` for a command that depends on them. A job that runs on this machine, in the folder itself, is kept only when no
 file changed meanwhile except those that `--out` names. `--out` also decides which new files a known result brings.
 

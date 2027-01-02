@@ -1556,7 +1556,7 @@ impl Shared {
 			}
 		};
 		let State { pins, next_cpu, .. } = &mut *st;
-		let cpus = admit::pick_cpus(pins, next_cpu, width, busy);
+		let cpus = admit::pick_cpus(pins, &run::cpus(), next_cpu, width, busy);
 		let id = st.next_ticket;
 		st.next_ticket += 1;
 		let slot = RoomSlot {

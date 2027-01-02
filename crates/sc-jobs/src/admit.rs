@@ -203,24 +203,27 @@ impl Room<'_> {
 	}
 }
 
-/// The `width` least pinned of `pins` (jobs pinned to each CPU) outside the CPUs kept free, ties taken in turn from
-/// `next`; pinned from now on. Kept CPUs stay out of every set, so where `taskset` works jobs never take every core.
-pub(crate) fn pick_cpus(pins: &mut [u32], next: &mut usize, width: u32, in_use: bool) -> Vec<usize> {
-	let total = pins.len();
-	if total == 0 {
+/// The `width` least pinned of `cpus` outside those kept free, by `pins` (jobs pinned to each CPU), ties taken in turn
+/// from place `next`; pinned from now on. Kept CPUs stay out of every set, so where `taskset` works jobs never take
+/// every core.
+pub(crate) fn pick_cpus(pins: &mut Vec<u32>, cpus: &[usize], next: &mut usize, width: u32, in_use: bool) -> Vec<usize> {
+	let Some(last) = cpus.iter().max() else {
 		return Vec::new();
-	}
+	};
+	pins.resize(pins.len().max(last + 1), 0);
+	let total = cpus.len();
 	let kept = (reserve(total as u32, in_use) as usize).min(total - 1);
-	let start = *next;
+	let start = *next % total;
 	let mut order: Vec<usize> = (kept..total).collect();
-	order.sort_by_key(|&i| (pins[i], (i + total - start) % total));
+	order.sort_by_key(|&i| (pins[cpus[i]], (i + total - start) % total));
 	order.truncate((width as usize).clamp(1, order.len()));
 	*next = order.last().map_or(0, |&i| (i + 1) % total);
-	order.sort_unstable();
-	for &i in &order {
+	let mut picked: Vec<usize> = order.iter().map(|&i| cpus[i]).collect();
+	picked.sort_unstable();
+	for &i in &picked {
 		pins[i] += 1;
 	}
-	order
+	picked
 }
 
 #[cfg(test)]
@@ -479,7 +482,8 @@ mod tests {
 	#[test]
 	fn cpu_sets_spread_over_the_least_pinned_cpus_and_skip_the_kept_ones() {
 		let (mut pins, mut next) = (vec![0u32; 8], 0);
-		let mut pick = |w, in_use| pick_cpus(&mut pins, &mut next, w, in_use);
+		let all: Vec<usize> = (0..8).collect();
+		let mut pick = |w, in_use| pick_cpus(&mut pins, &all, &mut next, w, in_use);
 		assert_eq!(pick(2, false), [1, 2], "CPU 0 is kept");
 		assert_eq!(pick(2, false), [3, 4]);
 		assert_eq!(
@@ -495,10 +499,14 @@ mod tests {
 		assert_eq!(pins, [0, 2, 2, 2, 2, 2, 2, 2]);
 		let (mut one, mut n1) = (vec![0u32; 1], 0);
 		assert_eq!(
-			pick_cpus(&mut one, &mut n1, 4, true),
+			pick_cpus(&mut one, &[0], &mut n1, 4, true),
 			[0],
 			"one CPU is never kept from a job"
 		);
+		// Another program took CPUs 0 to 3 for itself, and the next place was past the end.
+		let (mut pins, mut next) = (vec![1u32; 2], 7);
+		assert_eq!(pick_cpus(&mut pins, &[4, 5, 6, 7], &mut next, 2, false), [5, 7]);
+		assert_eq!(pick_cpus(&mut pins, &[4, 5, 6, 7], &mut next, 1, false), [6]);
 	}
 
 	#[test]

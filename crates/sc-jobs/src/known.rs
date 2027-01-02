@@ -18,6 +18,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 /// What makes two jobs the same.
@@ -163,6 +164,8 @@ pub(crate) struct Now {
 	pub at: Option<(String, Class)>,
 	/// Bytes of its output that are there to read.
 	pub out: u64,
+	/// When its command started.
+	pub began: Option<Instant>,
 	/// Its result, or why there is none.
 	pub end: Option<Result<Arc<Kept>, String>>,
 }
@@ -184,8 +187,9 @@ pub(crate) struct Tape {
 	pub job: JobId,
 	key: Key,
 	command: String,
-	/// Bytes past which it stops.
+	/// Bytes past which it stops, and those that stay free on its disk.
 	most: u64,
+	floor: u64,
 	kill: KillTx,
 	/// Its own caller went away, and others follow it.
 	left: AtomicBool,
@@ -196,7 +200,7 @@ pub(crate) struct Tape {
 }
 
 impl Tape {
-	fn new(dir: &Path, key: Key, job: JobId, command: String, most: u64, kill: KillTx) -> Result<Arc<Self>> {
+	fn new(dir: &Path, key: Key, job: JobId, command: String, b: Bounds, kill: KillTx) -> Result<Arc<Self>> {
 		let path = dir.join(job.to_string());
 		fsx::private_dir(&path)?;
 		let stays = AtomicBool::new(false);
@@ -207,7 +211,8 @@ impl Tape {
 			key,
 			command,
 			dir,
-			most,
+			most: b.most / 4,
+			floor: b.floor,
 			kill,
 			left: AtomicBool::new(false),
 			rec: Mutex::new(Rec {
@@ -227,9 +232,28 @@ impl Tape {
 		self.left.load(Ordering::SeqCst)
 	}
 
-	/// There will be no whole result.
+	/// There will be no whole result: those that follow need not wait for the end of the job to run themselves.
 	pub(crate) fn spoil(&self, why: impl Into<String>) {
-		lock(&self.rec).spoiled.get_or_insert(why.into());
+		let why = lock(&self.rec).spoiled.get_or_insert(why.into()).clone();
+		self.end(Err(why));
+	}
+
+	/// Whether `more` bytes still have room.
+	fn room(&self, more: u64) -> bool {
+		let mut r = lock(&self.rec);
+		r.size = r.size.saturating_add(more);
+		let why = if r.spoiled.is_some() {
+			return false;
+		} else if r.size > self.most {
+			"its result is over a quarter of jobs.cache_gb"
+		} else if free(&self.dir.path) < self.floor.saturating_add(more) {
+			"less than jobs.detach_min_free_gb is free"
+		} else {
+			return true;
+		};
+		drop(r);
+		self.spoil(why);
+		false
 	}
 
 	/// The executor announced `e`; `wanted`: its content comes.
@@ -244,18 +268,14 @@ impl Tape {
 
 	/// The content of announced file `path` is at `from`, checked.
 	pub(crate) fn file(&self, path: &str, from: &Path) {
-		let i = {
-			let mut r = lock(&self.rec);
+		let (i, size) = {
+			let r = lock(&self.rec);
 			let Some(&i) = r.index.get(path) else { return };
-			r.size = r.size.saturating_add(r.files[i].0.size);
-			if r.size > self.most {
-				r.spoiled.get_or_insert_with(too_big);
-			}
-			if r.spoiled.is_some() {
-				return;
-			}
-			i
+			(i, r.files[i].0.size)
 		};
+		if !self.room(size) {
+			return;
+		}
 		let copy = || {
 			io::copy(
 				&mut fsx::open_nofollow(from)?,
@@ -273,23 +293,22 @@ impl Tape {
 	}
 
 	fn output(&self, stream: Stream, data: &[u8]) {
-		let mut r = lock(&self.rec);
-		r.size = r.size.saturating_add(data.len() as u64);
-		if r.size > self.most {
-			r.spoiled.get_or_insert_with(too_big);
-		}
-		if r.spoiled.is_some() {
+		if !self.room(data.len() as u64) {
 			return;
 		}
 		let mut b = vec![u8::from(stream == Stream::Stderr)];
 		b.extend((data.len() as u32).to_le_bytes());
 		b.extend(data);
+		let mut r = lock(&self.rec);
 		match r.out.write_all(&b) {
 			Ok(()) => {
 				r.hash.update(&b);
 				self.now.send_modify(|n| n.out += b.len() as u64);
 			}
-			Err(e) => r.spoiled = Some(format!("its output: {e}")),
+			Err(e) => {
+				drop(r);
+				self.spoil(format!("its output: {e}"));
+			}
 		}
 	}
 
@@ -305,6 +324,7 @@ impl Tape {
 					Err(e) => self.spoil(format!("its output: {e}")),
 				}
 			}
+			JobEvent::Started { .. } => self.now.send_modify(|n| n.began = Some(Instant::now())),
 			JobEvent::Exited { code, .. } => lock(&self.rec).exited = Some((*code, ev.clone())),
 			_ => {}
 		}
@@ -352,10 +372,6 @@ impl Tape {
 			first
 		});
 	}
-}
-
-fn too_big() -> String {
-	"its result is over a quarter of jobs.cache_gb".into()
 }
 
 /// Write down the events of `rx` and pass them on.
@@ -532,7 +548,7 @@ impl Known {
 		let tape = if free(self.dir.parent().unwrap_or(&self.dir)) < b.floor {
 			Err(anyhow::anyhow!("less than jobs.detach_min_free_gb is free"))
 		} else {
-			Tape::new(&self.dir, key, job, command, b.most / 4, kill)
+			Tape::new(&self.dir, key, job, command, b, kill)
 		};
 		let live = Live {
 			job,
@@ -771,6 +787,38 @@ mod tests {
 	fn claim(k: &Arc<Known>, key: u8, p: &Places) -> Claim {
 		let kill = Arc::new(watch::channel(None).0);
 		k.claim([key; 32], JobId::random(), "cmd".into(), kill, p, (60, &[]), B)
+	}
+
+	/// Those that follow hear at once that there will be no result, and a full disk is one reason.
+	#[test]
+	fn a_spoiled_tape_lets_its_followers_go_while_the_job_runs() {
+		let (d, p) = (tempfile::tempdir().unwrap(), places(None));
+		let k = store(d.path());
+		for (key, floor, why) in [(1, 0, "a quarter"), (2, u64::MAX - 5000, "is free")] {
+			let kill = Arc::new(watch::channel(None).0);
+			let t = Tape::new(
+				&k.dir,
+				[key; 32],
+				JobId::random(),
+				"cmd".into(),
+				Bounds { most: 4000, floor },
+				kill,
+			);
+			let t = t.unwrap();
+			t.output(Stream::Stdout, &[0; 1001][..if floor == 0 { 1001 } else { 1 }]);
+			let end = t.now.borrow().end.clone();
+			assert!(end.unwrap().err().unwrap().contains(why));
+		}
+		let Claim::Run(_r, Ok(t)) = claim(&k, 3, &p) else {
+			panic!()
+		};
+		let Claim::Follow(mut f) = claim(&k, 3, &p) else {
+			panic!()
+		};
+		t.output(Stream::Stdout, b"x");
+		assert!(f.now().end.is_none());
+		t.spoil("no");
+		assert!(matches!(f.now().end, Some(Err(why)) if why == "no"));
 	}
 
 	/// Run a job that prints `out` and exits with `code`.

@@ -593,7 +593,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   environment during its `stop`: one that comes then waits for its end and starts the environment again.
 
 - **Limits**: each job runs niced (`nice -n jobs.nice`, `ionice -c3` where present), pinned to `cpus_per_job` CPUs
-  (a CPU set of its own slot; in load mode see Admission) with `taskset` where present, with `CARGO_BUILD_JOBS`,
+  (a CPU set of its own slot; in load mode see Admission) with `taskset` where present. Only CPUs that the daemon may use
+  at that moment count: a cpuset can give some to a VM alone. A job whose CPUs are all gone at its start runs unpinned.
+  It runs with `CARGO_BUILD_JOBS`,
   `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
   `HOME`, `LANG`, `TERM` from the daemon (a sandboxed job: see Sandbox).
@@ -970,16 +972,17 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **The same job runs now**: the caller follows it, with the output from the start, its exit code whatever it is, and its
     files. When the first caller goes away, the job goes on for those that follow, and no more files land
     in the first caller's folder; once the last one leaves, it is cancelled. `cancel` ends it for all. When it ends without an exit code (cancelled, lost, out of
-    time), each one that followed places the job itself. A daemon restart ends the following: the first job goes on by Restarts, without a kept
+    time), each one that followed places the job itself, and so it does at once when no whole result can be kept. Its own
+    `--timeout` counts from when it began to follow, or from the start of the command when that comes later. A daemon restart ends the following: the first job goes on by Restarts, without a kept
     result, a detached one that followed waits again, and another fails.
   - **In place**: a job that placement leaves on this node runs in the folder itself, where another program may write too. Its
     result is kept only when the manifest after the run equals the one before, apart from paths that `--out` names; those
     are its files. With `--no-inputs` it is never kept, since the folder's files are unknown then. Files that the ignore rules
-    leave out are not part of the job anywhere: a command that reads one must not use `--cache`.
+    leave out are not part of the job anywhere, and neither is `.git`: a command that reads one must not use `--cache`.
   - **The store**: `<state>/results/<job id>/` (mode 700) with `out` (the output), a file for each result, and `meta`, written last with its own hash:
     a folder without a good `meta` is removed. `meta` has the command as `jobs` lists it, never an `--env` value. `jobs.cache_gb`
     (5; 0 turns all of this off) bounds the sum, and the oldest go first, also while less than `jobs.detach_min_free_gb`
-    is free. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` does not go with `--cache`.
+    is free; a job that runs stops keeping its result then. A result over a quarter of the bound is not kept, and a job that follows one runs itself. `--keep-remote` does not go with `--cache`.
   - **Without `--cache`**: nothing is kept. When the same job runs now, or one ended with 0 in the last hour of this daemon,
     a `Note` with `hint` set says so; a detached job has it in its note. It costs one hash over the manifest that the run has anyway.
   - `JobCache` lists the results and `JobCacheClear` removes one or all (`jobs cache`, `jobs cache clear [JOB]`).
