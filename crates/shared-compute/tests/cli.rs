@@ -1538,7 +1538,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 23] = [
+const MCP_TOOLS: [&str; 25] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -1551,6 +1551,8 @@ const MCP_TOOLS: [&str; 23] = [
 	"job_result",
 	"list_jobs",
 	"cancel_job",
+	"adjust_job",
+	"settings",
 	"fetch_url",
 	"push_files",
 	"pull_path",
@@ -2051,6 +2053,16 @@ fn mcp_every_tool_through_tools_call() {
 		json!({"needs": ["os/linux"], "cpus": 64, "gpus": 2}),
 	));
 	ok(call(&mut m, "list_jobs", json!({})));
+	let job = job_id(0xab).to_string();
+	ok(call(
+		&mut m,
+		"adjust_job",
+		json!({"job": job, "retries": 2, "lost_after_s": 0, "tell": false}),
+	));
+	fails(call(&mut m, "adjust_job", json!({"job": job, "retries": -1})));
+	let t = ok(call(&mut m, "settings", json!({})));
+	assert!(t.contains("jobs.lost_after_s = 300 (default 300; 0 to 604800)"), "{t}");
+	fails(call(&mut m, "settings", json!({"key": "wake.per_hour", "value": 1})));
 	ok(call(&mut m, "stash_list", json!({})));
 	assert_eq!(
 		ok(call(&mut m, "save_note", json!({"text": "build with --locked"}))),
@@ -2239,6 +2251,15 @@ fn mcp_every_tool_through_tools_call() {
 	assert_eq!(called.into_iter().collect::<Vec<_>>(), want, "every tool called");
 
 	let seen = f.seen();
+	let change = sc_proto::api::JobChange {
+		retries: Some(2),
+		lost_after_s: Some(0),
+		tell: Some(false),
+		..Default::default()
+	};
+	let set =
+		|r: &ApiRequest| matches!(r, ApiRequest::JobSet { job, change: c } if *job == job_id(0xab) && *c == change);
+	assert!(seen.iter().any(set));
 	let sends: Vec<_> = seen
 		.iter()
 		.filter_map(|r| match r {
