@@ -909,6 +909,32 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
+/// A command's output. What waits already goes as one chunk: each frame is signed and sealed, whatever its size, and a
+/// pipe may hold one page (Linux, a user with many pipes).
+struct Joined {
+	rx: mpsc::Receiver<(Stream, Vec<u8>)>,
+	/// Read already, and no part of the last chunk: another stream's, or too much for it.
+	next: Option<(Stream, Vec<u8>)>,
+}
+
+impl Joined {
+	/// Cancel safe: nothing is taken before the only wait ends.
+	async fn recv(&mut self) -> Option<(Stream, Vec<u8>)> {
+		let (stream, mut data) = match self.next.take() {
+			Some(n) => n,
+			None => self.rx.recv().await?,
+		};
+		while let Ok((s, more)) = self.rx.try_recv() {
+			if s != stream || data.len() + more.len() > OUTPUT_CHUNK {
+				self.next = Some((s, more));
+				break;
+			}
+			data.extend_from_slice(&more);
+		}
+		Some((stream, data))
+	}
+}
+
 /// A panic around a running command must not leave the command behind.
 struct KillOnPanic(Option<u32>, Option<PathBuf>);
 
@@ -946,7 +972,8 @@ pub(crate) async fn run_cmd(
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
 	let pid = child.id();
 	let _panics = KillOnPanic(pid, cgroup.clone());
-	let (otx, mut orx) = mpsc::channel(8);
+	let (otx, orx) = mpsc::channel(8);
+	let mut orx = Joined { rx: orx, next: None };
 	let readers = [
 		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
 		reader(child.stderr.take(), Stream::Stderr, otx),
@@ -1338,6 +1365,36 @@ pub(crate) async fn run_plain(launch: &Launch<'_>, text: &str, dir: &Path) -> bo
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn waiting_output_goes_as_one_chunk_in_order() {
+		let (tx, rx) = mpsc::channel(8);
+		let mut j = Joined { rx, next: None };
+		for (s, len, b) in [
+			(Stream::Stdout, 4096, 1),
+			(Stream::Stdout, 4096, 2),
+			(Stream::Stderr, 10, 3),
+			(Stream::Stdout, OUTPUT_CHUNK, 4),
+			(Stream::Stdout, 1, 5),
+		] {
+			tx.send((s, vec![b; len])).await.unwrap();
+		}
+		drop(tx);
+		let mut got = Vec::new();
+		while let Some((s, d)) = j.recv().await {
+			got.push((s == Stream::Stdout, d.len(), d[0], d[d.len() - 1]));
+		}
+		let all = OUTPUT_CHUNK;
+		assert_eq!(
+			got,
+			[
+				(true, 8192, 1, 2),
+				(false, 10, 3, 3),
+				(true, all, 4, 4),
+				(true, 1, 5, 5)
+			]
+		);
+	}
 
 	/// The first limit covers the wait before the command, a new one counts from the command's start.
 	#[test]
