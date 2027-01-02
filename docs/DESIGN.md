@@ -483,7 +483,8 @@ JobFrame { job: [u8;16], seq: u32, msg: JobMsg }
 JobMsg =
   Submit(JobSpec)                 // origin -> executor
   ManifestPart { files }          // origin -> executor: more of the manifest, after a Submit with manifest_parts
-  Accepted { cached_files: u64 } | Rejected { reason } | Queued { ahead: u32 }
+  Accepted { cached_files: u64 } | Queued { ahead: u32 }
+  Rejected { reason, later: Option<bool> }   // later: the reason passes with time (None: an older node)
   Need { paths: Vec<String> }     // executor asks for files whose (path, hash) it lacks
   Blob { path, offset: u64, data: bytes, last: bool }   // both directions (inputs, then artefacts)
   InputsDone                      // origin -> executor: every needed file sent
@@ -526,7 +527,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
   unknown 10. A big upload over Wi-Fi or a relay thus loses to a smaller machine on cable, while a cached workspace
   hardly pays. `notes` show the path and its cost (`lan/ethernet 100 MB/s: -2.8`). The origin itself competes like
-  any other node (no transfer). The best score wins; on `Rejected` the next one is tried.
+  any other node (no transfer). The best score wins; on `Rejected` the next one is tried. `Rejected.later` says whether
+  the reason passes with time: the node is full or drains, a device is busy, its pending jobs are at their limit,
+  memory, disk or load is short, or the submit came late. A manifest over `pending_manifest_mb` by itself does not pass.
+  `Candidate.later` says the same of a node that placement left out. Only an older node, which sends no `later`, is
+  judged by its text.
 - **In use and room**: a node is in use while the presence it shares shows a person active within this node's
   `presence.active_s` (the test notice routing uses, `Presence::active_within`). An in-use node keeps the in-use
   reserve of Admission out of its free CPUs (`free_cpus <= cpus - load1 - reserve`) and loses 2 points; the note
@@ -716,15 +721,18 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   the command, its environment included, is on disk (mode 600 in a folder of mode 700) for that time; a job without
   `detach` keeps the rule of Restarts. Beside it, as long as the job is listed: `head.json` (what `jobs` shows, and the
   items of an array with their job ids), `items.jsonl` (a line for each change of a job, appended; the last one counts;
-  rewritten by rename at a start) and the logs. Only a folder named by an id is read, and an id from a client is looked
-  up, never used as a path.
+  rewritten by rename at a start, or left as it is when the disk is full) and the logs. Only a folder named by an id is
+  read, and an id from a client is looked up, never used as a path. That a job goes to a node is in `items.jsonl` before
+  the job goes. The file is flushed before a cancel is answered, before the executor may forget an end, and before the
+  request goes. A folder that does not read stays as it is, and no job that the daemon finds under way is cancelled for
+  being unknown then. A job that did not end and has no request any more is `failed`.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
-    least every 30 s, until no node took any job of it for `queue_s` (unset: until a cancel). At most 4 jobs place at a
-    time. Between two beats of a node the origin counts the jobs it placed there itself. A node without a direct link
-    tells its slots every 5 minutes only (Routing), so every 30 s one job asks such a node although it looks full. A
-    refusal that may pass (a full node) puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals
-    by every node it has failed.
+    least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
+    have it. At most 4 jobs place at a time. Between two beats of a node the origin counts the jobs it placed there
+    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 30 s one job asks such
+    a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
+    puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
     a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
     on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
@@ -736,19 +744,22 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
+    A job whose daemon went while it sent the files never began: it goes again, and that is no run.
     The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
   - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
     A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
     from, written before them: a frame that comes again after a kill is neither lost nor written twice. What a full disk
-    refuses is dropped, and a line says how much. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
+    refuses is dropped, and a line in the log or the job's note says how much. While the log does not open (too many
+    open files), the job's note says so and nothing is acknowledged: its executor keeps the output. In an array
+    `detach_log_mb` is for each job, and nothing bounds their sum. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
     is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
     (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
     one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
-    it again and the inbox takes it once.
+    it again and the inbox takes it once. A message that the inbox cannot keep is tried again, at least every 30 s.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
     with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
     with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
@@ -901,8 +912,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
     `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
     cancelled, rejected, failed or killed as an orphan is not kept.
-  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
-    that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of plain jobs and 100,000 of
+    detached ones, each of at most 256 MiB; one that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
     without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
     with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
     `jobs` right, then sends every frame after `after` again, in order and with its `seq`, before any new frame. The

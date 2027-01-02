@@ -216,6 +216,84 @@ fn an_array_goes_on_after_a_kill_of_its_daemon() {
 	);
 }
 
+/// A node that refuses a job for what passes with time is asked for as long as `--queue` says.
+#[test]
+fn a_short_node_is_asked_until_the_wait_is_over() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "b" {
+			c.jobs.min_mem_mb = 1 << 40;
+		}
+	});
+	let d = m.node("d");
+	let (ws, _) = folders(d);
+	resumes(d, &["b"]);
+	let id = detach(d, &ws, &["--on", "b", "--queue", "5", "--no-inputs", "--", "true"]);
+	let o = wait(d, &[&id]);
+	assert_eq!(o.code, Some(125), "{}{}", o.stdout, o.stderr);
+	let j = listed(d, &id);
+	let note = j["note"].as_str().unwrap();
+	assert!(
+		note.contains("jobs.min_mem_mb") && note.contains("within 5 s") && j["attempt"] == 0,
+		"{j}"
+	);
+}
+
+/// What does not read on disk costs no run: the daemon leaves such a job alone until it reads again, and one whose log
+/// does not open waits with its output.
+#[test]
+fn files_that_do_not_open_cost_neither_a_run_nor_output() {
+	let m = Mesh::new(|_, _| {});
+	let d = m.node("d");
+	let (ws, marks) = folders(d);
+	resumes(d, &["b"]);
+	let (gate, ran) = (marks.join("gate"), marks.join("ran"));
+	let script = format!(
+		"echo ran >> '{}'; echo first; {}; echo last",
+		ran.display(),
+		hold(&gate)
+	);
+	let id = detach(
+		d,
+		&ws,
+		&["--on", "b", "--no-inputs", "--no-return", "--", "sh", "-c", &script],
+	);
+	until("its first output", || d.ok(&["jobs", "log", &id]).stdout == "first\n");
+	let dir = Paths::from_home(&d.home).detached().join(&id);
+	let hide = |name: &str| {
+		std::fs::rename(dir.join(name), dir.join("aside")).unwrap();
+		std::fs::create_dir(dir.join(name)).unwrap();
+	};
+	let show = |name: &str| {
+		std::fs::remove_dir(dir.join(name)).unwrap();
+		std::fs::rename(dir.join("aside"), dir.join(name)).unwrap();
+	};
+	d.kill();
+	hide("items.jsonl");
+	d.start();
+	until("the daemon to answer", || {
+		d.sc(&["jobs", "log", &id]).stderr.contains("no detached job")
+	});
+	let on_b = || m.node("b").json(&["jobs"]).as_array().unwrap().len();
+	resumes(d, &["b"]);
+	assert_eq!(on_b(), 1, "it is not cancelled");
+	d.kill();
+	show("items.jsonl");
+	hide("log");
+	d.start();
+	std::fs::write(&gate, "").unwrap();
+	until("the note", || {
+		listed(d, &id)["note"]
+			.as_str()
+			.is_some_and(|n| n.contains("its output waits"))
+	});
+	assert_eq!(listed(d, &id)["state"], "running");
+	show("log");
+	let o = wait(d, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert_eq!(d.ok(&["jobs", "log", &id]).stdout, "first\nlast\n");
+	assert_eq!(lines(&ran).len(), 1, "it ran once");
+}
+
 /// A job whose node dies runs again on another node, when it may.
 #[test]
 fn a_lost_node_is_left_out_of_the_next_run() {

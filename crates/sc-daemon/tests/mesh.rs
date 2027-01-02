@@ -558,7 +558,7 @@ async fn three_nodes_end_to_end() {
 				&& dl.kind == kind::JOB
 				&& let Ok(JobFrame {
 					job: j,
-					msg: JobMsg::Rejected { reason },
+					msg: JobMsg::Rejected { reason, .. },
 					..
 				}) = from_cbor(&dl.body)
 				&& j == job

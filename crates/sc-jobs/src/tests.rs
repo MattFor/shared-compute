@@ -477,13 +477,13 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 	submit("alpha", second);
 	assert!(matches!(
 		answer(&mut rx).await,
-		JobMsg::Rejected { reason } if reason.contains("jobs.pending_per_origin")
+		JobMsg::Rejected { reason, later: Some(true) } if reason.contains("jobs.pending_per_origin")
 	));
 	submit("gamma", third);
 	submit("delta", fourth);
 	assert!(matches!(
 		answer(&mut rx).await,
-		JobMsg::Rejected { reason } if reason.contains("jobs.pending_jobs")
+		JobMsg::Rejected { reason, later: Some(true) } if reason.contains("jobs.pending_jobs")
 	));
 	assert_eq!(exec.running().len(), 2, "existing jobs keep their reservations");
 	exec.cancel(first);
@@ -516,9 +516,10 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 			}),
 		},
 	);
+	// Too big by itself: no wait helps.
 	assert!(matches!(
-	answer(&mut cap_rx).await,
-		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+		answer(&mut cap_rx).await,
+		JobMsg::Rejected { reason, later: Some(false) } if reason.contains("jobs.pending_manifest_mb")
 	));
 
 	let part = JobId::random();
@@ -548,7 +549,7 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 	);
 	assert!(matches!(
 		answer(&mut cap_rx).await,
-		JobMsg::Rejected { reason } if reason.contains("jobs.pending_manifest_mb")
+		JobMsg::Rejected { reason, later: Some(false) } if reason.contains("jobs.pending_manifest_mb")
 	));
 }
 
@@ -1156,7 +1157,7 @@ async fn a_group_runs_at_most_its_max_jobs_and_others_still_run() {
 	.await;
 	assert_eq!(n.exec.group_jobs("team"), 1, "what `group show` reports");
 	let s = spec(vec![]);
-	let err = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err();
+	let err = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err().why;
 	assert!(err.contains("group team") && err.contains("max_jobs"), "{err}");
 	assert!(
 		n.exec.check("alpha", &s, &[]).is_ok(),
@@ -1964,17 +1965,22 @@ async fn check_refuses_what_it_cannot_run() {
 		ts_ms: now_ms() - 5 * 60 * 1000 - 1000,
 		..s.clone()
 	};
-	assert!(e.check("alpha", &stale, &[]).unwrap_err().contains("stale"));
+	let refusal = e.check("alpha", &stale, &[]).unwrap_err();
+	assert!(refusal.later && refusal.why.contains("stale"), "{refusal:?}");
 	let gpu = JobSpec {
 		needs: vec!["gpu/nvidia".into()],
 		..s.clone()
 	};
-	assert!(e.check("alpha", &gpu, &[]).unwrap_err().contains("lacks gpu/nvidia"));
+	let refusal = e.check("alpha", &gpu, &[]).unwrap_err();
+	assert!(
+		!refusal.later && refusal.why.contains("lacks gpu/nvidia"),
+		"{refusal:?}"
+	);
 	let huge = JobSpec {
 		mem_mb: Some(u64::MAX),
 		..s.clone()
 	};
-	assert!(e.check("alpha", &huge, &[]).unwrap_err().contains("memory"));
+	assert!(e.check("alpha", &huge, &[]).unwrap_err().why.contains("memory"));
 	let nothing = JobSpec {
 		shell: None,
 		..s.clone()
@@ -1994,7 +2000,7 @@ async fn check_refuses_what_it_cannot_run() {
 	// Only Linux runs sandboxed jobs at all.
 	if cfg!(target_os = "linux") {
 		let boxed = JobSpec { sandbox: true, ..root };
-		let why = e.check("alpha", &boxed, &caps).unwrap_err();
+		let why = e.check("alpha", &boxed, &caps).unwrap_err().why;
 		// A machine without bwrap or podman refuses it for that first.
 		assert!(why == crate::NO_ROOT || why.contains("no working sandbox"), "{why}");
 	}
@@ -2110,7 +2116,12 @@ async fn executor_short_of_memory_refuses_the_job() {
 	beta.jobs.min_mem_mb = u64::MAX;
 	let n = net(cfg("alpha", 0), beta);
 	let (r, _) = n.run(n.req("echo ran")).await;
-	let e = format!("{:#}", r.unwrap_err());
+	let e = r.unwrap_err();
+	assert!(
+		e.downcast_ref::<crate::NotNow>().is_some_and(|n| n.later),
+		"it passes: {e:#}"
+	);
+	let e = format!("{e:#}");
 	assert!(e.contains("beta: only") && e.contains("jobs.min_mem_mb"), "{e}");
 }
 

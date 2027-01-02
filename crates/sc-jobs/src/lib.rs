@@ -26,8 +26,8 @@ mod sandbox;
 mod tests;
 
 pub use admit::Reading;
-pub use executor::{Executor, LocalLocks, SUBMIT_MAX_AGE_MS};
-pub use origin::{Files, InUse, KeptRules, NotNow, Origin, Unstarted, WAKE_WAIT};
+pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS};
+pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 pub use sandbox::{cleanup_leftover_containers, node_tag};

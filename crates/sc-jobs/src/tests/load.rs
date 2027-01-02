@@ -184,14 +184,14 @@ async fn a_person_at_the_node_shrinks_the_room_kills_nothing_and_group_limits_st
 	let (first, _rx) = n.start(blocking(&n, &stop));
 	eventually("the group's job to run", || in_state(n.exec.running(), "running") == 1).await;
 	let s = spec(vec![]);
-	let e = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err();
+	let e = n.exec.check_group("alpha", &s, &[], Some(&g)).unwrap_err().why;
 	assert!(e.contains("group team") && e.contains("max_jobs"), "{e}");
 	assert!(
 		n.exec.check("alpha", &s, &[]).is_ok(),
 		"outside the group there is room"
 	);
 	n.exec.set_reading(Reading { in_use: true, ..busy });
-	let e = n.exec.check("alpha", &s, &[]).unwrap_err();
+	let e = n.exec.check("alpha", &s, &[]).unwrap_err().why;
 	assert_eq!(
 		e, "no room now: 0.5 of 8 CPUs free for jobs, a job takes 1",
 		"never says a person is here"
@@ -206,7 +206,7 @@ async fn a_person_at_the_node_shrinks_the_room_kills_nothing_and_group_limits_st
 async fn max_jobs_zero_runs_nothing_in_load_mode() {
 	let n = net(cfg("alpha", 0), load_cfg("beta", Some(0)));
 	n.exec.set_reading(idle(64));
-	let e = n.exec.check("alpha", &spec(vec![]), &[]).unwrap_err();
+	let e = n.exec.check("alpha", &spec(vec![]), &[]).unwrap_err().why;
 	assert_eq!(e, "this node runs no jobs");
 	assert_eq!(n.exec.slots().max, 0);
 }
@@ -449,7 +449,8 @@ async fn a_waiting_job_at_the_head_reports_zero_room_and_refuses_plain_check_bef
 	let e = n
 		.exec
 		.check("alpha", &spec(vec![]), &caps)
-		.expect_err("plain check must refuse while a job waits at the head");
+		.expect_err("plain check must refuse while a job waits at the head")
+		.why;
 	assert!(e.contains("wait before it"), "{e}");
 	let gpu = JobSpec {
 		needs: vec!["gpu/nvidia".into()],
@@ -684,7 +685,8 @@ async fn a_sandboxed_job_gets_no_device_bypass_in_load_mode() {
 		let err = n
 			.exec
 			.check_group("alpha", &s, &caps, grp)
-			.expect_err(&format!("{label} must not bypass full node"));
+			.expect_err(&format!("{label} must not bypass full node"))
+			.why;
 		assert!(
 			err.contains("no room now") || (label.contains("gpu") && err.contains("no working sandbox")),
 			"{label}: {err}"

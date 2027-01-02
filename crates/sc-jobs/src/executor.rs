@@ -176,8 +176,50 @@ impl Drop for RunnerInUse {
 }
 
 enum End {
-	Rejected(String),
+	Rejected(Refusal),
 	Stop(Stop),
+}
+
+/// Why a node does not take a job. From a plain text: for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+	/// The reason.
+	pub why: String,
+	/// It passes with time: a later try may get in.
+	pub later: bool,
+}
+
+impl Refusal {
+	/// One that passes with time.
+	pub(crate) fn later(why: impl Into<String>) -> Self {
+		Self {
+			why: why.into(),
+			later: true,
+		}
+	}
+
+	/// What the origin gets of it.
+	pub fn msg(self) -> JobMsg {
+		JobMsg::Rejected {
+			reason: self.why,
+			later: Some(self.later),
+		}
+	}
+}
+
+impl<T: Into<String>> From<T> for Refusal {
+	fn from(why: T) -> Self {
+		Self {
+			why: why.into(),
+			later: false,
+		}
+	}
+}
+
+impl From<Refusal> for End {
+	fn from(r: Refusal) -> Self {
+		End::Rejected(r)
+	}
 }
 
 impl From<Stop> for End {
@@ -227,7 +269,7 @@ impl Guards {
 
 impl LocalLocks {
 	/// What a job with `needs` that asks for `gpus` takes here, from the same table as a job from another node.
-	pub(crate) fn want(&self, needs: &[Requirement], gpus: Option<u32>) -> Result<Want, String> {
+	pub(crate) fn want(&self, needs: &[Requirement], gpus: Option<u32>) -> Result<Want, Refusal> {
 		let caps = lock(&self.0.caps).clone();
 		self.0.want(caps.as_deref(), needs, gpus, self.0.load())
 	}
@@ -558,7 +600,7 @@ impl Executor {
 	/// Whether this node would accept `spec` from `origin` right now (slots, needs, memory, disk, freshness, and a
 	/// sandbox for a sandboxed job). The daemon sets `spec.sandbox` for jobs from group peers before this and
 	/// [`Executor::deliver`]: the origin's own value can only ask for more.
-	pub fn check(&self, origin: &str, spec: &JobSpec, caps: &[Capability]) -> Result<(), String> {
+	pub fn check(&self, origin: &str, spec: &JobSpec, caps: &[Capability]) -> Result<(), Refusal> {
 		self.s.check(origin, spec, Some(caps), None)
 	}
 
@@ -570,7 +612,7 @@ impl Executor {
 		spec: &JobSpec,
 		caps: &[Capability],
 		group: Option<&GroupConfig>,
-	) -> Result<(), String> {
+	) -> Result<(), Refusal> {
 		self.s.check(origin, spec, Some(caps), group)
 	}
 
@@ -675,19 +717,19 @@ impl Shared {
 		spec: &JobSpec,
 		caps: Option<&[Capability]>,
 		group: Option<&GroupConfig>,
-	) -> Result<(), String> {
+	) -> Result<(), Refusal> {
 		if self.cfg.jobs.max_jobs == Some(0) {
 			return Err("this node runs no jobs".into());
 		}
 		if *self.drain.borrow() {
-			return Err(crate::DRAINING.into());
+			return Err(Refusal::later(crate::DRAINING));
 		}
 		if !is_name(origin) {
-			return Err(format!("bad origin name {origin:?}"));
+			return Err(format!("bad origin name {origin:?}").into());
 		}
 		let now = now_ms();
 		if spec.ts_ms.saturating_add(SUBMIT_MAX_AGE_MS) < now {
-			return Err("stale submit (older than 5 minutes)".into());
+			return Err(Refusal::later("stale submit (older than 5 minutes)"));
 		}
 		if spec.ts_ms > now.saturating_add(MAX_SKEW_MS) {
 			return Err("submit stamped in the future: check the clocks".into());
@@ -697,7 +739,7 @@ impl Shared {
 		if let Some(caps) = caps {
 			for r in &needs {
 				if !caps.iter().any(|c| r.matches(c)) {
-					return Err(format!("lacks {r}"));
+					return Err(format!("lacks {r}").into());
 				}
 			}
 		}
@@ -717,7 +759,7 @@ impl Shared {
 		let own = !sandboxed && self.own(caps, &needs, spec);
 		let most = lowered(self.cfg.cpus_max(run::ncpus()), group.map_or(0, |g| g.cpus_per_job));
 		if let Some(n) = spec.cpus.filter(|n| *n > most) {
-			return Err(format!("asks {n} CPUs, one job gets at most {most} here"));
+			return Err(format!("asks {n} CPUs, one job gets at most {most} here").into());
 		}
 		let want = self.want(caps, &needs, spec.gpus, load)?;
 		let need_mem = if own {
@@ -728,41 +770,40 @@ impl Shared {
 		if let Some(most) = load.then(|| self.with_room(|rm, _, _| rm.mem_for_jobs())).flatten()
 			&& need_mem > most
 		{
-			return Err(format!(
-				"needs {need_mem} MB memory, the most a job gets here is {most} MB"
-			));
+			return Err(format!("needs {need_mem} MB memory, the most a job gets here is {most} MB").into());
 		}
 		if let Some(m) = spec.mem_mb
 			&& let Some(avail) = sc_config::os::mem_avail_mb()
 			&& avail < m
 			&& !waits
 		{
-			return Err(format!("needs {m} MB memory, {avail} MB available"));
+			return Err(Refusal::later(format!("needs {m} MB memory, {avail} MB available")));
 		}
 		if let Some(d) = spec.disk_mb
 			&& let Some(free) = disk_free_mb(&self.cfg.workdir(&self.paths))
 			&& free < d
 		{
-			return Err(format!("needs {d} MB disk, {free} MB free"));
+			return Err(Refusal::later(format!("needs {d} MB disk, {free} MB free")));
 		}
 		if !waits {
-			self.limits()?;
+			self.limits().map_err(Refusal::later)?;
 		}
 		if spec.queue_s.is_none() {
 			if let Some(g) = group
 				&& self.group_full(g)
 			{
-				return Err(group_full(g));
+				return Err(Refusal::later(group_full(g)));
 			}
 			if load {
 				if let Some(busy) = self.busy_lock(&want) {
-					return Err(busy);
+					return Err(Refusal::later(busy));
 				}
-				self.room_for(self.width(spec.cpus, group), spec.mem_mb, own)?;
+				self.room_for(self.width(spec.cpus, group), spec.mem_mb, own)
+					.map_err(Refusal::later)?;
 			} else if self.slots.available_permits() == 0 {
-				return Err("no free slot".into());
+				return Err(Refusal::later("no free slot"));
 			} else if let Some(g) = want.gpus.filter(|g| !self.gpus.fits(g)) {
-				return Err(g.busy());
+				return Err(Refusal::later(g.busy()));
 			}
 		}
 		Ok(())
@@ -784,7 +825,7 @@ impl Shared {
 		tokio::select! {
 			biased;
 			r = or_kill(kill, fut) => Ok(r?),
-			() = self.drained() => Err(End::Rejected(crate::DRAINING.into())),
+			() = self.drained() => Err(Refusal::later(crate::DRAINING).into()),
 		}
 	}
 
@@ -821,7 +862,7 @@ impl Shared {
 		needs: &[Requirement],
 		gpus: Option<u32>,
 		load: bool,
-	) -> Result<Want, String> {
+	) -> Result<Want, Refusal> {
 		let mut ids: Vec<String> = self
 			.cfg
 			.capabilities
@@ -842,7 +883,7 @@ impl Shared {
 			let devices: Vec<_> = counts.filter(|(_, n)| *n > 0).collect();
 			if let Some(most) = devices.iter().map(|(_, n)| *n).max() {
 				if n > most {
-					return Err(format!("asks {n} GPUs of one model, there are {most} here"));
+					return Err(format!("asks {n} GPUs of one model, there are {most} here").into());
 				}
 				ask = Some(gpu::Ask {
 					models: devices.iter().map(|(c, _)| c.id.clone()).collect(),
@@ -850,9 +891,9 @@ impl Shared {
 					alone: load || gpus.is_some(),
 				});
 			} else if gpus.is_some() && models.is_empty() {
-				return Err(format!("asks {n} GPUs, there is none here"));
+				return Err(format!("asks {n} GPUs, there is none here").into());
 			} else if n > 1 {
-				return Err(format!("asks {n} GPUs, and the GPUs here cannot be told apart"));
+				return Err(format!("asks {n} GPUs, and the GPUs here cannot be told apart").into());
 			} else if load || gpus.is_some() {
 				// No device to hand out: the capability itself is the lock.
 				let of_need = |c: &&Capability| c.id.starts_with("gpu/") && gpu_needs.iter().any(|r| r.matches(c));
@@ -1053,15 +1094,13 @@ impl Shared {
 			.filter(|e| !e.started)
 			.fold(0u64, |n, e| n.saturating_add(e.manifest_bytes));
 		let max = self.cfg.jobs.pending_manifest_mb.saturating_mul(1 << 20);
-		if held.saturating_add(added) > max {
-			return Err(End::Rejected(format!(
-				"job refused: jobs.pending_manifest_mb = {} would be exceeded",
-				self.cfg.jobs.pending_manifest_mb
-			)));
-		}
 		let Some(entry) = st.jobs.get_mut(&job) else {
 			return Err(fail("job ended while gathering its manifest"));
 		};
+		if held.saturating_add(added) > max {
+			let own = entry.manifest_bytes.saturating_add(added);
+			return Err(manifests_full(&self.cfg.jobs, own).into());
+		}
 		entry.manifest_bytes = entry.manifest_bytes.saturating_add(added);
 		Ok(())
 	}
@@ -1084,20 +1123,32 @@ fn manifest_bytes(files: &[FileEntry]) -> u64 {
 	})
 }
 
-fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_bytes: u64) -> Option<String> {
+/// The refusal of a job whose manifest, `own` bytes so far, finds no room among the pending ones: for good when it is
+/// too big by itself.
+fn manifests_full(jobs: &JobsConfig, own: u64) -> Refusal {
+	Refusal {
+		why: format!(
+			"job refused: jobs.pending_manifest_mb = {} would be exceeded",
+			jobs.pending_manifest_mb
+		),
+		later: own <= jobs.pending_manifest_mb.saturating_mul(1 << 20),
+	}
+}
+
+fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_bytes: u64) -> Option<Refusal> {
 	let count = st.jobs.values().filter(|e| !e.started).count() as u64;
 	let from_origin = st.jobs.values().filter(|e| !e.started && e.origin == origin).count() as u64;
 	if from_origin >= u64::from(jobs.pending_per_origin) {
-		return Some(format!(
+		return Some(Refusal::later(format!(
 			"job refused: jobs.pending_per_origin = {} is full",
 			jobs.pending_per_origin
-		));
+		)));
 	}
 	if count >= u64::from(jobs.pending_jobs) {
-		return Some(format!(
+		return Some(Refusal::later(format!(
 			"job refused: jobs.pending_jobs = {} is full",
 			jobs.pending_jobs
-		));
+		)));
 	}
 	let held = st
 		.jobs
@@ -1105,13 +1156,7 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 		.filter(|e| !e.started)
 		.fold(0u64, |n, e| n.saturating_add(e.manifest_bytes));
 	let max = jobs.pending_manifest_mb.saturating_mul(1 << 20);
-	if held.saturating_add(new_manifest_bytes) > max {
-		return Some(format!(
-			"job refused: jobs.pending_manifest_mb = {} would be exceeded",
-			jobs.pending_manifest_mb
-		));
-	}
-	None
+	(held.saturating_add(new_manifest_bytes) > max).then(|| manifests_full(jobs, new_manifest_bytes))
 }
 
 /// Start the task that serves `log`'s `Resume`s for `job`; a replay that cannot go on ends the job.
@@ -1138,10 +1183,10 @@ async fn refuse(tx: &FrameTx, origin: &str, job: JobId, reason: String) {
 	let _ = tx.send((origin.into(), JobFrame { job, seq: 0, msg })).await;
 }
 
-fn reject_submission(tx: FrameTx, origin: String, job: JobId, reason: String) {
+fn reject_submission(tx: FrameTx, origin: String, job: JobId, why: Refusal) {
 	tokio::spawn(async move {
 		let mut sink = Sink::remote(tx, &origin, job);
-		sink.send(JobMsg::Rejected { reason }).await;
+		sink.send(why.msg()).await;
 	});
 }
 
@@ -1303,7 +1348,7 @@ async fn job_task(
 			}
 			drop(hold);
 		}
-		Err(End::Rejected(reason)) => sink.send(JobMsg::Rejected { reason }).await,
+		Err(End::Rejected(why)) => sink.send(why.msg()).await,
 		Err(End::Stop(Stop::Kill(Kill::Orphan))) => {
 			let why = format!("origin unreachable for {} s, killed", grace.as_secs());
 			tracing::info!("job {job:?} from {origin}: {why}");
@@ -1651,10 +1696,11 @@ async fn acquire_slot<'a>(
 		}
 	}
 	let Some(q) = spec.queue_s else {
-		return Err(End::Rejected(match (group, &gs) {
+		let why = match (group, &gs) {
 			(Some(g), None) => group_full(g),
 			_ => why.unwrap_or_else(|| "no free slot".into()),
-		}));
+		};
+		return Err(Refusal::later(why).into());
 	};
 	let ahead = s.waiting.fetch_add(1, Ordering::SeqCst);
 	s.set_state(job, "queued");
@@ -1674,18 +1720,20 @@ async fn acquire_slot<'a>(
 	s.waiting.fetch_sub(1, Ordering::SeqCst);
 	match r? {
 		Ok(x) => x,
-		Err(_) => Err(End::Rejected(if let Some(g) = group.filter(|g| s.group_full(g)) {
-			format!("{} within {q} s", group_full(g))
-		} else if let Some(busy) = s.busy_lock(need.locks) {
-			format!("{busy} (waited {q} s)")
-		} else if need.load {
-			match s.room_for(need.width, spec.mem_mb, need.own) {
-				Err(why) => format!("{why} (waited {q} s)"),
-				Ok(()) => format!("no room within {q} s"),
-			}
-		} else {
-			format!("no free slot within {q} s")
-		})),
+		Err(_) => Err(End::Rejected(Refusal::later(
+			if let Some(g) = group.filter(|g| s.group_full(g)) {
+				format!("{} within {q} s", group_full(g))
+			} else if let Some(busy) = s.busy_lock(need.locks) {
+				format!("{busy} (waited {q} s)")
+			} else if need.load {
+				match s.room_for(need.width, spec.mem_mb, need.own) {
+					Err(why) => format!("{why} (waited {q} s)"),
+					Ok(()) => format!("no room within {q} s"),
+				}
+			} else {
+				format!("no free slot within {q} s")
+			},
+		))),
 	}
 }
 
@@ -1721,8 +1769,8 @@ async fn run_job<'a>(
 	let spec = gather(s, job, spec, &mut frx, &mut kill).await?;
 	s.take_frames(job, false, &mut frx);
 	let caps = lock(&s.caps).clone();
-	s.check(origin, &spec, caps.as_deref(), group).map_err(End::Rejected)?;
-	let needs = parse_needs(&spec.needs).map_err(End::Rejected)?;
+	s.check(origin, &spec, caps.as_deref(), group)?;
+	let needs = parse_needs(&spec.needs).map_err(Refusal::from)?;
 	let runner = runner_for(&s.cfg, &needs);
 	let path_env = s.path();
 	let mode = sandbox::mode(
@@ -1732,13 +1780,11 @@ async fn run_job<'a>(
 		spec.sandbox || group.is_some_and(|g| g.sandbox),
 		runner,
 	)
-	.map_err(End::Rejected)?;
+	.map_err(Refusal::from)?;
 	let load = s.load();
 	let sandboxed = !matches!(mode, Mode::Plain);
 	let own = load && !sandboxed && s.own(caps.as_deref(), &needs, &spec);
-	let locks = s
-		.want(caps.as_deref(), &needs, spec.gpus, load)
-		.map_err(End::Rejected)?;
+	let locks = s.want(caps.as_deref(), &needs, spec.gpus, load)?;
 	let nothing = Want::default();
 	let (group_slot, mut exclusive_guards, node_slot) = acquire_slot(
 		s,
@@ -2002,10 +2048,7 @@ async fn gather(
 		return Ok(spec);
 	}
 	if spec.manifest_parts > MAX_LIST_PARTS {
-		return Err(End::Rejected(format!(
-			"{} manifest parts are too many",
-			spec.manifest_parts
-		)));
+		return Err(Refusal::from(format!("{} manifest parts are too many", spec.manifest_parts)).into());
 	}
 	// No size check per part: the frame bounds each one, and a `Submit` in one frame carries more than a sender's part.
 	let mut full = (*spec).clone();
@@ -2024,7 +2067,7 @@ async fn gather(
 			}
 			Ok(Some(other)) => tracing::debug!("ignoring {} for job {job:?}", crate::job_msg_name(&other)),
 			Ok(None) => return Err(fail("the job's frames stopped")),
-			Err(_) => return Err(End::Rejected("the rest of the manifest never arrived".into())),
+			Err(_) => return Err(Refusal::later("the rest of the manifest never arrived").into()),
 		}
 	}
 	Ok(Arc::new(full))
