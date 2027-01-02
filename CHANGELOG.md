@@ -76,6 +76,7 @@
 - One slow machine no longer holds up the traffic to all others, and no longer blocks messages through a relay.
 - A second daemon on the same identity key stops with a clear error. Before, the two closed each other's links.
 - Windows machines no longer offer to take agent sessions, which they cannot open.
+- A handover says when the files of the folder stayed behind, and why. Before, only the new session was told.
 - Large files of a job no longer block the other work of the daemon.
 - The daemon no longer keeps a little memory for each job without input files.
 - Jobs no longer fail with `taskset: failed to set pid's affinity` while a virtual machine or another program has some of

@@ -508,6 +508,14 @@ pub(crate) async fn hand_over(
 		id: s.id.clone(),
 	};
 	if !local {
+		if !in_step && ask.sync {
+			let work = match () {
+				() if st.patch_len > 0 => "the uncommitted work goes as a patch",
+				() if st.patch_note.is_empty() => "there is no uncommitted work",
+				() => &st.patch_note,
+			};
+			let _ = say.send(format!("{files}; {work}")).await;
+		}
 		let size = sc_config::text::human_bytes(st.transcript_len + st.patch_len);
 		let _ = say.send(format!("sending {size} to {to}")).await;
 		let what = format!("{to} to say that it has the session");

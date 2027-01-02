@@ -254,7 +254,12 @@ fn the_uncommitted_work_is_one_patch_and_the_real_index_stays_as_it_was() {
 		assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
 		String::from_utf8_lossy(&o.stdout).into_owned()
 	};
-	assert!(git_state(&repo, &d.path().join("idx"), true).head.is_empty());
+	let g = git_state(&repo, &d.path().join("idx"), true);
+	assert!(
+		g.head.is_empty() && g.note.contains("none of its files went along"),
+		"{}",
+		g.note
+	);
 	git(&["init", "-q", "-b", "main"]);
 	std::fs::write(repo.join("a.txt"), "one\n").unwrap();
 	git(&["add", "a.txt"]);

@@ -546,7 +546,13 @@ fn git_state(cwd: &Path, tmp: &Path, work: bool) -> Git {
 	let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).trim().to_string());
 	let small = 1 << 20;
 	let Some(head) = text(git(&["rev-parse", "--verify", "-q", "HEAD"], None, small)) else {
-		return Git::default();
+		return Git {
+			note: match work {
+				true => "the folder has no git commit, so none of its files went along".into(),
+				false => String::new(),
+			},
+			..Default::default()
+		};
 	};
 	let branch = text(git(&["rev-parse", "--abbrev-ref", "HEAD"], None, small)).unwrap_or_default();
 	let mut out = Git {

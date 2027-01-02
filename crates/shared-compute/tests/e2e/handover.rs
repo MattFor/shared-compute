@@ -316,6 +316,11 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 		"{args}"
 	);
 	assert!(!b.path("claude-args").exists(), "it opened on the best-ranked node");
+	let told = all(&o);
+	assert!(
+		told.contains("no complete workspace pass: ") && told.contains("; the uncommitted work goes as a patch"),
+		"{told}"
+	);
 	let placed = sc_agents::claude_transcript(&c.home, &c.path("proj").display().to_string(), ID);
 	assert_eq!(std::fs::read(placed).unwrap(), std::fs::read(&p.transcript).unwrap());
 	let record = std::fs::read_to_string(find_file(&c.path("state/handoff"), "record.md").unwrap()).unwrap();
