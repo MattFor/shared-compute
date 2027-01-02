@@ -1876,7 +1876,7 @@ nodes per machine), else the XDG variables, else `~/.config`, `~/.local/state`, 
 keeps the same layout as most command-line tools do, so paths in the docs hold everywhere but Windows). On Windows
 the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%\shared-compute\{state,cache}`:
 
-- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
+- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `identity.lock`, `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
@@ -1895,7 +1895,11 @@ A `link` process ends within 2 s of its daemon closing the link, even while its 
 the peer sees the link end and redials.
 A platform where children die with their parent overrides `daemon.spawn` (for example a phone whose Linux userland
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
-turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
+turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. One daemon per identity key too:
+`identity.lock` beside it, which holds the state folder of the daemon that has it. Two daemons with one key and
+different state folders would take each other's links down, so the second one ends with an error that names the
+first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). If
+`daemon.lock` is held but its
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting

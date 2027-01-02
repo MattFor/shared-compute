@@ -1951,6 +1951,30 @@ async fn start_waits_for_a_held_lock_without_a_listening_daemon() {
 	task.await.unwrap().unwrap();
 }
 
+/// The state folder follows an environment variable, the identity key need not: a second daemon on the key would take
+/// the first one's links down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_identity_key_runs_one_daemon_whatever_its_state_folder() {
+	let (a, other) = (Home::new("a"), Home::new("a"));
+	a.config(vec![]).save(&a.paths).unwrap();
+	let task = a.start().await;
+	let second = Paths {
+		config_dir: a.paths.config_dir.clone(),
+		..other.paths.clone()
+	};
+	let error = sc_daemon::run(second.clone(), false).await.unwrap_err().to_string();
+	assert!(error.contains("runs on the identity key"), "{error}");
+	if cfg!(unix) {
+		assert!(error.contains(&*a.paths.state_dir.to_string_lossy()), "{error}");
+	}
+	a.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+	let moved = Home { paths: second, ..other };
+	let task = moved.start().await;
+	moved.ask(ApiRequest::Shutdown).await;
+	task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_reports_a_lock_held_without_a_listening_daemon() {
 	let a = Home::new("a");

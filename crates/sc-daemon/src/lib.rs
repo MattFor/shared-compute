@@ -2,7 +2,7 @@
 //! together and serves the local API (DESIGN.md, Local API) on `<state>/daemon.sock`.
 //!
 //! Responsibilities:
-//! - single instance (`daemon.lock`), socket mode 600, log to `daemon.log`, `--detach`;
+//! - single instance (`daemon.lock`, and `identity.lock` beside the identity key), socket mode 600, log to `daemon.log`, `--detach`;
 //! - build `NodeInfo` (caps, load, slots, links, peers to introduce, sessions, stash) and `Heartbeat`, publish
 //!   them to the mesh, refresh probes every 5 minutes and sessions every 10 s;
 //! - route deliveries by kind: chat into the inbox (and receipts), job frames to `Executor`/`Origin` after the
@@ -30,6 +30,8 @@ use sc_transport::local;
 use sc_tunnel::Tunnels;
 use serde::Serialize;
 use std::path::Path;
+use std::collections::VecDeque;
+use std::io::Write;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -106,6 +108,7 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 	init_logging(&paths, &cfg);
 	let identity = Arc::new(sc_config::load_or_create_identity(&paths, &cfg.name)?);
 	// The lock is ours, so any socket left here belongs to a daemon that died.
+	let _identity_lock = lock_identity(&paths)?;
 	let api = bind(&paths.socket())?;
 	let links = match bind(&paths.link_socket()) {
 		Ok(l) => l,
@@ -138,6 +141,36 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 fn load_config(paths: &Paths) -> Result<Config> {
 	if !paths.config_file().exists() || !paths.identity_file().exists() {
 		bail!(
+/// One daemon per identity key: two with their own state folders would take each other's links down. The file holds
+/// the state folder of the daemon that has it.
+fn lock_identity(paths: &Paths) -> Result<std::fs::File> {
+	let p = paths.identity_lock();
+	let mut f = std::fs::OpenOptions::new()
+		.create(true)
+		.truncate(false)
+		.write(true)
+		.open(&p)
+		.with_context(|| format!("opening {}", p.display()))?;
+	match f.try_lock() {
+		Ok(()) => {}
+		Err(std::fs::TryLockError::WouldBlock) => {
+			// Windows lets nobody read a locked file.
+			let other = match std::fs::read_to_string(&p) {
+				Ok(s) if !s.is_empty() => format!("with the state folder {s}"),
+				_ => "with another state folder".into(),
+			};
+			bail!(
+				"another daemon {other} runs on the identity key {}: stop that one first, or give this node a config folder of its own",
+				paths.identity_file().display()
+			)
+		}
+		Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking the identity key"),
+	}
+	f.set_len(0)?;
+	f.write_all(paths.state_dir.display().to_string().as_bytes())?;
+	Ok(f)
+}
+
 			"no node is set up in {}: run `shared-compute init` first",
 			paths.config_dir.display()
 		)

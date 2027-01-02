@@ -589,7 +589,8 @@ Keys marked "after a restart" are read when the daemon starts: run `shared-compu
 | `APPDATA`, `LOCALAPPDATA`                             | On Windows the config folder is `%APPDATA%\shared-compute` (it roams with the profile) and state and cache are `%LOCALAPPDATA%\shared-compute\state` and `\cache` (this machine only).                                 |
 | `SHARED_COMPUTE_NO_AUTOSTART=1`                       | The CLI does not start the daemon when it is not running.                                                                                                                                                              |
 
-- config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex).
+- config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex), `identity.lock` (held by the
+  daemon that runs on that key).
 - config also holds `prekeys/` (mode 700): the private halves of this node's encryption prekeys, deleted after 8
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
