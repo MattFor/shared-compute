@@ -932,29 +932,42 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
-/// A command's output. What waits already goes as one chunk: each frame is signed and sealed, whatever its size, and a
-/// pipe may hold one page (Linux, a user with many pipes).
+/// How long a chunk of output waits for more.
+const LINGER: Duration = Duration::from_millis(2);
+
+/// A command's output. What comes within [`LINGER`] goes as one chunk: each frame is signed and sealed, whatever its
+/// size, and a pipe may hold one page (Linux, a user with many pipes).
 struct Joined {
 	rx: mpsc::Receiver<(Stream, Vec<u8>)>,
-	/// Read already, and no part of the last chunk: another stream's, or too much for it.
+	/// The chunk being made, and when it goes.
 	next: Option<(Stream, Vec<u8>)>,
+	goes: tokio::time::Instant,
 }
 
 impl Joined {
-	/// Cancel safe: nothing is taken before the only wait ends.
+	fn new(rx: mpsc::Receiver<(Stream, Vec<u8>)>) -> Self {
+		let (next, goes) = (None, tokio::time::Instant::now());
+		Self { rx, next, goes }
+	}
+
+	/// Cancel safe: what is taken is kept in `self`.
 	async fn recv(&mut self) -> Option<(Stream, Vec<u8>)> {
-		let (stream, mut data) = match self.next.take() {
-			Some(n) => n,
-			None => self.rx.recv().await?,
-		};
-		while let Ok((s, more)) = self.rx.try_recv() {
-			if s != stream || data.len() + more.len() > OUTPUT_CHUNK {
-				self.next = Some((s, more));
-				break;
-			}
-			data.extend_from_slice(&more);
+		if self.next.is_none() {
+			self.next = Some(self.rx.recv().await?);
+			self.goes = tokio::time::Instant::now() + LINGER;
 		}
-		Some((stream, data))
+		while self.next.as_ref().is_some_and(|(_, d)| d.len() < OUTPUT_CHUNK)
+			&& let Ok(Some((s, more))) = tokio::time::timeout_at(self.goes, self.rx.recv()).await
+		{
+			match &mut self.next {
+				Some((stream, data)) if s == *stream && data.len() + more.len() <= OUTPUT_CHUNK => data.extend(more),
+				next => {
+					self.goes = tokio::time::Instant::now() + LINGER;
+					return next.replace((s, more));
+				}
+			}
+		}
+		self.next.take()
 	}
 }
 
@@ -996,7 +1009,7 @@ pub(crate) async fn run_cmd(
 	let pid = child.id();
 	let _panics = KillOnPanic(pid, cgroup.clone());
 	let (otx, orx) = mpsc::channel(8);
-	let mut orx = Joined { rx: orx, next: None };
+	let mut orx = Joined::new(orx);
 	let readers = [
 		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
 		reader(child.stderr.take(), Stream::Stderr, otx),
@@ -1392,7 +1405,7 @@ mod tests {
 	#[tokio::test]
 	async fn waiting_output_goes_as_one_chunk_in_order() {
 		let (tx, rx) = mpsc::channel(8);
-		let mut j = Joined { rx, next: None };
+		let mut j = Joined::new(rx);
 		for (s, len, b) in [
 			(Stream::Stdout, 4096, 1),
 			(Stream::Stdout, 4096, 2),
