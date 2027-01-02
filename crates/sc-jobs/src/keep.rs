@@ -702,6 +702,19 @@ pub(crate) fn end(dir: &Path, job: JobId, cg: Option<&os::CgroupKill>) {
 	os::kill_marked_as(&mark_of(dir));
 }
 
+/// End the jobs of other nodes that keepers run here while no daemon does, and name them.
+pub fn end_others(paths: &Paths) -> Vec<JobId> {
+	// A daemon that starts now waits for this lock.
+	let Ok(Some(_alone)) = lock_file(&paths.spool().join(DAEMON), true) else {
+		return Vec::new();
+	};
+	let dir = |j: &JobId| paths.spool().join(j.to_string());
+	let other = |j: &JobId| matches!(left(&dir(j)), Some(crate::executor::Owner::Other(_)));
+	let jobs: Vec<JobId> = kept_jobs(paths).into_iter().filter(other).collect();
+	jobs.iter().for_each(|j| end(&dir(j), *j, None));
+	jobs
+}
+
 /// The jobs in this node's keeper folders, whether their keeper still runs or not.
 pub fn kept_jobs(paths: &Paths) -> Vec<JobId> {
 	let of = |e: fs::DirEntry| e.file_name().to_str()?.parse::<JobId>().ok();

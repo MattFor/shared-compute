@@ -498,7 +498,7 @@ impl Origin {
 	) -> Result<()> {
 		self.begin(job, &req);
 		let run = sc_config::fault::caught(self.s.run(job, &req, nodes, &events, extra)).await;
-		let r = run.unwrap_or_else(|why| Err(anyhow!(why)));
+		let r = run.unwrap_or_else(|why| Err(self.s.call_off(job, why)));
 		self.s.finish(job, r, &events).await
 	}
 
@@ -803,7 +803,7 @@ impl Shared {
 		let spec = rec.spec();
 		let all = self.converse(&ctx, &rec.executor, &spec, frx, &mut sink, Some(acks));
 		let all = sc_config::fault::caught(all).await;
-		let r = match all.unwrap_or_else(|why| Err(anyhow!(why))) {
+		let r = match all.unwrap_or_else(|why| Err(self.call_off(job, why))) {
 			Ok(Outcome::Done) => Ok(()),
 			Ok(Outcome::Rejected(r)) => Err(NotNow {
 				why: format!("{}: {}", rec.executor, r.why),
@@ -1176,6 +1176,36 @@ impl Shared {
 
 	/// A job's end: its entry and record go, and a failure reaches its reader. A failure of a job that the stop leaves to
 	/// the next daemon (the mesh going down) keeps the record.
+	/// Tell `node` to end `job`. Frames that do not go out must not hold back the end here as well.
+	fn cancel_at(&self, node: &str, job: JobId) {
+		let cancel = JobFrame {
+			job,
+			seq: 0,
+			msg: JobMsg::Cancel,
+		};
+		if let Err(mpsc::error::TrySendError::Full(f)) = self.tx.try_send((node.into(), cancel)) {
+			let tx = self.tx.clone();
+			tokio::spawn(async move { tx.send(f).await });
+		}
+	}
+
+	/// A panic (`why`) took the task that followed `job`: nobody takes its end any more, so its command ends too.
+	fn call_off(&self, job: JobId, why: String) -> anyhow::Error {
+		let node = lock(&self.jobs)
+			.get(&job)
+			.map(|e| e.executor.clone())
+			.unwrap_or_default();
+		if node == self.cfg().name {
+			let dir = self.paths.spool().join(job.to_string());
+			if dir.exists() {
+				keep::end(&dir, job, lock(&self.cgroup_kill).clone().as_ref());
+			}
+		} else if !node.is_empty() {
+			self.cancel_at(&node, job);
+		}
+		anyhow!(why)
+	}
+
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
 		// A job whose executor holds it keeps its record until its client has the end (`Origin::ended`).
 		let ending = lock(&self.ends).contains_key(&job);
@@ -1864,6 +1894,7 @@ impl Shared {
 						}
 					}
 					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
+						sc_config::fault::inject("asking");
 						started |= !matches!(m, JobMsg::Output { .. });
 						match &m {
 							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
@@ -1994,16 +2025,7 @@ impl Shared {
 		let k = *kill.borrow();
 		match (r, k) {
 			(Err(_), Some(k)) => {
-				let cancel = JobFrame {
-					job: ctx.job,
-					seq: 0,
-					msg: JobMsg::Cancel,
-				};
-				// Frames that do not go out must not hold back the end here as well.
-				if let Err(mpsc::error::TrySendError::Full(f)) = self.tx.try_send((node.into(), cancel)) {
-					let tx = self.tx.clone();
-					tokio::spawn(async move { tx.send(f).await });
-				}
+				self.cancel_at(node, ctx.job);
 				match k {
 					Kill::Overflow => bail!(
 						"job stopped: {node} sent more than this node holds for one job ({} MiB waiting); it sent too \

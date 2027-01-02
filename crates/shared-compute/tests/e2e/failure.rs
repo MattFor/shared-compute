@@ -65,6 +65,16 @@ fn a_panic_ends_one_job_one_request_or_one_link_and_nothing_else() {
 		);
 		until("its place to be free", || b.json(&["status"])["running_jobs"] == 1);
 
+		// The same on the side that asked: the command must not go on for nobody.
+		fault(&a, "asking");
+		let o = a.sc_in(&ws, &["run", "--on", "b", "--", "sh", "-c", "echo hi; sleep 1000"]);
+		assert!(
+			o.code != Some(0) && o.stderr.contains("a test's fault in asking"),
+			"{}",
+			o.stderr
+		);
+		until("its command to end", || b.json(&["status"])["running_jobs"] == 1);
+
 		fault(&b, "api");
 		let o = b.sc(&["status"]);
 		assert!(o.code != Some(0) && o.stderr.contains("internal fault"), "{}", o.stderr);

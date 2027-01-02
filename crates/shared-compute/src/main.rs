@@ -1383,6 +1383,9 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 		Ok(Err(_)) => {
 			if !restart {
 				sc_daemon::stay_stopped(paths);
+				for j in sc_jobs::end_others(paths) {
+					eprintln!("shared-compute: stopping cancels job {} of another node", j.short());
+				}
 			}
 			println!("not running");
 			return Ok(false);

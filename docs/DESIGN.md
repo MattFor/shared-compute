@@ -850,7 +850,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     with a hash of DIR: another node on the same machine may run the job again) and the job is lost. A machine that goes down is the same.
     The scratch folder of such a job (`no_inputs`, or results copied aside) goes at its end only, not with the daemon.
     `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
-    this machine free. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
+    this machine free. Without a daemon, `--stop` ends those that keepers still run. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
     service manager) and a crash leave all of them to the next daemon.
 
     With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
@@ -3128,7 +3128,7 @@ shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
-                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+                            --max-jobs N --cpus-per-job N --max-gpus N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute config get [KEY] | set KEY VALUE | unset KEY
                                                    this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] |
