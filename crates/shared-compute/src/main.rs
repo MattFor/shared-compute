@@ -151,6 +151,18 @@ enum Cmd {
 		#[arg(long, value_name = "NAME")]
 		group: Option<String>,
 	},
+	/// What jobs used: those that ran here, by who asked, and those asked for here, by who ran them.
+	Usage {
+		/// One row for each: session, node, group, command or day.
+		#[arg(long, value_name = "WHAT", default_value = "node", value_parser = parse_by)]
+		by: sc_proto::usage::UsageBy,
+		/// Only what ended in the last DUR: 90m, 12h, 7d.
+		#[arg(long, value_name = "DUR", default_value = "7d", value_parser = parse_duration)]
+		since: u64,
+		/// The reports of the other own machines that are online too.
+		#[arg(long)]
+		all: bool,
+	},
 	/// The agent session this command runs in.
 	Whoami,
 	/// Send a message: TARGET TEXT, or --reply ID TEXT.
@@ -787,6 +799,10 @@ fn parse_duration(s: &str) -> Result<u64, String> {
 	}
 }
 
+fn parse_by(s: &str) -> Result<sc_proto::usage::UsageBy, String> {
+	serde_json::from_value(s.into()).map_err(|_| "give session, node, group, command or day".into())
+}
+
 /// [`parse_duration`], and `0`.
 fn parse_duration_or_0(s: &str) -> Result<u64, String> {
 	if s.trim() == "0" { Ok(0) } else { parse_duration(s) }
@@ -940,6 +956,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Drain { off, wait } => return cmds::drain(&paths, !off, wait).await,
 		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
+		Cmd::Usage { by, since, all } => cmds::usage(&paths, by, since, all, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
 		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,

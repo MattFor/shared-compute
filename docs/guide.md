@@ -473,6 +473,31 @@ the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_loa
 it is short of memory or busy ([config.md](config.md#jobs)). Run such jobs from an empty folder or with
 `--no-inputs`: from a folder outside git, `run` sends the whole folder.
 
+### Who used how much
+
+```sh
+shared-compute usage                            # the last 7 days, by node
+shared-compute usage --by group --since 30d     # what each group used
+shared-compute usage --by session               # which session asked for how much
+shared-compute usage --by day --all             # also from the other own machines that are online
+```
+
+Each report has two parts. `ran` is what the machine ran, by who asked for it. `asked for` is what its own sessions
+started, by the machine that ran it. So `ran` of a desktop shows how much of it a friend used this week, as a node and
+as a group:
+
+```text
+desktop ran:
+NODE    GROUP  JOBS  FAILED  TIME     CPU       GPU      PEAK MEM
+laptop  -      41    3       6h 12m   31h 40m   -        9.8G
+alice   team   12    0       2h 05m   3h 10m+   1h 50m   14.2G
+```
+
+`TIME` is how long the commands ran. `GPU` is that time multiplied by the GPUs each job held. `-` means that nothing
+measured it: CPU time and memory are measured on Linux only. A `+` means that some of the jobs did not say, so it was more.
+With `--by session`, `ran` shows `@NODE`, because a machine does not learn which session of another one asked. Members of a
+group never see a report, also not about themselves. The numbers stay for `jobs.usage_days` (90 days).
+
 ### How many jobs a machine takes
 
 By default a machine runs at most `max_jobs` jobs at once (2), each on CPUs of its own. A machine with idle cores

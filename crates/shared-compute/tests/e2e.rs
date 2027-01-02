@@ -4199,3 +4199,7 @@ mod handoff;
 #[cfg(unix)]
 #[path = "e2e/handover.rs"]
 mod handover;
+
+#[cfg(unix)]
+#[path = "e2e/usage.rs"]
+mod usage;
