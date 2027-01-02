@@ -13,12 +13,12 @@ async fn a_member_starts_on_go_and_lets_go_of_a_silent_origin() {
 		let job = JobId::random();
 		let submit = |members: &[&str]| JobSpec {
 			shell: Some("echo \"$SC_RANK of $SC_MACHINES: $SC_NODES $SC_HOSTS $SC_MASTER_ADDR\"".into()),
-			together: Some(Together {
+			together: Some(Box::new(Together {
 				first: Some(job),
 				rank: 0,
 				members: members.iter().map(|m| m.to_string()).collect(),
 				gather_s: 1,
-			}),
+			})),
 			..spec(vec![])
 		};
 		// The place of another node is refused.

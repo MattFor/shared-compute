@@ -1762,7 +1762,7 @@ impl Shared {
 			shared: req.shared,
 			detached: req.detach.is_some(),
 			window: false,
-			together: extra.together.as_ref().map(|(g, rank)| g.of(*rank)),
+			together: extra.together.as_ref().map(|(g, rank)| Box::new(g.of(*rank))),
 			checkpoint: match &req.detach {
 				Some(d) if d.checkpoint => Some(self.copies.store(job).size()),
 				_ => None,

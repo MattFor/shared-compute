@@ -335,7 +335,7 @@ pub struct JobSpec {
 	pub window: bool,
 	/// One of several that start at the same moment, each on a node of its own. Set only towards a node with
 	/// [`crate::FEATURE_JOB_TOGETHER`]; never for a group peer.
-	pub together: Option<Together>,
+	pub together: Option<Box<Together>>,
 	/// The command gets a folder whose contents the origin keeps for the next run, and starts with the origin's copy, of
 	/// this many bytes. Sent only to a node with [`crate::FEATURE_JOB_CHECKPOINT`].
 	pub checkpoint: Option<u64>,
