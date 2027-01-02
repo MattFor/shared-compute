@@ -73,6 +73,7 @@ pub const KEYS: &[Key] = &[
 	restart("jobs.max_upload_mb", Int(0, 65_536)),
 	restart("jobs.max_download_mb", Int(0, 65_536)),
 	restart("jobs.orphan_grace_s", Int(10, 86_400)),
+	live("jobs.lost_after_s", Int(0, 604_800)),
 	restart("jobs.detach_grace_s", Int(60, 604_800)),
 	restart("jobs.detach_log_mb", Int(1, 65_536)),
 	restart("jobs.detach_days", Int(1, 3650)),

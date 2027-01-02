@@ -65,6 +65,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			items,
 			parallel,
 			tell,
+			..Default::default()
 		});
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,

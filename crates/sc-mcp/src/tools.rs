@@ -521,6 +521,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					items: strs(args, "items"),
 					parallel: n("parallel"),
 					tell: my_session(paths, &mut c).await,
+					..Default::default()
 				});
 				return jobs::detach(&mut c, req).await;
 			}

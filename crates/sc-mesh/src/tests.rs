@@ -1717,7 +1717,7 @@ async fn one_job_window_fits_the_room_for_relayed_frames() {
 	let chunk = 64 << 10;
 	let one = encode(&Frame::Envelope(sealed(&ix, &b, kind::JOB, &vec![0; chunk]))).unwrap();
 	assert!(
-		one.len() * (sc_proto::JOB_WINDOW as usize / chunk) <= RELAY_BYTES,
+		one.len() * (sc_proto::JOB_WINDOW / chunk) <= RELAY_BYTES,
 		"{}",
 		one.len()
 	);

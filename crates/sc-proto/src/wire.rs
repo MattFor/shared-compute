@@ -54,6 +54,8 @@ pub const FEATURE_BEAT: &str = "beat";
 pub const FEATURE_JOB_WINDOW: &str = "job_window";
 /// In `NodeInfo.features`: this node opens a planned handover ([`crate::handoff::HandoffMsg::Plan`]).
 pub const FEATURE_HANDOFF_PLAN: &str = "handoff_plan";
+/// `NodeInfo.features`: reads `JobMsg::Adjust`.
+pub const FEATURE_JOB_ADJUST: &str = "job_adjust";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]

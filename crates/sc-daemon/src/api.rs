@@ -398,6 +398,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 		ApiRequest::JobLog { job, from, follow } => {
 			return crate::detached::log(node, job, from, follow, r, w).await;
 		}
+		ApiRequest::JobSet { .. } => ApiResponse::Error {
+			message: "`jobs set` is not built yet".into(),
+		},
 		ApiRequest::JobWait { jobs, wait_s } => match crate::detached::wait(node, &jobs, wait_s, r).await {
 			Some(a) => a,
 			None => return Ok(()),

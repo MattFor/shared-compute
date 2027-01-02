@@ -319,6 +319,8 @@ pub struct JobsConfig {
 	pub max_download_mb: u64,
 	/// Kill a job whose origin has been unreachable this long.
 	pub orphan_grace_s: u64,
+	/// Seconds without a word from its node after which a detached job with a retry left runs again elsewhere.
+	pub lost_after_s: u64,
 	/// The same for a detached job of a node outside groups, and how long its results wait for that node.
 	pub detach_grace_s: u64,
 	/// Most output kept of one detached job, in MB, here and where it runs.
@@ -405,6 +407,7 @@ impl Default for JobsConfig {
 			max_upload_mb: 2048,
 			max_download_mb: 2048,
 			orphan_grace_s: 60,
+			lost_after_s: 300,
 			detach_grace_s: 86_400,
 			detach_log_mb: 1024,
 			detach_days: 14,

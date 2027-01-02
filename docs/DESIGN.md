@@ -504,6 +504,8 @@ JobMsg =
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
+  Adjust { timeout_s: u64 }       // origin -> executor: a new time limit for the running command (Changes on the go)
+  Adjusted { timeout_s: u64 }     // executor -> origin: the limit that holds now
 JobSpec {
   argv: Vec<String>,              // run directly; or
   shell: Option<String>,          // run with sh -c (on Windows what the executor's jobs.shell says)
@@ -791,8 +793,24 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
     A job whose daemon went while it sent the files never began: it goes again, and that is no run.
-    The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
+    The next run waits 2 s, doubling up to 60 s, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
+  - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
+    a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
+    soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. A job without a retry
+    left stays `away` until `detach_grace_s`, since its node may still finish it. Its session then gets one message that
+    names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now.
+  - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
+    detached job or array, and the time limit of any job this node asked for. They hold at once, for a job that is `away`
+    too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
+    that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
+    origin sends `Adjust` (feature `job_adjust`); the executor counts from the command's start, keeps its own and the
+    group's limits, and answers `Adjusted` with what holds now. A limit that is already past ends the job as any time limit
+    does. An older node keeps the old limit, and the answer says so.
+  - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
+    ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
+    unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
+    something waits for is not forgotten before.
   - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
     A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
@@ -2106,7 +2124,15 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
   A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
   before and after, and reloads.
-- No MCP tool, no hook and no mesh message changes a setting or a right. On another own machine, a job there runs
+- **Every key holds at once.** `config set` never asks for a restart, since a restart ends the jobs that run here. Each part
+  reads the config in force when it decides: a job that waits for a slot, memory or load is judged again, a wait under
+  way takes the new time, counted from its beginning, and what already runs goes on under a smaller cap. The limits a job
+  started with (CPUs, memory, niceness) stay its own.
+- **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
+  `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
+  no folder list, and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
+  what others, and messages, may do to this node. Every change is in the daemon's log with the old and the new value.
+- No MCP tool and no hook changes who is trusted, and no mesh message changes a setting or a right. On another own machine, a job there runs
   `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
   node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
   default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its `[env] path`, and its jobs
@@ -2139,6 +2165,7 @@ workdir = ""                    # default: <cache>/ws
 max_upload_mb = 2048
 max_download_mb = 2048          # and at most files.max_files entries per job back
 orphan_grace_s = 60
+lost_after_s = 300              # silence of its node, until a detached job with a retry left runs again elsewhere
 detach_grace_s = 86400          # the same for a detached job
 detach_log_mb = 1024
 detach_days = 14
@@ -2913,6 +2940,8 @@ shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT.
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
+shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
+shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`
                                                    output and end of a detached job (Jobs, Detached jobs)
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID

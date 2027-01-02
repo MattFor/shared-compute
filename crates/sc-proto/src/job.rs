@@ -129,6 +129,17 @@ pub enum JobMsg {
 		/// The sender's `JobFrame.seq` of the last frame taken (0: none yet).
 		taken: u32,
 	},
+	/// origin -> executor: the job may run `timeout_s` from its start, within this node's own limits. Sent only to a
+	/// node with [`crate::FEATURE_JOB_ADJUST`].
+	Adjust {
+		/// Seconds from the start of the command; 0: the node's own limit.
+		timeout_s: u64,
+	},
+	/// executor -> origin: the answer to `Adjust`, with the limit that holds now.
+	Adjusted {
+		/// Seconds from the start of the command.
+		timeout_s: u64,
+	},
 }
 
 /// Most bytes of `Blob`, `Output` and `Artefacts` frames (each its contents and 256 bytes) one side of a job has under

@@ -62,6 +62,8 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Got { .. } => "Got",
 		JobMsg::Resume { .. } => "Resume",
 		JobMsg::Window { .. } => "Window",
+		JobMsg::Adjust { .. } => "Adjust",
+		JobMsg::Adjusted { .. } => "Adjusted",
 	}
 }
 

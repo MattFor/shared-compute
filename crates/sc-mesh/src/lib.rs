@@ -34,7 +34,7 @@ pub const QUEUE_BYTES: usize = 16 << 20;
 /// Most bytes of other nodes' unicasts waiting on one link, beside its own [`QUEUE_BYTES`]: what one job has under way,
 /// and its seals and signatures. Past it the relay stops reading the link they come in on, its beats and messages to
 /// this node included.
-const RELAY_BYTES: usize = sc_proto::JOB_WINDOW as usize / 8 * 9;
+const RELAY_BYTES: usize = sc_proto::JOB_WINDOW / 8 * 9;
 /// The same for all links together. Once it is used up, each link still takes [`MAX_FRAME`], so those that drain go on.
 const RELAY_TOTAL: usize = 128 << 20;
 /// Control frames may overrun the queue limits up to this; a link that cannot drain that much is closed.

@@ -371,6 +371,13 @@ pub enum ApiRequest {
 		/// Most seconds.
 		wait_s: u64,
 	},
+	/// Change a job of this node that did not end; answers `JobList` with it as it is then.
+	JobSet {
+		/// A job or an array.
+		job: JobId,
+		/// The changes.
+		change: JobChange,
+	},
 	/// Stop the daemon.
 	Shutdown,
 	/// Stop the daemon but keep the jobs this node asked for that a new daemon can take up; answers `JobList` with
@@ -989,6 +996,27 @@ pub struct Detach {
 	pub parallel: u32,
 	/// The session that gets a message when it ends; `None`: no message.
 	pub tell: Option<SessionAddr>,
+	/// Seconds without a word from its node after which a job with a retry left runs again elsewhere. `None`:
+	/// `jobs.lost_after_s`; 0: at once.
+	pub lost_after_s: Option<u64>,
+	/// Detached jobs and arrays of this node that must end with exit code 0 before this one starts.
+	pub after: Vec<JobId>,
+}
+
+/// What `JobSet` changes of a job that did not end; `None` leaves it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobChange {
+	/// `Detach.retries`.
+	pub retries: Option<u32>,
+	/// `Detach.lost_after_s`.
+	pub lost_after_s: Option<u64>,
+	/// `Detach.parallel`.
+	pub parallel: Option<u32>,
+	/// Seconds its command may run, from its start; 0: the node's own limit.
+	pub timeout_s: Option<u64>,
+	/// Whether its session gets a message when it ends.
+	pub tell: Option<bool>,
 }
 
 /// Most items of one array.
