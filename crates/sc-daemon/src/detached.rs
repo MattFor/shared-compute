@@ -2884,11 +2884,11 @@ mod tests {
 	fn only_folders_named_by_an_id_and_finished_are_loaded() {
 		let dir = tempfile::tempdir().unwrap();
 		let (id, half) = (JobId([1; 16]), JobId([0xab; 16]));
-		for name in [id.to_string(), half.to_string(), "AB".repeat(16), "other".into()] {
+		for name in [id.to_string(), half.to_string(), "CD".repeat(16), "other".into()] {
 			fs::create_dir(dir.path().join(name)).unwrap();
 		}
 		batch(&dir.path().join(id.to_string()), &[], 0);
-		batch(&dir.path().join("AB".repeat(16)), &[], 0);
+		batch(&dir.path().join("CD".repeat(16)), &[], 0);
 		let d = Detached::load(dir.path().into(), 1);
 		assert_eq!(lock(&d.st).batches.keys().collect::<Vec<_>>(), [&id]);
 		assert!(

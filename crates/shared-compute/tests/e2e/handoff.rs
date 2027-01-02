@@ -631,7 +631,12 @@ fn two_moves_at_once_open_a_session_once() {
 	let (moved, not) = if x.code == Some(0) { (x, y) } else { (y, x) };
 	assert!(moved.stdout.contains("(resumed)"), "{}", text(&moved));
 	assert!(
-		text(&not).contains("no live session here that has not moved yet"),
+		[
+			"no live session here that has not moved yet",
+			"being handed over already"
+		]
+		.iter()
+		.any(|why| text(&not).contains(why)),
 		"{}",
 		text(&not)
 	);

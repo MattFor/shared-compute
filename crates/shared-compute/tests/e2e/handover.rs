@@ -935,6 +935,13 @@ impl<'a> Old<'a> {
 		let f = self.n.path("status");
 		std::fs::write(f.with_extension("new"), s).unwrap();
 		std::fs::rename(f.with_extension("new"), f).unwrap();
+		if self.pid != 0 {
+			let record = self.n.path(&format!(".claude/sessions/{}.json", self.pid));
+			let says = format!("\"status\":\"{s}\"");
+			until("the old session to say so", || {
+				std::fs::read_to_string(&record).is_ok_and(|r| r.contains(&says))
+			});
+		}
 	}
 
 	/// Its turn ends with these background tasks.
