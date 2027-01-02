@@ -464,3 +464,56 @@ fn a_job_keeps_its_own_folder_past_a_restart() {
 	};
 	until("its folder to go", || spools(&b).is_empty() && !left());
 }
+
+/// Daemons of executors killed again and again, in the middle of commands and between them: a command that began is
+/// never lost and never runs twice. A job that was queued or took its inputs costs a retry.
+#[test]
+fn no_kill_of_an_executor_runs_an_item_twice() {
+	const ITEMS: u32 = 60;
+	let root = scratch();
+	let (a, b) = pair(root.path(), |c| c.jobs.max_jobs = Some(2));
+	let p = Paths::from_home(&a.home);
+	let mut c = Config::load(&p).unwrap();
+	c.jobs.max_jobs = Some(0);
+	c.save(&p).unwrap();
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	let (ws, ran) = (a.path("ws"), root.path().join("ran"));
+	std::fs::create_dir(&ws).unwrap();
+	let script = format!("echo $SC_ITEM >> '{}'; echo one; sleep 0.2; echo two", ran.display());
+	let id = detach(
+		&a,
+		&ws,
+		&[
+			"--array",
+			"60",
+			"--retries",
+			"9",
+			"--on",
+			"b",
+			"--no-inputs",
+			"--no-return",
+			"--",
+			"sh",
+			"-c",
+			&script,
+		],
+	);
+	// The pause before a dials again doubles each time.
+	for _ in 0..3 {
+		let n = lines(&ran).len();
+		until("another item to run", || lines(&ran).len() > n || n == ITEMS as usize);
+		crash(&b);
+		b.start();
+	}
+	let o = wait(&a, &[&id]);
+	let all = || a.sc(&["--json", "jobs", "wait", &id]).stdout;
+	assert_eq!(o.code, Some(0), "{}{}{}", o.stdout, o.stderr, all());
+	let mut ran: Vec<u32> = lines(&ran).iter().map(|l| l.parse().unwrap()).collect();
+	ran.sort_unstable();
+	assert_eq!(ran, (0..ITEMS).collect::<Vec<_>>(), "each item once");
+	let log = a.ok(&["jobs", "log", &id]).stdout;
+	let count = |l: &str| log.lines().filter(|x| *x == l).count() as u32;
+	assert_eq!((count("one"), count("two")), (ITEMS, ITEMS));
+}
