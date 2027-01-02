@@ -61,6 +61,31 @@ pub struct Opened {
 	pub note: String,
 }
 
+/// A planned handover of one session (`handoff to NODE`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Planned {
+	/// The session's key; its `State` and parts were staged before.
+	pub key: String,
+	/// `Staged::boot_ms` of the source's run.
+	pub boot_ms: u64,
+	/// When the source made this plan; with `key`, the plan's identity.
+	pub at_ms: u64,
+	/// Agent to open; empty: the session's own.
+	pub agent: String,
+	/// Start a fresh conversation from the record instead of resuming the transcript.
+	pub fresh: bool,
+	/// What the session that hands over wrote for its successor, at most [`BRIEF_MAX`] bytes.
+	pub brief: String,
+	/// How the folder got there (`in step at HEAD ab12`, `2 conflicts: ...`, or why no pass ran).
+	pub files: String,
+	/// Detached jobs of the session that still run or wait, one line each.
+	pub jobs: Vec<String>,
+}
+
+/// Longest `Planned::brief`, in bytes.
+pub const BRIEF_MAX: usize = 64 << 10;
+
 /// A body of kind `HANDOFF`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -108,7 +133,11 @@ pub enum HandoffMsg {
 		/// Keys of the sessions to open.
 		keys: Vec<String>,
 	},
-	/// What a `Go` did (target to source).
+	/// Open one session as planned (source to target, once the target's `Have` shows all of its parts). Sent again
+	/// until `Done` comes: a target that opened it answers the same again. Only to a node with
+	/// [`crate::FEATURE_HANDOFF_PLAN`].
+	Plan(Box<Planned>),
+	/// What a `Go` or a `Plan` did (target to source).
 	Done {
 		/// One entry per key.
 		opened: Vec<Opened>,

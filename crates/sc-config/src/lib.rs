@@ -289,6 +289,10 @@ pub struct JobsConfig {
 	pub pending_manifest_mb: u64,
 	/// CPUs each job is pinned to; 0 means half the CPUs.
 	pub cpus_per_job: u32,
+	/// Most CPUs a job may ask for (`run --cpus`); 0 means `cpus_per_job`.
+	pub max_cpus_per_job: u32,
+	/// Hold a job to the memory it asked for (`run --mem`), where jobs run in scopes with a memory controller.
+	pub enforce_mem: bool,
 	/// Niceness of jobs.
 	pub nice: i32,
 	/// Whether placement may choose this node without `--on`.
@@ -302,6 +306,12 @@ pub struct JobsConfig {
 	pub max_download_mb: u64,
 	/// Kill a job whose origin has been unreachable this long.
 	pub orphan_grace_s: u64,
+	/// The same for a detached job of a node outside groups, and how long its results wait for that node.
+	pub detach_grace_s: u64,
+	/// Most output kept of one detached job, in MB, here and where it runs.
+	pub detach_log_mb: u64,
+	/// Days a detached job that ended stays listed here, with its output.
+	pub detach_days: u32,
 	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. On by default.
 	pub resume: bool,
 	/// Hard ceiling on any job.
@@ -374,12 +384,17 @@ impl Default for JobsConfig {
 			pending_jobs: 64,
 			pending_manifest_mb: 256,
 			cpus_per_job: 0,
+			max_cpus_per_job: 0,
+			enforce_mem: false,
 			nice: 10,
 			auto_place: true,
 			workdir: String::new(),
 			max_upload_mb: 2048,
 			max_download_mb: 2048,
 			orphan_grace_s: 60,
+			detach_grace_s: 86_400,
+			detach_log_mb: 1024,
+			detach_days: 14,
 			resume: true,
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,

@@ -62,6 +62,9 @@ pub struct NodeInfo {
 	/// Whether this node keeps and resends job frames for an origin that restarts (DESIGN.md, Jobs, Restarts), so it
 	/// may be sent `JobMsg::Got` and `JobMsg::Resume`; unset from an older node.
 	pub job_resume: bool,
+	/// A random number of this run of the daemon, never 0: another one means the node restarted, and its jobs are
+	/// gone. 0 from an older node.
+	pub instance: u64,
 	/// What this build of the node supports (set by the mesh): `beat` (`crate::FEATURE_BEAT`); empty from an older
 	/// node.
 	pub features: Vec<String>,
@@ -297,6 +300,12 @@ pub struct Slots {
 	/// More jobs of `cpus_per_job` CPUs it would start now (0: full now). With `auto` it is measured, and leaves out
 	/// the room it keeps for a person at the machine, so it never tells anyone whether a person is there.
 	pub room: u32,
+	/// Most CPUs one job may ask for (`JobSpec.cpus`). 0 from an older node, which ignores the ask: `cpus_per_job`.
+	pub cpus_max: u32,
+	/// GPUs no job holds now; `None` without GPUs and from an older node.
+	pub gpus_free: Option<u32>,
+	/// Takes no new jobs; running ones go on (`shared-compute drain`).
+	pub draining: bool,
 }
 
 /// One live agent session.

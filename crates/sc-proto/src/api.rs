@@ -328,6 +328,43 @@ pub enum ApiRequest {
 	Mirrors,
 	/// Move this node's live sessions now, as a shutdown would (`handoff now`); answers `Handoff`.
 	Handoff,
+	/// Hand one session over as planned (`handoff to`); answers `Note`s while it works, then `Handoff`.
+	HandoffTo {
+		/// The target; this node's own name opens the successor here.
+		node: String,
+		/// The session.
+		session: SessionAddr,
+		/// Agent to open; `None`: the session's own.
+		agent: Option<String>,
+		/// Start fresh from the brief instead of resuming.
+		fresh: bool,
+		/// What the successor must know, at most `BRIEF_MAX` bytes.
+		brief: String,
+		/// Bring the folder in step with a workspace pass first, where both nodes allow it.
+		sync: bool,
+	},
+	/// Take no new jobs here (`on`), or take them again; running ones go on. Until the daemon restarts.
+	Drain {
+		/// Whether to drain.
+		on: bool,
+	},
+	/// The output of a detached job from byte `from`; answers `JobLog`s, then `End`. With `follow` it goes on until
+	/// the job ends.
+	JobLog {
+		/// Detached job.
+		job: JobId,
+		/// First byte.
+		from: u64,
+		/// Wait for more.
+		follow: bool,
+	},
+	/// Wait up to `wait_s` until each of these detached jobs or arrays ended; answers `JobList` as they are then.
+	JobWait {
+		/// Ids.
+		jobs: Vec<JobId>,
+		/// Most seconds.
+		wait_s: u64,
+	},
 	/// Stop the daemon.
 	Shutdown,
 	/// Stop the daemon but keep the jobs this node asked for that a new daemon can take up; answers `JobList` with
@@ -385,6 +422,20 @@ pub enum ApiResponse {
 	},
 	/// One event of a running job.
 	Job(JobEvent),
+	/// `Run` with `detach`: the daemon has the job.
+	Detached {
+		/// Its id: the array's when it has items.
+		id: JobId,
+		/// The id of each item's job, in order; empty for a plain job.
+		jobs: Vec<JobId>,
+	},
+	/// A piece of a detached job's output, stdout and stderr as they came.
+	JobLog {
+		/// Where `data_b64` begins in the whole output.
+		from: u64,
+		/// Bytes, base64.
+		data_b64: String,
+	},
 	/// `Jobs`.
 	JobList {
 		/// Jobs.
@@ -898,7 +949,33 @@ pub struct RunRequest {
 	pub elsewhere: bool,
 	/// What `jobs` lists in place of the command (`fetch NAME`: a URL may hold a token).
 	pub label: Option<String>,
+	/// CPUs the job needs (`JobSpec.cpus`).
+	pub cpus: Option<u32>,
+	/// GPUs the job needs for itself (`JobSpec.gpus`).
+	pub gpus: Option<u32>,
+	/// The job only reads its workspace (`JobSpec.shared`).
+	pub shared: bool,
+	/// The daemon owns the job: answers `Detached` at once, and the client may go.
+	pub detach: Option<Detach>,
 }
+
+/// How a detached job runs (DESIGN.md, Jobs, Detached jobs).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Detach {
+	/// Run it again on a lost node, or on a failure that is not the command's own, at most this often.
+	pub retries: u32,
+	/// An array: one job for each item, with `SC_ITEM`, `SC_INDEX` and `SC_COUNT` set and `{}` in `argv` and
+	/// `outputs` replaced by the item. Empty: one plain job.
+	pub items: Vec<String>,
+	/// Most jobs of the array at once; 0: as many as the nodes take.
+	pub parallel: u32,
+	/// The session that gets a message when it ends; `None`: no message.
+	pub tell: Option<SessionAddr>,
+}
+
+/// Most items of one array.
+pub const ARRAY_MAX: usize = 10_000;
 
 impl RunRequest {
 	/// What `jobs` lists for this job: the label, else the command, cut to 80 characters.
@@ -1015,6 +1092,16 @@ pub struct JobSummary {
 	pub started_ms: u64,
 	/// Run time so far.
 	pub ms: u64,
+	/// A detached job (or a whole array): `jobs log` and `jobs wait` take its id.
+	pub detached: bool,
+	/// The array it belongs to.
+	pub batch: Option<String>,
+	/// Its item of the array.
+	pub item: Option<String>,
+	/// Runs so far (1: the first); 0 for a job that is not detached.
+	pub attempt: u32,
+	/// Why it failed, or what it waits for.
+	pub note: Option<String>,
 }
 
 #[cfg(test)]

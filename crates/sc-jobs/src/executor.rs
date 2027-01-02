@@ -326,6 +326,7 @@ impl Executor {
 				cpus_per_job,
 				auto: true,
 				room,
+				..Default::default()
 			};
 		}
 		let max = self.s.slots_max;
@@ -336,6 +337,7 @@ impl Executor {
 			cpus_per_job,
 			auto: false,
 			room: max - busy,
+			..Default::default()
 		}
 	}
 

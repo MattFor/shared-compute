@@ -114,7 +114,17 @@ pub enum JobMsg {
 		/// The last `JobFrame.seq` the origin has.
 		after: u32,
 	},
+	/// Either way: the receiver of this job's `Blob`s and `Output`s has written or passed on this many bytes of them
+	/// since the job began, so the sender may have [`JOB_WINDOW`] more under way. Sent only for a job with
+	/// `JobSpec.window`, without custody.
+	Window {
+		/// Bytes of `data` taken in all.
+		taken: u64,
+	},
 }
+
+/// Most bytes of `Blob` and `Output` data one side of a job has under way before a `Window` frees more.
+pub const JOB_WINDOW: u64 = 32 << 20;
 
 /// Output stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +183,18 @@ pub struct JobSpec {
 	/// The origin acknowledges this job's frames (`Got`) and may take it up again after a restart (`Resume`): the
 	/// executor keeps its frames until then. An older origin leaves it unset.
 	pub resume: bool,
+	/// CPUs the job asks for, up to the executor's `Slots.cpus_max`; unset: its `cpus_per_job`.
+	pub cpus: Option<u32>,
+	/// GPUs the job asks for, for itself alone; unset: one, shared as before, when `needs` names a GPU.
+	pub gpus: Option<u32>,
+	/// The job only reads its workspace: jobs with the same manifest run in one copy of it at the same time.
+	pub shared: bool,
+	/// No client waits for this job: it outlives its origin's absence (DESIGN.md, Jobs, Detached jobs). Honoured
+	/// with `resume`, and never for a group peer.
+	pub detached: bool,
+	/// Both sides pace `Blob` and `Output` frames by `JobMsg::Window`. Set only towards a node with
+	/// [`crate::FEATURE_JOB_WINDOW`].
+	pub window: bool,
 }
 
 /// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.

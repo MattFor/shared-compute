@@ -360,6 +360,12 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::Traffic { events }
 		}
+		ApiRequest::HandoffTo { .. }
+		| ApiRequest::Drain { .. }
+		| ApiRequest::JobLog { .. }
+		| ApiRequest::JobWait { .. } => ApiResponse::Error {
+			message: "not built yet".into(),
+		},
 		ApiRequest::Handoff => {
 			let m = crate::handoff::move_all(node, "asked").await;
 			ApiResponse::Handoff {
@@ -970,6 +976,7 @@ async fn follow(
 		code,
 		started_ms: started,
 		ms: now_ms().saturating_sub(started),
+		..Default::default()
 	};
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {
 		tracing::warn!("could not record job {}: {e:#}", job.short());

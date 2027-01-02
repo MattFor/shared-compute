@@ -58,6 +58,7 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Error { .. } => "Error",
 		JobMsg::Got { .. } => "Got",
 		JobMsg::Resume { .. } => "Resume",
+		JobMsg::Window { .. } => "Window",
 	}
 }
 

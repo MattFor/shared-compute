@@ -640,6 +640,80 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   heartbeat round in the mesh at once and put the next round an interval later. A direct neighbour thus sees the
   room within about one reading (2 s), and its `where` line changes. `NodeInfo` carries the load and slots of the
   newest heartbeat, so a `NodeInfo` never undoes a beat.
+- **CPUs asked** (`JobSpec.cpus`, `run --cpus N`): the job's width, in place of `cpus_per_job`, for its charge, its
+  pinning, the thread variables and the placement score. At most `Slots.cpus_max`: the executor's
+  `jobs.max_cpus_per_job` (0, the default: `cpus_per_job`, so a job never gets more than the owner set), lowered by a
+  group's `cpus_per_job`. Placement leaves out a node whose `cpus_max` is lower (an older node says 0: its
+  `cpus_per_job` counts, since it ignores the ask), and the executor refuses such a job. In load mode a job with
+  fewer CPUs is charged fewer, so more of them fit. In slots mode a narrower job takes the first CPUs of its slot's
+  set; a wider one takes the next ones too, and sets may overlap. A device job that names its CPUs is charged them.
+- **GPUs asked** (`JobSpec.gpus`, `run --gpus N`): N whole devices of the model `needs` names (`gpu` or none: any one
+  model with N devices) that no other job here holds, in both admission modes. A job that needs `gpu/...` without a
+  count takes one device: for itself in load mode, and the one with the fewest jobs in slots mode, where GPU jobs run
+  side by side as before. So a node with 8 equal GPUs runs 8 such jobs at a time. The job sees only its devices:
+  `CUDA_VISIBLE_DEVICES` holds their UUIDs (NVIDIA), `ROCR_VISIBLE_DEVICES` their indices (AMD). A device lock ranks
+  with the exclusive locks; N devices are taken in one step or none, so two jobs never hold half of what each needs.
+  A `gpu/...` capability declared in the config, or one whose devices cannot be listed, stays one lock. `Slots.gpus_free`
+  lets placement see a node without a free device. This shares devices out; it is no fence against a job that
+  overwrites the variable.
+- **Memory cap** (`jobs.enforce_mem`, off by default): a job's `mem_mb` also bounds what it may use, through
+  `MemoryMax` and `MemorySwapMax=0` of its systemd scope (see Killing). The kernel then ends a job over its ask, not
+  the machine's other work, and the job's `Error` text or a line on its stderr names the cap. Where no scope with a
+  memory controller is available, `doctor` says that the key has no effect.
+- **Shared workspace** (`JobSpec.shared`, `run --shared`, every array): jobs of one origin and root whose manifests
+  are equal run in one copy of the workspace at the same time. The workspace lock is a read-write lock: a shared job
+  takes it for reading when the last sync there was of the same manifest and no job changed a manifest file since;
+  else it takes it for writing, syncs, and goes on as a reader. Every other job writes. A shared job never returns
+  changed files (`return_changed` is refused), only what matches `outputs`. It can write into the folder: jobs that
+  write the same path disturb each other, which is the asker's to avoid. An older executor ignores the field and runs
+  them one after the other.
+- **Drain**: `shared-compute drain` (`Drain { on }`) makes a node refuse new jobs, its own agents' too, with
+  `this node takes no new jobs (draining)`. Queued jobs are refused at once, so their origins place them elsewhere;
+  running ones go on. `Slots.draining` tells placement, and a beat goes out at once. `drain --wait SECS` returns when no
+  job is left. It ends with `drain --off` and with a restart of the daemon.
+- **Window**: for a job with `JobSpec.window` each side paces what it sends. At most `JOB_WINDOW` (32 MiB) of `Blob` and
+  `Output` data is under way; the receiver sends `Window { taken }` after each 4 MiB it wrote to disk or passed to the
+  client, and the sender waits for room. So a slow disk, a slow link or a paused reader slows the job down and no longer
+  stops it at the 64 MiB of Frames held, which stays as the guard against a sender that ignores the window. A command
+  whose output waits blocks on its pipe, as with a local one. The origin sets `window` only towards a node with the
+  feature `job_window`. `taken` only ever grows: a lower one, or one above what was sent, changes nothing. A `Window`
+  travels without custody, and every `Window` carries the whole count, so a lost one costs nothing once the next comes;
+  a receiver with nothing new to take sends its count again every 5 s while it waits for data. `Resume` resets what is
+  under way to what goes out again. Received files are written on the blocking pool, never on a runtime worker.
+- **Instance**: `NodeInfo.instance` is a random number of one run of a daemon. An origin notes the executor's when it
+  submits. When another number arrives, the executor restarted and has none of its jobs: a job with a record gets its
+  `Resume` in every state (the refusal ends it), and a job without one ends with `NODE restarted and lost the job`. So
+  `run` never waits without end for a job that is gone. 0 (an older node) says nothing.
+- **Detached jobs** (`run --detach`): the daemon owns the job, not a client. `Run` with `detach` answers `Detached` at
+  once. The request stays in `<state>/detached/<id>/` until the job ends, so the command, its environment included, is on
+  disk (mode 600 in a folder of mode 700) for that time; a job without `detach` keeps the rule of Restarts.
+  - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
+    `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
+    least every 30 s, until `queue_s` (unset: until a cancel). At most 4 jobs place at a time.
+  - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
+    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts). `JobSpec.detached` tells the executor:
+    with no route to the origin it waits `jobs.detach_grace_s` (a day) in place of `orphan_grace_s`, and it keeps the
+    job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
+    waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
+    log. When the command ends, its slot, room, devices and runner are free at once; only the workspace lock stays until
+    the origin has the results or the grace ends. Without `job_resume` at either end, or for a group peer's job, a
+    detached job has the life of a plain one.
+  - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
+    transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
+    The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
+    may still run there until the grace ends: a retried command must bear running twice.
+  - **Output**: `<state>/detached/<id>/log`, stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
+    [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
+    A run after the first begins with a line that says so. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000.
+  - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
+    ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
+    (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
+    one for all of its jobs.
+  - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
+    with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
+    with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
+    run at once. The manifest is built once for the array. Each job places by itself, so an array spreads over every node
+    with room. `cancel` of the array's id ends them all, and `jobs` shows it as one line with counts.
 - **Dry run**: `dry_run` answers `Placement` with every candidate, from the same manifest and `place` call a run
   uses; nothing is submitted.
 - **No inputs**: `no_inputs` jobs get an empty scratch folder per job (removed afterwards unless `keep_remote`), no
@@ -1947,12 +2021,17 @@ introduced_send = []            # jobs, store, notify: what this node may send t
 admit = "slots"                 # or "load": as many jobs as the measured room allows (see Jobs, Admission)
 max_jobs = 2                    # 0: never run jobs here; unset: 2 (slots) or the CPU count (load)
 cpus_per_job = 8                # default: half the CPUs
+max_cpus_per_job = 0            # most a job may ask for (run --cpus); 0: cpus_per_job
+enforce_mem = false             # hold a job to its --mem
 nice = 10
 auto_place = true
 workdir = ""                    # default: <cache>/ws
 max_upload_mb = 2048
 max_download_mb = 2048          # and at most files.max_files entries per job back
 orphan_grace_s = 60
+detach_grace_s = 86400          # the same for a detached job
+detach_log_mb = 1024
+detach_days = 14
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
@@ -2573,6 +2652,32 @@ server it opens in: the person's own server when it runs already, else one the d
 session that did not open (no tmux, the agent not on `PATH`) is told the same ways, with the reason and the path of
 its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
 
+**A planned handover** (`shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE]
+[--agent NAME] [--fresh] [--no-sync]`) moves one session to a machine the person or the session names, with the time a
+shutdown does not leave. Everything above holds except what follows.
+
+- **Rights**: as for a shutdown: the target lists this node in `handoff_from`, and its features have `handoff_plan`. `NODE`
+  may be this node itself: then the successor opens here, which needs no `[handoff]` and no mesh, and is always `fresh`
+  for the same agent. An agent may run it: it starts no session with rights the target's own files do not give. No
+  MCP tool does.
+- **Order**: (1) check the target, and refuse before anything moves. (2) Bring the folder in step with one workspace pass,
+  where both nodes allow it and unless `--no-sync`; conflicts keep both versions and go into the record. Without a pass
+  the uncommitted work goes as the patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to
+  this target and wait until its `Have` shows all of it. Parts that do not fit are sent again; 30 s without progress is
+  an error. (4) Send `Plan`, and again every 3 s until `Done` comes, for at most 60 s. The target opens a plan
+  (`key`, `at_ms`) once and answers a repeat with the same `Done`.
+- **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
+  which step it stopped and why. It can be run again at once.
+- **The record** also holds the brief (marked as written by the session that handed over), how the folder got there, and
+  the detached jobs that still run, with the commands that show them. The first prompt of a fresh successor asks it to go
+  on with the work the record describes. A resumed one gets the same line as its next prompt.
+- **Codex** resumes as Claude Code does, where its rollout file arrived whole.
+- **What follows the session**: unread messages go to the successor with the move, and what comes later for the old
+  address is passed on, marked `passed on from AGENT:ID@NODE`, for 7 days. This ends when a person types a prompt in the
+  old session. Detached jobs stay with the daemon that owns them, and their end message follows the same way.
+- **`handoff now`** uses the same steps for each live session, and tries the next candidate when one refuses or does not
+  answer. A shutdown and a low battery keep the short way above.
+
 **Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
 path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex can resume
@@ -2629,17 +2734,24 @@ shared-compute send TARGET TEXT                    TARGET: AGENT:ID@NODE, @NODE,
 shared-compute send --reply ID TEXT                answer a message: its sender is the target
 shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
-                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden] -- CMD...
+                   [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
+                   [--cpus N] [--gpus N] [--shared]
+                   [--detach [--retries N] [--quiet] [--array N | --each FILE] [--parallel N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
+shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
+                                                   output and end of a detached job (Jobs, Detached jobs)
+shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID
                                                    notes for this folder's project or the whole mesh (Notes)
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
 shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
+shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--fresh] [--no-sync]
+                                                   hand this session over to NODE, or to a successor here
 shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | ls
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]

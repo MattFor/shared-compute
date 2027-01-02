@@ -815,6 +815,7 @@ mod tests {
 			cpus_per_job: 1,
 			auto: true,
 			room: 9,
+			..Default::default()
 		};
 		let notes = |n: &NodeStatus, r: &RunRequest, in_use: bool| {
 			let c = place_with(std::slice::from_ref(n), "me", r, 0.0, &|_| false, &|_| in_use);
@@ -873,6 +874,7 @@ mod tests {
 			cpus_per_job: 1,
 			auto: true,
 			room: 0,
+			..Default::default()
 		};
 		let one = |n: &NodeStatus, r: &RunRequest| place(std::slice::from_ref(n), "me", r, 0.0, &|_| false).remove(0);
 		assert!(!one(&n, &req(&[])).eligible, "a plain job: full now");
@@ -901,6 +903,7 @@ mod tests {
 			cpus_per_job: 1,
 			auto: true,
 			room: 0,
+			..Default::default()
 		};
 		let r = RunRequest {
 			sandbox: true,

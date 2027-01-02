@@ -729,6 +729,11 @@ impl Shared {
 			ts_ms: now_ms(),
 			sandbox: req.sandbox,
 			resume: false,
+			cpus: req.cpus,
+			gpus: req.gpus,
+			shared: req.shared,
+			detached: req.detach.is_some(),
+			window: false,
 		};
 		let ctx = Ctx {
 			job,

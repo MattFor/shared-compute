@@ -968,6 +968,7 @@ pub(crate) async fn deliver(
 				h.poke.notify_one();
 			}
 		}
+		HandoffMsg::Plan(_) => debug!(from = %from, "planned handover: not built yet"),
 		HandoffMsg::Done { opened } => {
 			let mut h = lock(&node.handoff);
 			if h.waiting.as_ref().is_some_and(|(n, _)| n == from)

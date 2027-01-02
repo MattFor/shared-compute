@@ -50,6 +50,10 @@ pub struct Beat {
 /// The feature, in `Hello.features` and `NodeInfo.features`, of a node that takes [`Frame::Beat`] and
 /// [`Frame::Want`] and an older `NodeInfo` that its own heartbeat vouches for (DESIGN.md, Routing).
 pub const FEATURE_BEAT: &str = "beat";
+/// In `NodeInfo.features`: this node paces job frames by [`crate::JobMsg::Window`] (DESIGN.md, Jobs, Window).
+pub const FEATURE_JOB_WINDOW: &str = "job_window";
+/// In `NodeInfo.features`: this node opens a planned handover ([`crate::handoff::HandoffMsg::Plan`]).
+pub const FEATURE_HANDOFF_PLAN: &str = "handoff_plan";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]
