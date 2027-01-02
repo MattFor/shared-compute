@@ -174,6 +174,10 @@ impl Paths {
 	pub fn notes(&self) -> PathBuf {
 		self.state_dir.join("notes.jsonl")
 	}
+	/// The ledger of `usage`, a file for each month.
+	pub fn usage(&self) -> PathBuf {
+		self.state_dir.join("usage")
+	}
 	/// Workspace mirrors.
 	pub fn mirrors(&self) -> PathBuf {
 		self.state_dir.join("mirrors.json")
@@ -356,6 +360,8 @@ pub struct JobsConfig {
 	pub detach_min_free_gb: u64,
 	/// Days a detached job that ended stays listed here, with its output.
 	pub detach_days: u32,
+	/// Days `usage` looks back; 0 keeps nothing.
+	pub usage_days: u32,
 	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. On by default.
 	pub resume: bool,
 	/// Hard ceiling on any job.
@@ -442,6 +448,7 @@ impl Default for JobsConfig {
 			detach_held_jobs: 256,
 			detach_min_free_gb: 5,
 			detach_days: 14,
+			usage_days: 90,
 			resume: true,
 			max_runtime_s: 6 * 3600,
 			weight: 1.0,
