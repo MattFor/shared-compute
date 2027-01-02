@@ -1517,9 +1517,11 @@ A group's **members** are its config peers and the nodes they introduced. What a
   chats from all members together stop at `limits.unread_per_group` (1000), and so do their messages kept here, read
   or not: the oldest read ones make room for a new one, unread ones always stay; each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
-  nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
+  nothing. One member introduces at most the first 64 names it lists, and all members of a group at most 128
   together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
-  one warning per introducer.
+  one warning per introducer. 64 is also what one node may have as links through a hub (`MAX_PAIRS`), so all members
+  behind one inviter know each other. A member up to version 1.1.1 takes only the first 32 names: it can neither
+  address the others nor take anything from them until it is updated, while the newer members know it all the same.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's

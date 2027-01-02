@@ -83,8 +83,9 @@ const SEAL_MARGIN: usize = 8 << 10;
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
 /// Most introductions read back from disk at start.
 const MAX_SAVED_INTROS: usize = 4096;
-/// Names one group member may introduce here, the first it lists: each costs memory, a chat budget and a link.
-const MAX_INTROS_MEMBER: usize = 32;
+/// Names one group member may introduce here, the first it lists: each costs memory, a chat budget and a link. As many
+/// as one node may have links through a hub, so a whole team behind one inviter knows each other.
+const MAX_INTROS_MEMBER: usize = 64;
 /// Names all members of one group may introduce here together.
 const MAX_INTROS_GROUP: usize = 128;
 /// Names one of the owner's own introducers may introduce here.
