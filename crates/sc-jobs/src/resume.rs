@@ -2,7 +2,7 @@
 //! record of a job a new daemon takes up.
 
 use crate::run::{FRAME_BYTES, Flow, Kill, KillTx, OUTPUT_CHUNK, or_stop, paced, set_kill, weight};
-use crate::{FrameTx, Reachable, fsx, lock};
+use crate::{FrameTx, Reachable, fsx, keep, lock};
 use anyhow::{Context, Result};
 use sc_config::Paths;
 use sc_proto::codec::{from_cbor, to_cbor};
@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -37,7 +37,7 @@ const LOOK: Duration = Duration::from_secs(1);
 
 /// A frame kept for sending again: whole, a `Blob` of the results as where to read it again, or an `Output` as its
 /// range in the [`Spool`].
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Item {
 	Msg(Box<JobMsg>),
 	Blob {
@@ -53,10 +53,13 @@ enum Item {
 	},
 }
 
-/// The output of a detached job on disk (`<state>/spool/<job>`, mode 600) while its origin does not have it: it never
-/// waits for an origin that is away. The file goes with the log.
+/// The output of a detached job on disk (`<state>/spool/<job>/out`, mode 600) while its origin does not have it: it
+/// never waits for an origin that is away. The folder goes with the log, unless a keeper has the job.
 pub(crate) struct Spool {
+	dir: PathBuf,
 	path: PathBuf,
+	/// A later daemon goes on with what is in the folder.
+	stays: AtomicBool,
 	/// The file and its length.
 	file: Arc<Mutex<(fs::File, u64)>>,
 	/// Most output kept, in MB: `jobs.detach_log_mb` as it is now.
@@ -66,15 +69,29 @@ pub(crate) struct Spool {
 
 impl Spool {
 	pub(crate) fn new(dir: &Path, job: JobId, max_mb: Arc<AtomicU64>, reach: Reachable) -> Result<Self> {
-		fsx::private_dir(dir)?;
-		let path = dir.join(job.to_string());
-		let file = tempfile::NamedTempFile::new_in(dir)?.persist(&path)?;
-		Ok(Self {
-			path,
+		let dir = dir.join(job.to_string());
+		fsx::private_dir(&dir)?;
+		let path = dir.join(keep::OUT);
+		let file = tempfile::NamedTempFile::new_in(&dir)?.persist(&path)?;
+		Ok(Self::at(dir, file, max_mb, reach))
+	}
+
+	/// The one of a job that a keeper has, left by a daemon before this one.
+	pub(crate) fn open(dir: &Path, max_mb: Arc<AtomicU64>, reach: Reachable) -> Result<Self> {
+		let s = Self::at(dir.into(), fsx::open_nofollow(&dir.join(keep::OUT))?, max_mb, reach);
+		s.stays.store(true, Ordering::Relaxed);
+		Ok(s)
+	}
+
+	fn at(dir: PathBuf, file: fs::File, max_mb: Arc<AtomicU64>, reach: Reachable) -> Self {
+		Self {
+			path: dir.join(keep::OUT),
+			dir,
+			stays: false.into(),
 			file: Arc::new(Mutex::new((file, 0))),
 			max_mb,
 			reach,
-		})
+		}
 	}
 
 	fn len(&self) -> u64 {
@@ -100,12 +117,68 @@ impl Spool {
 
 impl Drop for Spool {
 	fn drop(&mut self) {
-		let _ = fs::remove_file(&self.path);
+		if !self.stays.load(Ordering::Relaxed) {
+			let _ = fs::remove_dir_all(&self.dir);
+		}
 	}
+}
+
+/// The frames of a job under a keeper, in its folder.
+const FRAMES: &str = "frames";
+
+/// An entry of [`FRAMES`]: its length, then this.
+#[derive(Serialize, Deserialize)]
+enum Line<'a> {
+	/// A frame as it goes out from now on, and how much of the keeper's index it and those before it cover.
+	Frame(u32, std::borrow::Cow<'a, Item>, u64),
+	/// The origin has every frame up to this one.
+	Got(u32),
+	/// The results were copied out of the workspace.
+	Moved,
+}
+
+/// What lets a later daemon send the frames of a job under a keeper as this one does: the same bytes under the same
+/// `seq`.
+struct Journal {
+	file: fs::File,
+	/// The last frame in it, and how much of the keeper's index the log has.
+	seq: u32,
+	pos: u64,
+}
+
+impl Journal {
+	fn write(&mut self, lines: &[Line<'_>]) -> Result<()> {
+		let mut b = Vec::new();
+		for l in lines {
+			let c = to_cbor(l)?;
+			b.extend((c.len() as u32).to_le_bytes());
+			b.extend(c);
+		}
+		Ok(self.file.write_all(&b)?)
+	}
+}
+
+/// What a daemon before this one left of a log.
+pub(crate) struct Left {
+	/// How much of the keeper's index its frames cover.
+	pub pos: u64,
+	/// The results are in a folder of the job.
+	pub moved: bool,
+	/// Its last frame, if it had one already.
+	pub end: Option<JobMsg>,
+	/// The origin has every frame.
+	pub done: bool,
 }
 
 #[derive(Default)]
 struct State {
+	/// For a job under a keeper.
+	journal: Option<Journal>,
+	/// The frames of the results that a daemon before this one numbered: the job brings back the same ones again.
+	again: VecDeque<u32>,
+	/// It brought back others.
+	differs: bool,
+
 	/// The `seq` of the last frame.
 	last: u32,
 	/// The last frame that went out at least once, and the one that went out last. Only a detached job's frames are
@@ -138,6 +211,50 @@ struct State {
 	replaying: bool,
 	/// The replay task, while it may run.
 	tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl State {
+	/// Write down the frames that are fixed: all but a last one that still grows, or that one too (`all`). One that
+	/// cannot be written ends the journal, and a later daemon finds the job lost.
+	fn write_down(&mut self, dir: &Path, all: bool) {
+		let Some(j) = &mut self.journal else { return };
+		let from = self.items.partition_point(|i| i.0 <= j.seq);
+		let fixed =
+			|(seq, item, _): &&(u32, Item, usize)| all || *seq != self.last || !matches!(item, Item::Output { .. });
+		let new = self.items.range(from..).take_while(fixed);
+		let lines: Vec<Line<'_>> = new
+			.map(|(seq, item, _)| Line::Frame(*seq, std::borrow::Cow::Borrowed(item), j.pos))
+			.collect();
+		if let Some(Line::Frame(last, ..)) = lines.last() {
+			j.seq = *last;
+			let wrote = j.write(&lines);
+			self.wrote(dir, wrote);
+		}
+	}
+
+	fn note(&mut self, dir: &Path, line: Line<'_>) {
+		if let Some(j) = &mut self.journal {
+			let wrote = j.write(&[line]);
+			self.wrote(dir, wrote);
+		}
+	}
+
+	fn wrote(&mut self, dir: &Path, r: Result<()>) {
+		if let Err(e) = r {
+			tracing::warn!("a job here would not survive a restart of this daemon: {e:#}");
+			self.journal = None;
+			let _ = fs::remove_file(dir.join(FRAMES));
+		}
+	}
+}
+
+/// What `item` counts in a log.
+fn held_weight(item: &Item) -> usize {
+	match item {
+		Item::Blob { path, .. } => 256 + path.len(),
+		Item::Output { .. } => RANGE,
+		Item::Msg(m) => weight(m),
+	}
 }
 
 /// The weight of `item` as it goes out, `w` in the log: a `Blob` or a range with the bytes read again.
@@ -211,6 +328,14 @@ fn nothing() -> JobMsg {
 	}
 }
 
+/// What a log says once, in place of the output after it.
+fn dropped(why: &str) -> JobMsg {
+	JobMsg::Output {
+		stream: Stream::Stderr,
+		data: format!("shared-compute: output {why} is dropped from here on\n").into_bytes(),
+	}
+}
+
 impl Log {
 	pub(crate) fn new(kill: KillTx, flow: Arc<Flow>, spool: Option<Spool>) -> Self {
 		Self {
@@ -233,6 +358,176 @@ impl Log {
 		}
 	}
 
+	/// A keeper has the job in this log's folder from now on: what it says comes through [`Log::tape`], and a later
+	/// daemon goes on with [`Log::restore`].
+	pub(crate) fn keep_in(&self, pos: u64) -> Result<()> {
+		let sp = self.spool.as_ref().context("no folder")?;
+		let mut o = fs::OpenOptions::new();
+		let file = sc_config::os::private_file(o.create_new(true).append(true)).open(sp.dir.join(FRAMES))?;
+		let mut st = lock(&self.st);
+		let got = st.items.front().map_or(st.last, |i| i.0 - 1);
+		let mut j = Journal { file, seq: got, pos };
+		j.write(&[Line::Got(got)])?;
+		st.journal = Some(j);
+		st.write_down(&sp.dir, true);
+		if st.journal.is_none() {
+			anyhow::bail!("its frames do not go to disk")
+		}
+		sp.stays.store(true, Ordering::Relaxed);
+		Ok(())
+	}
+
+	/// No keeper took the job after all.
+	pub(crate) fn keep_none(&self) {
+		if let Some(sp) = &self.spool {
+			lock(&self.st).journal = None;
+			sp.stays.store(false, Ordering::Relaxed);
+		}
+	}
+
+	/// The log of a job under a keeper as the daemon before this one left it in `spool`. `root`: where its results are,
+	/// unless they were moved to `aside`. Nothing goes out before its origin is heard.
+	pub(crate) fn restore(
+		kill: KillTx,
+		flow: Arc<Flow>,
+		spool: Spool,
+		root: &Path,
+		aside: &Path,
+	) -> Result<(Self, Left)> {
+		let p = spool.dir.join(FRAMES);
+		let b = fs::read(&p)?;
+		let mut left = Left {
+			pos: 0,
+			moved: false,
+			end: None,
+			done: false,
+		};
+		let mut st = State::default();
+		let (mut at, mut got) = (0, 0);
+		while let Some((n, rest)) = b[at..].split_first_chunk::<4>()
+			&& let Some(line) = rest.get(..u32::from_le_bytes(*n) as usize)
+			&& let Ok(line) = from_cbor::<Line<'static>>(line).inspect_err(|e| tracing::warn!("a job's frames: {e:#}"))
+		{
+			at += 4 + u32::from_le_bytes(*n) as usize;
+			match line {
+				Line::Frame(seq, item, pos) => {
+					let item = item.into_owned();
+					(st.last, left.pos) = (seq, pos);
+					if let Item::Msg(m) = &item {
+						st.exited |= matches!(**m, JobMsg::Exited { .. });
+						if matches!(**m, JobMsg::Done | JobMsg::Error { .. }) {
+							left.end = Some((**m).clone());
+						}
+					}
+					let result = match &item {
+						Item::Blob { .. } => true,
+						Item::Msg(m) => matches!(
+							**m,
+							JobMsg::Artefacts { .. } | JobMsg::Kept { .. } | JobMsg::Done | JobMsg::Error { .. }
+						),
+						Item::Output { .. } => false,
+					};
+					if result {
+						st.again.push_back(seq);
+					}
+					let w = held_weight(&item);
+					st.items.push_back((seq, item, w));
+					st.bytes += w;
+				}
+				Line::Got(seq) => got = got.max(seq),
+				Line::Moved => left.moved = true,
+			}
+		}
+		if at == 0 {
+			anyhow::bail!("its frames are lost")
+		}
+		while st.items.front().is_some_and(|i| i.0 <= got)
+			&& let Some((_, item, w)) = st.items.pop_front()
+		{
+			st.bytes -= w;
+			st.acked += cost(&item, w);
+		}
+		st.last = st.last.max(got);
+		left.done = left.end.is_some() && st.items.is_empty();
+		let results = !st.again.is_empty() && !matches!(left.end, Some(JobMsg::Error { .. }));
+		if left.end.is_some() {
+			// Only its end is said again.
+			st.again = VecDeque::from([st.last]);
+		}
+		if !results {
+			// A job that failed let go of them.
+			for (_, item, _) in st.items.iter_mut().filter(|i| matches!(i.1, Item::Blob { .. })) {
+				*item = Item::Msg(Box::new(nothing()));
+			}
+		}
+		let mut o = fs::OpenOptions::new();
+		let file = o.append(true).open(&p)?;
+		// What a kill cut off in the middle.
+		file.set_len(at as u64)?;
+		(st.out, st.cursor, st.stalled) = (st.last, got, Some(got));
+		st.journal = Some(Journal {
+			file,
+			seq: st.last,
+			pos: left.pos,
+		});
+		let log = Self::new(kill, flow, Some(spool));
+		if results {
+			*lock(&log.results) = Some(if left.moved { aside } else { root }.into());
+		}
+		*lock(&log.st) = st;
+		Ok((log, left))
+	}
+
+	/// Keep what the keeper said; `pos`: how far its index is taken then.
+	pub(crate) fn tape(&self, said: keep::Said, pos: u64) {
+		match said {
+			keep::Said::Msg(m) => _ = self.keep_at(&m, Some(pos)),
+			keep::Said::Output { .. } if lock(&self.st).full => {}
+			keep::Said::Output { .. } if self.crowded() => {
+				lock(&self.st).full = true;
+				self.keep(&dropped(
+					"in more pieces than this node holds for an origin that is away",
+				));
+			}
+			keep::Said::Output { stream, offset, len } => self.keep_range(stream, offset, len, Some(pos)),
+		}
+	}
+
+	/// Whether it takes no more pieces of output until its origin has some.
+	pub(crate) fn crowded(&self) -> bool {
+		lock(&self.st).bytes > RANGES_BYTES
+	}
+
+	/// Whether the results were kept on this node already, by a daemon before this one.
+	pub(crate) fn kept_results(&self) -> bool {
+		let st = lock(&self.st);
+		let kept = |i: &(u32, Item, usize)| matches!(&i.1, Item::Msg(m) if matches!(**m, JobMsg::Kept { .. }));
+		!st.again.is_empty() && st.items.iter().any(kept)
+	}
+
+	/// Whether the job brought back other results than a daemon before this one sent.
+	pub(crate) fn differs(&self) -> bool {
+		std::mem::take(&mut lock(&self.st).differs)
+	}
+
+	/// Whether a later daemon goes on with the job.
+	pub(crate) fn stays(&self) -> bool {
+		self.spool.as_ref().is_some_and(|s| s.stays.load(Ordering::Relaxed))
+	}
+
+	/// The job is over, and no later daemon needs to know.
+	pub(crate) fn forget(&self) {
+		if let Some(sp) = &self.spool {
+			lock(&self.st).journal = None;
+			sp.stays.store(false, Ordering::Relaxed);
+			let _ = fs::remove_dir_all(&sp.dir);
+		}
+	}
+
+	fn dir(&self) -> &Path {
+		self.spool.as_ref().map_or(Path::new(""), |s| &s.dir)
+	}
+
 	/// Whether it belongs to a detached job: it goes on without its origin.
 	pub(crate) fn detached(&self) -> bool {
 		self.spool.is_some()
@@ -242,19 +537,15 @@ impl Log {
 	/// unacknowledged the job is stopped. For a detached job it waits for nothing but the disk.
 	pub(crate) async fn send(self: &Arc<Self>, tx: &FrameTx, dest: &str, job: JobId, msg: JobMsg) {
 		if let Some(sp) = self.spool.as_ref().filter(|_| !lock(&self.st).closed) {
+			let kept = lock(&self.st).journal.is_some();
 			match msg {
-				JobMsg::Output { stream, data } => self.spool_output(sp, stream, data).await,
+				// The file is the keeper's.
+				JobMsg::Output { stream, data } if !kept => self.spool_output(sp, stream, data).await,
 				msg => {
 					self.keep(&msg);
 				}
 			}
-			let idle = {
-				let mut st = lock(&self.st);
-				!st.closed && st.stalled.is_none() && !std::mem::replace(&mut st.replaying, true)
-			};
-			if idle {
-				self.start(tx.clone(), dest.into(), job, sp.reach.clone());
-			}
+			self.go(tx, dest, job);
 			return;
 		}
 		let w = paced(&msg).then(|| weight(&msg));
@@ -271,6 +562,18 @@ impl Log {
 			self.flow.sent(seq, w);
 			let _ = tx.send((dest.into(), JobFrame { job, seq, msg })).await;
 			return;
+		}
+	}
+
+	/// Send what a detached job kept, unless that goes on already or waits for the link.
+	pub(crate) fn go(self: &Arc<Self>, tx: &FrameTx, dest: &str, job: JobId) {
+		let Some(sp) = &self.spool else { return };
+		let idle = {
+			let mut st = lock(&self.st);
+			!st.closed && st.stalled.is_none() && !std::mem::replace(&mut st.replaying, true)
+		};
+		if idle {
+			self.start(tx.clone(), dest.into(), job, sp.reach.clone());
 		}
 	}
 
@@ -303,22 +606,19 @@ impl Log {
 		let len = data.len();
 		if len > 0 {
 			match sp.put(data).await {
-				Ok(offset) => self.keep_range(stream, offset, len),
+				Ok(offset) => self.keep_range(stream, offset, len, None),
 				Err(e) => why = Some(format!("that this node cannot write ({e})")),
 			}
 		}
 		if let Some(why) = why {
 			lock(&self.st).full = true;
-			self.keep(&JobMsg::Output {
-				stream: Stream::Stderr,
-				data: format!("shared-compute: output {why} is dropped from here on\n").into_bytes(),
-			});
+			self.keep(&dropped(&why));
 		}
 	}
 
 	/// Keep an `Output` that is `len` bytes of the spool at `offset`; it joins the one before while that has not gone
-	/// out, so a command that writes line by line costs a frame for each [`OUTPUT_CHUNK`].
-	fn keep_range(&self, stream: Stream, offset: u64, len: usize) {
+	/// out, so a command that writes line by line costs a frame for each [`OUTPUT_CHUNK`]. `pos` as for [`Log::tape`].
+	fn keep_range(&self, stream: Stream, offset: u64, len: usize, pos: Option<u64>) {
 		let mut st = lock(&self.st);
 		if st.closed || st.overflowed {
 			return;
@@ -339,7 +639,14 @@ impl Log {
 			&& *l + len <= OUTPUT_CHUNK
 		{
 			*l += len;
+			if let Some((j, pos)) = st.journal.as_mut().zip(pos) {
+				j.pos = pos;
+			}
 			return;
+		}
+		st.write_down(self.dir(), true);
+		if let Some((j, pos)) = st.journal.as_mut().zip(pos) {
+			j.pos = pos;
 		}
 		st.last += 1;
 		let seq = st.last;
@@ -349,17 +656,11 @@ impl Log {
 
 	/// Number `msg` and keep it, unless the job let go of its frames.
 	fn keep(&self, msg: &JobMsg) -> u32 {
+		self.keep_at(msg, None)
+	}
+
+	fn keep_at(&self, msg: &JobMsg, pos: Option<u64>) -> u32 {
 		let results = lock(&self.results).is_some();
-		let mut st = lock(&self.st);
-		st.last += 1;
-		let seq = st.last;
-		if self.spool.is_none() {
-			st.out = seq;
-		}
-		st.exited |= matches!(msg, JobMsg::Exited { .. });
-		if st.closed || st.overflowed {
-			return seq;
-		}
 		let item = match (msg, results) {
 			(
 				JobMsg::Blob {
@@ -377,11 +678,33 @@ impl Log {
 			},
 			_ => Item::Msg(Box::new(msg.clone())),
 		};
-		let w = match &item {
-			Item::Blob { path, .. } => 256 + path.len(),
-			Item::Output { .. } => RANGE,
-			Item::Msg(m) => weight(m),
-		};
+		let mut st = lock(&self.st);
+		if st.differs {
+			return st.last;
+		}
+		if let Some(seq) = st.again.pop_front() {
+			let i = st.items.partition_point(|x| x.0 < seq);
+			let was = st.items.get(i).and_then(|x| to_cbor(&x.1).ok());
+			if was.is_none() || was != to_cbor(&item).ok() {
+				st.differs = true;
+				st.again.clear();
+			}
+			return seq;
+		}
+		st.write_down(self.dir(), true);
+		if let Some((j, pos)) = st.journal.as_mut().zip(pos) {
+			j.pos = pos;
+		}
+		st.last += 1;
+		let seq = st.last;
+		if self.spool.is_none() {
+			st.out = seq;
+		}
+		st.exited |= matches!(msg, JobMsg::Exited { .. });
+		if st.closed || st.overflowed {
+			return seq;
+		}
+		let w = held_weight(&item);
 		st.items.push_back((seq, item, w));
 		st.bytes += w;
 		if st.bytes > FRAME_BYTES {
@@ -391,6 +714,7 @@ impl Log {
 			st.bytes = 0;
 			set_kill(&self.kill, Kill::Overflow);
 		}
+		st.write_down(self.dir(), false);
 		seq
 	}
 
@@ -426,6 +750,7 @@ impl Log {
 		if let Some(r) = &mut *lock(&self.results) {
 			*r = root.to_path_buf();
 		}
+		lock(&self.st).note(self.dir(), Line::Moved);
 	}
 
 	/// The job lets go of its results: once this returns, no replay reads them, every replay is stopped (and the
@@ -554,12 +879,16 @@ impl Log {
 	/// The origin has every frame up to `seq`.
 	pub(crate) fn got(&self, seq: u32) {
 		let mut st = lock(&self.st);
-		while st.items.front().is_some_and(|i| i.0 <= seq) {
-			if let Some((_, item, w)) = st.items.pop_front() {
-				st.bytes -= w;
-				st.acked += cost(&item, w);
-				st.stuck = 0;
-			}
+		let held = st.items.len();
+		while st.items.front().is_some_and(|i| i.0 <= seq)
+			&& let Some((_, item, w)) = st.items.pop_front()
+		{
+			st.bytes -= w;
+			st.acked += cost(&item, w);
+			st.stuck = 0;
+		}
+		if st.items.len() < held {
+			st.note(self.dir(), Line::Got(seq));
 		}
 		if st.ended && st.items.is_empty() {
 			self.released.send_replace(true);
@@ -689,6 +1018,10 @@ impl Log {
 						}
 						st.spent += c;
 					}
+					if seq > st.out {
+						// From here on a later daemon must send these bytes under this number.
+						st.write_down(self.dir(), true);
+					}
 					(st.out, st.cursor) = (st.out.max(seq), seq);
 					self.flow.sent(seq, room);
 					(seq, Some(item), 0)
@@ -758,7 +1091,7 @@ impl Log {
 }
 
 /// `len` bytes of `p` from `offset`, never through a link.
-fn read_at(p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_at(p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
 	let mut f = fsx::open_nofollow(p)?;
 	f.seek(SeekFrom::Start(offset))?;
 	let mut data = vec![0; len];

@@ -133,7 +133,7 @@ impl Paths {
 	pub fn running_jobs(&self) -> PathBuf {
 		self.state_dir.join("running")
 	}
-	/// Output of detached jobs running here that their origin does not have yet: one file each.
+	/// Detached jobs running here, a folder each: the output their origin does not have yet, and what their keeper needs.
 	pub fn spool(&self) -> PathBuf {
 		self.state_dir.join("spool")
 	}

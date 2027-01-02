@@ -137,7 +137,7 @@ pub const JOB_SCOPE_PREFIX: &str = "sc-job-";
 
 /// A delegated Linux cgroup v2 setup usable to isolate each non-podman job in a scope of its own and kill it through
 /// `cgroup.kill`. Always `None` on other operating systems or where no subtree is delegated to this user.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CgroupKill {
 	/// Path to `systemd-run`.
 	pub systemd_run: PathBuf,
@@ -160,6 +160,14 @@ impl CgroupKill {
 	/// A new job scope's unit name.
 	pub fn unit(&self) -> String {
 		format!("{JOB_SCOPE_PREFIX}{}-{}", self.tag, sc_proto::MsgId::random())
+	}
+
+	/// The same setup for one job that outlives the daemon: [`CgroupKill::kill_leftovers`] of it reaches only that job.
+	pub fn of_job(&self, job: &str) -> Self {
+		Self {
+			tag: format!("{}-{job}", self.tag),
+			..self.clone()
+		}
 	}
 
 	/// Whether the user manager `systemd-run` talks to is still there.
@@ -196,15 +204,14 @@ impl CgroupKill {
 	}
 
 	/// Kill every process in this node's job scopes that an earlier daemon left (never another node's), and remove
-	/// the start tokens it left; returns how many scopes it killed. Call before any job runs.
-	pub fn kill_leftovers(&self) -> usize {
+	/// the start tokens it left, but for the jobs of `spare` ([`CgroupKill::of_job`]); returns how many scopes it killed.
+	/// Call before any job runs.
+	pub fn kill_leftovers(&self, spare: &[String]) -> usize {
+		let spared: Vec<Self> = spare.iter().map(|j| self.of_job(j)).collect();
+		let own = |name: &str| self.own_scope(name) && !spared.iter().any(|s| s.own_scope(name));
 		for e in std::fs::read_dir(self.token_dir()).into_iter().flatten().flatten() {
 			let name = e.file_name();
-			if name
-				.to_str()
-				.and_then(|n| n.strip_suffix(".started"))
-				.is_some_and(|n| self.own_scope(n))
-			{
+			if name.to_str().and_then(|n| n.strip_suffix(".started")).is_some_and(own) {
 				let _ = std::fs::remove_file(e.path());
 			}
 		}
@@ -214,7 +221,7 @@ impl CgroupKill {
 		// A daemon a job restarted without escaping its scope sits in it: never kill that one.
 		let me = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
 		dir.flatten()
-			.filter(|e| self.own_scope(&e.file_name().to_string_lossy()))
+			.filter(|e| own(&e.file_name().to_string_lossy()))
 			.filter(|e| !me.lines().any(|l| Path::new(l).ends_with(e.file_name())))
 			.filter(|e| kill_cgroup(&e.path()))
 			.count()
@@ -237,8 +244,19 @@ impl CgroupKill {
 /// faster than that outlives it. Never this process. Call it before `pid` is reaped, so its id cannot have been
 /// reused. Returns how many it killed.
 pub fn kill_marked(pid: u32, mark: &str) -> usize {
+	let leader = sysinfo::Pid::from_u32(pid);
+	sweep(|p| p.environ().iter().any(|e| e == mark) || imp::in_session(p, leader))
+}
+
+/// [`kill_marked`] for every command whose [`RUN_MARK`] begins with `prefix`, when nothing is left that knows their ids.
+pub fn kill_marked_as(prefix: &str) -> usize {
+	let mark = format!("{RUN_MARK}={prefix}");
+	sweep(|p| p.environ().iter().any(|e| e.to_string_lossy().starts_with(&mark)))
+}
+
+fn sweep(hit: impl Fn(&sysinfo::Process) -> bool) -> usize {
 	use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
-	let (me, leader) = (sysinfo::Pid::from_u32(std::process::id()), sysinfo::Pid::from_u32(pid));
+	let me = sysinfo::Pid::from_u32(std::process::id());
 	let what = ProcessRefreshKind::nothing()
 		.with_environ(UpdateKind::Always)
 		.without_tasks();
@@ -250,7 +268,7 @@ pub fn kill_marked(pid: u32, mark: &str) -> usize {
 			.processes()
 			.values()
 			.filter(|p| p.pid() != me && p.status() != ProcessStatus::Zombie)
-			.filter(|p| p.environ().iter().any(|e| e == mark) || imp::in_session(p, leader))
+			.filter(|p| hit(p))
 			.collect();
 		if hits.is_empty() {
 			break;
@@ -289,7 +307,11 @@ mod tests {
 			assert!(!mine.own_scope(other), "{other}");
 		}
 		assert!(!cg("").own_scope("sc-job--ff.scope"), "no tag sweeps nothing");
-		assert_eq!(cg("").kill_leftovers(), 0);
+		assert_eq!(cg("").kill_leftovers(&[]), 0);
+		let (kept, other) = (mine.of_job("aa").unit(), mine.of_job("ab"));
+		assert!(mine.own_scope(&format!("{kept}.scope")));
+		assert!(mine.of_job("aa").own_scope(&format!("{kept}.scope")));
+		assert!(!other.own_scope(&format!("{kept}.scope")));
 	}
 
 	/// A start removes the start tokens of this node's scopes that a crash or a cancelled job left, never another's.
@@ -310,7 +332,11 @@ mod tests {
 		for t in [&a, &b] {
 			std::fs::write(t, "").unwrap();
 		}
-		assert_eq!(mine.kill_leftovers(), 0);
+		let kept = mine.of_job("aa");
+		let k = mine.started_token(&kept.scope_dir(&kept.unit()));
+		std::fs::write(&k, "").unwrap();
+		assert_eq!(mine.kill_leftovers(&["aa".into()]), 0);
+		assert!(k.exists(), "a job that goes on keeps its token");
 		assert!(!a.exists() && b.exists());
 	}
 

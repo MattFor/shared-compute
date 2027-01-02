@@ -3,6 +3,7 @@
 use crate::admit::{self, Charge, Reading, Room};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
+use crate::keep::{self, Control, Keepers, Orders, View};
 use crate::live::Live;
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
@@ -20,12 +21,13 @@ use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
 	Requirement, Slots, StashEntry, now_ms,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, watch};
 
@@ -45,6 +47,8 @@ const BATCH_BYTES: usize = 256 << 10;
 const PARTS_WAIT: Duration = Duration::from_secs(60);
 /// A job waiting for room looks again at least this often (and at once when a job ends or a reading arrives).
 const RECHECK: Duration = Duration::from_secs(5);
+/// Faults of this daemon at one job with a keeper, after which the job fails.
+pub(crate) const FAULTS: u32 = 3;
 /// The end of a detached job its origin has not acknowledged goes out again this often.
 const REPEAT: Duration = Duration::from_secs(60);
 /// Most bytes of files written in one piece of blocking work.
@@ -95,6 +99,10 @@ struct Shared {
 	gpus: Arc<Gpus>,
 	/// Takes no new jobs; waiting ones are refused when it turns true.
 	drain: watch::Sender<bool>,
+	/// What starts the keepers of detached jobs; without it each runs in this daemon.
+	keepers: OnceLock<Keepers>,
+	/// The daemon stops, and leaves the jobs under a keeper to the next one.
+	leaving: AtomicBool,
 }
 
 /// Kept results being written: item id, the origin's group, bytes.
@@ -194,6 +202,16 @@ struct Entry {
 	flow: Arc<Flow>,
 	/// The frames sent and not yet acknowledged, for an origin that may take the job up again (`JobSpec.resume`).
 	log: Option<Arc<Log>>,
+	/// Once it has a keeper: the job goes on without this daemon.
+	kept: Option<KeptAt>,
+}
+
+/// Where a job with a keeper is: the keeper's folder and what it was asked, and the job's scratch folder, if any.
+#[derive(Clone)]
+struct KeptAt {
+	dir: PathBuf,
+	control: Arc<Mutex<Control>>,
+	scratch: PathBuf,
 }
 
 impl Entry {
@@ -203,6 +221,70 @@ impl Entry {
 		let max = self.boxed_s.map_or(max, |b| max.min(b));
 		self.timeout_s.map_or(max, |t| t.min(max))
 	}
+}
+
+/// What a later daemon needs of a job under a keeper: no command and no environment.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Record {
+	origin: String,
+	/// Without its command and environment.
+	spec: JobSpec,
+	command: String,
+	started_ms: u64,
+	root: PathBuf,
+	/// The manifest synced to `root`, of a job that shares it.
+	digest: InStep,
+	locks: Vec<String>,
+	gpus: GpusHeld,
+	runner: Option<String>,
+	/// Its place among the slots, or the CPUs it is pinned to and what it is charged (CPUs, MB).
+	cpu_slot: Option<usize>,
+	cpus: Vec<usize>,
+	charge: (u32, u64),
+	boxed_s: Option<u64>,
+}
+
+/// The GPUs of a job, and whether it has them for itself.
+pub(crate) type GpusHeld = (Vec<String>, bool);
+
+/// Whose job a keeper runs.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Owner {
+	/// Another node's.
+	Other(Box<Record>),
+	/// One of this node's own, run in place.
+	Here(Box<crate::origin::Here>),
+}
+
+/// How a job task begins: with a `Submit`, or with a job that a keeper runs since a daemon before this one.
+enum Begin {
+	Submitted(Arc<JobSpec>, Box<FrameRx>),
+	Kept(Box<TakenOver>),
+}
+
+struct TakenOver {
+	held: Record,
+	kept: View,
+	left: crate::resume::Left,
+	claim: Claim,
+	/// Where its results are when it let go of its workspace.
+	aside: PathBuf,
+	/// How often this daemon failed at it.
+	faults: u32,
+}
+
+/// What a job that was taken over holds of this node, as its task takes it.
+struct Claim {
+	node: Option<NodeClaim>,
+	guards: Option<Guards>,
+	runner: Option<RunnerInUse>,
+	ws: Option<WsHold>,
+}
+
+enum NodeClaim {
+	Slot(Option<OwnedSemaphorePermit>, Option<usize>),
+	Room(u64),
 }
 
 /// A runner's jobs hold `lock` for reading, its idle stop for writing: no job runs on a VM that goes down.
@@ -315,7 +397,18 @@ pub(crate) struct Guards {
 	gpus: Option<gpu::Taken>,
 }
 
+impl Want {
+	/// Its exclusive locks.
+	pub(crate) fn ids(&self) -> &[String] {
+		&self.ids
+	}
+}
+
 impl Guards {
+	pub(crate) fn gpus(&self) -> GpusHeld {
+		self.gpus.as_ref().map(gpu::Taken::held).unwrap_or_default()
+	}
+
 	/// `env` with the variable that shows the job its GPUs only, unless the job sets it itself.
 	pub(crate) fn env(&self, mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
 		if let Some((k, v)) = self.gpus.as_ref().and_then(gpu::Taken::env) {
@@ -345,6 +438,22 @@ impl LocalLocks {
 	/// This node takes no new jobs, its own agents' too.
 	pub(crate) fn draining(&self) -> bool {
 		*self.0.drain.borrow()
+	}
+
+	/// What starts the keepers of detached jobs here, where there are any.
+	pub(crate) fn keepers(&self) -> Option<&Keepers> {
+		self.0.keepers.get()
+	}
+
+	/// What a job holds that a keeper runs since a daemon before this one.
+	pub(crate) fn hold(
+		&self,
+		locks: &[String],
+		gpus: &GpusHeld,
+		runner: Option<&str>,
+	) -> (Guards, Option<RunnerInUse>) {
+		let runner = runner.and_then(|r| self.0.claim_runner(r));
+		(self.0.claim_devices(locks, gpus), runner)
 	}
 
 	/// Wait until this node drains.
@@ -380,9 +489,10 @@ impl Executor {
 		// choosing, slots mode takes a slot of the semaphore. Each keeps its own ceiling.
 		let slots_max = in_mode(&cfg, Admit::Slots).ceiling(run::ncpus());
 		let pins = run::ncpus() as usize;
-		clear_scratch(&cfg.workdir(&paths));
-		// The output of detached jobs that ended with the daemon before this one.
-		let _ = fs::remove_dir_all(paths.spool());
+		// What ended with the daemon before this one; [`Executor::take_over`] takes the jobs of keepers.
+		let kept = keep::kept_jobs(&paths);
+		clear_scratch(&cfg.workdir(&paths), &kept);
+		clear_spool(&paths.spool(), &kept);
 		Self {
 			s: Arc::new(Shared {
 				load_jobs: Mutex::new(Arc::new(in_mode(&cfg, Admit::Load))),
@@ -409,6 +519,8 @@ impl Executor {
 				cgroup_kill: Mutex::new(None),
 				gpus: Arc::default(),
 				drain: watch::channel(false).0,
+				keepers: OnceLock::new(),
+				leaving: AtomicBool::new(false),
 			}),
 		}
 	}
@@ -459,6 +571,15 @@ impl Executor {
 		self.s.cfg.set(cfg);
 		self.s.set_slots(slots.ceiling(run::ncpus()));
 		self.set_admit(admit);
+		let jobs = self.s.cfg();
+		let kept: Vec<_> = lock(&self.s.st).jobs.values().filter_map(|e| e.kept.clone()).collect();
+		for k in kept {
+			if let Err(e) = keep::tell(&k.dir, &k.control, |c| {
+				(c.log_mb, c.grace_s) = (jobs.jobs.detach_log_mb, jobs.jobs.detach_grace_s);
+			}) {
+				tracing::warn!("telling a keeper of new settings: {e:#}");
+			}
+		}
 	}
 
 	#[cfg(all(test, unix))]
@@ -624,6 +745,7 @@ impl Executor {
 						boxed_s: None,
 						flow,
 						log,
+						kept: None,
 					},
 				);
 				drop(st);
@@ -631,9 +753,8 @@ impl Executor {
 					self.s.clone(),
 					job,
 					origin.to_string(),
-					Arc::new(spec),
+					Begin::Submitted(Arc::new(spec), Box::new(frx)),
 					group.cloned(),
-					frx,
 					kill,
 				));
 			}
@@ -695,14 +816,7 @@ impl Executor {
 	/// `node` is reachable again: each replay to it that stopped while the link was down goes on from where it
 	/// stopped (DESIGN.md, Jobs, Restarts). A held job sends nothing else that would show the gap.
 	pub fn node_up(&self, node: &str) {
-		let st = lock(&self.s.st);
-		for (job, e) in st.jobs.iter().filter(|(_, e)| e.origin == node) {
-			if let Some(log) = &e.log
-				&& log.wake()
-			{
-				log.start(self.s.tx.clone(), node.into(), *job, self.s.reachable.clone());
-			}
-		}
+		self.s.node_up(node);
 	}
 
 	/// Whether this node would accept `spec` from `origin` right now (slots, needs, memory, disk, freshness, and a
@@ -768,13 +882,62 @@ impl Executor {
 		lock(&self.s.st).jobs.get(&job).map(|e| e.frames.held())
 	}
 
-	/// Kill a job running here.
+	/// Kill a job running here, but for one that is left to the next daemon.
 	pub fn cancel(&self, job: JobId) -> bool {
 		lock(&self.s.st)
 			.jobs
 			.get(&job)
+			.filter(|e| !self.s.left(e))
 			.map(|e| set_kill(&e.kill, Kill::Cancel))
 			.is_some()
+	}
+
+	/// The daemon stops, and another one follows: jobs under a keeper go on, and cancels pass them by. Returns the jobs
+	/// that end with this daemon.
+	pub fn hand_over(&self) -> Vec<JobSummary> {
+		self.s.leaving.store(true, Ordering::SeqCst);
+		let left: HashSet<String> = lock(&self.s.st)
+			.jobs
+			.iter()
+			.filter(|(_, e)| self.s.left(e))
+			.map(|(j, _)| j.to_string())
+			.collect();
+		self.running().into_iter().filter(|j| !left.contains(&j.job)).collect()
+	}
+
+	/// Jobs a stop waits for: all but the ones left to the next daemon.
+	pub fn stopping(&self) -> usize {
+		lock(&self.s.st).jobs.values().filter(|e| !self.s.left(e)).count()
+	}
+
+	/// Run each detached job under a keeper from now on: `exe keep DIR` must run [`crate::keep`]. Where that cannot be,
+	/// they run in this daemon.
+	pub fn set_keeper(&self, exe: PathBuf) {
+		match Keepers::new(exe, &self.s.paths) {
+			Ok(k) => _ = self.s.keepers.set(k),
+			Err(e) => tracing::info!("detached jobs end with this daemon: {e:#}"),
+		}
+	}
+
+	/// Go on with the jobs that the daemon before this one gave to a keeper (DESIGN.md, Jobs, Keepers). What they hold is
+	/// taken before this returns, so call it once, before any other job can come, and after the settings above.
+	pub fn take_over(&self) {
+		for job in keep::kept_jobs(&self.s.paths) {
+			let dir = self.s.paths.spool().join(job.to_string());
+			let owner = keep::left::<Owner>(&dir);
+			if let Some(Owner::Here(_)) = owner {
+				continue;
+			}
+			let cg = lock(&self.s.cgroup_kill).clone();
+			let taken = match owner {
+				Some(Owner::Other(h)) if self.s.cfg().jobs.resume => self.s.clone().take_over(job, *h, cg.as_ref(), 0),
+				_ => Err(anyhow::anyhow!("it cannot be taken up")),
+			};
+			if let Err(e) = taken {
+				tracing::warn!("job {} of the daemon before this one is lost: {e:#}", job.short());
+				keep::end(&dir, job, cg.as_ref());
+			}
+		}
 	}
 
 	/// Run `stop` for runner capabilities idle longer than their `stop_idle_min`; the daemon calls it every minute.
@@ -824,6 +987,192 @@ impl Shared {
 	/// The config in force.
 	fn cfg(&self) -> Arc<Config> {
 		self.cfg.get()
+	}
+
+	/// Whether a stop leaves `e` to the next daemon.
+	fn left(&self, e: &Entry) -> bool {
+		e.kept.is_some() && self.leaving.load(Ordering::SeqCst)
+	}
+
+	/// See [`Executor::take_over`].
+	fn take_over(self: Arc<Self>, job: JobId, h: Record, cg: Option<&os::CgroupKill>, faults: u32) -> Result<()> {
+		if !is_name(&h.origin) || !h.root.is_absolute() {
+			bail!("its record does not read")
+		}
+		let kill: KillTx = Arc::new(watch::channel(None).0);
+		let (flow, limit) = (Flow::new(h.spec.window), run::limit(0));
+		let dir = self.paths.spool().join(job.to_string());
+		let mut kept = View::open(&dir, job, cg, &limit)?;
+		let spool = Spool::open(&dir, self.detach_log_mb.clone(), self.reachable.clone())?;
+		let aside = h.root.with_file_name(format!("{SCRATCH}{job}"));
+		let (log, left) = Log::restore(kill.clone(), flow.clone(), spool, &h.root, &aside)?;
+		if left.done {
+			log.forget();
+			return Ok(());
+		}
+		let runs = left.end.is_none() && !kept.over();
+		if left.end.is_none() {
+			kept.skip_to(left.pos)?;
+		}
+		let log = Arc::new(log);
+		let origin = h.origin.clone();
+		let held = Claim {
+			node: runs.then(|| self.claim_node(&h)),
+			guards: runs.then(|| self.claim_devices(&h.locks, &h.gpus)),
+			runner: h.runner.as_ref().filter(|_| runs).and_then(|r| self.claim_runner(r)),
+			ws: (!left.moved && !matches!(left.end, Some(JobMsg::Error { .. })))
+				.then(|| self.claim_workspace(&h))
+				.flatten()
+				.map(Arc::new),
+		};
+		lock(&self.st).jobs.insert(
+			job,
+			Entry {
+				origin: origin.clone(),
+				frames: run::frame_queue().0,
+				open: false,
+				manifest_bytes: 0,
+				started: true,
+				kill: kill.clone(),
+				summary: JobSummary {
+					job: job.to_string(),
+					origin: origin.clone(),
+					executor: self.cfg().name.clone(),
+					command: h.command.clone(),
+					state: if runs { "running" } else { "held" }.into(),
+					started_ms: h.started_ms,
+					..Default::default()
+				},
+				timeout_s: h.spec.timeout_s,
+				limit,
+				group_s: 0,
+				boxed_s: h.boxed_s,
+				flow,
+				log: Some(log),
+				kept: Some(KeptAt {
+					dir,
+					control: kept.control(),
+					scratch: aside.clone(),
+				}),
+			},
+		);
+		tracing::info!("job {} of {origin} goes on under its keeper", job.short());
+		let taken = Box::new(TakenOver {
+			held: h,
+			kept,
+			left,
+			claim: held,
+			aside,
+			faults,
+		});
+		tokio::spawn(job_task(self, job, origin, Begin::Kept(taken), None, kill));
+		Ok(())
+	}
+
+	/// A fault in this daemon's half of a job ended that half, and its keeper goes on: begin again from its folder, as a
+	/// new daemon would.
+	async fn follow_again(self: &Arc<Self>, job: JobId, origin: &str, at: &KeptAt, faults: u32) {
+		let cg = lock(&self.cgroup_kill).clone();
+		let taken = match keep::left::<Owner>(&at.dir) {
+			Some(Owner::Other(h)) => self.clone().take_over(job, *h, cg.as_ref(), faults),
+			_ => Err(anyhow::anyhow!("its record does not read")),
+		};
+		match taken {
+			Ok(()) => self.node_up(origin),
+			Err(e) => {
+				let reason = format!("this node's daemon failed at it: {e:#}");
+				let (at, msg) = (at.clone(), JobMsg::Error { reason, lost: true });
+				let end = move || {
+					keep::end(&at.dir, job, cg.as_ref());
+					let _ = fs::remove_dir_all(at.scratch);
+				};
+				let _ = tokio::task::spawn_blocking(end).await;
+				let _ = self.tx.send((origin.into(), JobFrame { job, seq: 0, msg })).await;
+			}
+		}
+	}
+
+	/// See [`Executor::node_up`].
+	fn node_up(&self, node: &str) {
+		let st = lock(&self.st);
+		for (job, e) in st.jobs.iter().filter(|(_, e)| e.origin == node) {
+			if let Some(log) = &e.log
+				&& log.wake()
+			{
+				log.start(self.tx.clone(), node.into(), *job, self.reachable.clone());
+			}
+		}
+	}
+
+	/// Count a job that runs already, also past what this node allows now.
+	fn claim_node(&self, h: &Record) -> NodeClaim {
+		let mut st = lock(&self.st);
+		if self.load() {
+			let id = st.next_ticket;
+			st.next_ticket += 1;
+			for i in &h.cpus {
+				if let Some(p) = st.pins.get_mut(*i) {
+					*p += 1;
+				}
+			}
+			let ask = admit::Ask {
+				cpus: h.charge.0,
+				mem_mb: h.charge.1,
+			};
+			let charge = Charge {
+				ask,
+				started: Some(self.now()),
+			};
+			let cpus = h.cpus.clone();
+			st.admitted.insert(id, Held { charge, cpus });
+			return NodeClaim::Room(id);
+		}
+		if let Some(i) = h.cpu_slot.filter(|i| *i < run::ncpus() as usize * 64) {
+			if st.cpu_slots.len() <= i {
+				st.cpu_slots.resize(i + 1, false);
+			}
+			st.cpu_slots[i] = true;
+		}
+		let permit = self.slots.clone().try_acquire_owned().ok().or_else(|| {
+			lock(&self.slots_max).1 += 1;
+			self.slots.add_permits(1);
+			self.slots.clone().try_acquire_owned().ok()
+		});
+		NodeClaim::Slot(permit, h.cpu_slot)
+	}
+
+	fn claim_devices(&self, locks: &[String], gpus: &GpusHeld) -> Guards {
+		let mut st = lock(&self.st);
+		let free = |id: &String| named_lock(&mut st.exclusive, id.clone()).try_lock_owned().ok();
+		Guards {
+			_ids: locks.iter().filter_map(free).collect(),
+			gpus: (!gpus.0.is_empty()).then(|| self.gpus.hold(&gpus.0, gpus.1)),
+		}
+	}
+
+	fn claim_runner(&self, id: &str) -> Option<RunnerInUse> {
+		let u = lock(&self.st).runners.entry(id.into()).or_default().clone();
+		let held = u.lock.clone().try_read_owned().ok()?;
+		Some(RunnerInUse(u, held))
+	}
+
+	fn claim_workspace(&self, h: &Record) -> Option<WsGuard> {
+		let l = lock(&self.st)
+			.workspaces
+			.entry(h.root.clone())
+			.or_default()
+			.lock
+			.clone();
+		let Some(digest) = h.digest else {
+			return l.try_write_owned().ok().map(WsGuard::Alone);
+		};
+		match l.clone().try_write_owned() {
+			Ok(mut w) => {
+				*w = Some(digest);
+				Some(WsGuard::Shared(w.downgrade()))
+			}
+			Err(_) => l.try_read_owned().ok().map(WsGuard::Shared),
+		}
 	}
 
 	/// Slots mode takes `max` jobs at once from now on.
@@ -1284,6 +1633,63 @@ impl Shared {
 		}
 	}
 
+	/// The part of a [`Record`] that the node knows.
+	fn record(&self, job: JobId, slot: &NodeSlot<'_>) -> Record {
+		let st = lock(&self.st);
+		let mut r = Record::default();
+		if let Some(e) = st.jobs.get(&job) {
+			(r.command, r.started_ms) = (e.summary.command.clone(), e.summary.started_ms);
+		}
+		if let NodeSlot::Room(slot) = slot
+			&& let Some(h) = st.admitted.get(&slot.id)
+		{
+			(r.cpus, r.charge) = (h.cpus.clone(), (h.charge.ask.cpus, h.charge.ask.mem_mb));
+		}
+		r
+	}
+
+	/// Give a job whose command may start now to a keeper, which starts it. On an error no keeper has it.
+	#[allow(clippy::too_many_arguments)]
+	async fn give(
+		&self,
+		keepers: &Keepers,
+		job: JobId,
+		log: &Log,
+		j: &Job<'_>,
+		cg: Option<&os::CgroupKill>,
+		limit: &LimitTx,
+		owner: impl FnOnce() -> Record,
+	) -> Result<View> {
+		let dir = self.paths.spool().join(job.to_string());
+		let (orders, control) = {
+			let l = limit.borrow();
+			let jobs = &self.cfg().jobs;
+			let control = Control {
+				secs: l.secs,
+				log_mb: jobs.detach_log_mb,
+				grace_s: jobs.detach_grace_s,
+				..Default::default()
+			};
+			(Orders::of(job, j, cg, &l), control)
+		};
+		// Before the command: a crash from here on finds the frames that went out.
+		log.keep_in(keep::FROM)?;
+		let owner = Owner::Other(Box::new(owner()));
+		match View::start(keepers, &dir, &orders, &owner, control, limit).await {
+			Ok(k) => {
+				if let Some(e) = lock(&self.st).jobs.get_mut(&job) {
+					let (control, scratch) = (k.control(), j.root.with_file_name(format!("{SCRATCH}{job}")));
+					e.kept = Some(KeptAt { dir, control, scratch });
+				}
+				Ok(k)
+			}
+			Err(e) => {
+				log.keep_none();
+				Err(e)
+			}
+		}
+	}
+
 	fn mark_started(&self, job: JobId) {
 		if let Some(entry) = lock(&self.st).jobs.get_mut(&job) {
 			entry.started = true;
@@ -1515,15 +1921,7 @@ impl Drop for Gone<'_> {
 	}
 }
 
-async fn job_task(
-	s: Arc<Shared>,
-	job: JobId,
-	origin: String,
-	spec: Arc<JobSpec>,
-	group: Option<GroupConfig>,
-	frx: FrameRx,
-	kill: KillTx,
-) {
+async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, group: Option<GroupConfig>, kill: KillTx) {
 	let (log, flow) = match lock(&s.st).jobs.get(&job) {
 		Some(e) => (e.log.clone(), e.flow.clone()),
 		None => return,
@@ -1535,15 +1933,38 @@ async fn job_task(
 		origin: &origin,
 		group: group.as_ref(),
 	};
+	let faults = match &begin {
+		Begin::Kept(t) => t.faults,
+		Begin::Submitted(..) => 0,
+	};
 	let mut gone = Gone {
 		s: &s,
 		origin: &origin,
 		job,
 		began: false,
 	};
-	let run = run_job(&s, job, asker, spec.clone(), frx, &kill, &mut sink);
-	let res = sc_config::fault::caught(run).await;
-	let res = res.unwrap_or_else(|why| Err(End::Stop(Stop::Fail(why))));
+	let run = async {
+		match begin {
+			Begin::Submitted(spec, frx) => run_job(&s, job, asker, spec, *frx, &kill, &mut sink).await,
+			Begin::Kept(t) => go_on(&s, job, &origin, *t, &kill, &mut sink).await,
+		}
+	};
+	let res = match sc_config::fault::caught(run).await {
+		Ok(r) => r,
+		Err(why) => {
+			let at = lock(&s.st).jobs.get(&job).and_then(|e| e.kept.clone());
+			if let Some(at) = at.filter(|_| faults < FAULTS) {
+				watcher.abort();
+				if let Some(l) = &log {
+					l.close();
+				}
+				gone.began = true;
+				drop((gone, sink));
+				return s.follow_again(job, &origin, &at, faults + 1).await;
+			}
+			Err(End::Stop(Stop::Fail(why)))
+		}
+	};
 	gone.began = lock(&s.st).jobs.get(&job).is_some_and(|e| e.started);
 	// The grace counts from the job's end.
 	let ended = tokio::time::Instant::now();
@@ -1640,17 +2061,21 @@ async fn job_task(
 			Some((kept, JobMsg::Error { reason, lost }))
 		}
 	};
-	drop(spec);
 	if let Some((kept, msg)) = end {
 		// It waits for its origin now and for nothing here: it is none of the jobs before their start.
 		s.mark_started(job);
 		let until = kept.then_some(over);
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
+	let at = lock(&s.st).jobs.get(&job).and_then(|e| e.kept.clone());
 	drop(gone);
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
 		l.close();
+		l.forget();
+	}
+	if let Some(at) = at {
+		let _ = fs::remove_dir_all(at.scratch);
 	}
 	// After the answer went out: the origin does not wait for this.
 	let s2 = s.clone();
@@ -1900,8 +2325,9 @@ impl Drop for CpuSlot<'_> {
 	}
 }
 
-/// Removes a scratch folder when the job ends.
-struct Scratch(Option<PathBuf>);
+/// Removes a scratch folder when the job ends. One of a job with a keeper outlives a fault and a stop of this daemon:
+/// it goes at the end of [`job_task`].
+struct Scratch(Option<PathBuf>, Option<Arc<Log>>);
 
 /// What a finished job keeps while its origin may still take it up: its slots (a detached job gave them back when its
 /// command ended), its workspace and scratch folder (the results are read again from there). Its exclusive locks are
@@ -1915,12 +2341,16 @@ struct Hold<'a> {
 	ws: Option<WsHold>,
 	scratch: Scratch,
 	root: PathBuf,
-	_slots: Option<(Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>)>,
+	_slots: Option<SlotsHeld<'a>>,
 }
+
+type SlotsHeld<'a> = (Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>);
 
 impl Drop for Scratch {
 	fn drop(&mut self) {
-		if let Some(p) = &self.0 {
+		if let Some(p) = &self.0
+			&& !self.1.as_ref().is_some_and(|l| l.stays())
+		{
 			let _ = fs::remove_dir_all(p);
 		}
 	}
@@ -2174,9 +2604,9 @@ async fn run_job<'a>(
 	let base = now.workdir(&s.paths).join(origin);
 	let (root, scratch) = if spec.no_inputs {
 		let dir = base.join(format!("{SCRATCH}{job}"));
-		(dir.clone(), Scratch(Some(dir)))
+		(dir.clone(), Scratch(Some(dir), sink.log().cloned()))
 	} else {
-		(base.join(&spec.workspace), Scratch(None))
+		(base.join(&spec.workspace), Scratch(None, None))
 	};
 	// Locked before it is made, so eviction never removes a folder a job is about to use.
 	let ws_lock = lock(&s.st).workspaces.entry(root.clone()).or_default().clone();
@@ -2287,12 +2717,49 @@ async fn run_job<'a>(
 	}
 	let cg = lock(&s.cgroup_kill).clone();
 	limit.send_modify(run::Limit::began);
-	let r = run::execute_with(&j, sink, &mut kill, cg.as_ref()).await;
+	let log = sink.log().filter(|l| l.detached()).cloned();
+	// Podman's containers are not the keeper's children.
+	let keepers = s.keepers.get().filter(|_| sb.as_ref().is_none_or(Sandbox::uses_mark));
+	let mut kept = None;
+	if let Some((keepers, log)) = keepers.zip(log.as_ref()) {
+		let owner = || Record {
+			origin: origin.into(),
+			spec: JobSpec {
+				argv: Vec::new(),
+				shell: None,
+				env: BTreeMap::new(),
+				..(*spec).clone()
+			},
+			root: root.clone(),
+			digest,
+			locks: locks.ids.clone(),
+			gpus: exclusive_guards.gpus(),
+			runner: runner.map(|c| c.id.clone()),
+			cpu_slot: cpu_slot.as_ref().map(|c| c.1),
+			boxed_s: matches!(mode, Mode::Sandbox(_)).then_some(boxed_s),
+			..s.record(job, &node_slot)
+		};
+		kept = match s.give(keepers, job, log, &j, cg.as_ref(), &limit, owner).await {
+			Ok(k) => Some(k),
+			Err(e) => {
+				tracing::warn!("job {job:?} ends with this daemon: {e:#}");
+				None
+			}
+		};
+	}
+	let r = match &mut kept {
+		Some(k) => {
+			// The keeper has the time limit.
+			timer.0.abort();
+			follow(s, job, origin, k, sink, &mut kill).await
+		}
+		None => run::execute_with(&j, sink, &mut kill, cg.as_ref()).await,
+	};
 	drop(in_use);
 	drop(exclusive_guards);
 	let mut slots = Some((cpu_slot, node_slot, group_slot));
 	// Its origin may be away for long: only the workspace waits for it, not the next job.
-	if sink.log().is_some_and(|l| l.detached()) {
+	if log.is_some() {
 		slots = None;
 		s.ended.notify_one();
 	}
@@ -2311,10 +2778,126 @@ async fn run_job<'a>(
 		late
 	});
 
+	let folder = (root, scratch, ws, hashes);
+	bring_back(s, job, (origin, group), &spec, folder, slots, &mut kill, sink).await
+}
+
+/// Send what a job's keeper says, until the job is over.
+async fn follow(
+	s: &Shared,
+	job: JobId,
+	origin: &str,
+	kept: &mut View,
+	sink: &Sink,
+	kill: &mut KillRx,
+) -> Result<(), Stop> {
+	let Some(log) = sink.log() else { return Ok(()) };
+	loop {
+		sc_config::fault::inject("follow");
+		// The output is on disk: what the origin does not take waits there, until the command ended.
+		while log.crowded() && !kept.over() && run::or_kill(kill, tokio::time::sleep(POLL)).await.is_ok() {}
+		match kept.next(kill).await {
+			Ok(new) => {
+				for (said, pos) in new {
+					log.tape(said, pos);
+				}
+				log.go(&s.tx, origin, job);
+			}
+			Err(how) => return how,
+		}
+	}
+}
+
+/// [`run_job`] for a job that a daemon before this one gave to a keeper: to its end, or only until its origin has it.
+async fn go_on<'a>(
+	s: &'a Arc<Shared>,
+	job: JobId,
+	origin: &str,
+	t: TakenOver,
+	kill_tx: &KillTx,
+	sink: &mut Sink,
+) -> Result<Hold<'a>, End> {
+	let TakenOver {
+		held: h,
+		mut kept,
+		left,
+		claim,
+		aside,
+		..
+	} = t;
+	let (spec, root) = (Arc::new(h.spec), h.root);
+	let own = if spec.no_inputs { Some(root.clone()) } else { None };
+	match left.end {
+		Some(JobMsg::Error { reason, lost: true }) => return Err(lost(reason)),
+		Some(JobMsg::Error { reason, .. }) => return Err(fail(reason)),
+		Some(_) => {
+			let at = if left.moved { aside.clone() } else { root.clone() };
+			let results = sink.log().filter(|_| !spec.keep_remote).map(|l| l.results_from(&at));
+			return Ok(Hold {
+				_results: results,
+				ws: claim.ws,
+				scratch: Scratch(own.or(left.moved.then_some(aside)), sink.log().cloned()),
+				root,
+				_slots: None,
+			});
+		}
+		None => {}
+	}
+	// A folder that another job has, which cannot be, or that is gone.
+	let Some(ws) = claim.ws else {
+		return Err(lost("its workspace is not free after a restart of this node's daemon"));
+	};
+	let scratch = Scratch(own, sink.log().cloned());
+	let mut kill = kill_tx.subscribe();
+	let slots = claim.node.map(|n| match n {
+		NodeClaim::Slot(p, i) => (i.map(|i| CpuSlot(s, i)), NodeSlot::Slot(Permit(s, p))),
+		NodeClaim::Room(id) => (
+			None,
+			NodeSlot::Room(RoomSlot {
+				s,
+				id,
+				list: String::new(),
+				width: 0,
+			}),
+		),
+	});
+	let r = follow(s, job, origin, &mut kept, sink, &mut kill).await;
+	drop((claim.runner, claim.guards, slots));
+	s.ended.notify_one();
+	r?;
+	let hashes = match spec.no_inputs {
+		true => HashCache::memory(),
+		false => HashCache::load(&root.with_file_name(format!("{}.hashes.jsonl", spec.workspace))),
+	};
+	bring_back(
+		s,
+		job,
+		(origin, None),
+		&spec,
+		(root, scratch, ws, hashes),
+		None,
+		&mut kill,
+		sink,
+	)
+	.await
+}
+
+/// Send the results of a job whose command ended, or keep them here.
+#[allow(clippy::too_many_arguments)]
+async fn bring_back<'a>(
+	s: &'a Arc<Shared>,
+	job: JobId,
+	(origin, group): (&str, Option<&GroupConfig>),
+	spec: &Arc<JobSpec>,
+	(root, scratch, ws, mut hashes): (PathBuf, Scratch, WsHold, HashCache),
+	slots: Option<SlotsHeld<'a>>,
+	kill: &mut KillRx,
+	sink: &mut Sink,
+) -> Result<Hold<'a>, End> {
 	s.set_state(job, "returning");
 	let files = {
 		let (spec, root, ws) = (spec.clone(), root.clone(), ws.clone());
-		reading(&mut kill, move || {
+		reading(kill, move || {
 			let _ws = ws;
 			let files = collect(&spec, &root, &mut hashes)?;
 			// Only a cache: a full disk must not cost a finished job its results.
@@ -2327,24 +2910,32 @@ async fn run_job<'a>(
 		.map_err(|e| fail(format!("collecting results: {e:#}")))?
 	};
 	// Dropped before `ws` on every way out: results are read again only under the workspace lock, processes dead.
-	let results = if spec.keep_remote {
+	let results = if spec.keep_remote && sink.log().is_some_and(|l| l.kept_results()) {
+		None
+	} else if spec.keep_remote {
 		let (s, origin, group) = (s.clone(), origin.to_string(), group.cloned());
 		let (root, scratch, ws) = (root.clone(), spec.no_inputs, ws.clone());
-		let entry = blocking(&mut kill, move |stop| {
+		let entry = blocking(kill, move |stop| {
 			let _ws = ws;
 			keep(&s, (&origin, group.as_ref()), job, (&root, &files, scratch), stop)
 		})
 		.await?
 		.map_err(|e| fail(format!("keeping: {e:#}")))?;
-		or_kill(&mut kill, sink.send(JobMsg::Kept { entry })).await?;
+		or_kill(kill, sink.send(JobMsg::Kept { entry })).await?;
 		None
 	} else {
 		let results = sink.log().map(|l| l.results_from(&root));
-		if let Err(e) = send_artefacts(sink, &root, &files, &mut kill).await {
+		if let Err(e) = send_artefacts(sink, &root, &files, kill).await {
 			if let (End::Stop(Stop::Fail(_) | Stop::Lost(_)), Some(r)) = (&e, results) {
 				r.fail();
 			}
 			return Err(e);
+		}
+		if sink.log().is_some_and(|l| l.differs()) {
+			if let Some(r) = results {
+				r.fail();
+			}
+			return Err(lost("its results changed while this node's daemon restarted"));
 		}
 		results
 	};
@@ -2362,7 +2953,8 @@ impl Hold<'_> {
 	/// a replay reads them from then on.
 	async fn leave_workspace(&mut self, job: JobId, log: &Arc<Log>, kill: &mut KillRx) -> Result<(), Stop> {
 		let dir = self.root.with_file_name(format!("{SCRATCH}{job}"));
-		let (log, root, aside) = (log.clone(), self.root.clone(), Scratch(Some(dir.clone())));
+		let aside = Scratch(Some(dir.clone()), Some(log.clone()));
+		let (log, root) = (log.clone(), self.root.clone());
 		self.scratch = blocking(kill, move |stop| {
 			fsx::private_dir(&dir)?;
 			for p in log.result_files() {
@@ -2857,7 +3449,7 @@ fn keep(
 		dir.join(origin).join(&id),
 		dir.join(origin).join(format!(".partial-{id}")),
 	);
-	let mut unfinished = Scratch(Some(partial.clone()));
+	let mut unfinished = Scratch(Some(partial.clone()), None);
 	let fdir = partial.join("files");
 	for d in [&fdir, &partial, &dir.join(origin), &dir] {
 		fsx::private_dir(d)?;
@@ -2906,11 +3498,24 @@ fn keep(
 
 /// Remove the scratch folders under `workdir` of jobs that a daemon before this one left when it was killed: no
 /// job of this one runs yet, and `workspace_max_gb` does not count them.
-fn clear_scratch(workdir: &Path) {
+fn clear_scratch(workdir: &Path, but: &[JobId]) {
 	let dirs = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
 	for e in dirs(workdir).flat_map(|o| dirs(&o.path())) {
-		if e.file_name().to_string_lossy().starts_with(SCRATCH) {
+		let name = e.file_name().to_string_lossy().into_owned();
+		if let Some(job) = name.strip_prefix(SCRATCH)
+			&& !but.iter().any(|j| j.to_string() == job)
+		{
 			let _ = fs::remove_dir_all(e.path());
+		}
+	}
+}
+
+/// Remove the output of detached jobs that no keeper has: a folder each, or a file of an older version.
+fn clear_spool(dir: &Path, but: &[JobId]) {
+	for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+		let name = e.file_name().to_string_lossy().into_owned();
+		if name != keep::DAEMON && !but.iter().any(|j| j.to_string() == name) {
+			let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
 		}
 	}
 }

@@ -4,7 +4,7 @@ use super::settings::{pair, start};
 use super::*;
 
 /// The next pass of node `n`'s daemon over `point` panics.
-fn fault(n: &Node, point: &str) {
+pub(super) fn fault(n: &Node, point: &str) {
 	std::fs::create_dir_all(n.path("faults")).unwrap();
 	std::fs::write(n.path("faults").join(point), "").unwrap();
 }

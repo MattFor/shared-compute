@@ -7,6 +7,7 @@ use base64::Engine;
 use sc_config::{CapabilityConfig, JobShell, os};
 use sc_proto::api::JobEvent;
 use sc_proto::{BLOB_CHUNK, JOB_WINDOW, JobFrame, JobId, JobMsg, Stream};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,7 +24,7 @@ pub const OUTPUT_CHUNK: usize = 64 << 10;
 const DRAIN_BYTES: usize = 1 << 20;
 
 /// Why a job is being stopped from outside.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Kill {
 	Cancel,
 	Orphan,
@@ -346,7 +347,13 @@ pub(crate) type LimitTx = Arc<watch::Sender<Limit>>;
 
 /// A limit that counts from now.
 pub(crate) fn limit(secs: u64) -> LimitTx {
-	let (from, began) = (Instant::now(), None);
+	limit_after(secs, Duration::ZERO)
+}
+
+/// A limit of which `spent` is over.
+pub(crate) fn limit_after(secs: u64, spent: Duration) -> LimitTx {
+	let now = Instant::now();
+	let (from, began) = (now.checked_sub(spent).unwrap_or(now), None);
 	Arc::new(watch::channel(Limit { secs, from, began }).0)
 }
 
@@ -354,6 +361,11 @@ impl Limit {
 	/// The command starts now. The first limit covers what came before it, a new one only the command.
 	pub(crate) fn began(&mut self) {
 		self.began = Some(Instant::now());
+	}
+
+	/// How much of it is over.
+	pub(crate) fn spent(&self) -> Duration {
+		self.from.elapsed()
 	}
 
 	pub(crate) fn change(&mut self, secs: u64) {
@@ -467,6 +479,8 @@ pub(crate) enum Sink {
 		tx: mpsc::Sender<JobEvent>,
 		node: String,
 	},
+	/// In a keeper: to its folder.
+	Tape(crate::keep::Tape),
 }
 
 impl Sink {
@@ -491,13 +505,22 @@ impl Sink {
 	pub fn log(&self) -> Option<&Arc<crate::resume::Log>> {
 		match self {
 			Sink::Remote { log, .. } => log.as_ref(),
-			Sink::Local { .. } => None,
+			Sink::Local { .. } | Sink::Tape(_) => None,
+		}
+	}
+
+	/// What the [`os::RUN_MARK`] of its commands begins with: a keeper's job, so that they are found without it.
+	fn mark(&self) -> String {
+		match self {
+			Sink::Tape(t) => t.mark(),
+			_ => String::new(),
 		}
 	}
 
 	/// Send `msg`, once there is room for it when it is [`paced`].
 	pub async fn send(&mut self, msg: JobMsg) {
 		match self {
+			Sink::Tape(t) => t.put(msg).await,
 			Sink::Remote {
 				tx,
 				dest,
@@ -965,7 +988,7 @@ pub(crate) async fn run_cmd(
 	cgroup: Option<PathBuf>,
 	used: Option<&mut Usage>,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
-	let mark = marked.then(|| sc_proto::MsgId::random().to_string());
+	let mark = marked.then(|| format!("{}{}", sink.mark(), sc_proto::MsgId::random()));
 	if let Some(m) = &mark {
 		cmd.env(os::RUN_MARK, m);
 	}

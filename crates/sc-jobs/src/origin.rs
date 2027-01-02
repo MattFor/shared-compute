@@ -1,8 +1,9 @@
 //! The origin: jobs this node asked for, wherever they run.
 
-use crate::executor::{Guards, LocalLocks, Refusal, RunnerInUse, WRITE_BYTES};
+use crate::executor::{FAULTS, GpusHeld, Guards, LocalLocks, Owner, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::given_up::GivenUp;
+use crate::keep::{self, Control, Orders, Said, View};
 use crate::live::Live;
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
@@ -76,6 +77,8 @@ struct Shared {
 	/// Jobs that took their end while their executor holds them, until their client has it.
 	ends: Mutex<HashMap<JobId, Ended>>,
 	given_up: Arc<GivenUp>,
+	/// The folders of jobs that a keeper runs here, until their end is written down.
+	here: Mutex<HashMap<JobId, PathBuf>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
@@ -130,6 +133,22 @@ struct Waiting {
 	rec: Record,
 	acked: u32,
 	frx: FrameRx,
+	/// It runs here, under a keeper: this daemon's view of it, and what it holds.
+	here: Option<Box<HereView>>,
+}
+
+type HereView = (View, (Guards, Option<RunnerInUse>));
+
+/// What a later daemon needs of a detached job that a keeper runs here, in place.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Here {
+	root: PathBuf,
+	command: String,
+	started_ms: u64,
+	locks: Vec<String>,
+	gpus: GpusHeld,
+	runner: Option<String>,
 }
 
 impl Entry {
@@ -403,6 +422,7 @@ impl Origin {
 				handover: AtomicBool::new(false),
 				stopping: AtomicBool::new(false),
 				left_behind: Mutex::new(HashSet::new()),
+				here: Mutex::default(),
 				ends: Mutex::new(HashMap::new()),
 				cgroup_kill: Mutex::new(None),
 			}),
@@ -487,6 +507,7 @@ impl Origin {
 	/// `jobs.orphan_grace_s` it is cancelled, unless it is detached ([`Origin::detached_waiting`]). Call once at start.
 	pub fn take_up(&self) {
 		self.s.given_up.load();
+		self.take_up_here();
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
 		if !self.s.cfg().jobs.resume {
 			return resume::remove_all(&self.s.paths, &HashSet::new());
@@ -515,7 +536,8 @@ impl Origin {
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
 			e.instance = (rec.instance != 0).then_some(rec.instance);
 			(e.flow, e.heard, e.adjusts) = (Flow::new(rec.window), true, rec.adjust);
-			e.waiting = Some(Waiting { rec, acked, frx });
+			let here = None;
+			e.waiting = Some(Waiting { rec, acked, frx, here });
 			lock(&self.s.jobs).insert(job, e);
 			tracing::info!("taking up job {} on {executor}", job.short());
 			let s = self.s.clone();
@@ -542,6 +564,65 @@ impl Origin {
 		}
 	}
 
+	/// [`Origin::take_up`] for the jobs that a keeper runs here: what they hold is taken before this returns.
+	fn take_up_here(&self) {
+		let s = &self.s;
+		let locks = lock(&s.locks).clone();
+		for job in keep::kept_jobs(&s.paths) {
+			let dir = s.paths.spool().join(job.to_string());
+			let Some(Owner::Here(h)) = keep::left::<Owner>(&dir) else {
+				continue;
+			};
+			let cg = lock(&s.cgroup_kill).clone();
+			let limit = run::limit(0);
+			let kept = match View::open(&dir, job, cg.as_ref(), &limit) {
+				Ok(k) if s.cfg().jobs.resume => k,
+				r => {
+					let why = r.err().map(|e| format!(": {e:#}")).unwrap_or_default();
+					tracing::warn!("job {} of the daemon before this one is not taken up{why}", job.short());
+					keep::end(&dir, job, cg.as_ref());
+					continue;
+				}
+			};
+			let me = s.cfg().name.clone();
+			let held = match &locks {
+				Some(l) if !kept.over() => l.hold(&h.locks, &h.gpus, h.runner.as_deref()),
+				_ => Default::default(),
+			};
+			let kill: KillTx = Arc::new(watch::channel(None).0);
+			let summary = JobSummary {
+				job: job.to_string(),
+				origin: me.clone(),
+				executor: me.clone(),
+				command: h.command,
+				state: "resuming".into(),
+				started_ms: h.started_ms,
+				detached: true,
+				..Default::default()
+			};
+			let mut e = Entry::new(kill.clone(), summary, h.root);
+			(e.executor, e.resumable, e.limit) = (me, true, limit);
+			e.waiting = Some(Waiting {
+				rec: Record::default(),
+				acked: 0,
+				frx: run::frame_queue().1,
+				here: Some(Box::new((kept, held))),
+			});
+			lock(&s.jobs).insert(job, e);
+			lock(&s.here).insert(job, dir.clone());
+			tracing::info!("job {} goes on under its keeper", job.short());
+			let s = s.clone();
+			tokio::spawn(async move {
+				run::killed(&mut kill.subscribe()).await;
+				if lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take()).is_some() {
+					lock(&s.jobs).remove(&job);
+					lock(&s.here).remove(&job);
+					let _ = tokio::task::spawn_blocking(move || keep::end(&dir, job, cg.as_ref())).await;
+				}
+			});
+		}
+	}
+
 	/// The detached jobs [`Origin::take_up`] took up that nobody attached to. They wait without a limit.
 	pub fn detached_waiting(&self) -> Vec<JobId> {
 		lock(&self.s.jobs)
@@ -559,7 +640,7 @@ impl Origin {
 		job: JobId,
 		events: mpsc::Sender<JobEvent>,
 	) -> Result<impl Future<Output = Result<()>> + Send + use<>> {
-		let (Waiting { rec, acked, frx }, shown) = {
+		let (Waiting { rec, acked, frx, here }, shown) = {
 			let mut jobs = lock(&self.s.jobs);
 			let Some(e) = jobs.get_mut(&job) else {
 				bail!(
@@ -577,7 +658,19 @@ impl Origin {
 			(w, e.shown.clone())
 		};
 		let s = self.s.clone();
-		Ok(async move { s.follow(job, rec, acked, frx, shown, events).await })
+		Ok(async move {
+			let Some(here) = here else {
+				return s.follow(job, rec, acked, frx, shown, events).await;
+			};
+			let (mut kept, held) = *here;
+			let r = match s.kill_rx(job) {
+				Ok(mut kill) => s.keep_following(job, &mut kept, &events, &mut kill).await,
+				Err(_) => Err(Stop::Kill(Kill::Cancel)),
+			};
+			drop(held);
+			let r = s.over_here(job, r);
+			s.finish(job, r, &events).await
+		})
 	}
 }
 
@@ -613,6 +706,77 @@ impl Shared {
 			&& e.asked.is_some_and(|t| t.elapsed() >= REASK)
 		{
 			e.asked = self.ask(node, job, e.next - 1).or(e.asked);
+		}
+	}
+
+	/// [`Shared::follow_here`], again from the start after a fault in this daemon: the keeper goes on.
+	async fn keep_following(
+		&self,
+		job: JobId,
+		kept: &mut View,
+		events: &mpsc::Sender<JobEvent>,
+		kill: &mut KillRx,
+	) -> Result<(), Stop> {
+		let mut faults = 0;
+		loop {
+			match sc_config::fault::caught(self.follow_here(job, kept, events, kill)).await {
+				Ok(r) => return r,
+				Err(why) if faults == FAULTS || kept.rewind().is_err() => return Err(Stop::Fail(why)),
+				Err(_) => faults += 1,
+			}
+		}
+	}
+
+	/// Pass on what the keeper of a job run here says, until the job is over. Each entry has the same number in every
+	/// daemon, so a reader knows what it has.
+	// shortcut: a new daemon reads it all again from the start; pass the number the log has when that takes long.
+	async fn follow_here(
+		&self,
+		job: JobId,
+		kept: &mut View,
+		events: &mpsc::Sender<JobEvent>,
+		kill: &mut KillRx,
+	) -> Result<(), Stop> {
+		let me = self.cfg().name.clone();
+		let mut seq = 0u32;
+		loop {
+			sc_config::fault::inject("follow");
+			for (said, _) in match kept.next(kill).await {
+				Ok(new) => new,
+				Err(how) => return how,
+			} {
+				seq = seq.saturating_add(1);
+				let msg = match said {
+					Said::Msg(m) => *m,
+					Said::Output { stream, offset, len } => match kept.bytes(offset, len) {
+						Ok(data) => JobMsg::Output { stream, data },
+						Err(e) => {
+							tracing::warn!("job {}: reading its output: {e}", job.short());
+							continue;
+						}
+					},
+				};
+				if let Some(ev) = to_event(&me, seq, msg) {
+					let _ = run::or_kill(kill, events.send(ev)).await;
+				}
+			}
+		}
+	}
+
+	/// How a job run here ended, for its asker.
+	fn over_here(&self, job: JobId, r: Result<(), Stop>) -> Result<()> {
+		if let Some(l) = lock(&self.locks).as_ref() {
+			l.job_ended();
+		}
+		match r {
+			Ok(()) => Ok(()),
+			Err(Stop::Kill(Kill::Timeout)) => {
+				let secs = lock(&self.jobs).get(&job).map_or(0, |e| e.limit.borrow().secs);
+				bail!("timed out after {secs} s")
+			}
+			Err(Stop::Kill(_)) => bail!("cancelled"),
+			Err(Stop::Fail(why)) => bail!(why),
+			Err(Stop::Lost(why)) => bail!(Lost(why)),
 		}
 	}
 
@@ -767,6 +931,14 @@ impl Origin {
 	/// `job`'s kept results are recorded and its client has its end (`delivered`) or is gone: the record goes, then
 	/// its executor may let it go. Until then a new daemon would take the end up again (DESIGN.md, Jobs, Restarts).
 	pub async fn ended(&self, job: JobId, delivered: bool) {
+		let here = if delivered {
+			lock(&self.s.here).remove(&job)
+		} else {
+			None
+		};
+		if let Some(dir) = here {
+			let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+		}
 		let e = {
 			let mut ends = lock(&self.s.ends);
 			let Some(e) = ends.get(&job) else { return };
@@ -1167,7 +1339,8 @@ impl Shared {
 			spec.resume = c.node != me
 				&& self.cfg().jobs.resume
 				&& nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
-			if let Some(Err(e)) = extra.mark.map(|mark| mark(&c.node, spec.resume)) {
+			let held = spec.resume || c.node == me && spec.detached && self.keeps();
+			if let Some(Err(e)) = extra.mark.map(|mark| mark(&c.node, held)) {
 				let why = format!("{e:#}");
 				return Err(NotNow { why, later: true }.into());
 			}
@@ -1216,6 +1389,43 @@ impl Shared {
 	fn path(&self) -> Arc<str> {
 		let locks = lock(&self.locks).clone();
 		locks.map_or_else(|| std::env::var("PATH").unwrap_or_default().into(), |l| l.path())
+	}
+
+	/// Whether detached jobs run here under a keeper.
+	fn keeps(&self) -> bool {
+		self.cfg().jobs.resume && lock(&self.locks).as_ref().is_some_and(|l| l.keepers().is_some())
+	}
+
+	/// Give a job whose command may start here now to a keeper; `None`: it runs in this daemon.
+	async fn give(&self, ctx: &Ctx<'_>, j: &Job<'_>, limit: &LimitTx, here: Here) -> Option<View> {
+		let locks = lock(&self.locks).clone()?;
+		let cfg = self.cfg();
+		let keepers = locks
+			.keepers()
+			.filter(|_| cfg.jobs.resume && j.launch.sandbox.is_none_or(Sandbox::uses_mark))?;
+		let cg = lock(&self.cgroup_kill).clone();
+		let (orders, control) = {
+			let l = limit.borrow();
+			let control = Control {
+				secs: l.secs,
+				log_mb: cfg.jobs.detach_log_mb,
+				grace_s: cfg.jobs.detach_grace_s,
+				..Default::default()
+			};
+			(Orders::of(ctx.job, j, cg.as_ref(), &l), control)
+		};
+		let dir = self.paths.spool().join(ctx.job.to_string());
+		lock(&self.here).insert(ctx.job, dir.clone());
+		match View::start(keepers, &dir, &orders, &Owner::Here(Box::new(here)), control, limit).await {
+			Ok(k) => {
+				self.update(ctx.job, |e| e.resumable = true);
+				Some(k)
+			}
+			Err(e) => {
+				tracing::warn!("job {} ends with this daemon: {e:#}", ctx.job.short());
+				None
+			}
+		}
 	}
 
 	/// Run on this node, in place in the cwd: no sync, no artefacts. Rejected only while this node drains.
@@ -1310,11 +1520,34 @@ impl Shared {
 		let env;
 		let r = match taken {
 			// Held until the processes have ended.
-			Ok(Ok((held, _runner))) => {
+			Ok(Ok((held, _runner, wanted))) => {
 				env = held.env(j.launch.env.clone());
 				j.launch.env = &env;
 				limit.send_modify(run::Limit::began);
-				run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await
+				let kept = if spec.detached {
+					let (command, started_ms) = lock(&self.jobs)
+						.get(&ctx.job)
+						.map(|e| (e.summary.command.clone(), e.summary.started_ms))
+						.unwrap_or_default();
+					let here = Here {
+						root: ctx.root.clone(),
+						command,
+						started_ms,
+						locks: wanted,
+						gpus: held.gpus(),
+						runner: runner.map(|c| c.id.clone()),
+					};
+					self.give(ctx, &j, &limit, here).await
+				} else {
+					None
+				};
+				match kept {
+					Some(mut k) => {
+						timer.abort();
+						self.keep_following(ctx.job, &mut k, ctx.events, &mut kill).await
+					}
+					None => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
+				}
 			}
 			Ok(Err(refused)) => {
 				timer.abort();
@@ -1323,15 +1556,7 @@ impl Shared {
 			Err(k) => Err(Stop::Kill(k)),
 		};
 		timer.abort();
-		if let Some(l) = &locks {
-			l.job_ended();
-		}
-		match r {
-			Ok(()) => Ok(Outcome::Done),
-			Err(Stop::Kill(Kill::Timeout)) => bail!("timed out after {} s", limit.borrow().secs),
-			Err(Stop::Kill(_)) => bail!("cancelled"),
-			Err(Stop::Fail(r) | Stop::Lost(r)) => bail!(r),
-		}
+		self.over_here(ctx.job, r).map(|()| Outcome::Done)
 	}
 
 	/// The `exclusive` locks and GPUs of a job run here, and its runner, as for a job from another node; or why this node
@@ -1343,9 +1568,9 @@ impl Shared {
 		gpus: Option<u32>,
 		runner: Option<&CapabilityConfig>,
 		kill: &mut KillRx,
-	) -> Result<Result<(Guards, Option<RunnerInUse>), Refusal>, Kill> {
+	) -> Result<Result<(Guards, Option<RunnerInUse>, Vec<String>), Refusal>, Kill> {
 		let Some(locks) = lock(&self.locks).clone() else {
-			return Ok(Ok((Guards::default(), None)));
+			return Ok(Ok(Default::default()));
 		};
 		let want = match locks.want(needs, gpus) {
 			Ok(w) => w,
@@ -1366,7 +1591,7 @@ impl Shared {
 			Some(c) => Some(run::or_kill(kill, locks.use_runner(&c.id)).await?),
 			None => None,
 		};
-		Ok(Ok((held, runner)))
+		Ok(Ok((held, runner, want.ids().to_vec())))
 	}
 
 	/// Wake the best node that would be eligible if it were online and has a `wake` command, and wait for it.

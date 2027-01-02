@@ -815,6 +815,12 @@ fn main() {
 			_ => std::process::exit(0),
 		}
 	}
+	// A daemon starts it for one detached job: no runtime of many threads, and no usage error on a bad folder.
+	if let [_, cmd, dir] = &args[..]
+		&& cmd == "keep"
+	{
+		std::process::exit(sc_jobs::keep(dir.as_ref()).is_err().into());
+	}
 	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
 	let default_hook = std::panic::take_hook();
 	std::panic::set_hook(Box::new(move |info| {
@@ -1053,11 +1059,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Daemon { restart: true, .. } => {
 			// A client may have started the new daemon already: then a second would only rotate its log and exit.
 			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {
-				sc_daemon::run(paths, true).await?
+				sc_daemon::run_with_keepers(paths, true).await?
 			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
-		Cmd::Daemon { detach: true, .. } => sc_daemon::run(paths, true).await?,
+		Cmd::Daemon { detach: true, .. } => sc_daemon::run_with_keepers(paths, true).await?,
 		// Nobody else starts this one again after a crash.
 		Cmd::Daemon {
 			foreground, detached, ..
@@ -1066,7 +1072,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Daemon { .. } => {
 			sc_daemon::on_panic(&paths);
-			sc_daemon::run(paths, false).await?
+			sc_daemon::run_with_keepers(paths, false).await?
 		}
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,

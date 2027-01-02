@@ -237,9 +237,12 @@ promised to offers still arriving) and a reserve of free inodes; part-by-part fi
 directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but
 `Cancel`, `Got`, `Resume` and `Window`, which are handled at once and never kept. The output of a detached job waits for
-its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
+its origin on the executor's disk, in a folder of mode 700 that goes with the job: at most `jobs.detach_log_mb` for each,
 and never for a group peer. Its results wait there too, in a folder of mode 700. While `jobs.detach_held_jobs`
 such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no new one is taken.
+A process beside the daemon keeps the command of a detached job. It takes orders from that folder only, which it
+refuses when another user owns it. The command and its environment are there until the process has read them, and on no
+command line. It has the rights of the daemon, and the sandbox, limits and kills of the job are the same.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept

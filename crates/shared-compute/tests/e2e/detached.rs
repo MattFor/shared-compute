@@ -11,7 +11,7 @@ fn folders(d: &Node) -> (PathBuf, PathBuf) {
 }
 
 /// `run --detach ARGS` in `ws`: the id.
-fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
+pub(super) fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
 	let mut all = vec!["run", "--detach"];
 	all.extend(args);
 	let o = d.sc_in(ws, &all);
@@ -22,24 +22,24 @@ fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
 }
 
 /// The line of `jobs` for `id`.
-fn listed(d: &Node, id: &str) -> Value {
+pub(super) fn listed(d: &Node, id: &str) -> Value {
 	let all = d.json(&["jobs"]);
 	let hit = all.as_array().unwrap().iter().find(|j| j["job"] == id);
 	hit.cloned().unwrap_or_else(|| panic!("{id} is not in {all}"))
 }
 
-fn wait(d: &Node, args: &[&str]) -> Out {
+pub(super) fn wait(d: &Node, args: &[&str]) -> Out {
 	let mut all = vec!["jobs", "wait", "--timeout", "90"];
 	all.extend(args);
 	finish(d.command(&all, false), "", 4 * WAIT)
 }
 
 /// Shell text that waits for the file `gate`.
-fn hold(gate: &Path) -> String {
+pub(super) fn hold(gate: &Path) -> String {
 	format!("while [ ! -e '{}' ]; do sleep 0.1; done", gate.display())
 }
 
-fn lines(p: &Path) -> Vec<String> {
+pub(super) fn lines(p: &Path) -> Vec<String> {
 	std::fs::read_to_string(p)
 		.unwrap_or_default()
 		.lines()
@@ -48,7 +48,7 @@ fn lines(p: &Path) -> Vec<String> {
 }
 
 /// Until `who` sees `on` with `job_resume`: a job placed before that has no record.
-fn resumes(who: &Node, on: &[&str]) {
+pub(super) fn resumes(who: &Node, on: &[&str]) {
 	until(&format!("{} to see {on:?} say job_resume", who.name), || {
 		let v = who.json(&["nodes"]);
 		on.iter().all(|on| {
@@ -1029,50 +1029,6 @@ fn mcp_hands_jobs_to_the_daemon() {
 		t.contains(&format!("job {own}, which it waited for, was cancelled")),
 		"{t}"
 	);
-}
-
-/// A job that runs on the node itself ends with its daemon, which says so; the next one runs it again when it may.
-#[test]
-fn a_job_on_the_node_itself_is_lost_with_its_daemon() {
-	let root = scratch();
-	let a = alone(root.path());
-	a.start();
-	let _stop = Stops(&a);
-	let (ws, marks) = folders(&a);
-	let script = |name: &str| {
-		let mark = marks.join(name);
-		format!("[ -e '{0}' ] && exit 0; touch '{0}'; sleep 300", mark.display())
-	};
-	let once = detach(&a, &ws, &["--", "sh", "-c", &script("once")]);
-	let twice = detach(&a, &ws, &["--retries", "1", "--", "sh", "-c", &script("twice")]);
-	let waiting = detach(&a, &ws, &["--needs", "test/none", "--", "true"]);
-	until("one to run", || {
-		marks.join("once").exists() || marks.join("twice").exists()
-	});
-	until("both to be placed", || {
-		[&once, &twice].iter().all(|id| listed(&a, id)["state"] == "running")
-	});
-	let o = a.sc(&["daemon", "--stop"]);
-	assert!(
-		o.stderr.contains(&once[..8]) && o.stderr.contains(&twice[..8]) && !o.stderr.contains(&waiting[..8]),
-		"{}",
-		o.stderr
-	);
-	until("the daemon to exit", || procs(&a.home).is_empty());
-	// Whichever held the folder first, neither sleeps again.
-	for name in ["once", "twice"] {
-		std::fs::write(marks.join(name), "").unwrap();
-	}
-	a.start();
-	let o = wait(&a, &[&twice]);
-	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
-	let j = listed(&a, &once);
-	assert!(
-		j["state"] == "failed" && j["note"].as_str().unwrap().contains("stopped"),
-		"{j}"
-	);
-	assert_eq!(listed(&a, &twice)["attempt"], 2);
-	assert_eq!(listed(&a, &waiting)["state"], "waiting");
 }
 
 /// Kills at any point between two items, with nodes that refuse often: none is lost, and none runs twice.

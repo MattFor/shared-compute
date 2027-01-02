@@ -738,17 +738,15 @@ async fn cancelling_the_head_waiting_job_unblocks_the_next_waiter() {
 		.parse::<sc_proto::JobId>()
 		.unwrap();
 	assert!(n.exec.cancel(wide_id));
-	let (res, evs) = tokio::time::timeout(Duration::from_secs(3), async {
-		let r = narrow2.0.await.unwrap();
-		let mut evs = Vec::new();
-		let mut rx = narrow2.1;
-		while let Some(e) = rx.recv().await {
-			evs.push(e);
-		}
-		(r, evs)
-	})
-	.await
-	.expect("cancelling the head waiting job must unblock narrow2 at once");
+	// Before it would look again by itself. Its run takes as long as a busy machine needs.
+	let t = Instant::now();
+	eventually("narrow2 admitted", || in_state(n.exec.running(), "queued") == 0).await;
+	assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+	let res = narrow2.0.await.unwrap();
+	let (mut evs, mut rx) = (Vec::new(), narrow2.1);
+	while let Some(e) = rx.recv().await {
+		evs.push(e);
+	}
 	res.unwrap();
 	assert_eq!(output(&evs, Stream::Stdout), "unblocked\n");
 	assert!(n.exec.slots().room > 0);
