@@ -70,6 +70,9 @@ pub struct Opened {
 	/// `Planned::at_ms` of the plan this answers; 0 for a `Go`.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub at_ms: u64,
+	/// It may run there although `at` is empty: the target stopped while it opened it.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub unsure: bool,
 	/// The node asked to open it, filled in by the source for its person.
 	#[serde(skip_serializing_if = "String::is_empty")]
 	pub node: String,

@@ -486,7 +486,7 @@ async fn serve(
 	// A stop signal moves sessions only while the machine itself goes down, before anything else stops.
 	let handoff_on = node.cfg().handoff.enabled;
 	if signalled && handoff_on && handoff::going_down().await {
-		let m = handoff::move_all(&node, "shutdown").await;
+		let m = handoff::shut_down(&node).await;
 		match m.opened.len() {
 			0 => info!("the stop signal moved no session: {}", m.note),
 			n => info!(target = %m.target, sessions = n, "sessions moved at the stop signal"),

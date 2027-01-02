@@ -574,6 +574,7 @@ pub(crate) async fn send_chat(
 		reply_to,
 		ts_ms: now_ms(),
 		attachments: vec![],
+		passed_on: None,
 	};
 	let me = node.me.clone();
 	let dests: Vec<String> = match &chat.target.node {
@@ -717,12 +718,13 @@ pub(crate) fn tell_here(node: &Node, id: MsgId, target: ChatTarget, text: String
 		reply_to: None,
 		ts_ms: now_ms(),
 		attachments: vec![],
+		passed_on: None,
 	};
 	out_event(node, id, &chat);
 	node.deliver_chat(&node.me, id, chat, None);
 }
 
-fn out_event(node: &Node, id: MsgId, chat: &Chat) {
+pub(crate) fn out_event(node: &Node, id: MsgId, chat: &Chat) {
 	node.traffic_push(TrafficEvent {
 		id,
 		ts_ms: chat.ts_ms,

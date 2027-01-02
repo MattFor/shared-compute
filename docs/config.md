@@ -183,7 +183,8 @@ together, until older ones expire (fixed limits).
 How a message wakes an idle agent session on this node: the session starts a turn by itself and sees it. A wake
 spends this machine's agent tokens with nobody watching, so the limits below always apply. Only a message from
 another session on this node or from a `[[peer]]` without `group` wakes a session, and with `from_groups` one from a
-member of this node's groups. A session's own message never wakes it, nor does one from a node known only by
+member of this node's groups. For a message that an own node passes on from a session that was handed over, its first
+sender counts. A session's own message never wakes it, nor does one from a node known only by
 introduction and in none of this node's groups. [agents.md](agents.md#wake) has the details.
 
 | key           | type    | default | meaning                                                                                                                                                                                                                        |

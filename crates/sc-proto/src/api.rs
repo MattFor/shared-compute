@@ -855,6 +855,9 @@ pub struct InboxItem {
 	/// Files that came with it.
 	#[serde(default)]
 	pub attachments: Vec<Attachment>,
+	/// Set on a message to a handed over session that its node passed on.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub passed_on: Option<crate::PassedOn>,
 }
 
 /// A received file, on this machine.

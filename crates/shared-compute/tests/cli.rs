@@ -143,6 +143,7 @@ fn message(text: &str) -> InboxItem {
 			size: 10,
 			error: None,
 		}],
+		passed_on: None,
 	}
 }
 

@@ -1108,6 +1108,18 @@ fn a_file_that_names_a_clean_filter_runs_no_filter() {
 }
 
 #[test]
+fn a_session_goes_one_way_at_a_time() {
+	let mut h = Handoff::default();
+	assert!(h.moves("k"));
+	h.plans.run("k");
+	assert!(!h.moves("k"), "a battery takes a session that is being handed over");
+	h.leaving = true;
+	assert!(h.moves("k"), "a shutdown leaves it behind");
+	h.moved.insert("k".into());
+	assert!(!h.moves("k"), "its target was asked already");
+}
+
+#[test]
 fn a_message_passed_on_names_its_sender_and_fits() {
 	let old = SessionAddr {
 		node: "desktop".into(),

@@ -961,12 +961,15 @@ job from that node, and more:
   this one, where `[handoff]` need not be on. It could already run any command here, and jobs there. The brief is
   another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
   line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
-  record, and a replay gets that answer.
+  record, and a replay gets that answer, or that it may have opened when the daemon stopped in between.
 - **Messages that follow.** For 7 days, or until a person types in the old session, its messages go to the successor.
-  Another node gets them as messages from the old session's node. Each names its first sender and, for a group's
-  member, the group, but the limits and wake rules there see only an own node. So a group member who writes to a session
-  that moved can wake its successor on a node where `[wake] from_groups` is off. A successor on the same node keeps the
-  first sender's limits.
+  Another node gets them as messages from the old session's node, within half of that node's `[limits]` there. Each
+  names its first sender and, for a group's member, the group. The old node also says whether that sender may wake a
+  session on it. The new node uses this only to narrow: a message wakes the successor only when its first sender may
+  wake a session on the old node, and a group's member only when `[wake] from_groups` is on at the new node too. An
+  introduced node's message never wakes it. A group's member cannot pass messages on. The old node is trusted to name
+  the first sender truly: it is an own node, which may run any command there. A successor on the same node keeps the first
+  sender's limits.
 
 The source sends what its sessions hold (transcripts, uncommitted work, folder names) to the best own peer every
 30 s, and after each hook event, while the feature is on. Turn it on only between machines that may see each other's work.

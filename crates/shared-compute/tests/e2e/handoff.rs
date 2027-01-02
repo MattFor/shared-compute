@@ -73,6 +73,12 @@ pub(super) struct Pair {
 	_root: tempfile::TempDir,
 }
 
+/// The script that carries a link to `n`: `first` (see [`Pair::next_links`]), then the link.
+fn link_script(n: &Node, first: &str) -> String {
+	let link = link_command(n).replace("{self}", "\"$1\"");
+	format!("{}exec {link}\n", first.replace("LINK", &link))
+}
+
 impl Pair {
 	/// `None` when tmux or git is missing. Starts both daemons, which stop when it drops.
 	pub fn new() -> Option<Self> {
@@ -131,7 +137,9 @@ impl Pair {
 			);
 		}
 		for (n, key) in [&b].into_iter().chain(&c).zip(&keys[1..]) {
-			let link = link_command(n);
+			let script = root.path().join(format!("link-{}", n.name));
+			let link = format!("/bin/sh {} {{self}}", q(&script.display().to_string()));
+			std::fs::write(script, link_script(n, "")).unwrap();
 			a.ok(&[
 				"peer",
 				"add",
@@ -224,6 +232,29 @@ impl Pair {
 		Some(p)
 	}
 
+	/// The links that a opens to b from now on run `first`, where `LINK` is the command of the link, and then the link.
+	pub fn next_links(&self, first: &str) {
+		std::fs::write(self._root.path().join("link-b"), link_script(&self.b, first)).unwrap();
+	}
+
+	/// With `hold`, no new link to b starts, until it is called without.
+	pub fn hold_links(&self, hold: bool) {
+		let f = self._root.path().join("hold");
+		if hold {
+			std::fs::write(&f, "").unwrap();
+			let f = q(&f.display().to_string());
+			self.next_links(&format!("while [ -e {f} ]; do sleep 0.1; done\n"));
+		} else {
+			std::fs::remove_file(f).unwrap();
+		}
+	}
+
+	/// Start b again, with its private tmux server.
+	pub fn start_b(&self) {
+		let dir = self.tb.0.parent().unwrap().parent().unwrap();
+		self.b.start_with_bus_and(&[("TMUX_TMPDIR", dir.display().to_string())]);
+	}
+
 	fn targets(&self) -> impl Iterator<Item = &Node> {
 		[&self.b].into_iter().chain(self.c.as_ref().map(|c| &c.0))
 	}
@@ -250,7 +281,7 @@ impl Pair {
 
 	/// The machine of a shuts down, as far as its watcher can tell: the short way of a move.
 	#[cfg(target_os = "linux")]
-	fn power_off(&self) {
+	pub fn power_off(&self) {
 		std::fs::write(self.a.path("power-off"), "").unwrap();
 	}
 
