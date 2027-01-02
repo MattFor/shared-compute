@@ -5,7 +5,7 @@ use super::*;
 
 /// Own nodes a and b, where a may run jobs on b. `tweak` changes b's config. Not started: see [`start`].
 #[cfg(unix)]
-fn pair(root: &Path, tweak: impl Fn(&mut Config)) -> (Node, Node) {
+pub(super) fn pair(root: &Path, tweak: impl Fn(&mut Config)) -> (Node, Node) {
 	let node = |name| Node {
 		name,
 		home: root.join(name),
@@ -51,7 +51,7 @@ fn pair(root: &Path, tweak: impl Fn(&mut Config)) -> (Node, Node) {
 
 /// Start a [`pair`], until a sees that b takes its jobs.
 #[cfg(unix)]
-fn start(a: &Node, b: &Node) {
+pub(super) fn start(a: &Node, b: &Node) {
 	b.start();
 	a.start();
 	until("a to see b take its jobs", || {

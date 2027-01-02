@@ -785,10 +785,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
     puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
-    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
-    on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
+    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. So does a job
+    that runs on the origin itself, where it has a keeper (below); without one it ends with its daemon, and counts as
+    lost. `JobSpec.detached` tells the executor:
     with no route to the origin it waits `jobs.detach_grace_s` (a day) in place of `orphan_grace_s`, and it keeps the
-    job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
+    job's output in a file (`<state>/spool/<job>/out`, mode 600) and only the ranges of its frames in memory, so output never
     waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
     log. When the command ends, its slot, room, devices and runner are free at once. The workspace lock (of a `shared`
     job its share of it) stays at most `orphan_grace_s`, as for any job, and goes at once when the origin is out of
@@ -805,6 +806,57 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     of a detached job, the next daemon keeps it without a limit until something attaches to it, and a lost route fails it
     only after `detach_grace_s`. Without `job_resume` at either end, or for a group peer's job, a
     detached job has the life of a plain one.
+  - **Keepers**: a detached job outlives the daemon that runs it, on the executor and on the origin itself. Once its
+    command may start, the daemon gives it to a keeper: `shared-compute keep DIR`, this program in a session of its own,
+    which runs the command as the daemon would (the same scope, mark, runner stages, limits and kills), writes what it
+    says to DIR and needs no daemon to end it. The daemon reads DIR and sends from there, so everything after the
+    command is as above. Every detached job has one, except:
+    - a job in podman, whose container is not a child of the keeper (one in bubblewrap has one);
+    - a job on Windows, and with `jobs.resume = false`;
+    - a group peer's job, which is never detached for its executor;
+    - one whose keeper did not start within 30 s: the daemon runs it itself, and the log says so.
+
+    Those end with the daemon, as a plain job does. So does a job before its command: queued, or taking its inputs. A
+    plain `run` never has a keeper, so its speed is that of before.
+
+    DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
+    from nothing else:
+    - `orders`: the command, its environment, sandbox and limits (CBOR). The keeper removes it once it read it, and no
+      command line ever holds it.
+    - `job`: what a later daemon needs to go on, without the command's arguments and environment: origin, `JobSpec`,
+      workspace and the manifest in it, locks, GPUs, runner, CPU slot or CPUs, memory, start.
+    - `control`, replaced by rename: a kill, the time limit, `detach_log_mb`, `detach_grace_s`. The keeper looks every
+      200 ms. `Adjust` and a reload of the config write it.
+    - `lock`: held by the keeper (flock) as its sign of life. No process id counts.
+    - `out` and `index`: the output as it came, and for each piece its stream and length, with the messages about the
+      command (`Started`, `Exited`, `Usage`) between. The index says how far the command got, so nothing is read twice.
+    - `frames`: the daemon's journal. Each frame is written there before it goes out for the first time, as a range of
+      `out` or a message, with the place in the index it covers; then each `Got`, and that results were moved.
+    - `end`, by rename: how the command ended.
+
+    **Take-over**: a daemon reads these folders at its start, before the mesh and the API. It counts the slots, CPUs,
+    memory, devices, runners and workspace locks of the jobs whose command still runs first, also past what its config
+    allows now, so no new job starts beyond them. It numbers the frames of the journal as before and everything after them
+    anew, and answers the origin's `Resume` from there: the origin goes on as after a link that broke, and no retry is
+    used. Results that were on their way are sent again under the same numbers. When they are not the same any more, the
+    job is lost. What ended meanwhile is delivered the same way.
+    On the origin itself the number of an entry in the index is its `seq`, so a job's log takes up where it stopped.
+
+    **Ends**: a cancel and the time limit, which the keeper counts itself, reach the command with or without a daemon
+    (the cancel once there is one). While no daemon holds `<state>/spool/daemon` for `jobs.detach_grace_s`, the keeper
+    ends the command and the job is lost. A keeper whose folder is gone cancels its job. A keeper that dies itself leaves
+    its lock free and no `end`: the daemon ends what its job left running (by the job's scopes and its mark, which begin
+    with the job id) and the job is lost. A machine that goes down is the same.
+    `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
+    this machine free. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
+    service manager) and a crash leave all of them to the next daemon.
+
+    With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
+    unit's cgroup: a stop of the unit ends every process in it (`KillMode=control-group`). A system unit without the
+    user's bus needs `KillMode=process`.
+
+    The layout of the folder holds between versions: add fields with a default, and never change an entry. A keeper
+    is the program of its start, so a new daemon reads what the version before wrote.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
     A job whose daemon went while it sent the files never began: it goes again, and that is no run.
@@ -939,7 +991,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `systemd-run` fails for another reason than a missing bus, its error text is in the job's stderr before that
   run. Scopes live outside
   the daemon's cgroup and outlive a crash, so each start writes `cgroup.kill` of this node's leftover scopes, never
-  another node's nor its own, and removes this node's start tokens (in the runtime folder) that a crash left. That also ends what a finished job left running on purpose (a runner's VM, a server).
+  another node's, its own, nor one of a job that a keeper has (`sc-job-<tag>-<job>-<random>`), and removes this node's start tokens (in the runtime folder) that a crash left. That also ends what a finished job left running on purpose (a runner's VM, a server).
   A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
   escapes above too, and still runs the group kill and the sweep. The scope goes with its last process, whatever
   holds the job after. Without delegation nothing changes; `doctor` says which way is in use. systemd-run, not file
@@ -983,7 +1035,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     does an `Error`: it ends the job, whatever it skips. Only a detached job asks for what an `Error` skips first: its
     executor holds it. A `Resume` that a later `Got` overtook asks for frames the
     executor let go: it sends from the first one it holds.
-  - **An executor that restarts** has none of its jobs any more. When a node is reachable again, the origin sends
+  - **An executor that restarts** has none of its jobs any more but the ones of keepers (Detached jobs), and answers for
+    those as before. When a node is reachable again, the origin sends
     `Resume` for each job with a record that runs there: a job that is gone is refused, and so ends at the origin too.
     A job that waits or takes its inputs is not asked for so, since a `Resume` may end it: a new number asks for it
     (Instance), and its next `InputsDone` gets the refusal too.
@@ -2026,7 +2079,8 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `given-up/` (see A node
+  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `spool/` (a folder for each detached
+  job that runs here: its keeper's, see there), `given-up/` (see A node
   that went silent).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
@@ -2052,8 +2106,8 @@ replies to `Status` within 500 ms; a dying daemon can still accept a bare connec
 clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
 client ends, a daemon that listens but has not answered yet counts as started: it starts slowly on a loaded machine.
 
-`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word; neither
-cancels a detached job with a record: `Origin::cancel` passes it by from then on), asks the
+`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word, except those
+that a keeper has; neither cancels a detached job with a record: `Origin::cancel` passes it by from then on), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
 loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
 `jobs.orphan_grace_s` when that frame is lost in the shutdown. Before the links close, the daemon waits up to 3 s
@@ -2066,11 +2120,11 @@ stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait
 old daemon releases the lock; `--stop` says when a new one answers already.
 
 `daemon --restart` is the form for an update: it sends `Restart`, which stops the daemon like `Shutdown` but keeps
-the jobs this node asked for that a new daemon can take up (Jobs, Restarts). It names the jobs it cancels (run on
-this node, run here for others, or on an executor without `job_resume`), waits for the same idle connection as
+the jobs this node asked for that a new daemon can take up (Jobs, Restarts). Jobs that a keeper has go on (Jobs, Detached jobs). It names the jobs it cancels (others run on
+this node or here for others, or on an executor without `job_resume`), waits for the same idle connection as
 `--stop`, then starts a new daemon as `--detach` does, or leaves the one a client started meanwhile. Their clients
 wait and go on. A daemon that dies (a crash, a kill) keeps the same jobs: the next start, by hand or by a client,
-takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does. A daemon one
+takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does, except the detached ones. A daemon one
 version older does not know `Restart`: `--restart` then stops it as `--stop` does, naming the jobs it cancels.
 Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of itself without the mark, in a session of
 its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.

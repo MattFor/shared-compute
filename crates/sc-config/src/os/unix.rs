@@ -355,6 +355,42 @@ pub fn outside_job_cgroup(exe: &Path, path_env: &str) -> std::process::Command {
 	c
 }
 
+/// Whether the command of a detached job can outlive the daemon here, under a keeper of its own.
+pub const KEEPERS: bool = true;
+
+/// This program to start once more, also after an update replaced its file.
+pub fn this_program() -> std::io::Result<PathBuf> {
+	let exe = std::env::current_exe()?;
+	if exe.exists() || !cfg!(target_os = "linux") {
+		return Ok(exe);
+	}
+	Ok(PathBuf::from(format!("/proc/{}/exe", std::process::id())))
+}
+
+/// Whether `/proc/self/cgroup` text shows this process in the cgroup of a systemd service, which a stop of it empties.
+fn in_service_text(text: &str) -> bool {
+	text.lines()
+		.any(|l| l.strip_prefix("0::").is_some_and(|rel| rel.ends_with(".service")))
+}
+
+/// The commands that start `exe` so that it outlives this daemon, the first one that works: under a systemd service in
+/// a scope of its own, `unit`, since a stop of the service ends all in its cgroup; then plain `exe`.
+pub fn outliving(exe: &Path, path_env: &str, unit: &str) -> Vec<std::process::Command> {
+	let in_service =
+		cfg!(target_os = "linux") && std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|t| in_service_text(&t));
+	let scope = super::which("systemd-run", path_env)
+		.filter(|_| in_service)
+		.map(|prog| {
+			let mut c = std::process::Command::new(prog);
+			c.args(["--user", "--scope", "--quiet", "--collect"])
+				.arg(format!("--unit={unit}"))
+				.arg("--")
+				.arg(exe);
+			c
+		});
+	scope.into_iter().chain([std::process::Command::new(exe)]).collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -378,6 +414,17 @@ mod tests {
 			None
 		);
 		assert_eq!(parse_probe_cgroup_dir("", "sc-probe-1-abcd"), None);
+	}
+
+	#[test]
+	fn a_service_is_told_from_a_scope() {
+		assert!(in_service_text(
+			"0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-compute.service\n"
+		));
+		assert!(!in_service_text(
+			"0::/user.slice/user-1000.slice/user@1000.service/app.slice/sc-daemon-01.scope\n"
+		));
+		assert!(!in_service_text("0::/user.slice/user-1000.slice/session-1.scope\n"));
 	}
 
 	#[test]

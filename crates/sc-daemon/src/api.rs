@@ -457,7 +457,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			return Ok(());
 		}
 		ApiRequest::Restart => {
-			let mut jobs = node.executor.running();
+			let mut jobs = node.executor.hand_over();
 			jobs.extend(node.origin.hand_over());
 			send(w, &ApiResponse::JobList { jobs }).await?;
 			node.shutdown.send_replace(true);

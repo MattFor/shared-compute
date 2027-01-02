@@ -4,6 +4,7 @@
 use crate::run::{Launch, which};
 use sc_config::{CapabilityConfig, Config, Paths, SandboxBackend, SandboxConfig, expand_home, os};
 use sc_proto::{CapState, Capability, JobId};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,7 +26,7 @@ pub(crate) enum Mode {
 }
 
 /// A sandbox program that works here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Backend {
 	Bwrap(PathBuf),
 	Podman(PathBuf),
@@ -106,6 +107,7 @@ pub(crate) fn mode(
 }
 
 /// The sandbox around one job's command.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Sandbox {
 	backend: Backend,
 	cfg: SandboxConfig,

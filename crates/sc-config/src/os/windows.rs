@@ -346,6 +346,19 @@ pub fn outside_job_cgroup(exe: &Path, _path_env: &str) -> std::process::Command 
 	std::process::Command::new(exe)
 }
 
+/// Whether the command of a detached job can outlive the daemon here, under a keeper of its own.
+pub const KEEPERS: bool = false;
+
+/// This program to start once more.
+pub fn this_program() -> std::io::Result<PathBuf> {
+	std::env::current_exe()
+}
+
+/// The commands that start `exe` so that it outlives this daemon: none is known to here.
+pub fn outliving(_exe: &Path, _path_env: &str, _unit: &str) -> Vec<std::process::Command> {
+	Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

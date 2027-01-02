@@ -787,6 +787,12 @@ fn main() {
 			_ => std::process::exit(0),
 		}
 	}
+	// A daemon starts it for one detached job: no runtime of many threads, and no usage error on a bad folder.
+	if let [_, cmd, dir] = &args[..]
+		&& cmd == "keep"
+	{
+		std::process::exit(sc_jobs::keep(dir.as_ref()).is_err().into());
+	}
 	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
 	let default_hook = std::panic::take_hook();
 	std::panic::set_hook(Box::new(move |info| {

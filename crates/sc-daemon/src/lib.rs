@@ -319,12 +319,14 @@ async fn serve(
 	executor.set_caps(caps.clone());
 	let cgroup_kill = tokio::task::spawn_blocking({
 		let p = path_env.clone();
+		let kept: Vec<String> = sc_jobs::kept_jobs(&paths).iter().map(ToString::to_string).collect();
 		let tag = sc_jobs::node_tag(&paths.state_dir)[..16].to_string();
 		move || {
 			let mut cg = sc_config::os::probe_cgroup_kill(&p)?;
 			cg.tag = tag;
 			// Scopes outside the daemon's cgroup outlive a crash: kill this node's, never another node's.
-			let n = cg.kill_leftovers();
+			// Those of a keeper go on.
+			let n = cg.kill_leftovers(&kept);
 			if n > 0 {
 				info!("killed {n} job scopes an earlier daemon left");
 			}
@@ -338,6 +340,12 @@ async fn serve(
 		info!("cgroup v2 kills in use for jobs");
 	}
 	executor.set_cgroup_kill(cgroup_kill.clone());
+	match sc_config::os::this_program() {
+		Ok(exe) => executor.set_keeper(exe),
+		Err(e) => warn!("detached jobs end with this daemon: {e}"),
+	}
+	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
+	executor.take_over();
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	origin.set_cgroup_kill(cgroup_kill);
 	origin.set_locks(executor.local_locks());
@@ -509,6 +517,10 @@ async fn serve(
 	// Cancels pass by what stays for the next daemon: detached jobs on other nodes go on without this one.
 	node.detached.stop();
 	node.origin.stop();
+	// A service manager stops a daemon to start it again: what a keeper runs goes on, as at a `Restart`.
+	if signalled {
+		node.executor.hand_over();
+	}
 	let jobs: Vec<JobId> = node
 		.executor
 		.running()
@@ -521,7 +533,7 @@ async fn serve(
 		node.origin.cancel(*j);
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {
-		while !node.executor.running().is_empty() || node.origin.stopping() > 0 {
+		while node.executor.stopping() > 0 || node.origin.stopping() > 0 {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})

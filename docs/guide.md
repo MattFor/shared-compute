@@ -399,7 +399,7 @@ default. With `jobs.resume = true` on both nodes (the default; a group peer's jo
 `daemon --restart`, a crash or a kill keeps the jobs it started on the other node: a waiting `run` or MCP job
 connects to the new daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice.
 `--restart` names the jobs it still cancels: those still placing, those run here, those it runs for others, and
-those on a node that does not keep them (DESIGN.md, Restarts). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
+those on a node that does not keep them (DESIGN.md, Restarts). A detached job is not among them (below). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
 a job, its executor holds the job's results until the end: a job that returns more than about 130,000 small files,
 or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
 without stopping jobs, run `shared-compute daemon --reload`.
@@ -422,7 +422,14 @@ shared-compute cancel $id                   # an array's id ends all of its jobs
 restarts or stops, and while this machine sleeps. When no machine has room it waits for one (`--queue SECS`: at most
 that long). Its files come back into the folder as with a plain `run`, also when nobody waits. An agent session that
 started it gets one message at the end (`--quiet`: none). `jobs.detach_grace_s` says how long another machine waits for
-this one. A job that runs on this machine itself ends with the daemon.
+this one.
+
+The machine that runs a detached job does not need its daemon for it. A small process of its own keeps the command, so
+the job goes on when that daemon crashes, is killed, restarts or is updated. The next daemon takes the job over and
+sends the output and files that came meanwhile. A job on this machine itself goes on the same way, also after
+`daemon --stop`: end it with `shared-compute cancel ID`. `daemon --stop` still cancels the jobs of other machines, and
+names them. A job in podman, a job on Windows and a job before its command starts end with the daemon as before. When no
+daemon came for `jobs.detach_grace_s`, the command is ended.
 
 `--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
 command must bear running twice. A command that fails is never run again. The next run starts once the machine was silent

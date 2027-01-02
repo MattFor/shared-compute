@@ -80,6 +80,14 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
+	/// The devices, and whether the job has them for itself.
+	pub fn held(&self) -> (Vec<String>, bool) {
+		let ids: Vec<String> = self.devices.iter().map(|d| d.id.clone()).collect();
+		let st = lock(&self.gpus.st);
+		let alone = ids.first().and_then(|d| st.used.get(d)).is_some_and(|u| u.1);
+		(ids, alone)
+	}
+
 	/// The variable that shows a program these devices only.
 	pub fn env(&self) -> Option<(String, String)> {
 		let ids: Vec<&str> = self.devices.iter().map(|d| d.id.as_str()).collect();
@@ -140,6 +148,21 @@ impl Gpus {
 	/// All the devices of `ask` at once, or none.
 	pub fn take(self: &Arc<Self>, ask: &Ask) -> Option<Taken> {
 		self.take_turn(ask, None)
+	}
+
+	/// The devices `ids` for a job that runs on them already; one that is gone is left out.
+	pub fn hold(self: &Arc<Self>, ids: &[String], alone: bool) -> Taken {
+		let mut st = lock(&self.st);
+		let devices: Vec<GpuDevice> = st.devices.iter().filter(|d| ids.contains(&d.id)).cloned().collect();
+		for d in &devices {
+			let u = st.used.entry(d.id.clone()).or_default();
+			*u = (u.0 + 1, alone);
+		}
+		drop(st);
+		Taken {
+			gpus: self.clone(),
+			devices,
+		}
 	}
 
 	fn take_turn(self: &Arc<Self>, ask: &Ask, turn: Option<u64>) -> Option<Taken> {
