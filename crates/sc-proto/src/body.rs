@@ -430,6 +430,31 @@ pub struct Chat {
 	/// Files sent with it (transferred separately as a stash drop, see `AttachmentRef::drop`).
 	#[serde(default)]
 	pub attachments: Vec<AttachmentRef>,
+	/// Set when it was written to a session that was handed over and goes on to its successor.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub passed_on: Option<PassedOn>,
+}
+
+/// What the node of a handed over session says of a message it passes on. It only narrows what the message may do.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PassedOn {
+	/// The message as it was kept for the old session.
+	pub id: MsgId,
+	/// Its sender may not wake a session on the old node, so it wakes none here.
+	#[serde(default)]
+	pub quiet: bool,
+	/// The group its sender reached the old node by.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
+}
+
+/// The id message `of` has in the inbox of `successor`'s node: the same each time it is passed on.
+pub fn passed_id(of: MsgId, successor: &SessionAddr) -> MsgId {
+	let SessionAddr { node, agent, id } = successor;
+	let h = crate::pq::sha3_256(format!("passed on {of} {node} {agent} {id}").as_bytes());
+	let mut id = [0; 16];
+	id.copy_from_slice(&h[..16]);
+	MsgId(id)
 }
 
 /// A file sent with a chat message: it travels as a stash drop with this id to each destination node.

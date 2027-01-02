@@ -5,7 +5,9 @@
 mod plan;
 
 use crate::node::{Node, lock};
-pub(crate) use plan::{Ask, follows, hand_over, handed_over, move_now, pass_on, seen, session_here};
+pub(crate) use plan::{
+	Ask, cut, follows, hand_over, handed_over, move_now, pass_on, received, seen, session_here, shut_down,
+};
 use sc_config::{Permission, is_name, is_tmux_session};
 use sc_proto::api::{Pane, RunRequest};
 use sc_proto::codec::{from_cbor, to_cbor};
@@ -112,6 +114,12 @@ impl Handoff {
 			plans: plan::Plans::load(&paths.state_dir.join("handoff")),
 			..Default::default()
 		}
+	}
+
+	/// Whether the short way may take session `key`. One whose planned handover runs is that one's, except at a shutdown:
+	/// then a handover that did not ask its target yet stops.
+	fn moves(&self, key: &str) -> bool {
+		!self.moved.contains(key) && (self.leaving || !self.plans.runs(key))
 	}
 
 	/// What was staged on `node` for `key` was used up there: the next round stages it anew.
@@ -869,7 +877,7 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 		let recs: Vec<(Staged, u64)> = h
 			.staged
 			.iter()
-			.filter(|(k, _)| live.contains(*k) && !h.moved.contains(*k))
+			.filter(|(k, _)| live.contains(*k) && h.moves(k))
 			.map(|(k, s)| {
 				let sent = h.have.get(&(target.clone(), k.clone())).map_or(0, |x| x.0);
 				(s.state.clone(), redo.get(k.as_str()).map_or(sent, |r| (*r).min(sent)))
@@ -1519,6 +1527,8 @@ async fn open(
 		.collect();
 	let window = format!("{}-{short}", one_line_name(agent));
 	let path = node.path_env();
+	// Antigravity takes no first prompt, so a person has to point it to the record.
+	let told = argv.contains(&first);
 	let by_hand = plan.map(|_| plan::by_hand(&cwd_s, &argv)).unwrap_or_default();
 	if !sc_agents::keys::AVAILABLE || !on_path(&path, "tmux") {
 		return fail(format!("there is no tmux here{by_hand}"));
@@ -1549,6 +1559,12 @@ async fn open(
 		_ if other.is_some() => "resumed from one of two copies that differ; its record names the other".into(),
 		Some((n, of)) => format!("resumed from {n} of {of} bytes"),
 		None if resumed => "resumed".into(),
+		None if plan.is_some() && !told => {
+			format!(
+				"new session that takes no first prompt: type there: Read {}",
+				rec.display()
+			)
+		}
 		None => "new session".into(),
 	};
 	let successor = Staged {
@@ -1713,7 +1729,7 @@ mod sense {
 		loop {
 			tokio::time::sleep(RUNIT_EVERY).await;
 			if node.cfg().handoff.enabled && runit_stopping(Path::new("/etc/runit/stopit")) {
-				move_all(&node, "shutdown").await;
+				shut_down(&node).await;
 				return;
 			}
 		}
@@ -1835,7 +1851,7 @@ mod sense {
 			while let Ok(Some(l)) = lines.next_line().await {
 				if prepare_line(&l, &mut in_signal) {
 					if node.cfg().handoff.enabled {
-						move_all(&node, "shutdown").await;
+						shut_down(&node).await;
 					}
 					break;
 				}

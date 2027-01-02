@@ -481,6 +481,11 @@ impl Store {
 			.count()
 	}
 
+	/// Whether a message kept here is one that `f` looks for.
+	pub fn inbox_has(&self, f: impl Fn(&InboxRecord) -> bool) -> bool {
+		self.lock().inbox.iter().any(f)
+	}
+
 	/// Every message kept here, oldest first.
 	pub fn inbox_all(&self) -> Vec<InboxRecord> {
 		self.lock().inbox.to_vec()
@@ -878,6 +883,7 @@ mod tests {
 			reply_to: None,
 			read: false,
 			attachments: vec![],
+			passed_on: None,
 		}
 	}
 

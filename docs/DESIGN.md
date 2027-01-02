@@ -2709,9 +2709,18 @@ shutdown does not leave. Everything above holds except what follows.
   It refuses a plan over 60 s old or from an earlier run of the source, and says so.
 - **Staging** in the background leaves a session alone while its handover runs, so two senders never write one file.
 - **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
-  which step it stopped and why. It can be run again at once. One case is open: a target that took the `Plan` and was
-  not heard from for 60 s may have opened the session. The command then says to look there first.
-- **The record** also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
+  which step it stopped and why. It can be run again at once. Two cases are open, and the command then says to look
+  there first: a target that took the `Plan` and was not heard from for 60 s, and one whose daemon stopped while it
+  opened the session. The second has the folder but no `opened.json`: its `Done` has an empty `at` and `unsure`.
+- **Another move at the same time.** A move by battery, or the short way of `handoff now`, leaves out a session whose
+  handover runs, and a handover waits for such a move to end. A shutdown stops a handover that did not ask its target
+  yet, and moves the session the short way. Where the target was asked and did not answer, a `Go` could open the
+  session twice. So the source sends the same `Plan` once more and waits up to 3 s for the answer. Its identity makes it
+  open once. When that target refuses, the session goes the short way, to the best target then. When it does not
+  answer, no other node gets the session, whichever node is the best one: it may run there already. Its staged folder
+  stays there for a week, and nothing opens it.
+- **The record** says that it is as of the handover: the transcript ends before the rest of the turn that ran the
+  command. It also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
   over), how the folder got there, and the detached jobs that still run, with the commands that show them. The first
   prompt asks the successor to go on with the work the record describes. It is one fixed line of the target, the same
   for a fresh and a resumed one:
@@ -2721,7 +2730,9 @@ shutdown does not leave. Everything above holds except what follows.
   ```
 
 - **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
-  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file. Codex starts fresh. Its
+  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file; `handoff now` then
+  starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
+  answer names the record, which a person has to tell it to read. Codex starts fresh. Its
   CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
   for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
   could bring the source's. That must be ruled out first.
@@ -2731,12 +2742,27 @@ shutdown does not leave. Everything above holds except what follows.
   there, and its sender gets no `read` receipt for it. The source keeps the list in `STATE/handoff/follow.json`. The
   successor's id is known at once for Claude Code: a resumed one keeps it, and a fresh one is started with
   `--session-id`. Another agent's is known when its first hook reports from the pane it opened in; the target then sends
-  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. To another node a
-  message goes as one from the old node, so the target must allow this node `message`. Detached jobs stay with the
-  daemon that owns them, and their end message follows the same way.
+  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. The target keeps the
+  panes it waits for in `STATE/handoff/awaited.json`, for a day. To another node a message goes as one from the old
+  node, so the target must allow this node `message`. A message to every session of the node goes on only when it was
+  unread at the handover and not older than the old session (`started_ms`, kept in `follow.json`). Detached jobs stay
+  with the daemon that owns them, and their end message follows the same way.
+- **No message is lost or doubled on the way.** `Chat.passed_on` has the id of the message as the old node keeps it. The
+  target derives the id of its copy from that and the successor's address (`passed_id`), keeps the copy once, and sends
+  a `Delivered` receipt each time it comes, also when the successor is not live yet. The source marks the message read
+  only at that receipt. Without one it sends it again after 10 s, then 20 s, up to every 10 min. At most 16 are on their
+  way to one successor. A passed-on message goes without custody, since the old inbox holds it. The target takes them only
+  within half of `unread_per_node`, `chat_per_hour` and `chat_mb_per_hour`, so the old node's own messages still fit;
+  the rest waits, and a `Read` receipt makes the source try again at once or within 10 s. The target cuts a text over
+  its `chat_text_kb` and says so. Files go once; when they cannot go for 10 min, the message goes without them and says
+  so. What did not go in 7 days stays unread in the old inbox.
+- **Who may wake the successor.** `passed_on` also has the group the first sender came by (`group`), and `quiet` when
+  that sender may not wake a session on the old node. The target uses both only to narrow: a `quiet` message wakes
+  nothing, and one with a group only with the target's own `[wake] from_groups`. It takes `passed_on` only from an own
+  peer. `inbox --json` shows it.
 - **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
-  candidate when one refuses or does not answer. A target that is silent after the `Plan` ends it for that session,
-  since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
+  candidate when one refuses or does not answer. A target that is silent after the `Plan`, or `unsure`, ends it for
+  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
   battery keep the short way above.
 - **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
   a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a

@@ -354,6 +354,7 @@ impl Bare {
 			reply_to: None,
 			ts_ms: now_ms(),
 			attachments: vec![],
+			passed_on: None,
 		};
 		self.mesh
 			.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
@@ -1107,6 +1108,7 @@ async fn a_digest_before_its_senders_node_info_is_answered_once_it_arrives() {
 		reply_to: None,
 		ts_ms: now_ms(),
 		attachments: vec![],
+		passed_on: None,
 	};
 	bb.mesh
 		.send(to_a(), kind::CHAT, to_cbor(&chat).unwrap(), false)

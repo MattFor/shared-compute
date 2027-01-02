@@ -115,6 +115,7 @@ fn cbor_and_every_wire_body_handle_hostile_bytes() {
 			reply_to: Some(id),
 			ts_ms: 1,
 			attachments: vec![],
+			passed_on: None,
 		}),
 		roundtrip(&ChatReceipt {
 			msg_id: id,

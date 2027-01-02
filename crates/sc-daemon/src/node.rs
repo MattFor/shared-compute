@@ -10,8 +10,8 @@ use sc_proto::api::{Attachment, InboxItem, NodeStatus, StatusInfo, TrafficEvent}
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
 	AttachmentRef, Capability, Chat, ChatReceipt, Dest, Heartbeat, JobFrame, JobMsg, Load, MsgId, NodeInfo, PROTO,
-	PathInfo, PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, Slots, StashFrame,
-	StashMsg, TunnelFrame, TunnelMsg, kind, now_ms,
+	PassedOn, PathInfo, PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, Slots,
+	StashFrame, StashMsg, TunnelFrame, TunnelMsg, kind, now_ms,
 };
 use sc_stash::Stash;
 use sc_store::{InboxRecord, Store};
@@ -705,7 +705,14 @@ impl Node {
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
 			kind::CHAT => match from_cbor::<Chat>(&body) {
-				Ok(chat) => {
+				Ok(mut chat) => {
+					// A group's member writes to sessions here itself.
+					if group.is_some() {
+						chat.passed_on = None;
+					}
+					if let Some(p) = chat.passed_on.take() {
+						return self.take_passed(&from, chat, p, body.len());
+					}
 					self.node_receipt(&from, id, &chat);
 					if self.chat_fits(&from, group.as_deref(), &chat, body.len()) {
 						self.deliver_chat(&from, id, chat, None)
@@ -720,6 +727,7 @@ impl Node {
 					&& r.session.node == from
 				{
 					self.apply_receipt(&r);
+					crate::handoff::received(self, &r);
 				}
 			}
 			kind::JOB => {
@@ -816,6 +824,53 @@ impl Node {
 				.inbox_make_room(g, usize::try_from(l.unread_per_group).unwrap_or(usize::MAX));
 		}
 		fits
+	}
+
+	/// A message that own node `from` passes on to the successor of one of its sessions. It is kept once, and the
+	/// receipt says that it is; without one `from` sends it again later. It takes at most half of what `[limits]` leave
+	/// `from`, so that the messages `from` writes itself still fit.
+	fn take_passed(&self, from: &str, mut chat: Chat, mut p: PassedOn, bytes: usize) {
+		let (Some(n), Some(agent), Some(id)) = (&chat.target.node, &chat.target.agent, &chat.target.session) else {
+			return debug!(from = %from, "dropped a message passed on to no session");
+		};
+		let to = SessionAddr {
+			node: n.clone(),
+			agent: agent.clone(),
+			id: id.clone(),
+		};
+		if to.node != self.me {
+			return;
+		}
+		let s = SessionInfo {
+			node: to.node.clone(),
+			agent: to.agent.clone(),
+			id: to.id.clone(),
+			..Default::default()
+		};
+		let (of, id) = (p.id, sc_proto::passed_id(p.id, &to));
+		// A resumed session keeps its id, so a message sent to every node may have come here by itself.
+		let held =
+			|r: &InboxRecord| r.item.id == id || r.item.id == of && r.target.session.is_some() && r.target.matches(&s);
+		if !self.store.inbox_has(held) {
+			let l = self.cfg().limits.clone();
+			crate::handoff::cut(&mut chat.text, l.chat_text_kb.saturating_mul(1024));
+			let (hour, half) = (Duration::from_secs(3600), |n: u64| n.div_ceil(2));
+			let most = (half(l.chat_per_hour), half(l.chat_mb_per_hour.saturating_mul(1 << 20)));
+			if self.store.inbox_unread_from(from) as u64 >= half(l.unread_per_node)
+				|| !self.quotas.take(from, "chat passed on", hour, most, bytes as u64)
+				|| !self.chat_fits(from, None, &chat, bytes)
+			{
+				return debug!(from = %from, "no room now for a message passed on");
+			}
+			if p.group.as_deref().is_some_and(|g| !sc_config::is_name(g)) {
+				(p.group, p.quiet) = (None, true);
+			}
+			chat.passed_on = Some(p);
+			self.deliver_chat(from, id, chat, None);
+		}
+		if self.store.inbox_has(held) {
+			self.receipt(from, id, to, ReceiptState::Delivered);
+		}
 	}
 
 	/// `(may_run, may_store)`: the origin's `jobs` and `store` here. `sandbox`: the origin's group sandboxes its jobs,
@@ -931,6 +986,7 @@ impl Node {
 			reply_to: chat.reply_to,
 			read: false,
 			attachments,
+			passed_on: chat.passed_on.clone(),
 		};
 		let rec = InboxRecord {
 			item,
@@ -1305,6 +1361,7 @@ mod tests {
 					reply_to: None,
 					read: false,
 					attachments: vec![],
+					passed_on: None,
 				};
 				let id = item.id;
 				let rec = InboxRecord {

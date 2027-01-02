@@ -610,6 +610,7 @@ async fn three_nodes_end_to_end() {
 			reply_to: None,
 			ts_ms: now_ms(),
 			attachments: vec![],
+			passed_on: None,
 		};
 		dm.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
 			.await
@@ -1101,6 +1102,7 @@ async fn four_chats_from_a_group_keep_three(set: fn(&mut sc_config::LimitsConfig
 				reply_to: None,
 				ts_ms: now_ms(),
 				attachments: vec![],
+				passed_on: None,
 			};
 			mesh.send(Dest::Node("a".into()), kind::CHAT, to_cbor(&chat).unwrap(), true)
 				.await
@@ -1129,6 +1131,217 @@ async fn four_chats_from_a_group_keep_three(set: fn(&mut sc_config::LimitsConfig
 	for (m, ..) in &meshes {
 		m.shutdown().await;
 	}
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// A bare mesh of `h` linked to `a`'s daemon, and its deliveries.
+struct Bare {
+	mesh: Mesh,
+	rx: tokio::sync::mpsc::Receiver<MeshEvent>,
+	_feeds: (watch::Sender<NodeInfo>, watch::Sender<Heartbeat>),
+}
+
+impl Bare {
+	async fn of(h: &Home, a: &Home) -> Self {
+		let id = Arc::new(sc_config::load_or_create_identity(&h.paths, h.name).unwrap());
+		let store = Arc::new(sc_store::Store::open(&h.paths).unwrap());
+		let (info, info_rx) = watch::channel(NodeInfo::default());
+		let (hb, hb_rx) = watch::channel(Heartbeat::default());
+		let cfg = Arc::new(h.config(vec![a.peer(&[Permission::Message], false)]));
+		let (mesh, rx) = Mesh::start(cfg, h.paths.clone(), id, store, info_rx, hb_rx);
+		let conn = sc_transport::dial(&DialSpec::Unix(a.paths.link_socket().display().to_string()), &[])
+			.await
+			.unwrap();
+		mesh.attach_dialed(conn, "a".into());
+		until("a bare node to reach a", async || mesh.reachable("a")).await;
+		Self {
+			mesh,
+			rx,
+			_feeds: (info, hb),
+		}
+	}
+
+	async fn send<T: serde::Serialize>(&self, kind: u16, body: &T) {
+		let to = Dest::Node("a".into());
+		self.mesh.send(to, kind, to_cbor(body).unwrap(), true).await.unwrap();
+	}
+
+	/// The next body of `kind`.
+	async fn next<T: serde::de::DeserializeOwned>(&mut self, kind: u16) -> T {
+		let get = async {
+			loop {
+				if let Some(MeshEvent::Delivery(d)) = self.rx.recv().await
+					&& d.kind == kind
+				{
+					return from_cbor(&d.body).unwrap();
+				}
+			}
+		};
+		tokio::time::timeout(WAIT, get).await.expect("a delivery")
+	}
+}
+
+async fn unread(h: &Home, s: &SessionAddr, ack: bool) -> Vec<sc_proto::api::InboxItem> {
+	let session = Some(s.clone());
+	match h
+		.ask(ApiRequest::Inbox {
+			session,
+			ack,
+			wait_s: None,
+		})
+		.await
+	{
+		ApiResponse::Messages { messages } => messages,
+		_ => panic!("no inbox"),
+	}
+}
+
+fn chat_to(to: &SessionAddr, text: &str) -> Chat {
+	Chat {
+		target: ChatTarget {
+			node: Some(to.node.clone()),
+			agent: Some(to.agent.clone()),
+			session: Some(to.id.clone()),
+		},
+		from_session: None,
+		text: text.into(),
+		reply_to: None,
+		ts_ms: now_ms(),
+		attachments: vec![],
+		passed_on: None,
+	}
+}
+
+/// `a`, a member `g` of its group team and an own peer `n`, with the limits and files `set` makes.
+async fn a_with_a_member_and_a_peer(
+	set: impl FnOnce(&Home, &mut Config),
+) -> (Home, Bare, Bare, tokio::task::JoinHandle<anyhow::Result<()>>, [Home; 2]) {
+	let (a, g, n) = (Home::new("a"), Home::new("g"), Home::new("n"));
+	let member = PeerConfig {
+		group: Some("team".into()),
+		..g.peer(&[Permission::Message], false)
+	};
+	let mut ca = a.config(vec![member, n.peer(&[Permission::Message], false)]);
+	ca.groups = vec![sc_config::GroupConfig {
+		name: "team".into(),
+		..Default::default()
+	}];
+	set(&a, &mut ca);
+	ca.save(&a.paths).unwrap();
+	let ta = a.start().await;
+	let (bg, bn) = (Bare::of(&g, &a).await, Bare::of(&n, &a).await);
+	(a, bg, bn, ta, [g, n])
+}
+
+/// The old session ended, and its node started again: only its own messages go on, each until the other node says that
+/// it has it, and one from a group's member is marked so that it wakes nobody there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_passed_on_until_the_other_node_has_it() {
+	let (old, new) = (addr("a", "old"), addr("n", "new"));
+	let (a, g, mut n, ta, _homes) = a_with_a_member_and_a_peer(|a, _| {
+		let hour = 3600 * 1000;
+		let follow = serde_json::json!({"k": {"agent": "tester", "id": "old", "started_ms": now_ms() - hour,
+			"to": new, "at_ms": now_ms(), "until_ms": now_ms() + hour}});
+		let dir = a.paths.state_dir.join("handoff");
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("follow.json"), follow.to_string()).unwrap();
+		// To every session of the node, hours before the old one started.
+		let broad = serde_json::json!({
+			"item": {"id": sc_proto::MsgId::random(), "from_node": "n", "from_session": null, "text": "for all",
+				"ts_ms": 1, "reply_to": null, "read": false},
+			"target": {"node": "a", "agent": null, "session": null}, "read_by": [], "arrived_ms": now_ms() - 3 * hour
+		});
+		let store = sc_store::Store::open(&a.paths).unwrap();
+		store.inbox_add(serde_json::from_value(broad).unwrap()).unwrap();
+	})
+	.await;
+	g.send(kind::CHAT, &chat_to(&old, "from a member")).await;
+	let first: Chat = n.next(kind::CHAT).await;
+	assert_eq!(
+		first.text,
+		"[passed on from tester:old@a; sent by g of group team]\nfrom a member"
+	);
+	let p = first.passed_on.unwrap();
+	assert!(p.quiet, "it may wake nobody at a");
+	assert_eq!(p.group.as_deref(), Some("team"));
+	// No answer came, so it goes again, as the same message, and waits at a.
+	assert!(unread(&a, &old, false).await.iter().any(|m| m.text == "from a member"));
+	let again: Chat = n.next(kind::CHAT).await;
+	assert_eq!(again.passed_on.unwrap().id, p.id);
+	let receipt = sc_proto::ChatReceipt {
+		msg_id: sc_proto::passed_id(p.id, &new),
+		session: new,
+		state: sc_proto::ReceiptState::Delivered,
+	};
+	n.send(kind::CHAT_RECEIPT, &receipt).await;
+	until("a to be done with it", async || {
+		!unread(&a, &old, false).await.iter().any(|m| m.text == "from a member")
+	})
+	.await;
+	// The next one that goes on is the next one sent: the broad one never went.
+	n.send(kind::CHAT, &chat_to(&old, "from a peer")).await;
+	let next: Chat = n.next(kind::CHAT).await;
+	assert!(next.text.ends_with("from a peer"), "{}", next.text);
+	assert!(!next.passed_on.unwrap().quiet);
+	n.mesh.shutdown().await;
+	g.mesh.shutdown().await;
+	a.ask(ApiRequest::Shutdown).await;
+	ta.await.unwrap().unwrap();
+}
+
+/// The node of the successor keeps a message once however often it comes, says so each time, and takes only as many as
+/// leave room for the sender's own messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_passed_on_is_kept_once_and_waits_for_room() {
+	let (a, g, mut n, ta, _homes) = a_with_a_member_and_a_peer(|_, c| {
+		(c.limits.unread_per_node, c.limits.chat_text_kb) = (4, 1);
+	})
+	.await;
+	let new = addr("a", "new");
+	let passed = |text: &str| {
+		let mut c = chat_to(&new, text);
+		c.passed_on = Some(sc_proto::PassedOn {
+			id: sc_proto::MsgId::random(),
+			quiet: true,
+			group: Some("team".into()),
+		});
+		c
+	};
+	let id = |c: &Chat| sc_proto::passed_id(c.passed_on.as_ref().unwrap().id, &new);
+	let (one, long, third) = (passed("one"), passed(&"x".repeat(5000)), passed("third"));
+	for c in [&one, &one, &long] {
+		n.send(kind::CHAT, c).await;
+		let r: sc_proto::ChatReceipt = n.next(kind::CHAT_RECEIPT).await;
+		assert_eq!((r.msg_id, r.session), (id(c), new.clone()));
+	}
+	// Half of a's four places are taken: the third waits, and a message of n's own still fits.
+	n.send(kind::CHAT, &third).await;
+	n.send(kind::CHAT, &chat_to(&new, "its own")).await;
+	until("n's own message", async || {
+		unread(&a, &new, false).await.iter().any(|m| m.text == "its own")
+	})
+	.await;
+	let all = unread(&a, &new, true).await;
+	assert_eq!(all.len(), 3, "{all:?}");
+	assert_eq!((all[0].text.as_str(), all[0].id), ("one", id(&one)));
+	assert!(all[0].passed_on.as_ref().is_some_and(|p| p.quiet));
+	assert!(all[1].text.len() <= 1024 && all[1].text.ends_with("inbox of the old session]"));
+	// Read by now, so there is room.
+	n.send(kind::CHAT, &third).await;
+	until("the third", async || {
+		unread(&a, &new, false).await.iter().any(|m| m.text == "third")
+	})
+	.await;
+	// A member of a group passes nothing on.
+	g.send(kind::CHAT, &passed("a member's")).await;
+	until("the member's message", async || {
+		let all = unread(&a, &new, false).await;
+		all.iter().any(|m| m.text == "a member's" && m.passed_on.is_none())
+	})
+	.await;
+	n.mesh.shutdown().await;
+	g.mesh.shutdown().await;
 	a.ask(ApiRequest::Shutdown).await;
 	ta.await.unwrap().unwrap();
 }
