@@ -802,17 +802,20 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     comes late would end the next run there, and again every 2 s with a `Window`, until the node answers that it does not
     hold the job. The job does not go to that node before, nor while its `Submit` may still arrive. After 8 days this node
     forgets it: the other one ended the run itself by then. A node that is reachable is not silent, and the time counts
-    anew from a restart of the daemon. A job without a retry
+    anew from a restart of the daemon, whose links get at least 10 s. A job without a retry
     left stays `away` until `detach_grace_s`, since its node may still finish it. Its session then gets one message that
-    names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now.
+    names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now. The message comes after
+    the job's `lost_after_s`, or that of the config where the job has 0. The note of a job that is `away` says what
+    becomes of it.
   - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
     detached job or array, and the time limit of any job this node asked for. They hold at once, for a job that is `away`
     too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
     that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
     origin sends `Adjust` (feature `job_adjust`); the executor counts from the command's start, keeps its own and the
     group's limits, and answers `Adjusted` with what holds now. Only the job's origin gets one. A limit that is already past
-    ends the job as any time limit does. An older node keeps the old limit, and so does one that is away: the answer says
-    so. No answer within 5 s is an error.
+    ends the job as any time limit does. An older node keeps the old limit, and the answer says so. A node that is away
+    keeps it too; of a detached job it gets the new one when it is back. No answer within 5 s is an error. `--tell` takes
+    the session that asks (`JobChange.session`), else the one before. One job of an array has no settings of its own.
   - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
     ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
     unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
@@ -2941,15 +2944,17 @@ shared-compute inbox [--ack] [--wait SECS] [--session AGENT:ID[@NODE]]
 shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--disk SIZE] [--out GLOB]... [--no-return]
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared]
-                   [--detach [--retries N] [--quiet] [--array N | --each FILE] [--parallel N]] -- CMD...
+                   [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
+                    [--parallel N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
-shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
-shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`
                                                    output and end of a detached job (Jobs, Detached jobs)
+shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
+shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
+                                                   each when one of them is empty or has a line break
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID

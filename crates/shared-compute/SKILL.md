@@ -20,6 +20,7 @@ permissions yourself; they are the user's. Add `--json` to any read command for 
 When a limit of this node stands in the way of the user's task (a download cap, a job count, a folder list), you may
 change it with `shared-compute config set KEY VALUE` (`config get` lists the keys and bounds). Change only what the
 task needs, and tell the user the key, the old and the new value. It refuses every other key: never work around that.
+MCP `settings` does the same for jobs, handoff, files, stash, notes and workspaces. For one job, use `jobs set` instead.
 
 `shared-compute doctor` shows which agents have the hooks and the MCP server. `shared-compute integrate --write
 AGENT` adds them; run it only when the user asks.
@@ -109,6 +110,13 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
   restart: hours of training, a long build, a night of tests. It prints an id at once. `jobs log ID [--follow]` shows the
   output, `jobs wait ID` returns its exit code, and a message comes to this session at the end: do not poll.
   `--retries N` runs it again when its machine was lost; only for a command that bears running twice.
+- Change a job instead of stopping it: `jobs set ID` (MCP `adjust_job`) with `--timeout 6h` when it needs longer,
+  `--parallel N` to speed an array up or make room, `--retries N --lost-after 0` to leave a silent machine now. A message
+  that a machine went silent holds the exact command: run it only when the command bears running twice.
+- Steps that follow each other: `run --detach --after ID -- CMD` starts once job or array ID ended with 0, and fails when
+  it did not. Start the whole chain at once and do not wait in between.
+- What failed in an array runs again with `jobs items ID --failed | run --detach --each - -- CMD`, each command with
+  `shared-compute` before it.
 - Many like jobs are one array, not a loop: `run --detach --array 100 --out 'out/{}.csv' -- ./sim --seed {}`, or
   `--each FILE` with an item on each line (MCP: `items`). In shell text use `"$SC_ITEM"`, not `{}`. Files come back only
   with `--out`.

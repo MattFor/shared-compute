@@ -407,7 +407,7 @@ fn files_that_do_not_open_cost_neither_a_run_nor_output() {
 fn a_lost_node_is_left_out_of_the_next_run() {
 	let m = Mesh::new(|n, c| {
 		c.jobs.max_jobs = Some(u32::from(matches!(n.name, "a" | "b")));
-		(c.jobs.orphan_grace_s, c.jobs.detach_grace_s) = (3, 3);
+		(c.jobs.orphan_grace_s, c.jobs.detach_grace_s, c.jobs.lost_after_s) = (3, 3, 3);
 	});
 	let (a, d) = (m.node("a"), m.node("d"));
 	let (ws, marks) = folders(d);
@@ -466,6 +466,348 @@ fn a_lost_node_is_left_out_of_the_next_run() {
 		o.code,
 		o.stdout
 	);
+}
+
+/// An array over two nodes, one of which is killed: its jobs run again on the other after a short silence, and when the
+/// node is back, what its old runs did reaches neither the folder nor a log.
+#[test]
+fn an_array_survives_a_node_that_dies_and_comes_back() {
+	let m = Mesh::new(|n, c| {
+		c.jobs.max_jobs = Some(match n.name {
+			"a" => 3,
+			"b" => 6,
+			_ => 0,
+		});
+	});
+	let (a, d) = (m.node("a"), m.node("d"));
+	let (ws, marks) = folders(d);
+	resumes(d, &["a", "b"]);
+	// Half of b is taken, so half of the array goes to a.
+	let (gate, free) = (marks.join("gate"), marks.join("free"));
+	let script = hold(&free);
+	let half = ["--on", "b", "--array", "3", "--no-inputs", "--", "sh", "-c", &script];
+	let half = detach(d, &ws, &half);
+	until("half of b to be taken", || {
+		listed(d, &half)["note"].as_str().unwrap().contains("3 running")
+	});
+	let script = format!(
+		"echo $SC_ITEM >> '{}'; {}; echo \"line $SC_ITEM\"; echo \"out $SC_ITEM\" >> \"out-$SC_ITEM.txt\"",
+		marks.join("began").display(),
+		hold(&gate)
+	);
+	let args = [
+		"--array",
+		"6",
+		"--retries",
+		"1",
+		"--lost-after",
+		"1",
+		"--out",
+		"out-{}.txt",
+	];
+	let id = detach(d, &ws, &[&args[..], &["--", "sh", "-c", &script]].concat());
+	until("all to run", || lines(&marks.join("began")).len() == 6);
+	let running = |on: &str| {
+		let all = d.json(&["jobs"]);
+		let mine = all.as_array().unwrap().iter();
+		mine.filter(|j| j["batch"] == *id && j["executor"] == on && j["state"] == "running")
+			.count()
+	};
+	assert_eq!((running("a"), running("b")), (3, 3));
+	std::fs::write(&free, "").unwrap();
+	assert_eq!(wait(d, &[&half]).code, Some(0));
+	a.kill();
+	until("its jobs to run on b", || running("b") == 6);
+	a.start();
+	until("a to be back", || d.online().contains(&"a".to_string()));
+	std::fs::write(&gate, "").unwrap();
+	let o = wait(d, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert!(o.stdout.contains("6 jobs: 6 exited 0"), "{}", o.stdout);
+	// Nothing of a run that was given up is left to come.
+	until("a to have none of its jobs", || {
+		let jobs = a.json(&["jobs"]);
+		!jobs
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|j| ["running", "held"].contains(&j["state"].as_str().unwrap()))
+	});
+	let log = d.ok(&["jobs", "log", &id]).stdout;
+	for i in 0..6 {
+		let out = std::fs::read_to_string(ws.join(format!("out-{i}.txt"))).unwrap();
+		assert_eq!(out, format!("out {i}\n"), "item {i}");
+		assert_eq!(log.matches(&format!("line {i}\n")).count(), 1, "item {i}: {log}");
+	}
+	assert_eq!(log.matches("run 2, on b").count(), 3, "{log}");
+}
+
+/// A job whose node went silent, with no retry left: one message says what becomes of it, and the command in it runs
+/// the job elsewhere now.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_silent_node_is_told_of_once_and_left_by_one_command() {
+	let m = Mesh::new(|n, c| {
+		c.jobs.max_jobs = Some(u32::from(matches!(n.name, "a" | "b")));
+		c.jobs.lost_after_s = 2;
+	});
+	let (a, d) = (m.node("a"), m.node("d"));
+	let (ws, marks) = folders(d);
+	resumes(d, &["a", "b"]);
+	let free = marks.join("free");
+	let full = detach(
+		d,
+		&ws,
+		&[
+			"--on",
+			"b",
+			"--no-inputs",
+			"--no-return",
+			"--",
+			"sh",
+			"-c",
+			&hold(&free),
+		],
+	);
+	until("b to be full", || listed(d, &full)["state"] == "running");
+	let gate = marks.join("gate");
+	let run = format!(
+		"cd '{}' && {} run --detach --no-inputs --no-return -- sh -c {}",
+		ws.display(),
+		q(BIN),
+		q(&format!("{}; echo ended", hold(&gate)))
+	);
+	let id = in_session(d, SID, &run);
+	until("it to run on a", || {
+		listed(d, &id)["executor"] == "a" && listed(d, &id)["state"] == "running"
+	});
+	// Another session asks for the message, and this one asks for it back.
+	let tell = format!("{} jobs set {id} --tell", q(BIN));
+	assert!(in_session(d, "other", &tell).contains("message to claude:other"));
+	assert!(d.ok(&["jobs", "set", &id, "--quiet"]).stdout.contains("no message"));
+	assert!(in_session(d, SID, &tell).contains(&format!("message to claude:{SID}")));
+	a.kill();
+	std::fs::write(&free, "").unwrap();
+	until("the message", || !d.inbox(&format!("claude:{SID}")).is_empty());
+	let j = listed(d, &id);
+	assert_eq!((&j["state"], &j["attempt"]), (&json!("away"), &json!(1)), "{j}");
+	// A later daemon does not say it again.
+	d.kill();
+	d.start();
+	until("the note", || {
+		let note = listed(d, &id)["note"].as_str().unwrap_or_default().to_string();
+		note.contains("no word from a since") && note.contains("jobs set")
+	});
+	let got = d.inbox(&format!("claude:{SID}"));
+	assert_eq!(got.len(), 1, "{got:?}");
+	let text = got[0]["text"].as_str().unwrap();
+	let line = text.split('`').nth(1).unwrap_or_else(|| panic!("{text}"));
+	assert!(
+		text.contains("no word from a since") && line.contains(&id[..8]),
+		"{text}"
+	);
+	let args: Vec<&str> = line.strip_prefix("shared-compute ").unwrap().split(' ').collect();
+	let o = d.ok(&args);
+	assert!(o.stdout.contains("1 retries, lost after 0 s"), "{}", o.stdout);
+	until("it to run on b", || {
+		let j = listed(d, &id);
+		j["executor"] == "b" && j["attempt"] == 2 && j["state"] == "running"
+	});
+	std::fs::write(&gate, "").unwrap();
+	let o = wait(d, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert_eq!(d.ok(&["jobs", "log", &id]).stdout.matches("ended\n").count(), 1);
+}
+
+/// `jobs set` holds at once and over a kill of the daemon: how many run, whether the session hears of the end, and the
+/// time limit of what runs.
+#[test]
+fn a_running_array_is_changed_on_the_go() {
+	let m = Mesh::new(|n, c| {
+		if n.name == "d" {
+			c.jobs.max_jobs = Some(0);
+		}
+	});
+	let d = m.node("d");
+	let (ws, marks) = folders(d);
+	resumes(d, &["a", "b"]);
+	let (gate, began) = (marks.join("gate"), marks.join("began"));
+	let script = format!("echo $SC_ITEM >> '{}'; {}", began.display(), hold(&gate));
+	let base = ["--no-inputs", "--no-return", "--", "sh", "-c", &script];
+	let id = detach(d, &ws, &[&["--array", "4", "--parallel", "1"], &base[..]].concat());
+	until("one to run", || lines(&began).len() == 1);
+	let o = d.ok(&[
+		"jobs",
+		"set",
+		&id[..8],
+		"--parallel",
+		"2",
+		"--retries",
+		"3",
+		"--lost-after",
+		"1h",
+	]);
+	assert!(
+		o.stdout.contains("3 retries, lost after 3600 s, 2 at once"),
+		"{}",
+		o.stdout
+	);
+	until("two to run", || lines(&began).len() == 2);
+	d.kill();
+	d.start();
+	until("both to be taken up", || {
+		listed(d, &id)["note"].as_str().unwrap().contains("2 running")
+	});
+	let o = d.ok(&["jobs", "set", &id, "--timeout", "1s"]);
+	assert!(
+		o.stdout
+			.contains("3 retries, lost after 3600 s, 2 at once, time limit 1 s"),
+		"kept: {}",
+		o.stdout
+	);
+	// Those that run, and those to come.
+	let o = wait(d, &[&id]);
+	assert!(
+		o.code == Some(125) && o.stdout.contains("4 failed"),
+		"{:?} {}",
+		o.code,
+		o.stdout
+	);
+	assert_eq!(lines(&began).len(), 4, "a time limit is no lost run");
+	let all = d.sc(&["--json", "jobs", "wait", &id]).json();
+	let timed = |j: &&Value| j["note"].as_str().is_some_and(|n| n.contains("timed out after 1 s"));
+	assert_eq!(all.as_array().unwrap().iter().filter(timed).count(), 4, "{all}");
+
+	let o = d.sc(&["jobs", "set", &id, "--retries", "1"]);
+	assert!(o.code == Some(1) && o.stderr.contains("ended already"), "{}", o.stderr);
+	assert_eq!(d.sc(&["jobs", "set", &id]).code, Some(2), "nothing to change");
+	let item = all[1]["job"].as_str().unwrap();
+	let id = detach(d, &ws, &["--needs", "test/none", "--array", "2", "--", "true"]);
+	let one = d.sc(&["--json", "jobs", "wait", "--timeout", "0", &id]).json()[1]["job"]
+		.as_str()
+		.unwrap()
+		.to_string();
+	for (job, says) in [(one.as_str(), "change the array"), (item, "is a job of array")] {
+		let o = d.sc(&["jobs", "set", job, "--retries", "1"]);
+		assert!(o.code == Some(1) && o.stderr.contains(says), "{}", o.stderr);
+	}
+	d.ok(&["cancel", &id]);
+
+	// A job with a client takes a time limit, and nothing else.
+	let _ = std::fs::remove_file(&gate);
+	let mut c = d.command(
+		&[
+			"run",
+			"--no-inputs",
+			"--no-return",
+			"--on",
+			"b",
+			"--",
+			"sh",
+			"-c",
+			&script,
+		],
+		false,
+	);
+	c.current_dir(&ws);
+	let run = std::thread::spawn(move || finish(c, "", 4 * WAIT));
+	until("it to run", || lines(&began).len() == 5);
+	let jobs = d.json(&["jobs"]);
+	let job = jobs
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|j| j["state"] == "running")
+		.unwrap();
+	let job = job["job"].as_str().unwrap();
+	let o = d.sc(&["jobs", "set", job, "--retries", "1"]);
+	assert!(
+		o.code == Some(1) && o.stderr.contains("not a detached job"),
+		"{}",
+		o.stderr
+	);
+	let o = d.ok(&["jobs", "set", job, "--timeout", "1s"]);
+	assert!(o.stdout.contains("time limit 1 s"), "{}", o.stdout);
+	let o = run.join().unwrap();
+	assert!(
+		o.code == Some(125) && o.stderr.contains("timed out"),
+		"{:?} {}",
+		o.code,
+		o.stderr
+	);
+}
+
+/// What failed in an array runs again through one pipe, whatever its items hold, and a job after it goes once it ended.
+#[test]
+fn failed_items_run_again_and_what_waits_for_them_goes() {
+	let m = Mesh::new(|_, _| {});
+	let d = m.node("d");
+	let (ws, marks) = folders(d);
+	resumes(d, &["b"]);
+	let fixed = marks.join("fixed");
+	let script = format!(
+		"printf '[%s]' \"$1\"; case $1 in ok*) ;; *) [ -e '{}' ] ;; esac",
+		fixed.display()
+	);
+	let each = |items: &str| {
+		let args = [
+			"run",
+			"--detach",
+			"--each",
+			"-",
+			"--no-inputs",
+			"--",
+			"sh",
+			"-c",
+			&script,
+			"sh",
+			"{}",
+		];
+		let mut c = d.command(&args, false);
+		c.current_dir(&ws);
+		let o = finish(c, items, WAIT);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		o.stdout.trim().to_string()
+	};
+	for odd in [
+		"ok 1\n a b \nit's \"q\" $(x) \\n {}\nok 2\n*\n",
+		"ok 1\0\0two\nlines\0ok 2\0cr\r\0",
+	] {
+		let _ = std::fs::remove_file(&fixed);
+		let sep = if odd.contains('\0') { '\0' } else { '\n' };
+		let bad: Vec<&str> = odd.split_terminator(sep).filter(|i| !i.starts_with("ok")).collect();
+		let id = each(odd);
+		let after = detach(d, &ws, &["--after", &id[..8], "--", "true"]);
+		let last = detach(d, &ws, &["--after", &after, "--", "true"]);
+		assert_eq!(listed(d, &last)["state"], "waiting");
+		let o = wait(d, &[&id, &after, &last]);
+		assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
+		for (j, on) in [(&after, &id), (&last, &after)] {
+			let j = listed(d, j);
+			let note = j["note"].as_str().unwrap();
+			assert!(
+				j["state"] == "failed" && j["attempt"] == 0 && note.contains(&on[..8]),
+				"{j}"
+			);
+		}
+		assert_eq!(d.json(&["jobs", "items", &id, "--failed"]), json!(bad));
+		assert_eq!(d.ok(&["jobs", "items", &id]).stdout, odd);
+
+		std::fs::write(&fixed, "").unwrap();
+		let again = each(&d.ok(&["jobs", "items", &id, "--failed"]).stdout);
+		let after = detach(d, &ws, &["--after", &again, "--", "echo", "went"]);
+		let o = wait(d, &[&again, &after]);
+		assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+		assert_eq!(d.ok(&["jobs", "log", &after]).stdout, "went\n");
+		let log = d.ok(&["jobs", "log", &again]).stdout;
+		for i in &bad {
+			assert_eq!(log.matches(&format!("[{i}]")).count(), 1, "{i:?}: {log}");
+		}
+		assert_eq!(d.json(&["jobs", "items", &again]), json!(bad));
+	}
+	let o = d.sc_in(&ws, &["run", "--detach", "--after", &"ab".repeat(16), "--", "true"]);
+	assert!(o.code == Some(1) && o.stderr.contains("to wait for"), "{}", o.stderr);
+	assert_eq!(d.sc_in(&ws, &["run", "--after", "ab", "--", "true"]).code, Some(2));
 }
 
 /// What an array shows, its exit code, its items in words and globs, and its cancel; also for the most items one has.
@@ -635,6 +977,26 @@ fn mcp_hands_jobs_to_the_daemon() {
 		json!({"command": "true", "cwd": ws, "retries": 1}),
 	);
 	assert!(failed && t.contains("detach"), "{t}");
+	let run = json!({"command": "true", "cwd": ws, "detach": true, "after": [own], "retries": 1, "lost_after_s": 60});
+	let (t, failed) = call(&mut first, "run_job", run);
+	assert!(!failed, "{t}");
+	let after = id_in(&t);
+	let args = json!({"job": after, "retries": 4, "timeout_s": 90});
+	let (t, failed) = call(&mut first, "adjust_job", args);
+	assert!(
+		!failed
+			&& t.contains("4 retries, lost after 60 s, time limit 90 s")
+			&& t.contains(&format!("waits for job {own}")),
+		"{t}"
+	);
+	let args = json!({"key": "notes.per_project", "value": 7});
+	let (t, failed) = call(&mut first, "settings", args);
+	assert!(!failed && t.starts_with("notes.per_project = 7 "), "{t}");
+	assert_eq!(d.json(&["config", "get", "notes.per_project"])[0]["value"], 7);
+	let log = || std::fs::read_to_string(Paths::from_home(&d.home).log()).unwrap_or_default();
+	until("the line in the daemon's log", || {
+		log().contains("notes.per_project changed from")
+	});
 	drop(first);
 
 	let mut next = server();
@@ -655,6 +1017,11 @@ fn mcp_hands_jobs_to_the_daemon() {
 	assert!(!failed, "{t}");
 	let (t, _) = call(&mut next, "job_result", json!({"job": own}));
 	assert!(t.contains("cancelled"), "{t}");
+	let (t, _) = call(&mut next, "job_result", json!({"job": after, "wait_s": 30}));
+	assert!(
+		t.contains(&format!("job {own}, which it waited for, was cancelled")),
+		"{t}"
+	);
 }
 
 /// A job that runs on the node itself ends with its daemon, which says so; the next one runs it again when it may.
