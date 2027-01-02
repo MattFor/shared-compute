@@ -1437,6 +1437,8 @@ async fn an_origin_takes_frames_in_order_and_asks_once_for_a_gap() {
 				code: Some(0),
 				signal: None,
 				ms: 1,
+				cpu_ms: None,
+				peak_mb: None,
 			},
 		),
 		(6, JobMsg::Done),

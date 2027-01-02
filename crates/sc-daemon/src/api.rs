@@ -1000,7 +1000,7 @@ async fn follow(
 		command,
 		started,
 	} = seen;
-	let (mut code, mut gone) = (None, false);
+	let (mut code, mut used, mut gone) = (None, (None, None), false);
 	loop {
 		tokio::select! {
 			ev = rx.recv() => {
@@ -1012,7 +1012,9 @@ async fn follow(
 							node.origin.cancel(*j);
 						}
 					}
-					JobEvent::Exited { code: c, .. } => code = *c,
+					JobEvent::Exited {
+						code: c, cpu_ms, peak_mb, ..
+					} => (code, used) = (*c, (*cpu_ms, *peak_mb)),
 					_ => {}
 				}
 				let out = match &ev {
@@ -1072,6 +1074,8 @@ async fn follow(
 		code,
 		started_ms: started,
 		ms: now_ms().saturating_sub(started),
+		cpu_ms: used.0,
+		peak_mb: used.1,
 		..Default::default()
 	};
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {

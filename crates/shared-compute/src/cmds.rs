@@ -427,7 +427,7 @@ pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
 		return out::json(&jobs);
 	}
 	let mut rows = vec![row([
-		"JOB", "STATE", "CODE", "ORIGIN", "EXECUTOR", "STARTED", "TIME", "COMMAND",
+		"JOB", "STATE", "CODE", "ORIGIN", "EXECUTOR", "STARTED", "TIME", "CPU", "MEM", "COMMAND",
 	])];
 	// An array is one line.
 	for j in jobs.iter().filter(|j| j.batch.is_none()) {
@@ -439,6 +439,8 @@ pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
 			j.executor.clone(),
 			ago(j.started_ms),
 			out::age(j.ms),
+			j.cpu_ms.map_or_else(|| "-".into(), out::age),
+			j.peak_mb.map_or_else(|| "-".into(), out::mb),
 			j.note
 				.as_ref()
 				.map_or_else(|| j.command.clone(), |n| format!("{} ({n})", j.command)),

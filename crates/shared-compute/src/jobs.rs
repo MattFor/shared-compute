@@ -386,12 +386,20 @@ impl Shown {
 				}
 			}
 			JobEvent::Queued { ahead } => out::note(&format!("queued, {ahead} ahead")),
-			JobEvent::Exited { code, signal, ms } => {
-				let how = code.map_or_else(
-					|| format!("killed by signal {}", signal.unwrap_or(0)),
-					|c| format!("exit {c}"),
-				);
-				out::note(&format!("{how} after {:.1} s", *ms as f64 / 1000.0));
+			JobEvent::Exited {
+				code,
+				signal,
+				ms,
+				cpu_ms,
+				peak_mb,
+			} => {
+				let how = match (code, signal) {
+					(Some(c), _) => format!("exit {c}"),
+					(_, Some(s)) => format!("killed by signal {s}"),
+					_ => "stopped".into(),
+				};
+				let used = sc_proto::api::used_text(*cpu_ms, *peak_mb);
+				out::note(&format!("{how} after {:.1} s{used}", *ms as f64 / 1000.0));
 			}
 			JobEvent::Artefact { path, size } => {
 				out::note(&format!("back: {} ({})", path.escape_debug(), human_bytes(*size)));

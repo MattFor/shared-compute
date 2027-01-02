@@ -10,7 +10,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use sc_client::Client;
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent, JobSummary, RunRequest};
+use sc_proto::api::{ApiRequest, ApiResponse, InboxItem, JobEvent, JobSummary, RunRequest, used_text};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, StashEntry};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -344,6 +344,8 @@ pub struct JobOutcome {
 	pub node: Option<String>,
 	/// `(code, signal, ms)` once the command ended.
 	pub exited: Option<(Option<i32>, Option<i32>, u64)>,
+	/// What the command used, in words ([`used_text`]).
+	pub used: String,
 	/// Why it failed outside the command.
 	pub failed: Option<String>,
 	/// Files that came back: `(path, size)`, the first [`LISTED`].
@@ -372,7 +374,16 @@ impl JobOutcome {
 	fn event(&mut self, ev: &JobEvent) {
 		match ev {
 			JobEvent::Placed { node, .. } | JobEvent::Started { node, .. } => self.node = Some(node.clone()),
-			JobEvent::Exited { code, signal, ms } => self.exited = Some((*code, *signal, *ms)),
+			JobEvent::Exited {
+				code,
+				signal,
+				ms,
+				cpu_ms,
+				peak_mb,
+			} => {
+				self.exited = Some((*code, *signal, *ms));
+				self.used = used_text(*cpu_ms, *peak_mb);
+			}
 			JobEvent::Artefact { path, size } if self.artefacts.len() < LISTED => {
 				self.artefacts.push((path.clone(), *size))
 			}
@@ -571,6 +582,8 @@ mod tests {
 			code: Some(3),
 			signal: None,
 			ms: 1,
+			cpu_ms: None,
+			peak_mb: None,
 		}));
 		assert_eq!(o.code(), 3);
 		o.exited = Some((None, Some(9), 1));

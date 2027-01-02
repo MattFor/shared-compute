@@ -1,7 +1,8 @@
 //! Launching a job's command and its runner stages: limits, clean environment, process groups, output.
 
-use crate::FrameTx;
+use crate::meter::Meter;
 use crate::sandbox::Sandbox;
+use crate::{FrameTx, Usage};
 use base64::Engine;
 use sc_config::{CapabilityConfig, JobShell, os};
 use sc_proto::api::JobEvent;
@@ -514,7 +515,19 @@ pub(crate) fn to_event(node: &str, seq: u32, msg: JobMsg) -> Option<JobEvent> {
 			data_b64: base64::engine::general_purpose::STANDARD.encode(data),
 			seq,
 		}),
-		JobMsg::Exited { code, signal, ms } => Some(JobEvent::Exited { code, signal, ms }),
+		JobMsg::Exited {
+			code,
+			signal,
+			ms,
+			cpu_ms,
+			peak_mb,
+		} => Some(JobEvent::Exited {
+			code,
+			signal,
+			ms,
+			cpu_ms,
+			peak_mb,
+		}),
 		_ => None,
 	}
 }
@@ -866,13 +879,15 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 /// mark sweep still run afterwards. With `marked`, the command starts with [`os::RUN_MARK`] and a kill also ends
 /// what left the group: every process still carrying this command's mark or in its session (`os::kill_marked`). A
 /// normal end leaves those, so a runner's `start` stage may leave a VM running. Podman jobs pass `marked = false`
-/// and `cgroup = None`, so `conmon` keeps running until `Sandbox::cleanup` removes the container.
+/// and `cgroup = None`, so `conmon` keeps running until `Sandbox::cleanup` removes the container. `used` gets what the
+/// command used, up to its time limit too.
 pub(crate) async fn run_cmd(
 	mut cmd: Command,
 	sink: &mut Sink,
 	kill: &mut KillRx,
 	marked: bool,
 	cgroup: Option<PathBuf>,
+	used: Option<&mut Usage>,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let mark = marked.then(|| sc_proto::MsgId::random().to_string());
 	if let Some(m) = &mark {
@@ -886,19 +901,30 @@ pub(crate) async fn run_cmd(
 		reader(child.stderr.take(), Stream::Stderr, otx),
 	];
 	let mut stopped = None;
+	let mut meter = Meter::new(pid.filter(|_| used.is_some()), cgroup.as_deref());
 	let status = loop {
 		tokio::select! {
+			// Before the command is reaped, which takes what it used away.
+			() = meter.end(), if meter.sees_end() => meter.last(),
+			() = meter.due() => meter.read().await,
 			Some((stream, data)) = orx.recv() => {
 				let send = sink.send(JobMsg::Output { stream, data });
 				tokio::pin!(send);
 				// A reader that does not read must not hold back a kill: the next turn takes it.
 				let why = or_kill(kill, &mut send).await.err();
-				if why == Some(Kill::Timeout) && matches!(child.try_wait(), Ok(Some(_))) {
-					or_stop(kill, send).await;
+				if why == Some(Kill::Timeout) {
+					meter.last();
+					if matches!(child.try_wait(), Ok(Some(_))) {
+						meter.reaped();
+						or_stop(kill, send).await;
+					}
 				}
 			}
-			st = child.wait() => break st,
+			st = child.wait(), if !meter.sees_end() => break st,
 			k = killed(kill) => {
+				if k == Kill::Timeout {
+					meter.read().await;
+				}
 				// The limit is the command's: one that comes after its end stops nothing.
 				if k == Kill::Timeout && let Ok(Some(st)) = child.try_wait() {
 					break Ok(st);
@@ -930,6 +956,9 @@ pub(crate) async fn run_cmd(
 			}
 		}
 	};
+	if let Some(u) = used {
+		*u = meter.used;
+	}
 	kill_group(pid);
 	#[cfg(unix)]
 	if stopped.is_none() {
@@ -1037,9 +1066,15 @@ pub(crate) async fn execute_with(
 			None => j.launch.command_in_cgroup(&words, &cwd, cg),
 		};
 		let marked = j.launch.sandbox.is_none_or(Sandbox::uses_mark);
-		let r = run_scoped(build, cg, sink, kill, marked, j.launch.mem_mb).await;
+		let mut used = Usage::default();
+		// Podman's processes are not the command's.
+		let meter = marked.then_some(&mut used);
+		let r = run_scoped(build, cg, sink, kill, marked, j.launch.mem_mb, meter).await;
 		if let Some(sb) = j.launch.sandbox {
 			sb.cleanup().await;
+		}
+		if matches!(r, Err(Stop::Kill(Kill::Timeout))) && used != Usage::default() {
+			exited(sink, kill, (None, None), t, used).await?;
 		}
 		let (code, signal) = r?;
 		if code == Some(125)
@@ -1047,7 +1082,7 @@ pub(crate) async fn execute_with(
 		{
 			sb.prepare().await.map_err(Stop::Fail)?;
 		}
-		return exited(sink, kill, (code, signal), t).await;
+		return exited(sink, kill, (code, signal), t, used).await;
 	};
 	// `{cwd}` goes into stage text as it is: only characters no shell reads specially.
 	if !runner_safe(j.cwd) {
@@ -1091,7 +1126,8 @@ pub(crate) async fn execute_with(
 	}
 	let t = Instant::now();
 	let (code, signal) = st.run("run", &r.run, sink, kill).await?;
-	exited(sink, kill, (code, signal), t).await?;
+	// The stage may have run it on another machine.
+	exited(sink, kill, (code, signal), t, Usage::default()).await?;
 	if let Some(s) = &r.sync_out {
 		must("sync_out", st.run("sync_out", s, sink, kill).await?)?;
 	}
@@ -1105,9 +1141,16 @@ async fn exited(
 	kill: &mut KillRx,
 	(code, signal): (Option<i32>, Option<i32>),
 	t: Instant,
+	Usage { cpu_ms, peak_mb }: Usage,
 ) -> Result<(), Stop> {
-	let ms = t.elapsed().as_millis() as u64;
-	if or_stop(kill, sink.send(JobMsg::Exited { code, signal, ms })).await {
+	let end = JobMsg::Exited {
+		code,
+		signal,
+		ms: t.elapsed().as_millis() as u64,
+		cpu_ms,
+		peak_mb,
+	};
+	if or_stop(kill, sink.send(end)).await {
 		return Ok(());
 	}
 	Err(Stop::Kill(kill.borrow().unwrap_or(Kill::Cancel)))
@@ -1152,7 +1195,7 @@ impl Stage<'_> {
 		.await;
 		let text = fill(template, self.vars);
 		let build = |cg| self.j.launch.config_shell_in_cgroup(&text, self.j.root, cg);
-		run_scoped(build, self.cg, sink, kill, true, None).await
+		run_scoped(build, self.cg, sink, kill, true, None, None).await
 	}
 }
 
@@ -1179,6 +1222,7 @@ async fn run_scoped<'c>(
 	kill: &mut KillRx,
 	marked: bool,
 	mem_mb: Option<u64>,
+	mut used: Option<&mut Usage>,
 ) -> Result<(Option<i32>, Option<i32>), Stop> {
 	let alive = cg.filter(|c| c.alive());
 	let (cmd, scope) = build(alive);
@@ -1193,7 +1237,7 @@ async fn run_scoped<'c>(
 		if let Ok(file) = file {
 			let _token = Token(token);
 			let ended = c.oom_kills();
-			let r = run_cmd(cmd, sink, kill, marked, Some(scope)).await;
+			let r = run_cmd(cmd, sink, kill, marked, Some(scope), used.as_deref_mut()).await;
 			let started = file.metadata().ok().is_none_or(|m| m.len() > 0);
 			// The scope's own count goes with it; its slice's covers other scopes too, so only a failed job is told.
 			if let (Some(m), true) = (
@@ -1215,12 +1259,12 @@ async fn run_scoped<'c>(
 			}
 		}
 	} else if alive.is_some() || cg.is_none() {
-		return run_cmd(cmd, sink, kill, marked, None).await;
+		return run_cmd(cmd, sink, kill, marked, None, used).await;
 	}
 	if !UNSCOPED.swap(true, Ordering::Relaxed) {
 		tracing::warn!("systemd-run could not start a job scope: jobs run without cgroup kills until it can");
 	}
-	run_cmd(build(None).0, sink, kill, marked, None).await
+	run_cmd(build(None).0, sink, kill, marked, None, used).await
 }
 
 /// Whether a capability's probe says it is up (exit 0 within 30 s).

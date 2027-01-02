@@ -397,11 +397,15 @@ fn run_streams_output_and_exits_with_the_job_code() {
 				code: None,
 				signal: Some(9),
 				ms: 5,
+				cpu_ms: None,
+				peak_mb: None,
 			}),
 			_ => ApiResponse::Job(JobEvent::Exited {
 				code: Some(3),
 				signal: None,
-				ms: 5,
+				ms: 12_300,
+				cpu_ms: Some(41_200),
+				peak_mb: Some(512),
 			}),
 		});
 		v.push(ApiResponse::Job(JobEvent::Artefact {
@@ -427,6 +431,7 @@ fn run_streams_output_and_exits_with_the_job_code() {
 		err.contains("warn") && err.contains("running on beta") && err.contains("back: out.bin"),
 		"{err}"
 	);
+	assert!(err.contains("exit 3 after 12.3 s, 41 s CPU, 512 MB\n"), "{err}");
 
 	assert_eq!(
 		sc_in(f.path(), &proj, &["run", "fail"], "", &[]).status.code(),
@@ -576,6 +581,8 @@ fn daemon_goes(config: &str, record: bool, back: bool) -> (Output, Vec<ApiReques
 								code: Some(3),
 								signal: None,
 								ms: 5,
+								cpu_ms: None,
+								peak_mb: None,
 							}),
 							ApiResponse::End,
 						],
@@ -727,6 +734,8 @@ fn asked_resources_and_drain_reach_the_daemon() {
 				job: job_id(n).to_string(),
 				executor: executor.into(),
 				state: state.into(),
+				cpu_ms: Some(41_200),
+				peak_mb: Some(512),
 				..Default::default()
 			};
 			// A job elsewhere and one that ended never count; the one here ends by the third look.
@@ -777,6 +786,8 @@ fn asked_resources_and_drain_reach_the_daemon() {
 			..
 		}
 	)));
+	let o = sc(f.path(), &["jobs"], "", &[]);
+	assert!(text(&o.stdout).contains("  41s  512M\n"), "{}", text(&o.stdout));
 }
 
 fn presence_fake(active: Option<&str>) -> Fake {
@@ -1226,6 +1237,8 @@ fn mcp_server() {
 				code: Some(0),
 				signal: None,
 				ms: 1200,
+				cpu_ms: None,
+				peak_mb: None,
 			}),
 			ApiResponse::End,
 		],
@@ -1585,6 +1598,8 @@ fn old_daemon(extra_config: &str) -> Fake {
 				code: Some(0),
 				signal: None,
 				ms: 1,
+				cpu_ms: None,
+				peak_mb: None,
 			}),
 			ApiResponse::End,
 		],
@@ -1974,6 +1989,8 @@ fn mcp_every_tool_through_tools_call() {
 				code: Some(0),
 				signal: None,
 				ms: 500,
+				cpu_ms: None,
+				peak_mb: None,
 			}),
 			ApiResponse::End,
 		],

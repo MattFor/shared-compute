@@ -93,6 +93,9 @@ struct Item {
 	started_ms: u64,
 	ended_ms: u64,
 	note: String,
+	/// What its last run used (`JobMsg::Exited`).
+	cpu_ms: Option<u64>,
+	peak_mb: Option<u64>,
 	/// A task of this daemon runs it.
 	#[serde(skip)]
 	live: bool,
@@ -245,6 +248,8 @@ impl Batch {
 			item: self.head.items.get(i).cloned(),
 			attempt: t.runs,
 			note: (!note.is_empty()).then(|| note.join("; ")),
+			cpu_ms: t.cpu_ms,
+			peak_mb: t.peak_mb,
 		}
 	}
 
@@ -304,6 +309,7 @@ impl Batch {
 		let started = self.items.iter().map(|t| t.started_ms).filter(|t| *t > 0).min();
 		let started_ms = started.unwrap_or(self.head.created_ms);
 		let until = if self.ended() { self.ended_ms() } else { now_ms() };
+		let ended = || self.items.iter().filter(|t| t.at.ended());
 		JobSummary {
 			job: id.to_string(),
 			origin: me.into(),
@@ -316,6 +322,8 @@ impl Batch {
 			// Its jobs that run are listed one by one.
 			stays: true,
 			note: Some(note),
+			cpu_ms: ended().filter_map(|t| t.cpu_ms).reduce(u64::saturating_add),
+			peak_mb: ended().filter_map(|t| t.peak_mb).max(),
 			..Default::default()
 		}
 	}
@@ -1137,6 +1145,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			permit: None,
 			taken_up: true,
 			files: None,
+			used: (None, None),
 		};
 		runs.spawn(follow(node.clone(), f, run, rx));
 	}
@@ -1228,6 +1237,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		permit: Some(r.permit),
 		taken_up: false,
 		files: r.files.clone(),
+		used: (None, None),
 	};
 	if !api::begin_job(&node, r.job, &r.req) {
 		let note = format!("a workspace pass holds {}", r.req.root);
@@ -1270,6 +1280,8 @@ struct Following {
 	/// The daemon before this one placed it.
 	taken_up: bool,
 	files: Option<Arc<Files>>,
+	/// What its command used: CPU time in ms and MB of memory.
+	used: (Option<u64>, Option<u64>),
 }
 
 /// How a run ended for its item.
@@ -1356,7 +1368,16 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 					node.origin.shown(job, seq);
 				}
 			}
-			JobEvent::Exited { code: c, signal, .. } => code = c.or_else(|| signal.map(|s| 128 + s)),
+			JobEvent::Exited {
+				code: c,
+				signal,
+				cpu_ms,
+				peak_mb,
+				..
+			} => {
+				code = c.or_else(|| signal.map(|s| 128 + s));
+				f.used = (cpu_ms, peak_mb);
+			}
 			JobEvent::Skipped { path, reason } => {
 				skipped += 1;
 				if skipped <= NAMED {
@@ -1431,6 +1452,7 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 				End::Left => Ok(()),
 				End::Over { at, code, note } => b.set(&[i], |t| {
 					(t.at, t.code, t.note, t.ended_ms) = (*at, *code, note.clone(), now);
+					(t.cpu_ms, t.peak_mb) = f.used;
 				}),
 				End::Again { ms, note } => {
 					let less = u32::from(b.items[i].counted);
@@ -2066,12 +2088,27 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let mut b = batch(dir.path(), &["a", "b", "c"], 0);
 		let id = JobId([7; 16]);
-		b.set(&[0], |t| (t.at, t.code) = (At::Exited, Some(0))).unwrap();
-		let line = b.line("me", id, &|_| true);
-		assert_eq!((line.state.as_str(), line.code), ("waiting", None));
-		b.set(&[1, 2], |t| (t.at, t.code) = (At::Exited, Some(t.i as i32 + 3)))
+		b.set(&[0], |t| {
+			(t.at, t.code, t.cpu_ms, t.peak_mb) = (At::Exited, Some(0), Some(700), Some(900))
+		})
+		.unwrap();
+		// The run before this one used that.
+		b.set(&[1], |t| (t.cpu_ms, t.peak_mb) = (Some(5000), Some(5000)))
 			.unwrap();
 		let line = b.line("me", id, &|_| true);
+		assert_eq!((line.state.as_str(), line.code), ("waiting", None));
+		assert_eq!((line.cpu_ms, line.peak_mb), (Some(700), Some(900)));
+		b.set(&[1, 2], |t| {
+			(t.at, t.code) = (At::Exited, Some(t.i as i32 + 3));
+			(t.cpu_ms, t.peak_mb) = ((t.i == 1).then_some(300), (t.i == 1).then_some(100));
+		})
+		.unwrap();
+		let line = b.line("me", id, &|_| true);
+		assert_eq!(
+			(line.cpu_ms, line.peak_mb),
+			(Some(1000), Some(900)),
+			"summed and highest"
+		);
 		assert_eq!((line.state.as_str(), line.code), ("exited", Some(4)));
 		assert_eq!(line.note.as_deref(), Some("3 jobs: 1 exited 0, 2 exited with an error"));
 		let text = b.message("me", id);

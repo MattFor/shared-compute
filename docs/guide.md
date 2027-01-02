@@ -384,6 +384,13 @@ shared-compute where --gpus 2 --cpus 16                      # who could take it
 - With `jobs.enforce_mem = true` the kernel ends a job that uses more memory than its `--mem`. This needs systemd on
   the machine that runs it.
 
+At its end `run` says what the command used: `exit 0 after 12.3 s, 41 s CPU, 512 MB`. `jobs` and `jobs --json` have
+the same (`cpu_ms` and `peak_mb`), and so have the results that agents get over MCP. Use it to choose `--cpus` and
+`--mem` for the next jobs: 41 s of CPU time in 12.3 s is between 3 and 4 CPUs. An array shows the CPU time of all its
+ended jobs and the highest peak of one. The peak is at least what it says: without systemd it is read every 2 s, so
+leave room above it, and a job shorter than that shows none. With systemd it includes files the job read, as far as
+the kernel kept them in memory. Nothing is shown for a job in a VM or a container, or on macOS and Windows.
+
 `run` refuses the home folder as the job's files: run it from a project folder. A job that needs no files runs from
 anywhere with `--no-inputs --no-return`, and without `--out` or `--keep-remote`. `cancel` ends a job at any stage, placing included, with the processes it
 left running (DESIGN.md, Killing, says what escapes). `jobs` shows it `cancelled` from then on. `daemon --stop`

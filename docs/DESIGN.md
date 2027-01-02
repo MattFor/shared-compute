@@ -497,7 +497,8 @@ JobMsg =
   InputsDone                      // origin -> executor: every needed file sent
   Started { runner: Option<String>, stage: Option<String> }
   Output { stream: Stdout|Stderr, data: bytes }
-  Exited { code: Option<i32>, signal: Option<i32>, ms: u64 }
+  Exited { code: Option<i32>, signal: Option<i32>, ms: u64, cpu_ms: Option<u64>, peak_mb: Option<u64> }
+                                  // cpu_ms, peak_mb: what the command used (Use); None: not known
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
   Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
@@ -592,6 +593,20 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`,
   `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` set to N. The environment is clean: only the spec's `env`, plus `PATH`,
   `HOME`, `LANG`, `TERM` from the daemon (a sandboxed job: see Sandbox).
+- **Use**: `Exited` says how much CPU time the command and the processes it started used (`cpu_ms`) and the most
+  memory they had at once (`peak_mb`, in MiB). Each is `None` where it is not known, and never more than was used.
+  A job that ran out of time sends `Exited` too, without a code and a signal, before its `Error`. `JobSummary` has both
+  values of an ended job; for an array, the sum of the CPU time and the highest peak of its ended jobs (of each job its
+  last run).
+  - In a scope of its own (see Killing) the kernel counts: `cpu.stat` and `memory.peak`, which includes the job's file
+    cache. The scope goes in a moment after the command, so the values may be those of the last reading.
+  - Without one, or without `memory.peak` (before Linux 5.19), `/proc` is read: the CPU time of the command and of the
+    children it waited for, and the memory of the whole tree (`Pss`, so shared memory counts once, or the highest
+    `VmHWM` of one process when that is more). Such a peak is a lower bound: memory used between two readings can be
+    missed, and so can a process that left the tree.
+  - A reading is taken every 2 s, or later when it takes long (at most 2% of one CPU), and at the end. So a command
+    shorter than 2 s without a scope has a CPU time and no peak.
+  - Not measured: runner stages (they may run the job elsewhere), Podman, macOS and Windows.
 - **Artefacts**: after exit, the executor sends back new or changed non-ignored files (when `return_changed`) and
   files matching `outputs`. The origin writes them under its root, refusing paths that escape it, and reports files
   it skipped because they changed locally during the job. Unless a file matches `outputs`, the origin also refuses
@@ -1985,7 +2000,7 @@ StatusInfo { name, key, software, links, down, ..., hint: Option<String>, wake_o
 Activity = working | started | stopped
 Pane { socket, pane }                        // from the hook's TMUX (its first field) and TMUX_PANE
 JobEvent = Placed { job, node, score, runner } | Queued { ahead } | Syncing { files, bytes } | Started { node, stage }
-         | Output { stream, data_b64, seq } | Exited { code, signal, ms } | Artefact { path, size }
+         | Output { stream, data_b64, seq } | Exited { code, signal, ms, cpu_ms, peak_mb } | Artefact { path, size }
          | Skipped { path, reason } | Kept { entry } | Failed { reason }
 InboxItem { id, from_node, from_session, text, ts_ms, reply_to, read, attachments }
 ```

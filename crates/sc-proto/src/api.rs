@@ -1077,7 +1077,7 @@ pub enum JobEvent {
 		#[serde(default)]
 		seq: u32,
 	},
-	/// Ended.
+	/// Ended; without a code and a signal it was stopped (its time limit).
 	Exited {
 		/// Exit code.
 		code: Option<i32>,
@@ -1085,6 +1085,12 @@ pub enum JobEvent {
 		signal: Option<i32>,
 		/// Run time.
 		ms: u64,
+		/// As in `JobMsg::Exited`.
+		#[serde(default)]
+		cpu_ms: Option<u64>,
+		/// As in `JobMsg::Exited`.
+		#[serde(default)]
+		peak_mb: Option<u64>,
 	},
 	/// A file came back.
 	Artefact {
@@ -1152,11 +1158,45 @@ pub struct JobSummary {
 	pub attempt: u32,
 	/// Why it failed, or what it waits for.
 	pub note: Option<String>,
+	/// CPU time its command used, once it ended; of an array, all its jobs that ended. `None`: not known.
+	pub cpu_ms: Option<u64>,
+	/// The most memory its command had at once; of an array, the highest of its jobs.
+	pub peak_mb: Option<u64>,
+}
+
+/// What a command used, to go after its run time: `, 41 s CPU, 512 MB`; empty when nothing is known.
+pub fn used_text(cpu_ms: Option<u64>, peak_mb: Option<u64>) -> String {
+	let cpu = cpu_ms.map(|ms| match ms {
+		..10_000 => format!(", {:.1} s CPU", ms as f64 / 1000.0),
+		_ => format!(", {} s CPU", ms / 1000),
+	});
+	let mem = peak_mb.map(|mb| format!(", {mb} MB"));
+	cpu.into_iter().chain(mem).collect()
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn what_a_command_used_in_words() {
+		assert_eq!(used_text(Some(41_200), Some(512)), ", 41 s CPU, 512 MB");
+		assert_eq!(used_text(Some(240), None), ", 0.2 s CPU");
+		assert_eq!(used_text(None, None), "");
+		// A daemon of the version before says nothing of it.
+		let old = r#"{"event":"exited","code":0,"signal":null,"ms":5}"#;
+		let now = serde_json::to_string(&JobEvent::Exited {
+			code: Some(0),
+			signal: None,
+			ms: 5,
+			cpu_ms: None,
+			peak_mb: None,
+		});
+		assert_eq!(
+			serde_json::to_string(&serde_json::from_str::<JobEvent>(old).unwrap()).unwrap(),
+			now.unwrap()
+		);
+	}
 
 	#[test]
 	fn jobs_list_the_label_before_the_command() {
