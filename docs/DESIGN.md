@@ -62,7 +62,7 @@ All crates live in `crates/`, are `publish = false`, and depend only on crates a
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
-| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                   | serde, ciborium, RustCrypto (Encryption)    |
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec, the frame queues of each destination                                           | serde, ciborium, RustCrypto (Encryption)    |
 | `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
 | `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
@@ -228,7 +228,11 @@ the clock was set is not rejected forever.
   (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
   on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
   of an older node) fills it.
-- Up to 8 frames to one node (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
+- Jobs, stash, tunnels and workspaces each give every destination its own queue of 32 frames (`sc-proto::lanes`), and
+  the daemon carries each on a task of its own. So a slow node holds only the senders of its own frames. A lane goes
+  after 10 s without a frame. At most 1,024 are open for each of the four; a frame for one more is refused, like one
+  without a route.
+- Up to 8 frames of one lane (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
   as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
   (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
   threads, on at most half the CPUs for all links together.

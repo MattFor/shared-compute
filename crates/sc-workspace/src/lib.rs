@@ -33,7 +33,7 @@ pub use pass::{Mode, Request};
 pub use root::Folder;
 
 /// Outgoing frames: `(destination node, frame)`.
-pub type FrameTx = mpsc::Sender<(String, WorkspaceFrame)>;
+pub type FrameTx = sc_proto::lanes::FrameTx<WorkspaceFrame>;
 
 /// Where the far node's answers for a pass this node opened go, bounded by the bytes they hold: they never wait,
 /// so serving and answers cannot block each other.
@@ -147,11 +147,11 @@ impl Drop for Hold {
 
 impl Workspaces {
 	/// One per daemon.
-	pub fn new(me: &str, paths: Paths, tx: FrameTx) -> Self {
+	pub fn new(me: &str, paths: Paths, tx: impl Into<FrameTx>) -> Self {
 		Self {
 			me: me.into(),
 			paths,
-			tx,
+			tx: tx.into(),
 			opened: Mutex::default(),
 			served: Mutex::default(),
 			busy: Arc::default(),

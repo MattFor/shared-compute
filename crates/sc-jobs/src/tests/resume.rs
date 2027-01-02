@@ -154,6 +154,12 @@ async fn an_executor_sends_a_jobs_frames_again_and_holds_it_until_they_are_in() 
 	drop(home);
 }
 
+/// A queue of `n` frames as a job's sink.
+fn frames(n: usize) -> (crate::FrameTx, mpsc::Receiver<(String, JobFrame)>) {
+	let (tx, rx) = mpsc::channel(n);
+	(tx.into(), rx)
+}
+
 /// A `Log` of 200 frames of 1 KiB that may send `free` bytes again beyond twice what was acknowledged.
 async fn small_log(
 	free: u64,
@@ -166,7 +172,7 @@ async fn small_log(
 ) {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
 	let log = Arc::new(crate::resume::Log::with_free(kill, free));
-	let (tx, mut rx) = mpsc::channel(1000);
+	let (tx, mut rx) = frames(1000);
 	let job = JobId::random();
 	let out = JobMsg::Output {
 		stream: Stream::Stdout,
@@ -227,7 +233,7 @@ async fn a_burst_of_resumes_runs_one_replay() {
 	assert_eq!(seqs, (151..=200).collect::<Vec<_>>());
 
 	// A queue of one frame holds the replay up after its first.
-	let (one, mut out) = mpsc::channel(1);
+	let (one, mut out) = frames(1);
 	assert!(log.resume(0));
 	let l = log.clone();
 	let run = tokio::spawn(async move {
@@ -400,7 +406,7 @@ async fn serve_once(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_frame_waits_for_a_replay_that_was_replaced() {
 	let (log, _tx, _rx, job, _) = small_log(1 << 30).await;
-	let (one, mut out) = mpsc::channel(1);
+	let (one, mut out) = frames(1);
 	assert!(log.resume(0));
 	let (l, o) = (log.clone(), one.clone());
 	let run = tokio::spawn(async move { l.serve(&o, "alpha", job, &|_: &str| true).await });
@@ -657,7 +663,7 @@ async fn a_log_past_the_cap_keeps_nothing_more() {
 	let log = Arc::new(crate::resume::Log::new(kill));
 	let dir = tempfile::tempdir().unwrap();
 	let _results = log.results_from(dir.path());
-	let (tx, mut rx) = mpsc::channel(16);
+	let (tx, mut rx) = frames(16);
 	tokio::spawn(async move { while rx.recv().await.is_some() {} });
 	// About 4 KiB kept a frame.
 	let blob = || JobMsg::Blob {
@@ -915,7 +921,7 @@ async fn the_end_of_the_hold_stops_a_waiting_replay() {
 	let log = Arc::new(crate::resume::Log::new(kill));
 	let dir = tempfile::tempdir().unwrap();
 	let results = log.results_from(dir.path());
-	let (tx, mut rx) = mpsc::channel(1);
+	let (tx, mut rx) = frames(1);
 	let job = JobId::random();
 	for _ in 0..3 {
 		let data = b"x".to_vec();

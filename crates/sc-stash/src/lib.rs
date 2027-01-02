@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 /// Outgoing stash frames: `(destination node, frame)`.
-pub type FrameTx = mpsc::Sender<(String, StashFrame)>;
+pub type FrameTx = sc_proto::lanes::FrameTx<StashFrame>;
 
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
@@ -157,7 +157,7 @@ struct Held {
 
 impl Stash {
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, paths: Paths, tx: FrameTx) -> Self {
+	pub fn new(cfg: Arc<Config>, paths: Paths, tx: impl Into<FrameTx>) -> Self {
 		let dir = if cfg.stash.dir.is_empty() {
 			paths.stash_dir()
 		} else {
@@ -177,7 +177,7 @@ impl Stash {
 			cfg,
 			paths,
 			dir,
-			tx,
+			tx: tx.into(),
 			seq: Arc::default(),
 			waiters: Mutex::default(),
 			held: Mutex::default(),
