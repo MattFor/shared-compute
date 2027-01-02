@@ -5,6 +5,7 @@ use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
 use crate::keep::{self, Control, Keepers, Orders, View};
 use crate::live::Live;
+use crate::past::{self, Past};
 use crate::place::{asks_root, declared, own_device, runner_for};
 use crate::resume::{Log, Spool};
 use crate::run::{
@@ -19,7 +20,7 @@ use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_n
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Slots, StashEntry, now_ms,
+	Requirement, Sent, Slots, StashEntry, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -103,6 +104,8 @@ struct Shared {
 	keepers: OnceLock<Keepers>,
 	/// The daemon stops, and leaves the jobs under a keeper to the next one.
 	leaving: AtomicBool,
+	/// What tells the next daemon which jobs never began here; unset, no job is said to.
+	past: OnceLock<Past>,
 }
 
 /// Kept results being written: item id, the origin's group, bytes.
@@ -114,8 +117,9 @@ struct State {
 	/// Jobs over here whose command began, by origin, the newest in the first half: see [`never_began`].
 	// shortcut: it forgets after 50,000 later jobs; keep those its origin never acknowledged when one may come back then.
 	gone: [HashSet<(String, JobId)>; 2],
-	/// Jobs this node said lately never began here, and when: see [`NEVER_HOLDS`].
-	never: HashMap<(String, JobId), Instant>,
+	/// Jobs this node said lately never began here, when, and the `JobSpec.ts_ms` up to which that holds: see
+	/// [`NEVER_HOLDS`].
+	never: HashMap<(String, JobId), (Instant, u64)>,
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 	workspaces: HashMap<PathBuf, Workspace>,
@@ -338,6 +342,7 @@ impl Refusal {
 		JobMsg::Rejected {
 			reason: self.why,
 			later: Some(self.later),
+			never: false,
 		}
 	}
 }
@@ -521,6 +526,7 @@ impl Executor {
 				drain: watch::channel(false).0,
 				keepers: OnceLock::new(),
 				leaving: AtomicBool::new(false),
+				past: OnceLock::new(),
 			}),
 		}
 	}
@@ -696,8 +702,8 @@ impl Executor {
 				let refusal = pending_refusal(&st, origin, &self.s.cfg().jobs, held_manifest_bytes)
 					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached))
 					.or_else(|| {
-						let said = st.never.get(&(origin.to_string(), job))?;
-						(said.elapsed() < NEVER_HOLDS)
+						let (said, upto) = st.never.get(&(origin.to_string(), job))?;
+						(said.elapsed() < NEVER_HOLDS && spec.ts_ms <= *upto)
 							.then(|| Refusal::later("its origin was just told that it never began here"))
 					});
 				if let Some(reason) = refusal {
@@ -765,7 +771,7 @@ impl Executor {
 						l.got(seq);
 					}
 				}
-				(Some(e), JobMsg::Window { taken }) => e.flow.taken(taken),
+				(Some(e), JobMsg::Window { taken, .. }) => e.flow.taken(taken),
 				(Some(e), JobMsg::Adjust { timeout_s }) => {
 					e.timeout_s = (timeout_s > 0).then_some(timeout_s);
 					let timeout_s = e.time_limit(&self.s.cfg());
@@ -783,7 +789,7 @@ impl Executor {
 					}
 				}
 				(e, JobMsg::Resume { after }) => {
-					let msg = if e.is_none() && after == 0 && never_began(&mut st, origin, job) {
+					let msg = if e.is_none() && after == 0 && never_began(&mut st, origin, job, u64::MAX) {
 						// The origin has no word of it: its `Submit` or the refusal was lost.
 						Refusal::later(format!("job {} never began here", job.short())).msg()
 					} else {
@@ -801,10 +807,19 @@ impl Executor {
 					}
 				}
 				// This daemon started again: the job's origin sends files for a job that is gone, or asks about it.
-				(None, JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. }) => {
-					let msg = JobMsg::Error {
-						reason: crate::not_held(job),
-						lost: true,
+				(None, msg @ (JobMsg::InputsDone | JobMsg::Window { .. } | JobMsg::Adjust { .. })) => {
+					let never = matches!(msg, JobMsg::Window { sent: Some(sent), .. } if self.s.never(&mut st, origin, sent, job));
+					let msg = if never {
+						JobMsg::Rejected {
+							reason: format!("its daemon restarted before job {} began", job.short()),
+							later: Some(true),
+							never,
+						}
+					} else {
+						JobMsg::Error {
+							reason: crate::not_held(job),
+							lost: true,
+						}
 					};
 					let _ = self.s.tx.try_send((origin.into(), JobFrame { job, seq: 0, msg }));
 				}
@@ -920,8 +935,17 @@ impl Executor {
 	}
 
 	/// Go on with the jobs that the daemon before this one gave to a keeper (DESIGN.md, Jobs, Keepers). What they hold is
-	/// taken before this returns, so call it once, before any other job can come, and after the settings above.
-	pub fn take_over(&self) {
+	/// taken before this returns, so call it once, before any other job can come, and after the settings above. This
+	/// daemon is `instance` (`NodeInfo.instance`), and the machine booted at `boot_s`.
+	pub fn take_over(&self, instance: u64, boot_s: u64) {
+		let spool = self.s.paths.spool();
+		match fsx::private_dir(&spool)
+			.map_err(Into::into)
+			.and_then(|()| Past::load(&spool, instance, boot_s))
+		{
+			Ok(p) => _ = self.s.past.set(p),
+			Err(e) => tracing::warn!("a job that waits when this daemon ends will count as lost: {e:#}"),
+		}
 		for job in keep::kept_jobs(&self.s.paths) {
 			let dir = self.s.paths.spool().join(job.to_string());
 			let owner = keep::left::<Owner>(&dir);
@@ -935,6 +959,7 @@ impl Executor {
 			};
 			if let Err(e) = taken {
 				tracing::warn!("job {} of the daemon before this one is lost: {e:#}", job.short());
+				self.s.began(job);
 				keep::end(&dir, job, cg.as_ref());
 			}
 		}
@@ -992,6 +1017,26 @@ impl Shared {
 	/// Whether a stop leaves `e` to the next daemon.
 	fn left(&self, e: &Entry) -> bool {
 		e.kept.is_some() && self.leaving.load(Ordering::SeqCst)
+	}
+
+	/// `job` began, and its folder does not show it, or goes before its origin has the end.
+	fn began(&self, job: JobId) {
+		if let Some(p) = self.past.get() {
+			p.began(job);
+		}
+	}
+
+	/// Whether `job`, which this daemon does not have and whose `Submit` is `sent`, surely never began here. That one may
+	/// still come, and is refused then: see [`NEVER_HOLDS`].
+	fn never(&self, st: &mut State, origin: &str, sent: Sent, job: JobId) -> bool {
+		if !self.past.get().is_some_and(|p| p.never(sent.to, job)) {
+			return false;
+		}
+		match fs::symlink_metadata(self.paths.spool().join(job.to_string())) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+			_ => return false,
+		}
+		never_began(st, origin, job, sent.ts_ms)
 	}
 
 	/// See [`Executor::take_over`].
@@ -1082,6 +1127,7 @@ impl Shared {
 			Err(e) => {
 				let reason = format!("this node's daemon failed at it: {e:#}");
 				let (at, msg) = (at.clone(), JobMsg::Error { reason, lost: true });
+				self.began(job);
 				let end = move || {
 					keep::end(&at.dir, job, cg.as_ref());
 					let _ = fs::remove_dir_all(at.scratch);
@@ -1744,14 +1790,14 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 	(held.saturating_add(new_manifest_bytes) > max).then(|| manifests_full(jobs, new_manifest_bytes))
 }
 
-/// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none does for
-/// [`NEVER_HOLDS`].
-fn never_began(st: &mut State, origin: &str, job: JobId) -> bool {
+/// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none of a `Submit` from
+/// `upto` or before does for [`NEVER_HOLDS`].
+fn never_began(st: &mut State, origin: &str, job: JobId, upto: u64) -> bool {
 	let it = (origin.to_string(), job);
-	st.never.retain(|_, said| said.elapsed() < NEVER_HOLDS);
+	st.never.retain(|_, (said, _)| said.elapsed() < NEVER_HOLDS);
 	let never = !st.gone.iter().any(|g| g.contains(&it)) && st.never.len() < GONE_MAX;
 	if never {
-		st.never.insert(it, Instant::now());
+		st.never.insert(it, (Instant::now(), upto));
 	}
 	never
 }
@@ -2068,6 +2114,9 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 		last_frame(&s, &origin, job, &mut sink, log.as_deref(), &kill, until, msg).await;
 	}
 	let at = lock(&s.st).jobs.get(&job).and_then(|e| e.kept.clone());
+	if at.is_some() && !log.as_ref().is_some_and(|l| l.is_released()) {
+		s.began(job);
+	}
 	drop(gone);
 	// Whatever way it ended: a replay still waiting to send stops, and lets go of what it took.
 	if let Some(l) = &log {
@@ -2753,7 +2802,12 @@ async fn run_job<'a>(
 			timer.0.abort();
 			follow(s, job, origin, k, sink, &mut kill).await
 		}
-		None => run::execute_with(&j, sink, &mut kill, cg.as_ref()).await,
+		None => {
+			if spec.detached {
+				s.began(job);
+			}
+			run::execute_with(&j, sink, &mut kill, cg.as_ref()).await
+		}
 	};
 	drop(in_use);
 	drop(exclusive_guards);
@@ -3510,12 +3564,18 @@ fn clear_scratch(workdir: &Path, but: &[JobId]) {
 	}
 }
 
-/// Remove the output of detached jobs that no keeper has: a folder each, or a file of an older version.
+/// Remove the output of detached jobs that no keeper has: a folder each, or a file of an older version. One whose
+/// keeper starts just now stays: [`Executor::take_over`] finds it.
 fn clear_spool(dir: &Path, but: &[JobId]) {
 	for e in fs::read_dir(dir).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
-		if name != keep::DAEMON && !but.iter().any(|j| j.to_string() == name) {
-			let _ = fs::remove_dir_all(e.path()).or_else(|_| fs::remove_file(e.path()));
+		if [keep::DAEMON, past::FILE].contains(&&*name) || but.iter().any(|j| j.to_string() == name) {
+			continue;
+		}
+		if !e.path().is_dir() {
+			let _ = fs::remove_file(e.path());
+		} else if keep::unbegun(&e.path()) {
+			let _ = fs::remove_dir_all(e.path());
 		}
 	}
 }

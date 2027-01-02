@@ -781,9 +781,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
     least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
     have it. At most 4 jobs place at a time. Between two beats of a node the origin counts the jobs it placed there
-    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 30 s one job asks such
-    a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
-    puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
+    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 10 s one job asks such
+    a node although it looks full, and the next one at once when the node took it. A refusal that passes with time (`later`, of a node that refused or of one left out)
+    puts the job back to `waiting`, for 1 s doubling to 5 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
     a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. So does a job
     that runs on the origin itself, where it has a keeper (below); without one it ends with its daemon, and counts as
@@ -816,9 +816,18 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     - a group peer's job, which is never detached for its executor;
     - one whose keeper did not start within 30 s: the daemon runs it itself, and the log says so.
 
-    Those end with the daemon, as a plain job does. So does a job before its command: queued, or taking its inputs. It counts as a lost run, which a
-    retry runs again. A
-    plain `run` never has a keeper, so its speed is that of before.
+    Those end with the daemon, as a plain job does, and count as a lost run, which a retry runs again. A plain `run`
+    never has a keeper, so its speed is that of before.
+
+    **Never began here**: a detached job that was queued, or taking its inputs, when its executor's daemon went began no
+    command, so it runs again at once and no run is lost. The origin asks with `Window.sent`: the instance of the
+    daemon that got the `Submit`, and its `ts_ms`. The next daemon answers `Rejected.never` only when that is sure:
+    `<state>/spool/past` names that instance, in this boot of the machine; it does not name the job; and the job has no
+    folder. The daemon adds its instance to that list at its start, and a job before its command begins without a keeper,
+    or before its folder goes while its origin has not acknowledged the end. A list that does not read or cannot be
+    written, or has 50,000 lines, begins again and says nothing of the daemons before. In every other case the answer is
+    `Error`, a lost run: twice is worse than a failure. After `never` the executor refuses a `Submit` of the job up to that
+    `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
 
     DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
     from nothing else:
@@ -1116,7 +1125,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     again without a run counted. For 30 s after that answer the executor refuses a `Submit` of the job: one still on its way, or one that the
     answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
     began, or more. An origin that knows of a
-    newer `instance` of the executor takes the `Rejected` for a lost run too.
+    newer `instance` of the executor asks about a detached job again with `Window.sent` (Keepers, Never began here), and
+    takes the `Rejected` of any other for a lost run.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 

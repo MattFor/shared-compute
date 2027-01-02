@@ -311,7 +311,10 @@ impl Taken {
 		let frame = JobFrame {
 			job: self.job,
 			seq: 0,
-			msg: JobMsg::Window { taken: self.seq },
+			msg: JobMsg::Window {
+				taken: self.seq,
+				sent: None,
+			},
 		};
 		if self.on && self.tx.try_send((self.dest.clone(), frame)).is_ok() {
 			self.bytes = 0;

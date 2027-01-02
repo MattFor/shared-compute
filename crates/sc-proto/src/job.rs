@@ -15,6 +15,15 @@ pub struct JobFrame {
 	pub msg: JobMsg,
 }
 
+/// Which `Submit` a question is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+	/// The `NodeInfo.instance` it went to.
+	pub to: u64,
+	/// Its `JobSpec.ts_ms`. The executor refuses it from its answer on, and takes a later one.
+	pub ts_ms: u64,
+}
+
 /// Job conversation steps. "origin" asked for the job, "executor" runs it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JobMsg {
@@ -38,6 +47,10 @@ pub enum JobMsg {
 		/// get in. `None`: an older node, which does not say.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		later: Option<bool>,
+		/// The answer to a `Window` with `to`: no command of this job ever began here, whichever daemon got it. It may
+		/// run again at once, and no run is lost.
+		#[serde(default)]
+		never: bool,
 	},
 	/// executor -> origin: send these files (paths relative to the root).
 	Need {
@@ -134,6 +147,10 @@ pub enum JobMsg {
 	Window {
 		/// The sender's `JobFrame.seq` of the last frame taken (0: none yet).
 		taken: u32,
+		/// From the origin of a detached job that doubts whether its executor has it. An executor that does not says
+		/// whether the job never began there (`Rejected.never`).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		sent: Option<Sent>,
 	},
 	/// origin -> executor: the job may run `timeout_s` from its start, within this node's own limits. Sent only to a
 	/// node with [`crate::FEATURE_JOB_ADJUST`].

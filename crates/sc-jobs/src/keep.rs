@@ -686,6 +686,16 @@ pub(crate) fn left<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
 	from_cbor(&fs::read(dir.join(JOB)).ok()?).ok()
 }
 
+/// Whether the job in `dir` has no keeper and gets none.
+pub(crate) fn unbegun(dir: &Path) -> bool {
+	// A keeper reads its orders under the lock.
+	let lock = lock_file(&dir.join(LOCK), true);
+	matches!(lock, Ok(Some(_))) && !started(dir) && {
+		let _ = fs::remove_file(dir.join(ORDERS));
+		!dir.join(ORDERS).exists()
+	}
+}
+
 /// What the mark of each command of the job in `dir` begins with. Not its id: another node on this machine may run the
 /// job again.
 pub(crate) fn mark_of(dir: &Path) -> String {

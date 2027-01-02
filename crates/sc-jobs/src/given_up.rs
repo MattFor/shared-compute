@@ -167,7 +167,7 @@ impl GivenUp {
 		let send = async |seq, msg| _ = self.tx.send((r.node.clone(), JobFrame { job, seq, msg })).await;
 		send(CANCEL_GIVEN_UP, JobMsg::Cancel).await;
 		if r.window {
-			send(0, JobMsg::Window { taken: 0 }).await;
+			send(0, JobMsg::Window { taken: 0, sent: None }).await;
 		}
 		if let Some(x) = lock(&self.st).runs.get_mut(&job)
 			&& let Some(x) = x.iter_mut().find(|x| x.node == r.node)

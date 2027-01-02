@@ -1905,11 +1905,17 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		};
 		let Some(ev) = ev else { break };
 		if !matches!(ev, JobEvent::Placed { .. } | JobEvent::Failed { .. }) {
-			d.item(batch, i, |b, i| {
-				if !std::mem::replace(&mut b.items[i].taken, true) {
+			let first = d.item(batch, i, |b, i| {
+				let first = !std::mem::replace(&mut b.items[i].taken, true);
+				if first {
 					b.idle = None;
 				}
+				first
 			});
+			// The node that looked full had room, and may have more.
+			if first == Some(true) && !matches!(ev, JobEvent::Queued { .. }) && lock(&d.st).tried.take().is_some() {
+				d.poke.notify_one();
+			}
 		}
 		match ev {
 			JobEvent::Placed { node: at, .. } => {

@@ -20,7 +20,7 @@ use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
 	Capability, FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec,
-	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, StashEntry, now_ms, split_list,
+	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, Sent, StashEntry, now_ms, split_list,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,6 +95,10 @@ struct Entry {
 	/// The run of the executor's daemon it went to (`NodeInfo.instance`); `None` when an older node, or one whose
 	/// `NodeInfo` had not come yet, did not say.
 	instance: Option<u64>,
+	/// The `Submit` of a detached job, for a question about it.
+	sent: Option<Sent>,
+	/// What the executor said of a job that it does not have, before it was asked whether the job ever began there.
+	doubt: Option<JobMsg>,
 	/// What is under way to the executor.
 	flow: Arc<Flow>,
 	frames: Option<FrameQ>,
@@ -156,6 +160,8 @@ impl Entry {
 		Self {
 			executor: String::new(),
 			instance: None,
+			sent: None,
+			doubt: None,
 			flow: Flow::new(false),
 			frames: None,
 			kill,
@@ -535,6 +541,7 @@ impl Origin {
 			// Its own `Resume` goes below; a gap after it asks again.
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
 			e.instance = (rec.instance != 0).then_some(rec.instance);
+			e.sent = rec.sent();
 			(e.flow, e.heard, e.adjusts) = (Flow::new(rec.window), true, rec.adjust);
 			let here = None;
 			e.waiting = Some(Waiting { rec, acked, frx, here });
@@ -992,7 +999,7 @@ impl Origin {
 			tracing::info!("{node} restarted: asking it for job {}", job.short());
 			e.moved = Some(Instant::now());
 			// The job's own `Window`s ask again, if this one is lost.
-			let msg = JobMsg::Window { taken: 0 };
+			let msg = JobMsg::Window { taken: 0, sent: e.sent };
 			let _ = self.s.tx.try_send((node.into(), JobFrame { job: *job, seq: 0, msg }));
 		}
 	}
@@ -1025,6 +1032,31 @@ impl Origin {
 			return false;
 		};
 		e.heard |= frame.seq > 0;
+		// Its executor does not have it: lost, unless it never began there. Only a question that names the daemon it went
+		// to gets that answer.
+		if frame.seq == 0
+			&& e.sent.is_some()
+			&& match &frame.msg {
+				JobMsg::Error { lost, .. } => *lost,
+				// Without a new daemon there it is the answer to the `Submit`.
+				JobMsg::Rejected { never, .. } => !never && e.moved.is_some(),
+				_ => false,
+			} {
+			if let Some(first) = e.doubt.take() {
+				frame.msg = first;
+			} else {
+				let msg = JobMsg::Window { taken: 0, sent: e.sent };
+				let ask = JobFrame {
+					job: frame.job,
+					seq: 0,
+					msg,
+				};
+				if self.s.tx.try_send((executor.into(), ask)).is_ok() {
+					e.doubt = Some(frame.msg);
+					return true;
+				}
+			}
+		}
 		if let JobMsg::Error { reason, lost: true, .. } = &mut frame.msg
 			&& frame.seq == 0
 		{
@@ -1038,14 +1070,14 @@ impl Origin {
 			}
 		}
 		// "Never began here" speaks for one run of that daemon, and the job went to the one before.
-		if e.moved.is_some() && frame.seq == 0 && matches!(frame.msg, JobMsg::Rejected { .. }) {
+		if e.moved.is_some() && frame.seq == 0 && matches!(frame.msg, JobMsg::Rejected { never: false, .. }) {
 			frame.msg = JobMsg::Error {
 				reason: "its daemon restarted and lost the job: run it again".into(),
 				lost: true,
 			};
 		}
 		match &frame.msg {
-			JobMsg::Window { taken } => {
+			JobMsg::Window { taken, .. } => {
 				e.flow.taken(*taken);
 				return true;
 			}
@@ -1677,7 +1709,7 @@ impl Shared {
 		});
 		let (ftx, frx) = run::frame_queue();
 		let frames = submit_frames(spec)?;
-		let mut acks = None;
+		let (mut acks, mut sent) = (None, None);
 		if spec.resume {
 			let (command, started_ms, shown) = {
 				let jobs = lock(&self.jobs);
@@ -1699,14 +1731,17 @@ impl Shared {
 				adjust,
 				detached: spec.detached,
 				instance,
+				ts_ms: spec.ts_ms,
 				manifest: spec.manifest.clone(),
 			};
+			sent = rec.sent();
 			resume::save(&self.paths, ctx.job, &rec).context("keeping a record of the job")?;
 			acks = Some(Acks::new(&self.paths, ctx.job, 0, shown, false));
 		}
 		let flow = Flow::new(spec.window);
 		self.update(ctx.job, |e| {
 			(e.instance, e.flow) = ((instance != 0).then_some(instance), flow.clone());
+			(e.sent, e.doubt) = (sent, None);
 			e.frames = Some(ftx);
 			(e.next, e.asked, e.resumable) = (u32::from(spec.resume), None, spec.resume);
 			// What another node said before says nothing of this one.
@@ -1795,7 +1830,8 @@ impl Shared {
 				}
 				let (mut upto, mut bytes) = (seq, weight(&msg));
 				match msg {
-					JobMsg::Rejected { reason, later } if !accepted => {
+					JobMsg::Rejected { never: true, .. } if started => bail!(Lost(format!("{node} lost the job"))),
+					JobMsg::Rejected { reason, later, never } if !accepted || never => {
 						// The next node may run it here or without a record.
 						if acks.is_some() {
 							self.unheld(ctx.job);

@@ -490,13 +490,13 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 	submit("alpha", second);
 	assert!(matches!(
 		answer(&mut rx).await,
-		JobMsg::Rejected { reason, later: Some(true) } if reason.contains("jobs.pending_per_origin")
+		JobMsg::Rejected { reason, later: Some(true), .. } if reason.contains("jobs.pending_per_origin")
 	));
 	submit("gamma", third);
 	submit("delta", fourth);
 	assert!(matches!(
 		answer(&mut rx).await,
-		JobMsg::Rejected { reason, later: Some(true) } if reason.contains("jobs.pending_jobs")
+		JobMsg::Rejected { reason, later: Some(true), .. } if reason.contains("jobs.pending_jobs")
 	));
 	assert_eq!(exec.running().len(), 2, "existing jobs keep their reservations");
 	exec.cancel(first);
@@ -532,7 +532,7 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 	// Too big by itself: no wait helps.
 	assert!(matches!(
 		answer(&mut cap_rx).await,
-		JobMsg::Rejected { reason, later: Some(false) } if reason.contains("jobs.pending_manifest_mb")
+		JobMsg::Rejected { reason, later: Some(false), .. } if reason.contains("jobs.pending_manifest_mb")
 	));
 
 	let part = JobId::random();
@@ -562,7 +562,7 @@ async fn pending_submissions_are_bounded_by_origin_globally_and_by_manifest_byte
 	);
 	assert!(matches!(
 		answer(&mut cap_rx).await,
-		JobMsg::Rejected { reason, later: Some(false) } if reason.contains("jobs.pending_manifest_mb")
+		JobMsg::Rejected { reason, later: Some(false), .. } if reason.contains("jobs.pending_manifest_mb")
 	));
 }
 

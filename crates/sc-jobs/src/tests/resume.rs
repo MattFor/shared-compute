@@ -99,7 +99,7 @@ async fn an_executor_with_the_key_off_holds_nothing() {
 	assert_eq!(refusal(&f), crate::not_held(job));
 }
 
-/// A group peer's job is never held: a stranger gets no replays.
+/// A group peer's job is never held, a detached one neither, so it gets no keeper: a stranger gets no replays.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_executor_holds_no_job_of_a_group_peer() {
 	let home = tempfile::tempdir().unwrap();
@@ -108,7 +108,10 @@ async fn an_executor_holds_no_job_of_a_group_peer() {
 	let submit = JobFrame {
 		job,
 		seq: 0,
-		msg: JobMsg::Submit(resumable("echo one")),
+		msg: JobMsg::Submit(JobSpec {
+			detached: true,
+			..resumable("echo one")
+		}),
 	};
 	e.deliver_group("alpha", submit, Some(&team(|_| {})));
 	let sent = until_end(&mut rx).await;
@@ -116,6 +119,58 @@ async fn an_executor_holds_no_job_of_a_group_peer() {
 	eventually("the job to be let go without a Got", || e.running().is_empty()).await;
 	deliver(&e, job, 0, JobMsg::Resume { after: 0 });
 	assert_eq!(refusal(&frame(&mut rx).await.1), crate::not_held(job));
+}
+
+/// The next daemon tells a detached job that began, here without a keeper, from one that did not: that one may run
+/// again at once, and only its late `Submit` is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_daemon_says_which_jobs_never_began() {
+	let home = tempfile::tempdir().unwrap();
+	let (e, mut rx) = executor(home.path(), 60);
+	e.take_over(1, 100);
+	let [runs, waits, unseen] = [(); 3].map(|()| JobId::random());
+	let spec = |shell: &str, ts_ms| JobSpec {
+		detached: true,
+		queue_s: Some(60),
+		ts_ms,
+		..resumable(shell)
+	};
+	let sent = now_ms();
+	deliver(&e, runs, 0, JobMsg::Submit(spec("echo one; sleep 60", sent)));
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Started { .. }) {}
+	let other = JobId::random();
+	deliver(&e, other, 0, JobMsg::Submit(spec("sleep 60", sent)));
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Started { .. }) {}
+	deliver(&e, waits, 0, JobMsg::Submit(spec("echo two", sent)));
+	while !matches!(frame(&mut rx).await.1.msg, JobMsg::Queued { .. }) {}
+
+	let (new, mut out) = executor(home.path(), 60);
+	new.take_over(2, 100);
+	let mut ask = async |job, to| {
+		let sent = Some(sc_proto::Sent { to, ts_ms: sent });
+		deliver(&new, job, 0, JobMsg::Window { taken: 0, sent });
+		match frame(&mut out).await.1.msg {
+			JobMsg::Rejected { never: true, later, .. } => later == Some(true),
+			JobMsg::Error { lost: true, .. } => false,
+			m => panic!("{}", crate::job_msg_name(&m)),
+		}
+	};
+	assert!(!ask(runs, 1).await && !ask(other, 1).await, "they began");
+	assert!(ask(waits, 1).await && ask(unseen, 1).await && ask(waits, 1).await);
+	assert!(!ask(waits, 7).await, "a daemon that the list does not name");
+	deliver(&new, waits, 0, JobMsg::Window { taken: 0, sent: None });
+	assert_eq!(refusal(&frame(&mut out).await.1), crate::not_held(waits));
+	deliver(&new, waits, 0, JobMsg::Submit(spec("echo two", sent)));
+	assert!(
+		matches!(frame(&mut out).await.1.msg, JobMsg::Rejected { .. }),
+		"the late one"
+	);
+	deliver(&new, waits, 0, JobMsg::Submit(spec("echo two", sent + 1)));
+	assert!(matches!(until_end(&mut out).await.last().unwrap().1, JobMsg::Done));
+	for job in [waits, runs, other] {
+		e.cancel(job);
+	}
+	eventually("the old jobs to end", || e.running().is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -496,7 +551,7 @@ async fn only_the_jobs_origin_takes_it_up_and_the_refusal_says_nothing_more() {
 		},
 	);
 	let never = |f: &JobFrame, job: JobId| {
-		let JobMsg::Rejected { reason, later } = &f.msg else {
+		let JobMsg::Rejected { reason, later, .. } = &f.msg else {
 			panic!("{}", crate::job_msg_name(&f.msg))
 		};
 		assert_eq!(
@@ -1560,6 +1615,7 @@ async fn a_refusal_leaves_no_record_behind() {
 	let msg = JobMsg::Rejected {
 		reason: "busy".into(),
 		later: None,
+		never: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 1, msg });
 	let (to, f) = out.recv().await.unwrap();
@@ -1601,6 +1657,7 @@ async fn a_refusal_says_whether_waiting_helps() {
 		let msg = JobMsg::Rejected {
 			reason: reason.into(),
 			later,
+			never: false,
 		};
 		o.deliver("beta", JobFrame { job, seq: 1, msg });
 		let e = run.await.unwrap().unwrap_err();
@@ -1882,6 +1939,7 @@ async fn a_job_that_began_is_lost_though_its_origin_heard_nothing() {
 	let msg = JobMsg::Rejected {
 		reason: "never began here".into(),
 		later: Some(true),
+		never: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 0, msg });
 	let e = run.await.unwrap_err();

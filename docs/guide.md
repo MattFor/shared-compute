@@ -434,7 +434,7 @@ The machine that runs a detached job does not need its daemon for it. A small pr
 the job goes on when that daemon crashes, is killed, restarts or is updated. The next daemon takes the job over and
 sends the output and files that came meanwhile. A job on this machine itself goes on the same way, also after
 `daemon --stop`: end it with `shared-compute cancel ID`. `daemon --stop` still cancels the jobs of other machines, and
-names them. A job in podman, a job on Windows and a job before its command starts end with the daemon as before: `--retries` runs them again. When no
+names them. A job in podman and a job on Windows end with the daemon as before: `--retries` runs them again. A job whose command did not start yet runs again by itself, and uses no retry. When no
 daemon came for `jobs.detach_grace_s`, the command is ended.
 
 `--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the

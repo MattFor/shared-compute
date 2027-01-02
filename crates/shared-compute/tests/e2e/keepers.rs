@@ -353,8 +353,6 @@ fn an_array_outlives_the_daemons_of_its_nodes() {
 		&[
 			"--array",
 			&count,
-			"--retries",
-			"3",
 			"--parallel",
 			"8",
 			"--no-inputs",
@@ -491,8 +489,6 @@ fn no_kill_of_an_executor_runs_an_item_twice() {
 		&[
 			"--array",
 			"60",
-			"--retries",
-			"9",
 			"--on",
 			"b",
 			"--no-inputs",

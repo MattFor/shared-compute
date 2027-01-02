@@ -43,7 +43,7 @@ fn count(
 		let mut w = w2.lock().unwrap();
 		let n = match &f.msg {
 			JobMsg::Blob { data, .. } | JobMsg::Output { data, .. } if from == node => data.len(),
-			JobMsg::Window { taken } if from != node => {
+			JobMsg::Window { taken, .. } if from != node => {
 				w.windows += 1;
 				let lost = lose(f, w.sent);
 				if !lost {
@@ -246,7 +246,7 @@ async fn a_new_run_of_the_executors_daemon_ends_its_jobs() {
 			o.deliver("beta", JobFrame { job, seq: 0, msg });
 		};
 		o.node_instance("beta", 8);
-		while !matches!(frame(&mut out).await.1.msg, JobMsg::Window { taken: 0 }) {}
+		while !matches!(frame(&mut out).await.1.msg, JobMsg::Window { taken: 0, sent: None }) {}
 		refuse();
 		let msg = JobMsg::Queued { ahead: 1 };
 		o.deliver("beta", JobFrame { job, seq: 1, msg });
@@ -262,7 +262,7 @@ async fn a_new_run_of_the_executors_daemon_ends_its_jobs() {
 			assert!(matches!(f.msg, JobMsg::Got { .. }), "asked for nothing");
 		}
 		o.node_instance("beta", 9);
-		while !matches!(frame(&mut out).await.1.msg, JobMsg::Window { taken: 0 }) {}
+		while !matches!(frame(&mut out).await.1.msg, JobMsg::Window { taken: 0, sent: None }) {}
 		refuse();
 		let (_, c) = read_all(&o, job, &mut events).await;
 		let why = c.failed.expect("it ends");
@@ -277,10 +277,10 @@ async fn an_executor_says_which_jobs_it_has_not() {
 	let home = tempfile::tempdir().unwrap();
 	let (e, mut rx) = executor(home.path(), 60);
 	let job = JobId::random();
-	deliver(&e, job, 0, JobMsg::Window { taken: 0 });
+	deliver(&e, job, 0, JobMsg::Window { taken: 0, sent: None });
 	assert_eq!(refusal(&frame(&mut rx).await.1), crate::not_held(job));
 	deliver(&e, job, 0, JobMsg::Submit(resumable("sleep 1; echo one")));
-	deliver(&e, job, 0, JobMsg::Window { taken: 0 });
+	deliver(&e, job, 0, JobMsg::Window { taken: 0, sent: None });
 	let sent = until_end(&mut rx).await;
 	assert!(matches!(sent.last().unwrap(), (1.., JobMsg::Done)), "it ran on");
 }
@@ -642,6 +642,7 @@ async fn the_next_node_starts_unheard() {
 	let msg = JobMsg::Rejected {
 		reason: "busy".into(),
 		later: None,
+		never: false,
 	};
 	o.deliver(&first, JobFrame { job, seq: 1, msg });
 	let second = loop {

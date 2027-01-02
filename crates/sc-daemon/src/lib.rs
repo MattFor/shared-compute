@@ -371,7 +371,7 @@ async fn serve(
 		}
 	}
 	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
-	executor.take_over();
+	executor.take_over(*node::INSTANCE, sysinfo::System::boot_time());
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	origin.set_cgroup_kill(cgroup_kill);
 	origin.set_locks(executor.local_locks());
