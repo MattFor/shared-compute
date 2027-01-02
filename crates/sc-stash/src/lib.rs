@@ -739,10 +739,10 @@ impl Stash {
 	}
 
 	fn records(&self) -> Vec<Record> {
-		fs::read_to_string(self.paths.stash_index())
+		fs::read(self.paths.stash_index())
 			.unwrap_or_default()
-			.lines()
-			.filter_map(|l| serde_json::from_str(l).ok())
+			.split(|b| *b == b'\n')
+			.filter_map(|l| serde_json::from_slice(l).ok())
 			.collect()
 	}
 
