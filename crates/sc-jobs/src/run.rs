@@ -472,6 +472,7 @@ pub(crate) enum Sink {
 		job: JobId,
 		seq: u32,
 		flow: Arc<Flow>,
+		ran: Ran,
 		/// Kept for an origin that may take the job up again; it numbers and paces the frames then.
 		log: Option<Arc<crate::resume::Log>>,
 	},
@@ -483,7 +484,46 @@ pub(crate) enum Sink {
 	Tape(crate::keep::Tape),
 }
 
+/// What a job's messages said of its command, for the ledger of [`crate::Executor::set_spent`].
+#[derive(Default)]
+pub(crate) struct Ran {
+	began: Option<Instant>,
+	/// `None`: it was killed.
+	pub code: Option<i32>,
+	ms: Option<u64>,
+	pub used: Usage,
+}
+
+impl Ran {
+	fn see(&mut self, m: &JobMsg) {
+		match *m {
+			JobMsg::Started { .. } => drop(self.began.get_or_insert_with(Instant::now)),
+			JobMsg::Exited {
+				code,
+				ms,
+				cpu_ms,
+				peak_mb,
+				..
+			} => (self.code, self.ms, self.used) = (code, Some(ms), Usage { cpu_ms, peak_mb }),
+			_ => {}
+		}
+	}
+
+	/// How long the command ran; `None`: it never began.
+	pub fn ms(&self) -> Option<u64> {
+		self.ms.or_else(|| Some(self.began?.elapsed().as_millis() as u64))
+	}
+}
+
 impl Sink {
+	/// What its job's command did; `None` for a job run in place.
+	pub fn ran(&self) -> Option<&Ran> {
+		match self {
+			Sink::Remote { ran, .. } => Some(ran),
+			Sink::Local { .. } | Sink::Tape(_) => None,
+		}
+	}
+
 	/// Control frames, or a side that is not paced.
 	pub fn remote(tx: FrameTx, dest: &str, job: JobId) -> Self {
 		Self::paced(tx, dest, job, Flow::new(false), None)
@@ -497,6 +537,7 @@ impl Sink {
 			job,
 			seq: 0,
 			flow,
+			ran: Ran::default(),
 			log,
 		}
 	}
@@ -519,6 +560,9 @@ impl Sink {
 
 	/// Send `msg`, once there is room for it when it is [`paced`].
 	pub async fn send(&mut self, msg: JobMsg) {
+		if let Sink::Remote { ran, .. } = self {
+			ran.see(&msg);
+		}
 		match self {
 			Sink::Tape(t) => t.put(msg).await,
 			Sink::Remote {

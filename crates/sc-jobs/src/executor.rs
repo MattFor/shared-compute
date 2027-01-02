@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use sc_caps::GpuDevice;
 use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_name, os};
 use sc_proto::api::JobSummary;
+use sc_proto::usage::{Spent, Used, gpus_held};
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
 	Requirement, Slots, StashEntry, now_ms,
@@ -56,6 +57,9 @@ pub(crate) const WRITE_BYTES: usize = 1 << 20;
 /// How long a waiting job holds later ones back (load mode): long enough for a wide job to get the room narrow ones
 /// free, short enough that a job that never fits (or a peer's job sent to stall others) stops blocking.
 pub(crate) const HOLD: Duration = Duration::from_secs(600);
+
+/// See [`Executor::set_spent`].
+pub type SpentFn = Arc<dyn Fn(Spent) + Send + Sync>;
 
 /// The time admission reads (a test sets its own).
 pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -97,6 +101,7 @@ struct Shared {
 	/// Delegated Linux cgroup v2 setup probed once at daemon start (`None` when unavailable).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 	gpus: Arc<Gpus>,
+	spent: Mutex<Option<SpentFn>>,
 	/// Takes no new jobs; waiting ones are refused when it turns true.
 	drain: watch::Sender<bool>,
 	/// What starts the keepers of detached jobs; without it each runs in this daemon.
@@ -255,6 +260,37 @@ pub(crate) enum Owner {
 	Other(Box<Record>),
 	/// One of this node's own, run in place.
 	Here(Box<crate::origin::Here>),
+}
+
+/// A job as the ledger of [`Executor::set_spent`] names it.
+struct What {
+	command: String,
+	array: bool,
+	gpus: u32,
+}
+
+impl What {
+	fn of(spec: &JobSpec) -> Self {
+		// Each item has its own command, and an array is one line.
+		let array = spec.env.get("SC_COUNT").filter(|_| spec.env.contains_key("SC_INDEX"));
+		Self {
+			command: match array {
+				Some(n) => format!("{} … (array of {n})", spec.argv.first().map_or("sh", String::as_str)),
+				None => crate::short_command(&spec.argv, spec.shell.as_deref()),
+			},
+			array: array.is_some(),
+			gpus: gpus_held(&spec.needs, spec.gpus),
+		}
+	}
+
+	/// Of a job taken over: its record has no environment, so an array's item is a line of its own.
+	fn kept(r: &Record) -> Self {
+		Self {
+			command: r.command.clone(),
+			array: false,
+			gpus: gpus_held(&r.spec.needs, r.spec.gpus),
+		}
+	}
 }
 
 /// How a job task begins: with a `Submit`, or with a job that a keeper runs since a daemon before this one.
@@ -518,11 +554,17 @@ impl Executor {
 				keeping: Mutex::default(),
 				cgroup_kill: Mutex::new(None),
 				gpus: Arc::default(),
+				spent: Mutex::default(),
 				drain: watch::channel(false).0,
 				keepers: OnceLock::new(),
 				leaving: AtomicBool::new(false),
 			}),
 		}
+	}
+
+	/// Who hears what each job used that ran here for another node, once it ended.
+	pub fn set_spent(&self, f: SpentFn) {
+		*lock(&self.s.spent) = Some(f);
 	}
 
 	/// Set the delegated Linux cgroup v2 kill setup probed once at daemon start (`None` when unavailable).
@@ -1690,6 +1732,26 @@ impl Shared {
 		}
 	}
 
+	/// Tell the ledger of a job whose command ran.
+	fn tell_spent<T>(&self, origin: &str, group: Option<&GroupConfig>, what: What, sink: &Sink, res: &Result<T, End>) {
+		let Some((ran, ms)) = sink.ran().and_then(|r| Some((r, r.ms()?))) else {
+			return;
+		};
+		let Some(tell) = lock(&self.spent).clone() else { return };
+		let cancelled = matches!(res, Err(End::Stop(Stop::Kill(Kill::Cancel))));
+		let failed = !cancelled && (res.is_err() || ran.code != Some(0));
+		tell(Spent {
+			at_ms: now_ms(),
+			ran: true,
+			node: origin.into(),
+			group: group.map(|g| g.name.clone()),
+			session: None,
+			command: sc_config::text::one_line(&what.command, 90),
+			array: what.array,
+			used: Used::one(ms, failed, ran.used.cpu_ms, ran.used.peak_mb, what.gpus),
+		});
+	}
+
 	fn mark_started(&self, job: JobId) {
 		if let Some(entry) = lock(&self.st).jobs.get_mut(&job) {
 			entry.started = true;
@@ -1933,9 +1995,9 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 		origin: &origin,
 		group: group.as_ref(),
 	};
-	let faults = match &begin {
-		Begin::Kept(t) => t.faults,
-		Begin::Submitted(..) => 0,
+	let (faults, what) = match &begin {
+		Begin::Kept(t) => (t.faults, What::kept(&t.held)),
+		Begin::Submitted(spec, _) => (0, What::of(spec)),
 	};
 	let mut gone = Gone {
 		s: &s,
@@ -1965,6 +2027,7 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 			Err(End::Stop(Stop::Fail(why)))
 		}
 	};
+	s.tell_spent(&origin, group.as_ref(), what, &sink, &res);
 	gone.began = lock(&s.st).jobs.get(&job).is_some_and(|e| e.started);
 	// The grace counts from the job's end.
 	let ended = tokio::time::Instant::now();

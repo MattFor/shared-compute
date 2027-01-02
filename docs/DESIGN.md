@@ -1120,6 +1120,33 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 
+### Usage
+
+`shared-compute usage` says what jobs used: jobs, failed ones, run time, CPU time, GPU time and peak memory.
+
+- **Two sides.** A node writes down each job that **ran** there (by asking node and that node's group), and each job its
+  sessions **asked** for (by session and by the node that ran it). A job that a node runs for itself is on both. Only
+  jobs whose command began count. A cancelled job counts, but not as failed. A run that was lost and goes again counts
+  where it ran, and not as asked for.
+- **Numbers.** Run time is the command's own. GPU time is run time times the GPUs the job held: those it asked for, else
+  one when a need names `gpu`. CPU time and peak memory are the executor's (Linux only); what nobody measured is `null`
+  in JSON and `-` in the table, never 0. `unmeasured` counts the jobs that `cpu_ms` lacks (`+` in the table).
+- **Ledger.** `<state>/usage/YYYY-MM.jsonl` (UTC) has one line for each job that ended, at the daemon's own thread. The
+  jobs of an array that end within a minute or so are added up in one line for each node. A job never waits for the ledger:
+  when 4,096 ends wait, further ones are left out, with one warning in the log, and a failed write loses its line. A
+  line that does not read is passed by. Whole months older than `jobs.usage_days` (90) go. All files together
+  hold at most 32 MB: a month of more than 16 MB goes on in a new file, and the oldest file goes first. The command is
+  the short form that `jobs` lists, without the environment; for an array's jobs at the executor, it is the program only.
+- **Reports.** `Usage { by, since_ms, all }` on the local API answers this node's report, at most 200 rows a side and
+  then one for the rest. With `all`, this node asks each online node outside groups that has the feature `usage`:
+  `UsageMsg::Ask { id, by, since_ms }` (kind 15), answered by `Report { id, report }`. It takes an answer only from
+  the node it asked, and waits 5 s at most; `silent` names the nodes without one. Reports are not added up: a job is in
+  that of both its nodes.
+- **Who sees it.** Only a `[[peer]]` of the receiver's config outside groups gets an answer. The request of a group's
+  member, even about its own jobs, and of a node that another one introduced is dropped. The local API answers only this node's own user.
+- **Limits.** A job with a client that a new daemon took up (Restarts) counts as asked for without its session and
+  its GPUs. Bytes moved are not counted.
+
 ### Sandbox
 
 A sandboxed job sees and changes nothing on the executing machine but its own workspace. It is for jobs from
@@ -2035,6 +2062,8 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
+  Usage { by: session|node|group|command|day, since_ms, all }
+                                             // what jobs used (Usage): Usage { reports, silent }
   Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
                                              // streams them; Error when no job waits for a client here
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
@@ -2066,7 +2095,8 @@ ApiRequest =
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
-  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
+  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Usage { reports, silent }
+  Kept { entry }
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
@@ -2100,9 +2130,9 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `spool/` (a folder for each detached
-  job that runs here: its keeper's, see there), `given-up/` (see A node
-  that went silent).
+  Restarts), `usage/` (what jobs used, a file for each month, see Usage), `detached/` (a folder for each detached job
+  or array, see Jobs, Detached jobs), `spool/` (a folder for each detached job that runs here: its keeper's, see
+  there), `given-up/` (see A node that went silent).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2325,6 +2355,7 @@ detach_log_mb = 1024
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
+usage_days = 90                 # days `usage` looks back; 0 keeps nothing
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
@@ -3154,6 +3185,8 @@ shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--p
                    [--tell | --quiet]
 shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
                                                    each when one of them is empty or has a line break
+shared-compute usage [--by session|node|group|command|day] [--since 7d] [--all]
+                                                   what jobs used: run here, and asked for here (Usage)
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID

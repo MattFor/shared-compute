@@ -154,6 +154,18 @@ pub enum ApiRequest {
 	Run(RunRequest),
 	/// Recent and running jobs.
 	Jobs,
+	/// What jobs used that ended here or were asked for here; answers `Usage`.
+	Usage {
+		/// One row for each of these.
+		#[serde(default)]
+		by: crate::usage::UsageBy,
+		/// Only what ended since then (ms).
+		#[serde(default)]
+		since_ms: u64,
+		/// The reports of the other own nodes that are online too.
+		#[serde(default)]
+		all: bool,
+	},
 	/// Cancel a job.
 	Cancel {
 		/// Job.
@@ -474,6 +486,14 @@ pub enum ApiResponse {
 		from: u64,
 		/// Bytes, base64.
 		data_b64: String,
+	},
+	/// `Usage`.
+	Usage {
+		/// This node's first.
+		reports: Vec<crate::usage::UsageReport>,
+		/// Own nodes online that gave none: too old, or too slow.
+		#[serde(default)]
+		silent: Vec<String>,
 	},
 	/// `Jobs`.
 	JobList {
@@ -1066,6 +1086,8 @@ pub struct RunRequest {
 	pub shared: bool,
 	/// The daemon owns the job: answers `Detached` at once, and the client may go.
 	pub detach: Option<Detach>,
+	/// The session that asks, for `usage`; a detached job has `Detach.tell`.
+	pub session: Option<Box<SessionAddr>>,
 }
 
 /// How a detached job runs (DESIGN.md, Jobs, Detached jobs).

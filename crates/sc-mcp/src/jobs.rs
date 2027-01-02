@@ -284,13 +284,14 @@ fn report(out: &JobOutcome, output: &[u8]) -> (String, bool) {
 /// when the job ends.
 pub(crate) async fn run(
 	server: &Server,
-	c: Client,
-	req: RunRequest,
+	mut c: Client,
+	mut req: RunRequest,
 	what: String,
 	background: bool,
 	progress: Option<&Progress>,
 	folder: Option<PrivateFolder>,
 ) -> Result<String> {
+	req.session = crate::my_session(&server.paths, &mut c).await.map(Box::new);
 	let t = Arc::new(Tracked {
 		what,
 		started: Instant::now(),

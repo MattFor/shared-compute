@@ -197,6 +197,15 @@ pub(crate) fn list() -> Value {
 						client's tool timeout."},
 			}), &[]),
 		tool("list_jobs", "List jobs", read, false, "Recent and running jobs this node asked for or runs.", json!({}), &[]),
+		tool("usage", "Who used how much", read, false,
+			"What jobs used: for each machine, `ran` is what it ran, by who asked, and `asked` what its sessions asked \
+			for, by who ran it. Times are in ms; null is not known, and `unmeasured` jobs are not in cpu_ms.",
+			json!({
+				"by": {"type": "string", "enum": ["session", "node", "group", "command", "day"],
+					"description": "One row for each (default node; group: empty for own machines)."},
+				"days": {"type": "integer", "minimum": 1, "description": "How far back (default 7)."},
+				"all": {"type": "boolean", "description": "The reports of the other own machines too (default false)."},
+			}), &[]),
 		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true,
 			"Stop a running or waiting job; with the id of an array, all of its jobs.",
 			json!({"job": string("Job or array id, or a unique prefix.")}), &["job"]),
@@ -580,6 +589,17 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			gpus: num(args, "gpus")?,
 		},
 		"list_jobs" => ApiRequest::Jobs,
+		"usage" => {
+			let days: u64 = whole(args, "days")?.unwrap_or(7);
+			ApiRequest::Usage {
+				by: match args.get("by").filter(|v| !v.is_null()) {
+					Some(v) => serde_json::from_value(v.clone()).map_err(|e| anyhow!("by: {e}"))?,
+					None => Default::default(),
+				},
+				since_ms: sc_proto::now_ms().saturating_sub(days.saturating_mul(86_400_000)),
+				all: flag(args, "all", false),
+			}
+		}
 		"stash_list" => ApiRequest::StashList,
 		"save_note" => ApiRequest::NoteAdd {
 			text: s(args, "text").ok_or_else(|| anyhow!("give the text"))?,
@@ -803,6 +823,7 @@ fn answer(r: ApiResponse) -> Result<String> {
 		ApiResponse::Placement { candidates } => pretty(&rounded(candidates)),
 		// An array is one line.
 		ApiResponse::JobList { jobs } => from_others(&jobs.iter().filter(|j| j.batch.is_none()).collect::<Vec<_>>()),
+		ApiResponse::Usage { reports, silent } => from_others(&json!({"reports": reports, "no_report": silent})),
 		ApiResponse::Stash { entries } => pretty(&entries),
 		ApiResponse::Sent { id } => Ok(format!("sent, message id {id}")),
 		ApiResponse::Messages { messages } if messages.is_empty() => Ok("No messages.".into()),

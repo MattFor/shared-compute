@@ -35,7 +35,7 @@ mod sandbox;
 mod tests;
 
 pub use admit::Reading;
-pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS};
+pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS, SpentFn};
 pub use given_up::CANCEL_GIVEN_UP;
 pub use keep::{end_others, keep, kept_jobs};
 pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted, WAKE_WAIT};

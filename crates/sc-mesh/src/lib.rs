@@ -13,8 +13,9 @@ use sc_proto::pq;
 use sc_proto::sign::{decode, open};
 use sc_proto::{
 	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, FEATURE_HANDOFF_PLAN, FEATURE_JOB_ADJUST,
-	FEATURE_JOB_WINDOW, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL,
-	MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed, Slots, kind, now_ms,
+	FEATURE_JOB_WINDOW, FEATURE_USAGE, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS, MAX_FRAME,
+	MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE, Signed,
+	Slots, kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -3580,6 +3581,7 @@ impl Mesh {
 			f.push(FEATURE_BEAT.into());
 			f.push(FEATURE_JOB_WINDOW.into());
 			f.push(FEATURE_JOB_ADJUST.into());
+			f.push(FEATURE_USAGE.into());
 		}
 		f
 	}

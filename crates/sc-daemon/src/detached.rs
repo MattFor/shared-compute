@@ -14,6 +14,7 @@ use sc_jobs::{Extra, Files, NotNow, Unstarted};
 use sc_proto::api::{
 	ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest,
 };
+use sc_proto::usage::{Used, gpus_held};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
 use serde::{Deserialize, Serialize};
@@ -1699,6 +1700,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			taken_up: true,
 			files: None,
 			used: (None, None),
+			ran: (None, None),
 		};
 		runs.spawn(whole(node.clone(), (batch, i, job), follow(node.clone(), f, run, rx)));
 	}
@@ -1798,6 +1800,7 @@ async fn whole(node: Arc<Node>, (batch, i, job): (JobId, usize, JobId), task: im
 		taken_up: false,
 		files: None,
 		used: (None, None),
+		ran: (None, None),
 	};
 	let (at, code) = (At::Failed, None);
 	over(&node, f, End::Over { at, code, note }).await;
@@ -1816,6 +1819,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		taken_up: false,
 		files: r.files.clone(),
 		used: (None, None),
+		ran: (None, None),
 	};
 	if !api::begin_job(&node, r.job, &r.req) {
 		let note = format!("a workspace pass holds {}", r.req.root);
@@ -1860,6 +1864,8 @@ struct Following {
 	files: Option<Arc<Files>>,
 	/// What its command used: CPU time in ms and MB of memory.
 	used: (Option<u64>, Option<u64>),
+	/// When its command began here, and how long it ran (ms).
+	ran: (Option<Instant>, Option<u64>),
 }
 
 /// How a run ended for its item.
@@ -1929,6 +1935,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 			}
 			JobEvent::Started { .. } if !started => {
 				started = true;
+				f.ran.0 = Some(Instant::now());
 				d.item(batch, i, |b, i| {
 					if b.items[i].at == At::Placed
 						&& let Err(e) = b.set(&[i], |t| t.at = At::Running)
@@ -1951,8 +1958,9 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 				signal,
 				cpu_ms,
 				peak_mb,
-				..
+				ms,
 			} => {
+				f.ran.1 = Some(ms);
 				code = c.or_else(|| signal.map(|s| 128 + s));
 				f.used = (cpu_ms, peak_mb);
 			}
@@ -2014,6 +2022,34 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 	over(&node, f, end).await;
 }
 
+/// Tell the ledger of a job that is over.
+fn asked(node: &Node, f: &Following, at: At, code: Option<i32>) {
+	let Some(ms) = f.ran.1.or_else(|| Some(f.ran.0?.elapsed().as_millis() as u64)) else {
+		return;
+	};
+	let of = |b: &mut Batch, _| {
+		let gpus = b.req.as_ref().map_or(0, |r| gpus_held(&r.needs, r.gpus));
+		(
+			b.head.tell.clone(),
+			b.head.command.clone(),
+			!b.head.items.is_empty(),
+			gpus,
+		)
+	};
+	let Some((session, command, array, gpus)) = node.detached.item(f.batch, f.i, of) else {
+		return;
+	};
+	let failed = at != At::Cancelled && (at != At::Exited || code != Some(0));
+	let asked = crate::usage::Asked {
+		on: &f.on,
+		session: session.as_ref(),
+		command,
+		array,
+		used: Used::one(ms, failed, f.used.0, f.used.1, gpus),
+	};
+	crate::usage::asked(node, asked);
+}
+
 /// Write a run's end down, then let its executor, its room and its place go.
 async fn over(node: &Arc<Node>, f: Following, end: End) {
 	let d = &node.detached;
@@ -2056,7 +2092,8 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 		}
 		tokio::time::sleep(WRITE_AGAIN).await;
 	}
-	if let End::Over { .. } = end {
+	if let End::Over { at, code, .. } = &end {
+		asked(node, &f, *at, *code);
 		// The executor forgets the job next: after a power cut the end must still be there.
 		if let Some(dir) = d.item(batch, i, |b, _| b.dir.clone()) {
 			let _ = tokio::task::spawn_blocking(move || sync(&dir)).await;

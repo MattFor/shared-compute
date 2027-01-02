@@ -361,8 +361,9 @@ async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
 }
 
 /// `run_job`, with `raw` keeping escape sequences in the output of a job on a node of a group.
-async fn stream_job(paths: &Paths, req: RunRequest, raw: bool) -> Result<i32> {
+async fn stream_job(paths: &Paths, mut req: RunRequest, raw: bool) -> Result<i32> {
 	let mut c = connect(paths, true).await?;
+	req.session = sc_mcp::my_session(paths, &mut c).await.map(Box::new);
 	let mut shown = Shown::new(group_nodes(&mut c).await, raw);
 	let mut o = JobOutcome::default();
 	let res = sc_mcp::run_job(paths, c, req, |r| {
