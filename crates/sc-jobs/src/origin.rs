@@ -60,8 +60,12 @@ struct Shared {
 	locks: Mutex<Option<LocalLocks>>,
 	/// The daemon stops for a `Restart`: jobs with a record are left for the next one.
 	handover: AtomicBool,
+	/// The daemon stops: detached jobs with a record are left for the next one.
+	stopping: AtomicBool,
 	/// Jobs that took `Done` while their executor holds them, until their client has the end: executor, last frame.
 	ends: Mutex<HashMap<JobId, (String, u32)>>,
+	/// The detached ones among `ends`.
+	detached_ends: Mutex<HashSet<JobId>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
 	cgroup_kill: Mutex<Option<os::CgroupKill>>,
 }
@@ -78,6 +82,8 @@ struct Entry {
 	asked: Option<Instant>,
 	/// A record of it is on disk: a new daemon can take it up.
 	resumable: bool,
+	/// The daemon owns it (DESIGN.md, Jobs, Detached jobs).
+	detached: bool,
 	/// The last `Output` its reader wrote out ([`UNREPORTED`] until the reader reports).
 	shown: Arc<AtomicU32>,
 	/// Taken up from a record, waiting for a client.
@@ -102,6 +108,7 @@ impl Entry {
 			next: 0,
 			asked: None,
 			resumable: false,
+			detached: false,
 			shown: Arc::new(AtomicU32::new(UNREPORTED)),
 			waiting: None,
 		}
@@ -177,6 +184,18 @@ impl Acks {
 	}
 }
 
+/// The node or a transfer was lost: another run may succeed.
+#[derive(Debug)]
+struct Lost(String);
+
+impl std::fmt::Display for Lost {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for Lost {}
+
 enum Outcome {
 	Done,
 	Rejected(String),
@@ -249,7 +268,9 @@ impl Origin {
 				in_use: Mutex::new(None),
 				locks: Mutex::new(None),
 				handover: AtomicBool::new(false),
+				stopping: AtomicBool::new(false),
 				ends: Mutex::new(HashMap::new()),
+				detached_ends: Mutex::new(HashSet::new()),
 				cgroup_kill: Mutex::new(None),
 			}),
 		}
@@ -283,7 +304,8 @@ impl Origin {
 		};
 		lock(&self.s.jobs)
 			.entry(job)
-			.or_insert_with(|| Entry::new(kill, summary, PathBuf::from(&req.root)));
+			.or_insert_with(|| Entry::new(kill, summary, PathBuf::from(&req.root)))
+			.detached = req.detach.is_some();
 	}
 
 	/// The nodes a person is using now, as placement counts them.
@@ -314,7 +336,7 @@ impl Origin {
 	pub fn take_up(&self) {
 		// Set back to the default: the records of a daemon that had it on are left over, not taken up.
 		if !self.s.cfg.jobs.resume {
-			return resume::remove_all(&self.s.paths);
+			return resume::remove_all_but(&self.s.paths, &HashSet::new());
 		}
 		let grace = Duration::from_secs(self.s.cfg.jobs.orphan_grace_s);
 		for (job, rec, acked) in resume::load(&self.s.paths) {
@@ -330,9 +352,11 @@ impl Origin {
 				..Default::default()
 			};
 			let executor = rec.executor.clone();
+			let detached = rec.detached;
 			let mut e = Entry::new(kill.clone(), summary, PathBuf::from(&rec.root));
 			// Its own `Resume` goes below; a gap after it asks again.
 			(e.executor, e.frames, e.next, e.resumable) = (executor.clone(), Some(ftx), acked + 1, true);
+			e.detached = detached;
 			e.waiting = Some(Waiting { rec, acked, frx });
 			lock(&self.s.jobs).insert(job, e);
 			tracing::info!("taking up job {} on {executor}", job.short());
@@ -341,7 +365,11 @@ impl Origin {
 				let mut sink = Sink::remote(s.tx.clone(), &executor, job);
 				sink.send(JobMsg::Resume { after: acked }).await;
 				let mut k = kill.subscribe();
-				let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				if detached {
+					run::killed(&mut k).await;
+				} else {
+					let _ = tokio::time::timeout(grace, run::killed(&mut k)).await;
+				}
 				let waiting = lock(&s.jobs).get_mut(&job).and_then(|e| e.waiting.take());
 				if waiting.is_some() {
 					tracing::info!("job {} cancelled: no client took it up", job.short());
@@ -462,17 +490,38 @@ impl Origin {
 		self.running().into_iter().filter(|j| !kept.contains(&j.job)).collect()
 	}
 
+	/// The daemon stops: cancels pass the detached jobs with a record by, and [`Origin::forget`] keeps their records.
+	pub fn leave_detached(&self) {
+		self.s.stopping.store(true, Ordering::SeqCst);
+	}
+
+	/// Detached jobs taken up that nobody attached to.
+	pub fn detached_waiting(&self) -> Vec<JobId> {
+		lock(&self.s.jobs)
+			.iter()
+			.filter(|(_, e)| e.detached && e.waiting.is_some())
+			.map(|(j, _)| *j)
+			.collect()
+	}
+
 	/// Jobs a stop waits for: all but the ones left to the next daemon.
 	pub fn stopping(&self) -> usize {
-		let keep = self.s.handover.load(Ordering::SeqCst);
-		lock(&self.s.jobs).values().filter(|e| !(keep && e.resumable)).count()
+		lock(&self.s.jobs).values().filter(|e| !self.s.left(e)).count()
 	}
 
 	/// A stop that is not a `Restart`: no record is left for the next daemon, and no executor holds a job for it.
 	pub fn forget(&self) {
 		if !self.s.handover.load(Ordering::SeqCst) {
-			resume::remove_all(&self.s.paths);
-			for (job, (node, seq)) in lock(&self.s.ends).drain() {
+			let held = lock(&self.s.detached_ends).clone();
+			let mut keep = held.clone();
+			keep.extend(
+				lock(&self.s.jobs)
+					.iter()
+					.filter(|(_, e)| self.s.left(e))
+					.map(|(j, _)| *j),
+			);
+			resume::remove_all_but(&self.s.paths, &keep);
+			for (job, (node, seq)) in lock(&self.s.ends).drain().filter(|(j, _)| !held.contains(j)) {
 				let _ = self.s.tx.try_send((node, got(job, seq)));
 			}
 		}
@@ -488,6 +537,7 @@ impl Origin {
 		let Some((node, seq)) = lock(&self.s.ends).remove(&job) else {
 			return;
 		};
+		lock(&self.s.detached_ends).remove(&job);
 		resume::remove(&self.s.paths, job);
 		let _ = self.s.tx.send((node, got(job, seq))).await;
 	}
@@ -541,11 +591,10 @@ impl Origin {
 
 	/// Cancel one of this node's jobs. While the daemon stops for a `Restart`, a job with a record runs on.
 	pub fn cancel(&self, job: JobId) -> bool {
-		let keep = self.s.handover.load(Ordering::SeqCst);
 		lock(&self.s.jobs)
 			.get(&job)
 			.map(|e| {
-				if !(keep && e.resumable) {
+				if !self.s.left(e) {
 					set_kill(&e.kill, Kill::Cancel)
 				}
 			})
@@ -588,6 +637,11 @@ impl Origin {
 }
 
 impl Shared {
+	/// Whether the daemon, which stops, leaves `e` to the next one.
+	fn left(&self, e: &Entry) -> bool {
+		e.resumable && (self.handover.load(Ordering::SeqCst) || (e.detached && self.stopping.load(Ordering::SeqCst)))
+	}
+
 	fn kill_rx(&self, job: JobId) -> Result<watch::Receiver<Option<Kill>>> {
 		Ok(lock(&self.jobs).get(&job).context("job vanished")?.kill.subscribe())
 	}
@@ -607,17 +661,17 @@ impl Shared {
 	/// A job's end: its entry and record go, and a failure reaches its reader. A failure while the daemon hands its
 	/// jobs over (the mesh going down) keeps the record for the next daemon.
 	async fn finish(&self, job: JobId, r: Result<()>, events: &mpsc::Sender<JobEvent>) -> Result<()> {
-		lock(&self.jobs).remove(&job);
+		let left = lock(&self.jobs).remove(&job).is_some_and(|e| self.left(&e));
 		// A job that took `Done` keeps its record until its client has the end (`Origin::ended`).
 		let ending = r.is_ok() && lock(&self.ends).contains_key(&job);
-		if !ending && (r.is_ok() || !self.handover.load(Ordering::SeqCst)) {
+		if !ending && (r.is_ok() || !(left || self.handover.load(Ordering::SeqCst))) {
 			resume::remove(&self.paths, job);
 		}
 		if let Err(e) = &r {
 			let _ = events
 				.send(JobEvent::Failed {
 					reason: format!("{e:#}"),
-					lost: false,
+					lost: e.is::<Lost>(),
 				})
 				.await;
 		}
@@ -985,6 +1039,7 @@ impl Shared {
 				return_changed: spec.return_changed,
 				no_inputs: spec.no_inputs,
 				keep_remote: spec.keep_remote,
+				detached: spec.detached,
 				manifest: spec.manifest.clone(),
 			};
 			resume::save(&self.paths, ctx.job, &rec).context("keeping a record of the job")?;
@@ -1048,7 +1103,7 @@ impl Shared {
 							last_seen = Instant::now();
 							self.ask_again(ctx.job, node);
 						} else if last_seen.elapsed() >= grace {
-							bail!("lost {node} for {} s", grace.as_secs())
+							return Err(Lost(format!("lost {node} for {} s", grace.as_secs())).into());
 						}
 						continue;
 					}
@@ -1100,7 +1155,7 @@ impl Shared {
 							let Ok(sent) = sent.await else { bail!("killed") };
 							if let Err(err) = sent {
 								sink.send(JobMsg::Cancel).await;
-								bail!("sending {}: {err}", e.path)
+								return Err(Lost(format!("sending {}: {err}", e.path)).into());
 							}
 						}
 						sink.send(JobMsg::InputsDone).await;
@@ -1245,6 +1300,9 @@ impl Shared {
 						}
 						// Its `Got` waits until the client has the end: the executor holds the job until then.
 						if let Some(a) = &acks {
+							if lock(&self.jobs).get(&ctx.job).is_some_and(|e| e.detached) {
+								lock(&self.detached_ends).insert(ctx.job);
+							}
 							lock(&self.ends).insert(ctx.job, (node.to_string(), a.taken));
 						}
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
@@ -1255,7 +1313,11 @@ impl Shared {
 						if acks.is_some() {
 							self.unheld(ctx.job);
 						}
-						bail!("{node}: {}", said(&reason))
+						let why = format!("{node}: {}", said(&reason));
+						if seq == 0 {
+							return Err(Lost(why).into());
+						}
+						bail!(why)
 					}
 					other => tracing::debug!("ignoring {} for job {:?}", crate::job_msg_name(&other), ctx.job),
 				}
