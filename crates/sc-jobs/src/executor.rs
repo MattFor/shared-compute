@@ -1342,6 +1342,10 @@ impl Shared {
 			if held > max.saturating_mul(1 << 20) {
 				return Err(format!("its checkpoint is past {max} MB (jobs.checkpoint_max_mb)").into());
 			}
+			// On its way it is here twice.
+			if let Err(why) = checkpoint::room(&cfg.workdir(&self.paths), held.saturating_mul(2), &cfg) {
+				return Err(Refusal::later(format!("its checkpoint: {why}")));
+			}
 		}
 		let mode = sandbox::mode(&cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
@@ -2088,10 +2092,11 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 		job,
 		began: false,
 	};
+	let mut saving = None;
 	let run = async {
 		match begin {
-			Begin::Submitted(spec, frx) => run_job(&s, job, asker, spec, *frx, &kill, &mut sink).await,
-			Begin::Kept(t) => go_on(&s, job, &origin, *t, &kill, &mut sink).await,
+			Begin::Submitted(spec, frx) => run_job(&s, job, asker, spec, *frx, &kill, &mut sink, &mut saving).await,
+			Begin::Kept(t) => go_on(&s, job, &origin, *t, &kill, &mut sink, &mut saving).await,
 		}
 	};
 	let res = match sc_config::fault::caught(run).await {
@@ -2104,7 +2109,7 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 					l.close();
 				}
 				gone.began = true;
-				drop((gone, sink));
+				drop((saving, gone, sink));
 				return s.follow_again(job, &origin, &at, faults + 1).await;
 			}
 			Err(End::Stop(Stop::Fail(why)))
@@ -2114,9 +2119,23 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 	gone.began = lock(&s.st).jobs.get(&job).is_some_and(|e| e.started);
 	// The grace counts from the job's end.
 	let ended = tokio::time::Instant::now();
-	let over = s.cfg.over(ended, |j| grace_s(j, detached));
+	let grace = || s.cfg.over(ended, |j| grace_s(j, detached));
+	let over = grace();
 	tokio::pin!(over);
 	watcher.abort();
+	// Before the last frame, so that whoever hears of the end finds the last copy. Results wait for no link.
+	if let Some((saving, _)) = &mut saving {
+		match &res {
+			Ok(_) => {}
+			// Its origin was away for the whole grace already.
+			Err(End::Stop(Stop::Kill(Kill::Orphan))) => saving.over(Some(0)),
+			Err(_) => saving.over(None),
+		}
+		tokio::select! {
+			() = saving.last(res.is_ok()) => {}
+			() = grace() => {}
+		}
+	}
 	let end = match res {
 		Ok(hold) => {
 			// A job its origin cannot take up again lets go before its answer, as it always did.
@@ -2167,6 +2186,12 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 				}
 			}
 			drop(hold);
+			if let Some((saving, _)) = &mut saving {
+				tokio::select! {
+					() = saving.last(false) => {}
+					() = grace() => {}
+				}
+			}
 			None
 		}
 		// Whether its frames may still matter to the origin, and its last one.
@@ -2223,6 +2248,7 @@ async fn job_task(s: Arc<Shared>, job: JobId, origin: String, begin: Begin, grou
 		l.close();
 		l.forget();
 	}
+	drop(saving);
 	if let Some(at) = at {
 		let _ = fs::remove_dir_all(at.scratch);
 	}
@@ -2493,6 +2519,9 @@ struct Hold<'a> {
 	_slots: Option<SlotsHeld<'a>>,
 }
 
+/// What brings a job's checkpoint to its origin, until [`job_task`] sent the job's last frame; then the folder goes.
+type LastCopy = Option<(Saving, Scratch)>;
+
 type SlotsHeld<'a> = (Option<CpuSlot<'a>>, NodeSlot<'a>, Option<GroupSlot<'a>>);
 
 impl Drop for Scratch {
@@ -2663,6 +2692,7 @@ struct Asker<'a> {
 	group: Option<&'a GroupConfig>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_job<'a>(
 	s: &'a Arc<Shared>,
 	job: JobId,
@@ -2671,6 +2701,7 @@ async fn run_job<'a>(
 	mut frx: FrameRx,
 	kill_tx: &KillTx,
 	sink: &mut Sink,
+	saving: &mut LastCopy,
 ) -> Result<Hold<'a>, End> {
 	let (origin, group) = (asker.origin, asker.group);
 	let mut kill = kill_tx.subscribe();
@@ -2822,7 +2853,7 @@ async fn run_job<'a>(
 
 	// A keeper's job leaves the folder to the next daemon.
 	let folder = spec.checkpoint.map(|_| Folder::of(&base, job));
-	let _folder = Scratch(folder.clone(), sink.log().cloned());
+	let guard = Scratch(folder.clone(), sink.log().cloned());
 	let mut saves = None;
 	if let Some(held) = spec.checkpoint {
 		let (out, mut rx, pace) = s.saves(origin, job);
@@ -2909,7 +2940,7 @@ async fn run_job<'a>(
 			}
 		};
 	}
-	let saving = saves.map(|(f, out, rx, pace)| Saving::start(f, out, rx, pace));
+	*saving = saves.map(|(f, out, rx, pace)| (Saving::start(f, out, rx, pace), guard));
 	let r = match &mut kept {
 		Some(k) => {
 			// The keeper has the time limit.
@@ -2931,8 +2962,8 @@ async fn run_job<'a>(
 		slots = None;
 		s.ended.notify_one();
 	}
-	if let Some(saving) = saving {
-		saving.end(r.as_ref().ok().and_then(|()| sink.ran()?.code)).await;
+	if let Some((saving, _)) = saving {
+		saving.over(r.as_ref().ok().and_then(|()| sink.ran()?.code));
 	}
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
@@ -2990,6 +3021,7 @@ async fn go_on<'a>(
 	t: TakenOver,
 	kill_tx: &KillTx,
 	sink: &mut Sink,
+	saving: &mut LastCopy,
 ) -> Result<Hold<'a>, End> {
 	let TakenOver {
 		held: h,
@@ -3003,8 +3035,14 @@ async fn go_on<'a>(
 	let own = if spec.no_inputs { Some(root.clone()) } else { None };
 	let folder = root.parent().filter(|_| spec.checkpoint.is_some());
 	let folder = folder.map(|base| Folder::of(base, job));
-	if let Some(f) = folder.as_ref().filter(|_| left.end.is_some() || claim.ws.is_none()) {
-		let _ = fs::remove_dir_all(f);
+	// Gone when its last copy is with the origin.
+	*saving = folder.filter(|f| Folder::now(f).is_dir()).map(|f| {
+		let (out, rx, pace) = s.saves(origin, job);
+		let guard = Scratch(Some(f.clone()), sink.log().cloned());
+		(Saving::start(Folder::again(f), out, rx, pace), guard)
+	});
+	if let Some((saving, _)) = saving.as_ref().filter(|_| left.end.is_some() || claim.ws.is_none()) {
+		saving.over(None);
 	}
 	match left.end {
 		Some(JobMsg::Error { reason, lost: true }) => return Err(lost(reason)),
@@ -3040,15 +3078,11 @@ async fn go_on<'a>(
 			}),
 		),
 	});
-	let saving = folder.map(|f| {
-		let (out, rx, pace) = s.saves(origin, job);
-		Saving::start(Folder::again(f), out, rx, pace)
-	});
 	let r = follow(s, job, origin, &mut kept, sink, &mut kill).await;
 	drop((claim.runner, claim.guards, slots));
 	s.ended.notify_one();
-	if let Some(saving) = saving {
-		saving.end(r.as_ref().ok().and_then(|()| sink.ran()?.code)).await;
+	if let Some((saving, _)) = saving {
+		saving.over(r.as_ref().ok().and_then(|()| sink.ran()?.code));
 	}
 	r?;
 	let hashes = match spec.no_inputs {

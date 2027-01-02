@@ -30,7 +30,7 @@ fn held(n: &Node, job: &str) -> Vec<String> {
 }
 
 fn soon(c: &mut Config) {
-	c.jobs.checkpoint_s = 1;
+	(c.jobs.checkpoint_s, c.jobs.detach_min_free_gb) = (1, 1);
 }
 
 /// The node of a job dies in the middle of it: the next run, on another node, goes on with the last copy, or from
@@ -105,7 +105,7 @@ fn a_new_job_begins_where_a_failed_one_stopped() {
 			detach(&a, &ws, &[&args[..], more, &["--", "sh", "-c", script]].concat())
 		};
 		let never = a.path("never");
-		let first = run(from, &["--checkpoint", "--timeout", "3"], &count(30, &never));
+		let first = run(from, &["--checkpoint", "--timeout", "10"], &count(30, &never));
 		let o = wait(&a, &[&first]);
 		assert_ne!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
 		assert!(
@@ -142,6 +142,50 @@ fn a_new_job_begins_where_a_failed_one_stopped() {
 		"{}",
 		none.stderr
 	);
+}
+
+/// A command that ends while the daemon of its origin is away: the last copy waits for it, across a restart of the node
+/// too, and holds back no other job of the workspace.
+#[test]
+fn the_last_copy_waits_for_the_origin() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |c| c.jobs.detach_min_free_gb = 1);
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	for restart in [false, true] {
+		let (gate, ended) = (
+			root.path().join(format!("gate-{restart}")),
+			root.path().join(format!("ended-{restart}")),
+		);
+		let script = format!(
+			"{}; echo 5 > $SC_CHECKPOINT/n; echo > '{}'; exit 3",
+			hold(&gate),
+			ended.display()
+		);
+		let id = detach(&a, &ws, &["--checkpoint", "--on", "b", "--", "sh", "-c", &script]);
+		until("it to run", || listed(&a, &id)["state"] == "running");
+		super::keepers::crash(&a);
+		std::fs::write(&gate, "").unwrap();
+		until("its end", || ended.exists());
+		until("b to hold it", || {
+			b.json(&["jobs"])
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|j| j["state"] == "held")
+		});
+		if restart {
+			super::keepers::crash(&b);
+			b.start();
+		}
+		a.start();
+		let o = wait(&a, &[&id]);
+		assert_eq!(o.code, Some(3), "{}{}", o.stdout, o.stderr);
+		until("the last copy", || held(&a, &id) == ["5\n"]);
+	}
 }
 
 /// The copies go on when the daemons of both nodes are killed and started again.
@@ -238,7 +282,7 @@ fn a_sandbox_has_the_folder_and_a_node_may_take_no_checkpoints() {
 	a.ok(&["config", "set", "jobs.checkpoint_max_mb", "0"]);
 	let o = a.sc_in(&ws, &["run", "--detach", "--checkpoint", "--", "true"]);
 	assert!(
-		o.code != Some(0) && o.stderr.contains("keeps no checkpoints"),
+		o.code != Some(0) && o.stderr.contains("jobs.checkpoint_max_mb is 0"),
 		"{}",
 		o.stderr
 	);

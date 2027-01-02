@@ -1019,6 +1019,18 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		if !d.items.is_empty() {
 			bail!("an array cannot begin with the checkpoint of one job")
 		}
+		let ended = node.detached.find(from).is_none_or(|(b, i)| {
+			let all = node
+				.detached
+				.item(b, *i.first().unwrap_or(&0), |b, i| b.items[i].at.ended());
+			all.unwrap_or(true)
+		});
+		if !ended {
+			bail!(
+				"job {} did not end yet: its last checkpoint comes with its end",
+				from.short()
+			)
+		}
 		let copied = node.origin.copy_checkpoint(from, id).await;
 		if let Err(e) = copied {
 			node.origin.forget_checkpoints(vec![id]);
@@ -1069,8 +1081,13 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		let _ = dir.parent().map(sc_config::os::sync_dir);
 		Ok(Batch::new(dir, head, Some(req)))
 	})
-	.await??;
-	let mut batch = batch;
+	.await
+	.map_err(anyhow::Error::from)
+	.and_then(|r| r);
+	if batch.is_err() {
+		node.origin.forget_checkpoints(vec![id]);
+	}
+	let mut batch = batch?;
 	batch.queue = (0..batch.items.len()).map(|i| (0, i)).collect();
 	let jobs = if batch.array() {
 		batch.head.jobs.clone()

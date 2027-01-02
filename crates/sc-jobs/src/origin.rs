@@ -1972,6 +1972,10 @@ impl Shared {
 			Ok(Ok((held, _runner, wanted))) => {
 				let mut saves = None;
 				if let Some(size) = spec.checkpoint {
+					if let Err(why) = checkpoint::room(&base, size.saturating_mul(2), &cfg) {
+						timer.abort();
+						return Ok(Outcome::Rejected(Refusal::later(format!("its checkpoint: {why}"))));
+					}
 					let (out, mut rx, pace) = self.saves_here(ctx.job, ctx.events);
 					let max = cfg.jobs.checkpoint_max_mb;
 					let got = checkpoint::begin(&base, (ctx.job, size), &out, &mut rx, max);

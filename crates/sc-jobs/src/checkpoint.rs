@@ -5,7 +5,7 @@
 use crate::live::Live;
 use crate::{FrameTx, Reachable, fsx, lock};
 use anyhow::{Context, Result, bail};
-use sc_config::os;
+use sc_config::{Config, os};
 use sc_proto::api::JobEvent;
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
@@ -13,6 +13,7 @@ use sc_proto::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,9 @@ const AGAIN: Duration = Duration::from_secs(10);
 const SILENT: Duration = Duration::from_secs(30);
 /// The origin's side of a job rests after this long without a word.
 const REST: Duration = Duration::from_secs(120);
-/// How often a copy that came damaged is asked for again.
+/// How often a node may send a list: each costs the origin writes and a flush.
+const LISTS: Duration = Duration::from_secs(2);
+/// How often a copy that came damaged is asked for again, and how often the last one of a run is sent.
 const TRIES: u32 = 3;
 /// Frames that wait for one side: the answer to an `Ask`, and some. More are dropped, and asked for again.
 pub(crate) const QUEUE: usize = ASK_PIECES + 32;
@@ -112,6 +115,16 @@ impl Store {
 	pub(crate) fn list(&self) -> Vec<FileEntry> {
 		let read = || from_cbor(&crate::resume::read(&self.0.join(LIST), MAX_LIST)?).ok();
 		read().unwrap_or_default()
+	}
+
+	/// Whether contents are missing or not what their name says. A file that does not read now says nothing.
+	fn damaged(&self) -> bool {
+		contents(&self.list())
+			.keys()
+			.any(|hash| match fsx::hash_file(&self.files().join(hex::encode(hash))) {
+				Ok(h) => h[..] != **hash,
+				Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+			})
 	}
 
 	/// Its size in bytes, at least 1; 0: there is none.
@@ -259,7 +272,7 @@ impl Pull {
 				bail!("contents changed on the way")
 			}
 			tmp.as_file().sync_data()?;
-			tmp.persist(self.dir.join(hex::encode(hash)))?;
+			tmp.persist(self.dir.join(hex::encode(hash))).map_err(|e| e.error)?;
 			self.todo.pop_front();
 		}
 		Ok((self.came >= self.asked && !self.todo.is_empty()).then(|| self.ask()))
@@ -499,6 +512,7 @@ impl Copies {
 async fn mind(copies: Arc<Copies>, job: JobId, run: u64, notes: Arc<Notes>, out: Out, mut rx: mpsc::Receiver<Saved>) {
 	let store = copies.store(job);
 	let (mut parts, mut pull, mut kept) = (Parts::default(), None::<Pull>, 0);
+	let (mut listed, mut looked) = (None::<Instant>, false);
 	let note = |why: &str| notes.say(why);
 	// Nobody starts the side of a job that runs here again.
 	let near = matches!(out, Out::Near(_));
@@ -514,6 +528,12 @@ async fn mind(copies: Arc<Copies>, job: JobId, run: u64, notes: Arc<Notes>, out:
 				continue;
 			}
 		};
+		if matches!(m, Saved::List { n, part: 0, .. } if n != kept) {
+			if let Some(t) = listed {
+				tokio::time::sleep(LISTS.saturating_sub(t.elapsed())).await;
+			}
+			listed = Some(Instant::now());
+		}
 		last = Instant::now();
 		if !copies.ours(job, run) {
 			return;
@@ -542,16 +562,23 @@ async fn mind(copies: Arc<Copies>, job: JobId, run: u64, notes: Arc<Notes>, out:
 					let Some(files) = parts.take(new, part, files, more) else {
 						return Ok(None);
 					};
-					if let Err(why) = check(&files, copies.cfg.get().jobs.checkpoint_max_mb) {
+					let cfg = copies.cfg.get();
+					if let Err(why) = check(&files, cfg.jobs.checkpoint_max_mb) {
 						note(&why);
 						return Ok(Some(Saved::Refused { n, why }));
 					}
 					let s = store.clone();
-					let mut p = off(move || {
+					let (mut p, fits) = off(move || {
 						s.tidy(&[&files, &s.list()]);
-						Pull::new(s.files(), new, files)
+						let p = Pull::new(s.files(), new, files)?;
+						let fits = room(&s.0, p.todo.iter().map(|t| t.1).sum(), &cfg);
+						anyhow::Ok((p, fits))
 					})
 					.await??;
+					if let Err(why) = fits {
+						note(&why);
+						return Ok(Some(Saved::Refused { n, why }));
+					}
 					let ask = (!p.todo.is_empty()).then(|| p.ask());
 					pull = Some(p);
 					return Ok(ask);
@@ -568,13 +595,14 @@ async fn mind(copies: Arc<Copies>, job: JobId, run: u64, notes: Arc<Notes>, out:
 					pull = Some(p);
 					return Ok(next);
 				}
-				Saved::Refused { n: 0, why } => {
+				// The run cannot use the copy. Only what this node sees itself costs it, and it looks once.
+				Saved::Refused { n: 0, .. } => {
 					let s = store.clone();
-					off(move || _ = fs::remove_dir_all(&s.0)).await?;
-					note(&format!(
-						"{}; this run starts from nothing",
-						sc_config::text::one_line(&why, 300)
-					));
+					let gone = !std::mem::replace(&mut looked, true)
+						&& off(move || s.damaged() && fs::remove_dir_all(&s.0).is_ok()).await?;
+					if gone {
+						note("the copy here was damaged; this run starts from nothing");
+					}
 				}
 				Saved::Refused { why, .. } if !why.is_empty() => note(&sc_config::text::one_line(&why, 300)),
 				Saved::Refused { .. } | Saved::Kept { .. } => {}
@@ -627,8 +655,8 @@ fn seen(m: &fs::Metadata) -> Seen {
 /// The folder of a job's checkpoint where it runs.
 pub(crate) struct Folder {
 	root: PathBuf,
-	/// The copy that the origin has, and its number.
-	kept: Vec<FileEntry>,
+	/// The copy that the origin has, and its number. `None`: one that this daemon does not know.
+	kept: Option<Vec<FileEntry>>,
 	n: u32,
 	hashes: HashMap<String, (Seen, Hash)>,
 }
@@ -649,14 +677,17 @@ impl Folder {
 		let _ = fs::remove_dir_all(&root);
 		fsx::private_dir(&root.join(NOW))?;
 		fsx::private_dir(&root.join(OUT))?;
-		Ok(Self::again(root))
+		Ok(Self {
+			kept: Some(Vec::new()),
+			..Self::again(root)
+		})
 	}
 
 	/// The one that a daemon before this one left to a job that goes on.
 	pub(crate) fn again(root: PathBuf) -> Self {
 		Self {
 			root,
-			kept: Vec::new(),
+			kept: None,
 			// Past the numbers that a daemon before this one gave.
 			n: (sc_proto::now_ms() / 1000) as u32,
 			hashes: HashMap::new(),
@@ -679,7 +710,7 @@ impl Folder {
 				}
 			}
 		}
-		self.kept = files;
+		self.kept = Some(files);
 		self.clear();
 		Ok(())
 	}
@@ -693,95 +724,108 @@ impl Folder {
 	/// Set aside what changed since the copy that the origin has: the new copy, or `None` when it is the same.
 	fn take(&mut self, max_mb: u64) -> Result<Option<Vec<FileEntry>>, String> {
 		let (mut files, mut hashes) = (Vec::new(), HashMap::new());
-		let mut size = 0u64;
-		let mut dirs = vec![(self.root.join(NOW), String::new())];
-		let mut entries = 0;
-		while let Some((dir, rel)) = dirs.pop() {
-			let listed = match fs::read_dir(&dir) {
-				Ok(l) => l,
-				// The command removed it just now.
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel.is_empty() => continue,
-				Err(e) => return Err(format!("reading {rel:?} of it: {e}")),
-			};
-			for e in listed {
-				let e = e.map_err(|e| format!("reading {rel:?} of it: {e}"))?;
-				entries += 1;
-				if entries > 2 * MAX_FILES {
-					return Err(format!("it has more than {MAX_FILES} files"));
-				}
-				// A copy without a file that the job counts on would be worse than an older one.
-				let name = e.file_name();
-				let path = format!("{rel}{}", name.to_str().ok_or_else(|| format!("bad name {name:?}"))?);
-				fsx::check_rel(&path).map_err(|e| format!("{e:#}"))?;
-				let Ok(m) = fs::symlink_metadata(e.path()) else {
-					continue;
-				};
-				if os::is_link(&m) {
-					let Ok(t) = fs::read_link(e.path()) else { continue };
-					files.push(FileEntry {
-						path,
-						link: Some(t.to_string_lossy().into_owned()),
-						..Default::default()
-					});
-				} else if m.is_dir() {
-					dirs.push((e.path(), format!("{path}/")));
-				} else if m.is_file() {
-					size = size.saturating_add(m.len());
-					// Before a file is read: what does not fit costs nothing.
-					if size > max_mb.saturating_mul(1 << 20) {
-						return Err(format!("it is past {max_mb} MB (jobs.checkpoint_max_mb)"));
-					}
-					let before = self.hashes.get(&path).filter(|h| h.0 == seen(&m));
-					let new = match before {
-						Some(h) => Some(h.clone()),
-						None => self.aside(&e.path(), &m).unwrap_or_else(|e| {
-							tracing::debug!("checkpoint: {path}: {e:#}");
-							None
-						}),
-					};
-					let Some(new) = new else {
-						// It changes just now: the version before, if there is one.
-						files.extend(self.kept.iter().find(|f| f.path == path).cloned());
-						continue;
-					};
-					files.push(FileEntry {
-						path: path.clone(),
-						hash: new.1.clone(),
-						size: new.0.0,
-						mode: if os::MODES { os::mode_of(&m) & 0o777 } else { 0o644 },
-						link: None,
-					});
-					hashes.insert(path, new);
-				}
+		let (mut size, mut entries) = (0u64, 0);
+		let most = 2 * MAX_FILES;
+		fsx::tree(&self.root.join(NOW), most + 1, |dir, name, path| {
+			entries += 1;
+			if entries > most {
+				bail!("it has more than {MAX_FILES} files")
 			}
-		}
+			// A copy without a file that the job counts on would be worse than an older one.
+			let path = path.with_context(|| format!("bad name {name:?}"))?;
+			fsx::check_rel(path)?;
+			match dir.kind(name) {
+				Ok(os::Kind::Dir) => return Ok(true),
+				Ok(os::Kind::Link) => {
+					if let Ok(to) = dir.target(name) {
+						files.push(FileEntry {
+							path: path.into(),
+							link: Some(to.to_string_lossy().into_owned()),
+							..Default::default()
+						});
+					}
+					return Ok(false);
+				}
+				Ok(os::Kind::File) => {}
+				Ok(os::Kind::Other) => return Ok(false),
+				// The command removed it just now.
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+				Err(e) => return Err(e).with_context(|| path.to_string()),
+			}
+			let new = (|| {
+				let mut f = match dir.file(name) {
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+					f => f?,
+				};
+				let m = f.metadata()?;
+				size = size.saturating_add(m.len());
+				// Before a file is read: what does not fit costs nothing.
+				if size > max_mb.saturating_mul(1 << 20) {
+					return Ok(Some((m, None)));
+				}
+				let before = self.hashes.get(path).filter(|h| h.0 == seen(&m)).cloned();
+				let new = match before {
+					Some(h) => Some(h),
+					None => self.aside(dir, name, &mut f, &m)?,
+				};
+				anyhow::Ok(Some((m, Some(new))))
+			})();
+			let (m, new) = match new {
+				Ok(None) => return Ok(false),
+				Ok(Some((_, None))) => bail!("it is past {max_mb} MB (jobs.checkpoint_max_mb)"),
+				Ok(Some((m, Some(Some(new))))) => (m, new),
+				changes => {
+					if let Err(e) = changes {
+						tracing::debug!("checkpoint: {path}: {e:#}");
+					}
+					// The version before, if there is one. The origin may have one that this daemon does not know of.
+					let Some(kept) = &self.kept else {
+						bail!("{path} changed while it was read")
+					};
+					files.extend(kept.iter().find(|f| f.path == path).cloned());
+					return Ok(false);
+				}
+			};
+			files.push(FileEntry {
+				path: path.into(),
+				hash: new.1.clone(),
+				size: new.0.0,
+				mode: if os::MODES { os::mode_of(&m) & 0o777 } else { 0o644 },
+				link: None,
+			});
+			hashes.insert(path.to_string(), new);
+			Ok(false)
+		})
+		.map_err(|e| format!("{e:#}"))?;
 		files.sort_by(|a, b| a.path.cmp(&b.path));
 		check(&files, max_mb)?;
 		self.hashes = hashes;
-		Ok((files != self.kept).then_some(files))
+		Ok((self.kept.as_ref() != Some(&files)).then_some(files))
 	}
 
-	/// Put the file `p` aside under its hash; `None` when it changed meanwhile.
-	fn aside(&self, p: &Path, m: &fs::Metadata) -> Result<Option<(Seen, Hash)>> {
+	/// Put the open file `f`, which was `name` in `dir`, aside under its hash; `None` when it changed meanwhile.
+	fn aside(&self, dir: &os::Dir, name: &OsStr, f: &mut File, m: &fs::Metadata) -> Result<Option<(Seen, Hash)>> {
 		let out = self.root.join(OUT);
 		let tmp = out.join("new");
 		let _ = fs::remove_file(&tmp);
-		if fs::hard_link(p, &tmp).is_err() {
-			std::io::copy(&mut fsx::open_nofollow(p)?, &mut File::create(&tmp)?)?;
-			let hash = fsx::hash_file(&tmp)?.to_vec();
-			let same = fs::symlink_metadata(p).is_ok_and(|n| seen(&n) == seen(m));
-			if same {
-				fs::rename(&tmp, out.join(hex::encode(&hash)))?;
-			}
-			return Ok(same.then(|| (seen(m), hash)));
+		let linked = dir.hard_link(name, &tmp).is_ok();
+		if !linked {
+			std::io::copy(f, &mut File::create(&tmp)?)?;
 		}
-		// The command may have put something else in its place since.
-		let same = || fs::symlink_metadata(&tmp).is_ok_and(|n| n.is_file() && seen(&n) == seen(m));
-		if !same() {
+		// The command may have put something else in its place before the link was made.
+		let same = |f: &File| {
+			let now = if linked {
+				fs::symlink_metadata(&tmp)
+			} else {
+				f.metadata()
+			};
+			now.is_ok_and(|n| n.is_file() && seen(&n) == seen(m))
+		};
+		if !same(f) {
 			return Ok(None);
 		}
 		let hash = fsx::hash_file(&tmp)?.to_vec();
-		if !same() {
+		if !same(f) {
 			return Ok(None);
 		}
 		fs::rename(&tmp, out.join(hex::encode(&hash)))?;
@@ -789,6 +833,18 @@ impl Folder {
 		let _ = fs::remove_file(&tmp);
 		Ok(Some((seen(m), hash)))
 	}
+}
+
+/// Whether `need` more bytes at `dir` leave the free space that `jobs.detach_min_free_gb` asks for.
+pub(crate) fn room(dir: &Path, need: u64, cfg: &Config) -> Result<(), String> {
+	let gb = cfg.jobs.detach_min_free_gb;
+	let free = dir.ancestors().find(|d| d.exists()).and_then(os::free_disk);
+	if need > 0 && free.is_some_and(|f| f.saturating_sub(need) < gb.saturating_mul(1 << 30)) {
+		return Err(format!(
+			"it would leave less than {gb} GB free (jobs.detach_min_free_gb)"
+		));
+	}
+	Ok(())
 }
 
 /// The folder in `base` for the run of `job` that begins, with the origin's copy of `held` bytes in it (0: none).
@@ -809,7 +865,8 @@ pub(crate) async fn begin(
 }
 
 /// Get the origin's copy into the folder, before the command starts: it asks until it has it. An error says why this
-/// run cannot have it. A copy that is damaged at the origin is none: the run starts from nothing, and the log says so.
+/// run cannot have it. One that comes damaged is for the origin to look at: when it finds that too, there is none, the
+/// run starts from nothing, and the log says so.
 async fn restore(mut f: Folder, out: &Out, rx: &mut mpsc::Receiver<Saved>, max_mb: u64) -> Result<Folder, String> {
 	let mut tries = 0;
 	let (mut parts, mut pull) = (Parts::default(), None::<Pull>);
@@ -874,14 +931,17 @@ async fn restore(mut f: Folder, out: &Out, rx: &mut mpsc::Receiver<Saved>, max_m
 		match step {
 			Ok(Some(next)) => out.say(next).await,
 			Ok(None) => {}
+			// A full disk here says nothing about the copy.
+			Err(e) if e.is::<std::io::Error>() => return Err(format!("its checkpoint: {e:#}")),
 			Err(e) => {
 				// The origin may have got a newer copy meanwhile.
 				(tries, pull, parts) = (tries + 1, None, Parts::default());
+				if tries > TRIES {
+					return Err(format!("its checkpoint: {e:#}"));
+				}
 				if tries == TRIES {
 					let why = format!("{e:#}");
 					out.say(Saved::Refused { n: 0, why }).await;
-					f.clear();
-					return Ok(f);
 				}
 				out.say(Saved::Want).await;
 			}
@@ -912,26 +972,48 @@ pub(crate) struct Saving {
 	over: watch::Sender<Over>,
 	task: tokio::task::JoinHandle<()>,
 	root: PathBuf,
+	pace: Pace,
 }
 
 impl Saving {
 	pub(crate) fn start(f: Folder, out: Out, rx: mpsc::Receiver<Saved>, pace: Pace) -> Self {
 		let (over, ends) = watch::channel(Over::No);
 		let root = f.root.clone();
-		let task = tokio::spawn(keep_saving(f, out, rx, ends, pace));
-		Self { over, task, root }
+		let task = tokio::spawn(keep_saving(f, out, rx, ends, pace.clone()));
+		Self { over, task, root, pace }
 	}
 
-	/// The run ended, with `code` when its command did: bring what the next one may need, then the folder goes.
-	pub(crate) async fn end(self, code: Option<i32>) {
-		self.over
-			.send_replace(if code == Some(0) { Over::Drop } else { Over::Save });
-		let _ = self.task.await;
-		let _ = off(move || fs::remove_dir_all(self.root)).await;
+	/// The run ended, with `code` when its command did: the last copy goes out unless nobody needs it.
+	pub(crate) fn over(&self, code: Option<i32>) {
+		let over = if code == Some(0) { Over::Drop } else { Over::Save };
+		self.over.send_replace(over);
+	}
+
+	/// After [`Saving::over`]: until the origin has the last copy, or will not have it. `up`: no longer than the origin is
+	/// in reach.
+	pub(crate) async fn last(&mut self, up: bool) {
+		while !self.task.is_finished() && (!up || self.pace.up()) {
+			let _ = tokio::time::timeout(Duration::from_millis(500), &mut self.task).await;
+		}
+	}
+
+	/// [`Saving::over`] for a run on the origin: then the folder goes.
+	pub(crate) async fn end(mut self, code: Option<i32>) {
+		self.over(code);
+		self.last(false).await;
+		let root = self.root.clone();
+		let _ = off(move || fs::remove_dir_all(root)).await;
+	}
+}
+
+impl Drop for Saving {
+	fn drop(&mut self) {
+		self.task.abort();
 	}
 }
 
 /// What the running side goes by: the config, and whether the origin is in reach.
+#[derive(Clone)]
 pub(crate) struct Pace {
 	pub cfg: Live,
 	pub origin: String,
@@ -944,7 +1026,8 @@ impl Pace {
 	}
 }
 
-/// Bring what the command saves to its origin now and then while it runs, and once more when its run is [`Over::Save`].
+/// Bring what the command saves to its origin now and then while it runs, and once more when its run is [`Over::Save`]:
+/// that one waits for the link as long as it is let.
 pub(crate) async fn keep_saving(
 	mut f: Folder,
 	out: Out,
@@ -952,7 +1035,7 @@ pub(crate) async fn keep_saving(
 	mut over: watch::Receiver<Over>,
 	pace: Pace,
 ) {
-	let mut last = Instant::now();
+	let (mut last, mut tries) = (Instant::now(), 0);
 	loop {
 		// A new `checkpoint_s` holds for the wait under way.
 		while *over.borrow() == Over::No && last.elapsed().as_secs() < pace.cfg.get().jobs.checkpoint_s {
@@ -962,11 +1045,14 @@ pub(crate) async fn keep_saving(
 			}
 		}
 		let end = *over.borrow();
-		if end == Over::Drop || (end == Over::Save && !pace.up()) {
+		if end == Over::Drop {
 			return;
 		}
 		if !pace.up() {
-			last = Instant::now();
+			match end {
+				Over::Save => tokio::time::sleep(Duration::from_millis(500)).await,
+				_ => last = Instant::now(),
+			}
 			continue;
 		}
 		let max_mb = pace.cfg.get().jobs.checkpoint_max_mb;
@@ -976,11 +1062,13 @@ pub(crate) async fn keep_saving(
 		});
 		let Ok((back, new)) = taken.await else { return };
 		f = back;
+		let mut done = true;
 		match new {
 			Ok(Some(files)) => {
 				f.n += 1;
-				if send(&f, &files, &out, &mut rx, &mut over, end, &pace).await {
-					f.kept = files;
+				done = send(&f, &files, &out, &mut rx, &mut over, end, &pace).await;
+				if done {
+					f.kept = Some(files);
 				} else {
 					// What was set aside may be what broke it.
 					f.hashes.clear();
@@ -990,6 +1078,7 @@ pub(crate) async fn keep_saving(
 			Ok(None) => f.clear(),
 			// The origin says it once.
 			Err(why) => {
+				done = false;
 				f.hashes.clear();
 				f.clear();
 				out.say(Saved::Refused { n: f.n, why }).await;
@@ -997,7 +1086,10 @@ pub(crate) async fn keep_saving(
 		}
 		// When it ended meanwhile, the loop goes round once more.
 		if end != Over::No {
-			return;
+			tries += 1;
+			if done || tries == TRIES {
+				return;
+			}
 		}
 		last = Instant::now();
 	}
@@ -1013,6 +1105,7 @@ async fn send(
 	end: Over,
 	pace: &Pace,
 ) -> bool {
+	let mut silent = 0;
 	// What an older copy left behind.
 	while rx.try_recv().is_ok() {}
 	out.list(f.n, files.to_vec()).await;
@@ -1027,9 +1120,13 @@ async fn send(
 			Ok(Some(Saved::Refused { n, .. })) if n == f.n => return false,
 			Ok(Some(_)) => {}
 			Ok(None) => return false,
-			Err(_) if end != Over::No => return false,
 			Err(_) => {
 				if pace.up() {
+					silent += 1;
+					// The origin may have forgotten the job.
+					if end != Over::No && silent == TRIES {
+						return false;
+					}
 					out.list(f.n, files.to_vec()).await;
 				}
 			}
