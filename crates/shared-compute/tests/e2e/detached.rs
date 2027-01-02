@@ -713,15 +713,15 @@ fn a_running_array_is_changed_on_the_go() {
 	);
 	c.current_dir(&ws);
 	let run = std::thread::spawn(move || finish(c, "", 4 * WAIT));
-	until("it to run", || lines(&began).len() == 5);
-	let jobs = d.json(&["jobs"]);
-	let job = jobs
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|j| j["state"] == "running")
-		.unwrap();
-	let job = job["job"].as_str().unwrap();
+	// The mark comes before this node hears that the command runs.
+	let mut job = None;
+	until("it to run", || {
+		let jobs = d.json(&["jobs"]);
+		let one = jobs.as_array().unwrap().iter().find(|j| j["state"] == "running");
+		job = one.map(|j| j["job"].as_str().unwrap().to_string());
+		job.is_some() && lines(&began).len() == 5
+	});
+	let job = job.as_deref().unwrap();
 	let o = d.sc(&["jobs", "set", job, "--retries", "1"]);
 	assert!(
 		o.code == Some(1) && o.stderr.contains("not a detached job"),
