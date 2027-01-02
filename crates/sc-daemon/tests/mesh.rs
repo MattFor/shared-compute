@@ -685,10 +685,16 @@ async fn three_nodes_end_to_end() {
 
 /// The address the first TCP listener is bound to.
 async fn listening(h: &Home) -> String {
-	let ApiResponse::Status(s) = h.ask(ApiRequest::Status).await else {
-		panic!("no status")
-	};
-	s.listen[0].clone()
+	let mut at = None;
+	until("the listener to open", async || {
+		let ApiResponse::Status(s) = h.ask(ApiRequest::Status).await else {
+			panic!("no status")
+		};
+		at = s.listen.first().cloned();
+		at.is_some()
+	})
+	.await;
+	at.unwrap()
 }
 
 /// Open an invite on `h`: its code, and the stream that tells how it ends.
