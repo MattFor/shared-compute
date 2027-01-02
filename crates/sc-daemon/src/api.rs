@@ -181,6 +181,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
 			match node.register(session.clone()) {
 				Ok(()) => {
+					crate::handoff::seen(node, &session, pane.as_ref(), person);
 					crate::wake::report(node, &session, activity, pane, person);
 					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
@@ -360,14 +361,48 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			}
 			ApiResponse::Traffic { events }
 		}
-		ApiRequest::HandoffTo { .. }
-		| ApiRequest::Drain { .. }
-		| ApiRequest::JobLog { .. }
-		| ApiRequest::JobWait { .. } => ApiResponse::Error {
+		ApiRequest::HandoffTo {
+			node: to,
+			session,
+			agent,
+			fresh,
+			brief,
+			sync,
+		} => {
+			let session = match crate::handoff::session_here(node, &session) {
+				Ok(s) => s,
+				Err(e) => return send(w, &error(e)).await,
+			};
+			let ask = crate::handoff::Ask {
+				to,
+				session,
+				agent,
+				fresh,
+				brief,
+				sync,
+			};
+			let (tx, mut rx) = mpsc::channel(16);
+			// A task of its own: a client that goes away does not stop a handover half way.
+			let n = node.clone();
+			let task = tokio::spawn(async move { crate::handoff::hand_over(&n, &ask, tx).await });
+			while let Some(message) = rx.recv().await {
+				send(w, &ApiResponse::Note { message }).await?;
+			}
+			match task.await {
+				Ok(Ok(o)) => ApiResponse::Handoff {
+					target: o.node.clone(),
+					opened: vec![o],
+					note: String::new(),
+				},
+				Ok(Err(e)) => error(e.why),
+				Err(e) => error(format!("the handover stopped: {e}")),
+			}
+		}
+		ApiRequest::Drain { .. } | ApiRequest::JobLog { .. } | ApiRequest::JobWait { .. } => ApiResponse::Error {
 			message: "not built yet".into(),
 		},
 		ApiRequest::Handoff => {
-			let m = crate::handoff::move_all(node, "asked").await;
+			let m = crate::handoff::move_now(node).await;
 			ApiResponse::Handoff {
 				target: m.target,
 				opened: m.opened,

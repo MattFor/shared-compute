@@ -297,6 +297,10 @@ fn candidates(node: &Node, key: &Key, handled: &mut HashSet<MsgId>) -> Vec<Inbox
 		agent: key.0.clone(),
 		id: key.1.clone(),
 	}));
+	// Its messages wake its successor.
+	if crate::handoff::handed_over(node, key) {
+		return Vec::new();
+	}
 	let unread = node.store.inbox_for(&s, false);
 	handled.retain(|id| unread.iter().any(|m| m.id == *id));
 	// A session's own message (a broad target reaches its sender too) never wakes it.

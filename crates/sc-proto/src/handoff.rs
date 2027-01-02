@@ -35,8 +35,12 @@ pub struct Staged {
 	pub seq: u64,
 	/// When the source's daemon started: a `Go` from an earlier run is stale.
 	pub boot_ms: u64,
-	/// In a record that goes with a `Go`: the bytes of whole lines in the source's transcript then. 0: not known.
+	/// In a record that goes with a `Go` or a `Plan`: the bytes of whole lines in the source's transcript then. 0: not
+	/// known.
 	pub transcript_len: u64,
+	/// In a record that goes with a `Plan`: SHA3-256 of those bytes, hex. A transcript of that length with another hash
+	/// counts as not held.
+	pub transcript_hash: String,
 }
 
 /// Which staged file a part belongs to.
@@ -59,6 +63,20 @@ pub struct Opened {
 	pub at: String,
 	/// Why it did not open, or how (resumed, fresh).
 	pub note: String,
+	/// The successor's session id: known at once for an agent that takes one, else sent in a second `Done` when its
+	/// hooks first report. Empty until then, and for a `Go`.
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub id: String,
+	/// `Planned::at_ms` of the plan this answers; 0 for a `Go`.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub at_ms: u64,
+	/// The node asked to open it, filled in by the source for its person.
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub node: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+	*n == 0
 }
 
 /// A planned handover of one session (`handoff to NODE`).
@@ -115,6 +133,12 @@ pub enum HandoffMsg {
 		/// A part of the patch did not fit: send the whole patch again.
 		#[serde(default)]
 		patch_lost: bool,
+		/// `Staged::seq` of the record this answers.
+		#[serde(default)]
+		seq: u64,
+		/// The patch the record names is held whole, or the record names none.
+		#[serde(default)]
+		patch: bool,
 	},
 	/// The sessions the source stages now, sent when the list changes, to a target that came back, and every 10
 	/// minutes (source to target). The target deletes every other session it holds from that source.

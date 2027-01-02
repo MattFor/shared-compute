@@ -188,18 +188,45 @@ fn newest_key(clients: &str, now_ms: u64) -> Option<(u64, u32)> {
 	clients.lines().filter_map(client).min()
 }
 
-/// Run `argv` (no shell) in a new window named `name` of tmux session `session` on this user's default server, in
-/// folder `cwd`, without selecting it; the session is made when missing. Returns `SESSION:WINDOW`.
-pub fn open_window(path: &str, session: &str, cwd: &str, name: &str, argv: &[String]) -> Result<String, String> {
-	const FMT: &str = "#{session_name}:#{window_index}";
-	let open = |head: &[&str]| {
+/// Where [`open_window`] opened one: `SESSION:WINDOW`, and the pane when tmux named it.
+pub type Window = (String, Option<Pane>);
+
+/// Run `argv` (no shell) in a new window named `name` of tmux session `session`, in folder `cwd`, without selecting
+/// it; the session is made when missing. It opens on the server of pane `beside` when that runs the session, else on
+/// this user's default server.
+pub fn open_window(
+	path: &str,
+	beside: Option<&Pane>,
+	session: &str,
+	cwd: &str,
+	name: &str,
+	argv: &[String],
+) -> Result<Window, String> {
+	const FMT: &str = "#{session_name}:#{window_index} #{pane_id} #{socket_path}";
+	let open_on = |server: Option<&Pane>, head: &[&str]| {
 		let mut args = head.to_vec();
 		args.extend(["-c", cwd, "-n", name, "--"]);
 		args.extend(argv.iter().map(String::as_str));
-		sys::tmux_default(path, &args).map(|o| o.trim().to_string())
+		let out = match server {
+			Some(p) => sys::tmux(p, path, &args),
+			None => sys::tmux_default(path, &args),
+		}?;
+		// Older tmux prints no socket path, and a session's name may hold spaces: read from the end.
+		let out = out.trim_end();
+		let (rest, socket) = out
+			.rsplit_once(" /")
+			.map_or((out, String::new()), |(r, s)| (r, format!("/{s}")));
+		let (at, pane) = rest.trim_end().rsplit_once(' ').unwrap_or((rest, ""));
+		Ok((at.to_string(), Pane::from_env(&socket, pane)))
 	};
+	let open = |head: &[&str]| open_on(None, head);
 	// The trailing `:` keeps a `.` in the name from being read as a pane.
 	let into = format!("={session}:");
+	if let Some(p) = beside
+		&& sys::tmux(p, path, &["has-session", "-t", &into]).is_ok()
+	{
+		return open_on(Some(p), &["new-window", "-d", "-P", "-F", FMT, "-t", &into]);
+	}
 	if sys::tmux_default(path, &["has-session", "-t", &into]).is_ok() {
 		return open(&["new-window", "-d", "-P", "-F", FMT, "-t", &into]);
 	}
@@ -734,16 +761,29 @@ mod tests {
 		std::fs::write(&fake, script).unwrap();
 		std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 		let path = dir.path().display().to_string();
-		let at = open_window(&path, "work.main", "/", "claude-x", &["true".into()]);
-		assert_eq!(at, Ok("work_main:2".into()));
+		let at = open_window(&path, None, "work.main", "/", "claude-x", &["true".into()]);
+		assert_eq!(at, Ok(("work_main:2".into(), None)));
 		let calls = std::fs::read_to_string(&log).unwrap();
 		assert!(
-			calls
-				.lines()
-				.last()
-				.unwrap()
-				.starts_with("new-window -d -P -F #{session_name}:#{window_index} -t =work_main: "),
+			calls.lines().last().unwrap().starts_with(
+				"new-window -d -P -F #{session_name}:#{window_index} #{pane_id} #{socket_path} -t =work_main: "
+			),
 			"{calls}"
 		);
+	}
+
+	#[test]
+	fn a_window_opens_on_the_server_of_the_pane_it_is_put_beside() {
+		let Some(t) = Tmux::start("echo up; sleep 60") else {
+			return;
+		};
+		let path = std::env::var("PATH").unwrap();
+		let session = session_of(&t.pane, &path).unwrap();
+		let argv = ["sleep".into(), "60".into()];
+		let (at, pane) = open_window(&path, Some(&t.pane), &session, "/", "claude-x", &argv).unwrap();
+		assert!(at.starts_with(&format!("{session}:")), "{at}");
+		let pane = pane.unwrap();
+		assert_eq!(pane.socket, t.pane.socket);
+		assert_ne!(pane.pane, t.pane.pane);
 	}
 }

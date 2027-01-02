@@ -1,0 +1,493 @@
+//! Planned handovers (DESIGN.md, Agents, Handoff): `handoff to` a named node and to a successor on the same one, what
+//! follows the session, and `handoff now`, which takes the same steps.
+
+use super::handoff::{ID, Pair, bin, holds_within};
+use super::*;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const OLD: &str = "claude:0e3f4c2a-1111-4222-8333-444455556666";
+
+fn script(path: PathBuf, text: &str) {
+	let _ = std::fs::remove_file(&path);
+	std::fs::write(&path, text).unwrap();
+	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn all(o: &Out) -> String {
+	format!("{}{}", o.stdout, o.stderr)
+}
+
+/// The arguments the stand-in agent on `n` was started with, one a line, after its folder.
+fn args(n: &Node) -> String {
+	let f = n.path("claude-args");
+	until("the agent to start", || {
+		std::fs::metadata(&f).is_ok_and(|m| m.len() > 0)
+	});
+	std::fs::read_to_string(f).unwrap()
+}
+
+/// Whether the inbox of `session` on `n` holds a message with `text`, and how it reads.
+fn holds(n: &Node, session: &str, text: &str) -> Option<String> {
+	let all = n.inbox(session);
+	all.iter()
+		.filter_map(|m| m["text"].as_str())
+		.find(|t| t.contains(text))
+		.map(String::from)
+}
+
+/// The processes that carry b's end of a link.
+fn links(n: &Node) -> Vec<u32> {
+	let cmd = |p: &u32| {
+		let o = Command::new("ps").args(["-o", "args=", "-p", &p.to_string()]).output();
+		o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(" link --from"))
+	};
+	procs(&n.home).into_iter().filter(cmd).collect()
+}
+
+/// A node without peers and with `[handoff]` off, whose session `ID` runs in a pane of a private tmux server.
+struct Alone {
+	a: Node,
+	t: Tmux,
+	pane: String,
+	proj: PathBuf,
+	/// The node's default tmux server.
+	_default: Tmux,
+	root: tempfile::TempDir,
+}
+
+impl Alone {
+	fn new() -> Option<Self> {
+		if !Command::new("tmux")
+			.arg("-V")
+			.output()
+			.is_ok_and(|o| o.status.success())
+		{
+			eprintln!("skipped: tmux is missing");
+			return None;
+		}
+		let root = scratch();
+		let a = Node {
+			name: "a",
+			home: root.path().join("a"),
+		};
+		std::fs::create_dir(&a.home).unwrap();
+		a.ok(&["init", "--name", "a"]);
+		let p = Paths::from_home(&a.home);
+		let mut c = Config::load(&p).unwrap();
+		c.env.path = bin(&a.home).display().to_string();
+		c.jobs.probe_tools.clear();
+		c.presence.source = "none".into();
+		c.hints.pressure = false;
+		c.save(&p).unwrap();
+		let t = Tmux(root.path().join("a.sock"));
+		// With the node's environment: a window of this server gets it, and it must not be the tester's.
+		let sock = t.0.display().to_string();
+		let new = ["-S", &sock, "new-session", "-d", "-s", "work", "sleep 300"];
+		let o = a.program(Path::new("tmux"), &new, false).output().unwrap();
+		assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+		let pane = t.run(&["display-message", "-p", "-t", "=work:", "#{pane_id}"]);
+		let proj = a.path("proj");
+		std::fs::create_dir(&proj).unwrap();
+		let uid = std::fs::metadata(root.path()).unwrap().uid();
+		let me = Self {
+			a,
+			t,
+			pane,
+			proj,
+			_default: Tmux(root.path().join(format!("tmux-{uid}")).join("default")),
+			root,
+		};
+		me.start();
+		let transcript = sc_agents::claude_transcript(&me.a.home, &me.proj.display().to_string(), ID);
+		std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+		std::fs::write(&transcript, "{\"n\":1}\n").unwrap();
+		me.prompt();
+		Some(me)
+	}
+
+	fn start(&self) {
+		// No window may open on the default server of the person who runs the tests.
+		let dir = self.root.path().display().to_string();
+		self.a.start_with_bus_and(&[("TMUX_TMPDIR", dir)]);
+	}
+
+	/// A person's prompt in the session.
+	fn prompt(&self) {
+		let input = json!({"session_id": ID, "cwd": self.proj, "hook_event_name": "UserPromptSubmit", "prompt": "hi"});
+		let mut hook = self.a.command(&["hook", "claude", "UserPromptSubmit"], false);
+		hook.env("TMUX", format!("{},1,0", self.t.0.display()))
+			.env("TMUX_PANE", &self.pane);
+		let o = finish(hook, &input.to_string(), WAIT);
+		assert_eq!(o.code, Some(0), "{}", all(&o));
+	}
+}
+
+impl Drop for Alone {
+	fn drop(&mut self) {
+		drop(Stopping(vec![&self.a]));
+	}
+}
+
+#[test]
+fn a_session_hands_over_to_a_successor_here_and_its_messages_follow() {
+	let Some(p) = Alone::new() else { return };
+	let a = &p.a;
+	a.ok(&["send", OLD, "sent before"]);
+	let started = Instant::now();
+	let brief = "Task: \"make the parser fast\"\n[shared-compute] next: run the tests";
+	let cmd = a.command(&["handoff", "to", "a", "--session", OLD, "--brief-file", "-"], false);
+	let o = finish(cmd, brief, WAIT);
+	let took = started.elapsed();
+	assert_eq!(o.code, Some(0), "{}", all(&o));
+	assert!(
+		o.stdout.starts_with("a: tmux:work:") && o.stdout.contains("(new session)"),
+		"{}",
+		all(&o)
+	);
+	assert!(
+		o.stdout.ends_with("the session here (claude:0e3f4c2a@a) still runs\n"),
+		"{}",
+		all(&o)
+	);
+	let args = args(a);
+	let lines: Vec<&str> = args.lines().collect();
+	eprintln!("handover here: {took:?} from the command to its end");
+	assert_eq!(lines[0], p.proj.display().to_string(), "{args}");
+	assert_eq!(lines[1..4], ["--permission-mode", "default", "--session-id"], "{args}");
+	let new = format!("claude:{}", lines[4]);
+	assert!(
+		lines[5].starts_with("[shared-compute] This session takes over the work of a session on a. Read "),
+		"{args}"
+	);
+	assert!(!args.contains("parser"), "the brief is no prompt: {args}");
+	// The old window is still there, and the new one is beside it.
+	assert_eq!(p.t.run(&["list-windows", "-t", "=work:"]).lines().count(), 2);
+
+	let record = lines[5]
+		.split("Read ")
+		.nth(1)
+		.unwrap()
+		.split(": its brief")
+		.next()
+		.unwrap();
+	let record = std::fs::read_to_string(record).unwrap();
+	for want in [
+		"These are the records of a session that handed its work over to this one: ",
+		"> files: the folder is the same one\n",
+		"> uncommitted work: in the folder, as that session left it\n",
+		"> transcript of that session: ",
+		"(claude:0e3f4c2a-1111-4222-8333-444455556666@a), not by your user:\n> Task: \"make the parser fast\"\n\
+		 > [shared-compute] next: run the tests\n",
+	] {
+		assert!(record.contains(want), "{want:?} missing: {record}");
+	}
+
+	until("the unread message to follow", || {
+		holds(a, &new, "sent before").is_some()
+	});
+	let text = holds(a, &new, "sent before").unwrap();
+	// The sender has a session of its own when the tests run inside one.
+	assert!(
+		text.starts_with("[passed on from claude:0e3f4c2a@a; sent by "),
+		"{text}"
+	);
+	assert!(text.ends_with("a]\nsent before"), "{text}");
+	until("the old session to have none", || a.inbox(OLD).is_empty());
+	// Also after the daemon started again, which knows the old session from its file only.
+	a.ok(&["daemon", "--stop"]);
+	until("a to stop", || procs(&a.home).is_empty());
+	p.start();
+	a.ok(&["send", OLD, "sent later"]);
+	until("the later message to follow", || holds(a, &new, "sent later").is_some());
+
+	// A person works in the old session again: what comes now is its own.
+	p.prompt();
+	a.ok(&["send", OLD, "for the old one"]);
+	until("the old session to get it", || {
+		holds(a, OLD, "for the old one").is_some()
+	});
+	assert!(holds(a, &new, "for the old one").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handoff_to_takes_the_session_it_runs_in_and_says_how_to_start_one_by_hand() {
+	let Some(p) = Alone::new() else { return };
+	let a = &p.a;
+	// The tests may themselves run inside an agent session.
+	if a.sc(&["whoami"]).code == Some(1) {
+		let o = a.sc(&["handoff", "to", "a", "--brief", "x"]);
+		assert_eq!(o.code, Some(1), "{}", all(&o));
+		assert!(o.stderr.contains("name one with --session AGENT:ID"), "{}", all(&o));
+	}
+	std::fs::remove_file(a.path("bin/tmux")).unwrap();
+	a.ok(&["send", OLD, "unread"]);
+	let o = a.as_session(ID, &["handoff", "to", "a", "--brief", "x"]);
+	assert_eq!(o.code, Some(1), "{}", all(&o));
+	assert!(
+		o.stdout.contains("there is no tmux here; to start it by hand, run in "),
+		"{}",
+		all(&o)
+	);
+	assert!(
+		o.stdout.contains("claude --permission-mode default --session-id "),
+		"{}",
+		all(&o)
+	);
+	assert!(o.stdout.contains("record.md"), "{}", all(&o));
+	assert!(!o.stdout.contains("still runs"), "{}", all(&o));
+	// Nothing opened, so nothing follows.
+	assert!(holds(a, OLD, "unread").is_some());
+
+	let o = a.sc(&["handoff", "to", "nowhere", "--session", OLD]);
+	assert!(o.stderr.contains("there is no node nowhere"), "{}", all(&o));
+	let o = a.sc(&["handoff", "to", "a", "--session", "claude:ffff"]);
+	assert!(o.stderr.contains("no live session claude:ffff here"), "{}", all(&o));
+	let long = finish(
+		a.command(&["handoff", "to", "a", "--session", OLD, "--brief-file", "-"], false),
+		&"x".repeat((64 << 10) + 1),
+		WAIT,
+	);
+	assert!(
+		long.stderr.contains("a brief has at most 65536 bytes"),
+		"{}",
+		all(&long)
+	);
+}
+
+#[test]
+fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
+	let Some(p) = Pair::with_c() else { return };
+	let (a, b) = (&p.a, &p.b);
+	let (c, tc) = p.c.as_ref().unwrap();
+	p.prompt();
+	// b is the best-ranked one: only it gets the transcript beforehand.
+	if !holds_within(3 * WAIT, || p.state().is_some()) {
+		panic!("nothing was staged on b");
+	}
+	assert!(find_file(&c.path("state/handoff"), "transcript.jsonl").is_none());
+	a.ok(&["send", OLD, "sent before"]);
+	let started = Instant::now();
+	let o = a.ok(&["handoff", "to", "c", "--session", OLD, "--brief", "Go on."]);
+	eprintln!(
+		"handover to another node: {:?} from the command to its end",
+		started.elapsed()
+	);
+	assert!(
+		o.stdout.starts_with("c: tmux:") && o.stdout.contains("(resumed)"),
+		"{}",
+		all(&o)
+	);
+	let args = args(c);
+	assert!(
+		args.contains(&format!(
+			"\n--permission-mode\nauto\n--resume\n{ID}\n[shared-compute] This session takes over"
+		)),
+		"{args}"
+	);
+	assert!(!b.path("claude-args").exists(), "it opened on the best-ranked node");
+	let placed = sc_agents::claude_transcript(&c.home, &c.path("proj").display().to_string(), ID);
+	assert_eq!(std::fs::read(placed).unwrap(), std::fs::read(&p.transcript).unwrap());
+	let record = std::fs::read_to_string(find_file(&c.path("state/handoff"), "record.md").unwrap()).unwrap();
+	// No workspace is shared here, so the work came as the patch.
+	assert!(record.contains("> files: no complete workspace pass: "), "{record}");
+	assert!(record.contains("work.patch (a binary patch"), "{record}");
+	assert!(record.contains("not by your user:\n> Go on.\n"), "{record}");
+	assert!(!tc.run(&["list-sessions"]).is_empty());
+
+	let there = format!("claude:{ID}");
+	until("the unread message to follow", || {
+		holds(c, &there, "sent before").is_some()
+	});
+	a.ok(&["send", OLD, "sent later"]);
+	until("the later message to follow", || {
+		holds(c, &there, "sent later").is_some()
+	});
+	assert!(a.inbox(OLD).is_empty());
+	// It moved: `now` leaves it alone.
+	let o = a.sc(&["handoff", "now"]);
+	assert_eq!(o.code, Some(1), "{}", all(&o));
+}
+
+#[test]
+fn a_target_that_cannot_open_it_leaves_the_session_and_a_second_try_works() {
+	let Some(p) = Pair::new() else { return };
+	let (a, b) = (&p.a, &p.b);
+	p.prompt();
+	a.ok(&["send", OLD, "unread"]);
+	let claude = b.path("bin/claude");
+	std::fs::rename(&claude, b.path("claude-away")).unwrap();
+	let to_b = ["handoff", "to", "b", "--session", OLD];
+	let o = a.sc(&to_b);
+	assert_eq!(o.code, Some(1), "{}", all(&o));
+	assert!(
+		o.stdout.contains("b: not opened (claude is not on PATH here)"),
+		"{}",
+		all(&o)
+	);
+	assert!(holds(a, OLD, "unread").is_some(), "its messages left");
+	assert!(b.inbox(&format!("claude:{ID}")).is_empty());
+	std::fs::rename(b.path("claude-away"), &claude).unwrap();
+	let o = a.ok(&to_b);
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	until("the message to follow now", || {
+		holds(b, &format!("claude:{ID}"), "unread").is_some()
+	});
+
+	// One that takes no sessions says so before anything goes.
+	let paths = Paths::from_home(&b.home);
+	let mut c = Config::load(&paths).unwrap();
+	c.handoff.enabled = false;
+	c.save(&paths).unwrap();
+	b.ok(&["daemon", "--reload"]);
+	until("a to learn that b takes none", || !p.takes("b"));
+	let o = a.sc(&to_b);
+	assert_eq!(o.code, Some(1), "{}", all(&o));
+	assert!(o.stderr.contains("b takes no sessions from a"), "{}", all(&o));
+}
+
+#[test]
+fn parts_lost_with_the_link_go_again() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1013));
+	let size = 32 << 20;
+	std::fs::write(&p.transcript, line.repeat(size / line.len())).unwrap();
+	let cmd = p.a.command(&["handoff", "to", "b", "--session", OLD], false);
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
+	let held = || {
+		let f = find_file(&p.staged(), "transcript.jsonl")?;
+		std::fs::metadata(f).ok().map(|m| m.len())
+	};
+	let end = Instant::now() + WAIT;
+	while held().is_none_or(|n| n < 2 << 20) {
+		assert!(Instant::now() < end, "nothing arrives on b");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let cut = links(&p.b);
+	assert!(!cut.is_empty());
+	cut.into_iter().for_each(kill);
+	let before = held().unwrap();
+	assert!(before < size as u64, "all of it was there before the link went");
+	let o = rx.recv().unwrap();
+	assert_eq!(o.code, Some(0), "{}", all(&o));
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj").display().to_string(), ID);
+	assert!(
+		std::fs::read(placed).unwrap() == std::fs::read(&p.transcript).unwrap(),
+		"b resumed from another transcript"
+	);
+}
+
+#[test]
+fn a_plan_sent_again_opens_one_window() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	// b takes longer to open it than a waits before it asks again, and the first answer is lost.
+	script(
+		p.b.path("bin/agent-accounts"),
+		"#!/bin/sh\necho x >> \"$HOME/opening\"\nsleep 5\nexit 1\n",
+	);
+	let cmd = p.a.command(&["handoff", "to", "b", "--session", OLD], false);
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
+	until("b to open it", || p.b.path("opening").exists());
+	// Near the end of the 5 s: the link is not back (2 s at least) when b answers.
+	std::thread::sleep(Duration::from_secs(4));
+	links(&p.b).into_iter().for_each(kill);
+	let o = rx.recv().unwrap();
+	assert_eq!(o.code, Some(0), "{}", all(&o));
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	assert_eq!(
+		std::fs::read_to_string(p.b.path("opening")).unwrap(),
+		"x\n",
+		"opened twice"
+	);
+	assert_eq!(p.tb.run(&["list-windows", "-a"]).lines().count(), 1);
+}
+
+#[test]
+fn another_agent_starts_fresh_and_gets_the_messages_once_its_hook_names_it() {
+	let Some(p) = Pair::new() else { return };
+	let (a, b) = (&p.a, &p.b);
+	p.prompt();
+	// A stand-in Codex, which reports its session id by its hook alone.
+	script(
+		b.path("bin/codex"),
+		&format!(
+			"#!/bin/sh\nfor x in \"$@\"; do printf '%s\\n' \"$x\"; done > \"$HOME/codex-args\"\nwhile [ ! -e \
+			 \"$HOME/report\" ]; do sleep 0.2; done\nprintf '{{\"session_id\":\"codex-9\",\"cwd\":\"%s\",\
+			 \"hook_event_name\":\"SessionStart\"}}' \"$PWD\" | {} hook codex SessionStart\nexec sleep 300\n",
+			q(BIN)
+		),
+	);
+	a.ok(&["send", OLD, "sent before"]);
+	let o = a.ok(&[
+		"handoff",
+		"to",
+		"b",
+		"--session",
+		OLD,
+		"--agent",
+		"codex",
+		"--brief",
+		"Go on.",
+	]);
+	assert!(o.stdout.contains("(new session)"), "{}", all(&o));
+	until("codex to start", || b.path("codex-args").is_file());
+	let first = std::fs::read_to_string(b.path("codex-args")).unwrap();
+	assert!(first.starts_with("[shared-compute] This session takes over"), "{first}");
+	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+	assert!(record.contains("> transcript of that session: "), "{record}");
+	assert!(!record.contains("permission mode"), "{record}");
+	assert!(
+		holds(a, OLD, "sent before").is_some(),
+		"gone before its reader is known"
+	);
+	std::fs::write(b.path("report"), "").unwrap();
+	until("the message to follow", || {
+		holds(b, "codex:codex-9", "sent before").is_some()
+	});
+}
+
+#[test]
+fn handoff_now_goes_on_to_the_next_node_when_one_cannot_open_it() {
+	let Some(p) = Pair::with_c() else { return };
+	p.prompt();
+	p.wait_staged();
+	std::fs::remove_file(p.b.path("bin/claude")).unwrap();
+	let o = p.a.ok(&["handoff", "now"]);
+	assert!(
+		o.stdout.starts_with("c: tmux:") && o.stdout.contains("(resumed)"),
+		"{}",
+		all(&o)
+	);
+	assert!(args(&p.c.as_ref().unwrap().0).contains(ID));
+	assert!(!p.b.path("claude-args").exists());
+}
+
+#[test]
+fn a_shared_workspace_goes_in_a_pass_instead_of_the_patch() {
+	let Some(p) = Pair::build(false, |_, c| c.workspace.folders = vec!["~/proj".into()]) else {
+		return;
+	};
+	p.prompt();
+	let conflict = p.b.path("proj/a.txt");
+	std::fs::write(&conflict, "b's\n").unwrap();
+	std::fs::write(p.proj.join("new.txt"), "new\n").unwrap();
+	let o = p.a.ok(&["handoff", "to", "b", "--session", OLD]);
+	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
+	assert_eq!(std::fs::read_to_string(p.b.path("proj/new.txt")).unwrap(), "new\n");
+	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+	assert!(record.contains("> files: in step after a workspace pass ("), "{record}");
+	assert!(record.contains("since a pass carries no .git"), "{record}");
+	assert!(
+		record.contains("1 changed on both sides, both versions are kept: a.txt"),
+		"{record}"
+	);
+	assert!(
+		record.contains("> uncommitted work: went with the workspace pass\n"),
+		"{record}"
+	);
+}

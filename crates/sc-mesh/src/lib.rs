@@ -12,9 +12,9 @@ use sc_proto::crypto::{NOISE_PARAMS, NOISE_PROLOGUE, PREKEY_MAX_AGE_MS, Sealed, 
 use sc_proto::pq;
 use sc_proto::sign::{decode, open};
 use sc_proto::{
-	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, Frame, Heartbeat, Hello, Identity, LinkHello, MAX_AGE_MS,
-	MAX_FRAME, MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey, Presence, PublicKey, SOFTWARE,
-	Signed, Slots, kind, now_ms,
+	Beat, DEFAULT_TTL, Dest, E2eAck, Envelope, FEATURE_BEAT, FEATURE_HANDOFF_PLAN, Frame, Heartbeat, Hello, Identity,
+	LinkHello, MAX_AGE_MS, MAX_FRAME, MAX_SKEW_MS, MAX_TTL, MsgId, NetInfo, NodeInfo, PROTO, PathInfo, PreKey,
+	Presence, PublicKey, SOFTWARE, Signed, Slots, kind, now_ms,
 };
 use sc_store::{OutboxRecord, Store};
 use sc_transport::{Backoff, BoxRead, BoxWrite, Conn, DialError};
@@ -3322,11 +3322,11 @@ impl Mesh {
 
 	/// `[FEATURE_BEAT]`, or nothing while this node acts as an older one (tests).
 	fn features(&self) -> Vec<String> {
+		let mut f = vec![FEATURE_HANDOFF_PLAN.into()];
 		if self.st().beat {
-			vec![FEATURE_BEAT.into()]
-		} else {
-			Vec::new()
+			f.push(FEATURE_BEAT.into());
 		}
+		f
 	}
 
 	/// Sign this node's `NodeInfo` for each scope whose view changed (a new `seq`) or that is in `force` (the same

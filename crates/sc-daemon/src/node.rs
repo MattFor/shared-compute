@@ -909,7 +909,7 @@ impl Node {
 			.filter(|s| chat.target.matches(s))
 			.map(addr_of)
 			.collect();
-		if matched.is_empty() && chat.target.node.is_none() {
+		if matched.is_empty() && chat.target.node.is_none() && !crate::handoff::follows(self, &chat.target) {
 			return;
 		}
 		let from_session = chat

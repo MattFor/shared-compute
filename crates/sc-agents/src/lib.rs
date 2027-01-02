@@ -131,17 +131,29 @@ pub fn agent_names() -> Vec<&'static str> {
 }
 
 /// The command line that opens agent `name` interactively with first prompt `prompt` (a fixed line of the daemon's,
-/// never another node's text), resuming session `resume` where the agent can. Claude Code starts in permission mode
+/// never another node's text), resuming session `resume` where the agent can; a new session gets the id `new_id`
+/// (a UUID) where the agent takes one (Claude Code). Claude Code starts in permission mode
 /// `claude_mode` (a value of this machine's config): resumed without it, it would take the mode its transcript
 /// recorded. The others get no permission flags and run with this machine's own defaults, since none resumes.
 /// `None` for an agent this does not know. Antigravity takes no first prompt.
-pub fn interactive_argv(name: &str, resume: Option<&str>, prompt: &str, claude_mode: &str) -> Option<Vec<String>> {
+pub fn interactive_argv(
+	name: &str,
+	resume: Option<&str>,
+	new_id: Option<&str>,
+	prompt: &str,
+	claude_mode: &str,
+) -> Option<Vec<String>> {
 	let v: Vec<&str> = match (name, resume) {
 		// An id that starts with a hex digit can never be read as an option.
 		("claude", Some(id)) if id.starts_with(|c: char| c.is_ascii_hexdigit()) => {
 			vec!["claude", "--permission-mode", claude_mode, "--resume", id, prompt]
 		}
-		("claude", _) => vec!["claude", "--permission-mode", claude_mode, prompt],
+		("claude", _) => {
+			let mut v = vec!["claude", "--permission-mode", claude_mode];
+			v.extend(new_id.into_iter().flat_map(|id| ["--session-id", id]));
+			v.push(prompt);
+			v
+		}
 		("codex", _) => vec!["codex", prompt],
 		("copilot", _) => vec!["copilot", "-i", prompt],
 		("cursor", _) => vec!["cursor-agent", prompt],
