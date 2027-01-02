@@ -2157,7 +2157,11 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
 - **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
   `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
   no folder list, no `handoff.battery_percent` (on battery a high value moves every session at once), and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
-  what others, and messages, may do to this node. Every change is in the daemon's log with the old and the new value.
+  what others, and messages, may do to this node. What is off in the config in force (0 or `false`), `settings` neither
+  sets nor resets: it may be the person who closed it, and the error names `config set`. The table says for each key
+  whether its 0 or `false` means off (`Key.shuts`), such as `jobs.max_jobs`, `stash.max_gb` and `notes.enabled`, or has
+  another meaning, such as `jobs.cpus_per_job`; a test lists the second kind. Every change is in the daemon's log with the
+  old and the new value.
 - No MCP tool and no hook changes who is trusted, and no mesh message changes a setting or a right. On another own machine, a job there runs
   `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
   node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the

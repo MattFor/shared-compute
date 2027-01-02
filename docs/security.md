@@ -662,7 +662,9 @@ A message can talk a model into calling any MCP tool, so the server keeps four r
   named with a leading `.`. A hidden folder deeper in a project (`~/work/app/.github`) stays open.
 - `settings` changes only bounded keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and `[workspace]` that
   `config set` takes too. It has no folder list, no right, no command and no address, and nothing of the sections that
-  bound what other nodes and messages may do here. The daemon logs each change with the old and the new value.
+  bound what other nodes and messages may do here. What is off (`jobs.max_jobs = 0`, `notes.enabled = false`) it does not
+  switch on: only `config set` does. An agent with a shell can run that too, so this is no fence against one. The daemon
+  logs each change with the old and the new value.
 - No tool changes who is trusted through the daemon. The path rule keeps the file tools away from the files that
   hold that trust (`config.toml`, `identity.key`, `~/.ssh/authorized_keys`). A job on another of the person's
   machines runs as that machine's user and can change that machine's own files; that is what `jobs` grants.

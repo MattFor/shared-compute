@@ -524,6 +524,10 @@ node, and edits its config, not this one's). A job keeps only `HOME`, `LANG`, `T
 node's daemon uses the default folders (no `SHARED_COMPUTE_HOME`, no `XDG_*_HOME`), `shared-compute` is on its
 `[env] path`, and its jobs run without a sandbox.
 
+MCP's `settings` does not change a key that is off (`0` or `false`): only `config set` switches it on again. The `0` of
+`jobs.cpus_per_job`, `jobs.max_cpus_per_job`, `jobs.nice`, `jobs.lost_after_s`, `jobs.min_mem_mb`, `jobs.max_load`,
+`files.keep_days` and `notes.tombstones`, and the `false` of `jobs.enforce_mem`, do not mean off.
+
 VALUE is TOML (`4096`, `true`, `'["~/src"]'`) or a bare word; a list may also be given as names joined by commas.
 After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an error the running daemon keeps its previous config).
 
