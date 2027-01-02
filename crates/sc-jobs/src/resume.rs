@@ -1131,6 +1131,8 @@ pub(crate) struct Record {
 	pub instance: u64,
 	/// `JobSpec.ts_ms` of the `Submit`.
 	pub ts_ms: u64,
+	/// The job has a checkpoint.
+	pub checkpoint: bool,
 	/// As submitted: the Artefacts rules and "changed here during the job" judge against it.
 	pub manifest: Vec<FileEntry>,
 }

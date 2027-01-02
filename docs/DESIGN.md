@@ -504,6 +504,7 @@ JobMsg =
   Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
+  Checkpoint(Saved)               // both directions: a part of a job's checkpoint (Checkpoints)
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
   Adjust { timeout_s: u64 }       // origin -> executor: a new time limit for the running command (Changes on the go)
   Adjusted { timeout_s: u64 }     // executor -> origin: the limit that holds now
@@ -523,6 +524,7 @@ JobSpec {
   sandbox: bool,                  // run in a sandbox (see Sandbox; only ever tightens)
   resume: bool,                   // the origin acknowledges frames and may take the job up again (Restarts)
   window: bool,                   // both sides pace their frames (Window)
+  checkpoint: Option<u64>,        // the job has one, and the origin holds a copy of so many bytes (Checkpoints)
   detached: bool,                 // no client waits for it: longer grace, output on disk (Detached jobs)
 }
 FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<String> }
@@ -875,6 +877,43 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     or counts as a lost run. Only an `Error` with a number, and no gap before it, says that the command never began.
     The next run waits 2 s, doubling up to 60 s, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
+  - **Checkpoints** (`Detach.checkpoint`, `run --detach --checkpoint`): the next run goes on where the last one stopped. The
+    command gets `SC_CHECKPOINT`, a folder of its own outside the workspace (`.checkpoint-<job>/now` beside the
+    workspaces, mode 700, writable in a sandbox), and `SC_RUN`, the number of its run from 1. Each item of an array has
+    its own. Without `--retries` such a job has one.
+    - **Store**: the origin keeps one copy for each job in `<state>/checkpoints/<job>/`: `files/<sha-256>`, the contents,
+      and `list`, the paths, sizes, modes and links (CBOR). A new copy brings its missing contents first, each checked
+      against its hash; then `list` is replaced by rename, and contents that it does not name go. So a transfer that
+      breaks at any point leaves the copy before, and an unchanged file is never sent again. No path of another node is
+      ever a path here. `checkpoint_max_mb` is for each job, and nothing bounds their sum.
+    - **Saving**: every `jobs.checkpoint_s` of the executor (300, 30 to 86400), when something changed, and at the end of a
+      run that did not exit with 0, before its last frame, while the origin is reachable and the transfer moves (30 s
+      without an answer end it). The executor puts a hard link (else a copy) of each new file aside in
+      `.checkpoint-<job>/out/<sha-256>` and hashes that one, so a program that writes a new file and renames it, or removes
+      the old one, never disturbs the transfer. A file that changes while it is read keeps its version of the copy
+      before, or is left out, until the next turn. Files are read one after the other, so nothing ties the versions of two
+      files together. A path, a name or a link that results may not have costs the whole new copy, since one without a file
+      that the job counts on would be worse than an older one. Devices, sockets and pipes are left out.
+    - **Restoring**: before the command starts the executor asks for the copy, checks it, and writes it into the folder. It
+      waits for the copy as long as the run may wait for its origin. Only a copy that came damaged three times is given up:
+      the origin removes it, the log says so, and the run starts from nothing.
+    - **Messages**: `JobMsg::Checkpoint(Saved)`, all with `seq` 0 and without custody: `Want` (send me the copy), `List`
+      (the copy `n`, in parts of at most `LIST_PART_BYTES`), `Ask` (contents by hash, from an offset), `Data` (at most 4 MiB
+      for one `Ask`), `Kept` and `Refused`. The receiver asks, so it sets the pace, and it asks again after 10 s. The same
+      code receives on both sides. A job that runs on its origin has both sides there, without messages.
+    - **Restarts**: the folder of a job with a keeper stays, and the next daemon goes on with the saving. The number of a
+      copy begins at the clock's seconds, so no two daemons give the same one.
+    - **Limits**: `jobs.checkpoint_max_mb` (1024; 0: no checkpoints here) at the origin and at the executor, each from its own
+      config, 10,000 entries, and the rules for paths and links that results have. Past a limit the older copy stays, and
+      the log of the job says so once.
+    - **Rights**: the origin takes a copy only from the node that it sent the current run to, and gives one only to that
+      node. This holds for a group's node too. A run that was given up changes no copy.
+    - **End**: the copy goes when the job exits with 0. Else it stays as long as the job is listed, and `--checkpoint-from ID`
+      (`Detach.checkpoint_from`) starts a new job with it: of a plain job or of one job of an array, whose node is this one.
+      A start removes the copies of jobs that are not listed.
+    - **Old nodes**: placement leaves out a node without the feature `job_checkpoint`, which a node with
+      `checkpoint_max_mb = 0` does not announce, and a runner's environment, where the folder would not be. Nothing new is
+      sent to them.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
     soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
@@ -2112,7 +2151,7 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
   Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `spool/` (a folder for each detached
   job that runs here: its keeper's, see there), `given-up/` (see A node
-  that went silent).
+  that went silent), `checkpoints/` (the copy of each detached job that has one, see Checkpoints).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2332,6 +2371,8 @@ orphan_grace_s = 60
 lost_after_s = 300              # silence of its node, until a detached job with a retry left runs again elsewhere
 detach_grace_s = 86400          # the same for a detached job
 detach_log_mb = 1024
+checkpoint_s = 300              # how often a job's checkpoint goes to its origin, when it changed
+checkpoint_max_mb = 1024        # the largest one taken or sent here; 0: none
 detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
@@ -3153,7 +3194,7 @@ shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--d
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
-                    [--parallel N] [--priority N]] -- CMD...
+                    [--parallel N] [--priority N] [--checkpoint | --checkpoint-from ID]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]

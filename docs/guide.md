@@ -443,6 +443,26 @@ for `jobs.lost_after_s` (5 minutes), or for the time `--lost-after` gives (`--lo
 comes back, also when its machine does. Without a retry left the job waits for its machine, up to `jobs.detach_grace_s`.
 Its session then gets one message with the command that runs the job elsewhere at once.
 
+`--checkpoint` lets the next run go on where the last one stopped, on whichever machine it runs. It gives the command two
+variables: `SC_CHECKPOINT`, a folder to save its state in, and `SC_RUN`, the number of its run from 1:
+
+```sh
+shared-compute run --detach --checkpoint -- sh -c 'python train.py --resume-from "$SC_CHECKPOINT"'
+```
+
+- The folder is empty in the first run. Each later run finds the newest full copy of it.
+- What changed goes to the machine that started the job every `jobs.checkpoint_s` (5 minutes), and once more when the
+  command failed, was cancelled or came to its time limit. An unchanged file is not sent again.
+- To save, write a new file and rename it (`mv new state`). A file that changes while it is read waits for the next turn.
+- Files are read one after the other. A state of several files goes into a new folder for each step, and one small file,
+  written last, names that folder. The step before stays until the next one is complete.
+- Without `--retries` the job has one retry. Each job of an array has a folder of its own.
+- A copy may have `jobs.checkpoint_max_mb` (1 GB) and 10,000 files, on both machines. Past that, the older copy stays, and
+  the log of the job says so. The same holds for a link that leaves the folder.
+- After exit code 0 the copy goes. Otherwise it stays as long as `jobs` lists the job.
+  `run --detach --checkpoint-from ID -- CMD` starts a new job with it.
+- A machine with an older version, or with `jobs.checkpoint_max_mb = 0`, and a virtual machine take no such job.
+
 `jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`,
 `--priority`, `--timeout` and `--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
 

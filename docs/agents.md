@@ -182,7 +182,8 @@ when the agent closes it, the daemon stops the job.
 
 `run_job` with `detach: true` hands the job to the daemon instead ([guide.md](guide.md#detached-jobs-and-arrays)): the
 call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `lost_after_s`,
-`items` (an array: one job for each), `parallel`, `priority` and `after` (ids of jobs that must end with 0 first) go with it. The
+`items` (an array: one job for each), `parallel`, `priority`, `after` (ids of jobs that must end with 0 first), `checkpoint`
+(a folder that the next run finds again) and `checkpoint_from` (the id of a job that failed) go with it. The
 session gets one message at the end. `job_result`, `list_jobs`, `adjust_job` and `cancel_job` take its id from any
 session. Like every job of an MCP tool it never runs on this node, also after a daemon restart or a lost run.
 

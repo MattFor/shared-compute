@@ -15,6 +15,70 @@ pub struct JobFrame {
 	pub msg: JobMsg,
 }
 
+/// How a job's checkpoint goes from one side to the other (DESIGN.md, Jobs, Checkpoints): always with `JobFrame.seq` 0
+/// and without custody. The side that lacks it asks, and asks again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Saved {
+	/// executor -> origin: send the `List` of the copy you have.
+	Want,
+	/// Either way: what copy `n` holds, in parts from 0.
+	List {
+		/// The copy: 0 from the origin.
+		n: u32,
+		/// Which part this is.
+		part: u32,
+		/// Entries.
+		files: Vec<FileEntry>,
+		/// Another part follows.
+		more: bool,
+	},
+	/// Either way: send these pieces of the contents, in order.
+	Ask {
+		/// At most [`ASK_PIECES`], and [`ASK_BYTES`] in all.
+		pieces: Vec<Piece>,
+	},
+	/// Either way: what was asked for.
+	Data {
+		/// SHA-256 of the whole contents.
+		#[serde(with = "serde_bytes")]
+		hash: Vec<u8>,
+		/// Byte offset of `data`.
+		offset: u64,
+		/// The chunk (at most `BLOB_CHUNK` bytes); empty: the sender does not have these contents.
+		#[serde(with = "serde_bytes")]
+		data: Vec<u8>,
+	},
+	/// origin -> executor: copy `n` is in place.
+	Kept {
+		/// The copy.
+		n: u32,
+	},
+	/// Either way: copy `n` is not taken.
+	Refused {
+		/// The copy.
+		n: u32,
+		/// For the job's log; empty: it broke on the way, and the next turn may bring it.
+		why: String,
+	},
+}
+
+/// A piece of contents that [`Saved::Ask`] names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+	/// SHA-256 of the whole contents.
+	#[serde(with = "serde_bytes")]
+	pub hash: Vec<u8>,
+	/// From here.
+	pub offset: u64,
+	/// So many bytes.
+	pub len: u64,
+}
+
+/// Most pieces, and most bytes, of one [`Saved::Ask`].
+pub const ASK_PIECES: usize = 256;
+/// See [`ASK_PIECES`].
+pub const ASK_BYTES: u64 = 4 << 20;
+
 /// Which `Submit` a question is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
@@ -152,6 +216,8 @@ pub enum JobMsg {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		sent: Option<Sent>,
 	},
+	/// Either way: the checkpoint of a job with `JobSpec.checkpoint`.
+	Checkpoint(Saved),
 	/// origin -> executor: the job may run `timeout_s` from its start, within this node's own limits. Sent only to a
 	/// node with [`crate::FEATURE_JOB_ADJUST`].
 	Adjust {
@@ -238,6 +304,9 @@ pub struct JobSpec {
 	/// Both sides pace `Blob`, `Output` and `Artefacts` frames by `JobMsg::Window`. Set only towards a node with
 	/// [`crate::FEATURE_JOB_WINDOW`].
 	pub window: bool,
+	/// The command gets a folder whose contents the origin keeps for the next run, and starts with the origin's copy, of
+	/// this many bytes. Sent only to a node with [`crate::FEATURE_JOB_CHECKPOINT`].
+	pub checkpoint: Option<u64>,
 }
 
 /// CBOR bytes a job or stash frame may take, leaving room for the envelope and seal around it.

@@ -1,5 +1,6 @@
 //! The origin: jobs this node asked for, wherever they run.
 
+use crate::checkpoint::{self, Copies, Folder, Out, Pace, Saving};
 use crate::executor::{FAULTS, GpusHeld, Guards, LocalLocks, Owner, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::given_up::GivenUp;
@@ -20,7 +21,7 @@ use sc_proto::api::{Candidate, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::codec::to_cbor;
 use sc_proto::{
 	Capability, FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW, FRAME_ROOM, FileEntry, JobFrame, JobId, JobMsg, JobSpec,
-	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, Sent, StashEntry, now_ms, split_list,
+	MAX_LIST_PARTS, MsgId, NodeInfo, Requirement, Saved, Sent, StashEntry, now_ms, split_list,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,6 +78,7 @@ struct Shared {
 	/// Jobs that took their end while their executor holds them, until their client has it.
 	ends: Mutex<HashMap<JobId, Ended>>,
 	given_up: Arc<GivenUp>,
+	copies: Arc<Copies>,
 	/// The folders of jobs that a keeper runs here, until their end is written down.
 	here: Mutex<HashMap<JobId, PathBuf>>,
 	/// Jobs run here go through their own cgroup where it is delegated (as the executor's do).
@@ -141,7 +143,7 @@ struct Waiting {
 	here: Option<Box<HereView>>,
 }
 
-type HereView = (View, (Guards, Option<RunnerInUse>));
+type HereView = (View, (Guards, Option<RunnerInUse>), bool);
 
 /// What a later daemon needs of a detached job that a keeper runs here, in place.
 #[derive(Default, Serialize, Deserialize)]
@@ -153,6 +155,7 @@ pub(crate) struct Here {
 	locks: Vec<String>,
 	gpus: GpusHeld,
 	runner: Option<String>,
+	checkpoint: bool,
 }
 
 impl Entry {
@@ -412,10 +415,11 @@ pub(super) fn requested_files<'a>(
 impl Origin {
 	/// One per daemon.
 	pub fn new(cfg: Arc<Config>, paths: Paths, tx: impl Into<FrameTx>, reachable: Reachable) -> Self {
-		let tx = tx.into();
+		let (tx, cfg) = (tx.into(), Live::new(cfg));
 		Self {
 			s: Arc::new(Shared {
-				cfg: Live::new(cfg),
+				copies: Arc::new(Copies::new(paths.checkpoints(), cfg.clone(), tx.clone())),
+				cfg,
 				given_up: Arc::new(GivenUp::new(paths.given_up(), tx.clone(), reachable.clone())),
 				paths,
 				tx,
@@ -613,7 +617,7 @@ impl Origin {
 				rec: Record::default(),
 				acked: 0,
 				frx: run::frame_queue().1,
-				here: Some(Box::new((kept, held))),
+				here: Some(Box::new((kept, held, h.checkpoint))),
 			});
 			lock(&s.jobs).insert(job, e);
 			lock(&s.here).insert(job, dir.clone());
@@ -669,13 +673,20 @@ impl Origin {
 			let Some(here) = here else {
 				return s.follow(job, rec, acked, frx, shown, events).await;
 			};
-			let (mut kept, held) = *here;
+			let (mut kept, held, checkpoint) = *here;
+			let saving = checkpoint.then(|| {
+				let (out, rx, pace) = s.saves_here(job, &events);
+				Saving::start(Folder::again(Folder::of(&s.here_base(), job)), out, rx, pace)
+			});
 			let r = match s.kill_rx(job) {
 				Ok(mut kill) => s.keep_following(job, &mut kept, &events, &mut kill).await,
 				Err(_) => Err(Stop::Kill(Kill::Cancel)),
 			};
 			drop(held);
-			let r = s.over_here(job, r);
+			if let Some(saving) = saving {
+				saving.end(r.as_ref().ok().copied().flatten()).await;
+			}
+			let r = s.over_here(job, r.map(|_| ()));
 			s.finish(job, r, &events).await
 		})
 	}
@@ -723,7 +734,7 @@ impl Shared {
 		kept: &mut View,
 		events: &mpsc::Sender<JobEvent>,
 		kill: &mut KillRx,
-	) -> Result<(), Stop> {
+	) -> Result<Option<i32>, Stop> {
 		let mut faults = 0;
 		loop {
 			match sc_config::fault::caught(self.follow_here(job, kept, events, kill)).await {
@@ -743,14 +754,14 @@ impl Shared {
 		kept: &mut View,
 		events: &mpsc::Sender<JobEvent>,
 		kill: &mut KillRx,
-	) -> Result<(), Stop> {
+	) -> Result<Option<i32>, Stop> {
 		let me = self.cfg().name.clone();
-		let mut seq = 0u32;
+		let (mut seq, mut code) = (0u32, None);
 		loop {
 			sc_config::fault::inject("follow");
 			for (said, _) in match kept.next(kill).await {
 				Ok(new) => new,
-				Err(how) => return how,
+				Err(how) => return how.map(|()| code),
 			} {
 				seq = seq.saturating_add(1);
 				let msg = match said {
@@ -763,6 +774,9 @@ impl Shared {
 						}
 					},
 				};
+				if let JobMsg::Exited { code: c, .. } = msg {
+					code = c;
+				}
 				if let Some(ev) = to_event(&me, seq, msg) {
 					let _ = run::or_kill(kill, events.send(ev)).await;
 				}
@@ -804,6 +818,9 @@ impl Shared {
 			events: &events,
 			caps: Vec::new(),
 		};
+		if rec.checkpoint {
+			self.copies.begin(job, &rec.executor, &events);
+		}
 		let flow = self.flow(job)?;
 		let mut sink = Sink::paced(self.tx.clone(), &rec.executor, job, flow, None);
 		let acks = Acks::new(&self.paths, job, acked, shown, true);
@@ -1014,6 +1031,10 @@ impl Origin {
 			}
 			return true;
 		}
+		// Its last copy may come after the job is over here.
+		if let JobMsg::Checkpoint(m) = frame.msg {
+			return self.s.copies.take(executor, frame.job, m);
+		}
 		let mut jobs = lock(&self.s.jobs);
 		let Some(e) = jobs
 			.get_mut(&frame.job)
@@ -1118,6 +1139,22 @@ impl Origin {
 			set_kill(&e.kill, Kill::Overflow);
 		}
 		true
+	}
+
+	/// Give `job` a copy of the checkpoint that `from` has here.
+	pub async fn copy_checkpoint(&self, from: JobId, job: JobId) -> Result<()> {
+		let (a, b) = (self.s.copies.store(from), self.s.copies.store(job));
+		tokio::task::spawn_blocking(move || a.copy_to(&b)).await?
+	}
+
+	/// The checkpoints of `jobs` are of no more use.
+	pub fn forget_checkpoints(&self, jobs: Vec<JobId>) {
+		self.s.copies.forget(jobs);
+	}
+
+	/// Remove every checkpoint but those of `jobs`.
+	pub fn keep_checkpoints(&self, jobs: &HashSet<JobId>) {
+		self.s.copies.keep_only(jobs);
 	}
 
 	/// Cancel one of this node's jobs. While the daemon stops, one that is left to the next daemon runs on.
@@ -1354,6 +1391,10 @@ impl Shared {
 			shared: req.shared,
 			detached: req.detach.is_some(),
 			window: false,
+			checkpoint: match &req.detach {
+				Some(d) if d.checkpoint => Some(self.copies.store(job).size()),
+				_ => None,
+			},
 		};
 		let ctx = Ctx {
 			job,
@@ -1421,6 +1462,20 @@ impl Shared {
 	fn path(&self) -> Arc<str> {
 		let locks = lock(&self.locks).clone();
 		locks.map_or_else(|| std::env::var("PATH").unwrap_or_default().into(), |l| l.path())
+	}
+
+	/// Where the folders of this node's own jobs are.
+	fn here_base(&self) -> PathBuf {
+		let cfg = self.cfg();
+		cfg.workdir(&self.paths).join(&cfg.name)
+	}
+
+	/// For the checkpoint of a job that runs here: its origin's side, and what its saving goes by.
+	fn saves_here(&self, job: JobId, events: &mpsc::Sender<JobEvent>) -> (Out, mpsc::Receiver<Saved>, Pace) {
+		let origin = self.cfg().name.clone();
+		let (out, rx) = self.copies.begin_here(job, &origin, events);
+		let (cfg, reachable) = (self.cfg.clone(), None);
+		(out, rx, Pace { cfg, origin, reachable })
 	}
 
 	/// Whether detached jobs run here under a keeper.
@@ -1491,9 +1546,12 @@ impl Shared {
 			e.limit = run::limit(self.own_limit(e.timeout_s));
 			e.limit.clone()
 		};
+		let base = self.here_base();
+		let folder = spec.checkpoint.map(|_| Folder::now(&Folder::of(&base, ctx.job)));
 		let sb = match &mode {
 			Mode::Sandbox(b) => Some(
 				Sandbox::new(b.clone(), &cfg.sandbox, root, ctx.job)
+					.with_dir(folder.clone())
 					.with_node(&cfg.name)
 					.with_state_dir(&self.paths.state_dir)
 					.with_timeout(cfg.jobs.max_runtime_s),
@@ -1549,11 +1607,27 @@ impl Shared {
 			},
 			None => taking.await,
 		};
-		let env;
+		let mut env;
 		let r = match taken {
 			// Held until the processes have ended.
 			Ok(Ok((held, _runner, wanted))) => {
+				let mut saves = None;
+				if let Some(size) = spec.checkpoint {
+					let (out, mut rx, pace) = self.saves_here(ctx.job, ctx.events);
+					let max = cfg.jobs.checkpoint_max_mb;
+					let got = checkpoint::begin(&base, (ctx.job, size), &out, &mut rx, max);
+					match run::or_kill(&mut kill, got).await {
+						Ok(Ok(f)) => saves = Some((f, out, rx, pace)),
+						r => {
+							timer.abort();
+							let _ = std::fs::remove_dir_all(Folder::of(&base, ctx.job));
+							let why = r.map_or_else(Stop::Kill, |r| Stop::Lost(r.err().unwrap_or_default()));
+							return self.over_here(ctx.job, Err(why)).map(|()| Outcome::Done);
+						}
+					}
+				}
 				env = held.env(j.launch.env.clone());
+				checkpoint::env(&mut env, folder.as_deref());
 				j.launch.env = &env;
 				limit.send_modify(run::Limit::began);
 				let kept = if spec.detached {
@@ -1568,18 +1642,25 @@ impl Shared {
 						locks: wanted,
 						gpus: held.gpus(),
 						runner: runner.map(|c| c.id.clone()),
+						checkpoint: spec.checkpoint.is_some(),
 					};
 					self.give(ctx, &j, &limit, here).await
 				} else {
 					None
 				};
-				match kept {
+				let saving = saves.map(|(f, out, rx, pace)| Saving::start(f, out, rx, pace));
+				let r = match kept {
 					Some(mut k) => {
 						timer.abort();
 						self.keep_following(ctx.job, &mut k, ctx.events, &mut kill).await
 					}
 					None => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
+				};
+				if let Some(saving) = saving {
+					timer.abort();
+					saving.end(r.as_ref().ok().copied().flatten()).await;
 				}
+				r
 			}
 			Ok(Err(refused)) => {
 				timer.abort();
@@ -1588,7 +1669,7 @@ impl Shared {
 			Err(k) => Err(Stop::Kill(k)),
 		};
 		timer.abort();
-		self.over_here(ctx.job, r).map(|()| Outcome::Done)
+		self.over_here(ctx.job, r.map(|_| ())).map(|()| Outcome::Done)
 	}
 
 	/// The `exclusive` locks and GPUs of a job run here, and its runner, as for a job from another node; or why this node
@@ -1732,11 +1813,15 @@ impl Shared {
 				detached: spec.detached,
 				instance,
 				ts_ms: spec.ts_ms,
+				checkpoint: spec.checkpoint.is_some(),
 				manifest: spec.manifest.clone(),
 			};
 			sent = rec.sent();
 			resume::save(&self.paths, ctx.job, &rec).context("keeping a record of the job")?;
 			acks = Some(Acks::new(&self.paths, ctx.job, 0, shown, false));
+		}
+		if spec.checkpoint.is_some() {
+			self.copies.begin(ctx.job, node, ctx.events);
 		}
 		let flow = Flow::new(spec.window);
 		self.update(ctx.job, |e| {
@@ -1796,6 +1881,7 @@ impl Shared {
 		let gone = |silent: Duration, heard| {
 			if !lock(&self.jobs).get(&ctx.job).is_some_and(|e| self.left(e)) {
 				self.given_up.add(ctx.job, node, spec.window, heard);
+				self.copies.stop(ctx.job);
 			}
 			Lost(format!("lost {node} for {} s", silent.as_secs()))
 		};

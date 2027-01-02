@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod admit;
+mod checkpoint;
 mod executor;
 pub mod fsx;
 mod given_up;
@@ -85,6 +86,7 @@ pub(crate) fn job_msg_name(msg: &JobMsg) -> &'static str {
 		JobMsg::Window { .. } => "Window",
 		JobMsg::Adjust { .. } => "Adjust",
 		JobMsg::Adjusted { .. } => "Adjusted",
+		JobMsg::Checkpoint(_) => "Checkpoint",
 	}
 }
 

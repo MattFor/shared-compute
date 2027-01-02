@@ -39,7 +39,7 @@ fn seen(n: &Node, keepers: bool) -> Vec<Seen> {
 }
 
 /// `kill -9` of the daemon of `n`, and of the links to it, but not of its keepers.
-fn crash(n: &Node) {
+pub(super) fn crash(n: &Node) {
 	let old = seen(n, false);
 	assert!(!old.is_empty(), "{} runs no daemon", n.name);
 	old.iter().for_each(Seen::kill);

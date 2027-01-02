@@ -53,6 +53,8 @@ at the start: they need `shared-compute daemon --restart`, and `shared-compute s
 | `lost_after_s`        | integer         | `300`     | Seconds without a word from its node after which a detached job with a retry left runs again elsewhere (0: at once). One without a retry left waits up to `detach_grace_s`. `jobs set` changes it for one job.                                                                                                                                                                    |
 | `detach_grace_s`      | integer         | `86400`   | The same for a detached job (`run --detach`) of a node outside groups, and how long its results wait here for that node. Such a job that runs here goes on this long while no daemon runs.                                                                                                                                                                                        |
 | `detach_log_mb`       | integer         | `1024`    | Most output kept of one detached job, in MB, on the node that asked and on the one that runs it. Output past it is dropped, and the job goes on. In an array it is for each job: 100 jobs may keep 100 times as much.                                                                                                                                                             |
+| `checkpoint_s`        | integer         | `300`     | How often the checkpoint of a job that runs here (`run --checkpoint`) goes to its origin, in seconds, when it changed.                                                                                                                                                                                                                                                            |
+| `checkpoint_max_mb`   | integer         | `1024`    | Largest checkpoint of one job, in MB, kept here for a job of this node or sent from here. Past it the older copy stays. `0`: no such job starts or runs here.                                                                                                                                                                                                                     |
 | `detach_held_jobs`    | integer         | `256`     | Most detached jobs that ended here and wait for a node that is away. While so many wait, this node takes no new detached job.                                                                                                                                                                                                                                                     |
 | `detach_min_free_gb`  | integer         | `5`       | While such a job waits, this node takes no new detached job with less free disk than this, in GB.                                                                                                                                                                                                                                                                                 |
 | `detach_days`         | integer         | `14`      | Days a detached job that ended stays listed, with its output.                                                                                                                                                                                                                                                                                                                     |
@@ -548,6 +550,8 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
 - `jobs.lost_after_s`: 0 to 604800
 - `jobs.detach_grace_s`: 60 to 604800
 - `jobs.detach_log_mb`: 1 to 65536
+- `jobs.checkpoint_s`: 30 to 86400
+- `jobs.checkpoint_max_mb`: 0 to 65536
 - `jobs.detach_held_jobs`: 1 to 65536
 - `jobs.detach_min_free_gb`: 1 to 65536
 - `jobs.detach_days`: 1 to 3650
@@ -620,7 +624,8 @@ After editing `config.toml` by hand, run `shared-compute daemon --reload` (on an
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl` (what this node stashed elsewhere),
   `notes.jsonl` (notes and removals), `mirrors.json`, `workspace/` (the last common state of each project and peer)
   `detached/` (mode 700: detached jobs, with their output, and until their end with their whole command),
-  `spool/` (mode 700: detached jobs that run here, with the output their node does not have yet) and `given-up/`
+  `spool/` (mode 700: detached jobs that run here, with the output their node does not have yet), `checkpoints/`
+  (mode 700: the saved state of jobs with `--checkpoint`) and `given-up/`
   (runs on a node that went silent, until it is heard again).
 - cache: `ws/` (workspaces), `stash/` (files held for others), `received/` (files sent here), `hashes.jsonl`,
   `workspace-bin/` (files a workspace pass removed or replaced); mode 700.

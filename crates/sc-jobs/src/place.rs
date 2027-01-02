@@ -4,7 +4,7 @@ use crate::admit::reserve;
 use crate::gpu;
 use sc_config::{CapabilityConfig, Config};
 use sc_proto::api::{Candidate, NodeStatus, RunRequest};
-use sc_proto::{CapState, Capability, Load, NodeInfo, PathInfo, Requirement};
+use sc_proto::{CapState, Capability, FEATURE_JOB_CHECKPOINT, Load, NodeInfo, PathInfo, Requirement};
 
 /// Most CPUs placement credits a node with, whatever it reports.
 const MAX_CPUS: u32 = 256;
@@ -179,6 +179,16 @@ fn score(
 			let runner = best_runner(&i.caps, needs);
 			c.runner = runner.map(|cap| cap.id.clone());
 			gpu_room(i, req, &gpu::needs(needs, runner), is_self, &mut c, &exclude, &not_now);
+			if req.detach.as_ref().is_some_and(|d| d.checkpoint) {
+				if let Some(r) = runner {
+					exclude(&mut c, format!("{} has no folder for a checkpoint", r.id));
+				} else if !is_self && !i.features.iter().any(|f| f == FEATURE_JOB_CHECKPOINT) {
+					exclude(
+						&mut c,
+						"takes no jobs with a checkpoint (too old, or jobs.checkpoint_max_mb is 0)".into(),
+					);
+				}
+			}
 			if req.sandbox && asks_root(needs) {
 				exclude(&mut c, crate::NO_ROOT.into());
 			}
@@ -541,6 +551,33 @@ mod tests {
 
 	fn get<'a>(c: &'a [Candidate], n: &str) -> &'a Candidate {
 		c.iter().find(|c| c.node == n).unwrap()
+	}
+
+	#[test]
+	fn a_checkpoint_needs_a_node_that_knows_it_and_no_runner() {
+		let vm = || cap("vm/windows", true, CapState::Ready);
+		let mut nodes = vec![
+			node("me", 4, vec![vm()]),
+			node("old", 4, vec![]),
+			node("new", 4, vec![vm()]),
+		];
+		nodes[2].info.features = vec![FEATURE_JOB_CHECKPOINT.into()];
+		let mut r = req(&[]);
+		r.detach = Some(sc_proto::api::Detach {
+			checkpoint: true,
+			..Default::default()
+		});
+		let c = place(&nodes, "me", &r, 0.0, &|_| false);
+		assert!(get(&c, "me").eligible && get(&c, "new").eligible);
+		let old = get(&c, "old");
+		assert!(!old.eligible && !old.later, "{old:?}");
+		assert!(
+			old.notes.iter().any(|n| n.contains("no jobs with a checkpoint")),
+			"{old:?}"
+		);
+		r.needs = vec!["vm/windows".into()];
+		let c = place(&nodes, "me", &r, 0.0, &|_| false);
+		assert!(c.iter().all(|c| !c.eligible), "{c:?}");
 	}
 
 	#[test]

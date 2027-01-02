@@ -77,6 +77,8 @@ pub const KEYS: &[Key] = &[
 	key_of("jobs.lost_after_s", Int(0, 604_800)),
 	key_of("jobs.detach_grace_s", Int(60, 604_800)),
 	key_of("jobs.detach_log_mb", Int(1, 65_536)),
+	key_of("jobs.checkpoint_s", Int(30, 86_400)),
+	shuts("jobs.checkpoint_max_mb", Int(0, 65_536)),
 	key_of("jobs.detach_held_jobs", Int(1, 65_536)),
 	key_of("jobs.detach_min_free_gb", Int(1, 65_536)),
 	key_of("jobs.detach_days", Int(1, 3650)),

@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+#[derive(Clone)]
 pub(crate) struct Live(watch::Sender<Arc<Config>>);
 
 impl Live {

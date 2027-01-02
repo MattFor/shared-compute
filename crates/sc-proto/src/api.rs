@@ -1090,6 +1090,10 @@ pub struct Detach {
 	pub quiet: bool,
 	/// Places before this node's waiting jobs with a lower one; at most [`PRIORITY_MAX`] either way.
 	pub priority: i32,
+	/// The command gets `SC_CHECKPOINT`, a folder that the next run finds again, and `SC_RUN` (DESIGN.md, Checkpoints).
+	pub checkpoint: bool,
+	/// Begin with the checkpoint of this job, which implies `checkpoint`. Not for an array.
+	pub checkpoint_from: Option<JobId>,
 }
 
 /// Highest `Detach.priority`; the lowest is its negative.

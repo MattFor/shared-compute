@@ -1,9 +1,10 @@
 //! The executor: runs jobs other nodes (or this one) asked for.
 
 use crate::admit::{self, Charge, Reading, Room};
+use crate::checkpoint::{self, Folder, Out, Pace, Saving};
 use crate::fsx::{self, HashCache, Incoming, MANIFEST_FILE};
 use crate::gpu::{self, Gpus};
-use crate::keep::{self, Control, Keepers, Orders, View};
+use crate::keep::{self, Control, Keepers, Orders, Said, View};
 use crate::live::Live;
 use crate::past::{self, Past};
 use crate::place::{asks_root, declared, own_device, runner_for};
@@ -20,7 +21,7 @@ use sc_config::{Admit, Config, GroupConfig, JobsConfig, Paths, SandboxMode, is_n
 use sc_proto::api::JobSummary;
 use sc_proto::{
 	BLOB_CHUNK, Capability, FileEntry, JobFrame, JobId, JobMsg, JobSpec, MAX_LIST_PARTS, MAX_SKEW_MS, MsgId,
-	Requirement, Sent, Slots, StashEntry, now_ms,
+	Requirement, Saved, Sent, Slots, StashEntry, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 /// A `Submit` older than this is refused.
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
@@ -208,6 +209,8 @@ struct Entry {
 	log: Option<Arc<Log>>,
 	/// Once it has a keeper: the job goes on without this daemon.
 	kept: Option<KeptAt>,
+	/// What its origin says of its checkpoint.
+	saves: Option<mpsc::Sender<Saved>>,
 }
 
 /// Where a job with a keeper is: the keeper's folder and what it was asked, and the job's scratch folder, if any.
@@ -752,6 +755,7 @@ impl Executor {
 						flow,
 						log,
 						kept: None,
+						saves: None,
 					},
 				);
 				drop(st);
@@ -772,6 +776,11 @@ impl Executor {
 					}
 				}
 				(Some(e), JobMsg::Window { taken, .. }) => e.flow.taken(taken),
+				(Some(e), JobMsg::Checkpoint(m)) => {
+					if let Some(to) = &e.saves {
+						let _ = to.try_send(m);
+					}
+				}
 				(Some(e), JobMsg::Adjust { timeout_s }) => {
 					e.timeout_s = (timeout_s > 0).then_some(timeout_s);
 					let timeout_s = e.time_limit(&self.s.cfg());
@@ -1099,6 +1108,7 @@ impl Shared {
 					control: kept.control(),
 					scratch: aside.clone(),
 				}),
+				saves: None,
 			},
 		);
 		tracing::info!("job {} of {origin} goes on under its keeper", job.short());
@@ -1278,6 +1288,15 @@ impl Shared {
 			return Err(crate::GROUP_SANDBOX_REFUSAL.into());
 		}
 		let runner = runner_for(&cfg, &needs);
+		if let Some(held) = spec.checkpoint {
+			let max = cfg.jobs.checkpoint_max_mb;
+			if max == 0 || runner.is_some() {
+				return Err("a job with a checkpoint does not run here".into());
+			}
+			if held > max.saturating_mul(1 << 20) {
+				return Err(format!("its checkpoint is past {max} MB (jobs.checkpoint_max_mb)").into());
+			}
+		}
 		let mode = sandbox::mode(&cfg, &self.path(), caps, spec.sandbox || group_sandbox, runner)?;
 		// Load mode queues a job that may wait until memory and load allow it (admission checks both).
 		let load = self.load();
@@ -1734,6 +1753,20 @@ impl Shared {
 				Err(e)
 			}
 		}
+	}
+
+	/// The other side of the checkpoint of `job` and what comes from there, and what its saving goes by.
+	fn saves(&self, origin: &str, job: JobId) -> (Out, mpsc::Receiver<Saved>, Pace) {
+		let (to, rx) = mpsc::channel(checkpoint::QUEUE);
+		if let Some(e) = lock(&self.st).jobs.get_mut(&job) {
+			e.saves = Some(to);
+		}
+		let pace = Pace {
+			cfg: self.cfg.clone(),
+			origin: origin.into(),
+			reachable: Some(self.reachable.clone()),
+		};
+		(Out::Far(self.tx.clone(), origin.into(), job), rx, pace)
 	}
 
 	fn mark_started(&self, job: JobId) {
@@ -2720,17 +2753,30 @@ async fn run_job<'a>(
 	}
 	drop(gate);
 
+	// A keeper's job leaves the folder to the next daemon.
+	let folder = spec.checkpoint.map(|_| Folder::of(&base, job));
+	let _folder = Scratch(folder.clone(), sink.log().cloned());
+	let mut saves = None;
+	if let Some(held) = spec.checkpoint {
+		let (out, mut rx, pace) = s.saves(origin, job);
+		let max = now.jobs.checkpoint_max_mb;
+		let got = checkpoint::begin(&base, (job, held), &out, &mut rx, max);
+		saves = Some((or_kill(&mut kill, got).await?.map_err(lost)?, out, rx, pace));
+	}
 	s.mark_started(job);
 	s.set_state(job, "running");
 	let cwd = if spec.no_inputs { "" } else { spec.cwd.as_str() };
-	let env = exclusive_guards.env(if matches!(mode, Mode::Runner) {
+	let mut env = exclusive_guards.env(if matches!(mode, Mode::Runner) {
 		BTreeMap::new()
 	} else {
 		spec.env.clone()
 	});
+	let folder = folder.map(|f| Folder::now(&f));
+	checkpoint::env(&mut env, folder.as_deref());
 	let sb = match &mode {
 		Mode::Sandbox(b) => Some(
 			Sandbox::new(b.clone(), &now.sandbox, &root, job)
+				.with_dir(folder)
 				.with_node(&now.name)
 				.with_state_dir(&s.paths.state_dir)
 				.with_timeout(boxed_s),
@@ -2796,6 +2842,7 @@ async fn run_job<'a>(
 			}
 		};
 	}
+	let saving = saves.map(|(f, out, rx, pace)| Saving::start(f, out, rx, pace));
 	let r = match &mut kept {
 		Some(k) => {
 			// The keeper has the time limit.
@@ -2817,6 +2864,9 @@ async fn run_job<'a>(
 		slots = None;
 		s.ended.notify_one();
 	}
+	if let Some(saving) = saving {
+		saving.end(r.as_ref().ok().copied().flatten()).await;
+	}
 	r?;
 	// The limit is for the command: its results come back however long that takes, and one that fired after the
 	// command ended (its output drain, a sandbox's cleanup, `Exited` waiting to go out) stops nothing.
@@ -2836,7 +2886,7 @@ async fn run_job<'a>(
 	bring_back(s, job, (origin, group), &spec, folder, slots, &mut kill, sink).await
 }
 
-/// Send what a job's keeper says, until the job is over.
+/// Send what a job's keeper says, until the job is over: the exit code of its command, if this read it.
 async fn follow(
 	s: &Shared,
 	job: JobId,
@@ -2844,8 +2894,9 @@ async fn follow(
 	kept: &mut View,
 	sink: &Sink,
 	kill: &mut KillRx,
-) -> Result<(), Stop> {
-	let Some(log) = sink.log() else { return Ok(()) };
+) -> Result<Option<i32>, Stop> {
+	let mut code = None;
+	let Some(log) = sink.log() else { return Ok(code) };
 	loop {
 		sc_config::fault::inject("follow");
 		// The output is on disk: what the origin does not take waits there, until the command ended.
@@ -2853,11 +2904,16 @@ async fn follow(
 		match kept.next(kill).await {
 			Ok(new) => {
 				for (said, pos) in new {
+					if let Said::Msg(m) = &said
+						&& let JobMsg::Exited { code: c, .. } = **m
+					{
+						code = c;
+					}
 					log.tape(said, pos);
 				}
 				log.go(&s.tx, origin, job);
 			}
-			Err(how) => return how,
+			Err(how) => return how.map(|()| code),
 		}
 	}
 }
@@ -2881,6 +2937,11 @@ async fn go_on<'a>(
 	} = t;
 	let (spec, root) = (Arc::new(h.spec), h.root);
 	let own = if spec.no_inputs { Some(root.clone()) } else { None };
+	let folder = root.parent().filter(|_| spec.checkpoint.is_some());
+	let folder = folder.map(|base| Folder::of(base, job));
+	if let Some(f) = folder.as_ref().filter(|_| left.end.is_some() || claim.ws.is_none()) {
+		let _ = fs::remove_dir_all(f);
+	}
 	match left.end {
 		Some(JobMsg::Error { reason, lost: true }) => return Err(lost(reason)),
 		Some(JobMsg::Error { reason, .. }) => return Err(fail(reason)),
@@ -2915,9 +2976,16 @@ async fn go_on<'a>(
 			}),
 		),
 	});
+	let saving = folder.map(|f| {
+		let (out, rx, pace) = s.saves(origin, job);
+		Saving::start(Folder::again(f), out, rx, pace)
+	});
 	let r = follow(s, job, origin, &mut kept, sink, &mut kill).await;
 	drop((claim.runner, claim.guards, slots));
 	s.ended.notify_one();
+	if let Some(saving) = saving {
+		saving.end(r.as_ref().ok().copied().flatten()).await;
+	}
 	r?;
 	let hashes = match spec.no_inputs {
 		true => HashCache::memory(),
@@ -3556,7 +3624,9 @@ fn clear_scratch(workdir: &Path, but: &[JobId]) {
 	let dirs = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten();
 	for e in dirs(workdir).flat_map(|o| dirs(&o.path())) {
 		let name = e.file_name().to_string_lossy().into_owned();
-		if let Some(job) = name.strip_prefix(SCRATCH)
+		if let Some(job) = name
+			.strip_prefix(SCRATCH)
+			.or_else(|| name.strip_prefix(checkpoint::FOLDER))
 			&& !but.iter().any(|j| j.to_string() == job)
 		{
 			let _ = fs::remove_dir_all(e.path());

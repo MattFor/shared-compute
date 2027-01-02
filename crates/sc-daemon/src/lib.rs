@@ -381,6 +381,9 @@ async fn serve(
 		let (dir, mb) = (paths.detached(), cfg.jobs.detach_log_mb);
 		tokio::task::spawn_blocking(move || detached::Detached::load(dir, mb)).await?
 	};
+	if let Some(jobs) = detached.may_go_on() {
+		origin.keep_checkpoints(&jobs);
+	}
 	let stash = Arc::new(Stash::new(cfg.clone(), paths.clone(), stash_tx));
 	let prober = Arc::new(Mutex::new(prober));
 	// Never gossip a placeholder: a restarted introducer that listed no peers would make others forget the

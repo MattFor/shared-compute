@@ -265,7 +265,7 @@ pub(crate) async fn run(dir: &Path) -> Result<()> {
 	timer.abort();
 	watcher.abort();
 	let how = match r {
-		Ok(()) => How::Done,
+		Ok(_) => How::Done,
 		Err(Stop::Kill(Kill::Orphan)) if alone.load(Ordering::Relaxed) => {
 			How::Lost("no daemon ran on this node for jobs.detach_grace_s, killed".into())
 		}

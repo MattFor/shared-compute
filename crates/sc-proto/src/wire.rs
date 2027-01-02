@@ -56,6 +56,8 @@ pub const FEATURE_JOB_WINDOW: &str = "job_window";
 pub const FEATURE_HANDOFF_PLAN: &str = "handoff_plan";
 /// `NodeInfo.features`: reads `JobMsg::Adjust`.
 pub const FEATURE_JOB_ADJUST: &str = "job_adjust";
+/// `NodeInfo.features`: runs jobs with `JobSpec.checkpoint` (DESIGN.md, Jobs, Checkpoints).
+pub const FEATURE_JOB_CHECKPOINT: &str = "job_checkpoint";
 
 /// The opening frame of a link.
 #[derive(Clone, Debug, Serialize, Deserialize)]

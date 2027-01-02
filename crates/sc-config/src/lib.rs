@@ -142,6 +142,10 @@ impl Paths {
 	pub fn given_up(&self) -> PathBuf {
 		self.state_dir.join("given-up")
 	}
+	/// The copies of the checkpoints of this node's detached jobs, a folder each.
+	pub fn checkpoints(&self) -> PathBuf {
+		self.state_dir.join("checkpoints")
+	}
 	/// Detached jobs and arrays of this node, a folder each.
 	pub fn detached(&self) -> PathBuf {
 		self.state_dir.join("detached")
@@ -350,6 +354,10 @@ pub struct JobsConfig {
 	pub detach_grace_s: u64,
 	/// Most output kept of one detached job, in MB, here and where it runs.
 	pub detach_log_mb: u64,
+	/// How often the checkpoint of a job that runs here goes to its origin, in seconds, when it changed.
+	pub checkpoint_s: u64,
+	/// Largest checkpoint taken from a job or sent for one here, in MB; 0: no job with `--checkpoint`.
+	pub checkpoint_max_mb: u64,
 	/// Most detached jobs that ended here and wait for their origin, before a new one is refused.
 	pub detach_held_jobs: u32,
 	/// While one waits so, refuse a detached job that finds less free disk than this, in GB.
@@ -439,6 +447,8 @@ impl Default for JobsConfig {
 			lost_after_s: 300,
 			detach_grace_s: 86_400,
 			detach_log_mb: 1024,
+			checkpoint_s: 300,
+			checkpoint_max_mb: 1024,
 			detach_held_jobs: 256,
 			detach_min_free_gb: 5,
 			detach_days: 14,

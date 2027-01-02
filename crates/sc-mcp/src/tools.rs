@@ -159,6 +159,11 @@ pub(crate) fn list() -> Value {
 					gets one message at its end. Returns its id at once, for job_result from any session."),
 				"retries": {"type": "integer", "minimum": 0, "description": "With detach: runs after the first when \
 					its machine was lost. The command must bear running twice."},
+				"checkpoint": boolean("With detach: the command gets SC_CHECKPOINT, a folder that its next run finds \
+					again on whichever machine, and SC_RUN, the number of its run from 1. Write a new file there and \
+					rename it. One retry unless `retries` says otherwise."),
+				"checkpoint_from": string("With detach: begin with the checkpoint of this job, which did not exit \
+					with 0. Implies checkpoint; not with items."),
 				"items": strings("With detach: an array, one job for each item, up to 10,000. Each has the item in \
 					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
 					`outputs`."),
@@ -659,8 +664,15 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				for j in strs(args, "after") {
 					after.push(resolve_job(&mut c, &j).await?);
 				}
+				let checkpoint_from = match s(args, "checkpoint_from") {
+					Some(j) => Some(resolve_job(&mut c, &j).await?),
+					None => None,
+				};
+				let checkpoint = flag(args, "checkpoint", false) || checkpoint_from.is_some();
 				req.detach = Some(Detach {
-					retries: whole(args, "retries")?.unwrap_or(0),
+					checkpoint,
+					checkpoint_from,
+					retries: whole(args, "retries")?.unwrap_or(checkpoint.into()),
 					items: strs(args, "items"),
 					parallel: whole(args, "parallel")?.unwrap_or(0),
 					priority: priority(args)?.unwrap_or(0),
@@ -671,11 +683,23 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				});
 				return jobs::detach(&mut c, req).await;
 			}
-			if ["retries", "items", "parallel", "priority", "lost_after_s", "after"]
-				.iter()
-				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+			if [
+				"retries",
+				"items",
+				"parallel",
+				"priority",
+				"lost_after_s",
+				"after",
+				"checkpoint_from",
+			]
+			.iter()
+			.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+				|| flag(args, "checkpoint", false)
 			{
-				bail!("retries, items, parallel, priority, lost_after_s and after go with detach: true");
+				bail!(
+					"retries, items, parallel, priority, lost_after_s, after, checkpoint and checkpoint_from go with \
+					 detach: true"
+				);
 			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;
