@@ -47,6 +47,8 @@ const MAX_BAD_NEEDS: usize = 3;
 /// A gap asked for and not filled this long is asked for again: the `Resume` or what it brought went on a link that
 /// dropped.
 const REASK: Duration = Duration::from_secs(5);
+/// How long an `Error` may still answer a question asked before the one that names the `Submit`.
+const DOUBT: Duration = Duration::from_secs(5);
 /// How long a `Submit` may take to reach an executor that restarted meanwhile: custody sends it again until then.
 const SUBMIT_WAIT: Duration = Duration::from_secs(30);
 /// How long [`Origin::adjust`] waits for the executor's answer.
@@ -103,7 +105,7 @@ struct Entry {
 	/// The `Submit` of a detached job, for a question about it.
 	sent: Option<Sent>,
 	/// What the executor said of a job that it does not have, before it was asked whether the job ever began there.
-	doubt: Option<JobMsg>,
+	doubt: Option<(JobMsg, Instant)>,
 	/// What is under way to the executor.
 	flow: Arc<Flow>,
 	frames: Option<FrameQ>,
@@ -1089,7 +1091,13 @@ impl Origin {
 				JobMsg::Rejected { never, .. } => !never && e.moved.is_some(),
 				_ => false,
 			} {
-			if let Some(first) = e.doubt.take() {
+			// The answer to an older question may come first, and it is an `Error` too. An older node says nothing else, and
+			// is asked again now and then.
+			let late = |t: &Instant| matches!(frame.msg, JobMsg::Error { .. }) && t.elapsed() < DOUBT;
+			if e.doubt.as_ref().is_some_and(|(_, t)| late(t)) {
+				return true;
+			}
+			if let Some((first, _)) = e.doubt.take() {
 				frame.msg = first;
 			} else {
 				let msg = JobMsg::Window { taken: 0, sent: e.sent };
@@ -1099,7 +1107,7 @@ impl Origin {
 					msg,
 				};
 				if self.s.tx.try_send((executor.into(), ask)).is_ok() {
-					e.doubt = Some(frame.msg);
+					e.doubt = Some((frame.msg, Instant::now()));
 					return true;
 				}
 			}
@@ -2005,6 +2013,10 @@ impl Shared {
 			Ok(Ok((held, _runner, wanted))) => {
 				let mut saves = None;
 				if let Some(size) = spec.checkpoint {
+					if let Err(why) = checkpoint::room(&base, size.saturating_mul(2), &cfg) {
+						timer.abort();
+						return Ok(Outcome::Rejected(Refusal::later(format!("its checkpoint: {why}"))));
+					}
 					let (out, mut rx, pace) = self.saves_here(ctx.job, ctx.events);
 					let max = cfg.jobs.checkpoint_max_mb;
 					let got = checkpoint::begin(&base, (ctx.job, size), &out, &mut rx, max);
@@ -2342,6 +2354,13 @@ impl Shared {
 						// The next node may run it here or without a record.
 						if acks.is_some() {
 							self.unheld(ctx.job);
+						}
+						// Its inputs may be what ends the daemon there: this counts, as files that do not arrive.
+						if never {
+							bail!(Unstarted {
+								why: format!("{node}: {}", said(&reason)),
+								lost: true
+							})
 						}
 						return Ok(Outcome::Rejected(Refusal {
 							why: said(&reason),

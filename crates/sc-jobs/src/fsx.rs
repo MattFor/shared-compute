@@ -6,6 +6,7 @@ use sc_proto::FileEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -120,11 +121,60 @@ pub fn open_nofollow(p: &Path) -> io::Result<fs::File> {
 	os::open_nofollow(p)
 }
 
+/// Open the regular file `rel` under `root`, through no link on the way: a job may live that swaps folders for links.
+pub fn open_in(root: &Path, rel: &str) -> io::Result<fs::File> {
+	let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+	os::Dir::open(root)?.down(dir)?.file(name.as_ref())
+}
+
+/// What the link `rel` under `root` says, as [`open_in`] gets there.
+pub(crate) fn target_in(root: &Path, rel: &str) -> io::Result<PathBuf> {
+	let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+	os::Dir::open(root)?.down(dir)?.target(name.as_ref())
+}
+
+/// Call `visit` with each name below `root`, sorted in each folder, with the folder that holds it and its path when that
+/// is UTF-8: true goes down into it. No link is followed, whatever a job does meanwhile. A folder gives at most `most`
+/// names, and one that is gone gives none.
+pub(crate) fn tree(
+	root: &Path,
+	most: usize,
+	mut visit: impl FnMut(&os::Dir, &OsStr, Option<&str>) -> Result<bool>,
+) -> Result<()> {
+	let top = os::Dir::open(root).with_context(|| format!("reading {}", root.display()))?;
+	let mut dirs = vec![String::new()];
+	while let Some(rel) = dirs.pop() {
+		// From the top each time: a handle for each folder that waits could use up all there are.
+		let names = top.down(&rel).and_then(|d| Ok((d.names(most)?, d)));
+		let (mut names, dir) = match names {
+			Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.is_empty() => continue,
+			r => r.with_context(|| format!("reading {rel:?} in {}", root.display()))?,
+		};
+		names.sort();
+		let mut below = Vec::new();
+		for name in names {
+			let path = name.to_str().map(|n| match &*rel {
+				"" => n.to_string(),
+				rel => format!("{rel}/{n}"),
+			});
+			if visit(&dir, &name, path.as_deref())? {
+				below.extend(path);
+			}
+		}
+		dirs.extend(below.into_iter().rev());
+	}
+	Ok(())
+}
+
 /// SHA-256 of a file's contents.
 pub fn hash_file(p: &Path) -> io::Result<[u8; 32]> {
-	let mut f = open_nofollow(p)?;
+	hash_open(&mut open_nofollow(p)?)
+}
+
+/// SHA-256 of what is left to read of `f`.
+pub(crate) fn hash_open(f: &mut fs::File) -> io::Result<[u8; 32]> {
 	let mut h = Sha256::new();
-	io::copy(&mut f, &mut h)?;
+	io::copy(f, &mut h)?;
 	Ok(h.finalize().into())
 }
 
@@ -196,6 +246,16 @@ impl HashCache {
 
 	/// The hash of the regular file at `abs` whose metadata is `meta`, from the cache when the stamp matches.
 	pub fn hash(&mut self, abs: &Path, meta: &fs::Metadata) -> io::Result<[u8; 32]> {
+		self.hash_with(abs, meta, || hash_file(abs))
+	}
+
+	/// [`HashCache::hash`], by `read` when the cache does not have it.
+	pub(crate) fn hash_with(
+		&mut self,
+		abs: &Path,
+		meta: &fs::Metadata,
+		read: impl FnOnce() -> io::Result<[u8; 32]>,
+	) -> io::Result<[u8; 32]> {
 		let key = abs.to_string_lossy().into_owned();
 		let stamp = Stamp::of(meta);
 		self.seen.insert(key.clone());
@@ -204,7 +264,7 @@ impl HashCache {
 		{
 			return Ok(*h);
 		}
-		let h = hash_file(abs)?;
+		let h = read()?;
 		self.map.insert(key, (stamp, h));
 		Ok(h)
 	}

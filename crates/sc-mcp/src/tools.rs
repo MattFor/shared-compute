@@ -9,7 +9,10 @@
 
 use crate::fence::Fence;
 use crate::jobs::{self, Progress, TAIL_LINES};
-use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
+use crate::{
+	Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, takes_checkpoints,
+	unexpected,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
@@ -712,6 +715,9 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					None => None,
 				};
 				let checkpoint = flag(args, "checkpoint", false) || checkpoint_from.is_some();
+				if checkpoint {
+					takes_checkpoints(&mut c).await?;
+				}
 				req.detach = Some(Box::new(Detach {
 					checkpoint,
 					checkpoint_from,

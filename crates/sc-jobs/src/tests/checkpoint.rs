@@ -16,7 +16,7 @@ struct Here {
 fn here(max_mb: u64) -> Here {
 	let tmp = tempfile::tempdir().unwrap();
 	let mut cfg = Config::default();
-	cfg.jobs.checkpoint_max_mb = max_mb;
+	(cfg.jobs.checkpoint_max_mb, cfg.jobs.detach_min_free_gb) = (max_mb, 0);
 	let cfg = Live::new(Arc::new(cfg));
 	let (tx, mut rx) = mpsc::channel::<(String, JobFrame)>(1_000);
 	let (out, frames) = mpsc::unbounded_channel();
@@ -238,8 +238,13 @@ async fn past_a_limit_the_older_copy_stays_and_the_log_says_so() {
 	};
 	assert!(h.copies.take("b", h.job, list(1, vec![big.clone()])));
 	assert!(matches!(h.answer().await, Saved::Refused { n: 1, .. }));
+	let t = Instant::now();
 	assert!(h.copies.take("b", h.job, list(2, vec![big])));
 	assert!(matches!(h.answer().await, Saved::Refused { n: 2, .. }));
+	assert!(
+		t.elapsed() > LISTS / 2,
+		"a node sends a list now and then, not as fast as it can"
+	);
 	let log = h.log();
 	assert_eq!(log.lines().count(), 1, "{log}");
 	assert!(log.contains("its 3 MB are past 1 MB"), "{log}");
@@ -312,7 +317,7 @@ fn what_was_set_aside_outlives_the_file() {
 	let sent = serve(&f.root.join(OUT), &[piece]);
 	assert!(matches!(&sent[..], [Saved::Data { data, .. }] if data == b"1"));
 	// The folder itself is gone: no copy, not an empty one.
-	f.kept = files;
+	f.kept = Some(files);
 	fs::remove_dir(Folder::now(&f.root)).unwrap();
 	f.take(1).unwrap_err();
 }
@@ -327,4 +332,118 @@ async fn a_copy_for_another_job_is_its_own() {
 	assert_eq!(b.list()[0].path, "step");
 	assert_eq!(fs::read_dir(b.files()).unwrap().count(), 1);
 	a.copy_to(&b).unwrap_err();
+}
+
+/// A sandboxed job has fewer rights than the daemon that reads its folder.
+#[test]
+fn a_folder_swapped_for_a_link_leads_nowhere() {
+	let tmp = tempfile::tempdir().unwrap();
+	let (secret, mut f) = (tmp.path().join("secret"), Folder::new(tmp.path().join("f")).unwrap());
+	fs::create_dir(&secret).unwrap();
+	fs::write(secret.join("x"), "key").unwrap();
+	let now = Folder::now(&f.root);
+	let (a, away) = (now.join("a"), tmp.path().join("away"));
+	fs::create_dir(&a).unwrap();
+	fs::write(a.join("x"), "1").unwrap();
+	let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let swaps = {
+		let (stop, a, away, secret) = (stop.clone(), a.clone(), away.clone(), secret.clone());
+		std::thread::spawn(move || {
+			while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+				fs::rename(&a, &away).unwrap();
+				os::symlink(secret.to_str().unwrap(), &a).unwrap();
+				fs::remove_file(&a).unwrap();
+				fs::rename(&away, &a).unwrap();
+			}
+		})
+	};
+	let bad = Sha256::digest(b"key").to_vec();
+	let mut whole = 0;
+	for _ in 0..3_000 {
+		f.hashes.clear();
+		if let Ok(Some(files)) = f.take(1) {
+			assert!(files.iter().all(|e| e.hash != bad), "{files:?}");
+			whole += u32::from(files.iter().any(|e| e.path == "a/x"));
+		}
+		assert!(!f.root.join(OUT).join(hex::encode(&bad)).exists());
+		f.clear();
+	}
+	stop.store(true, std::sync::atomic::Ordering::Relaxed);
+	swaps.join().unwrap();
+	assert!(whole > 0);
+}
+
+#[tokio::test]
+async fn trouble_here_says_nothing_of_the_copy_at_the_origin() {
+	let tmp = tempfile::tempdir().unwrap();
+	let f = Folder::new(tmp.path().join("f")).unwrap();
+	let out = f.root.join(OUT);
+	let ((to_origin, mut asked), (to_run, mut rx)) = (mpsc::channel(9), mpsc::channel(9));
+	let run = tokio::spawn(async move { restore(f, &Out::Near(to_origin), &mut rx, 1).await.map(|_| ()) });
+	assert_eq!(asked.recv().await, Some(Saved::Want));
+	let step = entry("step", b"1");
+	to_run.send(list(0, vec![step.clone()])).await.unwrap();
+	assert!(matches!(asked.recv().await, Some(Saved::Ask { .. })));
+	// As a full disk does: nothing can be written there.
+	fs::remove_dir(out).unwrap();
+	let data = Saved::Data {
+		hash: step.hash,
+		offset: 0,
+		data: b"1".to_vec(),
+	};
+	to_run.send(data).await.unwrap();
+	run.await.unwrap().unwrap_err();
+	assert_eq!(asked.recv().await, None, "no word against the copy");
+
+	// Nor does that word cost a copy that is sound.
+	let mut h = here(1);
+	h.run(1, |d| fs::write(d.join("step"), "1").unwrap()).await;
+	h.copies.begin(h.job, "b", &h.events);
+	let why = "it does not read".to_string();
+	assert!(h.copies.take("b", h.job, Saved::Refused { n: 0, why }));
+	assert!(h.copies.take("b", h.job, Saved::Want));
+	assert!(matches!(h.answer().await, Saved::List { n: 0, files, .. } if files.len() == 1));
+	assert_eq!(h.log(), "");
+}
+
+#[test]
+fn a_file_that_does_not_read_never_makes_an_unknown_copy_smaller() {
+	if os::is_root() {
+		eprintln!("skipped: root reads every file");
+		return;
+	}
+	let tmp = tempfile::tempdir().unwrap();
+	let mut f = Folder::new(tmp.path().join("f")).unwrap();
+	let (step, other) = (Folder::now(&f.root).join("step"), Folder::now(&f.root).join("other"));
+	fs::write(&step, "1").unwrap();
+	let first = f.take(1).unwrap().unwrap();
+	fs::write(&step, "22").unwrap();
+	sc_config::set_mode(&step, 0).unwrap();
+	fs::write(&other, "3").unwrap();
+	// After a restart this daemon does not know what the origin has.
+	let why = Folder::again(f.root.clone()).take(1).unwrap_err();
+	assert!(why.contains("step changed while it was read"), "{why}");
+	f.kept = Some(first.clone());
+	let files = f.take(1).unwrap().unwrap();
+	assert_eq!(files.iter().map(|f| &*f.path).collect::<Vec<_>>(), ["other", "step"]);
+	assert_eq!(files[1], first[0], "the version before");
+}
+
+#[tokio::test]
+async fn a_copy_leaves_the_free_space_that_the_config_asks_for() {
+	let mut h = here(1);
+	h.run(1, |d| fs::write(d.join("step"), "1").unwrap()).await;
+	let mut cfg = Config::default();
+	cfg.jobs.detach_min_free_gb = 1 << 30;
+	h.cfg.set(Arc::new(cfg));
+	h.run(1, |d| fs::write(d.join("step"), "2").unwrap()).await;
+	let log = h.log();
+	assert_eq!(log.matches("(jobs.detach_min_free_gb)").count(), 1, "{log}");
+	// What is here already needs no room.
+	h.run(1, |d| {
+		assert_eq!(fs::read(d.join("step")).unwrap(), b"1");
+		fs::rename(d.join("step"), d.join("moved")).unwrap();
+	})
+	.await;
+	assert_eq!(h.held(), ["moved"]);
 }

@@ -249,7 +249,10 @@ such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no 
 The checkpoint of a job goes to its origin, which takes it only from the node that it gave the current run to, and sends
 it back only to such a node. Its files lie under their hashes in a folder of mode 700, so no path of the other node is used
 there. Each side checks the size (`jobs.checkpoint_max_mb`), the count (10,000), the hashes, and the paths and links as it
-does for results. A checkpoint is data of the last run: a later run on another node reads what a node before it wrote.
+does for results. No copy is taken that would leave less than `jobs.detach_min_free_gb` free, and a node cannot make the
+origin remove one: the origin hashes it first. The daemon reads the folder of a running sandboxed job, and the results in
+a workspace that such jobs share, through open folders and no links, so a job cannot lead it to other files. A checkpoint
+is data of the last run: a later run on another node reads what a node before it wrote.
 
 `run --cache` keeps the output and the result files of a job that ended with 0 on the node that asked, in
 `<state>/results/` (folders of mode 700, files of mode 600), at most `jobs.cache_gb` in all. Output that shows a secret is

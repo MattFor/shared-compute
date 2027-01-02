@@ -1066,7 +1066,7 @@ impl Log {
 								Ok(None)
 							};
 						};
-						read_at(&root.join(&p), offset, len)
+						read_from(fsx::open_in(root, &p), offset, len)
 							.map(Some)
 							.map_err(|e| format!("reading {} again: {e}", p.escape_debug()))
 					};
@@ -1097,7 +1097,11 @@ impl Log {
 
 /// `len` bytes of `p` from `offset`, never through a link.
 pub(crate) fn read_at(p: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
-	let mut f = fsx::open_nofollow(p)?;
+	read_from(fsx::open_nofollow(p), offset, len)
+}
+
+fn read_from(f: std::io::Result<fs::File>, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+	let mut f = f?;
 	f.seek(SeekFrom::Start(offset))?;
 	let mut data = vec![0; len];
 	f.read_exact(&mut data)?;

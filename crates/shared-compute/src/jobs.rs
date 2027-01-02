@@ -65,6 +65,9 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			None => None,
 		};
 		let checkpoint = a.checkpoint || checkpoint_from.is_some();
+		if checkpoint {
+			sc_mcp::takes_checkpoints(&mut c).await?;
+		}
 		let retries = a.retries.unwrap_or(checkpoint.into());
 		let parallel = a.parallel;
 		req.detach = Some(Box::new(Detach {

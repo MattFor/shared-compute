@@ -31,6 +31,30 @@ pub fn open_nofollow(p: &Path) -> std::io::Result<std::fs::File> {
 	refuse_link(no_follow(std::fs::OpenOptions::new().read(true)).open(p)?)
 }
 
+/// What a name in a [`Dir`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+	/// A regular file.
+	File,
+	/// A folder.
+	Dir,
+	/// A symlink or another reparse point.
+	Link,
+	/// A socket, a pipe, a device.
+	Other,
+}
+
+/// The refusal of a path part that would lead out of a [`Dir`].
+fn up(part: &str) -> std::io::Result<()> {
+	match part {
+		".." => Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidInput,
+			"leaves the folder",
+		)),
+		_ => Ok(()),
+	}
+}
+
 /// Room on one file system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskSpace {

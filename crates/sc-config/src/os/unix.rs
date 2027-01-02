@@ -1,7 +1,10 @@
 //! Unix (Linux, macOS, Android): modes, owners, `O_NOFOLLOW`, `statvfs`, process groups.
 
 use anyhow::{Context, Result, bail};
-use std::fs::{DirBuilder, Metadata, OpenOptions};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +63,82 @@ pub fn no_follow(o: &mut OpenOptions) -> &mut OpenOptions {
 /// Check a file opened with `no_follow`: nothing to do here, `O_NOFOLLOW` already refused a link.
 pub fn refuse_link(f: std::fs::File) -> std::io::Result<std::fs::File> {
 	Ok(f)
+}
+
+/// A folder held open. What is in it is reached from the handle and through no link, so a process that swaps a part of
+/// the path meanwhile leads nowhere else.
+pub struct Dir(rustix::fd::OwnedFd);
+
+const FOLDER: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
+
+impl Dir {
+	/// The folder `p`, whose own path is trusted.
+	pub fn open(p: &Path) -> std::io::Result<Self> {
+		Ok(Self(rustix::fs::open(p, FOLDER, Mode::empty())?))
+	}
+
+	/// The folder `rel` (`/`-separated) below this one; empty: this one.
+	pub fn down(&self, rel: &str) -> std::io::Result<Self> {
+		let mut d = Self(self.0.try_clone()?);
+		for part in rel.split('/').filter(|p| !p.is_empty()) {
+			super::up(part)?;
+			d = Self(rustix::fs::openat(
+				&d.0,
+				part,
+				FOLDER | OFlags::NOFOLLOW,
+				Mode::empty(),
+			)?);
+		}
+		Ok(d)
+	}
+
+	/// The names in it, at most `most`.
+	pub fn names(&self, most: usize) -> std::io::Result<Vec<OsString>> {
+		let all = rustix::fs::Dir::read_from(&self.0)?.map(|e| e.map(|e| e.file_name().to_bytes().to_vec()));
+		all.filter(|n| !matches!(n.as_deref(), Ok(b"." | b"..")))
+			.take(most)
+			.map(|n| Ok(OsString::from_vec(n?)))
+			.collect()
+	}
+
+	/// What `name` is.
+	pub fn kind(&self, name: &OsStr) -> std::io::Result<super::Kind> {
+		let st = rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+		Ok(match FileType::from_raw_mode(st.st_mode as _) {
+			FileType::RegularFile => super::Kind::File,
+			FileType::Directory => super::Kind::Dir,
+			FileType::Symlink => super::Kind::Link,
+			_ => super::Kind::Other,
+		})
+	}
+
+	/// Open the regular file `name` for reading.
+	pub fn file(&self, name: &OsStr) -> std::io::Result<File> {
+		// A pipe in its place must not hold the open.
+		let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+		let f = File::from(rustix::fs::openat(&self.0, name, how, Mode::empty())?);
+		if !f.metadata()?.is_file() {
+			return Err(std::io::Error::other("is no regular file"));
+		}
+		Ok(f)
+	}
+
+	/// What the link `name` says.
+	pub fn target(&self, name: &OsStr) -> std::io::Result<PathBuf> {
+		let to = rustix::fs::readlinkat(&self.0, name, Vec::new())?;
+		Ok(OsStr::from_bytes(to.to_bytes()).into())
+	}
+
+	/// Make `to` another name of what `name` is, a link itself included.
+	pub fn hard_link(&self, name: &OsStr, to: &Path) -> std::io::Result<()> {
+		Ok(rustix::fs::linkat(
+			&self.0,
+			name,
+			rustix::fs::CWD,
+			to,
+			AtFlags::empty(),
+		)?)
+	}
 }
 
 /// `(mtime s, mtime ns, ctime s, ctime ns, inode)`: what tells a changed file from an unchanged one.

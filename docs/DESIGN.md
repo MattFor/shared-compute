@@ -732,7 +732,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   writes, and so does one through a runner, which has a copy of its own behind the folder. A lock entry that no job
   uses and that remembers no sync is dropped. A shared job never returns
   changed files (`return_changed` is refused), only what matches `outputs`. It can write into the folder: jobs that
-  write the same path disturb each other, which is the asker's to avoid. An older executor ignores the field and runs
+  write the same path disturb each other, which is the asker's to avoid. Results are read while such jobs run, and a
+  sandboxed one has fewer rights than the daemon. So each folder is opened relative to the handle of the one above it, and
+  no link is followed (`os::Dir`). An older executor ignores the field and runs
   them one after the other.
 - **Drain**: `shared-compute drain` (`Drain { on }`) makes a node refuse new jobs, its own agents' too, with
   `this node takes no new jobs (draining)`. Queued jobs are refused at once, so their origins place them elsewhere;
@@ -834,7 +836,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     folder. The daemon adds its instance to that list at its start, and a job before its command begins without a keeper,
     or before its folder goes while its origin has not acknowledged the end. A list that does not read or cannot be
     written, or has 50,000 lines, begins again and says nothing of the daemons before. In every other case the answer is
-    `Error`, a lost run: twice is worse than a failure. After `never` the executor refuses a `Submit` of the job up to that
+    `Rejected` without `never`, a lost run: twice is worse than a failure. An `Error` within 5 s of the question may be the
+    answer to an older one and is passed over. A job that got `never` three times failed: its inputs may be what ends the
+    daemon. After `never` the executor refuses a `Submit` of the job up to that
     `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
 
     DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
@@ -891,18 +895,27 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       and `list`, the paths, sizes, modes and links (CBOR). A new copy brings its missing contents first, each checked
       against its hash; then `list` is replaced by rename, and contents that it does not name go. So a transfer that
       breaks at any point leaves the copy before, and an unchanged file is never sent again. No path of another node is
-      ever a path here. `checkpoint_max_mb` is for each job, and nothing bounds their sum.
+      ever a path here.
     - **Saving**: every `jobs.checkpoint_s` of the executor (300, 30 to 86400), when something changed, and at the end of a
-      run that did not exit with 0, before its last frame, while the origin is reachable and the transfer moves (30 s
-      without an answer end it). The executor puts a hard link (else a copy) of each new file aside in
+      run that did not exit with 0. That last one goes out before the last frame of the run. While the origin is away it
+      waits, at most `detach_grace_s` from the end, and results, slots and the workspace do not wait for it: then it comes
+      after the end. An origin in reach that says nothing for 90 s gets none. The executor puts a hard link (else a
+      copy) of each new file aside in
       `.checkpoint-<job>/out/<sha-256>` and hashes that one, so a program that writes a new file and renames it, or removes
       the old one, never disturbs the transfer. A file that changes while it is read keeps its version of the copy
-      before, or is left out, until the next turn. Files are read one after the other, so nothing ties the versions of two
-      files together. A path, a name or a link that results may not have costs the whole new copy, since one without a file
+      before, or is left out, until the next turn. A daemon that began after the run does not know the copy before, and
+      sends none while a file changes. Files are read one after the other, so nothing ties the versions of two
+      files together. The command runs meanwhile, perhaps in a sandbox, with fewer rights than the daemon: every folder
+      is opened relative to the handle of the one above it, and no link is followed, so nothing that the command swaps leads out of
+      the folder. A hard link is made from that handle too, and counts only when it is the file that was opened. Windows
+      has no such calls in a safe API. No sandbox backend runs there, so each command has the daemon's rights already.
+      A path, a name or a link that results may not have costs the whole new copy, since one without a file
       that the job counts on would be worse than an older one. Devices, sockets and pipes are left out.
     - **Restoring**: before the command starts the executor asks for the copy, checks it, and writes it into the folder. It
-      waits for the copy as long as the run may wait for its origin. Only a copy that came damaged three times is given up:
-      the origin removes it, the log says so, and the run starts from nothing.
+      waits for the copy as long as the run may wait for its origin. When it came damaged three times, the
+      executor says so, and the origin hashes its contents, once for each run. Only what the origin finds damaged itself
+      goes: then the log says so, and the run starts from nothing. In every other case, as with a full disk of the
+      executor, the run is lost and the copy stays.
     - **Messages**: `JobMsg::Checkpoint(Saved)`, all with `seq` 0 and without custody: `Want` (send me the copy), `List`
       (the copy `n`, in parts of at most `LIST_PART_BYTES`), `Ask` (contents by hash, from an offset), `Data` (at most 4 MiB
       for one `Ask`), `Kept` and `Refused`. The receiver asks, so it sets the pace, and it asks again after 10 s. The same
@@ -910,16 +923,20 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     - **Restarts**: the folder of a job with a keeper stays, and the next daemon goes on with the saving. The number of a
       copy begins at the clock's seconds, so no two daemons give the same one.
     - **Limits**: `jobs.checkpoint_max_mb` (1024; 0: no checkpoints here) at the origin and at the executor, each from its own
-      config, 10,000 entries, and the rules for paths and links that results have. Past a limit the older copy stays, and
-      the log of the job says so once.
+      config, 10,000 entries, and the rules for paths and links that results have. A copy whose new contents would leave
+      less than `jobs.detach_min_free_gb` free at the origin is refused, which bounds the sum. An executor with less room
+      for a copy that the job has refuses the job for now. Past a limit the older copy stays, and the log of the job says
+      so once. The origin takes one list each 2 s.
     - **Rights**: the origin takes a copy only from the node that it sent the current run to, and gives one only to that
       node. This holds for a group's node too. A run that was given up changes no copy.
-    - **End**: the copy goes when the job exits with 0. Else it stays as long as the job is listed, and `--checkpoint-from ID`
+    - **End**: the copy goes when the job exits with 0. Else it stays as long as the job is listed, and `--checkpoint-from ID`,
+      once the job ended,
       (`Detach.checkpoint_from`) starts a new job with it: of a plain job or of one job of an array, whose node is this one.
       A start removes the copies of jobs that are not listed.
     - **Old nodes**: placement leaves out a node without the feature `job_checkpoint`, which a node with
       `checkpoint_max_mb = 0` does not announce, and a runner's environment, where the folder would not be. Nothing new is
-      sent to them.
+      sent to them. The CLI and the MCP server look for the feature at their own daemon first: an older one would read past
+      the field and run the job without a word.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
     soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
