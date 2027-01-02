@@ -381,6 +381,7 @@ async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
 			notes: false,
 			reason: None,
 			model: None,
+			background: 0,
 		})
 		.await;
 }
@@ -540,16 +541,50 @@ pub async fn traffic(paths: &Paths, since: Option<u64>, json: bool) -> Result<()
 
 /// `handoff now`: one line per moved session; exit 1 when none opened.
 pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
-	let ApiResponse::Handoff { target, opened, note } = ask(paths, ApiRequest::Handoff).await? else {
+	let ApiResponse::Handoff {
+		target, opened, note, ..
+	} = ask(paths, ApiRequest::Handoff).await?
+	else {
 		return Err(anyhow!("unexpected answer to handoff"));
 	};
-	handed_over(json, &target, &opened, &note)
+	handed_over(json, &target, &opened, &note, "")
+}
+
+/// `handoff keep`.
+pub async fn handoff_keep(paths: &Paths, session: Option<String>) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let session = handed_session(paths, &mut c, session.as_deref()).await?;
+	let kept = session.to_string();
+	match c.request(&ApiRequest::HandoffKeep { session }).await? {
+		ApiResponse::Ok => {
+			println!("{kept} stays open");
+			Ok(0)
+		}
+		ApiResponse::Error { message } => Err(anyhow!("{message}")),
+		r => Err(unexpected(r)),
+	}
+}
+
+/// The session a handover is about: `named` (AGENT:ID), else the one this command runs in.
+async fn handed_session(paths: &Paths, c: &mut Client, named: Option<&str>) -> Result<SessionAddr> {
+	let node = node_name(paths, c).await?;
+	if let Some(s) = named {
+		return parse_addr(s, &node);
+	}
+	let me = sc_agents::whoami(&sc_config::home_dir()?)
+		.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
+	announce(c, &me).await;
+	Ok(SessionAddr {
+		node,
+		agent: me.agent,
+		id: me.id,
+	})
 }
 
 /// What a handover did, one line per session; 1 when none opened.
-fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str) -> Result<i32> {
+fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str, old: &str) -> Result<i32> {
 	if json {
-		out::json(&json!({"target": target, "opened": opened, "note": note}))?;
+		out::json(&json!({"target": target, "opened": opened, "note": note, "old": old}))?;
 	} else {
 		for o in opened {
 			let at = if o.at.is_empty() { "not opened" } else { &o.at };
@@ -584,21 +619,8 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 		));
 	}
 	let mut c = connect(paths, true).await?;
-	let here = node_name(paths, &mut c).await?;
-	let session = match &to.session {
-		Some(s) => parse_addr(s, &here)?,
-		None => {
-			let me = sc_agents::whoami(&sc_config::home_dir()?)
-				.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
-			announce(&mut c, &me).await;
-			SessionAddr {
-				node: here,
-				agent: me.agent,
-				id: me.id,
-			}
-		}
-	};
-	let old = session.to_string();
+	let session = handed_session(paths, &mut c, to.session.as_deref()).await?;
+	let addr = session.to_string();
 	c.start(&ApiRequest::HandoffTo {
 		node: to.node,
 		session,
@@ -608,15 +630,22 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 		sync: !to.no_sync,
 		model: to.model,
 		wait_s: to.wait,
+		keep: to.keep,
 	})
 	.await?;
 	loop {
 		match c.next().await? {
 			Some(ApiResponse::Note { message }) => eprintln!("{message}"),
-			Some(ApiResponse::Handoff { target, opened, note }) => {
-				let code = handed_over(json, &target, &opened, &note)?;
+			Some(ApiResponse::Handoff {
+				target,
+				opened,
+				note,
+				old,
+			}) => {
+				let code = handed_over(json, &target, &opened, &note, &old)?;
 				if code == 0 && !json {
-					println!("the session here ({old}) still runs");
+					let old = if old.is_empty() { "still runs" } else { &old };
+					println!("the session here ({addr}) {old}");
 				}
 				return Ok(code);
 			}

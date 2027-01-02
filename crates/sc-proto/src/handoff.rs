@@ -79,6 +79,10 @@ pub struct Opened {
 	/// `Planned::model`, when the session was started with it. An older node leaves it empty.
 	#[serde(skip_serializing_if = "String::is_empty")]
 	pub model: String,
+	/// Whether the successor's first turn began, as its hooks say: `false` promises a second `Done` once it did. An
+	/// older node leaves it out, and so does one that cannot tell.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub begun: Option<bool>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -107,6 +111,8 @@ pub struct Planned {
 	pub jobs: Vec<String>,
 	/// The model to start the agent with: a plain name, which the target checks. Empty: that machine's default.
 	pub model: String,
+	/// The old session ends by itself once the new one works: its record and first prompt say so.
+	pub stops: bool,
 }
 
 /// Longest `Planned::brief`, in bytes.

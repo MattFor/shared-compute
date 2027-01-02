@@ -257,6 +257,7 @@ async fn three_nodes_end_to_end() {
 			notes: false,
 			reason: None,
 			model: None,
+			background: 0,
 		})
 		.await,
 		ApiResponse::Ok
@@ -851,6 +852,7 @@ async fn a_team_joins_by_invite_sees_only_itself_and_leaves() {
 		notes: false,
 		reason: None,
 		model: None,
+		background: 0,
 	})
 	.await;
 	sees(&c, "a", |i| !i.sessions.is_empty()).await;
@@ -1272,6 +1274,7 @@ async fn a_handover_waits_for_signs_of_life_only() {
 			notes: false,
 			reason: None,
 			model: None,
+			background: 0,
 		})
 		.await;
 	assert!(matches!(reply, ApiResponse::Ok), "{reply:?}");
@@ -1284,6 +1287,7 @@ async fn a_handover_waits_for_signs_of_life_only() {
 		sync: false,
 		model: Some("haiku".into()),
 		wait_s: Some(5),
+		keep: true,
 	};
 	let hand_over = async |ask: &ApiRequest| {
 		let mut c = Client::connect(&a.paths, false, WAIT).await.unwrap();
@@ -2644,6 +2648,7 @@ async fn a_group_target_reaches_every_member_and_nobody_else() {
 				notes: false,
 				reason: None,
 				model: None,
+				background: 0,
 			})
 			.await;
 		assert!(matches!(r, ApiResponse::Ok), "{r:?}");

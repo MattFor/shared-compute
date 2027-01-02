@@ -6,7 +6,8 @@ mod plan;
 
 use crate::node::{Node, lock};
 pub(crate) use plan::{
-	Ask, cut, follows, hand_over, handed_over, move_now, pass_on, received, seen, session_here, shut_down,
+	Ask, cut, end_old, follows, hand_over, handed_over, keep_open, move_now, pass_on, received, seen, session_here,
+	shut_down,
 };
 use sc_config::{Permission, is_name, is_tmux_session};
 use sc_proto::api::{Pane, RunRequest};
@@ -1499,7 +1500,7 @@ async fn open(
 	let resume = resumed.then_some(st.id.as_str());
 	let new_id = (plan.is_some() && !resumed && agent == "claude").then(plan::new_id);
 	let first = match plan {
-		Some(_) => plan::prompt(from, &rec),
+		Some(p) => plan::prompt(from, &rec, p.stops),
 		None => prompt(from, &rec),
 	};
 	let Some(mut argv) = sc_agents::interactive_argv(agent, resume, new_id.as_deref(), &first, &mode, model) else {
@@ -1561,8 +1562,11 @@ async fn open(
 	if resumed {
 		// It lives here again, so it may move from here again and its messages stay.
 		plan::back(node, &st.key);
-	} else if let (Some(p), Some(pane), true) = (plan, pane, id.is_empty()) {
-		plan::await_id(node, from, agent, p, pane);
+	}
+	let mut begun = None;
+	if let (Some(p), Some(pane)) = (plan, pane) {
+		plan::await_turn(node, from, agent, &id, p, pane);
+		begun = told.then_some(false);
 	}
 	let how = match partial {
 		_ if other.is_some() => "resumed from one of two copies that differ; its record names the other".into(),
@@ -1596,6 +1600,7 @@ async fn open(
 		id,
 		at_ms,
 		model: model.unwrap_or_default().into(),
+		begun,
 		..Default::default()
 	}
 }

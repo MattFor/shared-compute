@@ -1069,3 +1069,62 @@ fn the_model_of_a_session_comes_from_its_main_thread() {
 	std::fs::write(&f, "{}\n").unwrap();
 	assert_eq!(claude_model(&f), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_session_has_an_owner_only_when_its_record_and_the_process_table_agree() {
+	let f = Fake::new();
+	// The fake processes start 5 s after a boot at 1000 s.
+	let record = |pid: u32, id: &str, started: u64, entrypoint: &str| {
+		f.file(
+			&format!(".claude/sessions/{pid}.json"),
+			&json!({"sessionId": id, "startedAt": started, "kind": "interactive", "entrypoint": entrypoint,
+				"status": "idle", "statusUpdatedAt": 9})
+			.to_string(),
+		)
+	};
+	let of = |agent: &str, id: &str| owner_in(&ProcFs(&f.proc), agent, id, &f.home);
+	f.process(100, 1, "claude", &["claude"], "/work", &[]);
+	record(100, "one", 1_006_000, "cli");
+	let o = of("claude", "one").unwrap();
+	assert_eq!((o.by.pid, o.by.started_ms), (100, 1_005_000));
+	assert_eq!((o.status.as_str(), o.since_ms), ("idle", 9));
+	let later = |ms: u64| Owner {
+		started_ms: o.by.started_ms + ms,
+		..o.by
+	};
+	assert!(o.by.is(&later(1000)) && !o.by.is(&later(60_000)));
+
+	assert!(of("codex", "one").unwrap_err().contains("only a Claude Code session"));
+	assert!(of("claude", "two").unwrap_err().contains("no process"));
+	// A record that a crash left, whose number another Claude Code has now.
+	record(100, "one", 900_000, "cli");
+	assert!(of("claude", "one").unwrap_err().contains("no process"));
+	// The number of another program.
+	f.process(200, 1, "vim", &["vim"], "/work", &[]);
+	record(200, "vim", 1_006_000, "cli");
+	assert!(of("claude", "vim").unwrap_err().contains("no process"));
+	record(100, "one", 1_006_000, "sdk-cli");
+	assert!(of("claude", "one").unwrap_err().contains("terminal of its own"));
+	record(100, "one", 1_006_000, "cli");
+	f.process(300, 1, "claude", &["claude", "--resume", "one"], "/work", &[]);
+	record(300, "one", 1_006_000, "cli");
+	assert!(of("claude", "one").unwrap_err().contains("more than one"));
+	std::fs::write(f.proc.join("300/status"), uid_line(1001)).unwrap();
+	std::fs::remove_dir_all(f.proc.join("100")).unwrap();
+	assert!(of("claude", "one").unwrap_err().contains("another user"));
+}
+
+#[test]
+fn the_stop_hook_names_background_work() {
+	let n = |agent: &str, v: Value| background_work(agent, &v);
+	assert_eq!(n("claude", json!({"background_tasks": [], "session_crons": []})), 0);
+	assert_eq!(
+		n(
+			"claude",
+			json!({"background_tasks": [{"id": "b"}], "session_crons": [{}]})
+		),
+		2
+	);
+	assert_eq!(n("claude", json!({})), 0);
+}

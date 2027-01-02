@@ -323,6 +323,14 @@ pub fn kill_tree(pid: u32) {
 		.status();
 }
 
+/// Whether [`ask_to_end`] can do anything on this OS.
+pub const CAN_ASK_TO_END: bool = false;
+
+/// Windows has no signal that lets a console program end by itself.
+pub fn ask_to_end(_pid: u32, _same: impl FnOnce() -> bool) -> bool {
+	false
+}
+
 /// Whether a process with this id exists.
 pub fn pid_alive(pid: u32) -> bool {
 	let mut s = sysinfo::System::new();

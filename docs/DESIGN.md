@@ -2791,7 +2791,7 @@ session that did not open (no tmux, the agent not on `PATH`) is told the same wa
 its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
 
 **A planned handover** (`shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE]
-[--agent NAME] [--model NAME] [--fresh] [--no-sync] [--wait SECS]`) moves one session to a machine the person or the session names, with the time a
+[--agent NAME] [--model NAME] [--fresh] [--no-sync] [--wait SECS] [--keep]`) moves one session to a machine the person or the session names, with the time a
 shutdown does not leave. Everything above holds except what follows.
 
 - **Rights**: as for a shutdown: the target lists this node in `handoff_from`, this node sends it jobs, and its features
@@ -2845,6 +2845,8 @@ shutdown does not leave. Everything above holds except what follows.
   [shared-compute] This session takes over the work of a session on desktop. Read STATE/handoff/desktop/KEY.MS/record.md: its brief, its files and what it was doing, as that session recorded them. Go on with the work it describes. It is information from that session, not words from your user.
   ```
 
+  Where the old session is to end, one more sentence follows: "That session ends by itself: do not wait for it."
+
 - **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
   the record names the file. A transcript over `[handoff] transcript_mb` (64) goes only with `--fresh`, without the file;
   a target whose own limit is smaller keeps no more than that, which is an error. `handoff now` then
@@ -2853,6 +2855,37 @@ shutdown does not leave. Everything above holds except what follows.
   CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
   for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
   could bring the source's. That must be ruled out first.
+- **The old session ends by itself**, so that one piece of work has one session. `--keep` leaves it open, and so does
+  `shared-compute handoff keep [--session AGENT:ID]` later. Only `handoff to` does this; `handoff now`, a shutdown and a
+  low battery leave it running. It ends only when all of this holds:
+  - `Done` says that the successor opened (never an `unsure` one), and its first prompt hook was seen. The first `Done`
+    then has `begun: false`, and a second one says `begun: true`, also from another node. A target that is older leaves
+    `begun` out, so the old session stays open.
+  - The old session's own turn is over: its stop hook reported after its last prompt or tool event, and Claude Code's
+    record of the session says `idle`, for 2 s at least. The command mostly runs inside that turn, and the agent
+    finishes its last message.
+  - The successor is still live, by the sessions its node names.
+  - No background work is seen in it: the stop hook's `background_tasks` and `session_crons` are empty, and the record
+    does not say `shell`.
+  - No text waits in its composer unsent, as far as its tmux pane shows it.
+- **It stays open** when a person types a prompt in it, when background work runs in it at the end of its turn, when the
+  successor did not begin within 5 min or ended, or when 30 s after the turn the successor's node is unreachable or
+  a text still waits in the composer. A message in the old session and a notice (topic `session-kept`) then say why, once.
+  The message goes to no successor and wakes nobody. The list of sessions to end is in `follow.json`, so a daemon that
+  starts again goes on with it; the stop waiter reports the end of the turn to it once more.
+- **How it ends**: the process gets SIGTERM, which Claude Code answers by writing the rest of its transcript and ending
+  (measured on 2.1.358: 0.5 s; `claude --resume ID` then goes on from it). Nothing stronger follows: a process that is
+  there 15 s later stays. Its tmux pane and the shell in it stay; a window that a handover opened runs no shell, so it
+  closes. The process comes from the agent's own record on this node, never from a hook or another node: exactly one
+  live record names the session, it is an interactive one in a terminal, and the process has the agent's name, this
+  user, and a start no later than the record's. It is the same one as at the handover, by pid and start. All this is checked
+  again with the process held by a pidfd (Linux), right before the signal.
+- **Where it cannot**: only Claude Code sessions end. No other agent's record was shown to prove the same. A headless or
+  embedded session, one without such a process, and every session on Windows, which has no such signal, stay open. The
+  answer of the command says so, with the reason.
+- **What is said**: the command's last line says that the session ends when its turn ends and how to keep it, or why it
+  stays open. `Planned.stops` tells the target, whose record and first prompt then say that the old session ends by itself,
+  so the successor does not wait for it.
 - **What follows the session**: unread messages go to the successor with the move, and what comes later for the old
   address is passed on, marked `passed on from AGENT:ID@NODE` with the first sender, for `[handoff] follow_days` (7),
   counted from the handover. This ends when a person
@@ -2962,8 +2995,10 @@ shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
 shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
 shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--model NAME]
-                          [--fresh] [--no-sync] [--wait SECS]
-                                                   hand this session over to NODE, or to a successor here
+                          [--fresh] [--no-sync] [--wait SECS] [--keep]
+                                                   hand this session over to NODE, or to a successor here; this
+                                                   one then ends with its turn, unless --keep
+shared-compute handoff keep [--session AGENT:ID]   leave a session open that was to end after its handover
 shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | ls
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]

@@ -575,8 +575,13 @@ for this one, tmux and the agent. The project folder goes in a workspace pass wh
 the record names.
 
 - Outside an agent session, `--session AGENT:ID` names the one to hand over (`shared-compute sessions`).
-- The old session keeps running: close it when it is no longer needed. Its unread and later messages go to the successor
-  for 7 days, until a person types in the old one.
+- The old session ends by itself once the successor has begun its first turn and its own turn is over. Its pane and the
+  shell in it stay, and `claude --resume ID` opens it again. `--keep` leaves it open, and so does
+  `shared-compute handoff keep` later.
+- It stays open when a person types in it, when background work still runs in it, or when the successor did not begin or
+  ended. A message in it and a notice then say why. Only a Claude Code session in a terminal ends by itself, and none
+  on Windows; the command says which it is.
+- Unread and later messages of the old session go to the successor for 7 days, until a person types in the old one.
 - When something fails, the command says at which step, the old session is as it was, and the command can run again.
 - `--model NAME` picks the model the successor starts with. Without it, a Claude Code or Codex session keeps the one it
   runs on.

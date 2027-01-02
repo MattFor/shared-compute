@@ -967,6 +967,11 @@ job from that node, and more:
   another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
   line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
   record, and a replay gets that answer, or that it may have opened when the daemon stopped in between.
+- **The old session ends.** After `handoff to` this node sends SIGTERM to one process: the Claude Code session that was
+  handed over. It finds it in the agent's own record here, and checks its name, user and start time right before. No
+  other node names a process. The target's word that the successor works is one condition of several, and it ends only
+  a session that somebody here handed over to that target. An agent may hand over any session of its own user here, and
+  so end it: it could already end that process itself.
 - **Messages that follow.** For `[handoff] follow_days` (7), or until a person types in the old session, its
   messages go to the successor. Another node gets them as messages from the old session's node, within half of that node's `[limits]` there. Each
   names its first sender and, for a group's member, the group. The old node also says whether that sender may wake a

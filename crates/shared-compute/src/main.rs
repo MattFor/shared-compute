@@ -356,8 +356,15 @@ enum Cmd {
 enum HandoffCmd {
 	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
 	Now,
-	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It keeps running here.
+	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It ends with its turn
+	/// once the successor works.
 	To(HandoffTo),
+	/// Leave a session open that was to end after its handover.
+	Keep {
+		/// The session (AGENT:ID); default: the one this command runs in.
+		#[arg(long, value_name = "AGENT:ID")]
+		session: Option<String>,
+	},
 }
 
 #[derive(Debug, clap::Args)]
@@ -391,6 +398,9 @@ struct HandoffTo {
 	/// Run no workspace pass first: the uncommitted work goes as a patch beside the record.
 	#[arg(long)]
 	no_sync: bool,
+	/// Leave this session open after the handover.
+	#[arg(long)]
+	keep: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -934,6 +944,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
 		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
 		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
+		Cmd::Handoff(HandoffCmd::Keep { session }) => return cmds::handoff_keep(&paths, session).await,
 		Cmd::Integrate {
 			agents: names,
 			write,

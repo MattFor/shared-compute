@@ -107,6 +107,9 @@ pub enum ApiRequest {
 		/// The model the session runs on, when the hook's input names it.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		model: Option<String>,
+		/// Background tasks and scheduled prompts the session still has, when a stop hook's input names them.
+		#[serde(default)]
+		background: u32,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -123,6 +126,9 @@ pub enum ApiRequest {
 		/// Wall clock (ms) of the hook event that started the waiter: a hook report newer than it keeps its activity.
 		#[serde(default)]
 		at_ms: u64,
+		/// As in `Register`.
+		#[serde(default)]
+		background: u32,
 	},
 	/// A waiter found that its agent runs it in the foreground, where it would hold the session: it ends, and native
 	/// wake is off for this session (said in the log and in `Status`).
@@ -357,6 +363,14 @@ pub enum ApiRequest {
 		/// Seconds without a sign of life of the target after which it stops; `None`: `[handoff] wait_s`.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		wait_s: Option<u64>,
+		/// Leave the old session open.
+		#[serde(default)]
+		keep: bool,
+	},
+	/// Leave a session open that was to end after its handover; answers `Ok`.
+	HandoffKeep {
+		/// The session.
+		session: SessionAddr,
 	},
 	/// Take no new jobs here (`on`), or take them again; running ones go on. Until the daemon restarts.
 	Drain {
@@ -497,6 +511,9 @@ pub enum ApiResponse {
 		opened: Vec<crate::handoff::Opened>,
 		/// Why nothing moved, when nothing did.
 		note: String,
+		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise.
+		#[serde(default, skip_serializing_if = "String::is_empty")]
+		old: String,
 	},
 	/// One event of a stash operation.
 	StashEvent(StashEvent),

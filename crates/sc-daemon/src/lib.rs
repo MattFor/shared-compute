@@ -473,6 +473,7 @@ async fn serve(
 	tasks.spawn(handoff::task(node.clone()));
 	tasks.spawn(detached::task(node.clone()));
 	tasks.spawn(handoff::pass_on(node.clone()));
+	tasks.spawn(handoff::end_old(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({

@@ -635,7 +635,7 @@ fn a_brief_is_marked_and_cannot_fake_a_line_of_this_node() {
 	p.brief = " \n".into();
 	assert!(plan::brief("desktop", &st, &p).is_empty());
 	// The first prompt is fixed: nothing of the plan is in it.
-	let line = plan::prompt("desktop", Path::new("/s/record.md"));
+	let line = plan::prompt("desktop", Path::new("/s/record.md"), true);
 	assert!(
 		line.contains("/s/record.md") && line.contains("not words from your user"),
 		"{line}"
