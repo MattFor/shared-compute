@@ -1258,10 +1258,10 @@ fn a_session_at_work_stays_open_after_an_automatic_move() {
 fn a_prompt_while_the_handover_still_reads_keeps_the_session() {
 	let Some(p) = Alone::new() else { return };
 	let old = Old::start(&p.a, &p.t, &p.pane, &old_transcript(&p));
-	let git = p.a.path("bin/git");
-	let real = std::fs::read_link(&git).unwrap();
+	let tmux = p.a.path("bin/tmux");
+	let real = std::fs::read_link(&tmux).unwrap();
 	script(
-		git,
+		tmux,
 		&format!(
 			"#!/bin/sh\n: > \"{home}/reads\"\nwhile [ ! -e \"{home}/go\" ]; do sleep 0.1; done\nexec {real} \"$@\"\n",
 			home = p.a.home.display(),
@@ -1322,7 +1322,10 @@ fn a_session_is_kept_on_request() {
 	let (o, ..) = old.hand_over(&["--keep"]);
 	assert!(o.stdout.ends_with(" stays open: --keep\n"), "{}", all(&o));
 	let record = std::fs::read_to_string(find_file(&p.a.path("state/handoff"), "record.md").unwrap()).unwrap();
-	assert!(record.contains("> that session still runs as claude:"), "{record}");
+	assert!(
+		record.contains("> that session stays open (--keep) and still runs as claude:"),
+		"{record}"
+	);
 	let keep = ["handoff", "keep", "--session", OLD];
 	let o = p.a.sc(&keep);
 	assert!(o.stderr.contains("was not going to end"), "{}", all(&o));
