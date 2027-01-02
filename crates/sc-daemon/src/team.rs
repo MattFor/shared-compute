@@ -987,6 +987,7 @@ pub(crate) fn groups(node: &Node) -> Vec<GroupStatus> {
 				introduced_send: is.iter().map(ToString::to_string).collect(),
 				max_jobs: g.max_jobs,
 				cpus_per_job: g.cpus_per_job,
+				max_gpus: g.max_gpus,
 				max_runtime_s: g.max_runtime_s,
 				files_max_mb: g.files_max_mb,
 				stash_max_gb: g.stash_max_gb,

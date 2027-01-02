@@ -61,7 +61,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			after.push(sc_mcp::resolve_job(&mut c, j).await?);
 		}
 		let (retries, parallel, count) = (a.retries, a.parallel, items.len());
-		req.detach = Some(Detach {
+		req.detach = Some(Box::new(Detach {
 			retries,
 			items,
 			parallel,
@@ -70,7 +70,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			after,
 			quiet: a.quiet,
 			priority: a.priority,
-		});
+		}));
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,
 			ApiResponse::Job(_) => bail!("the daemon is too old for --detach: restart it"),
@@ -396,8 +396,9 @@ async fn run_job(paths: &Paths, req: RunRequest) -> Result<i32> {
 }
 
 /// `run_job`, with `raw` keeping escape sequences in the output of a job on a node of a group.
-async fn stream_job(paths: &Paths, req: RunRequest, raw: bool) -> Result<i32> {
+async fn stream_job(paths: &Paths, mut req: RunRequest, raw: bool) -> Result<i32> {
 	let mut c = connect(paths, true).await?;
+	req.session = sc_mcp::my_session(paths, &mut c).await.map(Box::new);
 	let mut shown = Shown::new(group_nodes(&mut c).await, raw);
 	let mut o = JobOutcome::default();
 	let res = sc_mcp::run_job(paths, c, req, |r| {

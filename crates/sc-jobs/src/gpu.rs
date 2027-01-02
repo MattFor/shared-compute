@@ -43,6 +43,8 @@ pub(crate) struct Ask {
 	pub n: usize,
 	/// For itself; else it shares the device with the fewest jobs.
 	pub alone: bool,
+	/// Its group, and the most devices all jobs of that group hold here at once (its `max_gpus`).
+	pub group: Option<(String, usize)>,
 }
 
 impl Ask {
@@ -68,18 +70,37 @@ struct State {
 	devices: Vec<GpuDevice>,
 	/// By device: its jobs, and whether the one there has it for itself.
 	used: HashMap<String, (u32, bool)>,
+	/// Devices held by the jobs of each group with a limit; one that two of its jobs share counts twice.
+	groups: HashMap<String, usize>,
 	/// Waiting jobs by arrival.
-	queue: VecDeque<(u64, Instant, Vec<String>)>,
+	queue: VecDeque<(u64, Instant, Ask)>,
 	next: u64,
+}
+
+impl State {
+	/// Whether the group of `ask` would hold more than its limit with it.
+	fn over(&self, ask: &Ask) -> bool {
+		let held = |g: &String| self.groups.get(g).copied().unwrap_or(0);
+		ask.group.as_ref().is_some_and(|(g, max)| held(g) + ask.n > *max)
+	}
 }
 
 /// A job's devices, given back when this is dropped.
 pub(crate) struct Taken {
 	gpus: Arc<Gpus>,
 	devices: Vec<GpuDevice>,
+	group: Option<String>,
 }
 
 impl Taken {
+	/// The devices, and whether the job has them for itself.
+	pub fn held(&self) -> (Vec<String>, bool) {
+		let ids: Vec<String> = self.devices.iter().map(|d| d.id.clone()).collect();
+		let st = lock(&self.gpus.st);
+		let alone = ids.first().and_then(|d| st.used.get(d)).is_some_and(|u| u.1);
+		(ids, alone)
+	}
+
 	/// The variable that shows a program these devices only.
 	pub fn env(&self) -> Option<(String, String)> {
 		let ids: Vec<&str> = self.devices.iter().map(|d| d.id.as_str()).collect();
@@ -96,6 +117,14 @@ impl Drop for Taken {
 				if u.0 == 0 {
 					st.used.remove(&d.id);
 				}
+			}
+		}
+		if let Some(g) = &self.group
+			&& let Some(n) = st.groups.get_mut(g)
+		{
+			*n = n.saturating_sub(self.devices.len());
+			if *n == 0 {
+				st.groups.remove(g);
 			}
 		}
 		drop(st);
@@ -132,14 +161,39 @@ impl Gpus {
 		(!st.devices.is_empty()).then_some(free as u32)
 	}
 
-	/// Whether `ask` would get its devices now.
-	pub fn fits(&self, ask: &Ask) -> bool {
-		pick(&lock(&self.st), ask, None).is_some()
+	/// Why `ask` would not get its devices now.
+	pub fn busy(&self, ask: &Ask) -> Option<String> {
+		let st = lock(&self.st);
+		if pick(&st, ask, None).is_some() {
+			return None;
+		}
+		Some(match &ask.group {
+			Some((g, max)) if st.over(ask) => {
+				format!("group {g} already holds its limit of {max} GPUs on this node (its max_gpus)")
+			}
+			_ => ask.busy(),
+		})
 	}
 
 	/// All the devices of `ask` at once, or none.
 	pub fn take(self: &Arc<Self>, ask: &Ask) -> Option<Taken> {
 		self.take_turn(ask, None)
+	}
+
+	/// The devices `ids` for a job that runs on them already; one that is gone is left out.
+	pub fn hold(self: &Arc<Self>, ids: &[String], alone: bool) -> Taken {
+		let mut st = lock(&self.st);
+		let devices: Vec<GpuDevice> = st.devices.iter().filter(|d| ids.contains(&d.id)).cloned().collect();
+		for d in &devices {
+			let u = st.used.entry(d.id.clone()).or_default();
+			*u = (u.0 + 1, alone);
+		}
+		drop(st);
+		Taken {
+			gpus: self.clone(),
+			devices,
+			group: None,
+		}
 	}
 
 	fn take_turn(self: &Arc<Self>, ask: &Ask, turn: Option<u64>) -> Option<Taken> {
@@ -149,9 +203,14 @@ impl Gpus {
 			let u = st.used.entry(d.id.clone()).or_default();
 			*u = (u.0 + 1, ask.alone);
 		}
+		let group = ask.group.as_ref().map(|(g, _)| g.clone());
+		if let Some(g) = &group {
+			*st.groups.entry(g.clone()).or_default() += devices.len();
+		}
 		Some(Taken {
 			gpus: self.clone(),
 			devices,
+			group,
 		})
 	}
 
@@ -161,7 +220,7 @@ impl Gpus {
 			let mut st = lock(&self.st);
 			let t = st.next;
 			st.next += 1;
-			st.queue.push_back((t, Instant::now(), ask.models.clone()));
+			st.queue.push_back((t, Instant::now(), ask.clone()));
 			Turn(self, t)
 		};
 		loop {
@@ -178,13 +237,17 @@ impl Gpus {
 	}
 }
 
-/// The devices `ask` gets now: none while a job before `turn` waits for one of its models.
+/// The devices `ask` gets now: none while a job before `turn` waits for one of its models. One that waits for its own
+/// group's limit holds nobody back.
 fn pick(st: &State, ask: &Ask, turn: Option<u64>) -> Option<Vec<GpuDevice>> {
+	if st.over(ask) {
+		return None;
+	}
 	let waits_before = st
 		.queue
 		.iter()
 		.take_while(|(t, ..)| Some(*t) != turn)
-		.any(|(_, at, models)| at.elapsed() < HOLD && models.iter().any(|m| ask.models.contains(m)));
+		.any(|(_, at, a)| at.elapsed() < HOLD && !st.over(a) && a.models.iter().any(|m| ask.models.contains(m)));
 	if waits_before {
 		return None;
 	}
@@ -227,6 +290,7 @@ mod tests {
 			models: models.iter().map(ToString::to_string).collect(),
 			n,
 			alone,
+			group: None,
 		}
 	}
 
@@ -241,7 +305,10 @@ mod tests {
 		let two = g.take(&ask(&["a"], 2, true));
 		assert_eq!((ids(&two), g.free()), ("a0,a1".into(), Some(2)));
 		assert!(g.take(&ask(&["a"], 2, true)).is_none(), "one a is left");
-		assert!(!g.fits(&ask(&["a"], 2, true)) && g.free() == Some(2), "and stays free");
+		assert!(
+			g.busy(&ask(&["a"], 2, true)).is_some() && g.free() == Some(2),
+			"and stays free"
+		);
 		assert!(g.take(&ask(&["a", "b"], 2, true)).is_none(), "never two models");
 		let b = g.take(&ask(&["b", "a"], 1, true));
 		assert_eq!(ids(&b), "b0");
@@ -260,7 +327,7 @@ mod tests {
 			["a1", "a2", "a1", "a2"],
 			"never a0"
 		);
-		assert!(!g.fits(&ask(&["a"], 1, true)), "every device has a job");
+		assert!(g.busy(&ask(&["a"], 1, true)).is_some(), "every device has a job");
 		drop(held);
 		assert_eq!((g.free(), ids(&alone)), (Some(2), "a0".into()));
 	}
@@ -274,12 +341,44 @@ mod tests {
 		while lock(&g.st).queue.is_empty() {
 			tokio::task::yield_now().await;
 		}
-		assert!(!g.fits(&ask(&["a"], 1, true)), "a1 is free, and kept for the wide job");
-		assert!(g.fits(&ask(&["b"], 1, true)), "another model is not");
+		assert!(
+			g.busy(&ask(&["a"], 1, true)).is_some(),
+			"a1 is free, and kept for the wide job"
+		);
+		assert!(g.busy(&ask(&["b"], 1, true)).is_none(), "another model is not");
 		drop(one);
 		let wide = waits.await.unwrap();
 		assert_eq!(wide.env().unwrap().1, "a0,a1");
 		assert!(lock(&g.st).queue.is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_group_holds_no_more_than_its_limit_and_blocks_nobody_with_it() {
+		let g = gpus(&[("a", "a0"), ("a", "a1"), ("a", "a2"), ("a", "a3")]);
+		let of = |n, max| Ask {
+			group: Some(("friends".into(), max)),
+			..ask(&["a"], n, true)
+		};
+		let first = g.take(&of(1, 2));
+		assert!(g.take(&of(2, 2)).is_none(), "three with the one it holds");
+		let why = g.busy(&of(2, 2)).unwrap();
+		assert!(why.contains("friends") && why.contains("max_gpus"), "{why}");
+		let second = g.take(&of(1, 2));
+		assert_eq!((ids(&first), ids(&second)), ("a0".into(), "a1".into()));
+		let (g2, more) = (g.clone(), of(1, 2));
+		let waits = tokio::spawn(async move { g2.wait(&more).await });
+		while lock(&g.st).queue.is_empty() {
+			tokio::task::yield_now().await;
+		}
+		assert_eq!(
+			ids(&g.take(&ask(&["a"], 2, true))),
+			"a2,a3",
+			"others pass the one that waits"
+		);
+		drop(first);
+		assert_eq!(ids(&Some(waits.await.unwrap())), "a0");
+		drop(second);
+		assert!(lock(&g.st).groups.is_empty());
 	}
 
 	#[test]

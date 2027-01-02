@@ -2,7 +2,6 @@
 
 use super::load::{blocking, idle, in_state, load_cfg, rest, until_queued};
 use super::*;
-use sc_proto::api::Detach;
 
 /// beta decides by its config as `f` changes it.
 fn change(n: &Net, f: impl FnOnce(&mut Config)) {
@@ -147,7 +146,7 @@ async fn a_running_detached_job_keeps_output_up_to_the_new_cap() {
 	let go = n.home.path().join("go");
 	let most = "head -c 800000 /dev/zero";
 	let req = RunRequest {
-		detach: Some(Detach::default()),
+		detach: Some(Box::default()),
 		..n.req(&format!(
 			"{most}; while [ ! -e '{}' ]; do sleep 0.05; done; {most}",
 			go.display()

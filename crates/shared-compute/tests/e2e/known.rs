@@ -80,6 +80,12 @@ fn a_known_result_runs_nothing_and_a_changed_file_or_a_damaged_entry_runs_again(
 	assert!(!said.contains("nothing ran"), "{said}");
 	assert_eq!(n(), 5);
 
+	// What ran is counted, and each result that was known is not.
+	until("the ledger", || {
+		let all = d.json(&["usage", "--by", "node"]);
+		all[0]["asked"][0]["jobs"] == n()
+	});
+
 	d.ok(&["jobs", "cache", "clear"]);
 	assert_eq!(std::fs::read_dir(&results).unwrap().count(), 0);
 }

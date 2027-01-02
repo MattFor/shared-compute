@@ -6,6 +6,7 @@ use sc_proto::api::{
 	ApiRequest, ApiResponse, Attachment, InboxItem, JobEvent, JobSummary, RunRequest, StashEvent, TrafficEvent,
 };
 use sc_proto::codec::to_cbor;
+use sc_proto::usage::{Used, gpus_held};
 use sc_proto::{Chat, ChatTarget, Dest, JobId, MsgId, ReceiptState, SessionAddr, StashEntry, kind, now_ms};
 use sc_store::JobRecord;
 use sc_transport::local::{self, ServerRead, ServerStream, ServerWrite as OwnedWriteHalf};
@@ -268,6 +269,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			},
 			Ok(()) => return run_job(node, req, r, w).await,
 		},
+		ApiRequest::Usage { by, since_ms, all } => crate::usage::reports(node, by, since_ms, all).await,
 		ApiRequest::Jobs => {
 			let mut jobs = node.executor.running();
 			jobs.extend(node.origin.running().into_iter().filter(|j| !node.detached.has(&j.job)));
@@ -495,7 +497,7 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			return Ok(());
 		}
 		ApiRequest::Restart => {
-			let mut jobs = node.executor.running();
+			let mut jobs = node.executor.hand_over();
 			jobs.extend(node.origin.hand_over());
 			send(w, &ApiResponse::JobList { jobs }).await?;
 			node.shutdown.send_replace(true);
@@ -981,6 +983,8 @@ async fn run_job(node: &Arc<Node>, req: RunRequest, r: &mut Reader, w: &mut Owne
 		placed: String::new(),
 		command: req.listed(),
 		started: now_ms(),
+		session: req.session,
+		gpus: gpus_held(&req.needs, req.gpus),
 	};
 	follow(node, id, run, rx, seen, r, w).await
 }
@@ -1004,6 +1008,8 @@ struct Seen {
 	placed: String,
 	command: String,
 	started: u64,
+	session: Option<Box<SessionAddr>>,
+	gpus: u32,
 }
 
 /// `Attach`: the events of a job this daemon took up from the daemon before, as `Run` streams them.
@@ -1034,6 +1040,9 @@ async fn attach_job(node: &Arc<Node>, job: JobId, r: &mut Reader, w: &mut OwnedW
 		placed: s.executor,
 		command: s.command,
 		started: s.started_ms,
+		// shortcut: its record lacks both; keep them there when usage of restarted jobs matters.
+		session: None,
+		gpus: 0,
 	};
 	follow(node, job, run, rx, seen, r, w).await
 }
@@ -1055,10 +1064,13 @@ async fn follow(
 		mut placed,
 		command,
 		started,
+		session,
+		gpus,
 	} = seen;
 	let (mut code, mut used, mut gone) = (None, (None, None), false);
 	// The client is gone, and the job goes on for others.
 	let mut left = false;
+	let (mut began, mut ran_ms, mut known) = (None, None, false);
 	// A panic below leaves nobody to follow the job: it is cancelled.
 	let _panics = Followed(node, id);
 	loop {
@@ -1073,8 +1085,16 @@ async fn follow(
 						}
 					}
 					JobEvent::Exited {
-						code: c, cpu_ms, peak_mb, ..
-					} => (code, used) = (*c, (*cpu_ms, *peak_mb)),
+						code: c,
+						cpu_ms,
+						peak_mb,
+						ms,
+						..
+					} => (code, used, ran_ms) = (*c, (*cpu_ms, *peak_mb), Some(*ms)),
+					JobEvent::Started { .. } => {
+						began.get_or_insert_with(Instant::now);
+					}
+					JobEvent::Known { node: Some(_), .. } => known = true,
 					_ => {}
 				}
 				let out = match &ev {
@@ -1146,6 +1166,18 @@ async fn follow(
 		peak_mb: used.1,
 		..Default::default()
 	};
+	// One taken up again may have begun before; one with a known result ran nothing.
+	if !known && let Some(ms) = ran_ms.or_else(|| began.map(|b: Instant| b.elapsed().as_millis() as u64)) {
+		let failed = !cancelled && (state == "failed" || code != Some(0));
+		let asked = crate::usage::Asked {
+			on: &summary.executor,
+			session: session.as_deref(),
+			command: summary.command.clone(),
+			array: false,
+			used: Used::one(ms, failed, used.0, used.1, gpus),
+		};
+		crate::usage::asked(node, asked);
+	}
 	if let Err(e) = node.store.job_put(JobRecord { summary }) {
 		tracing::warn!("could not record job {}: {e:#}", job.short());
 	}

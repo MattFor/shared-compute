@@ -154,6 +154,18 @@ pub enum ApiRequest {
 	Run(RunRequest),
 	/// Recent and running jobs.
 	Jobs,
+	/// What jobs used that ended here or were asked for here; answers `Usage`.
+	Usage {
+		/// One row for each of these.
+		#[serde(default)]
+		by: crate::usage::UsageBy,
+		/// Only what ended since then (ms).
+		#[serde(default)]
+		since_ms: u64,
+		/// The reports of the other own nodes that are online too.
+		#[serde(default)]
+		all: bool,
+	},
 	/// Cancel a job.
 	Cancel {
 		/// Job.
@@ -481,6 +493,14 @@ pub enum ApiResponse {
 		from: u64,
 		/// Bytes, base64.
 		data_b64: String,
+	},
+	/// `Usage`.
+	Usage {
+		/// This node's first.
+		reports: Vec<crate::usage::UsageReport>,
+		/// Own nodes online that gave none: too old, or too slow.
+		#[serde(default)]
+		silent: Vec<String>,
 	},
 	/// `Jobs`.
 	JobList {
@@ -851,6 +871,9 @@ pub struct GroupStatus {
 	pub max_jobs: u32,
 	/// `[[group]] cpus_per_job` (0: the node's).
 	pub cpus_per_job: u32,
+	/// `[[group]] max_gpus` (0: no group limit).
+	#[serde(default)]
+	pub max_gpus: u32,
 	/// `[[group]] max_runtime_s` (0: the node's).
 	pub max_runtime_s: u64,
 	/// `[[group]] files_max_mb` (0: the node's).
@@ -1079,11 +1102,13 @@ pub struct RunRequest {
 	/// The job only reads its workspace (`JobSpec.shared`).
 	pub shared: bool,
 	/// The daemon owns the job: answers `Detached` at once, and the client may go.
-	pub detach: Option<Detach>,
+	pub detach: Option<Box<Detach>>,
 	/// The same job always gives the same: take its result when one is known that ended with 0 at most this many
 	/// seconds ago, follow it while it runs, and keep what this one gives (DESIGN.md, Jobs, Known results).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cache_s: Option<u64>,
+	/// The session that asks, for `usage`; a detached job has `Detach.tell`.
+	pub session: Option<Box<SessionAddr>>,
 }
 
 /// Seconds a known result counts when the caller names no age.

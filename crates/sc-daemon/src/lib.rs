@@ -52,6 +52,7 @@ mod notes;
 mod notice;
 mod signal;
 mod team;
+mod usage;
 mod wake;
 mod workspace;
 
@@ -69,8 +70,17 @@ const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(windows) { 12 } else { 4
 const SOCKET_PROBE_WAIT: Duration = sc_client::PROBE_WAIT;
 
 /// Run the daemon until `Shutdown` or a signal. With `detach`, re-spawn itself in a new process group with
-/// output to the log and return at once in the parent.
+/// output to the log and return at once in the parent. Detached jobs end with it: see [`run_with_keepers`].
 pub async fn run(paths: Paths, detach: bool) -> Result<()> {
+	run_as(paths, detach, false).await
+}
+
+/// [`run`] for a program that runs `sc_jobs::keep` as `PROGRAM keep DIR`: detached jobs outlive the daemon.
+pub async fn run_with_keepers(paths: Paths, detach: bool) -> Result<()> {
+	run_as(paths, detach, true).await
+}
+
+async fn run_as(paths: Paths, detach: bool, keepers: bool) -> Result<()> {
 	let cfg = load_config(&paths)?;
 	paths.ensure()?;
 	if detach {
@@ -139,7 +149,7 @@ pub async fn run(paths: Paths, detach: bool) -> Result<()> {
 	};
 	info!(name = %cfg.name, "daemon started");
 	let before = crash::begin(&paths, logged_ms);
-	let all = serve(paths.clone(), cfg, identity, api, links, tcp, before);
+	let all = serve(paths.clone(), cfg, identity, api, links, tcp, (before, keepers));
 	let r = fault::vital("the start or the stop", all).await;
 	crash::clean(&paths);
 	for s in [paths.socket(), paths.link_socket()] {
@@ -300,7 +310,7 @@ async fn serve(
 	api: local::Listener,
 	links: local::Listener,
 	tcp: Vec<(String, tokio::net::TcpListener)>,
-	before: crash::Before,
+	(before, keepers): (crash::Before, bool),
 ) -> Result<()> {
 	let cfg = Arc::new(cfg);
 	let gate = team::Gate::new(&cfg);
@@ -334,12 +344,14 @@ async fn serve(
 	executor.set_caps(caps.clone());
 	let cgroup_kill = tokio::task::spawn_blocking({
 		let p = path_env.clone();
+		let kept: Vec<String> = sc_jobs::kept_jobs(&paths).iter().map(ToString::to_string).collect();
 		let tag = sc_jobs::node_tag(&paths.state_dir)[..16].to_string();
 		move || {
 			let mut cg = sc_config::os::probe_cgroup_kill(&p)?;
 			cg.tag = tag;
 			// Scopes outside the daemon's cgroup outlive a crash: kill this node's, never another node's.
-			let n = cg.kill_leftovers();
+			// Those of a keeper go on.
+			let n = cg.kill_leftovers(&kept);
 			if n > 0 {
 				info!("killed {n} job scopes an earlier daemon left");
 			}
@@ -353,6 +365,14 @@ async fn serve(
 		info!("cgroup v2 kills in use for jobs");
 	}
 	executor.set_cgroup_kill(cgroup_kill.clone());
+	if keepers {
+		match sc_config::os::this_program() {
+			Ok(exe) => executor.set_keeper(exe),
+			Err(e) => warn!("detached jobs end with this daemon: {e}"),
+		}
+	}
+	// Before the mesh and the API: what the jobs of keepers hold is taken before any new job comes.
+	executor.take_over();
 	let origin = Origin::new(cfg.clone(), paths.clone(), job_tx, reachable.clone());
 	origin.set_cgroup_kill(cgroup_kill);
 	origin.set_locks(executor.local_locks());
@@ -401,6 +421,9 @@ async fn serve(
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
 	let handoff = Mutex::new(handoff::Handoff::started(&paths));
+	let (usage, usage_rx) = usage::Usage::new();
+	let spent = usage.clone();
+	executor.set_spent(Arc::new(move |s| spent.add(s)));
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -418,6 +441,7 @@ async fn serve(
 		workspaces: workspaces.clone(),
 		ws_q,
 		tunnels,
+		usage,
 		prober,
 		caps: Mutex::new(caps),
 		desktop: Mutex::new(desktop),
@@ -446,6 +470,8 @@ async fn serve(
 		invites: Default::default(),
 		mdns: Default::default(),
 	});
+	let weak = Arc::downgrade(&node);
+	tokio::task::spawn_blocking(move || while fault::caught_in(|| usage::worker(&weak, &usage_rx)).is_err() {});
 	// Not in the task set: it ends by itself once the node (and with it the queue's sender) is gone.
 	tokio::task::spawn_blocking(move || {
 		fault::vital_in("the stash", || node::stash_worker(stash, stash_q_rx, inbox_seq))
@@ -467,7 +493,8 @@ async fn serve(
 		weak.upgrade().map(|n| n.in_use_nodes()).unwrap_or_default()
 	}));
 	node.beat().await;
-	let taken = node.origin.running().into_iter().map(|j| j.job).collect();
+	let taken = node.origin.running().into_iter().chain(node.executor.running());
+	let taken = taken.map(|j| j.job).collect();
 	before.finish(&node.paths, &taken);
 
 	let mut tasks = JoinSet::new();
@@ -539,6 +566,10 @@ async fn serve(
 	// Cancels pass by what stays for the next daemon: detached jobs on other nodes go on without this one.
 	node.detached.stop();
 	node.origin.stop();
+	// A service manager stops a daemon to start it again: what a keeper runs goes on, as at a `Restart`.
+	if signalled {
+		node.executor.hand_over();
+	}
 	let jobs: Vec<JobId> = node
 		.executor
 		.running()
@@ -551,12 +582,13 @@ async fn serve(
 		node.origin.cancel(*j);
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {
-		while !node.executor.running().is_empty() || node.origin.stopping() > 0 {
+		while node.executor.stopping() > 0 || node.origin.stopping() > 0 {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	})
 	.await;
 	node.origin.forget();
+	node.usage.stop().await;
 	// What the jobs sent last (a `Cancel`, a `Got`) reaches the links before they close.
 	drain.send_replace(true);
 	let _ = tokio::time::timeout(Duration::from_secs(3), async {

@@ -151,6 +151,18 @@ enum Cmd {
 		#[arg(long, value_name = "NAME")]
 		group: Option<String>,
 	},
+	/// What jobs used: those that ran here, by who asked, and those asked for here, by who ran them.
+	Usage {
+		/// One row for each: session, node, group, command or day.
+		#[arg(long, value_name = "WHAT", default_value = "node", value_parser = parse_by)]
+		by: sc_proto::usage::UsageBy,
+		/// Only what ended in the last DUR: 90m, 12h, 7d.
+		#[arg(long, value_name = "DUR", default_value = "7d", value_parser = parse_duration)]
+		since: u64,
+		/// The reports of the other own machines that are online too.
+		#[arg(long)]
+		all: bool,
+	},
 	/// The agent session this command runs in.
 	Whoami,
 	/// Send a message: TARGET TEXT, or --reply ID TEXT.
@@ -807,6 +819,10 @@ fn parse_duration(s: &str) -> Result<u64, String> {
 	}
 }
 
+fn parse_by(s: &str) -> Result<sc_proto::usage::UsageBy, String> {
+	serde_json::from_value(s.into()).map_err(|_| "give session, node, group, command or day".into())
+}
+
 /// [`parse_duration`], and `0`.
 fn parse_duration_or_0(s: &str) -> Result<u64, String> {
 	if s.trim() == "0" { Ok(0) } else { parse_duration(s) }
@@ -834,6 +850,12 @@ fn main() {
 			// What pre-release builds registered waiters as: never a wake, never a usage error (exit 2 wakes).
 			_ => std::process::exit(0),
 		}
+	}
+	// A daemon starts it for one detached job: no runtime of many threads, and no usage error on a bad folder.
+	if let [_, cmd, dir] = &args[..]
+		&& cmd == "keep"
+	{
+		std::process::exit(sc_jobs::keep(dir.as_ref()).is_err().into());
 	}
 	// `shared-compute nodes | head` closes stdout early: end quietly like other tools instead of a panic message.
 	let default_hook = std::panic::take_hook();
@@ -960,6 +982,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Drain { off, wait } => return cmds::drain(&paths, !off, wait).await,
 		Cmd::Sessions { all, group } => cmds::sessions(&paths, all, group, json).await?,
+		Cmd::Usage { by, since, all } => cmds::usage(&paths, by, since, all, json).await?,
 		Cmd::Whoami => return cmds::whoami(&paths, json).await,
 		Cmd::Send(a) => send(&paths, a).await?,
 		Cmd::Inbox { ack, wait, session } => cmds::inbox(&paths, ack, wait, session, json).await?,
@@ -1076,11 +1099,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Daemon { restart: true, .. } => {
 			// A client may have started the new daemon already: then a second would only rotate its log and exit.
 			if !stop_daemon_with_wait(&paths, std::time::Duration::from_secs(10), true).await? {
-				sc_daemon::run(paths, true).await?
+				sc_daemon::run_with_keepers(paths, true).await?
 			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
-		Cmd::Daemon { detach: true, .. } => sc_daemon::run(paths, true).await?,
+		Cmd::Daemon { detach: true, .. } => sc_daemon::run_with_keepers(paths, true).await?,
 		// Nobody else starts this one again after a crash.
 		Cmd::Daemon {
 			foreground, detached, ..
@@ -1089,7 +1112,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		}
 		Cmd::Daemon { .. } => {
 			sc_daemon::on_panic(&paths);
-			sc_daemon::run(paths, false).await?
+			sc_daemon::run_with_keepers(paths, false).await?
 		}
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
@@ -1400,6 +1423,9 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 		Ok(Err(_)) => {
 			if !restart {
 				sc_daemon::stay_stopped(paths);
+				for j in sc_jobs::end_others(paths) {
+					eprintln!("shared-compute: stopping cancels job {} of another node", j.short());
+				}
 			}
 			println!("not running");
 			return Ok(false);

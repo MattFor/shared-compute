@@ -1031,50 +1031,6 @@ fn mcp_hands_jobs_to_the_daemon() {
 	);
 }
 
-/// A job that runs on the node itself ends with its daemon, which says so; the next one runs it again when it may.
-#[test]
-fn a_job_on_the_node_itself_is_lost_with_its_daemon() {
-	let root = scratch();
-	let a = alone(root.path());
-	a.start();
-	let _stop = Stops(&a);
-	let (ws, marks) = folders(&a);
-	let script = |name: &str| {
-		let mark = marks.join(name);
-		format!("[ -e '{0}' ] && exit 0; touch '{0}'; sleep 300", mark.display())
-	};
-	let once = detach(&a, &ws, &["--", "sh", "-c", &script("once")]);
-	let twice = detach(&a, &ws, &["--retries", "1", "--", "sh", "-c", &script("twice")]);
-	let waiting = detach(&a, &ws, &["--needs", "test/none", "--", "true"]);
-	until("one to run", || {
-		marks.join("once").exists() || marks.join("twice").exists()
-	});
-	until("both to be placed", || {
-		[&once, &twice].iter().all(|id| listed(&a, id)["state"] == "running")
-	});
-	let o = a.sc(&["daemon", "--stop"]);
-	assert!(
-		o.stderr.contains(&once[..8]) && o.stderr.contains(&twice[..8]) && !o.stderr.contains(&waiting[..8]),
-		"{}",
-		o.stderr
-	);
-	until("the daemon to exit", || procs(&a.home).is_empty());
-	// Whichever held the folder first, neither sleeps again.
-	for name in ["once", "twice"] {
-		std::fs::write(marks.join(name), "").unwrap();
-	}
-	a.start();
-	let o = wait(&a, &[&twice]);
-	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
-	let j = listed(&a, &once);
-	assert!(
-		j["state"] == "failed" && j["note"].as_str().unwrap().contains("stopped"),
-		"{j}"
-	);
-	assert_eq!(listed(&a, &twice)["attempt"], 2);
-	assert_eq!(listed(&a, &waiting)["state"], "waiting");
-}
-
 /// Kills at any point between two items, with nodes that refuse often: none is lost, and none runs twice.
 #[test]
 fn no_kill_of_its_daemon_loses_an_item_of_an_array() {

@@ -237,7 +237,7 @@ promised to offers still arriving) and a reserve of free inodes; part-by-part fi
 directly or kept by its executor, is bounded by `jobs.max_download_mb` and `files.max_files`. Each side of a job
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but
 `Cancel`, `Got`, `Resume` and `Window`, which are handled at once and never kept. The output of a detached job waits for
-its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
+its origin on the executor's disk, in a folder of mode 700 that goes with the job: at most `jobs.detach_log_mb` for each,
 and never for a group peer. Its results wait there too, in a folder of mode 700. While `jobs.detach_held_jobs`
 such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no new one is taken.
 
@@ -247,6 +247,10 @@ kept like any other: `jobs cache clear [JOB]` removes it, and a job without `--c
 together with the whole job, and the command is stored as `jobs` lists it. Each entry is checked against its hashes
 before use. A result made on a group's node serves only a job that may go to that group, and lands by the same rules as files
 that such a node sends. Another node cannot list, read or add results.
+
+A process beside the daemon keeps the command of a detached job. It takes orders from that folder only, which it
+refuses when another user owns it. The command and its environment are there until the process has read them, and on no
+command line. It has the rights of the daemon, and the sandbox, limits and kills of the job are the same.
 
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
@@ -451,8 +455,9 @@ What the group's members (its peers and the nodes they introduce) can cost this 
 - Jobs: only with `jobs` in the group's `allow` (its peers) or in its `introduced_allow` (the nodes they
   introduce), and sandboxed unless the group says `sandbox = false`. `max_jobs`, `cpus_per_job` and `max_runtime_s`
   bound them as a group, keyed on the group this node puts each member in, never on what a member sends. A job that
-  asks for CPUs (`--cpus`) gets at most the group's `cpus_per_job`. The GPUs a job gets are named in its environment
-  only: a job that overwrites the variable can use the others. Jobs
+  asks for CPUs (`--cpus`) gets at most the group's `cpus_per_job`. `max_gpus` bounds the GPUs that all jobs of the
+  group hold at once. The GPUs a job gets are named in its environment only: a job that can reach the devices and
+  overwrites the variable can use the others. Jobs
   gathering manifests or waiting to start also share `jobs.pending_per_origin`, `jobs.pending_jobs` and
   `jobs.pending_manifest_mb`. Without `max_jobs` they can take every slot of `jobs.max_jobs`.
 - Files: `files_max_mb` caps each drop from a member, within `files.max_mb` and `files.max_files`. Drops kept from

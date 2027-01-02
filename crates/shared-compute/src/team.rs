@@ -36,6 +36,9 @@ pub struct GroupOpts {
 	/// CPUs for each of their jobs (0: `[jobs] cpus_per_job`; only ever lowers it).
 	#[arg(long, value_name = "N")]
 	cpus_per_job: Option<u32>,
+	/// GPUs all their jobs may hold at once here (0: no limit but the GPUs here).
+	#[arg(long, value_name = "N")]
+	max_gpus: Option<u32>,
 	/// Seconds each of their jobs may run (0: `[jobs] max_runtime_s`; only ever lowers it).
 	#[arg(long, value_name = "SECS")]
 	max_runtime: Option<u64>,
@@ -102,6 +105,7 @@ impl GroupOpts {
 			},
 			max_jobs: self.max_jobs,
 			cpus_per_job: self.cpus_per_job,
+			max_gpus: self.max_gpus,
 			max_runtime_s: self.max_runtime,
 			files_max_mb: self.files_max_mb,
 			stash_max_gb: self.stash_max_gb,
@@ -184,6 +188,7 @@ fn limits(g: &GroupStatus) -> String {
 	let set: Vec<String> = [
 		("max_jobs", u64::from(g.max_jobs)),
 		("cpus_per_job", u64::from(g.cpus_per_job)),
+		("max_gpus", u64::from(g.max_gpus)),
 		("max_runtime_s", g.max_runtime_s),
 		("files_max_mb", g.files_max_mb),
 		("stash_max_gb", g.stash_max_gb),
@@ -241,6 +246,7 @@ fn from_config(cfg: &Config, g: &GroupConfig) -> GroupStatus {
 		introduced_send: is.iter().map(ToString::to_string).collect(),
 		max_jobs: g.max_jobs,
 		cpus_per_job: g.cpus_per_job,
+		max_gpus: g.max_gpus,
 		max_runtime_s: g.max_runtime_s,
 		files_max_mb: g.files_max_mb,
 		stash_max_gb: g.stash_max_gb,

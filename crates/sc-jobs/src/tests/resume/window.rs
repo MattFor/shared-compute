@@ -1,7 +1,6 @@
 //! The window, instances and detached jobs (DESIGN.md, Jobs).
 
 use super::*;
-use sc_proto::api::Detach;
 use sc_proto::{FEATURE_JOB_WINDOW, JOB_WINDOW};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -287,7 +286,7 @@ async fn an_executor_says_which_jobs_it_has_not() {
 
 fn detached(net: &Restarts, shell: &str) -> RunRequest {
 	RunRequest {
-		detach: Some(Detach::default()),
+		detach: Some(Box::default()),
 		..net.req(shell)
 	}
 }
@@ -313,7 +312,8 @@ async fn stop(net: &Restarts, job: JobId, run: tokio::task::JoinHandle<anyhow::R
 }
 
 fn spooled(net: &Restarts) -> Vec<u64> {
-	fs::read_dir(net.beta.spool()).map_or(vec![], |d| d.map(|e| e.unwrap().metadata().unwrap().len()).collect())
+	let len = |e: std::io::Result<fs::DirEntry>| e.unwrap().path().join("out").metadata().unwrap().len();
+	fs::read_dir(net.beta.spool()).map_or(vec![], |d| d.map(len).collect())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -697,10 +697,12 @@ async fn a_cancel_waits_for_file_work() {
 	assert!(work.await.unwrap() && ended.load(Ordering::SeqCst));
 
 	let home = tempfile::tempdir().unwrap();
-	let (e, _rx) = executor(home.path(), 60);
+	let mut c = rcfg("beta", 2);
+	c.stash.min_free_gb = 0;
+	let (e, _rx) = executor_with(home.path(), c);
 	assert!(e.keep_nothing(true).is_err());
 	let stash = Paths::from_home(home.path()).stash_dir().join("alpha");
 	assert_eq!(fs::read_dir(&stash).map_or(0, |d| d.count()), 0);
-	assert!(e.keep_nothing(false).is_ok());
+	e.keep_nothing(false).unwrap();
 	assert_eq!(fs::read_dir(&stash).unwrap().count(), 1);
 }

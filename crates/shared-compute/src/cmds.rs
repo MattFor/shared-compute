@@ -7,6 +7,7 @@ use sc_client::Client;
 use sc_config::{Config, Paths};
 use sc_mcp::{connect, node_name};
 use sc_proto::api::{ApiRequest, ApiResponse, NodeStatus};
+use sc_proto::usage::{UsageBy, UsageRow};
 use sc_proto::{Requirement, SessionAddr};
 use serde_json::json;
 
@@ -503,6 +504,78 @@ pub async fn jobs(paths: &Paths, json: bool) -> Result<()> {
 	}
 	out::table(&rows);
 	Ok(())
+}
+
+/// `usage`: what jobs used in the last `since_s` seconds.
+pub async fn usage(paths: &Paths, by: UsageBy, since_s: u64, all: bool, json: bool) -> Result<()> {
+	let since_ms = sc_proto::now_ms().saturating_sub(since_s.saturating_mul(1000));
+	let (reports, silent) = match ask(paths, ApiRequest::Usage { by, since_ms, all }).await? {
+		ApiResponse::Usage { reports, silent } => (reports, silent),
+		other => return Err(unexpected(other)),
+	};
+	if !silent.is_empty() {
+		out::note(&format!("no report from {} (too old, or no answer)", silent.join(", ")));
+	}
+	if json {
+		return out::json(&reports);
+	}
+	let what = match by {
+		UsageBy::Session => "SESSION",
+		UsageBy::Node => "NODE",
+		UsageBy::Group => "GROUP",
+		UsageBy::Command => "COMMAND",
+		UsageBy::Day => "DAY (UTC)",
+	};
+	let mut first = true;
+	for r in &reports {
+		for (title, side) in [("ran", &r.ran), ("asked for", &r.asked)] {
+			if !std::mem::take(&mut first) {
+				println!();
+			}
+			if side.is_empty() {
+				println!("{} {title}: nothing", out::cell(&r.node));
+				continue;
+			}
+			println!("{} {title}:", out::cell(&r.node));
+			out::table(&usage_rows(what, by, side));
+		}
+	}
+	Ok(())
+}
+
+fn usage_rows(what: &str, by: UsageBy, side: &[UsageRow]) -> Vec<Vec<String>> {
+	let unknown = || "-".to_string();
+	let mut rows = vec![row([what, "GROUP", "JOBS", "FAILED", "TIME", "CPU", "GPU", "PEAK MEM"])];
+	rows.extend(side.iter().map(|r| {
+		let u = &r.used;
+		let cpu = u.cpu_ms.map(out::span);
+		vec![
+			match by {
+				UsageBy::Group if r.key.is_empty() => "(own machines)".into(),
+				// An id as `sessions` shortens it still names the session.
+				UsageBy::Session => r
+					.key
+					.chars()
+					.take(r.key.find(':').map_or(usize::MAX, |i| i + 9))
+					.collect(),
+				_ => r.key.clone(),
+			},
+			r.group.clone().unwrap_or_else(unknown),
+			u.jobs.to_string(),
+			u.failed.to_string(),
+			out::span(u.wall_ms),
+			// Some of the jobs did not say: it was more.
+			cpu.map_or_else(unknown, |c| if u.unmeasured > 0 { c + "+" } else { c }),
+			u.gpu_ms.map_or_else(unknown, out::span),
+			u.peak_mb.map_or_else(unknown, out::mb),
+		]
+	}));
+	if by != UsageBy::Node {
+		for r in &mut rows {
+			r.remove(1);
+		}
+	}
+	rows
 }
 
 /// `presence`; with `active`, only the active node (`here`, a name, or nothing) and never an auto-start.

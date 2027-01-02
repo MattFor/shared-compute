@@ -1294,6 +1294,7 @@ fn mcp_server() {
 	}
 	for want in [
 		"list_jobs",
+		"usage",
 		"cancel_job",
 		"stash_put",
 		"stash_get",
@@ -1552,7 +1553,7 @@ impl Drop for McpSession {
 	}
 }
 
-const MCP_TOOLS: [&str; 25] = [
+const MCP_TOOLS: [&str; 26] = [
 	"mesh_status",
 	"list_nodes",
 	"list_sessions",
@@ -1564,6 +1565,7 @@ const MCP_TOOLS: [&str; 25] = [
 	"run_agent",
 	"job_result",
 	"list_jobs",
+	"usage",
 	"cancel_job",
 	"adjust_job",
 	"settings",
@@ -1823,6 +1825,7 @@ fn mcp_tools_say_what_they_do() {
 		"find_environment",
 		"job_result",
 		"list_jobs",
+		"usage",
 		"stash_list",
 		"find_notes",
 		"workspace_status",
@@ -1917,6 +1920,13 @@ fn mcp_every_tool_through_tools_call() {
 		ApiRequest::Sessions { .. } => vec![ApiResponse::Sessions { sessions: vec![] }],
 		ApiRequest::Caps { .. } => vec![ApiResponse::Placement { candidates: vec![] }],
 		ApiRequest::Jobs => vec![ApiResponse::JobList { jobs: vec![] }],
+		ApiRequest::Usage { by, all, .. } => {
+			assert!(*by == sc_proto::usage::UsageBy::Group && *all);
+			vec![ApiResponse::Usage {
+				reports: vec![Default::default()],
+				silent: vec!["old".into()],
+			}]
+		}
 		ApiRequest::StashList => vec![ApiResponse::Stash { entries: vec![] }],
 		ApiRequest::NoteAdd { text, cwd, .. } => vec![ApiResponse::NoteSaved {
 			note: sc_proto::Note {
@@ -2079,6 +2089,9 @@ fn mcp_every_tool_through_tools_call() {
 		json!({"job": job, "retries": 2, "lost_after_s": 0, "tell": false}),
 	));
 	fails(call(&mut m, "adjust_job", json!({"job": job, "retries": -1})));
+	let t = ok(call(&mut m, "usage", json!({"by": "group", "days": 30, "all": true})));
+	assert!(t.starts_with(others) && t.contains("\"old\""), "{t}");
+	fails(call(&mut m, "usage", json!({"by": "person"})));
 	let t = ok(call(&mut m, "settings", json!({})));
 	assert!(t.contains("jobs.lost_after_s = 300 (default 300; 0 to 604800)"), "{t}");
 	fails(call(&mut m, "settings", json!({"key": "wake.per_hour", "value": 1})));

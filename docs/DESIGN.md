@@ -785,10 +785,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
     puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
-    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
-    on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
+    a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. So does a job
+    that runs on the origin itself, where it has a keeper (below); without one it ends with its daemon, and counts as
+    lost. `JobSpec.detached` tells the executor:
     with no route to the origin it waits `jobs.detach_grace_s` (a day) in place of `orphan_grace_s`, and it keeps the
-    job's output in a file (`<state>/spool/<job>`, mode 600) and only the ranges of its frames in memory, so output never
+    job's output in a file (`<state>/spool/<job>/out`, mode 600) and only the ranges of its frames in memory, so output never
     waits for an origin that is away. Past `jobs.detach_log_mb` (1024) it drops further output and says so once in the
     log. When the command ends, its slot, room, devices and runner are free at once. The workspace lock (of a `shared`
     job its share of it) stays at most `orphan_grace_s`, as for any job, and goes at once when the origin is out of
@@ -805,6 +806,59 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     of a detached job, the next daemon keeps it without a limit until something attaches to it, and a lost route fails it
     only after `detach_grace_s`. Without `job_resume` at either end, or for a group peer's job, a
     detached job has the life of a plain one.
+  - **Keepers**: a detached job outlives the daemon that runs it, on the executor and on the origin itself. Once its
+    command may start, the daemon gives it to a keeper: `shared-compute keep DIR`, this program in a session of its own,
+    which runs the command as the daemon would (the same scope, mark, runner stages, limits and kills), writes what it
+    says to DIR and needs no daemon to end it. The daemon reads DIR and sends from there, so everything after the
+    command is as above. Every detached job has one, except:
+    - a job in podman, whose container is not a child of the keeper (one in bubblewrap has one);
+    - a job on Windows, and with `jobs.resume = false`;
+    - a group peer's job, which is never detached for its executor;
+    - one whose keeper did not start within 30 s: the daemon runs it itself, and the log says so.
+
+    Those end with the daemon, as a plain job does. So does a job before its command: queued, or taking its inputs. It counts as a lost run, which a
+    retry runs again. A
+    plain `run` never has a keeper, so its speed is that of before.
+
+    DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
+    from nothing else:
+    - `orders`: the command, its environment, sandbox and limits (CBOR). The keeper removes it once it read it, and no
+      command line ever holds it.
+    - `job`: what a later daemon needs to go on, without the command's arguments and environment: origin, `JobSpec`,
+      workspace and the manifest in it, locks, GPUs, runner, CPU slot or CPUs, memory, start.
+    - `control`, replaced by rename: a kill, the time limit, `detach_log_mb`, `detach_grace_s`. The keeper looks every
+      200 ms. `Adjust` and a reload of the config write it.
+    - `lock`: held by the keeper (flock) as its sign of life. No process id counts.
+    - `out` and `index`: the output as it came, and for each piece its stream and length, with the messages about the
+      command (`Started`, `Exited`, `Usage`) between. The index says how far the command got, so nothing is read twice.
+    - `frames`: the daemon's journal. Each frame is written there before it goes out for the first time, as a range of
+      `out` or a message, with the place in the index it covers; then each `Got`, and that results were moved.
+    - `end`, by rename: how the command ended.
+
+    **Take-over**: a daemon reads these folders at its start, before the mesh and the API. It counts the slots, CPUs,
+    memory, devices, runners and workspace locks of the jobs whose command still runs first, also past what its config
+    allows now, so no new job starts beyond them. It numbers the frames of the journal as before and everything after them
+    anew, and answers the origin's `Resume` from there: the origin goes on as after a link that broke, and no retry is
+    used. Results that were on their way are sent again under the same numbers. When they are not the same any more, the
+    job is lost. What ended meanwhile is delivered the same way.
+    On the origin itself the number of an entry in the index is its `seq`, so a job's log takes up where it stopped.
+
+    **Ends**: a cancel and the time limit, which the keeper counts itself, reach the command with or without a daemon
+    (the cancel once there is one). While no daemon holds `<state>/spool/daemon` for `jobs.detach_grace_s`, the keeper
+    ends the command and the job is lost. A keeper whose folder is gone cancels its job. A keeper that dies itself leaves
+    its lock free and no `end`: the daemon ends what its job left running (by the job's scopes and its mark, which begins
+    with a hash of DIR: another node on the same machine may run the job again) and the job is lost. A machine that goes down is the same.
+    The scratch folder of such a job (`no_inputs`, or results copied aside) goes at its end only, not with the daemon.
+    `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
+    this machine free. Without a daemon, `--stop` ends those that keepers still run. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
+    service manager) and a crash leave all of them to the next daemon.
+
+    With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
+    unit's cgroup, so a unit of the user's own with `KillMode=control-group` does not end them. Without the user's bus
+    they stay in the unit, and its `KillMode=process`, as shipped, leaves them alone.
+
+    The layout of the folder holds between versions: add fields with a default, and never change an entry. A keeper
+    is the program of its start, so a new daemon reads what the version before wrote.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
     A job whose command never began goes again, and that is no run: its daemon went before the `Submit` left, before it
@@ -981,7 +1035,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `systemd-run` fails for another reason than a missing bus, its error text is in the job's stderr before that
   run. Scopes live outside
   the daemon's cgroup and outlive a crash, so each start writes `cgroup.kill` of this node's leftover scopes, never
-  another node's nor its own, and removes this node's start tokens (in the runtime folder) that a crash left. That also ends what a finished job left running on purpose (a runner's VM, a server).
+  another node's, its own, nor one of a job that a keeper has (`sc-job-<tag>-<job>-<random>`), and removes this node's start tokens (in the runtime folder) that a crash left. That also ends what a finished job left running on purpose (a runner's VM, a server).
   A kill then first writes `1` to the scope's `cgroup.kill`, which ends the
   escapes above too, and still runs the group kill and the sweep. The scope goes with its last process, whatever
   holds the job after. Without delegation nothing changes; `doctor` says which way is in use. systemd-run, not file
@@ -1025,7 +1079,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     does an `Error`: it ends the job, whatever it skips. Only a detached job asks for what an `Error` skips first: its
     executor holds it. A `Resume` that a later `Got` overtook asks for frames the
     executor let go: it sends from the first one it holds.
-  - **An executor that restarts** has none of its jobs any more. When a node is reachable again, the origin sends
+  - **An executor that restarts** has none of its jobs any more but the ones of keepers (Detached jobs), and answers for
+    those as before. When a node is reachable again, the origin sends
     `Resume` for each job with a record that runs there: a job that is gone is refused, and so ends at the origin too.
     A job that waits or takes its inputs is not asked for so, since a `Resume` may end it: a new number asks for it
     (Instance), and its next `InputsDone` gets the refusal too.
@@ -1095,6 +1150,33 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     newer `instance` of the executor takes the `Rejected` for a lost run too.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
+
+### Usage
+
+`shared-compute usage` says what jobs used: jobs, failed ones, run time, CPU time, GPU time and peak memory.
+
+- **Two sides.** A node writes down each job that **ran** there (by asking node and that node's group), and each job its
+  sessions **asked** for (by session and by the node that ran it). A job that a node runs for itself is on both. Only
+  jobs whose command began count. A cancelled job counts, but not as failed. A run that was lost and goes again counts
+  where it ran, and not as asked for.
+- **Numbers.** Run time is the command's own. GPU time is run time times the GPUs the job held: those it asked for, else
+  one when a need names `gpu`. CPU time and peak memory are the executor's (Linux only); what nobody measured is `null`
+  in JSON and `-` in the table, never 0. `unmeasured` counts the jobs that `cpu_ms` lacks (`+` in the table).
+- **Ledger.** `<state>/usage/YYYY-MM.jsonl` (UTC) has one line for each job that ended, at the daemon's own thread. The
+  jobs of an array that end within a minute or so are added up in one line for each node. A job never waits for the ledger:
+  when 4,096 ends wait, further ones are left out, with one warning in the log, and a failed write loses its line. A
+  line that does not read is passed by. Whole months older than `jobs.usage_days` (90) go. All files together
+  hold at most 32 MB: a month of more than 16 MB goes on in a new file, and the oldest file goes first. The command is
+  the short form that `jobs` lists, without the environment; for an array's jobs at the executor, it is the program only.
+- **Reports.** `Usage { by, since_ms, all }` on the local API answers this node's report, at most 200 rows a side and
+  then one for the rest. With `all`, this node asks each online node outside groups that has the feature `usage`:
+  `UsageMsg::Ask { id, by, since_ms }` (kind 15), answered by `Report { id, report }`. It takes an answer only from
+  the node it asked, and waits 5 s at most; `silent` names the nodes without one. Reports are not added up: a job is in
+  that of both its nodes.
+- **Who sees it.** Only a `[[peer]]` of the receiver's config outside groups gets an answer. The request of a group's
+  member, even about its own jobs, and of a node that another one introduced is dropped. The local API answers only this node's own user.
+- **Limits.** A job with a client that a new daemon took up (Restarts) counts as asked for without its session and
+  its GPUs. Bytes moved are not counted.
 
 ### Sandbox
 
@@ -1634,6 +1716,7 @@ introduced_allow = ["message"]     # default: unset, `policy.introduced_allow`; 
 introduced_send = []               # default: unset, `policy.introduced_send`; always narrowed to `send`
 max_jobs = 1                       # default 0: only `jobs.max_jobs` limits the group's jobs here
 cpus_per_job = 4                   # default 0: `jobs.cpus_per_job`; only ever lowers it
+max_gpus = 1                       # default 0: no limit; GPUs all the group's jobs here hold at once
 max_runtime_s = 3600               # default 0: `jobs.max_runtime_s`; only ever lowers it
 files_max_mb = 64                  # default 0: `files.max_mb`; only ever lowers it
 stash_max_gb = 10                  # default 0: only `stash.max_gb` limits what the group stashes here
@@ -1701,7 +1784,9 @@ A group's **members** are its config peers and the nodes they introduced. What a
 - **Limits**, checked by the executing or holding node against the origin's group as it sees it
   (`Delivery.group`: the peer entry's group, or the introducer's), whatever the origin sent: `max_jobs` jobs of the
   group at once (more are `Rejected` with a reason naming the group's limit, or `Queued` with `queue_s`),
-  `cpus_per_job` and `max_runtime_s` for each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
+  `max_gpus` GPUs held by all of them together (a job that asks for more than that is `Rejected` for good, one over
+  it now as with `max_jobs`; a GPU without a UUID is one lock and not counted), `cpus_per_job` and `max_runtime_s` for
+  each of them, `files_max_mb` per drop, `files_total_mb` for all drops kept
   from the group, `stash_max_gb` for everything held
   for the group here together. Each only lowers the node's own limit; 0 means the node's. The values come from the
   live config, so a config reload (`ApiRequest::Reload`) applies them to the next job or offer. See Jobs (Group
@@ -2009,6 +2094,8 @@ ApiRequest =
   Ack { session: SessionAddr, ids: Vec<MsgId> }   // mark these messages read by the session: Messages, those
                                              // this call marked (none when a hook marked them first)
   Run(RunRequest) | Jobs | Cancel { job }
+  Usage { by: session|node|group|command|day, since_ms, all }
+                                             // what jobs used (Usage): Usage { reports, silent }
   Attach { job }                             // the events of a job a new daemon took up (Jobs, Restarts), as `Run`
                                              // streams them; Error when no job waits for a client here
   StashPut { paths, on, remove_local } | StashGet { id, to, delete_remote, as_sent } | StashList | StashRm { id }
@@ -2040,7 +2127,8 @@ ApiRequest =
   (Send, Sessions, Caps and RunRequest also take `group`: see Teams, Targets; RunRequest `elsewhere`: see Agents)
 ApiResponse =
   Ok | Error { message } | End | Status(StatusInfo) | Nodes { nodes } | Sessions { sessions } | Sent { id }
-  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Kept { entry }
+  Messages { messages } | Placement { candidates } | Job(JobEvent) | JobList { jobs } | Usage { reports, silent }
+  Kept { entry }
   Stash { entries } | StashEvent(StashEvent) | Pushed { node, dir, files } | Notified { shown_on }
   PresenceReport { .. } | Traffic { events } | Groups { groups } | Note { message }
   Woken { messages, note: Option<String> }   // `Waiter`: messages not yet marked read, and the limit line
@@ -2074,8 +2162,9 @@ the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
   `workspace/` (the base of each project and peer), `running/` (records of jobs a new daemon takes up, see Jobs,
-  Restarts), `detached/` (a folder for each detached job or array, see Jobs, Detached jobs), `given-up/` (see A node
-  that went silent).
+  Restarts), `usage/` (what jobs used, a file for each month, see Usage), `detached/` (a folder for each detached job
+  or array, see Jobs, Detached jobs), `spool/` (a folder for each detached job that runs here: its keeper's, see
+  there), `given-up/` (see A node that went silent).
 - cache: `ws/` (workspaces), `stash/` (held for others), `received/` (drops), `hashes.jsonl` (origin hash cache),
   `workspace-bin/` (files a pass removed or replaced, see Workspaces).
   The cache folder, workspaces and kept results are mode 700. After each job, workspaces beyond
@@ -2100,8 +2189,8 @@ replies to `Status` within 500 ms; a dying daemon can still accept a bare connec
 clients and `--stop`'s check for a new daemon use the same probe. When the wait of `--detach` or of an auto-starting
 client ends, a daemon that listens but has not answered yet counts as started: it starts slowly on a loaded machine.
 
-`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word; neither
-cancels a detached job with a record: `Origin::cancel` passes it by from then on), asks the
+`daemon --stop` names the jobs the stop cancels (a stop by signal cancels the same jobs without a word, except those
+that a keeper has; neither cancels a detached job with a record: `Origin::cancel` passes it by from then on), asks the
 daemon to shut down, and waits until that daemon closes an idle API connection it opened first. A job started here
 loses its results, since nothing is left to take them; its executor ends it on `Cancel`, or after
 `jobs.orphan_grace_s` when that frame is lost in the shutdown. Before the links close, the daemon waits up to 3 s
@@ -2114,11 +2203,11 @@ stops (an agent hook, an MCP server or a peer's `link` above all). The lock wait
 old daemon releases the lock; `--stop` says when a new one answers already.
 
 `daemon --restart` is the form for an update: it sends `Restart`, which stops the daemon like `Shutdown` but keeps
-the jobs this node asked for that a new daemon can take up (Jobs, Restarts). It names the jobs it cancels (run on
-this node, run here for others, or on an executor without `job_resume`), waits for the same idle connection as
+the jobs this node asked for that a new daemon can take up (Jobs, Restarts). Jobs that a keeper has go on (Jobs, Detached jobs). It names the jobs it cancels (others run on
+this node or here for others, or on an executor without `job_resume`), waits for the same idle connection as
 `--stop`, then starts a new daemon as `--detach` does, or leaves the one a client started meanwhile. Their clients
 wait and go on. A daemon that dies (a crash, a kill) keeps the same jobs: the next start, by hand or by a client,
-takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does. A daemon one
+takes them up. A stop by signal (a service manager's stop or restart) cancels them, as `--stop` does, except the detached ones. A daemon one
 version older does not know `Restart`: `--restart` then stops it as `--stop` does, naming the jobs it cancels.
 Run by a job (it carries `SHARED_COMPUTE_RUN`), `--restart` starts a copy of itself without the mark, in a session of
 its own and with no output, and waits for it: the stop ends that job, the copy starts the new daemon.
@@ -2136,7 +2225,7 @@ boundaries:
 
 - `caught`: the work inside ends, its guards run, and the reason comes back (`internal fault: MESSAGE at FILE:LINE`).
   Around one job on its executor (it ends `Failed`; its slots, locks and workspace holds go, and its command is
-  killed), one job on its origin, one run of a detached job, one API request (the client gets an error, then the
+  killed; but one with a keeper begins again from the keeper's folder, as in a new daemon, at most 3 times), one job on its origin, one run of a detached job, one API request (the client gets an error, then the
   connection ends; a job it followed is cancelled), one link (it closes and is dialled again), one mesh event, one
   stash frame and one workspace frame.
 - `vital`: a panic ends the process at once (`abort`), with the reason in `<state>/daemon.fault`. Around what the mesh or
@@ -2166,7 +2255,7 @@ shipped one (`# shared-compute unit N`) and names the command that replaces it.
 
 **The next daemon says what happened.** `<state>/daemon.run.json` exists while a daemon runs: its start, and the ids and
 nodes of its jobs, refreshed every 2 s when they change. A stop removes it. A daemon that finds one writes
-`<state>/last-crash.json`: when, why, how many unclean ends in a row, and the jobs that it did not take up again. Why is
+`<state>/last-crash.json`: when, why, how many unclean ends in a row, and the jobs that it did not take up again (those of keepers it did). Why is
 `daemon.fault`, else what the parent saw (a signal, an exit code), else a boot since then, else that nothing was left
 behind. `StatusInfo.failures.crash` shows it for 7 days. `StatusInfo.failures.faults` has the newest 5 caught panics of the running daemon.
 
@@ -2202,6 +2291,7 @@ these differences (all inside the per-OS modules):
 |---------------------------------------------------------------------------------|--------------------------------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | local API, `link.sock`                                                          | unix sockets                                                       | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
 | folders                                                                         | XDG                                                                | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
+| detached jobs outlive the daemon that runs them (Keepers)                       | yes                                                                | yes                             | no: they end with it                                                                                                                                         |
 | file modes                                                                      | kept and sent                                                      | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
 | links                                                                           | recreated, never followed                                          | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
 | path parts refused from the wire                                                | `.`, `..`, `.git`, empty                                           | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |
@@ -2298,6 +2388,7 @@ detach_held_jobs = 256          # most ended detached jobs kept here for nodes t
 detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
 cache_gb = 5                    # most kept results of `run --cache` (0: none)
+usage_days = 90                 # days `usage` looks back; 0 keeps nothing
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
 mcp_here = false                # jobs MCP tools start may run here (run_agent never does)
@@ -3101,7 +3192,7 @@ shared-compute group ls | show NAME | leave NAME | kick NAME PEER
 shared-compute group create NAME [OPTIONS] | set NAME [OPTIONS]
                    OPTIONS: --allow LIST --send LIST --sandbox BOOL --share-sessions BOOL
                             --introduced-allow LIST|default --introduced-send LIST|default
-                            --max-jobs N --cpus-per-job N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
+                            --max-jobs N --cpus-per-job N --max-gpus N --max-runtime SECS --files-max-mb N --stash-max-gb N --files-total-mb N
 shared-compute config get [KEY] | set KEY VALUE | unset KEY
                                                    this node's settable keys (Settings on the go)
 shared-compute status | nodes [--group NAME] | caps [NEEDS...] |
@@ -3129,6 +3220,8 @@ shared-compute jobs items JOB [--failed]           the items of an array, one to
                                                    each when one of them is empty or has a line break
 shared-compute jobs cache | jobs cache clear [JOB]
                                                    results that `run --cache` kept (Jobs, Known results)
+shared-compute usage [--by session|node|group|command|day] [--since 7d] [--all]
+                                                   what jobs used: run here, and asked for here (Usage)
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
 shared-compute stash put PATH... [--on NODE] [--remove-local] | get ID [--to DIR [--as-sent]] [--delete-remote] | ls | rm ID
 shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM... | rm ID

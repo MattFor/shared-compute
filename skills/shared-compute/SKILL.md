@@ -106,6 +106,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Files changed locally during the job are not overwritten; the run reports them.
 - Choose `--cpus` and `--mem` for more jobs of a kind from what one used: the end of `run` and `jobs` (`cpu_ms`,
   `peak_mb`) say it. The peak can be more than it says, so leave room.
+- "Who used how much of this machine?": `usage --by node|group|session|command|day --since 7d` (MCP `usage`); `--all` asks
+  the other own machines too. `-` means not measured, not zero.
 - Big machines: `--cpus N` and `--gpus N` name the job's share (`where` takes both); `--shared` runs jobs of the same
   files side by side in one copy of them, and only `--out` brings files back.
 - `jobs` lists running jobs; `cancel JOB` stops one; `--timeout SECS` caps a run; `--queue SECS` waits for a slot.

@@ -4192,6 +4192,10 @@ fn a_load_mode_nodes_room_reaches_its_neighbour_at_once() {
 #[path = "e2e/settings.rs"]
 mod settings;
 
+#[cfg(target_os = "linux")]
+#[path = "e2e/keepers.rs"]
+mod keepers;
+
 #[cfg(unix)]
 #[path = "e2e/failure.rs"]
 mod failure;
@@ -4203,3 +4207,7 @@ mod handoff;
 #[cfg(unix)]
 #[path = "e2e/handover.rs"]
 mod handover;
+
+#[cfg(unix)]
+#[path = "e2e/usage.rs"]
+mod usage;

@@ -3,7 +3,6 @@
 use super::window::read_all;
 use super::*;
 use crate::NotNow;
-use sc_proto::api::Detach;
 use sc_proto::{FEATURE_JOB_ADJUST, FEATURE_JOB_WINDOW};
 
 fn detached_req(root: &Path, shell: &str) -> RunRequest {
@@ -12,7 +11,7 @@ fn detached_req(root: &Path, shell: &str) -> RunRequest {
 		cwd: root.to_string_lossy().into(),
 		shell: Some(shell.into()),
 		return_changed: true,
-		detach: Some(Detach::default()),
+		detach: Some(Box::default()),
 		..Default::default()
 	}
 }

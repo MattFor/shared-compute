@@ -405,7 +405,7 @@ default. With `jobs.resume = true` on both nodes (the default; a group peer's jo
 `daemon --restart`, a crash or a kill keeps the jobs it started on the other node: a waiting `run` or MCP job
 connects to the new daemon within `jobs.orphan_grace_s` and goes on, with no output lost or shown twice.
 `--restart` names the jobs it still cancels: those still placing, those run here, those it runs for others, and
-those on a node that does not keep them (DESIGN.md, Restarts). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
+those on a node that does not keep them (DESIGN.md, Restarts). A detached job is not among them (below). A job may run `daemon --restart` on its own node: the restart then runs outside the job and ends it. To keep
 a job, its executor holds the job's results until the end: a job that returns more than about 130,000 small files,
 or more than about 60 GiB, stops with an error that names the 64 MiB cap. To apply hand edits to `config.toml`
 without stopping jobs, run `shared-compute daemon --reload`.
@@ -428,7 +428,14 @@ shared-compute cancel $id                   # an array's id ends all of its jobs
 restarts or stops, and while this machine sleeps. When no machine has room it waits for one (`--queue SECS`: at most
 that long). Its files come back into the folder as with a plain `run`, also when nobody waits. An agent session that
 started it gets one message at the end (`--quiet`: none). `jobs.detach_grace_s` says how long another machine waits for
-this one. A job that runs on this machine itself ends with the daemon.
+this one.
+
+The machine that runs a detached job does not need its daemon for it. A small process of its own keeps the command, so
+the job goes on when that daemon crashes, is killed, restarts or is updated. The next daemon takes the job over and
+sends the output and files that came meanwhile. A job on this machine itself goes on the same way, also after
+`daemon --stop`: end it with `shared-compute cancel ID`. `daemon --stop` still cancels the jobs of other machines, and
+names them. A job in podman, a job on Windows and a job before its command starts end with the daemon as before: `--retries` runs them again. When no
+daemon came for `jobs.detach_grace_s`, the command is ended.
 
 `--retries N` runs the job again when its machine or a transfer was lost. The lost machine may still run it, so the
 command must bear running twice. A command that fails is never run again. The next run starts once the machine was silent
@@ -498,6 +505,31 @@ A small server or a phone can take jobs only when they name it: `max_jobs = 1`, 
 the `allow` of the peers that may send them. `jobs.min_mem_mb` and `jobs.max_load` make it refuse a new job while
 it is short of memory or busy ([config.md](config.md#jobs)). Run such jobs from an empty folder or with
 `--no-inputs`: from a folder outside git, `run` sends the whole folder.
+
+### Who used how much
+
+```sh
+shared-compute usage                            # the last 7 days, by node
+shared-compute usage --by group --since 30d     # what each group used
+shared-compute usage --by session               # which session asked for how much
+shared-compute usage --by day --all             # also from the other own machines that are online
+```
+
+Each report has two parts. `ran` is what the machine ran, by who asked for it. `asked for` is what its own sessions
+started, by the machine that ran it. So `ran` of a desktop shows how much of it a friend used this week, as a node and
+as a group:
+
+```text
+desktop ran:
+NODE    GROUP  JOBS  FAILED  TIME     CPU       GPU      PEAK MEM
+laptop  -      41    3       6h 12m   31h 40m   -        9.8G
+alice   team   12    0       2h 05m   3h 10m+   1h 50m   14.2G
+```
+
+`TIME` is how long the commands ran. `GPU` is that time multiplied by the GPUs each job held. `-` means that nothing
+measured it: CPU time and memory are measured on Linux only. A `+` means that some of the jobs did not say, so it was more.
+With `--by session`, `ran` shows `@NODE`, because a machine does not learn which session of another one asked. Members of a
+group never see a report, also not about themselves. The numbers stay for `jobs.usage_days` (90 days).
 
 ### How many jobs a machine takes
 
