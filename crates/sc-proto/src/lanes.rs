@@ -45,8 +45,9 @@ impl<T> Lane<T> {
 	/// Give the lane up if nothing waits in it and nobody is about to send: the next frame opens a new one.
 	pub fn retire(&self) -> bool {
 		let mut open = self.of.open();
-		// Senders are cloned under this lock, so a count of one is the map's own.
-		let idle = self.rx.is_empty() && open.get(&self.to).is_some_and(|s| s.strong_count() == 1);
+		// Senders are cloned under this lock, so a count of one is the map's own and nothing more can come. Count
+		// first: a sender still out could push between the two looks and be gone at the second.
+		let idle = open.get(&self.to).is_some_and(|s| s.strong_count() == 1) && self.rx.is_empty();
 		if idle {
 			open.remove(&self.to);
 		}
@@ -158,6 +159,27 @@ mod tests {
 		let mut again = lanes.try_recv().unwrap();
 		assert_eq!((&*again.to, again.rx.try_recv().unwrap()), ("fast", 2));
 		assert!(lanes.try_recv().is_err(), "one lane each");
+	}
+
+	/// A race, so it only finds a loss often: with the two looks of [`Lane::retire`] swapped it fails at once.
+	#[test]
+	fn a_lane_given_up_while_a_frame_comes_loses_nothing() {
+		const FRAMES: u32 = 200_000;
+		let (tx, mut lanes) = channel::<u32>();
+		let sender = std::thread::spawn(move || {
+			(0..FRAMES).for_each(|n| tx.blocking_send(("a".into(), n)).unwrap());
+		});
+		let mut next = 0;
+		while let Some(mut lane) = lanes.blocking_recv() {
+			while !lane.retire() {
+				while let Ok(n) = lane.rx.try_recv() {
+					assert_eq!(n, next, "lost or out of order");
+					next += 1;
+				}
+			}
+		}
+		sender.join().unwrap();
+		assert_eq!(next, FRAMES);
 	}
 
 	#[test]
