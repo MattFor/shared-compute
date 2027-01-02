@@ -460,10 +460,9 @@ impl Log {
 				*item = Item::Msg(Box::new(nothing()));
 			}
 		}
-		let mut o = fs::OpenOptions::new();
-		let file = o.append(true).open(&p)?;
-		// What a kill cut off in the middle.
-		file.set_len(at as u64)?;
+		// What a kill cut off in the middle. Windows cuts no file that is open to append.
+		fs::OpenOptions::new().write(true).open(&p)?.set_len(at as u64)?;
+		let file = fs::OpenOptions::new().append(true).open(&p)?;
 		(st.out, st.cursor, st.stalled) = (st.last, got, Some(got));
 		st.journal = Some(Journal {
 			file,
@@ -1177,7 +1176,17 @@ pub(crate) fn put(p: &Path, bytes: &[u8]) -> Result<()> {
 	fsx::private_dir(d)?;
 	let mut tmp = tempfile::NamedTempFile::new_in(d)?;
 	tmp.write_all(bytes)?;
-	tmp.persist(p)?;
+	for n in 0.. {
+		match tmp.persist(p) {
+			Ok(_) => break,
+			// Windows replaces no file that another process has open, such as the keeper that reads its `control`.
+			Err(e) if cfg!(windows) && n < 100 && e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+				tmp = e.file
+			}
+			Err(e) => return Err(e.into()),
+		}
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
 	Ok(())
 }
 

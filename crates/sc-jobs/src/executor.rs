@@ -2973,10 +2973,8 @@ async fn run_job<'a>(
 	let cg = lock(&s.cgroup_kill).clone();
 	limit.send_modify(run::Limit::began);
 	let log = sink.log().filter(|l| l.detached()).cloned();
-	// Podman's containers are not the keeper's children.
-	let keepers = s.keepers.get().filter(|_| sb.as_ref().is_none_or(Sandbox::uses_mark));
 	let mut kept = None;
-	if let Some((keepers, log)) = keepers.zip(log.as_ref()) {
+	if let Some((keepers, log)) = s.keepers.get().zip(log.as_ref()) {
 		let owner = || Record {
 			origin: origin.into(),
 			spec: JobSpec {

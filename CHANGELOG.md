@@ -6,8 +6,8 @@
 
 - Detached jobs: `run --detach` hands a job to the daemon and returns at once.
   - The job goes on when its terminal or agent session ends, when a daemon crashes, restarts or is updated, and while
-    the machine that asked for it sleeps or is off (up to a day, `jobs.detach_grace_s`). Podman and Windows jobs end
-    with the daemon of their machine.
+    the machine that asked for it sleeps or is off (up to a day, `jobs.detach_grace_s`). This holds in a sandbox and on
+    Windows too.
   - `jobs log JOB [--follow]` shows its output. `jobs wait JOB...` waits and returns its exit code.
   - `cancel JOB` ends it. `daemon --stop` leaves the jobs of this machine that run on it alone.
   - `--retries N` runs it again after a lost machine or a broken transfer, never after a failure of the command itself.

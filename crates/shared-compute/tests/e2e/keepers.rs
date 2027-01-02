@@ -553,3 +553,82 @@ fn no_kill_of_an_executor_runs_an_item_twice() {
 	let count = |l: &str| log.lines().filter(|x| *x == l).count() as u32;
 	assert_eq!((count("one"), count("two")), (ITEMS, ITEMS));
 }
+
+/// A job in podman goes on too, and its container goes with its keeper.
+#[test]
+fn a_job_in_podman_outlives_its_daemon() {
+	let root = scratch();
+	let a = Node::lone(root.path(), |c| {
+		c.sandbox.backend = sc_config::SandboxBackend::Podman;
+		c.sandbox.image = "docker.io/library/busybox:latest".into();
+		c.jobs.sandbox = sc_config::SandboxMode::Always;
+	});
+	let _stop = Stops(&a);
+	a.ok(&["daemon", "--stop"]);
+	// The node's HOME is its own folder: podman keeps its images under the real one.
+	let data = std::env::var("XDG_DATA_HOME")
+		.unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
+	let begin = || a.start_with_bus_and(&[("XDG_DATA_HOME", data.clone())]);
+	begin();
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let script = "i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo $i; [ $i != 200 ] || \
+	              while [ ! -e gate ]; do sleep 0.1; done; done; echo made > out.txt; exit 3";
+	let o = a.sc_in(&ws, &["run", "--detach", "--", script]);
+	if o.code != Some(0) || a.ok(&["caps"]).stdout.lines().all(|l| !l.contains("sandbox/podman")) {
+		eprintln!("skipped: podman does not work here: {}", o.stderr);
+		return;
+	}
+	let id = o.stdout.trim().to_string();
+	let box_of = |id: &str| {
+		let o = Command::new("podman")
+			.args([
+				"ps",
+				"-a",
+				"--filter",
+				&format!("name=^sc-{id}$"),
+				"--format",
+				"{{.ID}}",
+			])
+			.output()
+			.unwrap();
+		lossy(o.stdout).trim().to_string()
+	};
+	let log = |id: &str| a.ok(&["jobs", "log", id]).stdout;
+	until("half of its output", || log(&id).lines().count() == 200);
+	let first = box_of(&id);
+	assert!(!first.is_empty(), "no container: {}", log(&id));
+	crash(&a);
+	begin();
+	until("it to be taken up", || listed(&a, &id)["state"] == "running");
+	assert_eq!(box_of(&id), first, "its container goes on");
+	std::fs::write(ws.join("gate"), "").unwrap();
+	let o = wait(&a, &[&id]);
+	assert_eq!(o.code, Some(3), "{}{}", o.stdout, o.stderr);
+	counted(&log(&id), 400);
+	assert!(ws.join("out.txt").exists());
+	until("its container to go", || box_of(&id).is_empty());
+
+	// Without its keeper no one ends the command but the daemon, this one or the next.
+	for restart in [false, true] {
+		let id = detach(&a, &ws, &["--", "echo on; sleep 600"]);
+		until("it to run", || !log(&id).is_empty());
+		assert!(!box_of(&id).is_empty());
+		let keepers = seen(&a, true);
+		if restart {
+			crash(&a);
+		}
+		keepers.iter().for_each(Seen::kill);
+		if restart {
+			begin();
+		}
+		until("its container to go", || box_of(&id).is_empty());
+		assert_ne!(wait(&a, &[&id]).code, Some(0));
+	}
+	let id = detach(&a, &ws, &["--", "echo on; sleep 600"]);
+	until("it to run", || !log(&id).is_empty());
+	crash(&a);
+	begin();
+	a.ok(&["cancel", &id]);
+	until("the cancelled one to go", || box_of(&id).is_empty());
+}

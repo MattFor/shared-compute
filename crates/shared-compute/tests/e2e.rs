@@ -4004,7 +4004,7 @@ fn a_job_run_here_dies_with_its_cgroup() {
 	until("the grandchild to die", || !sc_config::os::pid_alive(pid));
 }
 
-/// A podman job this node runs itself carries the node's label and its own time limit, as one run for others does.
+/// A podman job this node runs itself carries the node's label and a time limit, as one run for others does.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
@@ -4036,6 +4036,8 @@ fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
 		.stderr(Stdio::piped())
 		.spawn()
 		.unwrap();
+	// Another test may run a container of its own node.
+	let label = format!("label=shared-compute.node={}", sc_jobs::node_tag(&a.path("state")));
 	let end = Instant::now() + WAIT;
 	let name = loop {
 		if run.try_wait().unwrap().is_some() {
@@ -4048,7 +4050,7 @@ fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
 		let n = podman(&[
 			"ps",
 			"--filter",
-			"label=shared-compute.node",
+			&label,
 			"--filter",
 			"name=^sc-",
 			"--format",
@@ -4080,7 +4082,9 @@ fn a_podman_job_run_here_carries_the_node_label_and_its_limit() {
 		.is_empty()
 	});
 	let (timeout, label) = seen.split_once(' ').unwrap_or_default();
-	assert!(timeout == "40" && label.len() == 32, "{seen}");
+	// The most that an `Adjust` may give it: the limit in force is the node's to keep.
+	let most = Config::default().jobs.max_runtime_s.to_string();
+	assert!(timeout == most && label.len() == 32, "{seen}");
 }
 
 /// `doctor` says whether cgroup kills are in use: never without the user bus, as the probe finds them with it. Then
@@ -4215,6 +4219,10 @@ mod settings;
 #[cfg(target_os = "linux")]
 #[path = "e2e/keepers.rs"]
 mod keepers;
+
+#[cfg(windows)]
+#[path = "e2e/keepers_windows.rs"]
+mod keepers_windows;
 
 #[cfg(target_os = "linux")]
 #[path = "e2e/checkpoint.rs"]

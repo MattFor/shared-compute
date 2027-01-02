@@ -291,6 +291,11 @@ pub(crate) fn in_session(p: &sysinfo::Process, leader: sysinfo::Pid) -> bool {
 	p.session_id() == Some(leader)
 }
 
+/// End a process that a sweep found.
+pub(crate) fn kill_found(p: &sysinfo::Process) -> bool {
+	p.kill()
+}
+
 /// Kill process `pid`'s whole process group (started with `own_group` or as a session leader). What left the group
 /// is found by [`super::kill_marked`].
 pub fn kill_tree(pid: u32) {
@@ -468,8 +473,10 @@ pub fn outside_job_cgroup(exe: &Path, path_env: &str) -> std::process::Command {
 	c
 }
 
-/// Whether the command of a detached job can outlive the daemon here, under a keeper of its own.
-pub const KEEPERS: bool = true;
+/// The program that the keepers of detached jobs run, for the daemon that runs `exe`: that one.
+pub fn keeper_program(exe: &Path, _dir: &Path) -> PathBuf {
+	exe.into()
+}
 
 /// This program to start once more, also after an update replaced its file.
 pub fn this_program() -> std::io::Result<PathBuf> {

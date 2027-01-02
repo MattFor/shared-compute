@@ -388,6 +388,12 @@ pub fn kill_tree(pid: u32) {
 		.status();
 }
 
+/// With what it started: a program of MSYS or Cygwin (Git's `sh`) keeps the environment of its children to itself.
+pub(crate) fn kill_found(p: &sysinfo::Process) -> bool {
+	kill_tree(p.pid().as_u32());
+	true
+}
+
 /// Whether [`ask_to_end`] can do anything on this OS.
 pub const CAN_ASK_TO_END: bool = false;
 
@@ -419,17 +425,40 @@ pub fn outside_job_cgroup(exe: &Path, _path_env: &str) -> std::process::Command 
 	std::process::Command::new(exe)
 }
 
-/// Whether the command of a detached job can outlive the daemon here, under a keeper of its own.
-pub const KEEPERS: bool = false;
+/// The program that the keepers of detached jobs run, for the daemon that runs `exe`: a copy in `dir`. Windows lets
+/// nobody replace a program that runs, and a job must not hold back an update. Each start of the daemon removes the
+/// copies that nobody runs.
+pub fn keeper_program(exe: &Path, dir: &Path) -> PathBuf {
+	let copy = || -> std::io::Result<PathBuf> {
+		let m = std::fs::metadata(exe)?;
+		let name = format!("keeper-{:x}-{:x}.exe", m.len(), m.last_write_time());
+		let to = dir.join(&name);
+		if !to.exists() {
+			let part = dir.join("keeper-part");
+			std::fs::copy(exe, &part)?;
+			std::fs::rename(&part, &to)?;
+		}
+		Ok(to)
+	};
+	copy().unwrap_or_else(|_| exe.into())
+}
 
 /// This program to start once more.
 pub fn this_program() -> std::io::Result<PathBuf> {
 	std::env::current_exe()
 }
 
-/// The commands that start `exe` so that it outlives this daemon: none is known to here.
-pub fn outliving(_exe: &Path, _path_env: &str, _unit: &str) -> Vec<std::process::Command> {
-	Vec::new()
+/// The commands that start `exe` so that it outlives this daemon, the next one for when one does not start: a child
+/// outlives its parent here, but not the end of a job object that both are in (an ssh session, a scheduled task). Not
+/// every job object lets a process leave.
+pub fn outliving(exe: &Path, _path_env: &str, _unit: &str) -> Vec<std::process::Command> {
+	[CREATE_BREAKAWAY_FROM_JOB, 0]
+		.map(|leave| {
+			let mut c = std::process::Command::new(exe);
+			c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | leave);
+			c
+		})
+		.into()
 }
 
 #[cfg(test)]

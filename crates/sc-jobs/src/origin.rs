@@ -1877,9 +1877,7 @@ impl Shared {
 	async fn give(&self, ctx: &Ctx<'_>, j: &Job<'_>, limit: &LimitTx, here: Here) -> Option<View> {
 		let locks = lock(&self.locks).clone()?;
 		let cfg = self.cfg();
-		let keepers = locks
-			.keepers()
-			.filter(|_| cfg.jobs.resume && j.launch.sandbox.is_none_or(Sandbox::uses_mark))?;
+		let keepers = locks.keepers().filter(|_| cfg.jobs.resume)?;
 		let cg = lock(&self.cgroup_kill).clone();
 		let (orders, control) = {
 			let l = limit.borrow();

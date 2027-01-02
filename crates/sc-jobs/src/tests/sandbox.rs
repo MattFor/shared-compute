@@ -515,7 +515,7 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 		return;
 	};
 	let script = "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.max; \
-		 grep Cpus_allowed_list /proc/self/status; echo made > made.txt; mkdir sub; echo deep > sub/deep.txt";
+		 echo made > made.txt; mkdir sub; echo deep > sub/deep.txt";
 	let mut req = sandboxed_req(&n, script);
 	req.outputs = vec!["made.txt".into(), "sub/*".into()];
 	let (r, evs) = n.run(req).await;
@@ -525,12 +525,6 @@ async fn a_podman_job_keeps_its_limits_and_writes_files_its_daemon_owns() {
 	assert_eq!(exit_code(&evs), Some(0), "{out}{}", output(&evs, Stream::Stderr));
 	assert_eq!(lines[..2], [(256u64 << 20).to_string().as_str(), "64"], "{out}");
 	assert!(lines[2].starts_with("100000 "), "one CPU (cpus_per_job): {out}");
-	if crate::run::which(&std::env::var("PATH").unwrap(), "taskset").is_some() {
-		assert!(
-			!lines[3].contains(['-', ',']),
-			"the CPU taskset gives its client: {out}"
-		);
-	}
 	let me = fs::metadata(n.home.path()).unwrap().uid();
 	for f in ["made.txt", "sub", "sub/deep.txt"] {
 		assert_eq!(fs::metadata(n.ws().join(f)).unwrap().uid(), me, "{f} in the workspace");

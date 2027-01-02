@@ -372,10 +372,12 @@ What it does not cover:
   on Linux 5.14 and later. With podman, the cap is the container's total, plus as much again in swap (podman's
   default); `/tmp` is on disk, in the container's own layer. The workspace can fill the disk
   (`jobs.workspace_max_gb` is enforced after the job). CPU is bounded by `nice`, `ionice` and `taskset`; a podman
-  container keeps its client's `nice` value and CPUs and adds `--cpus`, a CPU time quota.
-- The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman job outlives a daemon that
-  dies, but only up to its own `--timeout` (`jobs.max_runtime_s`, or less for a group), and the next daemon start for
-  that node removes any container it left behind (matched by a label unique to that node's state folder).
+  container keeps its client's `nice` value and adds `--cpus`, a CPU time quota. Whether it keeps the client's CPUs
+  depends on the container runtime.
+- The daemon's own death. A bubblewrap job dies with it (`--die-with-parent`). A podman container outlives a daemon
+  that dies, but only up to its own `--timeout` (`jobs.max_runtime_s`, or less for a group), and the next daemon start
+  for that node removes any container it left behind (matched by a label unique to that node's state folder). A
+  detached job goes on, in either sandbox: a process of its own holds it to its limits until the next daemon comes.
 - podman without a systemd user session: rootless podman then falls back to `cgroupfs` and ignores the memory, pid
   and CPU limits without an error, even with `--cgroup-manager=systemd`. The probe counts podman as a sandbox only
   when `podman info` reports cgroup v2, the `memory`, `pids` and `cpu` controllers delegated and the `systemd`
@@ -409,7 +411,7 @@ The two backends side by side:
 | Network on            | this machine's network, its loopback included                         | pasta: the internet, the LAN, this machine's non-loopback services                                                             |
 | Memory                | each process's address space (`prlimit --as`)                         | the container's total, plus as much in swap; over it the job is killed (exit 137)                                              |
 | Processes and threads | `prlimit --nproc`                                                     | `--pids-limit`                                                                                                                 |
-| CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` and `taskset` carry over, plus `--cpus`                                                                                 |
+| CPU                   | `nice`, `ionice`, `taskset`                                           | `nice` carries over, plus `--cpus`                                                                                             |
 | End                   | the pid namespace with `--die-with-parent`, also when the daemon dies | `podman rm --force` after every end; on daemon death, `--timeout` stops it and the next start removes leftovers                |
 | Needs                 | user namespaces                                                       | cgroup v2, `memory`, `pids` and `cpu` delegated, a systemd user session, `[sandbox] image` pulled locally, podman 4.0 or newer |
 

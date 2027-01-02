@@ -821,8 +821,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     which runs the command as the daemon would (the same scope, mark, runner stages, limits and kills), writes what it
     says to DIR and needs no daemon to end it. The daemon reads DIR and sends from there, so everything after the
     command is as above. Every detached job has one, except:
-    - a job in podman, whose container is not a child of the keeper (one in bubblewrap has one);
-    - a job on Windows, and with `jobs.resume = false`;
+    - with `jobs.resume = false`;
     - a group peer's job, which is never detached for its executor;
     - one whose keeper did not start within 30 s: the daemon runs it itself, and the log says so.
 
@@ -848,6 +847,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       command line ever holds it.
     - `job`: what a later daemon needs to go on, without the command's arguments and environment: origin, `JobSpec`,
       workspace and the manifest in it, locks, GPUs, runner, CPU slot or CPUs, memory, start.
+    - `box`: for a job in podman, its sandbox (CBOR).
     - `control`, replaced by rename: a kill, the time limit, `detach_log_mb`, `detach_grace_s`. The keeper looks every
       200 ms. `Adjust` and a reload of the config write it.
     - `lock`: held by the keeper (flock) as its sign of life. No process id counts.
@@ -878,6 +878,17 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
     unit's cgroup, so a unit of the user's own with `KillMode=control-group` does not end them. Without the user's bus
     they stay in the unit, and its `KillMode=process`, as shipped, leaves them alone.
+
+    In podman the keeper runs the client, and the container is not its child. A daemon that starts leaves the
+    containers alone whose job has a keeper that runs. When a keeper dies, the daemon removes the container that `box`
+    names, or the next daemon does.
+
+    On Windows a child outlives its parent, but not the end of a job object that both are in (an ssh session, a
+    scheduled task). So a keeper starts outside the daemon's job object where that lets it go, and inside it where not.
+    It runs a copy of the program, `<state>/spool/keeper-<size>-<time>.exe`, made for the first keeper of a daemon: nobody can replace a program that runs
+    there, and a job must not hold back an update. Each start of the daemon removes the copies that nobody runs. What a
+    keeper that died left running is found by its mark, and ends with all that it started: a program of Git's `sh` does
+    not show the mark.
 
     The layout of the folder holds between versions: add fields with a default, and never change an entry. A keeper
     is the program of its start, so a new daemon reads what the version before wrote.
@@ -1327,13 +1338,14 @@ machines the operator does not control (group peers); the owner's own machines k
   which must already be pulled locally and contain the toolchains the jobs need (if the image is missing at run time,
   the job fails with one line naming the image and asking to pull it on that node). `--user 0` runs the job as user 0
   in the container (the daemon's own user under rootless podman), so images whose default `USER` is non-root can still
-  write the workspace. The container keeps the `nice` value and CPUs of its client
-  (conmon inherits them), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
+  write the workspace. The container keeps the `nice` value of its client
+  (conmon inherits it), but not always its CPUs (crun 1.29 gives it all of them; `--cpus` holds), and `--cpuset-cpus` is left out: rootless podman seldom has the cpuset controller, and
   then fails every job. Killing the client leaves the container running, so `podman rm --force` follows every end
   of the job. Podman runs without `SHARED_COMPUTE_RUN` (and without the mark sweep), so `conmon` and the shared pause
   process survive a kill and one `podman rm --force` removes the container, its monitor and its mount cleanly. At
   daemon start (after taking `daemon.lock`), leftover containers carrying this node's label are removed with
-  `podman rm --force`, never touching containers of other nodes run by the same user.
+  `podman rm --force`, never touching containers of other nodes run by the same user, nor those of a detached job
+  whose keeper runs (Jobs, Keepers).
 - **Host side**: the programs that start the sandbox run in `/` with only the daemon's environment; the spec's `env`
   is set only inside, so `LD_PRELOAD` or `PATH` from a peer never reaches a program on this machine. Everything
   that reads the workspace afterwards (sync, artefacts, kept results, eviction) already treats it as hostile:
@@ -1352,8 +1364,8 @@ machines the operator does not control (group peers); the owner's own machines k
   stages run in `cmd`, while `{cmd_sh}` is quoted for a POSIX shell), and advertises no `sandbox_ok`.
 - **Killing**: the job's process group as always; in bubblewrap the pid namespace and `--die-with-parent` take every
   process of the job with it, so nothing escapes a cancel, a timeout or an orphan kill by starting a new session.
-  bubblewrap also dies with the daemon; a podman job outlives a daemon that dies, bounded by the container's own
-  `--timeout` and removed at the next daemon start if still present.
+  bubblewrap also dies with the daemon or the keeper that runs it; a podman container outlives either, bounded by its
+  own `--timeout`, and the daemon or the next one removes it.
 
 ### Setting up a machine, and root
 
@@ -2408,7 +2420,7 @@ these differences (all inside the per-OS modules):
 |---------------------------------------------------------------------------------|--------------------------------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | local API, `link.sock`                                                          | unix sockets                                                       | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
 | folders                                                                         | XDG                                                                | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
-| detached jobs outlive the daemon that runs them (Keepers)                       | yes                                                                | yes                             | no: they end with it                                                                                                                                         |
+| detached jobs outlive the daemon that runs them (Keepers)                       | yes                                                                | yes                             | yes; the keeper runs a copy of the program                                                                                                                   |
 | file modes                                                                      | kept and sent                                                      | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
 | links                                                                           | recreated, never followed                                          | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
 | path parts refused from the wire                                                | `.`, `..`, `.git`, empty                                           | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |

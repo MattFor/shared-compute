@@ -129,7 +129,7 @@ impl Sandbox {
 			cfg: cfg.clone(),
 			root: root.to_path_buf(),
 			also: None,
-			name: format!("sc-{job}"),
+			name: container(job),
 			node: "this node".into(),
 			node_tag: None,
 			timeout_s: None,
@@ -343,6 +343,11 @@ impl Sandbox {
 	}
 }
 
+/// The name of a job's container.
+fn container(job: JobId) -> String {
+	format!("sc-{job}")
+}
+
 /// Stable hex tag for a node's state folder, unchanged before and after the folder is created.
 pub fn node_tag(state_dir: &Path) -> String {
 	let canon = canonical_prefix(state_dir);
@@ -369,8 +374,8 @@ fn canonical_prefix(p: &Path) -> PathBuf {
 }
 
 /// Remove podman containers an earlier daemon of this node left behind (matched by its state-folder label, never
-/// touching containers of other nodes run by the same user). Called once at daemon start, after holding the lock.
-/// Returns how many containers were removed.
+/// touching containers of other nodes run by the same user), but not those of a job whose keeper runs. Called once at
+/// daemon start, after holding the lock. Returns how many containers were removed.
 pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize {
 	if cfg!(any(target_os = "macos", windows)) {
 		return 0;
@@ -381,12 +386,20 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 	let tag = node_tag(&paths.state_dir);
 	let filter = format!("label={NODE_LABEL}={tag}");
 	let mut ps = tokio::process::Command::new(&prog);
-	ps.args(["ps", "-a", "--external", "--filter", &filter, "--format", "{{.ID}}"])
-		.env_remove(os::RUN_MARK)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.kill_on_drop(true);
+	ps.args([
+		"ps",
+		"-a",
+		"--external",
+		"--filter",
+		&filter,
+		"--format",
+		"{{.ID}} {{.Names}}",
+	])
+	.env_remove(os::RUN_MARK)
+	.stdin(Stdio::null())
+	.stdout(Stdio::piped())
+	.stderr(Stdio::null())
+	.kill_on_drop(true);
 	let Ok(out) = tokio::time::timeout(Duration::from_secs(5), ps.output()).await else {
 		tracing::warn!("timed out listing leftover podman containers");
 		return 0;
@@ -395,11 +408,14 @@ pub async fn cleanup_leftover_containers(paths: &Paths, path_env: &str) -> usize
 	if !out.status.success() {
 		return 0;
 	}
+	// After the list: a keeper that ended since then took its container with it.
+	let kept: Vec<String> = crate::keep::kept_alive(paths).into_iter().map(container).collect();
 	let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
 		.lines()
-		.map(str::trim)
-		.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
-		.map(String::from)
+		.map(|l| l.trim().split_once(' ').unwrap_or((l.trim(), "")))
+		.filter(|(id, name)| !kept.iter().any(|k| k == name) && !id.is_empty())
+		.filter(|(id, _)| id.bytes().all(|b| b.is_ascii_hexdigit()))
+		.map(|(id, _)| id.to_string())
 		.collect();
 	if ids.is_empty() {
 		return 0;

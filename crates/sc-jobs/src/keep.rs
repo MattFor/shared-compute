@@ -28,6 +28,8 @@ const LOCK: &str = "lock";
 pub(crate) const OUT: &str = "out";
 const INDEX: &str = "index";
 const END: &str = "end";
+/// The sandbox of a job in podman, whose container outlives a keeper that dies.
+const BOX: &str = "box";
 /// Beside those folders: locked as long as a daemon runs.
 pub(crate) const DAEMON: &str = "daemon";
 
@@ -163,10 +165,10 @@ impl Tape {
 	/// Creating the index says that the keeper runs: there is never a second one for a folder.
 	fn create(dir: &Path, max_mb: Arc<AtomicU64>) -> Result<Self> {
 		let mut o = OpenOptions::new();
-		let out = os::private_file(o.create(true).append(true)).open(dir.join(OUT))?;
+		let out = os::private_file(o.create(true).truncate(false).write(true)).open(dir.join(OUT))?;
 		let from = out.metadata()?.len();
 		let mut o = OpenOptions::new();
-		let mut index = os::private_file(o.create_new(true).append(true)).open(dir.join(INDEX))?;
+		let mut index = os::private_file(o.create_new(true).write(true)).open(dir.join(INDEX))?;
 		index.write_all(&from.to_le_bytes())?;
 		Ok(Self {
 			mark: mark_of(dir),
@@ -184,6 +186,7 @@ impl Tape {
 
 	/// Write `b` whole at the end of `f`, which is `len` long, or nothing.
 	fn add(f: &mut File, len: &mut u64, b: &[u8]) -> std::io::Result<()> {
+		f.seek(SeekFrom::Start(*len))?;
 		f.write_all(b).inspect_err(|_| _ = f.set_len(*len))?;
 		*len += b.len() as u64;
 		Ok(())
@@ -346,6 +349,9 @@ async fn listen(
 /// What a node needs to start keepers.
 pub(crate) struct Keepers {
 	exe: PathBuf,
+	dir: PathBuf,
+	/// What they run. Found for the first one: a copy of this program takes Windows seconds, and a start waits for none.
+	program: tokio::sync::OnceCell<PathBuf>,
 	/// Locked while this daemon runs.
 	_daemon: File,
 }
@@ -353,9 +359,6 @@ pub(crate) struct Keepers {
 impl Keepers {
 	/// With `exe`, this program, which runs [`keep`] as `exe keep DIR`.
 	pub(crate) fn new(exe: PathBuf, paths: &Paths) -> Result<Self> {
-		if !os::KEEPERS {
-			bail!("this system has none")
-		}
 		let dir = paths.spool();
 		fsx::private_dir(&dir)?;
 		let mut o = OpenOptions::new();
@@ -368,7 +371,21 @@ impl Keepers {
 			}
 			std::thread::sleep(Duration::from_millis(5));
 		}
-		Ok(Self { exe, _daemon: daemon })
+		Ok(Self {
+			exe,
+			dir,
+			program: tokio::sync::OnceCell::new(),
+			_daemon: daemon,
+		})
+	}
+
+	async fn program(&self) -> &Path {
+		let find = || async {
+			let (exe, dir) = (self.exe.clone(), self.dir.clone());
+			let found = tokio::task::spawn_blocking(move || os::keeper_program(&exe, &dir)).await;
+			found.unwrap_or_else(|_| self.exe.clone())
+		};
+		self.program.get_or_init(find).await
 	}
 }
 
@@ -392,6 +409,8 @@ pub(crate) struct View {
 	/// Its own job scopes, and what the mark of its commands begins with.
 	cg: Option<os::CgroupKill>,
 	mark: String,
+	/// Its container, if it is in one.
+	boxed: Option<Sandbox>,
 	/// Turns true when the keeper this daemon started ended.
 	gone: watch::Receiver<bool>,
 	killed: Option<Instant>,
@@ -411,11 +430,14 @@ impl View {
 		fsx::private_dir(dir)?;
 		resume::put(&dir.join(CONTROL), &to_cbor(&control)?)?;
 		resume::put(&dir.join(JOB), &to_cbor(job)?)?;
+		if let Some(b) = orders.sandbox.as_ref().filter(|b| !b.uses_mark()) {
+			resume::put(&dir.join(BOX), &to_cbor(b)?)?;
+		}
 		resume::put(&dir.join(ORDERS), &to_cbor(orders)?)?;
 		let id = orders.job.to_string();
 		let unit = format!("sc-keeper-{id}");
 		let (ended, gone) = watch::channel(false);
-		for mut c in os::outliving(&keepers.exe, &orders.path_env, &unit) {
+		for mut c in os::outliving(keepers.program().await, &orders.path_env, &unit) {
 			c.arg("keep").arg(dir).current_dir("/").env_remove(os::RUN_MARK);
 			c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 			let Ok(mut child) = tokio::process::Command::from(c).spawn() else {
@@ -470,6 +492,7 @@ impl View {
 			limit,
 			cg,
 			mark: mark_of(dir),
+			boxed: resume::read(&dir.join(BOX), 1 << 20).and_then(|b| from_cbor(&b).ok()),
 			gone,
 			killed: None,
 		})
@@ -645,6 +668,9 @@ impl View {
 			os::kill_marked_as(&mark)
 		})
 		.await;
+		if let Some(b) = &self.boxed {
+			b.cleanup().await;
+		}
 	}
 }
 
@@ -722,6 +748,13 @@ pub fn end_others(paths: &Paths) -> Vec<JobId> {
 	let other = |j: &JobId| matches!(left(&dir(j)), Some(crate::executor::Owner::Other(_)));
 	let jobs: Vec<JobId> = kept_jobs(paths).into_iter().filter(other).collect();
 	jobs.iter().for_each(|j| end(&dir(j), *j, None));
+	jobs
+}
+
+/// The jobs whose keeper runs.
+pub(crate) fn kept_alive(paths: &Paths) -> Vec<JobId> {
+	let mut jobs = kept_jobs(paths);
+	jobs.retain(|j| alive(&paths.spool().join(j.to_string())));
 	jobs
 }
 

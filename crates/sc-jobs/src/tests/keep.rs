@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use super::*;
 
 /// A job folder with orders for `sh -c text` in it, as a daemon leaves one.
@@ -18,7 +16,8 @@ fn folder(home: &Path, text: &str, secs: u64, log_mb: u64, grace_s: u64) -> (Pat
 			mem_mb: None,
 			env: &env,
 			sandbox: None,
-			shell: JobShell::Auto,
+			// The texts are for `sh`: Git's on Windows.
+			shell: if cfg!(windows) { JobShell::Sh } else { JobShell::Auto },
 		},
 		root: home,
 		cwd: "",

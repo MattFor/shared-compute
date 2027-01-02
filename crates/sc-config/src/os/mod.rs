@@ -297,7 +297,7 @@ fn sweep(hit: impl Fn(&sysinfo::Process) -> bool) -> usize {
 		if hits.is_empty() {
 			break;
 		}
-		killed += hits.into_iter().filter(|p| p.kill()).count();
+		killed += hits.into_iter().filter(|p| imp::kill_found(p)).count();
 		// Time for a child forked by one just killed to show in the next scan.
 		std::thread::sleep(std::time::Duration::from_millis(5));
 	}
