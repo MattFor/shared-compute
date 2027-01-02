@@ -17,6 +17,8 @@ fn rcfg(name: &str, max_jobs: u32) -> Config {
 fn executor(home: &Path, grace_s: u64) -> (Executor, mpsc::Receiver<(String, JobFrame)>) {
 	let mut c = rcfg("beta", 2);
 	c.jobs.orphan_grace_s = grace_s;
+	// Whatever room this machine has.
+	c.stash.min_free_gb = 0;
 	executor_with(home, c)
 }
 
