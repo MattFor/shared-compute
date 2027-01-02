@@ -307,7 +307,8 @@ fn an_array_goes_on_after_a_kill_of_its_daemon() {
 	std::fs::write(&gate, "").unwrap();
 	d.start();
 	let o = wait(d, &[&id]);
-	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	let all = || d.sc(&["--json", "jobs", "wait", &id]).stdout;
+	assert_eq!(o.code, Some(0), "{}{}{}", o.stdout, o.stderr, all());
 	assert!(o.stdout.contains("8 jobs: 8 exited 0"), "{}", o.stdout);
 	let mut ran = lines(&marks.join("ran"));
 	ran.sort();
@@ -1072,6 +1073,35 @@ fn a_job_on_the_node_itself_is_lost_with_its_daemon() {
 	);
 	assert_eq!(listed(&a, &twice)["attempt"], 2);
 	assert_eq!(listed(&a, &waiting)["state"], "waiting");
+}
+
+/// Kills at any point between two items, with nodes that refuse often: none is lost, and none runs twice.
+#[test]
+fn no_kill_of_its_daemon_loses_an_item_of_an_array() {
+	let m = Mesh::new(|n, c| c.jobs.max_jobs = Some(u32::from(["a", "b"].contains(&n.name))));
+	let d = m.node("d");
+	let (ws, marks) = folders(d);
+	resumes(d, &["a", "b"]);
+	let ran = marks.join("ran");
+	let script = format!("echo $SC_ITEM >> '{}'", ran.display());
+	let id = detach(
+		d,
+		&ws,
+		&["--array", "60", "--no-inputs", "--no-return", "--", "sh", "-c", &script],
+	);
+	// An executor sends its frames again for at most 16 `Resume`s that bring no `Got`.
+	for _ in 0..6 {
+		let n = lines(&ran).len();
+		until("another item to run", || lines(&ran).len() > n || n == 60);
+		d.kill();
+		d.start();
+	}
+	let o = wait(d, &[&id]);
+	let all = || d.sc(&["--json", "jobs", "wait", &id]).stdout;
+	assert_eq!(o.code, Some(0), "{}{}{}", o.stdout, o.stderr, all());
+	let mut ran: Vec<u32> = lines(&ran).iter().map(|l| l.parse().unwrap()).collect();
+	ran.sort();
+	assert_eq!(ran, (0..60).collect::<Vec<_>>(), "each item once");
 }
 
 /// One slot, and a session with many jobs: another session's job is next, and a priority given or changed goes first.
