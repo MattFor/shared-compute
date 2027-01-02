@@ -248,6 +248,23 @@ pub async fn reply_target(c: &mut Client, id: &str) -> Result<(ChatTarget, MsgId
 	Ok((target, e.id))
 }
 
+/// An error when this node's daemon takes no job with `Detach.checkpoint`: an older one would run it without a word.
+pub async fn takes_checkpoints(c: &mut Client) -> Result<()> {
+	let nodes = match c.request(&ApiRequest::Nodes).await? {
+		ApiResponse::Nodes { nodes } => nodes,
+		other => return Err(unexpected(other)),
+	};
+	let feature = sc_proto::FEATURE_JOB_CHECKPOINT;
+	let here = nodes.iter().find(|n| n.hops == Some(0));
+	if !here.is_some_and(|n| n.info.features.iter().any(|f| f == feature)) {
+		bail!(
+			"this node's daemon takes no jobs with a checkpoint: it is too old and needs a restart, or \
+			 jobs.checkpoint_max_mb is 0"
+		)
+	}
+	Ok(())
+}
+
 /// A job id from its full hex form or a unique prefix of a listed job.
 pub async fn resolve_job(c: &mut Client, s: &str) -> Result<JobId> {
 	if let Ok(id) = s.parse() {

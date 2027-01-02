@@ -919,7 +919,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
       A start removes the copies of jobs that are not listed.
     - **Old nodes**: placement leaves out a node without the feature `job_checkpoint`, which a node with
       `checkpoint_max_mb = 0` does not announce, and a runner's environment, where the folder would not be. Nothing new is
-      sent to them.
+      sent to them. The CLI and the MCP server look for the feature at their own daemon first: an older one would read past
+      the field and run the job without a word.
   - **A node that went silent**: after `lost_after_s` (`jobs.lost_after_s`, 5 minutes; `--lost-after` for one job) without
     a word from its node, a job with a retry left runs again elsewhere, and that is a retry. The old run is cancelled as
     soon as its node is heard again, and nothing of it reaches the folder, the log or the exit code. What was given up is
