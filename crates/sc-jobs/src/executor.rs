@@ -3143,7 +3143,7 @@ impl Hold<'_> {
 				if stop.load(Ordering::Relaxed) {
 					bail!("stopped")
 				}
-				let mut from = match fsx::open_nofollow(&root.join(&p)) {
+				let mut from = match fsx::open_in(&root, &p) {
 					Ok(f) => f,
 					// Another job that shares the folder removed it: a replay says so.
 					Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -3172,21 +3172,21 @@ fn manifest_digest(files: &[FileEntry]) -> Result<[u8; 32], End> {
 /// Whether every file of `manifest` is in `root` as the last sync left it.
 fn in_step(manifest: &[FileEntry], root: &Path, hashes: &mut HashCache) -> bool {
 	manifest.iter().all(|e| {
-		let Some(abs) = fsx::existing(root, &e.path) else {
+		// Jobs that run in it already may swap its folders.
+		if fsx::check_rel(&e.path).is_err() {
+			return false;
+		}
+		if let Some(t) = &e.link {
+			return !os::SYMLINKS || fsx::target_in(root, &e.path).is_ok_and(|x| x.as_os_str() == t.as_str());
+		}
+		let Ok((mut f, m)) = fsx::open_in(root, &e.path).and_then(|f| f.metadata().map(|m| (f, m))) else {
 			return false;
 		};
-		let Ok(m) = fs::symlink_metadata(&abs) else {
-			return e.link.is_some() && !os::SYMLINKS;
-		};
-		match &e.link {
-			Some(t) => m.is_symlink() && fs::read_link(&abs).is_ok_and(|x| x.as_os_str() == t.as_str()),
-			None => {
-				m.is_file()
-					&& m.len() == e.size
-					&& (!os::MODES || os::mode_of(&m) & 0o777 == e.mode & 0o777)
-					&& hashes.hash(&abs, &m).is_ok_and(|h| h[..] == e.hash[..])
-			}
-		}
+		m.len() == e.size
+			&& (!os::MODES || os::mode_of(&m) & 0o777 == e.mode & 0o777)
+			&& hashes
+				.hash_with(&os::join_rel(root, &e.path), &m, || fsx::hash_open(&mut f))
+				.is_ok_and(|h| h[..] == e.hash[..])
 	})
 }
 
@@ -3645,7 +3645,11 @@ fn keep(
 		if let Some(t) = &e.link {
 			os::symlink(t, &dst)?;
 		} else if !(scratch && fs::rename(&src, &dst).is_ok()) {
-			fs::copy(&src, &dst).with_context(|| format!("copying {}", e.path))?;
+			let copied = fsx::open_in(root, &e.path).and_then(|mut f| {
+				std::io::copy(&mut f, &mut fs::File::create(&dst)?)?;
+				fs::set_permissions(&dst, f.metadata()?.permissions())
+			});
+			copied.with_context(|| format!("copying {}", e.path))?;
 		}
 	}
 	let name = match files {

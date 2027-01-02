@@ -728,7 +728,9 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   writes, and so does one through a runner, which has a copy of its own behind the folder. A lock entry that no job
   uses and that remembers no sync is dropped. A shared job never returns
   changed files (`return_changed` is refused), only what matches `outputs`. It can write into the folder: jobs that
-  write the same path disturb each other, which is the asker's to avoid. An older executor ignores the field and runs
+  write the same path disturb each other, which is the asker's to avoid. Results are read while such jobs run, and a
+  sandboxed one has fewer rights than the daemon. So each folder is opened relative to the handle of the one above it, and
+  no link is followed (`os::Dir`). An older executor ignores the field and runs
   them one after the other.
 - **Drain**: `shared-compute drain` (`Drain { on }`) makes a node refuse new jobs, its own agents' too, with
   `this node takes no new jobs (draining)`. Queued jobs are refused at once, so their origins place them elsewhere;

@@ -645,7 +645,7 @@ pub(crate) fn to_event(node: &str, seq: u32, msg: JobMsg) -> Option<JobEvent> {
 
 /// Send `path` (exactly `size` bytes) as `Blob`s; the receiver checks the hash.
 pub(crate) async fn send_file(sink: &mut Sink, root: &Path, path: &str, size: u64) -> std::io::Result<()> {
-	let mut f = tokio::fs::File::from_std(crate::fsx::open_nofollow(&root.join(path))?);
+	let mut f = tokio::fs::File::from_std(crate::fsx::open_in(root, path)?);
 	let mut left = size;
 	let mut offset = 0;
 	loop {

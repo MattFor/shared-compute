@@ -2,7 +2,8 @@
 //! followed, configured commands run in `cmd`, and a process tree is killed with `taskkill /T`.
 
 use anyhow::{Context, Result, bail};
-use std::fs::{DirBuilder, Metadata, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,67 @@ pub fn refuse_link(f: std::fs::File) -> std::io::Result<std::fs::File> {
 		return Err(std::io::Error::other("is a link or reparse point"));
 	}
 	Ok(f)
+}
+
+/// A folder by its path. No handle holds it: a stable API opens nothing relative to one. So a process that swaps a part
+/// of the path between two calls is not caught, and no sandboxed job runs here, whose rights would be less than this
+/// process's.
+pub struct Dir(PathBuf);
+
+impl Dir {
+	/// The folder `p`, whose own path is trusted.
+	pub fn open(p: &Path) -> std::io::Result<Self> {
+		std::fs::read_dir(p)?;
+		Ok(Self(p.into()))
+	}
+
+	/// The folder `rel` (`/`-separated) below this one; empty: this one.
+	pub fn down(&self, rel: &str) -> std::io::Result<Self> {
+		let mut d = self.0.clone();
+		for part in rel.split('/').filter(|p| !p.is_empty()) {
+			super::up(part)?;
+			d.push(part);
+			let m = std::fs::symlink_metadata(&d)?;
+			if is_link(&m) || !m.is_dir() {
+				return Err(std::io::ErrorKind::NotADirectory.into());
+			}
+		}
+		Ok(Self(d))
+	}
+
+	/// The names in it, at most `most`.
+	pub fn names(&self, most: usize) -> std::io::Result<Vec<OsString>> {
+		std::fs::read_dir(&self.0)?
+			.take(most)
+			.map(|e| Ok(e?.file_name()))
+			.collect()
+	}
+
+	/// What `name` is.
+	pub fn kind(&self, name: &OsStr) -> std::io::Result<super::Kind> {
+		let m = std::fs::symlink_metadata(self.0.join(name))?;
+		Ok(match () {
+			() if is_link(&m) => super::Kind::Link,
+			() if m.is_dir() => super::Kind::Dir,
+			() if m.is_file() => super::Kind::File,
+			() => super::Kind::Other,
+		})
+	}
+
+	/// Open the regular file `name` for reading.
+	pub fn file(&self, name: &OsStr) -> std::io::Result<File> {
+		super::open_nofollow(&self.0.join(name))
+	}
+
+	/// What the link `name` says.
+	pub fn target(&self, name: &OsStr) -> std::io::Result<PathBuf> {
+		std::fs::read_link(self.0.join(name))
+	}
+
+	/// Make `to` another name of the file `name`.
+	pub fn hard_link(&self, name: &OsStr, to: &Path) -> std::io::Result<()> {
+		std::fs::hard_link(self.0.join(name), to)
+	}
 }
 
 /// `(last write, 0, creation, 0, 0)` in 100 ns ticks: what tells a changed file from an unchanged one. Windows
