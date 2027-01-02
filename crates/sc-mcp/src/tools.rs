@@ -12,7 +12,7 @@ use crate::jobs::{self, Progress, TAIL_LINES};
 use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, show_message, stream, unexpected};
 use anyhow::{Result, anyhow, bail};
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
+use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, RunRequest, StashEvent};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -145,6 +145,14 @@ pub(crate) fn list() -> Value {
 				"no_inputs": boolean("Run in an empty folder with nothing synced (downloads, generators)."),
 				"keep_remote": boolean("Leave the results on that machine as a stashed item."),
 				"background": background(),
+				"detach": boolean("Hand the job to the daemon: it outlives this session and restarts, and this session \
+					gets one message at its end. Returns its id at once, for job_result from any session."),
+				"retries": {"type": "integer", "minimum": 0, "description": "With detach: runs after the first when \
+					its machine was lost. The command must bear running twice."},
+				"items": strings("With detach: an array, one job for each item, up to 10,000. Each has the item in \
+					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
+					`outputs`."),
+				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
 			}), &["cwd"]),
 		tool("run_agent", "Run an agent on another machine", change, true,
 			"Start a coding agent headless on another machine (never this one), in its home folder there with nothing \
@@ -162,8 +170,9 @@ pub(crate) fn list() -> Value {
 			}), &["prompt"]),
 		tool("job_result", "Job result", read, false,
 			format!("The outcome of a job run_job, run_agent, fetch_url or pull_path started (exit code, files back, \
-			the last {TAIL_LINES} lines of output), or while it runs, its state and output so far. Without `job`, the \
-			jobs this server started.").as_str(),
+			the last {TAIL_LINES} lines of output), or while it runs, its state and output so far. Also of a detached \
+			job any session started; of an array, its counts and the jobs that failed. Without `job`, the jobs this \
+			server started.").as_str(),
 			json!({
 				"job": string("Job id or a unique prefix."),
 				"wait_s": {"type": "integer", "minimum": 0, "maximum": jobs::MAX_WAIT_S,
@@ -171,8 +180,9 @@ pub(crate) fn list() -> Value {
 						client's tool timeout."},
 			}), &[]),
 		tool("list_jobs", "List jobs", read, false, "Recent and running jobs this node asked for or runs.", json!({}), &[]),
-		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true, "Stop a running job.",
-			json!({"job": string("Job id or a unique prefix.")}), &["job"]),
+		tool("cancel_job", "Stop a job", Effect::Change { idempotent: true }, true,
+			"Stop a running or waiting job; with the id of an array, all of its jobs.",
+			json!({"job": string("Job or array id, or a unique prefix.")}), &["job"]),
 		tool("fetch_url", "Download on another machine", change, true,
 			"Download a URL on another machine (one with curl, or `on`) and bring the file back into `to`, writing over \
 			a file of the same name there. Use it for big downloads when this machine is short of disk or bandwidth.",
@@ -405,7 +415,12 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 		}
 		"job_result" => {
 			let wait = args.get("wait_s").and_then(Value::as_u64).unwrap_or(0);
-			return jobs::result(&server.jobs, s(args, "job"), wait).await;
+			return match s(args, "job") {
+				Some(job) if !server.jobs.knows(&job) => {
+					jobs::detached(&mut connect(paths, true).await?, &job, wait).await
+				}
+				job => jobs::result(&server.jobs, job, wait).await,
+			};
 		}
 		_ => {}
 	}
@@ -481,6 +496,22 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 			let mut req = run_request(&fence, args)?;
 			req.group = known_group(&mut c, args).await?;
 			elsewhere(paths, &mut c, &mut req, false).await?;
+			if flag(args, "detach", false) {
+				let n = |k: &str| args.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX.into()) as u32;
+				req.detach = Some(Detach {
+					retries: n("retries"),
+					items: strs(args, "items"),
+					parallel: n("parallel"),
+					tell: my_session(paths, &mut c).await,
+				});
+				return jobs::detach(&mut c, req).await;
+			}
+			if ["retries", "items", "parallel"]
+				.iter()
+				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+			{
+				bail!("retries, items and parallel go with detach: true");
+			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;
 		}
@@ -605,7 +636,8 @@ fn answer(r: ApiResponse) -> Result<String> {
 				.collect::<Vec<_>>(),
 		),
 		ApiResponse::Placement { candidates } => pretty(&rounded(candidates)),
-		ApiResponse::JobList { jobs } => from_others(&jobs),
+		// An array is one line.
+		ApiResponse::JobList { jobs } => from_others(&jobs.iter().filter(|j| j.batch.is_none()).collect::<Vec<_>>()),
 		ApiResponse::Stash { entries } => pretty(&entries),
 		ApiResponse::Sent { id } => Ok(format!("sent, message id {id}")),
 		ApiResponse::Messages { messages } if messages.is_empty() => Ok("No messages.".into()),

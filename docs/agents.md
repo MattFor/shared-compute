@@ -176,6 +176,12 @@ follows the job to its end, so `job_result` also has the outcome of a call whose
 at least the last 256 KB of output and names at most 100 files of each kind. A job lives as long as the server:
 when the agent closes it, the daemon stops the job.
 
+`run_job` with `detach: true` hands the job to the daemon instead ([guide.md](guide.md#detached-jobs-and-arrays)): the
+call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `items` (an array:
+one job for each) and `parallel` go with it. The session gets one message at the end. `job_result`, `list_jobs` and
+`cancel_job` take its id from any session. Like every job of an MCP tool it never runs on this node, also after a daemon
+restart or a lost run.
+
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message
 going to the wrong machines.
