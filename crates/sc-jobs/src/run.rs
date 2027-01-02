@@ -559,10 +559,15 @@ impl Sink {
 	}
 
 	/// Send `msg`, once there is room for it when it is [`paced`].
-	pub async fn send(&mut self, msg: JobMsg) {
+	/// Note what `msg` says of the command, for [`Sink::ran`].
+	pub fn saw(&mut self, msg: &JobMsg) {
 		if let Sink::Remote { ran, .. } = self {
-			ran.see(&msg);
+			ran.see(msg);
 		}
+	}
+
+	pub async fn send(&mut self, msg: JobMsg) {
+		self.saw(&msg);
 		match self {
 			Sink::Tape(t) => t.put(msg).await,
 			Sink::Remote {

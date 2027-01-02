@@ -2851,10 +2851,10 @@ async fn follow(
 	job: JobId,
 	origin: &str,
 	kept: &mut View,
-	sink: &Sink,
+	sink: &mut Sink,
 	kill: &mut KillRx,
 ) -> Result<(), Stop> {
-	let Some(log) = sink.log() else { return Ok(()) };
+	let Some(log) = sink.log().cloned() else { return Ok(()) };
 	loop {
 		sc_config::fault::inject("follow");
 		// The output is on disk: what the origin does not take waits there, until the command ended.
@@ -2862,6 +2862,9 @@ async fn follow(
 		match kept.next(kill).await {
 			Ok(new) => {
 				for (said, pos) in new {
+					if let keep::Said::Msg(m) = &said {
+						sink.saw(m);
+					}
 					log.tape(said, pos);
 				}
 				log.go(&s.tx, origin, job);

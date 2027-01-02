@@ -1418,26 +1418,34 @@ fn say_cancelled(jobs: &[sc_proto::api::JobSummary], doing: &str) {
 /// stopped as `--stop` does).
 async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart: bool) -> Result<bool> {
 	let deadline = tokio::time::Instant::now() + wait;
-	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
-		Ok(Ok(c)) => c,
-		Ok(Err(_)) => {
-			if !restart {
-				sc_daemon::stay_stopped(paths);
-				for j in sc_jobs::end_others(paths) {
-					eprintln!("shared-compute: stopping cancels job {} of another node", j.short());
+	let (mut c, listed) = loop {
+		let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
+			Ok(Ok(c)) => c,
+			Ok(Err(_)) => {
+				if !restart {
+					sc_daemon::stay_stopped(paths);
+					for j in sc_jobs::end_others(paths) {
+						eprintln!("shared-compute: stopping cancels job {} of another node", j.short());
+					}
 				}
+				println!("not running");
+				return Ok(false);
 			}
-			println!("not running");
-			return Ok(false);
+			Err(_) => bail!(
+				"the daemon did not answer the initial connection before {} s; see {}",
+				wait.as_secs(),
+				paths.log().display()
+			),
+		};
+		// Asked first: the stop cancels these, a restart some of them.
+		let jobs = c.request(&ApiRequest::Jobs);
+		match stop_before_deadline(deadline, jobs, "the jobs request", wait, paths).await {
+			Ok(listed) => break (c, listed),
+			Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+			// It died meanwhile: the next look tells whether its parent started another.
+			Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
 		}
-		Err(_) => bail!(
-			"the daemon did not answer the initial connection before {} s; see {}",
-			wait.as_secs(),
-			paths.log().display()
-		),
 	};
-	// Asked first: the stop cancels these, a restart some of them.
-	let listed = stop_before_deadline(deadline, c.request(&ApiRequest::Jobs), "the jobs request", wait, paths).await?;
 	// This daemon closes an idle connection only as it stops. A new daemon answers new connections at once: an
 	// agent hook, an MCP server or a peer's `link` starts one when it needs it.
 	let mut idle = stop_before_deadline(

@@ -150,7 +150,8 @@ fn a_daemon_that_fails_starts_again_and_says_why_and_what_was_lost() {
 
 	// Stopped in the pause before the next one, or just after it: none stays.
 	kill(daemon(&a).unwrap());
-	assert_eq!(a.sc(&["daemon", "--stop"]).code, Some(0));
+	let o = a.sc(&["daemon", "--stop"]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
 	until("nothing to run", || procs(&a.home).is_empty());
 }
 
