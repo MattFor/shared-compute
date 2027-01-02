@@ -39,7 +39,7 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSema
 pub const SUBMIT_MAX_AGE_MS: u64 = 5 * 60 * 1000;
 /// Most jobs in each half of `State::gone`, and in `State::never`.
 const GONE_MAX: usize = 50_000;
-/// "It never began here" holds for this long: a `Submit` still on its way, or one that the answer overtook, is refused.
+/// "It never began here" holds this long for any `Submit` of the job: see [`too_late`].
 const NEVER_HOLDS: Duration = Duration::from_secs(30);
 /// How often an executor checks that a job's origin is still reachable.
 const POLL: Duration = Duration::from_millis(250);
@@ -129,7 +129,7 @@ struct State {
 	// shortcut: it forgets after 50,000 later jobs; keep those its origin never acknowledged when one may come back then.
 	gone: [HashSet<(String, JobId)>; 2],
 	/// Jobs this node said lately never began here, when, and the `JobSpec.ts_ms` up to which that holds: see
-	/// [`NEVER_HOLDS`].
+	/// [`too_late`].
 	never: HashMap<(String, JobId), (Instant, u64)>,
 	cpu_slots: Vec<bool>,
 	exclusive: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -770,7 +770,7 @@ impl Executor {
 					.or_else(|| self.s.held_refusal(&st).filter(|_| spec.detached))
 					.or_else(|| {
 						let (said, upto) = st.never.get(&(origin.to_string(), job))?;
-						(said.elapsed() < NEVER_HOLDS && spec.ts_ms <= *upto)
+						too_late(said.elapsed(), *upto, spec.ts_ms, now_ms())
 							.then(|| Refusal::later("its origin was just told that it never began here"))
 					});
 				if let Some(reason) = refusal {
@@ -1111,7 +1111,7 @@ impl Shared {
 	}
 
 	/// Whether `job`, which this daemon does not have and whose `Submit` is `sent`, surely never began here. That one may
-	/// still come, and is refused then: see [`NEVER_HOLDS`].
+	/// still come, and is refused then: see [`too_late`].
 	fn never(&self, st: &mut State, origin: &str, sent: Sent, job: JobId) -> bool {
 		if !self.past.get().is_some_and(|p| p.never(sent.to, job)) {
 			return false;
@@ -1929,11 +1929,20 @@ fn pending_refusal(st: &State, origin: &str, jobs: &JobsConfig, new_manifest_byt
 	(held.saturating_add(new_manifest_bytes) > max).then(|| manifests_full(jobs, new_manifest_bytes))
 }
 
+/// Whether a `Submit` of `ts_ms` is refused `ago` after its origin was told that none up to `upto` began here: it was
+/// still on its way, and the job may run elsewhere by now. This holds until the `Submit` is too old anyway. Where `upto`
+/// is not known (`u64::MAX`), one sent after the answer is taken again after [`NEVER_HOLDS`].
+pub(crate) fn too_late(ago: Duration, upto: u64, ts_ms: u64, now_ms: u64) -> bool {
+	let said = now_ms.saturating_sub(ago.as_millis() as u64);
+	ago.as_millis() < u128::from(SUBMIT_MAX_AGE_MS) && ts_ms <= if ago < NEVER_HOLDS { upto } else { upto.min(said) }
+}
+
 /// Whether no command of `origin`'s `job`, which is not here, began under this daemon. If so, none of a `Submit` from
-/// `upto` or before does for [`NEVER_HOLDS`].
+/// `upto` or before does: see [`too_late`].
 fn never_began(st: &mut State, origin: &str, job: JobId, upto: u64) -> bool {
 	let it = (origin.to_string(), job);
-	st.never.retain(|_, (said, _)| said.elapsed() < NEVER_HOLDS);
+	st.never
+		.retain(|_, (said, _)| said.elapsed().as_millis() < u128::from(SUBMIT_MAX_AGE_MS));
 	let never = !st.gone.iter().any(|g| g.contains(&it)) && st.never.len() < GONE_MAX;
 	if never {
 		st.never.insert(it, (Instant::now(), upto));

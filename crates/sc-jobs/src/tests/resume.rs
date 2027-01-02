@@ -1978,3 +1978,19 @@ async fn only_the_final_answer_says_whether_a_run_is_lost() {
 		assert_eq!(e.is::<crate::NotNow>() || e.is::<crate::Unstarted>(), never, "{e:#}");
 	}
 }
+
+/// A `Submit` may come minutes after its origin heard that the job never began there, and the job may run elsewhere then.
+#[test]
+fn a_submit_from_before_the_answer_is_refused_for_as_long_as_it_is_valid() {
+	let (now, s) = (1_000_000_000, Duration::from_secs);
+	let late = |ago, upto, sent_ago: u64| crate::executor::too_late(s(ago), upto, now - sent_ago * 1000, now);
+	assert!(late(1, u64::MAX, 2) && late(1, u64::MAX, 0), "at first, any");
+	assert!(
+		late(299, u64::MAX, 299) && !late(299, u64::MAX, 298),
+		"then, what was sent before"
+	);
+	assert!(!late(300, u64::MAX, 301), "it is too old anyway");
+	let upto = now - 200_000;
+	assert!(late(1, upto, 200) && late(199, upto, 200));
+	assert!(!late(1, upto, 199) && !late(199, upto, 199), "the next one goes");
+}

@@ -840,7 +840,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `Resume` gets it, does not answer the question. An `Error` within 5 s of the question may be the
     answer to an older one and is passed over. A job that got `never` three times failed: its inputs may be what ends the
     daemon. After `never` the executor refuses a `Submit` of the job up to that
-    `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
+    `ts_ms` for 5 minutes, since it may still be on its way, and takes a later one. An older `Submit` is refused anyway.
 
     DIR is `<state>/spool/<job>/` (mode 700, files 600). Nobody but this user can write it, and a keeper takes orders
     from nothing else:
@@ -1254,8 +1254,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     `Resume` for a job it does not hold for that origin gets an answer with `seq` 0, without custody, the same
     whether the job is another node's or none. That is `Rejected` (`later`) for an `after` of 0 when no command of that
     job began under this daemon: the `Submit` or the refusal was lost with the origin's daemon, and a detached job goes
-    again without a run counted. For 30 s after that answer the executor refuses a `Submit` of the job: one still on its way, or one that the
-    answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
+    again without a run counted. For 30 s after that answer the executor refuses any `Submit` of the job, and for 5 minutes one from before the answer:
+    one still on its way, or one that the answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
     began, or more. An origin that knows of a
     newer `instance` of the executor asks about a detached job again with `Window.sent` (Keepers, Never began here), and
     takes the final `Rejected` to that for a lost run.
