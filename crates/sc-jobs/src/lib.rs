@@ -9,7 +9,6 @@ use sc_proto::{JobFrame, JobMsg};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::mpsc;
 
 mod admit;
 mod executor;
@@ -27,8 +26,8 @@ mod sandbox;
 mod tests;
 
 pub use admit::Reading;
-pub use executor::{Executor, LocalLocks, SUBMIT_MAX_AGE_MS};
-pub use origin::{Files, InUse, KeptRules, NotNow, Origin, Unstarted, WAKE_WAIT};
+pub use executor::{Executor, LocalLocks, Refusal, SUBMIT_MAX_AGE_MS};
+pub use origin::{Extra, Files, InUse, KeptRules, Mark, NotNow, Origin, Unstarted, WAKE_WAIT};
 pub use place::{best_runner, place, place_with, shortage};
 pub use run::OUTPUT_CHUNK;
 pub use sandbox::{cleanup_leftover_containers, node_tag};
@@ -88,7 +87,7 @@ pub fn not_held(job: sc_proto::JobId) -> String {
 }
 
 /// Outgoing job frames: `(destination node, frame)`.
-pub type FrameTx = mpsc::Sender<(String, JobFrame)>;
+pub type FrameTx = sc_proto::lanes::FrameTx<JobFrame>;
 
 /// Whether a node is reachable now (the daemon answers from the mesh's routing table).
 pub type Reachable = Arc<dyn Fn(&str) -> bool + Send + Sync>;

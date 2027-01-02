@@ -5,7 +5,6 @@ use crate::run::{FRAME_BYTES, Flow, Kill, KillTx, OUTPUT_CHUNK, or_stop, paced, 
 use crate::{FrameTx, Reachable, fsx, lock};
 use anyhow::{Context, Result};
 use sc_config::Paths;
-use sc_proto::api::ARRAY_MAX;
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{FileEntry, JobFrame, JobId, JobMsg, JobSpec, Stream};
 use serde::{Deserialize, Serialize};
@@ -518,7 +517,6 @@ impl Log {
 				let msg = JobMsg::Error {
 					reason: format!("job {} not taken up: {why}", job.short()),
 					lost: false,
-					unstarted: false,
 				};
 				// Outside the job's numbered frames (`seq` 0), and without custody.
 				let _ = tx.send((origin, JobFrame { job, seq: 0, msg })).await;
@@ -845,15 +843,14 @@ pub(crate) fn remove(paths: &Paths, job: JobId) {
 
 /// Most bytes of one record: a manifest as big as an executor takes by default (`jobs.pending_manifest_mb`) fits.
 const MAX_RECORD: u64 = 256 << 20;
-/// Most records a start takes up; more are removed.
-const MAX_RECORDS: usize = 1024;
-/// The same for detached jobs, which would run again without theirs: room for the jobs of several arrays.
-const MAX_DETACHED: usize = 4 * ARRAY_MAX;
+/// Most records a start takes up, of plain jobs and of detached ones (a few arrays of `ARRAY_MAX`); more are removed.
+const MAX_RECORDS: [usize; 2] = [1_024, 100_000];
 
 /// Every record, with what it acknowledged. One that does not read, is too big or past [`MAX_RECORDS`] (detached:
 /// [`MAX_DETACHED`]) is removed, and so is what a crash left: a `.got` without its record, a file half written.
 pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
-	let (mut out, mut detached) = (Vec::new(), 0);
+	let mut out = Vec::new();
+	let mut n = [0; 2];
 	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
 		let orphan = name
@@ -879,17 +876,13 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 					&& Path::new(&r.root).is_absolute()
 					&& Path::new(&r.cwd).is_absolute() =>
 			{
-				let (n, max) = if r.detached {
-					(detached, MAX_DETACHED)
-				} else {
-					(out.len() - detached, MAX_RECORDS)
-				};
-				if n >= max {
-					tracing::warn!("more than {max} job records: removed job {}'s", job.short());
+				let kind = usize::from(r.detached);
+				if n[kind] >= MAX_RECORDS[kind] {
+					tracing::warn!("more than {} job records: removed job {}'s", n[kind], job.short());
 					remove(paths, job);
 					continue;
 				}
-				detached += usize::from(r.detached);
+				n[kind] += 1;
 				out.push((job, r, g))
 			}
 			_ => {

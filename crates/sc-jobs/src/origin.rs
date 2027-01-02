@@ -1,6 +1,6 @@
 //! The origin: jobs this node asked for, wherever they run.
 
-use crate::executor::{Guards, LocalLocks, RunnerInUse, WRITE_BYTES};
+use crate::executor::{Guards, LocalLocks, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::place::{place_with, runner_for};
 use crate::resume::{self, Record};
@@ -213,8 +213,8 @@ impl Acks {
 pub struct NotNow {
 	/// Each node, and why not.
 	pub why: String,
-	/// Nodes that placement chose refused it.
-	pub refused: bool,
+	/// Waiting may help. False: the nodes chosen for it refused it for good, and no other is only full now.
+	pub later: bool,
 }
 
 impl std::fmt::Display for NotNow {
@@ -225,12 +225,14 @@ impl std::fmt::Display for NotNow {
 
 impl std::error::Error for NotNow {}
 
-/// The job ended before its command began, mostly while its executor took its inputs.
+/// The job ended while its executor took its inputs: its command never began, as far as the frames say that this run of
+/// [`Origin::run`] or [`Origin::attach`] got.
 #[derive(Debug)]
 pub struct Unstarted {
-	why: String,
-	/// The node or a transfer was lost, so another run may succeed.
-	lost: bool,
+	/// How it ended.
+	pub why: String,
+	/// An input was not sent, so another run may succeed.
+	pub lost: bool,
 }
 
 impl std::fmt::Display for Unstarted {
@@ -272,9 +274,42 @@ async fn listed(root: PathBuf, cache: PathBuf) -> Result<Vec<FileEntry>> {
 	tokio::task::spawn_blocking(move || crate::manifest::build(&root, &cache)).await?
 }
 
+/// What the keeper of detached jobs adds to a run ([`Origin::run_with`]).
+#[derive(Default)]
+pub struct Extra<'a> {
+	/// The manifest, which other jobs of the same folder use too.
+	pub files: Option<&'a Files>,
+	/// Writes down that the job goes to this node now, and whether a record of it is kept. On an error it does not go.
+	pub mark: Option<&'a Mark<'a>>,
+}
+
+/// See [`Extra::mark`].
+pub type Mark<'a> = dyn Fn(&str, bool) -> Result<()> + Send + Sync + 'a;
+
 enum Outcome {
 	Done,
-	Rejected(String),
+	Rejected(Refusal),
+}
+
+/// Whether a refusal of an older node, which does not say so, passes with time, by its text.
+fn passes(why: &str) -> bool {
+	const NOW: [&str; 14] = [
+		"no free slot",
+		"no room",
+		" is busy",
+		"above jobs.max_load",
+		"the most jobs.max_jobs allows",
+		"already runs its limit",
+		" MB available",
+		" MB free",
+		" is full",
+		"would be exceeded",
+		"stale submit",
+		"never arrived",
+		"takes no new jobs",
+		"stopping",
+	];
+	NOW.iter().any(|n| why.contains(n))
 }
 
 /// What `prepare` found for a run.
@@ -331,12 +366,12 @@ pub(super) fn requested_files<'a>(
 
 impl Origin {
 	/// One per daemon.
-	pub fn new(cfg: Arc<Config>, paths: Paths, tx: FrameTx, reachable: Reachable) -> Self {
+	pub fn new(cfg: Arc<Config>, paths: Paths, tx: impl Into<FrameTx>, reachable: Reachable) -> Self {
 		Self {
 			s: Arc::new(Shared {
 				cfg,
 				paths,
-				tx,
+				tx: tx.into(),
 				reachable,
 				jobs: Mutex::new(HashMap::new()),
 				synced: Mutex::new(HashSet::new()),
@@ -401,20 +436,20 @@ impl Origin {
 		nodes: Vec<NodeStatus>,
 		events: mpsc::Sender<JobEvent>,
 	) -> Result<()> {
-		self.run_with(job, req, nodes, events, None).await
+		self.run_with(job, req, nodes, events, Extra::default()).await
 	}
 
-	/// [`Origin::run`] with the manifest from `files`, which other jobs of the same folder use too.
+	/// [`Origin::run`] with `extra`.
 	pub async fn run_with(
 		&self,
 		job: JobId,
 		req: RunRequest,
 		nodes: Vec<NodeStatus>,
 		events: mpsc::Sender<JobEvent>,
-		files: Option<&Files>,
+		extra: Extra<'_>,
 	) -> Result<()> {
 		self.begin(job, &req);
-		let r = self.s.run(job, &req, nodes, &events, files).await;
+		let r = self.s.run(job, &req, nodes, &events, extra).await;
 		self.s.finish(job, r, &events).await
 	}
 
@@ -565,8 +600,8 @@ impl Shared {
 		{
 			Ok(Outcome::Done) => Ok(()),
 			Ok(Outcome::Rejected(r)) => Err(NotNow {
-				why: format!("{}: {r}", rec.executor),
-				refused: true,
+				why: format!("{}: {}", rec.executor, r.why),
+				later: r.later,
 			}
 			.into()),
 			Err(e) => Err(e),
@@ -924,12 +959,12 @@ impl Shared {
 		req: &RunRequest,
 		nodes: Vec<NodeStatus>,
 		events: &mpsc::Sender<JobEvent>,
-		files: Option<&Files>,
+		extra: Extra<'_>,
 	) -> Result<()> {
 		let me = self.cfg.name.clone();
 		let mut kill = self.kill_rx(job)?;
 		// A cancel ends a job still placing: a big manifest takes a while to build.
-		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes, files))
+		let plan = run::or_kill(&mut kill, self.prepare(req, &nodes, extra.files))
 			.await
 			.map_err(|_| anyhow!("cancelled"))??;
 		let Plan {
@@ -987,8 +1022,15 @@ impl Shared {
 				.map(|n| n.info.caps.clone())
 				.unwrap_or_default(),
 		};
-		let mut refused = Vec::new();
+		let (mut refused, mut later) = (Vec::new(), cands.iter().any(|c| c.later));
 		for c in cands.into_iter().filter(|c| c.eligible) {
+			spec.resume = c.node != me
+				&& self.cfg.jobs.resume
+				&& nodes.iter().any(|n| n.info.name == c.node && n.info.job_resume);
+			if let Some(Err(e)) = extra.mark.map(|mark| mark(&c.node, spec.resume)) {
+				let why = format!("{e:#}");
+				return Err(NotNow { why, later: true }.into());
+			}
 			let ev = JobEvent::Placed {
 				job,
 				node: c.node.clone(),
@@ -999,7 +1041,10 @@ impl Shared {
 			if c.node == me {
 				match self.run_here(&ctx, &spec).await? {
 					Outcome::Done => return Ok(()),
-					Outcome::Rejected(r) => refused.push(format!("{me}: {r}")),
+					Outcome::Rejected(r) => {
+						later |= r.later;
+						refused.push(format!("{me}: {}", r.why));
+					}
 				}
 				continue;
 			}
@@ -1012,19 +1057,21 @@ impl Shared {
 			}
 			spec.ts_ms = now_ms();
 			let info = nodes.iter().find(|n| n.info.name == c.node).map(|n| &n.info);
-			spec.resume = self.cfg.jobs.resume && info.is_some_and(|i| i.job_resume);
 			spec.window = info.is_some_and(|i| i.features.iter().any(|f| f == FEATURE_JOB_WINDOW));
 			match self
 				.attempt(&ctx, &c.node, info.map_or(0, |i| i.instance), &spec)
 				.await?
 			{
 				Outcome::Done => return Ok(()),
-				Outcome::Rejected(r) => refused.push(format!("{}: {r}", c.node)),
+				Outcome::Rejected(r) => {
+					later |= r.later;
+					refused.push(format!("{}: {}", c.node, r.why));
+				}
 			}
 		}
 		Err(NotNow {
 			why: format!("every node refused the job ({})", refused.join("; ")),
-			refused: true,
+			later,
 		}
 		.into())
 	}
@@ -1039,7 +1086,7 @@ impl Shared {
 	async fn run_here(&self, ctx: &Ctx<'_>, spec: &JobSpec) -> Result<Outcome> {
 		let locks = lock(&self.locks).clone();
 		if locks.as_ref().is_some_and(LocalLocks::draining) {
-			return Ok(Outcome::Rejected(crate::DRAINING.into()));
+			return Ok(Outcome::Rejected(Refusal::later(crate::DRAINING)));
 		}
 		let path_env = self.path();
 		let needs: Vec<Requirement> = spec
@@ -1118,7 +1165,7 @@ impl Shared {
 			Some(l) => tokio::select! {
 				biased;
 				r = taking => r,
-				() = l.drained() => Ok(Err(crate::DRAINING.into())),
+				() = l.drained() => Ok(Err(Refusal::later(crate::DRAINING))),
 			},
 			None => taking.await,
 		};
@@ -1157,7 +1204,7 @@ impl Shared {
 		gpus: Option<u32>,
 		runner: Option<&CapabilityConfig>,
 		kill: &mut KillRx,
-	) -> Result<Result<(Guards, Option<RunnerInUse>), String>, Kill> {
+	) -> Result<Result<(Guards, Option<RunnerInUse>), Refusal>, Kill> {
 		let Some(locks) = lock(&self.locks).clone() else {
 			return Ok(Ok((Guards::default(), None)));
 		};
@@ -1246,7 +1293,7 @@ impl Shared {
 					best.node,
 					WAKE_WAIT.as_secs()
 				),
-				refused: false,
+				later: true,
 			}
 			.into()),
 			Err(_) => bail!("cancelled"),
@@ -1336,7 +1383,7 @@ impl Shared {
 		let mut bad_needs = 0;
 		// Bytes and entries taken back so far.
 		let mut back = (0u64, 0u64);
-		let mut accepted = false;
+		let (mut accepted, mut started) = (false, false);
 		// A detached job whose executor holds it for long waits for it as long.
 		let grace = Duration::from_secs(if spec.detached && acks.is_some() {
 			self.cfg.jobs.detach_grace_s
@@ -1368,16 +1415,21 @@ impl Shared {
 					_ = run::killed(&mut kill) => bail!("killed"),
 				};
 				if let Some(a) = acks.as_mut() {
+					// An `Error` overtakes what the link lost, a `Started` maybe.
+					started |= seq > a.taken.saturating_add(1);
 					a.take(seq, &msg);
 				}
 				let (mut upto, mut bytes) = (seq, weight(&msg));
 				match msg {
-					JobMsg::Rejected { reason } if !accepted => {
+					JobMsg::Rejected { reason, later } if !accepted => {
 						// The next node may run it here or without a record.
 						if acks.is_some() {
 							self.unheld(ctx.job);
 						}
-						return Ok(Outcome::Rejected(said(&reason)));
+						return Ok(Outcome::Rejected(Refusal {
+							why: said(&reason),
+							later: later.unwrap_or_else(|| passes(&reason)),
+						}));
 					}
 					JobMsg::Accepted { .. } => {
 						accepted = true;
@@ -1437,6 +1489,7 @@ impl Shared {
 						}
 					}
 					m @ (JobMsg::Started { .. } | JobMsg::Output { .. } | JobMsg::Exited { .. }) => {
+						started |= !matches!(m, JobMsg::Output { .. });
 						match &m {
 							JobMsg::Started { .. } => self.update(ctx.job, |e| e.summary.state = "running".into()),
 							JobMsg::Exited { code, .. } => {
@@ -1535,11 +1588,7 @@ impl Shared {
 						lock(&self.synced).insert((node.to_string(), spec.workspace.clone()));
 						return Ok(Outcome::Done);
 					}
-					JobMsg::Error {
-						reason,
-						lost,
-						unstarted,
-					} => {
+					JobMsg::Error { reason, lost } => {
 						if acks.is_some() && spec.detached && seq > 0 {
 							// Its executor holds it like one that is done, until what came before this is written down.
 							let (node, detached) = (node.into(), true);
@@ -1549,11 +1598,11 @@ impl Shared {
 							self.unheld(ctx.job);
 						}
 						let why = format!("{node}: {}", said(&reason));
-						if unstarted {
-							bail!(Unstarted { why, lost })
-						}
 						if lost {
 							bail!(Lost(why))
+						}
+						if !started {
+							bail!(Unstarted { why, lost })
 						}
 						bail!(why)
 					}
@@ -1726,7 +1775,8 @@ fn no_node(cands: &[Candidate]) -> anyhow::Error {
 	};
 	NotNow {
 		why: format!("no node can run this job ({why})"),
-		refused: false,
+		// Nodes come and go.
+		later: true,
 	}
 	.into()
 }

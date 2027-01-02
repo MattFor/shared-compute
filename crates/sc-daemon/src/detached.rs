@@ -10,7 +10,7 @@ use crate::api::{self, Reader};
 use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use sc_jobs::{Files, NotNow, Unstarted};
+use sc_jobs::{Extra, Files, NotNow, Unstarted};
 use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobEvent, JobSummary, NodeStatus, RunRequest};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
@@ -46,7 +46,7 @@ const KEEP: (usize, usize) = (1_000, 100_000);
 const ITEM_MAX: usize = 100 << 10;
 /// A job that runs here counts against the measured room this long: then the measurement shows it.
 const YOUNG: Duration = Duration::from_secs(45);
-/// Pause between two tries to write down an end (a full disk).
+/// Pause between two tries to write down an end, or output (a full disk, too many open files).
 const WRITE_AGAIN: Duration = Duration::from_secs(5);
 /// How often a followed log is read for more.
 const FOLLOW: Duration = Duration::from_millis(200);
@@ -96,6 +96,12 @@ struct Item {
 	/// A task of this daemon runs it.
 	#[serde(skip)]
 	live: bool,
+	/// The run of that task is counted in `runs`.
+	#[serde(skip)]
+	counted: bool,
+	/// A node took it: no longer refused.
+	#[serde(skip)]
+	taken: bool,
 	#[serde(skip)]
 	refusals: u32,
 	#[serde(skip)]
@@ -130,14 +136,14 @@ struct Batch {
 	active: u32,
 	/// What its items run; `None` once it ended.
 	req: Option<Arc<RunRequest>>,
-	/// Its end message is on its way.
-	telling: bool,
+	/// Its end could not be told, which is logged once.
+	untold: bool,
 	files: Arc<Files>,
-	journal: Option<File>,
 	/// When it last got a place: the one that waits longest goes first.
 	turn: u64,
-	/// Why no node takes it now, and since when.
+	/// Why no node takes it now.
 	why: String,
+	/// Since when it waits with no job of it on a node.
 	idle: Option<Instant>,
 }
 
@@ -156,9 +162,8 @@ impl Batch {
 			queue: BTreeSet::new(),
 			active: 0,
 			req: req.map(Arc::new),
-			telling: false,
+			untold: false,
 			files: Arc::default(),
-			journal: None,
 			turn: 0,
 			why: String::new(),
 			idle: None,
@@ -189,10 +194,8 @@ impl Batch {
 			lines.push(b'\n');
 			new.push(item);
 		}
-		let file = match &mut self.journal {
-			Some(f) => f,
-			j => j.insert(private(OpenOptions::new().create(true).append(true)).open(self.dir.join("items.jsonl"))?),
-		};
+		// Opened each time: thousands of batches hold no file open.
+		let mut file = private(OpenOptions::new().create(true).append(true)).open(self.dir.join("items.jsonl"))?;
 		let was = file.metadata()?.len();
 		if let Err(e) = file.write_all(&lines) {
 			// A torn line would take the next one with it.
@@ -389,6 +392,56 @@ impl Batch {
 		Some(req)
 	}
 
+	/// Item `i` goes to `node` now. It is written down first: a run that this daemon does not outlive was one.
+	fn goes(&mut self, i: usize, node: &str, held: bool) -> Result<()> {
+		if self.items[i].at.ended() {
+			bail!("cancelled")
+		}
+		let more = u32::from(!self.items[i].counted);
+		self.set(&[i], |t| {
+			(t.at, t.held, t.counted, t.started_ms) = (At::Placed, held, true, now_ms());
+			t.runs += more;
+			t.node = node.into();
+			t.note.clear();
+		})
+		.context("writing down that the job goes to a node")
+	}
+
+	/// The time `--queue` gives, once the batch waited as long with no job of it on a node.
+	fn expired(&mut self) -> Option<u64> {
+		let (q, idle) = (self.head.queue_s?, self.idle?);
+		if idle.elapsed() < Duration::from_secs(q) {
+			return None;
+		}
+		if self.items.iter().any(|t| t.taken) {
+			self.idle = None;
+			return None;
+		}
+		Some(q)
+	}
+
+	/// The pause before item `i` tries again after `e`, which ended its run before its command began; `None`: it does
+	/// not. `started`: the command began. `taken_up`: a daemon before this one placed the run.
+	fn again(&mut self, i: usize, e: &anyhow::Error, started: bool, taken_up: bool) -> Option<u64> {
+		let array = self.array();
+		let t = &mut self.items[i];
+		let strike = if let Some(no) = e.downcast_ref::<NotNow>() {
+			!no.later
+		} else if started || t.at != At::Placed {
+			return None;
+		} else if disk_full(e) {
+			return Some(REFUSED_MS.1);
+		} else if e.is::<Unstarted>() && (array || taken_up) {
+			// A file that changed since the array's manifest was built, or a daemon that went while it sent the files.
+			true
+		} else {
+			return None;
+		};
+		t.strikes += u32::from(strike);
+		t.refusals += 1;
+		(t.strikes < STRIKES).then(|| pause(REFUSED_MS, t.refusals))
+	}
+
 	/// Put a lost run's item back in the queue when it has retries left, else end it.
 	fn lost(&mut self, i: usize, why: &str) -> std::io::Result<()> {
 		let now = now_ms();
@@ -496,6 +549,8 @@ pub(crate) struct Detached {
 	placing: Arc<Semaphore>,
 	/// Most bytes of one log.
 	log_max: u64,
+	/// A folder did not read: a job that nothing here knows may be one of its.
+	unread: bool,
 }
 
 fn private(o: &mut OpenOptions) -> &mut OpenOptions {
@@ -522,6 +577,18 @@ fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<Option<T>> {
 	}
 }
 
+/// Flush the journal of the batch in `dir`.
+fn sync(dir: &Path) -> std::io::Result<()> {
+	match OpenOptions::new().append(true).open(dir.join("items.jsonl")) {
+		Ok(f) => f.sync_data(),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+		Err(e) => Err(e),
+	}?;
+	// As far as the file system can.
+	let _ = sc_config::os::sync_dir(dir);
+	Ok(())
+}
+
 /// The batch in `dir` as the last daemon left it; `None`: its start was never finished.
 fn read_batch(dir: &Path) -> Result<Option<Batch>> {
 	let Some(head) = read_json::<Head>(&dir.join("head.json"))? else {
@@ -533,7 +600,11 @@ fn read_batch(dir: &Path) -> Result<Option<Batch>> {
 	let req = read_json::<RunRequest>(&dir.join("request.json"))?;
 	let mut b = Batch::new(dir.to_path_buf(), head, req);
 	let journal = dir.join("items.jsonl");
-	let lines = fs::read(&journal).unwrap_or_default();
+	let lines = match fs::read(&journal) {
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+		// Never as an empty one: what ended would run again.
+		r => r.with_context(|| format!("reading {}", journal.display()))?,
+	};
 	for t in lines
 		.split(|c| *c == b'\n')
 		.filter_map(|l| serde_json::from_slice::<Item>(l).ok())
@@ -542,18 +613,35 @@ fn read_batch(dir: &Path) -> Result<Option<Batch>> {
 			*x = t;
 		}
 	}
+	if b.req.is_none() {
+		for t in b.items.iter_mut().filter(|t| !t.at.ended()) {
+			(t.at, t.ended_ms) = (At::Failed, now_ms());
+			t.note = "its request is gone from disk, so it cannot run".into();
+		}
+	}
 	// One line for each item from here on, and no half line for the next one to follow.
-	let tmp = dir.join("items.tmp");
 	let mut out = Vec::new();
 	for t in b.items.iter().filter(|t| t.runs > 0 || t.at != At::Waiting) {
 		serde_json::to_writer(&mut out, t)?;
 		out.push(b'\n');
 	}
-	if out != lines {
+	let rewrite = || -> std::io::Result<()> {
+		let tmp = dir.join("items.tmp");
 		let mut f = private(OpenOptions::new().create(true).write(true).truncate(true)).open(&tmp)?;
 		f.write_all(&out)?;
 		f.sync_all()?;
-		fs::rename(&tmp, &journal)?;
+		fs::rename(&tmp, &journal)
+	};
+	if out != lines
+		&& let Err(e) = rewrite()
+	{
+		warn!("{} stays as long as it is: {e}", journal.display());
+		// A full disk still lets a file shrink.
+		let whole = lines.iter().rposition(|c| *c == b'\n').map_or(0, |n| n + 1);
+		if whole < lines.len() {
+			let f = OpenOptions::new().write(true).open(&journal)?;
+			f.set_len(whole as u64)?;
+		}
 	}
 	b.queue = b
 		.items
@@ -567,7 +655,7 @@ fn read_batch(dir: &Path) -> Result<Option<Batch>> {
 impl Detached {
 	/// Read what the daemon before this one left in `dir`.
 	pub fn load(dir: PathBuf, log_mb: u64) -> Self {
-		let mut st = State::default();
+		let (mut st, mut unread) = (State::default(), false);
 		for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
 			let name = e.file_name().to_string_lossy().into_owned();
 			let Some(id) = name.parse::<JobId>().ok().filter(|i| i.to_string() == name) else {
@@ -576,7 +664,10 @@ impl Detached {
 			match read_batch(&e.path()) {
 				Ok(Some(b)) => st.add(id, b),
 				Ok(None) => drop(fs::remove_dir_all(e.path())),
-				Err(e) => warn!("detached job {} left as it is: {e:#}", id.short()),
+				Err(e) => {
+					unread = true;
+					warn!("detached job {} left as it is: {e:#}", id.short());
+				}
 			}
 		}
 		Self {
@@ -587,6 +678,7 @@ impl Detached {
 			stopping: false.into(),
 			placing: Arc::new(Semaphore::new(PLACING)),
 			log_max: log_mb.saturating_mul(1 << 20),
+			unread,
 		}
 	}
 
@@ -664,7 +756,7 @@ impl Detached {
 	/// Cancel a job or a whole array; `None`: no such job, `false`: it ended already.
 	pub async fn cancel(&self, node: &Arc<Node>, job: JobId) -> Option<Result<bool>> {
 		let (batch, which) = self.find(job)?;
-		let live = {
+		let (live, dir) = {
 			let mut st = lock(&self.st);
 			let b = st.batches.get_mut(&batch)?;
 			let open: Vec<usize> = which.into_iter().filter(|i| !b.items[*i].at.ended()).collect();
@@ -681,14 +773,53 @@ impl Detached {
 			let open: HashSet<usize> = open.into_iter().collect();
 			b.queue.retain(|(_, i)| !open.contains(i));
 			let live = open.iter().filter(|i| b.items[**i].live);
-			live.map(|i| b.head.jobs[*i]).collect::<Vec<_>>()
+			(live.map(|i| b.head.jobs[*i]).collect::<Vec<_>>(), b.dir.clone())
 		};
 		for j in live {
 			node.origin.cancel(j);
 		}
-		tell(node, batch);
+		if let Ok(Err(e)) = tokio::task::spawn_blocking(move || sync(&dir)).await {
+			warn!("the cancel of detached job {}: {e}", job.short());
+		}
 		self.news();
 		Some(Ok(true))
+	}
+
+	/// Once all of a batch ended: that is flushed, its session gets the message through `send`, then the request goes
+	/// from disk. What fails is tried again later. A daemon that goes in between sends the message again under the same
+	/// id, which the inbox takes once.
+	async fn tell(&self, me: &str, id: JobId, send: impl FnOnce(SessionAddr, String) -> Result<()>) {
+		let found = {
+			let st = lock(&self.st);
+			let b = st.batches.get(&id).filter(|b| b.req.is_some() && b.ended());
+			b.map(|b| (b.head.tell.clone(), b.message(me, id), b.dir.clone()))
+		};
+		let Some((to, text, dir)) = found else { return };
+		let on_disk = async |f: fn(&Path) -> std::io::Result<()>| -> Result<()> {
+			let dir = dir.clone();
+			Ok(tokio::task::spawn_blocking(move || f(&dir)).await??)
+		};
+		let told = async {
+			on_disk(sync).await.context("flushing its journal")?;
+			if let Some(s) = to {
+				send(s, text).context("keeping its end message")?;
+			}
+			on_disk(|dir| match fs::remove_file(dir.join("request.json")) {
+				Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+				_ => Ok(()),
+			})
+			.await
+			.context("removing its request")
+		}
+		.await;
+		self.item(id, 0, |b, _| match told {
+			Ok(()) => b.req = None,
+			Err(e) => {
+				if !std::mem::replace(&mut b.untold, true) {
+					warn!("detached job {}: {e:#}; it is tried again", id.short());
+				}
+			}
+		});
 	}
 
 	fn item<T>(&self, batch: JobId, i: usize, f: impl FnOnce(&mut Batch, usize) -> T) -> Option<T> {
@@ -791,7 +922,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 	for n in nodes.iter_mut().filter(|n| n.info.name != node.me) {
 		n.online &= node.mesh.reachable(&n.info.name);
 	}
-	let (mut gave_up, mut found) = (Vec::new(), None);
+	let (mut gave_up, mut found) = (false, None);
 	{
 		let mut guard = lock(&d.st);
 		let st = &mut *guard;
@@ -808,6 +939,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 			let (Some(&(at, i)), Some(base)) = (b.queue.first(), b.req.clone()) else {
 				continue;
 			};
+			b.idle.get_or_insert_with(Instant::now);
 			let mut nodes = nodes.clone();
 			let rank = |nodes: &[NodeStatus]| {
 				sc_jobs::place_with(nodes, &node.me, &base, 0.0, &|_| false, &|n| busy.contains(n))
@@ -842,10 +974,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 					.map(|c| format!("{}: {}", c.node, c.notes.join(", ")))
 					.collect();
 				b.why = format!("no node takes it now ({})", why.join("; "));
-				let idle = *b.idle.get_or_insert_with(Instant::now);
-				if b.active > 0 {
-					b.idle = None;
-				} else if let Some(q) = b.head.queue_s.filter(|q| idle.elapsed() >= Duration::from_secs(*q)) {
+				if let Some(q) = b.expired() {
 					let which: Vec<usize> = b.queue.iter().map(|q| q.1).collect();
 					let note = format!("{} within {q} s", b.why);
 					if b.set(&which, |t| {
@@ -854,16 +983,16 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 					.is_ok()
 					{
 						b.queue.clear();
-						gave_up.push(id);
+						gave_up = true;
 					}
 				}
 				continue;
 			};
 			let Some(req) = b.request(i) else { continue };
 			b.queue.remove(&(at, i));
-			(b.active, b.idle) = (b.active + 1, None);
+			b.active += 1;
 			b.why.clear();
-			b.items[i].live = true;
+			(b.items[i].live, b.items[i].counted) = (true, false);
 			st.turn += 1;
 			b.turn = st.turn;
 			let job = b.head.jobs[i];
@@ -875,9 +1004,8 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 			break;
 		}
 	}
-	for id in gave_up {
-		tell(node, id);
-		d.changed.send_modify(|n| *n = n.wrapping_add(1));
+	if gave_up {
+		d.news();
 	}
 	let (batch, i, job, req, nodes, files, on) = found?;
 	Some(Run {
@@ -897,8 +1025,9 @@ pub(crate) async fn task(node: Arc<Node>) {
 	let d = &node.detached;
 	let mut runs = JoinSet::new();
 	take_up(&node, &mut runs);
-	let mut tidied: Option<Instant> = None;
+	let (mut tidied, mut swept): (Option<Instant>, _) = (None, false);
 	loop {
+		swept = swept || strays(d);
 		while let Some(r) = pick(&node) {
 			runs.spawn(run(node.clone(), r));
 		}
@@ -910,6 +1039,22 @@ pub(crate) async fn task(node: Arc<Node>) {
 		if tidied.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
 			tidied = Some(Instant::now());
 			tidy(&node);
+		}
+		let over: Vec<JobId> = {
+			let st = lock(&d.st);
+			let over = st.batches.iter().filter(|(_, b)| b.req.is_some() && b.ended());
+			over.map(|(id, _)| *id).collect()
+		};
+		for id in over {
+			let send = |s: SessionAddr, text| {
+				let to = ChatTarget {
+					node: Some(node.me.clone()),
+					agent: Some(s.agent),
+					session: Some(s.id),
+				};
+				api::tell_here(&node, MsgId(id.0), to, text)
+			};
+			d.tell(&node.me, id, send).await;
 		}
 		let now = now_ms();
 		let next = lock(&d.st)
@@ -928,14 +1073,15 @@ pub(crate) async fn task(node: Arc<Node>) {
 	}
 }
 
-/// Go on where the daemon before this one stopped: a run with a record is followed again, one that ran here or
-/// without a record is lost, one never submitted waits.
+/// Go on with the runs that the daemon before this one left a record of.
 fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 	let d = &node.detached;
 	for job in node.origin.detached_waiting() {
 		let known = lock(&d.st).index.get(&job).copied();
 		let Some((batch, i)) = known else {
-			node.origin.cancel(job);
+			if !d.unread {
+				node.origin.cancel(job);
+			}
 			continue;
 		};
 		let at = d.item(batch, i, |b, i| b.items[i].at);
@@ -964,7 +1110,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 		}
 		let on = d.item(batch, i, |b, i| {
 			let t = &mut b.items[i];
-			t.live = true;
+			(t.live, t.counted, t.taken) = (true, true, true);
 			// Submitted, and the daemon went before it wrote so.
 			if t.at == At::Waiting {
 				t.at = At::Placed;
@@ -989,12 +1135,20 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			on: on.unwrap_or_default(),
 			since: Instant::now(),
 			permit: None,
-			counted: true,
+			taken_up: true,
 			files: None,
 		};
 		runs.spawn(follow(node.clone(), f, run, rx));
 	}
-	let mut ended = Vec::new();
+}
+
+/// What the daemon before this one had under way and left no record of: a run that was submitted is lost, one that was
+/// not waits. False: some of it is not written down yet.
+fn strays(d: &Detached) -> bool {
+	if d.stopping.load(Ordering::SeqCst) {
+		return false;
+	}
+	let mut all = true;
 	for (id, b) in lock(&d.st).batches.iter_mut().filter(|(_, b)| b.req.is_some()) {
 		let open: Vec<usize> = b
 			.items
@@ -1005,8 +1159,10 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 		for i in open {
 			let r = if b.items[i].at == At::Placed && b.items[i].held {
 				// Without the record nothing was submitted.
-				b.queue.insert((0, i));
-				b.set(&[i], |t| (t.at, t.runs) = (At::Waiting, t.runs.saturating_sub(1)))
+				let r = b.set(&[i], |t| (t.at, t.runs) = (At::Waiting, t.runs.saturating_sub(1)));
+				r.map(|()| {
+					b.queue.insert((0, i));
+				})
 			} else {
 				b.lost(
 					i,
@@ -1015,24 +1171,22 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			};
 			if let Err(e) = r {
 				warn!("detached job {}: {e}", id.short());
+				all = false;
+				break;
 			}
 		}
-		ended.push(*id);
 	}
-	for id in ended {
-		tell(node, id);
-	}
-	d.news();
+	d.changed.send_modify(|n| *n = n.wrapping_add(1));
+	all
 }
 
-/// Forget what ended long ago, and tell what could not be told.
+/// Forget what ended long ago.
 fn tidy(node: &Arc<Node>) {
 	let d = &node.detached;
 	let oldest = now_ms().saturating_sub(u64::from(node.cfg().jobs.detach_days) * 24 * 3600 * 1000);
-	let (mut gone, mut open) = (Vec::new(), Vec::new());
+	let mut gone = Vec::new();
 	{
 		let mut st = lock(&d.st);
-		open.extend(st.batches.iter().filter(|(_, b)| b.req.is_some()).map(|(id, _)| *id));
 		let mut past: Vec<(u64, JobId, usize)> = st
 			.batches
 			.iter()
@@ -1051,9 +1205,6 @@ fn tidy(node: &Arc<Node>) {
 			}
 		}
 	}
-	for id in open {
-		tell(node, id);
-	}
 	if !gone.is_empty() {
 		tokio::task::spawn_blocking(move || {
 			for dir in gone {
@@ -1063,41 +1214,6 @@ fn tidy(node: &Arc<Node>) {
 			}
 		});
 	}
-}
-
-/// Once all of a batch ended: its session gets the message, then the request goes from disk. A daemon that goes in
-/// between sends the message again under the same id, which the inbox takes once.
-fn tell(node: &Arc<Node>, id: JobId) {
-	let d = &node.detached;
-	let told = {
-		let mut st = lock(&d.st);
-		let Some(b) = st.batches.get_mut(&id) else { return };
-		if b.telling || b.req.is_none() || !b.ended() {
-			return;
-		}
-		b.telling = true;
-		(b.head.tell.clone(), b.message(&node.me, id), b.dir.join("request.json"))
-	};
-	let (tell, text, request) = told;
-	if let Some(s) = tell {
-		let to = ChatTarget {
-			node: Some(node.me.clone()),
-			agent: Some(s.agent),
-			session: Some(s.id),
-		};
-		api::tell_here(node, MsgId(id.0), to, text);
-	}
-	let removed = match fs::remove_file(&request) {
-		Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-		_ => Ok(()),
-	};
-	d.item(id, 0, |b, _| {
-		b.telling = false;
-		match removed {
-			Ok(()) => (b.req, b.journal) = (None, None),
-			Err(e) => warn!("detached job {}: its request stays on disk: {e}", id.short()),
-		}
-	});
 }
 
 /// One run from its placing to its end.
@@ -1110,7 +1226,7 @@ async fn run(node: Arc<Node>, r: Run) {
 		on: r.on,
 		since: Instant::now(),
 		permit: Some(r.permit),
-		counted: false,
+		taken_up: false,
 		files: r.files.clone(),
 	};
 	if !api::begin_job(&node, r.job, &r.req) {
@@ -1124,7 +1240,19 @@ async fn run(node: Arc<Node>, r: Run) {
 	}
 	let (tx, rx) = mpsc::channel(256);
 	let n = node.clone();
-	let run = tokio::spawn(async move { n.origin.run_with(r.job, r.req, r.nodes, tx, r.files.as_deref()).await });
+	let run = tokio::spawn(async move {
+		let d = n.clone();
+		let mark = move |to: &str, held: bool| {
+			let gone = || anyhow!("no such job");
+			let wrote = d.detached.item(r.batch, r.i, |b, i| b.goes(i, to, held));
+			wrote.ok_or_else(gone)?
+		};
+		let extra = Extra {
+			files: r.files.as_deref(),
+			mark: Some(&mark),
+		};
+		n.origin.run_with(r.job, r.req, r.nodes, tx, extra).await
+	});
 	follow(node, f, run, rx).await;
 }
 
@@ -1139,8 +1267,8 @@ struct Following {
 	since: Instant,
 	/// Held while it places.
 	permit: Option<OwnedSemaphorePermit>,
-	/// The run is counted in `Item::runs`.
-	counted: bool,
+	/// The daemon before this one placed it.
+	taken_up: bool,
 	files: Option<Arc<Files>>,
 }
 
@@ -1162,28 +1290,6 @@ enum End {
 	Left,
 }
 
-/// A refusal that may pass: the node is full, short of something or stops now. The rest (a need it lacks, a request
-/// it finds bad) every try repeats.
-fn passes(why: &str) -> bool {
-	const NOW: [&str; 14] = [
-		"no free slot",
-		"no room",
-		" is busy",
-		"above jobs.max_load",
-		"the most jobs.max_jobs allows",
-		"already runs its limit",
-		" MB available",
-		" MB free",
-		" is full",
-		"would be exceeded",
-		"stale submit",
-		"never arrived",
-		"takes no new jobs",
-		"stopping",
-	];
-	NOW.iter().any(|n| why.contains(n))
-}
-
 fn disk_full(e: &anyhow::Error) -> bool {
 	use std::io::ErrorKind::{QuotaExceeded, StorageFull};
 	e.chain()
@@ -1195,7 +1301,7 @@ fn disk_full(e: &anyhow::Error) -> bool {
 async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, mut rx: mpsc::Receiver<JobEvent>) {
 	let d = &node.detached;
 	let (batch, i, job) = (f.batch, f.i, f.job);
-	let mut log = LogTask::open(d, batch, i).await;
+	let mut log = LogTask::new(&node, batch, i);
 	let (mut code, mut started, mut lost, mut skipped) = (None, false, false, 0usize);
 	let mut placed: Option<Instant> = None;
 	loop {
@@ -1208,6 +1314,13 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 			}
 		};
 		let Some(ev) = ev else { break };
+		if !matches!(ev, JobEvent::Placed { .. } | JobEvent::Failed { .. }) {
+			d.item(batch, i, |b, i| {
+				if !std::mem::replace(&mut b.items[i].taken, true) {
+					b.idle = None;
+				}
+			});
+		}
 		match ev {
 			JobEvent::Placed { node: at, .. } => {
 				placed = Some(Instant::now());
@@ -1219,24 +1332,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 					st.rooms.take(&node.me, &at, job);
 					f.on.clone_from(&at);
 				}
-				let held = at != node.me
-					&& node.engines.jobs.resume
-					&& node.nodes().iter().any(|n| n.info.name == at && n.info.job_resume);
-				let more = u32::from(!std::mem::replace(&mut f.counted, true));
-				let runs = d.item(batch, i, |b, i| {
-					let r = b.set(&[i], |t| {
-						if !t.at.ended() {
-							(t.at, t.held, t.started_ms) = (At::Placed, held, now_ms());
-							t.runs += more;
-							t.node.clone_from(&at);
-							t.note.clear();
-						}
-					});
-					if let Err(e) = r {
-						warn!("detached job {}: {e}", job.short());
-					}
-					b.items[i].runs
-				});
+				let runs = d.item(batch, i, |b, i| b.items[i].runs);
 				log.begin(runs.unwrap_or(1), at).await;
 				d.changed.send_modify(|n| *n = n.wrapping_add(1));
 				continue;
@@ -1255,8 +1351,8 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 				let data = base64::engine::general_purpose::STANDARD
 					.decode(data_b64)
 					.unwrap_or_default();
-				log.push(seq, data).await;
-				if seq > 0 {
+				// Acknowledged only once it is in the log.
+				if log.push(seq, data).await && seq > 0 {
 					node.origin.shown(job, seq);
 				}
 			}
@@ -1278,10 +1374,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		}
 	}
 	let res = run.await.unwrap_or_else(|e| Err(anyhow!("its task ended: {e}")));
-	let t = d
-		.item(batch, i, |b, i| (b.items[i].clone(), b.array()))
-		.unwrap_or_default();
-	let (item, array) = t;
+	let item = d.item(batch, i, |b, i| b.items[i].clone()).unwrap_or_default();
 	let over_with = |at, code, note: String| End::Over { at, code, note };
 	let end = match res {
 		Ok(()) => match api::record_kept(&node, job) {
@@ -1294,6 +1387,7 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 				if skipped > 0 {
 					notes.push(format!("{skipped} files not brought back (the log names them)"));
 				}
+				notes.extend(log.missing());
 				over_with(At::Exited, code, notes.join("; "))
 			}
 		},
@@ -1301,28 +1395,10 @@ async fn follow(node: Arc<Node>, mut f: Following, run: JoinHandle<Result<()>>, 
 		Err(_) if d.stopping.load(Ordering::SeqCst) => End::Left,
 		Err(e) => {
 			let note = sc_config::text::one_line(&format!("{e:#}"), 500);
-			let strike = |most: bool| {
-				let n = d.item(batch, i, |b, i| {
-					b.items[i].strikes += u32::from(most);
-					b.items[i].refusals += 1;
-					(b.items[i].strikes, b.items[i].refusals)
-				});
-				let (strikes, refusals) = n.unwrap_or_default();
-				(strikes < STRIKES).then(|| pause(REFUSED_MS, refusals))
-			};
-			let again = if let Some(no) = e.downcast_ref::<NotNow>() {
-				strike(no.refused && !no.why.split("; ").any(passes))
-			} else if !started && disk_full(&e) {
-				Some(REFUSED_MS.1)
-			} else if e.is::<Unstarted>() && (lost || array) {
-				// The upload was cut off, or a file changed since the array's manifest was built.
-				if let Some(files) = &f.files {
-					files.forget(f.since).await;
-				}
-				strike(true)
-			} else {
-				None
-			};
+			let again = d.item(batch, i, |b, i| b.again(i, &e, started, f.taken_up)).flatten();
+			if let Some(files) = f.files.as_ref().filter(|_| e.is::<Unstarted>()) {
+				files.forget(f.since).await;
+			}
 			match (again, code) {
 				(Some(ms), _) => End::Again { ms, note },
 				(None, Some(c)) => over_with(
@@ -1357,7 +1433,13 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 					(t.at, t.code, t.note, t.ended_ms) = (*at, *code, note.clone(), now);
 				}),
 				End::Again { ms, note } => {
-					let less = u32::from(f.counted);
+					let less = u32::from(b.items[i].counted);
+					if let Some(q) = b.expired() {
+						return b.set(&[i], |t| {
+							(t.at, t.note, t.ended_ms) = (At::Failed, format!("{note} within {q} s"), now);
+							t.runs = t.runs.saturating_sub(less);
+						});
+					}
 					b.set(&[i], |t| {
 						(t.at, t.runs, t.note) = (At::Waiting, t.runs.saturating_sub(less), note.clone());
 						t.node.clear();
@@ -1376,9 +1458,8 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 	}
 	if let End::Over { .. } = end {
 		// The executor forgets the job next: after a power cut the end must still be there.
-		let journal = d.item(batch, i, |b, _| b.journal.as_ref().and_then(|f| f.try_clone().ok()));
-		if let Some(Some(f)) = journal {
-			let _ = tokio::task::spawn_blocking(move || f.sync_data()).await;
+		if let Some(dir) = d.item(batch, i, |b, _| b.dir.clone()) {
+			let _ = tokio::task::spawn_blocking(move || sync(&dir)).await;
 		}
 	}
 	if !matches!(end, End::Left) {
@@ -1393,19 +1474,23 @@ async fn over(node: &Arc<Node>, f: Following, end: End) {
 		}
 		if let Some(b) = st.batches.get_mut(&batch) {
 			b.active = b.active.saturating_sub(1);
-			b.items[i].live = false;
+			let t = &mut b.items[i];
+			t.live = false;
+			if std::mem::take(&mut t.taken) {
+				b.idle = None;
+			}
 		}
 	}
 	drop(f.permit);
-	tell(node, batch);
 	d.news();
 }
 
 /// The output of one job on disk. `pos` is written before the bytes it speaks of, so after a kill at any moment the
-/// log is cut to whole frames, and a frame that comes again is known.
+/// log is cut to whole frames, and a frame that comes again is known. Its files are open only while it is written:
+/// thousands of jobs may run at once.
 struct Log {
-	file: File,
-	pos: File,
+	dir: PathBuf,
+	name: String,
 	len: u64,
 	most: u64,
 	run: u32,
@@ -1416,11 +1501,14 @@ struct Log {
 }
 
 impl Log {
+	fn files(dir: &Path, name: &str) -> std::io::Result<(File, File)> {
+		let at =
+			|n: &str| private(OpenOptions::new().create(true).truncate(false).read(true).write(true)).open(dir.join(n));
+		Ok((at(name)?, at(&format!("pos{}", name.trim_start_matches("log")))?))
+	}
+
 	fn open(dir: &Path, name: &str, most: u64) -> std::io::Result<Self> {
-		let at = |n: String| {
-			private(OpenOptions::new().create(true).truncate(false).read(true).write(true)).open(dir.join(n))
-		};
-		let (mut file, mut pos) = (at(name.into())?, at(format!("pos{}", name.trim_start_matches("log")))?);
+		let (file, mut pos) = Self::files(dir, name)?;
 		let mut text = String::new();
 		let _ = (&mut pos).take(256).read_to_string(&mut text);
 		let n: Vec<u64> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
@@ -1431,10 +1519,9 @@ impl Log {
 			(run, seq, len) = (r as u32, s as u32, len.min(most));
 			file.set_len(len)?;
 		}
-		file.seek(SeekFrom::Start(len))?;
 		Ok(Self {
-			file,
-			pos,
+			dir: dir.into(),
+			name: name.into(),
 			len,
 			most,
 			run,
@@ -1443,33 +1530,39 @@ impl Log {
 		})
 	}
 
-	fn mark(&mut self, seq: u32, end: u64) -> std::io::Result<()> {
-		self.pos.seek(SeekFrom::Start(0))?;
+	fn mark(&self, pos: &mut File, seq: u32, end: u64) -> std::io::Result<()> {
 		// The same width each time: a shorter line would leave the end of the one before.
 		let line = format!(
 			"{:>10} {:>10} {seq:>10} {:>20} {end:>20}\n",
 			self.run, self.seq, self.len
 		);
-		self.pos.write_all(line.as_bytes())
+		pos.write_all(line.as_bytes())
 	}
 
 	/// Run `run` begins on `node`.
-	fn begin(&mut self, run: u32, node: &str) {
+	fn begin(&mut self, run: u32, node: &str) -> std::io::Result<()> {
 		// Also when it has the same number, as after a refusal: its frames count from 1 again.
-		self.seq = 0;
-		if std::mem::replace(&mut self.run, run) != run && run > 1 {
-			let line = format!("\n--- shared-compute: run {run}, on {node} ---\n");
-			self.push(0, line.as_bytes());
+		let was = (
+			std::mem::replace(&mut self.seq, 0),
+			std::mem::replace(&mut self.run, run),
+		);
+		let line = if was.1 != run && run > 1 {
+			format!("\n--- shared-compute: run {run}, on {node} ---\n")
 		} else {
-			self.push(0, b"");
-		}
+			String::new()
+		};
+		self.push(0, line.as_bytes())
+			.inspect_err(|_| (self.seq, self.run) = was)
 	}
 
-	/// Append `data` of frame `seq` (0: of no frame). What does not fit or cannot be written is dropped.
-	fn push(&mut self, seq: u32, data: &[u8]) {
+	/// Append `data` of frame `seq` (0: of no frame). On an error nothing happened: the files did not open. What does
+	/// not fit or cannot be written is dropped, and counted.
+	fn push(&mut self, seq: u32, data: &[u8]) -> std::io::Result<()> {
 		if seq > 0 && seq <= self.seq {
-			return;
+			return Ok(());
 		}
+		let (mut file, mut pos) = Self::files(&self.dir, &self.name)?;
+		file.seek(SeekFrom::Start(self.len))?;
 		let mut out = Vec::new();
 		if self.missing.0 > 0 && !data.is_empty() {
 			let (n, why) = &self.missing;
@@ -1488,8 +1581,8 @@ impl Log {
 			out.clear();
 		}
 		let wrote = self
-			.mark(seq.max(self.seq), self.len + out.len() as u64)
-			.and_then(|()| self.file.write_all(&out));
+			.mark(&mut pos, seq.max(self.seq), self.len + out.len() as u64)
+			.and_then(|()| file.write_all(&out));
 		self.seq = seq.max(self.seq);
 		match wrote {
 			Ok(()) => {
@@ -1499,51 +1592,79 @@ impl Log {
 				}
 			}
 			Err(e) => {
-				let _ = self.file.set_len(self.len);
-				let _ = self.file.seek(SeekFrom::Start(self.len));
+				let _ = file.set_len(self.len);
 				self.missing = (self.missing.0 + data.len() as u64, e.to_string());
 			}
 		}
+		Ok(())
 	}
 }
 
-/// A [`Log`] written on the blocking pool.
-struct LogTask(Option<Log>);
+/// The [`Log`] of an item, written on the blocking pool.
+struct LogTask<'a> {
+	d: &'a Detached,
+	batch: JobId,
+	i: usize,
+	log: Option<Log>,
+}
 
-impl LogTask {
-	async fn open(d: &Detached, batch: JobId, i: usize) -> Self {
-		let Some((dir, name)) = d.item(batch, i, |b, i| (b.dir.clone(), log_name(b.array(), i))) else {
-			return Self(None);
-		};
-		let most = d.log_max;
-		let opened = tokio::task::spawn_blocking(move || Log::open(&dir, &name, most)).await;
-		Self(match opened {
-			Ok(Ok(l)) => Some(l),
-			Ok(Err(e)) => {
-				warn!("detached job {}: no log: {e}", batch.short());
-				None
-			}
-			Err(_) => None,
-		})
+impl<'a> LogTask<'a> {
+	fn new(node: &'a Node, batch: JobId, i: usize) -> Self {
+		let (d, log) = (&node.detached, None);
+		Self { d, batch, i, log }
 	}
 
-	async fn on(&mut self, f: impl FnOnce(&mut Log) + Send + 'static) {
-		if let Some(mut l) = self.0.take() {
-			self.0 = tokio::task::spawn_blocking(move || {
-				f(&mut l);
-				l
-			})
-			.await
-			.ok();
+	/// Do `f`. While the files do not open the run waits, and the item's note says so: its executor keeps the output
+	/// that was not acknowledged. False: it was cancelled first, or the daemon stops.
+	async fn on(&mut self, f: impl Fn(&mut Log) -> std::io::Result<()> + Send + Sync + 'static) -> bool {
+		let (d, f) = (self.d, Arc::new(f));
+		let Some((dir, name)) = d.item(self.batch, self.i, |b, i| (b.dir.clone(), log_name(b.array(), i))) else {
+			return false;
+		};
+		let mut waited = false;
+		loop {
+			let (log, f, dir, name, most) = (self.log.take(), f.clone(), dir.clone(), name.clone(), d.log_max);
+			let done = tokio::task::spawn_blocking(move || {
+				let mut l = match log.map_or_else(|| Log::open(&dir, &name, most), Ok) {
+					Ok(l) => l,
+					Err(e) => return (None, Err(e)),
+				};
+				let r = f(&mut l);
+				(Some(l), r)
+			});
+			let (log, r) = done.await.unwrap_or_else(|e| (None, Err(std::io::Error::other(e))));
+			self.log = log;
+			let note = r.as_ref().err().map(|e| format!("its output waits: {e}"));
+			let ended = d.item(self.batch, self.i, |b, i| {
+				let t = &mut b.items[i];
+				if !t.at.ended() && (note.is_some() || waited) {
+					t.note = note.unwrap_or_default();
+				}
+				t.at.ended()
+			});
+			if r.is_ok() {
+				return true;
+			}
+			if ended != Some(false) || d.stopping.load(Ordering::SeqCst) {
+				return false;
+			}
+			waited = true;
+			tokio::time::sleep(WRITE_AGAIN).await;
 		}
 	}
 
-	async fn begin(&mut self, run: u32, node: String) {
-		self.on(move |l| l.begin(run, &node)).await;
+	async fn begin(&mut self, run: u32, node: String) -> bool {
+		self.on(move |l| l.begin(run, &node)).await
 	}
 
-	async fn push(&mut self, seq: u32, data: Vec<u8>) {
-		self.on(move |l| l.push(seq, &data)).await;
+	async fn push(&mut self, seq: u32, data: Vec<u8>) -> bool {
+		self.on(move |l| l.push(seq, &data)).await
+	}
+
+	/// What the end of the log lacks.
+	fn missing(&self) -> Option<String> {
+		let (n, why) = &self.log.as_ref()?.missing;
+		(*n > 0).then(|| format!("{n} bytes of output not kept: {why}"))
 	}
 }
 
@@ -1588,9 +1709,14 @@ pub(crate) async fn wait(node: &Arc<Node>, jobs: &[JobId], wait_s: u64, r: &mut 
 		match named(&st, *j) {
 			Some((b, None)) => {
 				out.push(b.line(&node.me, *j, &reach));
-				out.extend((0..b.items.len()).map(|i| JobSummary {
-					batch: Some(j.to_string()),
-					..b.summary(&node.me, i, &reach)
+				out.extend((0..b.items.len()).map(|i| {
+					let (t, mut s) = (&b.items[i], b.summary(&node.me, i, &reach));
+					if t.at == At::Waiting {
+						// The array's line says once why no node takes them.
+						s.note = Some(t.note.clone()).filter(|n| !n.is_empty());
+					}
+					s.batch = Some(j.to_string());
+					s
 				}));
 			}
 			Some((b, Some(i))) => out.push(b.summary(&node.me, i, &reach)),
@@ -1742,6 +1868,149 @@ mod tests {
 	}
 
 	#[test]
+	fn a_journal_that_does_not_read_is_never_an_empty_one() {
+		let dir = tempfile::tempdir().unwrap();
+		let id = JobId([1; 16]).to_string();
+		let (folder, journal) = (dir.path().join(&id), dir.path().join(&id).join("items.jsonl"));
+		fs::create_dir(&folder).unwrap();
+		batch(&folder, &["a"], 0);
+		assert!(!Detached::load(dir.path().into(), 1).unread, "no journal yet");
+		fs::create_dir(&journal).unwrap();
+		let d = Detached::load(dir.path().into(), 1);
+		assert!(
+			lock(&d.st).batches.is_empty() && d.unread,
+			"its jobs are not unknown ones"
+		);
+		assert!(folder.join("request.json").exists());
+	}
+
+	#[test]
+	fn a_journal_that_cannot_be_rewritten_goes_on() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &["a", "b"], 0);
+		b.set(&[0], |t| t.at = At::Placed).unwrap();
+		b.set(&[0], |t| (t.at, t.code) = (At::Exited, Some(0))).unwrap();
+		let mut f = OpenOptions::new()
+			.append(true)
+			.open(dir.path().join("items.jsonl"))
+			.unwrap();
+		f.write_all(br#"{"i":1,"at":"exi"#).unwrap();
+		// Stands in for a full disk.
+		fs::create_dir(dir.path().join("items.tmp")).unwrap();
+		let mut b = read_batch(dir.path()).unwrap().unwrap();
+		assert_eq!((b.items[0].at, b.items[1].at), (At::Exited, At::Waiting));
+		b.set(&[1], |t| t.at = At::Cancelled).unwrap();
+		let b = read_batch(dir.path()).unwrap().unwrap();
+		assert_eq!((b.items[0].at, b.items[1].at), (At::Exited, At::Cancelled));
+	}
+
+	#[test]
+	fn open_items_without_their_request_end() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &["a", "b"], 3);
+		b.set(&[0], |t| (t.at, t.code) = (At::Exited, Some(0))).unwrap();
+		fs::remove_file(dir.path().join("request.json")).unwrap();
+		for _ in 0..2 {
+			let b = read_batch(dir.path()).unwrap().unwrap();
+			assert!(b.ended() && b.queue.is_empty());
+			assert_eq!((b.items[0].at, b.items[1].at), (At::Exited, At::Failed));
+			assert!(b.items[1].note.contains("request is gone") && b.items[1].ended_ms > 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_request_stays_until_the_end_is_told() {
+		let dir = tempfile::tempdir().unwrap();
+		let id = JobId([1; 16]);
+		let folder = dir.path().join(id.to_string());
+		fs::create_dir(&folder).unwrap();
+		let mut b = batch(&folder, &[], 0);
+		b.head.tell = Some(SessionAddr {
+			agent: "claude".into(),
+			id: "1".into(),
+			node: "me".into(),
+		});
+		put(&folder.join("head.json"), &b.head).unwrap();
+		let d = Detached::load(dir.path().into(), 1);
+		let request = folder.join("request.json");
+		d.tell("me", id, |_, _| panic!("it has not ended")).await;
+		d.item(id, 0, |b, i| b.set(&[i], |t| t.at = At::Cancelled).unwrap());
+		d.tell("me", id, |_, _| bail!("no space left")).await;
+		assert!(request.exists() && lock(&d.st).batches[&id].req.is_some());
+		let mut told = String::new();
+		d.tell("me", id, |_, text| {
+			told = text;
+			Ok(())
+		})
+		.await;
+		assert!(told.contains("was cancelled"), "{told}");
+		assert!(!request.exists() && lock(&d.st).batches[&id].req.is_none());
+		d.tell("me", id, |_, _| panic!("told already")).await;
+	}
+
+	#[test]
+	fn a_run_is_written_down_before_it_goes() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &["a", "b"], 0);
+		b.goes(0, "server", false).unwrap();
+		b.goes(0, "laptop", true).unwrap();
+		let t = &read_batch(dir.path()).unwrap().unwrap().items[0];
+		assert_eq!((t.at, t.runs, t.held, t.node.as_str()), (At::Placed, 1, true, "laptop"));
+		b.set(&[1], |t| t.at = At::Cancelled).unwrap();
+		assert!(b.goes(1, "server", false).is_err(), "cancelled before it went");
+		assert_eq!(b.items[1].at, At::Cancelled);
+		fs::remove_dir_all(dir.path()).unwrap();
+		assert!(b.goes(0, "server", false).is_err(), "nothing goes unwritten");
+	}
+
+	#[test]
+	fn what_goes_again_and_how_often() {
+		let dir = tempfile::tempdir().unwrap();
+		let no = |later| anyhow::Error::from(NotNow { why: "x".into(), later });
+		let unstarted = || {
+			let (why, lost) = ("x".into(), false);
+			anyhow::Error::from(Unstarted { why, lost })
+		};
+		let fresh = |items: &[&str]| {
+			let mut b = batch(dir.path(), items, 0);
+			b.goes(0, "server", true).unwrap();
+			b
+		};
+		let mut b = fresh(&[]);
+		assert!((0..9).all(|_| b.again(0, &no(true), false, false).is_some()), "full");
+		let tries = (0..9).filter(|_| b.again(0, &no(false), false, false).is_some());
+		assert_eq!(tries.count(), 2, "refused for good");
+		// The daemon before this one went while it sent the files.
+		assert!(fresh(&[]).again(0, &unstarted(), false, true).is_some());
+		assert!(fresh(&["a"]).again(0, &unstarted(), false, false).is_some());
+		assert!(fresh(&[]).again(0, &unstarted(), false, false).is_none());
+		assert!(fresh(&[]).again(0, &unstarted(), true, true).is_none(), "it began");
+		let mut b = fresh(&[]);
+		b.set(&[0], |t| t.at = At::Running).unwrap();
+		assert!(
+			b.again(0, &unstarted(), false, true).is_none(),
+			"the daemon before this one saw it begin"
+		);
+	}
+
+	#[test]
+	fn a_wait_ends_unless_a_node_took_a_job_of_the_batch() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut b = batch(dir.path(), &["a", "b"], 0);
+		b.head.queue_s = Some(0);
+		assert_eq!(b.expired(), None, "no wait began");
+		b.idle = Some(Instant::now());
+		b.goes(0, "server", false).unwrap();
+		assert_eq!(b.expired(), Some(0), "placed, and refused maybe");
+		b.items[0].taken = true;
+		assert_eq!((b.expired(), b.idle), (None, None));
+		b.head.queue_s = Some(3600);
+		b.items[0].taken = false;
+		b.idle = Some(Instant::now());
+		assert_eq!(b.expired(), None);
+	}
+
+	#[test]
 	fn only_folders_named_by_an_id_and_finished_are_loaded() {
 		let dir = tempfile::tempdir().unwrap();
 		let (id, half) = (JobId([1; 16]), JobId([0xab; 16]));
@@ -1841,24 +2110,22 @@ mod tests {
 	fn a_log_takes_each_frame_once_however_a_kill_cut_it() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut l = Log::open(dir.path(), "log", 1 << 20).unwrap();
-		l.begin(1, "server");
-		l.push(3, b"one\n");
-		l.push(5, b"two\n");
-		drop(l);
+		l.begin(1, "server").unwrap();
+		l.push(3, b"one\n").unwrap();
+		l.push(5, b"two\n").unwrap();
 		// Frame 5 half written: its position was, its bytes not all.
 		let f = OpenOptions::new().write(true).open(dir.path().join("log")).unwrap();
 		f.set_len(6).unwrap();
 		let mut l = Log::open(dir.path(), "log", 1 << 20).unwrap();
-		l.push(3, b"one\n");
-		l.push(5, b"two\n");
-		l.push(6, b"three\n");
-		drop(l);
+		l.push(3, b"one\n").unwrap();
+		l.push(5, b"two\n").unwrap();
+		l.push(6, b"three\n").unwrap();
 		let mut l = Log::open(dir.path(), "log", 1 << 20).unwrap();
-		l.push(6, b"three\n");
+		l.push(6, b"three\n").unwrap();
 		assert_eq!(log(dir.path()), "one\ntwo\nthree\n");
 		// Frames of the next run count from 1 again.
-		l.begin(2, "laptop");
-		l.push(1, b"again\n");
+		l.begin(2, "laptop").unwrap();
+		l.push(1, b"again\n").unwrap();
 		assert!(
 			log(dir.path()).ends_with("run 2, on laptop ---\nagain\n"),
 			"{}",
@@ -1870,13 +2137,12 @@ mod tests {
 	fn a_log_stops_at_its_cap_and_says_so_once() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut l = Log::open(dir.path(), "log", 8).unwrap();
-		l.begin(1, "server");
+		l.begin(1, "server").unwrap();
 		for s in 1..=5 {
-			l.push(s, b"12345");
+			l.push(s, b"12345").unwrap();
 		}
-		drop(l);
 		let mut l = Log::open(dir.path(), "log", 8).unwrap();
-		l.push(9, b"12345");
+		l.push(9, b"12345").unwrap();
 		let text = log(dir.path());
 		assert!(
 			text.starts_with("12345123\n[") && text.matches("is not kept").count() == 1,
@@ -1885,19 +2151,23 @@ mod tests {
 	}
 
 	#[test]
-	fn a_full_node_is_asked_again_and_a_bad_request_is_not() {
-		for why in [
-			"server: no free slot",
-			"server: 3 jobs running, the most jobs.max_jobs allows",
-		] {
-			assert!(passes(why), "{why}");
-		}
-		for why in [
-			"server: this node runs no jobs",
-			"server: lacks gpu/nvidia",
-			"server: root is not allowed",
-		] {
-			assert!(!passes(why), "{why}");
-		}
+	fn output_waits_for_a_log_that_does_not_open() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut l = Log::open(dir.path(), "log", 1 << 20).unwrap();
+		l.begin(1, "server").unwrap();
+		l.push(1, b"one\n").unwrap();
+		// Stands in for too many open files.
+		let (at, aside) = (dir.path().join("log"), dir.path().join("aside"));
+		fs::rename(&at, &aside).unwrap();
+		fs::create_dir(&at).unwrap();
+		assert!(l.push(2, b"two\n").is_err() && l.begin(2, "laptop").is_err());
+		fs::remove_dir(&at).unwrap();
+		fs::rename(&aside, &at).unwrap();
+		l.push(2, b"two\n").unwrap();
+		l.begin(2, "laptop").unwrap();
+		assert_eq!(
+			log(dir.path()),
+			"one\ntwo\n\n--- shared-compute: run 2, on laptop ---\n"
+		);
 	}
 }

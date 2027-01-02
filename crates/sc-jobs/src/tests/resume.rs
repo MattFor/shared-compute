@@ -156,6 +156,12 @@ async fn an_executor_sends_a_jobs_frames_again_and_holds_it_until_they_are_in() 
 	drop(home);
 }
 
+/// A queue of `n` frames as a job's sink.
+fn frames(n: usize) -> (crate::FrameTx, mpsc::Receiver<(String, JobFrame)>) {
+	let (tx, rx) = mpsc::channel(n);
+	(tx.into(), rx)
+}
+
 /// A `Log` of 200 frames of 1 KiB that may send `free` bytes again beyond twice what was acknowledged.
 async fn small_log(
 	free: u64,
@@ -168,7 +174,7 @@ async fn small_log(
 ) {
 	let kill: crate::run::KillTx = Arc::new(tokio::sync::watch::channel(None).0);
 	let log = Arc::new(crate::resume::Log::with_free(kill, free));
-	let (tx, mut rx) = mpsc::channel(1000);
+	let (tx, mut rx) = frames(1000);
 	let job = JobId::random();
 	let out = JobMsg::Output {
 		stream: Stream::Stdout,
@@ -229,7 +235,7 @@ async fn a_burst_of_resumes_runs_one_replay() {
 	assert_eq!(seqs, (151..=200).collect::<Vec<_>>());
 
 	// A queue of one frame holds the replay up after its first.
-	let (one, mut out) = mpsc::channel(1);
+	let (one, mut out) = frames(1);
 	assert!(log.resume(0));
 	let l = log.clone();
 	let run = tokio::spawn(async move {
@@ -377,14 +383,7 @@ async fn an_origin_asks_for_its_running_jobs_when_their_node_is_back() {
 		crate::job_msg_name(&asked)
 	);
 	let reason = crate::not_held(job);
-	say(
-		0,
-		JobMsg::Error {
-			reason,
-			lost: true,
-			unstarted: false,
-		},
-	);
+	say(0, JobMsg::Error { reason, lost: true });
 	let ended = tokio::time::timeout(Duration::from_secs(10), run)
 		.await
 		.expect("it ends");
@@ -409,7 +408,7 @@ async fn serve_once(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_frame_waits_for_a_replay_that_was_replaced() {
 	let (log, _tx, _rx, job, _) = small_log(1 << 30).await;
-	let (one, mut out) = mpsc::channel(1);
+	let (one, mut out) = frames(1);
 	assert!(log.resume(0));
 	let (l, o) = (log.clone(), one.clone());
 	let run = tokio::spawn(async move { l.serve(&o, "alpha", job, &|_: &str| true).await });
@@ -571,7 +570,7 @@ async fn a_resume_while_the_job_takes_its_inputs_ends_it() {
 	deliver(&e, job, 2, JobMsg::Resume { after: 0 });
 	let sent = until_end(&mut rx).await;
 	match &sent.last().unwrap().1 {
-		JobMsg::Error { reason, .. } => assert!(reason.contains("restarted while it sent"), "{reason}"),
+		JobMsg::Error { reason, lost: false } => assert!(reason.contains("restarted while it sent"), "{reason}"),
 		m => panic!("{}", crate::job_msg_name(m)),
 	}
 	eventually("the job to end", || e.running().is_empty()).await;
@@ -666,7 +665,7 @@ async fn a_log_past_the_cap_keeps_nothing_more() {
 	let log = Arc::new(crate::resume::Log::new(kill, crate::run::Flow::new(false), None));
 	let dir = tempfile::tempdir().unwrap();
 	let _results = log.results_from(dir.path());
-	let (tx, mut rx) = mpsc::channel(16);
+	let (tx, mut rx) = frames(16);
 	tokio::spawn(async move { while rx.recv().await.is_some() {} });
 	// About 4 KiB kept a frame.
 	let blob = || JobMsg::Blob {
@@ -924,7 +923,7 @@ async fn the_end_of_the_hold_stops_a_waiting_replay() {
 	let log = Arc::new(crate::resume::Log::new(kill, crate::run::Flow::new(false), None));
 	let dir = tempfile::tempdir().unwrap();
 	let results = log.results_from(dir.path());
-	let (tx, mut rx) = mpsc::channel(1);
+	let (tx, mut rx) = frames(1);
 	let job = JobId::random();
 	for _ in 0..3 {
 		let data = b"x".to_vec();
@@ -1516,7 +1515,10 @@ async fn a_refusal_leaves_no_record_behind() {
 		"{to}"
 	);
 	assert!(record.exists());
-	let msg = JobMsg::Rejected { reason: "busy".into() };
+	let msg = JobMsg::Rejected {
+		reason: "busy".into(),
+		later: None,
+	};
 	o.deliver("beta", JobFrame { job, seq: 1, msg });
 	let (to, f) = out.recv().await.unwrap();
 	assert!(
@@ -1528,10 +1530,106 @@ async fn a_refusal_leaves_no_record_behind() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
-		unstarted: false,
 	};
 	o.deliver("gamma", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
+}
+
+/// Whether waiting may help a job that every node refused: each says so, an older one only by its text, and one that
+/// was not asked because it is full counts too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_says_whether_waiting_helps() {
+	let folder = "lacks tool/x (the folder 'the lift is busy' is full)";
+	for (reason, later, full, want) in [
+		("only 5 MB memory available here", Some(true), false, true),
+		(folder, Some(false), false, false),
+		(folder, Some(false), true, true),
+		("no free slot", None, false, true),
+		("lacks tool/x", None, false, false),
+	] {
+		let home = tempfile::tempdir().unwrap();
+		let (o, _paths, mut out, req) = lone_origin(home.path());
+		let mut other = status("gamma", u32::from(full), vec![]);
+		other.info.slots.busy = 1;
+		let nodes = vec![status("alpha", 0, vec![]), status("beta", 1, vec![]), other];
+		let job = JobId::random();
+		let o2 = o.clone();
+		let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
+		out.recv().await.unwrap();
+		let msg = JobMsg::Rejected {
+			reason: reason.into(),
+			later,
+		};
+		o.deliver("beta", JobFrame { job, seq: 1, msg });
+		let e = run.await.unwrap().unwrap_err();
+		let e = e.downcast_ref::<crate::NotNow>().unwrap();
+		assert_eq!(e.later, want, "{later:?} {full}: {}", e.why);
+	}
+}
+
+/// Nothing leaves before it is written down that the job goes to that node, with a record or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_goes_only_once_that_is_written_down() {
+	let home = tempfile::tempdir().unwrap();
+	let (o, paths, mut out, req) = lone_origin(home.path());
+	let mut beta = status("beta", 1, vec![]);
+	beta.info.job_resume = true;
+	let nodes = vec![status("alpha", 0, vec![]), beta];
+	let asked = Mutex::new(Vec::new());
+	let mark = |node: &str, held: bool| {
+		crate::lock(&asked).push((node.to_string(), held));
+		anyhow::bail!("no space left")
+	};
+	let extra = crate::Extra {
+		mark: Some(&mark),
+		..Default::default()
+	};
+	let e = o
+		.run_with(JobId::random(), req, nodes, mpsc::channel(64).0, extra)
+		.await
+		.unwrap_err();
+	assert!(e.downcast_ref::<crate::NotNow>().is_some_and(|n| n.later), "{e:#}");
+	assert_eq!(*crate::lock(&asked), [("beta".to_string(), true)]);
+	assert!(out.try_recv().is_err() && !paths.running_jobs().exists());
+}
+
+/// A job taken up that ends before its command began says so, unless a lost frame may have said that it began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_taken_up_says_whether_its_command_began() {
+	let accepted = || JobMsg::Accepted { cached_files: 0 };
+	let started = || JobMsg::Started {
+		runner: None,
+		stage: None,
+	};
+	let over = || JobMsg::Error {
+		reason: "the origin's daemon restarted while it sent this job's files: run the job again".into(),
+		lost: false,
+	};
+	for (frames, unstarted) in [
+		(vec![(1, accepted()), (2, over())], true),
+		// The executor cannot send the lost frame again.
+		(vec![(1, accepted()), (3, over()), (0, over())], false),
+		(vec![(1, accepted()), (2, started()), (3, over())], false),
+	] {
+		let home = tempfile::tempdir().unwrap();
+		let (o, paths, _out, req) = lone_origin(home.path());
+		let rec = crate::resume::Record {
+			executor: "beta".into(),
+			root: req.root.clone(),
+			cwd: req.cwd.clone(),
+			detached: true,
+			..Default::default()
+		};
+		let job = JobId::random();
+		crate::resume::save(&paths, job, &rec).unwrap();
+		o.take_up();
+		let run = o.attach(job, mpsc::channel(64).0).unwrap();
+		for (seq, msg) in frames {
+			o.deliver("beta", JobFrame { job, seq, msg });
+		}
+		let e = run.await.unwrap_err();
+		assert_eq!(e.is::<crate::Unstarted>(), unstarted, "{e:#}");
+	}
 }
 
 /// A gap whose `Resume` or replay was lost is asked for again after a while, and an `Error` ends the job wherever it
@@ -1578,7 +1676,6 @@ async fn an_origin_asks_again_for_a_gap_nobody_filled() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
-		unstarted: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 9, msg });
 	let err = run.await.unwrap().unwrap_err();
@@ -1602,7 +1699,6 @@ async fn a_job_that_fails_during_a_restart_keeps_no_record() {
 	let msg = JobMsg::Error {
 		reason: "over".into(),
 		lost: false,
-		unstarted: false,
 	};
 	o.deliver("beta", JobFrame { job, seq: 1, msg });
 	assert!(run.await.unwrap().is_err());
@@ -1637,4 +1733,25 @@ fn a_start_removes_damaged_records() {
 		.collect();
 	left.sort();
 	assert_eq!(left, [format!("{good}.cbor"), format!("{good}.got")]);
+}
+
+/// A plain client's jobs past the cap go; those of a big array stay, whatever order the folder has.
+#[test]
+fn a_start_takes_up_every_detached_job() {
+	let home = tempfile::tempdir().unwrap();
+	let paths = Paths::from_home(home.path());
+	let abs = home.path().to_string_lossy().into_owned();
+	for i in 0..2_400 {
+		let rec = crate::resume::Record {
+			executor: "beta".into(),
+			root: abs.clone(),
+			cwd: abs.clone(),
+			detached: i % 2 == 0,
+			..Default::default()
+		};
+		crate::resume::save(&paths, JobId::random(), &rec).unwrap();
+	}
+	let loaded = crate::resume::load(&paths);
+	let detached = loaded.iter().filter(|l| l.1.detached).count();
+	assert_eq!((detached, loaded.len() - detached), (1_200, 1_024));
 }

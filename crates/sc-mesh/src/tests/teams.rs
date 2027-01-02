@@ -418,19 +418,22 @@ async fn a_member_cannot_take_over_a_name_inside_its_introducers_grace() {
 }
 
 /// R5. A member at its cap of names does not sponsor another name once its list is over the cap: after the first
-/// introducer's grace the name is unsponsored, and the member keeps its 32.
+/// introducer's grace the name is unsponsored, and the member keeps the ones it has.
 #[tokio::test]
 async fn a_member_at_its_cap_does_not_take_a_name_after_the_grace() {
 	let (io, iz, ia, icarol) = (ident("o"), ident("zoe"), ident("alice"), ident("carol"));
 	let o = start(&io, zoe_and_alice(&io, &iz, &ia));
 	o.mesh.st().intro_grace_ms = 300;
-	let own: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
+	let own: Vec<Arc<Identity>> = (0..MAX_INTROS_MEMBER).map(|i| ident(&format!("a{i}"))).collect();
 	let mut alice = Raw::connect(&ia, &o).await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	let mut list: Vec<&Arc<Identity>> = own.iter().collect();
 	list.push(&icarol);
 	alice.send(&vouching(&alice, &list)).await;
-	until("o to take alice's 32", || o.mesh.st().introduced.len() == 32).await;
+	until("o to take the first of alice's", || {
+		o.mesh.st().introduced.len() == MAX_INTROS_MEMBER
+	})
+	.await;
 	let mut zoe = Raw::connect(&iz, &o).await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	zoe.send(&vouching(&zoe, &[&icarol])).await;
@@ -444,7 +447,10 @@ async fn a_member_at_its_cap_does_not_take_a_name_after_the_grace() {
 	assert_eq!(sponsor(&o, "carol").as_deref(), Some("zoe"), "inside the grace");
 	until("zoe's grace to end", || sponsor(&o, "carol").is_none()).await;
 	let st = o.mesh.st();
-	assert_eq!(st.introduced.values().filter(|i| i.by == "alice").count(), 32);
+	assert_eq!(
+		st.introduced.values().filter(|i| i.by == "alice").count(),
+		MAX_INTROS_MEMBER
+	);
 	assert!(!st.introduced.contains_key("carol"), "past alice's cap");
 }
 
@@ -487,7 +493,7 @@ async fn a_second_hop_keeps_its_grace_while_the_first_waits_out_its_own() {
 	.await;
 }
 
-/// F5. One group peer vouching for as many names as one NodeInfo holds brings only the first 32 it lists, and all
+/// F5. One group peer vouching for as many names as one NodeInfo holds brings only the first 64 it lists, and all
 /// members of a group together bring at most 128.
 #[tokio::test]
 async fn members_bring_a_bounded_number_of_names() {
@@ -506,8 +512,8 @@ async fn members_bring_a_bounded_number_of_names() {
 	heard_list(&o, "m0", 340).await;
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	let held: Vec<String> = o.mesh.st().introduced.keys().cloned().collect();
-	let first: Vec<String> = (0..32).map(|i| format!("n{i:03}")).collect();
-	assert_eq!(held, first, "the first 32 m0 lists");
+	let first: Vec<String> = (0..64).map(|i| format!("n{i:03}")).collect();
+	assert_eq!(held, first, "the first 64 m0 lists");
 
 	let mut raws = vec![m0];
 	for (k, m) in ms.iter().enumerate().skip(1) {
@@ -532,10 +538,13 @@ async fn a_member_cannot_rotate_past_its_cap() {
 	let o = start(&io, co);
 	let mut m = Raw::connect(&im, &o).await;
 	tokio::time::sleep(Duration::from_millis(5)).await;
-	let first: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("a{i}"))).collect();
+	let first: Vec<Arc<Identity>> = (0..MAX_INTROS_MEMBER).map(|i| ident(&format!("a{i}"))).collect();
 	m.send(&vouching(&m, &first.iter().collect::<Vec<_>>())).await;
-	until("o to take the first 32", || o.mesh.st().introduced.len() == 32).await;
-	let next: Vec<Arc<Identity>> = (0..32).map(|i| ident(&format!("b{i}"))).collect();
+	until("o to take the first", || {
+		o.mesh.st().introduced.len() == MAX_INTROS_MEMBER
+	})
+	.await;
+	let next: Vec<Arc<Identity>> = (0..MAX_INTROS_MEMBER).map(|i| ident(&format!("b{i}"))).collect();
 	tokio::time::sleep(Duration::from_millis(5)).await;
 	m.send(&vouching(&m, &next.iter().collect::<Vec<_>>())).await;
 	until("o to hear the new list", || {
@@ -547,7 +556,7 @@ async fn a_member_cannot_rotate_past_its_cap() {
 	.await;
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	let st = o.mesh.st();
-	assert_eq!(st.introduced.len(), 32);
+	assert_eq!(st.introduced.len(), MAX_INTROS_MEMBER);
 	assert!(
 		st.introduced.keys().all(|n| n.starts_with('a')),
 		"the old names wait out their grace"

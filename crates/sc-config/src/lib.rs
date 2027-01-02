@@ -85,6 +85,10 @@ impl Paths {
 	pub fn lock(&self) -> PathBuf {
 		self.state_dir.join("daemon.lock")
 	}
+	/// The lock of the daemon that runs with this identity key, whatever its state folder.
+	pub fn identity_lock(&self) -> PathBuf {
+		self.config_dir.join("identity.lock")
+	}
 	/// The daemon log.
 	pub fn log(&self) -> PathBuf {
 		self.state_dir.join("daemon.log")

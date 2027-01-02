@@ -17,6 +17,7 @@ fn item(text: &str) -> InboxItem {
 		reply_to: None,
 		read: false,
 		attachments: vec![],
+		passed_on: None,
 	}
 }
 

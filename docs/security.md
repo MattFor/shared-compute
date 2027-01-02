@@ -244,7 +244,7 @@ Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, a
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept
 here read or not: the oldest read ones make room). Each limit per node counts once per name, so the number of names is
-bounded too: one group member introduces at most the first 32 names it lists, all members of a group at most 128
+bounded too: one group member introduces at most the first 64 names it lists, all members of a group at most 128
 together, and one of the owner's own introducers at most 256. Names in their grace period count, so dropping names
 and listing new ones gains nothing.
 
@@ -458,7 +458,7 @@ What the group's members (its peers and the nodes they introduce) can cost this 
   within `stash_max_gb`, within `stash.max_gb` (0 keeps none for a group's members), within `files.max_files`
   entries, above `stash.min_free_gb` and the free-inode reserve, counting other results still being written.
 - Names: a group peer allowed `introduce` chooses which names and keys it introduces, and `[limits]` counts chat per
-  node, so each name it adds brings its own unread count. It brings at most 32 names (the first it lists), the group
+  node, so each name it adds brings its own unread count. It brings at most 64 names (the first it lists), the group
   at most 128, names in their 10-minute grace included. All members together share one node's hourly chat budget
   (`chat_per_hour`, `chat_mb_per_hour`), so one member can use it up for the others; their unread chats stop at
   `limits.unread_per_group`, and so do their messages kept here read or not (the oldest read ones make room). The
@@ -965,12 +965,15 @@ job from that node, and more:
   this one, where `[handoff]` need not be on. It could already run any command here, and jobs there. The brief is
   another session's text, at most 64 KiB. It reaches the successor only in `record.md`, quoted line by line under a
   line that says who wrote it, never in the first prompt. A plan opens once: the target keeps its answer beside the
-  record, and a replay gets that answer.
+  record, and a replay gets that answer, or that it may have opened when the daemon stopped in between.
 - **Messages that follow.** For 7 days, or until a person types in the old session, its messages go to the successor.
-  Another node gets them as messages from the old session's node. Each names its first sender and, for a group's
-  member, the group, but the limits and wake rules there see only an own node. So a group member who writes to a session
-  that moved can wake its successor on a node where `[wake] from_groups` is off. A successor on the same node keeps the
-  first sender's limits.
+  Another node gets them as messages from the old session's node, within half of that node's `[limits]` there. Each
+  names its first sender and, for a group's member, the group. The old node also says whether that sender may wake a
+  session on it. The new node uses this only to narrow: a message wakes the successor only when its first sender may
+  wake a session on the old node, and a group's member only when `[wake] from_groups` is on at the new node too. An
+  introduced node's message never wakes it. A group's member cannot pass messages on. The old node is trusted to name
+  the first sender truly: it is an own node, which may run any command there. A successor on the same node keeps the first
+  sender's limits.
 
 The source sends what its sessions hold (transcripts, uncommitted work, folder names) to the best own peer every
 30 s, and after each hook event, while the feature is on. Turn it on only between machines that may see each other's work.

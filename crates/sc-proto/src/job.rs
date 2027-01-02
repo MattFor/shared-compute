@@ -34,6 +34,10 @@ pub enum JobMsg {
 	Rejected {
 		/// Why.
 		reason: String,
+		/// Whether the reason passes with time (the node is full, short of something or drains), so a later try may
+		/// get in. `None`: an older node, which does not say.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		later: Option<bool>,
 	},
 	/// executor -> origin: send these files (paths relative to the root).
 	Need {
@@ -105,9 +109,6 @@ pub enum JobMsg {
 		/// an older node.
 		#[serde(default)]
 		lost: bool,
-		/// The executor knows that the job's command never began. Unset from an older node.
-		#[serde(default)]
-		unstarted: bool,
 	},
 	/// origin -> executor: every frame up to `seq` reached the job's reader, so the executor may forget them. Sent
 	/// only to an executor whose `NodeInfo.job_resume` is set, for a job with `JobSpec.resume`.

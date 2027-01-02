@@ -271,11 +271,18 @@ impl Wake {
 
 /// Whether a message from node `from` may wake a session here: this node, a config peer outside any group, or with
 /// `from_groups` a group member.
-pub(crate) fn may_wake(node: &Node, from: &str) -> bool {
-	let cfg = node.cfg();
+pub(crate) fn may_wake(node: &Node, m: &InboxItem) -> bool {
+	let (cfg, from) = (node.cfg(), m.from_node.as_str());
 	let peer = cfg.peer(from).map(|p| p.group.is_some());
 	let member = || node.mesh.group_of(from).is_some();
 	wakes(from == node.me, peer, member, cfg.wake.from_groups)
+		&& first_wakes(m.passed_on.as_ref(), cfg.wake.from_groups)
+}
+
+/// Whether the first sender of a message that was passed on may wake a session here: the node that passed it on
+/// vouches for itself only.
+fn first_wakes(p: Option<&sc_proto::PassedOn>, from_groups: bool) -> bool {
+	p.is_none_or(|p| !p.quiet && (p.group.is_none() || from_groups))
 }
 
 /// The sender rule. `local`: sent on this node, whose local API answers only this user, so as trusted as an own
@@ -311,7 +318,7 @@ fn candidates(node: &Node, key: &Key, handled: &mut HashSet<MsgId>) -> Vec<Inbox
 	};
 	unread
 		.into_iter()
-		.filter(|m| !handled.contains(&m.id) && !own(m) && may_wake(node, &m.from_node))
+		.filter(|m| !handled.contains(&m.id) && !own(m) && may_wake(node, m))
 		.collect()
 }
 
@@ -1091,6 +1098,21 @@ mod tests {
 	fn local_sessions_and_own_peers_wake_and_group_members_only_when_allowed() {
 		let yes = || true;
 		let no = || false;
+		let passed = |quiet, group: Option<&str>| sc_proto::PassedOn {
+			id: MsgId::random(),
+			quiet,
+			group: group.map(String::from),
+		};
+		assert!(first_wakes(None, false) && first_wakes(Some(&passed(false, None)), false));
+		assert!(
+			!first_wakes(Some(&passed(false, Some("team"))), false),
+			"a member, passed on"
+		);
+		assert!(first_wakes(Some(&passed(false, Some("team"))), true));
+		assert!(
+			!first_wakes(Some(&passed(true, None)), true),
+			"the old node let it wake nothing"
+		);
 		assert!(wakes(true, None, no, false), "a session on this node");
 		assert!(wakes(false, Some(false), no, false), "a config peer");
 		assert!(

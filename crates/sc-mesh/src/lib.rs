@@ -24,13 +24,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 /// Most frames waiting on one link.
 pub const QUEUE_FRAMES: usize = 256;
 /// Most bytes waiting on one link.
 pub const QUEUE_BYTES: usize = 16 << 20;
+/// Most bytes of other nodes' unicasts waiting on one link, beside its own [`QUEUE_BYTES`]: about what one job has
+/// under way. Past it the relay stops reading the link they come in on, its beats and messages to this node included.
+const RELAY_BYTES: usize = 2 * QUEUE_BYTES;
 /// Control frames may overrun the queue limits up to this; a link that cannot drain that much is closed.
 const QUEUE_HARD_BYTES: usize = 4 * QUEUE_BYTES;
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -67,7 +70,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A link that lasted this long resets the dial backoff.
 const STABLE: Duration = Duration::from_secs(30);
 const COMPACT_EVERY: Duration = Duration::from_secs(3600);
-/// Bodies at least this big are compressed and sealed off the async threads.
+/// Bodies at least this big are compressed and sealed off the async threads, and opened there.
 const BLOCKING_SEAL: usize = 64 << 10;
 /// The rate assumed for a metered or relayed path: the slowest compression tier.
 const SLOW_PATH_BPS: f64 = 256e3;
@@ -83,8 +86,9 @@ const SEAL_MARGIN: usize = 8 << 10;
 const INTRO_GRACE_MS: u64 = 10 * 60 * 1000;
 /// Most introductions read back from disk at start.
 const MAX_SAVED_INTROS: usize = 4096;
-/// Names one group member may introduce here, the first it lists: each costs memory, a chat budget and a link.
-const MAX_INTROS_MEMBER: usize = 32;
+/// Names one group member may introduce here, the first it lists: each costs memory, a chat budget and a link. As many
+/// as one node may have links through a hub, so a whole team behind one inviter knows each other.
+const MAX_INTROS_MEMBER: usize = 64;
 /// Names all members of one group may introduce here together.
 const MAX_INTROS_GROUP: usize = 128;
 /// Names one of the owner's own introducers may introduce here.
@@ -169,6 +173,50 @@ struct Inner {
 	housekeeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
 	/// One clone per link past its handshake, held until its last bytes are out: [`Mesh::shutdown`] waits for them.
 	live_links: Arc<()>,
+	/// Big bodies sealed and opened at the same time: half the CPUs, whatever the links carry.
+	crypto: Arc<Semaphore>,
+}
+
+/// How many frames of one stream are sealed, or opened, at the same time; their order stays.
+pub fn ahead() -> usize {
+	half_the_cpus().min(8)
+}
+
+fn half_the_cpus() -> usize {
+	std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2))
+}
+
+/// A sealed unicast on its way to its link ([`Mesh::seal`]).
+pub struct Ready {
+	frame: Vec<u8>,
+	queue: Arc<Queue>,
+	kind: u16,
+}
+
+impl Ready {
+	/// Queue it, waiting for room on the link.
+	pub async fn send(self) -> Result<()> {
+		self.queue
+			.push(self.frame, class_of(self.kind), Tally::of_kind(self.kind))
+			.await
+	}
+}
+
+/// A sealed unicast whose signature was checked, and whose body was opened when it is for this node, before its turn.
+struct Opened {
+	signed: Signed,
+	/// The key that signed it; `None` when the signature is bad.
+	key: Option<PublicKey>,
+	body: Option<Result<(u16, Vec<u8>)>>,
+}
+
+/// What a link's reader hands on, in the order it came, with its size on the wire.
+// At most `ahead()` a link wait, so a box for each frame buys nothing.
+#[allow(clippy::large_enum_variant)]
+enum Read {
+	Frame(Frame, usize),
+	/// A big envelope, being checked ([`Mesh::open_ahead`]).
+	Opening(tokio::task::JoinHandle<(Envelope, Option<Opened>)>, usize),
 }
 
 /// Addresses of peers found on the local network (mDNS), tried before their configured dial.
@@ -1203,6 +1251,8 @@ enum Class {
 	Gossip,
 	/// The sender waits for room.
 	Bulk,
+	/// Another node's unicast passed on: the link it came in on waits for room ([`RELAY_BYTES`]).
+	Relay,
 }
 
 /// A received frame, counted in its link's stats when dropped, under the kind known by then.
@@ -1252,8 +1302,23 @@ struct Queue {
 #[derive(Default)]
 struct QState {
 	items: VecDeque<(Vec<u8>, Class, Tally)>,
+	/// Of all frames but the relayed ones.
 	bytes: usize,
+	/// Frames and bytes of [`Class::Relay`].
+	relayed: (usize, usize),
 	closed: bool,
+}
+
+impl QState {
+	fn pop(&mut self) -> Option<(Vec<u8>, Tally)> {
+		let (b, class, tally) = self.items.pop_front()?;
+		if class == Class::Relay {
+			self.relayed = (self.relayed.0 - 1, self.relayed.1 - b.len());
+		} else {
+			self.bytes -= b.len();
+		}
+		Some((b, tally))
+	}
 }
 
 impl Queue {
@@ -1270,15 +1335,25 @@ impl Queue {
 		self.st.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// Queue without waiting; hands a bulk frame back when it has to wait for room.
+	/// Queue without waiting; hands a bulk or relayed frame back when it has to wait for room.
 	fn try_push(&self, b: Vec<u8>, class: Class, tally: Tally) -> Result<Option<Vec<u8>>> {
 		let mut st = self.lock();
 		if st.closed {
 			bail!("link closed")
 		}
-		if st.items.len() >= QUEUE_FRAMES || st.bytes + b.len() > QUEUE_BYTES {
+		if class == Class::Relay {
+			if st.relayed.1 + b.len() > RELAY_BYTES {
+				return Ok(Some(b));
+			}
+			st.relayed = (st.relayed.0 + 1, st.relayed.1 + b.len());
+			st.items.push_back((b, class, tally));
+			drop(st);
+			self.ready.notify_one();
+			return Ok(None);
+		}
+		if st.items.len() - st.relayed.0 >= QUEUE_FRAMES || st.bytes + b.len() > QUEUE_BYTES {
 			match class {
-				Class::Bulk => return Ok(Some(b)),
+				Class::Bulk | Class::Relay => return Ok(Some(b)),
 				Class::Gossip => match st.items.iter().position(|(_, c, _)| *c == Class::Gossip) {
 					Some(i) => {
 						let old = st.items.remove(i).map_or(0, |(o, _, _)| o.len());
@@ -1311,7 +1386,7 @@ impl Queue {
 		self.try_push(encode(f)?, class, tally).map(drop)
 	}
 
-	/// Queue, waiting for room when a bulk frame finds the queue full.
+	/// Queue, waiting for room when a bulk or relayed frame finds the queue full.
 	async fn push(&self, mut b: Vec<u8>, class: Class, tally: Tally) -> Result<()> {
 		loop {
 			let space = self.space.notified();
@@ -1329,11 +1404,10 @@ impl Queue {
 		loop {
 			{
 				let mut st = self.lock();
-				if let Some((b, _, t)) = st.items.pop_front() {
-					st.bytes -= b.len();
+				if let Some(next) = st.pop() {
 					drop(st);
 					self.space.notify_waiters();
-					return Some((b, t));
+					return Some(next);
 				}
 				if st.closed {
 					return None;
@@ -1551,6 +1625,7 @@ impl Mesh {
 				lan: Mutex::default(),
 				housekeeping: Mutex::default(),
 				live_links: Arc::default(),
+				crypto: Arc::new(Semaphore::new(half_the_cpus())),
 			}),
 		};
 		mesh.sync_dialers(&mut mesh.st());
@@ -1562,6 +1637,11 @@ impl Mesh {
 
 	fn st(&self) -> MutexGuard<'_, State> {
 		self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// This node's name.
+	pub fn name(&self) -> &str {
+		self.me()
 	}
 
 	fn me(&self) -> &str {
@@ -1605,11 +1685,8 @@ impl Mesh {
 				self.flood_bytes(encode(&Frame::Envelope(env))?, None, kind, reach, &[])
 					.await;
 			}
-			// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
-			Dest::Node(n) if body.len() + SEAL_MARGIN + n.len() + self.me().len() > MAX_FRAME => {
-				bail!("a body of {} bytes is over the limit", body.len())
-			}
 			Dest::Node(n) if custody => {
+				self.fits(n, &body)?;
 				let now = now_ms();
 				let (scope, key_fp) = self.st().binding(n);
 				let rec = OutboxRecord {
@@ -1632,12 +1709,29 @@ impl Mesh {
 					self.inner.store.outbox_sent(id, now)?;
 				}
 			}
-			Dest::Node(n) => {
-				let (b, q) = self.sealed(n, id, kind, body, Hop::Best, None).await?;
-				q.push(b, class_of(kind), Tally::of_kind(kind)).await?;
-			}
+			Dest::Node(n) => self.seal_as(id, n, kind, body).await?.send().await?,
 		}
 		Ok(id)
+	}
+
+	/// The first half of [`Mesh::send`] for a unicast to another node without custody: frames sealed at the same time
+	/// go out in the order of their [`Ready::send`].
+	pub async fn seal(&self, to: &str, kind: u16, body: Vec<u8>) -> Result<Ready> {
+		self.seal_as(MsgId::random(), to, kind, body).await
+	}
+
+	async fn seal_as(&self, id: MsgId, to: &str, kind: u16, body: Vec<u8>) -> Result<Ready> {
+		self.fits(to, &body)?;
+		let (frame, queue) = self.sealed(to, id, kind, body, Hop::Best, None).await?;
+		Ok(Ready { frame, queue, kind })
+	}
+
+	/// Checked before compression: the destination refuses to expand a body past `MAX_FRAME`.
+	fn fits(&self, to: &str, body: &[u8]) -> Result<()> {
+		if body.len() + SEAL_MARGIN + to.len() + self.me().len() > MAX_FRAME {
+			bail!("a body of {} bytes is over the limit", body.len())
+		}
+		Ok(())
 	}
 
 	/// Broadcast `body` to this node's own mesh and to groups that share sessions, and `bare` (the same message
@@ -1724,7 +1818,12 @@ impl Mesh {
 			)?))
 		};
 		let b = if big {
-			tokio::task::spawn_blocking(work).await??
+			let turn = self.inner.crypto.clone().acquire_owned().await?;
+			tokio::task::spawn_blocking(move || {
+				let _turn = turn;
+				work()
+			})
+			.await??
 		} else {
 			work()?
 		};
@@ -1917,7 +2016,10 @@ impl Mesh {
 	/// Bytes waiting in the send queue of the first link towards `node`; 0 without a route.
 	pub fn queued(&self, node: &str) -> usize {
 		let q = self.st().queue_for(node);
-		q.map_or(0, |q| q.lock().bytes)
+		q.map_or(0, |q| {
+			let st = q.lock();
+			st.bytes + st.relayed.1
+		})
 	}
 
 	/// Whether `node` is reachable now: a route exists and its prekey is known, so a unicast can be sealed to it.
@@ -2510,7 +2612,7 @@ impl Mesh {
 			key,
 			noise,
 			sent,
-			mut received,
+			received,
 			beat,
 		} = match hs {
 			Ok(Ok(p)) => p,
@@ -2643,6 +2745,8 @@ impl Mesh {
 		self.inner.links_changed.notify_one();
 		self.emit(events).await;
 		let last_rx = Arc::new(AtomicU64::new(now_ms()));
+		let (read, mut frames) = mpsc::channel(ahead());
+		let mut reader_task = tokio::spawn(self.clone().read_loop(reader, noise, received, last_rx.clone(), read));
 		let busy = Arc::new(AtomicBool::new(false));
 		let ka = tokio::spawn(keepalive(queue.clone(), last_rx.clone(), busy.clone(), probe));
 		let mut closed = queue.closed.subscribe();
@@ -2652,7 +2756,6 @@ impl Mesh {
 		// Beats this link's peer may still send now, and when that was counted: see `BEATS_PER_S`.
 		let mut beats = (BEAT_BURST, tokio::time::Instant::now());
 		// A failed write mostly means the peer closed: what it sent before, its last frames, still waits to be read.
-		// The wait lives in the branch, as a read cut off mid-frame would lose the stream's place.
 		let mut drain: Option<tokio::time::Instant> = None;
 		let end = loop {
 			let closing = async {
@@ -2663,19 +2766,26 @@ impl Mesh {
 				r
 			};
 			let f = tokio::select! {
-				f = link::read_sized(&mut reader, &noise, &mut received) => f,
+				f = frames.recv() => f.unwrap_or(Ok(None)),
 				r = closing => break End::Closed(r),
 				_ = stopped(&mut shutdown) => break End::Closed("shutdown".into()),
 			};
-			last_rx.store(now_ms(), Ordering::Relaxed);
 			let f = match f {
-				Ok(Some((Frame::Envelope(e), size))) => {
+				Ok(Some(Read::Opening(opening, size))) => {
 					busy.store(true, Ordering::Relaxed);
-					self.on_envelope(id, e, &stats, size).await;
+					if let Ok((e, opened)) = opening.await {
+						self.on_envelope(id, e, opened, &stats, size).await;
+					}
 					busy.store(false, Ordering::Relaxed);
 					continue;
 				}
-				Ok(Some((Frame::Beat(b), size))) => {
+				Ok(Some(Read::Frame(Frame::Envelope(e), size))) => {
+					busy.store(true, Ordering::Relaxed);
+					self.on_envelope(id, e, None, &stats, size).await;
+					busy.store(false, Ordering::Relaxed);
+					continue;
+				}
+				Ok(Some(Read::Frame(Frame::Beat(b), size))) => {
 					stats.note_received(Tally::Beat, size);
 					let refill = beats.1.elapsed().as_secs_f64() * BEATS_PER_S;
 					beats = ((beats.0 + refill).min(BEAT_BURST), tokio::time::Instant::now());
@@ -2686,7 +2796,7 @@ impl Mesh {
 					}
 					continue;
 				}
-				Ok(Some((f, size))) => {
+				Ok(Some(Read::Frame(f, size))) => {
 					stats.note_received(Tally::Other, size);
 					Ok(Some(f))
 				}
@@ -2737,14 +2847,16 @@ impl Mesh {
 			}
 		};
 		self.emit(events).await;
-		// Read on, unheard, until the peer ends too: a socket closed with bytes unread may reset, and a reset loses
-		// what this end sent last, its `Close` with it.
+		// The reader now reads on, unheard, until the peer ends too: a socket closed with bytes unread may reset, and a
+		// reset loses what this end sent last, its `Close` with it.
+		drop(frames);
 		let linger = async {
 			let _ = (&mut writer_task).await;
-			let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+			let _ = (&mut reader_task).await;
 		};
 		if tokio::time::timeout(LINGER, linger).await.is_err() {
 			writer_task.abort();
+			reader_task.abort();
 		}
 		match &end {
 			End::Closed(r) | End::Failed(r) | End::Unknown(r) | End::Rejected(r) => {
@@ -2759,9 +2871,65 @@ impl Mesh {
 		end
 	}
 
+	/// Read a link's frames into `out` until it ends, a few ahead of the one being handled, with big envelopes being
+	/// checked meanwhile. Once nobody takes them, read on to the end of the stream.
+	async fn read_loop(
+		self,
+		mut reader: BoxRead,
+		noise: Arc<StatelessTransportState>,
+		mut received: u64,
+		last_rx: Arc<AtomicU64>,
+		out: mpsc::Sender<Result<Option<Read>>>,
+	) {
+		loop {
+			let f = link::read_sized(&mut reader, &noise, &mut received).await;
+			last_rx.store(now_ms(), Ordering::Relaxed);
+			let last = !matches!(f, Ok(Some(_)));
+			let f = match f {
+				Ok(Some((Frame::Envelope(e), size))) if size >= BLOCKING_SEAL => {
+					let Ok(turn) = self.inner.crypto.clone().acquire_owned().await else {
+						return;
+					};
+					let m = self.clone();
+					let opening = tokio::task::spawn_blocking(move || {
+						let _turn = turn;
+						let opened = m.open_ahead(&e);
+						(e, opened)
+					});
+					Ok(Some(Read::Opening(opening, size)))
+				}
+				Ok(f) => Ok(f.map(|(f, size)| Read::Frame(f, size))),
+				Err(e) => Err(e),
+			};
+			if out.send(f).await.is_err() || last {
+				break;
+			}
+		}
+		let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+	}
+
+	/// The costly checks of a sealed unicast, apart from its link's order; who may send what is decided at its turn.
+	/// `None` leaves all to that turn: for another kind, or an origin whose key a frame before it may bring.
+	fn open_ahead(&self, env: &Envelope) -> Option<Opened> {
+		let signed = decode(env)
+			.ok()
+			.filter(|s| s.kind == kind::SEALED && s.from != self.me())?;
+		let held = {
+			let st = self.st();
+			let key = st.key_of(&signed.from).filter(|k| !k.is_legacy())?;
+			st.allow_of(&signed.from)
+				.contains(&Permission::Message)
+				.then(|| key.clone())?
+		};
+		let key = open(env, &held).is_ok().then_some(held);
+		let mine = key.is_some() && signed.to == Dest::Node(self.me().into());
+		let body = mine.then(|| self.unseal(&signed));
+		Some(Opened { signed, key, body })
+	}
+
 	/// Take an envelope from link `link`, counting its `size` on the wire in `stats` under its kind (the sealed kind
-	/// inside, once opened here).
-	async fn on_envelope(&self, link: u64, env: Envelope, stats: &link::Stats, size: usize) {
+	/// inside, once opened here). `opened`: what [`Mesh::open_ahead`] found.
+	async fn on_envelope(&self, link: u64, env: Envelope, opened: Option<Opened>, stats: &link::Stats, size: usize) {
 		let mut rx = Received {
 			stats,
 			tally: Tally::Other,
@@ -2770,18 +2938,22 @@ impl Mesh {
 		if env.ttl == 0 || env.ttl > MAX_TTL {
 			return;
 		}
-		let s = match decode(&env) {
-			Ok(s) => s,
-			Err(e) => {
-				debug!("dropped an envelope: {e}");
-				return;
-			}
+		let (s, checked) = match opened {
+			Some(o) => (o.signed, Some((o.key, o.body))),
+			None => match decode(&env) {
+				Ok(s) => (s, None),
+				Err(e) => {
+					debug!("dropped an envelope: {e}");
+					return;
+				}
+			},
 		};
 		rx.tally = Tally::of_kind(s.kind);
 		if s.from == self.me() {
 			return;
 		}
-		let Some(key) = self.signer(&s, &env) else {
+		let (key, unsealed) = checked.unwrap_or_else(|| (self.signer(&s, &env), None));
+		let Some(key) = key else {
 			return debug!(from = %shown(&s.from), "dropped an envelope from an unknown node or with a bad signature");
 		};
 		let now = now_ms();
@@ -2822,7 +2994,7 @@ impl Mesh {
 				return debug!(from = %s.from, "dropped a unicast to a node of another scope or none");
 			}
 			// Relays keep no ids: an origin re-sends with the same id, and an earlier copy may have died here.
-			self.forward(n, env, s.kind).await;
+			self.forward(n, env).await;
 			return;
 		}
 		let to_me = s.to != Dest::Broadcast;
@@ -2847,7 +3019,7 @@ impl Mesh {
 		}
 		// Opened before the duplicate check, so a copy sealed to a prekey we lack cannot hide its re-sealed resend.
 		let (k, body) = match (to_me, s.kind == kind::SEALED) {
-			(true, true) => match self.unseal(&s) {
+			(true, true) => match unsealed.unwrap_or_else(|| self.unseal(&s)) {
 				Ok(x) => {
 					rx.tally = Tally::of_kind(x.0);
 					x
@@ -3179,7 +3351,8 @@ impl Mesh {
 		}
 	}
 
-	async fn forward(&self, to: &str, mut env: Envelope, k: u16) {
+	/// Pass a sealed unicast on to its next hop, waiting for room on that link.
+	async fn forward(&self, to: &str, mut env: Envelope) {
 		if env.ttl <= 1 {
 			debug!(to = %to, "ttl expired");
 			return;
@@ -3191,7 +3364,7 @@ impl Mesh {
 			return;
 		};
 		if let Ok(b) = encode(&Frame::Envelope(env)) {
-			let _ = q.push(b, class_of(k), Tally::of_kind(k)).await;
+			let _ = q.push(b, Class::Relay, Tally::Other).await;
 		}
 	}
 

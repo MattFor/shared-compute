@@ -3,7 +3,7 @@
 
 use super::*;
 use sc_proto::handoff::BRIEF_MAX;
-use sc_proto::{FEATURE_HANDOFF_PLAN, MsgId};
+use sc_proto::{AttachmentRef, Chat, ChatReceipt, FEATURE_HANDOFF_PLAN, MsgId, PassedOn, ReceiptState};
 use sc_store::InboxRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -22,8 +22,15 @@ const USELESS_ROUNDS: u32 = 5;
 const JOBS_MAX: usize = 64;
 /// Opened sessions whose id is not known yet, at most.
 const AWAITED_MAX: usize = 64;
-/// How long a message waits for its files to arrive before it is passed on without them.
-const FILES_WAIT_MS: u64 = 10 * 60 * 1000;
+/// How long a message waits for its files to arrive, or to go on, before it is passed on without them.
+const FILES_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Messages to one successor that go at a time: the next go once its node says that it has these.
+const PASS_AT_A_TIME: usize = 16;
+/// How soon a message goes again when the successor's node does not say that it has it, and at most, doubled each
+/// time.
+const PASS_AGAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(10 * 60));
+/// How long an opened session has to report its id.
+const AWAITED_MS: u64 = 24 * 3600 * 1000;
 
 /// What `handoff to` asks.
 pub(crate) struct Ask {
@@ -61,6 +68,10 @@ struct Follow {
 	id: String,
 	#[serde(default)]
 	name: Option<String>,
+	/// When it started: an older message to every session of the node was never its own. Kept, since a session that
+	/// ended no longer says.
+	#[serde(default)]
+	started_ms: Option<u64>,
 	/// The successor; its id is empty until known.
 	to: SessionAddr,
 	/// The plan that opened it, and until when messages are passed on.
@@ -68,7 +79,38 @@ struct Follow {
 	until_ms: u64,
 }
 
+/// A message sent to a successor on another node, which has not said that it has it.
+struct Passing {
+	/// The message here, and the old session it waits for.
+	of: MsgId,
+	old: SessionAddr,
+	to: SessionAddr,
+	since: Instant,
+	/// The last try and how many there were.
+	sent: Option<(Instant, u32)>,
+	/// Its files as they went, once.
+	files: Option<Vec<AttachmentRef>>,
+}
+
+impl Passing {
+	fn due(&self) -> bool {
+		self.sent.is_none_or(|(at, tries)| {
+			at.elapsed() >= (PASS_AGAIN.0 * 2u32.pow(tries.saturating_sub(1).min(6))).min(PASS_AGAIN.1)
+		})
+	}
+}
+
+/// A planned handover that runs from here.
+struct Run {
+	to: String,
+	/// Where the target's answers go.
+	tx: mpsc::Sender<HandoffMsg>,
+	/// Set once the target is asked to open it.
+	asked: Option<Planned>,
+}
+
 /// A session a plan opened here whose agent has yet to report its id.
+#[derive(Clone, Serialize, Deserialize)]
 struct Awaited {
 	from: String,
 	agent: String,
@@ -80,22 +122,39 @@ struct Awaited {
 /// Planned handovers, as source and as target.
 #[derive(Default)]
 pub(super) struct Plans {
-	/// Those running from here, by key: the target and where its answers go.
-	running: BTreeMap<String, (String, mpsc::Sender<HandoffMsg>)>,
+	/// Those running from here, by key.
+	running: BTreeMap<String, Run>,
 	/// By the old session's key; kept in `STATE/handoff/follow.json`.
 	follow: BTreeMap<String, Follow>,
+	/// By the message's id at the successor.
+	passing: BTreeMap<MsgId, Passing>,
 	/// Target side: the folders of plans that open now.
 	opening: BTreeSet<PathBuf>,
+	/// Target side; kept in `STATE/handoff/awaited.json`.
 	awaited: VecDeque<Awaited>,
 }
 
 impl Plans {
 	pub(super) fn load(root: &Path) -> Self {
-		let follow = std::fs::read(root.join("follow.json")).ok();
+		fn read<T: Default + serde::de::DeserializeOwned>(p: PathBuf) -> T {
+			let b = std::fs::read(p).ok();
+			b.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+		}
 		Self {
-			follow: follow.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+			follow: read(root.join("follow.json")),
+			awaited: read(root.join("awaited.json")),
 			..Default::default()
 		}
+	}
+
+	#[cfg(test)]
+	pub(super) fn run(&mut self, key: &str) {
+		let run = Run {
+			to: "laptop".into(),
+			tx: mpsc::channel(1).0,
+			asked: None,
+		};
+		self.running.insert(key.into(), run);
 	}
 
 	/// Whether session `key` is being handed over from here now.
@@ -110,18 +169,23 @@ fn follow(node: &Node, f: impl FnOnce(&mut BTreeMap<String, Follow>) -> bool) {
 	if !f(&mut h.plans.follow) {
 		return;
 	}
-	let (root, all) = (root(node), &h.plans.follow);
-	let write = || -> std::io::Result<()> {
-		std::fs::create_dir_all(&root)?;
-		let tmp = root.join("follow.tmp");
-		std::fs::write(&tmp, serde_json::to_vec(all)?)?;
-		std::fs::rename(&tmp, root.join("follow.json"))
-	};
-	if let Err(e) = write() {
-		warn!("where handed over sessions went could not be kept: {e}");
-	}
+	keep(node, "follow", &h.plans.follow);
 	drop(h);
 	node.inbox_seq.send_modify(|n| *n += 1);
+}
+
+/// Write `all` to `STATE/handoff/NAME.json`.
+fn keep(node: &Node, name: &str, all: &impl Serialize) {
+	let root = root(node);
+	let write = || -> std::io::Result<()> {
+		std::fs::create_dir_all(&root)?;
+		let tmp = root.join(format!("{name}.tmp"));
+		std::fs::write(&tmp, serde_json::to_vec(all)?)?;
+		std::fs::rename(&tmp, root.join(format!("{name}.json")))
+	};
+	if let Err(e) = write() {
+		warn!("{name}.json of the handovers could not be written: {e}");
+	}
 }
 
 /// Ends a running handover when it drops, however that stops.
@@ -213,15 +277,29 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	}
 	let key = key_of(&s.agent, &s.id);
 	let (tx, mut rx) = mpsc::channel(16);
+	let (moving, moved) = {
+		let h = lock(&node.handoff);
+		(h.moving.clone(), h.moved.contains(&key))
+	};
 	let (boot_ms, staging) = {
+		// A move by battery that picked this session already ends first.
+		let _one = moving.lock().await;
 		let mut h = lock(&node.handoff);
 		if h.leaving {
 			return Err("this machine is about to shut down".to_string().into());
 		}
+		if !moved && h.moved.contains(&key) {
+			return Err("this session moved to another machine just now".to_string().into());
+		}
 		if h.plans.runs(&key) {
 			return Err("this session is being handed over already".to_string().into());
 		}
-		h.plans.running.insert(key.clone(), (to.into(), tx));
+		let run = Run {
+			to: to.into(),
+			tx,
+			asked: None,
+		};
+		h.plans.running.insert(key.clone(), run);
 		(h.boot_ms, h.staging.clone())
 	};
 	let _running = Running {
@@ -231,7 +309,7 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	// A staging round may be at this session now; it leaves it at its next step.
 	drop(staging.lock().await);
 
-	let (files, in_step) = if local {
+	let (mut files, in_step) = if local {
 		("the folder is the same one".to_string(), true)
 	} else if ask.sync {
 		let _ = say.send(format!("bringing {} in step with {to}", s.cwd)).await;
@@ -241,9 +319,8 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	};
 
 	let home = sc_config::home_dir().ok();
-	let transcript = (home.as_ref())
-		.filter(|_| s.agent == "claude" && !local)
-		.map(|h| sc_agents::claude_transcript_of(h, &s.cwd, &s.id));
+	let transcript = transcript_of(s).filter(|_| !local);
+	let stays = transcript.clone();
 	let pane = lock(&node.wake)
 		.seen(&(s.agent.clone(), s.id.clone()))
 		.and_then(|(pane, _)| pane);
@@ -255,9 +332,16 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		(tmux, git, transcript.map_or(Ok(Vec::new()), |t| whole_lines(&t)))
 	});
 	let (tmux, git, transcript) = read.await.map_err(|e| e.to_string())?;
+	// Why a fresh session gets no transcript, for its record and the person.
+	let mut without = String::new();
 	let transcript = match transcript {
 		Err(why) if !fresh => return Err(format!("{why}: hand it over with --fresh and a brief").into()),
-		t => t.unwrap_or_default(),
+		Err(why) => {
+			without = format!("; {why}, so it stayed on {}", node.me);
+			files += &format!("{without}: {}", stays.unwrap_or_default().display());
+			Vec::new()
+		}
+		Ok(t) => t,
 	};
 	let hash = |b: &[u8]| hex::encode(sc_proto::pq::sha3_256(b));
 	let st = Staged {
@@ -313,7 +397,10 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		if h.leaving {
 			return Err("this machine is about to shut down".to_string().into());
 		}
-		// From here on a shutdown does not move it too.
+		// From here on a shutdown asks the target again (`shut_down`) and does not move it too.
+		if let Some(r) = h.plans.running.get_mut(&key).filter(|_| !local) {
+			r.asked = Some(plan.clone());
+		}
 		(!h.moved.insert(key.clone()), h.plans.follow.get(&key).cloned())
 	};
 	follow(node, |f| {
@@ -321,6 +408,7 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 			agent: s.agent.clone(),
 			id: s.id.clone(),
 			name: s.name.clone(),
+			started_ms: s.started_ms,
 			to: SessionAddr {
 				node: to.into(),
 				agent,
@@ -338,11 +426,20 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 	} else {
 		ask_to_open(node, to, &plan, &mut rx).await
 	};
-	let opened = opened.map(|o| Opened {
-		node: to.into(),
-		at: sc_config::text::one_line(&o.at, 200),
-		note: sc_config::text::one_line(&o.note, 4000),
-		..o
+	let opened = opened.and_then(|o| {
+		let note = sc_config::text::one_line(&o.note, 4000);
+		if o.unsure && o.at.is_empty() {
+			return Err(Stopped {
+				why: format!("{to}: {note}"),
+				may_have_opened: true,
+			});
+		}
+		Ok(Opened {
+			node: to.into(),
+			at: sc_config::text::one_line(&o.at, 200),
+			note: if o.at.is_empty() { note } else { note + &without },
+			..o
+		})
 	});
 	if let Ok(o) = &opened
 		&& !o.at.is_empty()
@@ -365,6 +462,53 @@ pub(crate) async fn hand_over(node: &Arc<Node>, ask: &Ask, say: mpsc::Sender<Str
 		});
 	}
 	opened
+}
+
+/// Where the transcript of `s` is, for an agent that resumes from one.
+fn transcript_of(s: &SessionInfo) -> Option<PathBuf> {
+	let home = sc_config::home_dir().ok().filter(|_| s.agent == "claude")?;
+	Some(sc_agents::claude_transcript_of(&home, &s.cwd, &s.id))
+}
+
+/// This machine shuts down: move what is here the short way. A planned handover whose target was asked and did not
+/// answer yet belongs to that target alone, since it may have opened it: it is asked once more, and the daemon waits
+/// for the answer. When it refuses, the session goes the short way too.
+pub(crate) async fn shut_down(node: &Arc<Node>) -> Moved {
+	let (m, refused) = tokio::join!(move_all(node, "shutdown"), ask_again(node));
+	if refused {
+		let again = move_all(node, "shutdown").await;
+		if !again.opened.is_empty() {
+			return again;
+		}
+	}
+	m
+}
+
+/// Ask the targets of unanswered plans again and wait for them; whether one refused.
+async fn ask_again(node: &Node) -> bool {
+	let asked: Vec<(String, Planned)> = {
+		let mut h = lock(&node.handoff);
+		let all = h.plans.running.values();
+		let all: Vec<_> = all.filter_map(|r| Some((r.to.clone(), r.asked.clone()?))).collect();
+		h.leaving |= !all.is_empty();
+		all
+	};
+	for (to, p) in &asked {
+		info!(to = %to, "shutting down: asking again whether a planned handover opened");
+		send(node, to, kind::HANDOFF_GO, &HandoffMsg::Plan(Box::new(p.clone()))).await;
+	}
+	let end = Instant::now() + ANSWER_WAIT;
+	let runs = || {
+		let h = lock(&node.handoff);
+		asked.iter().any(|(_, p)| h.plans.runs(&p.key))
+	};
+	while runs() && Instant::now() < end {
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	let h = lock(&node.handoff);
+	asked
+		.iter()
+		.any(|(_, p)| !h.plans.runs(&p.key) && !h.moved.contains(&p.key))
 }
 
 /// One workspace pass of `cwd`'s project with `to`: how the folder got there, in words, and whether all of it did.
@@ -565,13 +709,17 @@ pub(crate) async fn move_now(node: &Arc<Node>) -> Moved {
 				continue;
 			}
 		}
+		// Too long to go: better a new session that says so than none.
+		let long = transcript_of(&session)
+			.and_then(|p| std::fs::metadata(p).ok())
+			.is_some_and(|m| m.len() > TRANSCRIPT_MAX);
 		let mut last = None;
 		for to in rank(node, Some(&key)).into_iter().filter(plans) {
 			let ask = Ask {
 				to: to.clone(),
 				session: session.clone(),
 				agent: None,
-				fresh: false,
+				fresh: long,
 				brief: String::new(),
 				sync: true,
 			};
@@ -624,8 +772,8 @@ pub(super) fn answer(node: &Node, from: &str, m: HandoffMsg) -> Option<HandoffMs
 	let Some(key) = key else { return Some(m) };
 	let waiting = {
 		let h = lock(&node.handoff);
-		let run = h.plans.running.get(key).filter(|(to, _)| to == from);
-		run.map(|(_, tx)| tx.clone())
+		let run = h.plans.running.get(key).filter(|r| r.to == from);
+		run.map(|r| r.tx.clone())
 	};
 	if let HandoffMsg::Done { opened } = &m {
 		opened.iter().for_each(|o| learn(node, from, o));
@@ -688,7 +836,13 @@ pub(super) async fn deliver(node: &Arc<Node>, from: &str, p: Planned) {
 		if done.is_dir() {
 			let was = std::fs::read(done.join("opened.json")).ok();
 			was.and_then(|b| serde_json::from_slice(&b).ok())
-				.unwrap_or_else(|| refuse("this node stopped while it opened the session: look at its tmux windows"))
+				.unwrap_or_else(|| Opened {
+					unsure: true,
+					..refuse(
+						"this node stopped while it opened the session, which may run here: look at its tmux windows \
+						 before another try",
+					)
+				})
 		} else {
 			let (newest, leaving) = {
 				let h = lock(&node.handoff);
@@ -750,6 +904,10 @@ pub(super) fn record(node: &Node, from: &str, st: &Staged, p: &Planned, staged: 
 		one_line(&st.agent, 64),
 		one_line(&st.id, 256)
 	));
+	l.push(format!(
+		"> as of the handover at {}: what that session wrote later, the end of its last turn too, is not in here",
+		p.at_ms / 1000
+	));
 	for j in p.jobs.iter().take(JOBS_MAX) {
 		l.push(format!("> job on {from}: {}", one_line(j, 400)));
 	}
@@ -804,6 +962,8 @@ pub(super) fn new_id() -> String {
 /// The plan's session opened here in `pane`, and its agent takes no id: [`seen`] tells the source once it reports one.
 pub(super) fn await_id(node: &Node, from: &str, agent: &str, p: &Planned, pane: Pane) {
 	let a = &mut lock(&node.handoff).plans.awaited;
+	// A pane's number comes back after its tmux server started again: an old one could name another session.
+	a.retain(|a| a.at_ms.saturating_add(AWAITED_MS) > now_ms());
 	if a.len() >= AWAITED_MAX {
 		a.pop_front();
 	}
@@ -814,6 +974,7 @@ pub(super) fn await_id(node: &Node, from: &str, agent: &str, p: &Planned, pane: 
 		at_ms: p.at_ms,
 		pane,
 	});
+	keep(node, "awaited", a);
 }
 
 /// A hook of session `s` here reported, from `pane`; `person`: a person typed a prompt there.
@@ -824,8 +985,14 @@ pub(crate) fn seen(node: &Node, s: &SessionInfo, pane: Option<&Pane>, person: bo
 	let Some(pane) = pane else { return };
 	let found = {
 		let a = &mut lock(&node.handoff).plans.awaited;
-		let i = a.iter().position(|a| a.pane == *pane && a.agent == s.agent);
-		i.and_then(|i| a.remove(i))
+		let i = a
+			.iter()
+			.position(|a| a.pane == *pane && a.agent == s.agent && a.at_ms.saturating_add(AWAITED_MS) > now_ms());
+		let found = i.and_then(|i| a.remove(i));
+		if found.is_some() {
+			keep(node, "awaited", a);
+		}
+		found
 	};
 	let Some(a) = found else { return };
 	let o = Opened {
@@ -878,90 +1045,214 @@ pub(crate) async fn pass_on(node: Arc<Node>) {
 			f.retain(|_, f| f.until_ms > now_ms());
 			n != f.len()
 		});
-		let all: Vec<Follow> = lock(&node.handoff).plans.follow.values().cloned().collect();
+		let all: Vec<Follow> = {
+			let plans = &mut lock(&node.handoff).plans;
+			let follow = &plans.follow;
+			plans.passing.retain(|_, p| follow.values().any(|f| f.to == p.to));
+			follow.values().cloned().collect()
+		};
 		for f in all.iter().filter(|f| !f.to.id.is_empty()) {
 			pass_on_from(&node, f).await;
 		}
-		// The time: a message that could not go (its files need the link), or whose files are still on their way.
+		// The time: a message that could not go or got no answer, or whose files are still on their way.
+		let wait = if lock(&node.handoff).plans.passing.is_empty() {
+			NO_PROGRESS
+		} else {
+			PASS_AGAIN.0
+		};
 		tokio::select! {
 			_ = changed.changed() => {}
-			() = tokio::time::sleep(NO_PROGRESS) => {}
+			() = tokio::time::sleep(wait) => {}
 		}
 	}
 }
 
-/// Pass on what waits for the old session of `f`: what names it, and what it had not read when it was handed over.
+/// What waits for the old session of `f`: what names it, and what it had not read when it was handed over.
+fn unread(store: &sc_store::Store, old: &SessionAddr, f: &Follow) -> Vec<InboxRecord> {
+	let s = SessionInfo {
+		node: old.node.clone(),
+		agent: f.agent.clone(),
+		id: f.id.clone(),
+		name: f.name.clone(),
+		started_ms: f.started_ms,
+		..Default::default()
+	};
+	let unread: BTreeSet<MsgId> = store.inbox_for(&s, false).iter().map(|m| m.id).collect();
+	if unread.is_empty() {
+		return Vec::new();
+	}
+	let mut all = store.inbox_all();
+	all.retain(|r| {
+		unread.contains(&r.item.id)
+			&& (r.target.session.is_some() || r.arrived_ms <= f.at_ms)
+			&& r.item.from_session.as_ref() != Some(old)
+	});
+	all
+}
+
+/// Pass on what waits for the old session of `f`. To another node a message goes until that node says that it has it
+/// ([`received`]); until then it stays unread here.
 async fn pass_on_from(node: &Arc<Node>, f: &Follow) {
 	let old = SessionAddr {
 		node: node.me.clone(),
 		agent: f.agent.clone(),
 		id: f.id.clone(),
 	};
-	let s = SessionInfo {
-		name: f.name.clone(),
-		..node.inbox_session(Some(old.clone()))
-	};
-	let unread: BTreeSet<MsgId> = node.store.inbox_for(&s, false).iter().map(|m| m.id).collect();
-	if unread.is_empty() {
-		return;
-	}
-	for r in node.store.inbox_all() {
-		let now = now_ms();
-		if !unread.contains(&r.item.id)
-			|| r.target.session.is_none() && r.arrived_ms > f.at_ms
-			|| r.item.from_session.as_ref() == Some(&old)
-		{
-			continue;
-		}
+	let all = unread(&node.store, &old, f);
+	let ids: BTreeSet<MsgId> = all.iter().map(|r| r.item.id).collect();
+	lock(&node.handoff)
+		.plans
+		.passing
+		.retain(|_, p| p.old != old || p.to == f.to && ids.contains(&p.of));
+	let mut going = 0;
+	for r in all {
 		let Some(item) = crate::node::arrived(vec![r.item.clone()]).pop() else {
 			continue;
 		};
 		let coming = item.attachments.iter().any(|a| a.path.is_empty() && a.error.is_none());
-		if coming && now.saturating_sub(r.arrived_ms) < FILES_WAIT_MS {
+		if coming && now_ms().saturating_sub(r.arrived_ms) < FILES_WAIT.as_millis() as u64 {
 			continue;
 		}
-		if let Err(e) = pass_one(node, f, &old, &r).await {
+		let id = sc_proto::passed_id(r.item.id, &f.to);
+		let text = marked(&old, &r, node.cfg().limits.chat_text_kb.saturating_mul(1024));
+		if f.to.node == node.me {
+			// The same record under a new id: its sender and group still decide what it may do here.
+			let of = r.item.id;
+			let mut r = r;
+			(r.item.id, r.item.text, r.target, r.arrived_ms) = (id, text, target_of(&f.to), now_ms());
+			r.read_by.clear();
+			match node.store.inbox_add(r) {
+				Ok(()) => read(node, of, &old),
+				Err(e) => warn!("could not pass on a message: {e:#}"),
+			}
+			continue;
+		}
+		going += 1;
+		if going > PASS_AT_A_TIME || !node.mesh.reachable(&f.to.node) {
+			break;
+		}
+		if let Err(e) = pass_one(node, f, &old, &r, id, text).await {
 			debug!(to = %f.to.node, "a message was not passed on yet: {e:#}");
-			continue;
 		}
-		// Ordered as every marking is (`api::mark_read`). No receipt: the old session did not read it.
+	}
+}
+
+fn target_of(to: &SessionAddr) -> ChatTarget {
+	ChatTarget {
+		node: Some(to.node.clone()),
+		agent: Some(to.agent.clone()),
+		session: Some(to.id.clone()),
+	}
+}
+
+/// Message `of` is with the successor of `old`. No receipt: the old session did not read it.
+fn read(node: &Node, of: MsgId, old: &SessionAddr) {
+	{
+		// Ordered as every marking is (`api::mark_read`).
 		let _one_at_a_time = lock(&node.wake);
-		if let Err(e) = node.store.inbox_mark_read(&[r.item.id], &old) {
+		if let Err(e) = node.store.inbox_mark_read(&[of], old) {
 			warn!("could not mark a message as passed on: {e:#}");
 		}
 	}
+	node.inbox_seq.send_modify(|n| *n += 1);
 }
 
-async fn pass_one(node: &Arc<Node>, f: &Follow, old: &SessionAddr, r: &InboxRecord) -> anyhow::Result<()> {
-	let item = &r.item;
-	let text = marked(old, r, node.cfg().limits.chat_text_kb.saturating_mul(1024));
-	let target = ChatTarget {
-		node: Some(f.to.node.clone()),
-		agent: Some(f.to.agent.clone()),
-		session: Some(f.to.id.clone()),
+/// Send `r` to the successor's node as message `id`, when it is time to. Not in custody: it stays here until the
+/// receipt comes, and goes again without one.
+async fn pass_one(
+	node: &Arc<Node>,
+	f: &Follow,
+	old: &SessionAddr,
+	r: &InboxRecord,
+	id: MsgId,
+	mut text: String,
+) -> anyhow::Result<()> {
+	let (files, first, long) = {
+		let mut h = lock(&node.handoff);
+		let p = h.plans.passing.entry(id).or_insert_with(|| Passing {
+			of: r.item.id,
+			old: old.clone(),
+			to: f.to.clone(),
+			since: Instant::now(),
+			sent: None,
+			files: None,
+		});
+		if !p.due() {
+			return Ok(());
+		}
+		(p.files.clone(), p.sent.is_none(), p.since.elapsed() >= FILES_WAIT)
 	};
-	if f.to.node == node.me {
-		// The same record under a new id: its sender and group still decide what it may do here.
-		let mut r = r.clone();
-		r.item.id = MsgId::random();
-		(r.item.text, r.target, r.arrived_ms) = (text, target, now_ms());
-		r.read_by.clear();
-		node.store.inbox_add(r)?;
-		node.inbox_seq.send_modify(|n| *n += 1);
-		return Ok(());
+	let item = &r.item;
+	let attachments = match files {
+		Some(f) => f,
+		None => {
+			let paths = item.attachments.iter().map(|a| a.path.clone());
+			let paths: Vec<String> = paths.filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+			// Nobody reads these events.
+			let (tx, _) = mpsc::channel(1);
+			match paths.is_empty() {
+				true => Vec::new(),
+				false => match node.stash.drop_files(&f.to.node, paths, MsgId::random(), tx).await {
+					Ok(a) => a,
+					Err(e) if !long => return Err(e),
+					Err(_) => {
+						text += &format!("\n[its files did not go on: they are on {}]", node.me);
+						Vec::new()
+					}
+				},
+			}
+		}
+	};
+	let chat = Chat {
+		target: target_of(&f.to),
+		from_session: item.from_session.clone().filter(|s| s.node == node.me),
+		text,
+		reply_to: None,
+		ts_ms: now_ms(),
+		attachments: attachments.clone(),
+		passed_on: Some(PassedOn {
+			id: item.id,
+			quiet: !crate::wake::may_wake(node, item),
+			group: (item.passed_on.as_ref())
+				.and_then(|p| p.group.clone())
+				.or_else(|| r.group.clone()),
+		}),
+	};
+	// Before it goes: the receipt may be quick.
+	if let Some(p) = lock(&node.handoff).plans.passing.get_mut(&id) {
+		p.files = Some(attachments);
+		p.sent = Some((Instant::now(), p.sent.map_or(1, |(_, n)| n.saturating_add(1))));
 	}
-	let from_session = item.from_session.clone().filter(|s| s.node == node.me);
-	let files = item.attachments.iter().map(|a| a.path.clone());
-	let files = files.filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
-	crate::api::send_chat(node, target, text, from_session, None, files).await?;
+	let to = Dest::Node(f.to.node.clone());
+	node.mesh.send(to, kind::CHAT, to_cbor(&chat)?, false).await?;
+	if first {
+		crate::api::out_event(node, id, &chat);
+	}
 	Ok(())
 }
 
-/// The text of `r` as its reader at the successor gets it, in at most `max` bytes.
-pub(super) fn marked(old: &SessionAddr, r: &InboxRecord, max: u64) -> String {
-	let by = (r.item.from_session.as_ref()).map_or_else(|| r.item.from_node.clone(), ToString::to_string);
-	let group = r.group.as_ref().map(|g| format!(" of group {g}")).unwrap_or_default();
-	let mut text = format!("[passed on from {old}; sent by {by}{group}]\n{}", r.item.text);
+/// A receipt from another node: its session has a message that was passed on, so the old one is done with it. One that
+/// read a message made room for those that wait.
+pub(crate) fn received(node: &Node, r: &ChatReceipt) {
+	let p = {
+		let passing = &mut lock(&node.handoff).plans.passing;
+		if r.state == ReceiptState::Read {
+			for p in passing.values_mut().filter(|p| p.to == r.session) {
+				p.sent = p.sent.map(|(at, n)| (at, n.min(1)));
+			}
+		}
+		match passing.get(&r.msg_id) {
+			Some(p) if p.to == r.session => passing.remove(&r.msg_id),
+			_ => None,
+		}
+	};
+	if let Some(p) = p {
+		read(node, p.of, &p.old);
+	}
+}
+
+/// Cut `text` to `max` bytes and say so.
+pub(crate) fn cut(text: &mut String, max: u64) {
 	let max = usize::try_from(max).unwrap_or(usize::MAX);
 	if text.len() > max {
 		const CUT: &str = "\n[cut: the rest is in the inbox of the old session]";
@@ -970,7 +1261,15 @@ pub(super) fn marked(old: &SessionAddr, r: &InboxRecord, max: u64) -> String {
 			end -= 1;
 		}
 		text.truncate(end);
-		text += CUT;
+		*text += CUT;
 	}
+}
+
+/// The text of `r` as its reader at the successor gets it, in at most `max` bytes.
+pub(super) fn marked(old: &SessionAddr, r: &InboxRecord, max: u64) -> String {
+	let by = (r.item.from_session.as_ref()).map_or_else(|| r.item.from_node.clone(), ToString::to_string);
+	let group = r.group.as_ref().map(|g| format!(" of group {g}")).unwrap_or_default();
+	let mut text = format!("[passed on from {old}; sent by {by}{group}]\n{}", r.item.text);
+	cut(&mut text, max);
 	text
 }

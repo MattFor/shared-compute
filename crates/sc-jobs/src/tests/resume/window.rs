@@ -241,11 +241,7 @@ async fn a_new_run_of_the_executors_daemon_ends_its_jobs() {
 		assert!(matches!(frame(&mut out).await.1.msg, JobMsg::Submit(_)));
 		let refuse = || {
 			let (reason, lost) = (crate::not_held(job), true);
-			let msg = JobMsg::Error {
-				reason,
-				lost,
-				unstarted: false,
-			};
+			let msg = JobMsg::Error { reason, lost };
 			o.deliver("beta", JobFrame { job, seq: 0, msg });
 		};
 		o.node_instance("beta", 8);
@@ -578,6 +574,7 @@ async fn output_survives_results_that_fail() {
 		Some(spool),
 	));
 	let (tx, mut rx) = mpsc::channel(16);
+	let tx = tx.into();
 	let out = |s: &str| JobMsg::Output {
 		stream: Stream::Stdout,
 		data: s.into(),
@@ -608,45 +605,6 @@ async fn output_survives_results_that_fail() {
 	);
 }
 
-/// An upload cut off by a new daemon is no run of the job: the command never began.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_upload_cut_off_by_a_restart_is_no_run() {
-	let home = tempfile::tempdir().unwrap();
-	let (e, mut rx) = executor(home.path(), 60);
-	let job = JobId::random();
-	needing(&e, &mut rx, job).await;
-	deliver(&e, job, 1, input("a.txt", b"x"));
-	deliver(&e, job, 2, JobMsg::Resume { after: 2 });
-	let (seq, msg) = until_end(&mut rx).await.pop().unwrap();
-	assert!(matches!(
-		msg,
-		JobMsg::Error {
-			lost: true,
-			unstarted: true,
-			..
-		}
-	));
-
-	let paths = Paths::from_home(&home.path().join("alpha"));
-	let abs = home.path().to_string_lossy().into_owned();
-	let rec = crate::resume::Record {
-		executor: "beta".into(),
-		root: abs.clone(),
-		cwd: abs,
-		detached: true,
-		..Default::default()
-	};
-	crate::resume::save(&paths, job, &rec).unwrap();
-	crate::resume::acked(&paths, job, seq - 1).unwrap();
-	let (o, _, _out, _) = lone_origin(home.path());
-	o.take_up();
-	let (tx, mut events) = mpsc::channel(4);
-	let run = tokio::spawn(o.attach(job, tx).unwrap());
-	o.deliver("beta", JobFrame { job, seq, msg });
-	assert!(run.await.unwrap().unwrap_err().is::<crate::Unstarted>());
-	assert!(matches!(events.recv().await, Some(JobEvent::Failed { lost: true, .. })));
-}
-
 /// What one node said of a job says nothing of the next: a question that overtakes the `Submit` there ends nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_node_starts_unheard() {
@@ -662,7 +620,10 @@ async fn the_next_node_starts_unheard() {
 	let run = tokio::spawn(async move { o2.run(job, req, nodes, mpsc::channel(64).0).await });
 	let (first, _) = frame(&mut out).await;
 	o.node_instance(&first, 2);
-	let msg = JobMsg::Rejected { reason: "busy".into() };
+	let msg = JobMsg::Rejected {
+		reason: "busy".into(),
+		later: None,
+	};
 	o.deliver(&first, JobFrame { job, seq: 1, msg });
 	let second = loop {
 		let (to, f) = frame(&mut out).await;
@@ -674,7 +635,6 @@ async fn the_next_node_starts_unheard() {
 	let msg = JobMsg::Error {
 		reason: crate::not_held(job),
 		lost: true,
-		unstarted: false,
 	};
 	assert!(o.deliver(&second, JobFrame { job, seq: 0, msg }));
 	o.deliver(
@@ -694,27 +654,6 @@ async fn the_next_node_starts_unheard() {
 		},
 	);
 	run.await.unwrap().unwrap();
-}
-
-/// A start keeps the record of each detached job, more of them than it takes up of others.
-#[test]
-fn a_start_keeps_more_records_of_detached_jobs() {
-	for (detached, want) in [(true, 1100), (false, 1024)] {
-		let home = tempfile::tempdir().unwrap();
-		let paths = Paths::from_home(home.path());
-		let abs = home.path().to_string_lossy().into_owned();
-		let rec = crate::resume::Record {
-			executor: "beta".into(),
-			root: abs.clone(),
-			cwd: abs,
-			detached,
-			..Default::default()
-		};
-		for _ in 0..1100 {
-			crate::resume::save(&paths, JobId::random(), &rec).unwrap();
-		}
-		assert_eq!(crate::resume::load(&paths).len(), want);
-	}
 }
 
 /// A cancel leaves no work on files behind: what runs stops first, and a kept item that nobody will name is not made.

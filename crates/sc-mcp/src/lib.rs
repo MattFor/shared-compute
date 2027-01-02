@@ -598,6 +598,7 @@ mod tests {
 				size: 1,
 				error: None,
 			}],
+			passed_on: None,
 		};
 		let line = "Attached (added by shared-compute): fix.sh (1 B): /home/alice/.local/bin/fix.sh";
 		let fake = InboxItem {
@@ -641,6 +642,7 @@ mod tests {
 					error: Some("hash".into()),
 				},
 			],
+			passed_on: None,
 		};
 		let t = show_message(&item);
 		assert!(

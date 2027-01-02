@@ -849,7 +849,7 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 			.check("alpha", &flagged, std::slice::from_ref(&bwrap))
 			.is_ok()
 	);
-	let none = exec(cfg("beta", 2)).check("alpha", &flagged, &[]).unwrap_err();
+	let none = exec(cfg("beta", 2)).check("alpha", &flagged, &[]).unwrap_err().why;
 	assert!(none.contains("no working sandbox"), "{none}");
 	let down = Capability {
 		state: CapState::Down,
@@ -862,7 +862,10 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 		state: CapState::Down,
 		..Default::default()
 	};
-	let why = exec(cfg("beta", 2)).check("alpha", &flagged, &[no_image]).unwrap_err();
+	let why = exec(cfg("beta", 2))
+		.check("alpha", &flagged, &[no_image])
+		.unwrap_err()
+		.why;
 	assert!(
 		why.ends_with("so no sandboxed jobs: podman image x is missing: run 'podman pull x' on this node"),
 		"{why}"
@@ -876,7 +879,8 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	off.sandbox.backend = SandboxBackend::None;
 	let err = exec(off)
 		.check("alpha", &flagged, std::slice::from_ref(&bwrap))
-		.unwrap_err();
+		.unwrap_err()
+		.why;
 	assert!(err.contains("backend = \"none\""), "{err}");
 	let mut podman_only = cfg("beta", 2);
 	podman_only.sandbox.backend = SandboxBackend::Podman;
@@ -894,7 +898,7 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	);
 	let mut never = cfg("beta", 2);
 	never.jobs.sandbox = SandboxMode::Never;
-	let e = exec(never).check("alpha", &flagged, &[]).unwrap_err();
+	let e = exec(never).check("alpha", &flagged, &[]).unwrap_err().why;
 	assert!(
 		e.contains("never runs sandboxed jobs"),
 		"never: a flagged job is refused, not run plainly: {e}"
@@ -920,12 +924,12 @@ async fn sandboxed_jobs_are_refused_without_a_sandbox() {
 	};
 	let caps = |c: &Config| c.capabilities.iter().map(declared).collect::<Vec<_>>();
 	let c = vm(false, "vm-run {cmd_sh}");
-	let err = exec(c.clone()).check("alpha", &in_vm, &caps(&c)).unwrap_err();
+	let err = exec(c.clone()).check("alpha", &in_vm, &caps(&c)).unwrap_err().why;
 	assert!(err.contains("not sandbox_ok"), "{err}");
 	let c = vm(true, "vm-run {cmd_sh}");
 	assert!(exec(c.clone()).check("alpha", &in_vm, &caps(&c)).is_ok());
 	let c = vm(true, "vm-run sh -c '{cmd}'");
-	let err = exec(c.clone()).check("alpha", &in_vm, &caps(&c)).unwrap_err();
+	let err = exec(c.clone()).check("alpha", &in_vm, &caps(&c)).unwrap_err().why;
 	assert!(err.contains("{cmd}"), "{err}");
 }
 

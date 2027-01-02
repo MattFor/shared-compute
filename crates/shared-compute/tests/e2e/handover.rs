@@ -293,6 +293,7 @@ fn a_session_goes_to_the_named_node_whole_and_its_messages_follow() {
 	assert!(record.contains("> files: no complete workspace pass: "), "{record}");
 	assert!(record.contains("work.patch (a binary patch"), "{record}");
 	assert!(record.contains("not by your user:\n> Go on.\n"), "{record}");
+	assert!(record.contains("> as of the handover at "), "{record}");
 	assert!(!tc.run(&["list-sessions"]).is_empty());
 
 	let there = format!("claude:{ID}");
@@ -348,35 +349,61 @@ fn a_target_that_cannot_open_it_leaves_the_session_and_a_second_try_works() {
 
 #[test]
 fn parts_lost_with_the_link_go_again() {
-	let Some(p) = Pair::new() else { return };
-	p.prompt();
-	let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1013));
-	let size = 32 << 20;
-	std::fs::write(&p.transcript, line.repeat(size / line.len())).unwrap();
-	let cmd = p.a.command(&["handoff", "to", "b", "--session", OLD], false);
-	let (tx, rx) = std::sync::mpsc::channel();
-	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
-	let held = || {
-		let f = find_file(&p.staged(), "transcript.jsonl")?;
-		std::fs::metadata(f).ok().map(|m| m.len())
+	// a stages nothing, so all of it goes with the handover.
+	let Some(p) = Pair::build(false, |n, c| c.handoff.enabled = n != "a") else {
+		return;
 	};
-	let end = Instant::now() + WAIT;
-	while held().is_none_or(|n| n < 2 << 20) {
-		assert!(Instant::now() < end, "nothing arrives on b");
-		std::thread::sleep(Duration::from_millis(5));
-	}
-	let cut = links(&p.b);
-	assert!(!cut.is_empty());
-	cut.into_iter().for_each(kill);
-	let before = held().unwrap();
-	assert!(before < size as u64, "all of it was there before the link went");
-	let o = rx.recv().unwrap();
+	p.prompt();
+	// Text that compression cannot make small enough for the link below.
+	let mut x = 1u64;
+	let mut line = || {
+		let mut next = || {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			format!("{x:016x}")
+		};
+		format!("{{\"pad\":\"{}\"}}\n", (0..63).map(|_| next()).collect::<String>())
+	};
+	let transcript: String = (0..16 << 10).map(|_| line()).collect();
+	std::fs::write(&p.transcript, &transcript).unwrap();
+	// The next link ends after 300 reads, 5 MB at most (`head` would hold bytes back).
+	let (once, ended) = (p.b.path("once"), p.b.path("ended"));
+	std::fs::write(&once, "").unwrap();
+	p.next_links(&format!(
+		"if [ -e {once} ]; then rm {once}; dd bs=16384 count=300 2>/dev/null | LINK; echo > {ended}; exit; fi\n",
+		once = q(&once.display().to_string()),
+		ended = q(&ended.display().to_string())
+	));
+	links(&p.b).into_iter().for_each(kill);
+	until("the short link to start", || !once.exists());
+	until("a to see b again", || p.takes("b"));
+	assert!(!ended.exists());
+	let cmd = p.a.command(&["handoff", "to", "b", "--session", OLD], false);
+	let o = finish(cmd, "", 4 * WAIT);
+	assert!(ended.exists(), "it all went over the short link: {}", all(&o));
 	assert_eq!(o.code, Some(0), "{}", all(&o));
 	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
 	let placed = sc_agents::claude_transcript(&p.b.home, &p.b.path("proj").display().to_string(), ID);
 	assert!(
-		std::fs::read(placed).unwrap() == std::fs::read(&p.transcript).unwrap(),
+		std::fs::read(placed).unwrap() == transcript.as_bytes(),
 		"b resumed from another transcript"
+	);
+}
+
+/// `handoff to` in the background.
+fn hand_over(a: &Node, to: &str) -> std::sync::mpsc::Receiver<Out> {
+	let cmd = a.command(&["handoff", "to", to, "--session", OLD], false);
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
+	rx
+}
+
+/// From now on `n` starts to open a session (the file `opening` gets a line) and goes on once the file `go` is there.
+fn open_on_go(n: &Node) {
+	script(
+		n.path("bin/agent-accounts"),
+		"#!/bin/sh\necho x >> \"$HOME/opening\"\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.1; done\nexit 1\n",
 	);
 }
 
@@ -384,27 +411,129 @@ fn parts_lost_with_the_link_go_again() {
 fn a_plan_sent_again_opens_one_window() {
 	let Some(p) = Pair::new() else { return };
 	p.prompt();
-	// b takes longer to open it than a waits before it asks again, and the first answer is lost.
-	script(
-		p.b.path("bin/agent-accounts"),
-		"#!/bin/sh\necho x >> \"$HOME/opening\"\nsleep 5\nexit 1\n",
-	);
-	let cmd = p.a.command(&["handoff", "to", "b", "--session", OLD], false);
-	let (tx, rx) = std::sync::mpsc::channel();
-	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
+	open_on_go(&p.b);
+	let rx = hand_over(&p.a, "b");
 	until("b to open it", || p.b.path("opening").exists());
-	// Near the end of the 5 s: the link is not back (2 s at least) when b answers.
-	std::thread::sleep(Duration::from_secs(4));
+	// The link goes and stays away until b has answered, so a never gets that answer.
+	p.hold_links(true);
 	links(&p.b).into_iter().for_each(kill);
+	until("b to lose a", || {
+		let nodes = p.b.json(&["nodes"]);
+		nodes
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|n| n["info"]["name"] != "a" || n["hops"].is_null())
+	});
+	std::fs::write(p.b.path("go"), "").unwrap();
+	until("b to answer", || find_file(&p.staged(), "opened.json").is_some());
+	assert!(rx.try_recv().is_err(), "a has an answer without a link");
+	p.hold_links(false);
 	let o = rx.recv().unwrap();
 	assert_eq!(o.code, Some(0), "{}", all(&o));
 	assert!(o.stdout.contains("(resumed)"), "{}", all(&o));
-	assert_eq!(
-		std::fs::read_to_string(p.b.path("opening")).unwrap(),
-		"x\n",
-		"opened twice"
-	);
+	let times = std::fs::read_to_string(p.b.path("opening")).unwrap();
+	assert_eq!(times, "x\n", "opened twice");
 	assert_eq!(p.tb.run(&["list-windows", "-a"]).lines().count(), 1);
+}
+
+/// b dies with the window open and its answer not written: nobody knows, so no other node opens it.
+#[test]
+fn a_target_that_died_while_it_opened_stops_the_search() {
+	let Some(p) = Pair::with_c() else { return };
+	p.prompt();
+	p.wait_staged();
+	p.hold_links(true);
+	let real = std::fs::read_link(p.b.path("bin/tmux")).unwrap();
+	let real = q(&real.display().to_string());
+	script(
+		p.b.path("bin/tmux"),
+		&format!("#!/bin/sh\ncase \"$1\" in new-*) {real} \"$@\"; kill -9 $PPID ;; *) exec {real} \"$@\" ;; esac\n"),
+	);
+	let cmd = p.a.command(&["handoff", "now"], false);
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(finish(cmd, "", 4 * WAIT)));
+	args(&p.b);
+	until("b to die", || procs(&p.b.home).is_empty());
+	p.start_b();
+	p.hold_links(false);
+	let o = rx.recv().unwrap();
+	assert_eq!(o.code, Some(1), "{}", all(&o));
+	assert!(
+		o.stdout.contains("may run here: look at its tmux windows"),
+		"{}",
+		all(&o)
+	);
+	assert!(!p.c.as_ref().unwrap().0.path("claude-args").exists(), "it runs twice");
+	assert_eq!(p.tb.run(&["list-windows", "-a"]).lines().count(), 1);
+}
+
+/// The machine shuts down while c opens the session: a asks c again, and when c cannot, b gets it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shutdown_during_a_handover_leaves_no_session_behind() {
+	let Some(p) = Pair::with_c() else { return };
+	let c = &p.c.as_ref().unwrap().0;
+	p.prompt();
+	p.wait_staged();
+	std::fs::remove_file(c.path("bin/claude")).unwrap();
+	open_on_go(c);
+	let rx = hand_over(&p.a, "c");
+	until("c to open it", || c.path("opening").exists());
+	p.power_off();
+	let log = find_file(&p.a.home, "daemon.log").unwrap();
+	until("a to ask again", || {
+		std::fs::read_to_string(&log).unwrap().contains("asking again whether")
+	});
+	assert!(!p.b.path("claude-args").exists(), "b opened what c may open");
+	std::fs::write(c.path("go"), "").unwrap();
+	let o = rx.recv().unwrap();
+	assert!(o.stdout.contains("c: not opened"), "{}", all(&o));
+	assert!(args(&p.b).contains(ID));
+}
+
+#[test]
+fn messages_wait_until_the_successors_node_has_room() {
+	let Some(p) = Pair::build(false, |n, c| {
+		if n == "b" {
+			c.limits.unread_per_node = 4;
+		}
+	}) else {
+		return;
+	};
+	let (a, b, there) = (&p.a, &p.b, format!("claude:{ID}"));
+	p.prompt();
+	let texts: Vec<String> = (1..=5).map(|n| format!("message {n}.")).collect();
+	texts.iter().for_each(|t| drop(a.ok(&["send", OLD, t])));
+	a.ok(&["handoff", "to", "b", "--session", OLD]);
+	until("the first two", || {
+		b.inbox(&there).len() == 2 && a.inbox(OLD).len() == 3
+	});
+	let mut got = Vec::new();
+	assert!(
+		holds_within(4 * WAIT, || {
+			let some = b.json(&["inbox", "--session", &there, "--ack"]);
+			got.extend(some.as_array().unwrap().iter().map(|m| m["text"].to_string()));
+			a.inbox(OLD).is_empty() && got.len() >= texts.len()
+		}),
+		"{got:?}"
+	);
+	assert_eq!(got.len(), texts.len(), "one came twice: {got:?}");
+	assert!(texts.iter().all(|t| got.iter().any(|g| g.contains(t))), "{got:?}");
+}
+
+#[test]
+fn handoff_now_starts_a_new_session_when_the_transcript_is_too_long() {
+	let Some(p) = Pair::new() else { return };
+	p.prompt();
+	let f = std::fs::File::options().write(true).open(&p.transcript).unwrap();
+	f.set_len((64 << 20) + 1).unwrap();
+	let o = p.a.ok(&["handoff", "now"]);
+	assert!(o.stdout.contains("(new session; the transcript is "), "{}", all(&o));
+	assert!(o.stdout.contains("so it stayed on a)"), "{}", all(&o));
+	assert!(args(&p.b).contains("--session-id"));
+	let record = std::fs::read_to_string(p.opened().join("record.md")).unwrap();
+	assert!(record.contains(&p.transcript.display().to_string()), "{record}");
 }
 
 #[test]
@@ -445,10 +574,34 @@ fn another_agent_starts_fresh_and_gets_the_messages_once_its_hook_names_it() {
 		holds(a, OLD, "sent before").is_some(),
 		"gone before its reader is known"
 	);
+	// Its node starts again before the agent says who it is.
+	p.hold_links(true);
+	b.ok(&["daemon", "--stop"]);
+	until("b to stop", || procs(&b.home).is_empty());
+	p.start_b();
+	p.hold_links(false);
 	std::fs::write(b.path("report"), "").unwrap();
 	until("the message to follow", || {
 		holds(b, "codex:codex-9", "sent before").is_some()
 	});
+
+	// One that takes no first prompt has to be told by a person.
+	script(b.path("bin/agy"), "#!/bin/sh\nexec sleep 300\n");
+	let o = a.ok(&[
+		"handoff",
+		"to",
+		"b",
+		"--session",
+		OLD,
+		"--agent",
+		"agy",
+		"--brief",
+		"Go on.",
+	]);
+	let record = "takes no first prompt: type there: Read ";
+	let path = o.stdout.split(record).nth(1).and_then(|r| r.split(')').next());
+	let record = std::fs::read_to_string(path.unwrap_or_else(|| panic!("{}", all(&o)))).unwrap();
+	assert!(record.contains("> Go on."), "{record}");
 }
 
 #[test]

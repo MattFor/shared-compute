@@ -10,8 +10,8 @@ use sc_proto::api::{Attachment, InboxItem, NodeStatus, StatusInfo, TrafficEvent}
 use sc_proto::codec::{from_cbor, to_cbor};
 use sc_proto::{
 	AttachmentRef, Capability, Chat, ChatReceipt, Dest, Heartbeat, JobFrame, JobMsg, Load, MsgId, NodeInfo, PROTO,
-	PathInfo, PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, Slots, StashFrame,
-	StashMsg, TunnelFrame, TunnelMsg, kind, now_ms,
+	PassedOn, PathInfo, PeerRef, PresenceTouch, PublicKey, ReceiptState, SOFTWARE, SessionAddr, SessionInfo, Slots,
+	StashFrame, StashMsg, TunnelFrame, TunnelMsg, kind, now_ms,
 };
 use sc_stash::Stash;
 use sc_store::{InboxRecord, Store};
@@ -713,10 +713,19 @@ impl Node {
 		let may = |p: Permission| allow.contains(&p);
 		match kind {
 			kind::CHAT => match from_cbor::<Chat>(&body) {
-				Ok(chat) => {
+				Ok(mut chat) => {
+					// A group's member writes to sessions here itself.
+					if group.is_some() {
+						chat.passed_on = None;
+					}
+					if let Some(p) = chat.passed_on.take() {
+						return self.take_passed(&from, chat, p, body.len());
+					}
 					self.node_receipt(&from, id, &chat);
 					if self.chat_fits(&from, group.as_deref(), &chat, body.len()) {
-						self.deliver_chat(&from, id, chat, None)
+						if let Err(e) = self.deliver_chat(&from, id, chat, None) {
+							warn!("could not keep a message: {e:#}");
+						}
 					} else {
 						debug!(from = %from, "dropped a chat over the limits")
 					}
@@ -728,6 +737,7 @@ impl Node {
 					&& r.session.node == from
 				{
 					self.apply_receipt(&r);
+					crate::handoff::received(self, &r);
 				}
 			}
 			kind::JOB => {
@@ -826,6 +836,56 @@ impl Node {
 		fits
 	}
 
+	/// A message that own node `from` passes on to the successor of one of its sessions. It is kept once, and the
+	/// receipt says that it is; without one `from` sends it again later. It takes at most half of what `[limits]` leave
+	/// `from`, so that the messages `from` writes itself still fit.
+	fn take_passed(&self, from: &str, mut chat: Chat, mut p: PassedOn, bytes: usize) {
+		let (Some(n), Some(agent), Some(id)) = (&chat.target.node, &chat.target.agent, &chat.target.session) else {
+			return debug!(from = %from, "dropped a message passed on to no session");
+		};
+		let to = SessionAddr {
+			node: n.clone(),
+			agent: agent.clone(),
+			id: id.clone(),
+		};
+		if to.node != self.me {
+			return;
+		}
+		let s = SessionInfo {
+			node: to.node.clone(),
+			agent: to.agent.clone(),
+			id: to.id.clone(),
+			..Default::default()
+		};
+		let (of, id) = (p.id, sc_proto::passed_id(p.id, &to));
+		// A resumed session keeps its id, so a message sent to every node may have come here by itself.
+		let held =
+			|r: &InboxRecord| r.item.id == id || r.item.id == of && r.target.session.is_some() && r.target.matches(&s);
+		if !self.store.inbox_has(held) {
+			let l = self.cfg().limits.clone();
+			crate::handoff::cut(&mut chat.text, l.chat_text_kb.saturating_mul(1024));
+			let (hour, half) = (Duration::from_secs(3600), |n: u64| n.div_ceil(2));
+			let most = (half(l.chat_per_hour), half(l.chat_mb_per_hour.saturating_mul(1 << 20)));
+			if self.store.inbox_unread_from(from) as u64 >= half(l.unread_per_node)
+				|| !self.quotas.take(from, "chat passed on", hour, most, bytes as u64)
+				|| !self.chat_fits(from, None, &chat, bytes)
+			{
+				return debug!(from = %from, "no room now for a message passed on");
+			}
+			if p.group.as_deref().is_some_and(|g| !sc_config::is_name(g)) {
+				(p.group, p.quiet) = (None, true);
+			}
+			chat.passed_on = Some(p);
+			// No receipt: `from` keeps it and sends it again.
+			if let Err(e) = self.deliver_chat(from, id, chat, None) {
+				return warn!("a message that {from} passed on is not kept: {e:#}");
+			}
+		}
+		if self.store.inbox_has(held) {
+			self.receipt(from, id, to, ReceiptState::Delivered);
+		}
+	}
+
 	/// `(may_run, may_store)`: the origin's `jobs` and `store` here. `sandbox`: the origin's group sandboxes its jobs,
 	/// whatever its `Submit` says. `group`: the origin's group as this node sees it, whose limits its jobs run within.
 	fn deliver_job(
@@ -844,21 +904,22 @@ impl Node {
 				(Ok(_), true) if spec.keep_remote && group.is_some() && !may_store => Err(format!(
 					"{from} may not keep results on {}: it may not store files there (run without --keep-remote)",
 					self.me
-				)),
+				)
+				.into()),
 				(Ok(g), true) => self.executor.check_group(from, spec, &self.caps(), g.as_ref()),
-				(Err(e), true) => Err(e.clone()),
-				(_, false) => Err(format!("{from} may not run jobs on {}", self.me)),
+				(Err(e), true) => Err(e.clone().into()),
+				(_, false) => Err(format!("{from} may not run jobs on {}", self.me).into()),
 			};
 			match verdict {
 				Ok(()) => self.executor.deliver_group(from, f, limits.ok().flatten().as_ref()),
-				Err(reason) => {
-					if reason == sc_jobs::GROUP_SANDBOX_REFUSAL {
-						*lock(&self.group_refusal) = Some((Instant::now(), reason.clone()));
-						warn!("refused a group job: {reason}");
+				Err(r) => {
+					if r.why == sc_jobs::GROUP_SANDBOX_REFUSAL {
+						*lock(&self.group_refusal) = Some((Instant::now(), r.why.clone()));
+						warn!("refused a group job: {}", r.why);
 					} else {
-						info!(from = %from, "refused a job: {reason}");
+						info!(from = %from, "refused a job: {}", r.why);
 					}
-					let msg = JobMsg::Rejected { reason };
+					let msg = r.msg();
 					self.send_bg(
 						from,
 						kind::JOB,
@@ -879,7 +940,6 @@ impl Node {
 			let msg = JobMsg::Error {
 				reason: sc_jobs::not_held(f.job),
 				lost: false,
-				unstarted: false,
 			};
 			self.send_bg(
 				from,
@@ -914,10 +974,10 @@ impl Node {
 	}
 
 	/// Keep a chat for the local sessions it targets and tell its sender which ones it reached. `local` are the
-	/// attachments of a message sent from this node to itself (the original files).
-	pub fn deliver_chat(&self, from: &str, id: MsgId, chat: Chat, local: Option<Vec<Attachment>>) {
+	/// attachments of a message sent from this node to itself (the original files). An error: it is not on disk.
+	pub fn deliver_chat(&self, from: &str, id: MsgId, chat: Chat, local: Option<Vec<Attachment>>) -> Result<()> {
 		if chat.target.node.as_ref().is_some_and(|n| *n != self.me) {
-			return;
+			return Ok(());
 		}
 		let matched: Vec<SessionAddr> = self
 			.sessions()
@@ -926,7 +986,7 @@ impl Node {
 			.map(addr_of)
 			.collect();
 		if matched.is_empty() && chat.target.node.is_none() && !crate::handoff::follows(self, &chat.target) {
-			return;
+			return Ok(());
 		}
 		let from_session = chat
 			.from_session
@@ -942,6 +1002,7 @@ impl Node {
 			reply_to: chat.reply_to,
 			read: false,
 			attachments,
+			passed_on: chat.passed_on.clone(),
 		};
 		let rec = InboxRecord {
 			item,
@@ -951,10 +1012,7 @@ impl Node {
 			group: self.mesh.group_of(from),
 		};
 		let event = in_event(&rec, matched.clone());
-		if let Err(e) = self.store.inbox_add(rec) {
-			warn!("could not keep a message: {e:#}");
-			return;
-		}
+		self.store.inbox_add(rec)?;
 		self.inbox_seq.send_modify(|n| *n += 1);
 		if from != self.me {
 			self.traffic_push(event);
@@ -962,6 +1020,7 @@ impl Node {
 		for s in matched {
 			self.receipt(from, id, s, ReceiptState::Delivered);
 		}
+		Ok(())
 	}
 
 	/// Where an attachment's file is (or will be) once its drop arrived; served blank until it exists.
@@ -1317,6 +1376,7 @@ mod tests {
 					reply_to: None,
 					read: false,
 					attachments: vec![],
+					passed_on: None,
 				};
 				let id = item.id;
 				let rec = InboxRecord {

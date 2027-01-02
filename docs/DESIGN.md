@@ -62,7 +62,7 @@ All crates live in `crates/`, are `publish = false`, and depend only on crates a
 
 | crate            | owns                                                                                                                                                                                          | depends on                                  |
 |------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------|
-| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec                                                                                 | serde, ciborium, RustCrypto (Encryption)    |
+| `sc-proto`       | wire types (frames, envelopes, bodies), the local API types, capability matching, ids, signing, framing codec, the frame queues of each destination                                           | serde, ciborium, RustCrypto (Encryption)    |
 | `sc-config`      | config file schema and defaults, paths, identity key load/create, peer table, policy; `os`: what differs between operating systems (modes, links, free disk, programs, shells, process trees) | sc-proto                                    |
 | `sc-store`       | durable queues on disk: inbox, outbox (origin custody), dedup ids, job records                                                                                                                | sc-proto, sc-config                         |
 | `sc-transport`   | `Transport` trait and the ssh/tcp/unix/exec/memory implementations; backoff; `local`: the daemon's endpoints (unix sockets, Windows named pipes)                                              | sc-proto, sc-config                         |
@@ -223,7 +223,19 @@ the clock was set is not rejected forever.
   from the name while it has both releases the record: a new key cannot acknowledge away what was meant for the old.
 - At most one link per pair: if two exist, the one dialed by the lexicographically smaller name survives.
 - Every link has a bounded send queue (256 frames or 16 MiB, whichever comes first). A full queue makes the sender
-  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames.
+  wait (bulk job data) or drops the oldest gossip (`NodeInfo`, `Heartbeat`), never control frames. Unicasts of other
+  nodes that are passed on have a room of their own beside it, 32 MiB a link: about what one job has under way
+  (`JOB_WINDOW`). When that is full too, the relay stops reading the link the next one came in on, messages and beats
+  on it included, until the next hop takes more. Only a stream without a window of its own (a stash or a push, a job
+  of an older node) fills it.
+- Jobs, stash, tunnels and workspaces each give every destination its own queue of 32 frames (`sc-proto::lanes`), and
+  the daemon carries each on a task of its own. So a slow node holds only the senders of its own frames. A lane goes
+  after 10 s without a frame. At most 1,024 are open for each of the four; a frame for one more is refused, like one
+  without a route.
+- Up to 8 frames of one lane (at most half the CPUs) are sealed and signed at the same time. A link verifies and opens
+  as many sealed envelopes of 64 KiB and more at the same time. Their order stays: a frame goes out, and is judged
+  (rights, age, duplicates) and delivered, only at its turn. Work on bodies of 64 KiB and more runs off the async
+  threads, on at most half the CPUs for all links together.
 - Gossip cost: a full `NodeInfo` (about 33 KB: capabilities, sessions, peers' keys, prekeys) travels only when it
   changes. A session's `last_seen_ms` or `cwd` alone is not a change. Each scope (this node's own mesh, each group)
   has its own `NodeInfo.seq`, which grows only when that scope's view changes. Every `mesh.gossip_s` (15 s; twice
@@ -472,7 +484,8 @@ JobFrame { job: [u8;16], seq: u32, msg: JobMsg }
 JobMsg =
   Submit(JobSpec)                 // origin -> executor
   ManifestPart { files }          // origin -> executor: more of the manifest, after a Submit with manifest_parts
-  Accepted { cached_files: u64 } | Rejected { reason } | Queued { ahead: u32 }
+  Accepted { cached_files: u64 } | Queued { ahead: u32 }
+  Rejected { reason, later: Option<bool> }   // later: the reason passes with time (None: an older node)
   Need { paths: Vec<String> }     // executor asks for files whose (path, hash) it lacks
   Blob { path, offset: u64, data: bytes, last: bool }   // both directions (inputs, then artefacts)
   InputsDone                      // origin -> executor: every needed file sent
@@ -481,8 +494,7 @@ JobMsg =
   Exited { code: Option<i32>, signal: Option<i32>, ms: u64 }
   Artefacts { files: Vec<FileEntry> }   // executor -> origin, followed by Blobs
   Kept { entry: StashEntry }      // executor -> origin: the artefacts stay here (keep_remote)
-  Done | Cancel | Error { reason, lost: bool, unstarted: bool }   // lost: a node or a transfer failed, not the job;
-                                                 // unstarted: its command never began (Lost or failed)
+  Done | Cancel | Error { reason, lost: bool }   // lost: a node or a transfer failed, not the job (Lost or failed)
   Got { seq: u32 }                // origin -> executor: every frame up to `seq` reached the job's reader (Restarts)
   Resume { after: u32 }           // origin -> executor: send every frame after `after` again (Restarts)
   Window { taken: u32 }           // both directions: every frame up to this `seq` is written or passed on (Window)
@@ -519,7 +531,11 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   `NodeStatus.path`: lan over ethernet 100 MB/s, lan over anything else 20, remote 5, relayed 1, local 1000,
   unknown 10. A big upload over Wi-Fi or a relay thus loses to a smaller machine on cable, while a cached workspace
   hardly pays. `notes` show the path and its cost (`lan/ethernet 100 MB/s: -2.8`). The origin itself competes like
-  any other node (no transfer). The best score wins; on `Rejected` the next one is tried.
+  any other node (no transfer). The best score wins; on `Rejected` the next one is tried. `Rejected.later` says whether
+  the reason passes with time: the node is full or drains, a device is busy, its pending jobs are at their limit,
+  memory, disk or load is short, or the submit came late. A manifest over `pending_manifest_mb` by itself does not pass.
+  `Candidate.later` says the same of a node that placement left out. Only an older node, which sends no `later`, is
+  judged by its text.
 - **In use and room**: a node is in use while the presence it shares shows a person active within this node's
   `presence.active_s` (the test notice routing uses, `Presence::active_within`). An in-use node keeps the in-use
   reserve of Admission out of its free CPUs (`free_cpus <= cpus - load1 - reserve`) and loses 2 points; the note
@@ -727,22 +743,24 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
 - **Lost or failed**: `Error.lost` and `JobEvent::Failed.lost` say that a node or a transfer failed and not the job, so
   that another run may succeed: an executor out of reach past the grace or restarted, an origin out of reach, files that
   never arrived or came out of order. Unset for a refusal, the command's own failure, the time limit, a cancel and the
-  caps, and from an older node. `Error.unstarted` says that the executor ended the job before its command began; only the
-  executor knows, since an origin that restarted may have missed `Started`.
+  caps, and from an older node.
 - **Detached jobs** (`run --detach`): the daemon owns the job, not a client. `Run` with `detach` answers `Detached` at
   once. The request stays in `<state>/detached/<id>/request.json` until the job ended and its session has the message, so
   the command, its environment included, is on disk (mode 600 in a folder of mode 700) for that time; a job without
   `detach` keeps the rule of Restarts. Beside it, as long as the job is listed: `head.json` (what `jobs` shows, and the
   items of an array with their job ids), `items.jsonl` (a line for each change of a job, appended; the last one counts;
-  rewritten by rename at a start) and the logs. Only a folder named by an id is read, and an id from a client is looked
-  up, never used as a path.
+  rewritten by rename at a start, or left as it is when the disk is full) and the logs. Only a folder named by an id is
+  read, and an id from a client is looked up, never used as a path. That a job goes to a node is in `items.jsonl` before
+  the job goes. The file is flushed before a cancel is answered, before the executor may forget an end, and before the
+  request goes. A folder that does not read stays as it is, and no job that the daemon finds under way is cancelled for
+  being unknown then. A job that did not end and has no request any more is `failed`.
   - **Life at the origin**: `waiting` (no node takes it now), `running`, `away` (no route to the executor), then
     `exited`, `failed` or `cancelled`. A waiting job looks for a node when a `NodeInfo` or a beat shows new room, and at
-    least every 30 s, until no node took any job of it for `queue_s` (unset: until a cancel). At most 4 jobs place at a
-    time. Between two beats of a node the origin counts the jobs it placed there itself. A node without a direct link
-    tells its slots every 5 minutes only (Routing), so every 30 s one job asks such a node although it looks full. A
-    refusal that may pass (a full node) puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals
-    by every node it has failed.
+    least every 30 s, until no node had any job of it for `queue_s` (unset: until a cancel). A node that refuses did not
+    have it. At most 4 jobs place at a time. Between two beats of a node the origin counts the jobs it placed there
+    itself. A node without a direct link tells its slots every 5 minutes only (Routing), so every 30 s one job asks such
+    a node although it looks full. A refusal that passes with time (`later`, of a node that refused or of one left out)
+    puts the job back to `waiting`, for 1 s doubling to 30 s; after 3 other refusals by every node it has failed.
   - **The origin may go**: a detached job goes on while its origin sleeps, restarts or is off. Neither `daemon --stop` nor
     a shutdown of the origin cancels it, and the next daemon takes it up (Restarts), one that waits too. A job that runs
     on the origin itself ends with its daemon, and counts as lost. `JobSpec.detached` tells the executor:
@@ -766,21 +784,22 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     detached job has the life of a plain one.
   - **Retries**: `retries` counts runs after the first. A job runs again when its node was lost or restarted, or when its
     transfer failed; never after the command's own exit, a cancel, its time limit or a refusal that every node repeats.
-    An upload that was cut off (the origin's daemon went, a file changed) is no run, since the command never began: the
-    job goes again without a retry. The third time in one run of the daemon counts as a lost run.
+    A job whose daemon went while it sent the files never began: it goes again, and that is no run.
     The next run waits 2 s, doubling up to 5 min, and leaves the lost node out while it is away. A job whose node was lost
     may still run there until the grace ends: a retried command must bear running twice.
   - **Output**: `<state>/detached/<id>/log` (`log-INDEX` for a job of an array), stdout and stderr as they came, at most `detach_log_mb`; `jobs log ID
     [--follow]` prints it, also after the end. The executor's frames are acknowledged (`Got`) once they are in this file.
     A run after the first begins with a line that says so. Beside each log, `pos` names the frame its last bytes came
     from, written before them: a frame that comes again after a kill is neither lost nor written twice. What a full disk
-    refuses is dropped, and a line says how much. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
+    refuses is dropped, and a line in the log or the job's note says how much. While the log does not open (too many
+    open files), the job's note says so and nothing is acknowledged: its executor keeps the output. In an array
+    `detach_log_mb` is for each job, and nothing bounds their sum. Ended jobs are kept for `jobs.detach_days` (14), at most 1,000 (an array
     is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
     (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
     one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
-    it again and the inbox takes it once.
+    it again and the inbox takes it once. A message that the inbox cannot keep is tried again, at least every 30 s.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
     with `SC_ITEM`, `SC_INDEX` and `SC_COUNT`. `{}` stands for the item in the words of `argv` and in `outputs` (there
     with glob characters escaped), never in shell text, where an item could become a command. `--parallel` bounds how many
@@ -936,9 +955,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
     `Done` waits to go out (Detached jobs says what differs for those). The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
     cancelled, rejected, failed or killed as an orphan is not kept.
-  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each, and
-    40,000 of detached jobs, which would run again without theirs; one
-    that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of plain jobs and 100,000 of
+    detached ones, each of at most 256 MiB; one that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
     without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
     with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
     `jobs` right, then sends every frame after `after` again, in order and with its `seq`, before any new frame. The
@@ -1596,9 +1614,11 @@ A group's **members** are its config peers and the nodes they introduced. What a
   chats from all members together stop at `limits.unread_per_group` (1000), and so do their messages kept here, read
   or not: the oldest read ones make room for a new one, unread ones always stay; each inbox
   record keeps the sender's group from when it arrived, so a member that drops names and vouches for new ones frees
-  nothing. One member introduces at most the first 32 names it lists, and all members of a group at most 128
+  nothing. One member introduces at most the first 64 names it lists, and all members of a group at most 128
   together; an introducer outside groups at most 256. Names in their grace period count. The rest are ignored, with
-  one warning per introducer.
+  one warning per introducer. 64 is also what one node may have as links through a hub (`MAX_PAIRS`), so all members
+  behind one inviter know each other. A member up to version 1.1.1 takes only the first 32 names: it can neither
+  address the others nor take anything from them until it is updated, while the newer members know it all the same.
 - **Targets**: `send @group:NAME TEXT` (or `AGENT@group:NAME`) goes to every online or offline member, one sealed
   unicast each, addressed to that member and in custody like any chat, each with its own message id; `Sent` carries
   the first (`ApiRequest::Send.group`; the wire `ChatTarget` is unchanged). `AGENT` keeps it for that agent's
@@ -1953,7 +1973,7 @@ nodes per machine), else the XDG variables, else `~/.config`, `~/.local/state`, 
 keeps the same layout as most command-line tools do, so paths in the docs hold everywhere but Windows). On Windows
 the config is `%APPDATA%\shared-compute` and state and cache are `%LOCALAPPDATA%\shared-compute\{state,cache}`:
 
-- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `prekeys/`.
+- config: `config.toml`, `identity.key` (mode 600; 32-byte seed, hex), `identity.lock`, `prekeys/`.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
   `inbox.jsonl`, `outbox.jsonl`, `seen.jsonl`, `jobs.jsonl`, `stash.jsonl`, `notes.jsonl` (notes and removals),
   `introduced.txt` (introductions outside groups: name, introducer and key per line), `mirrors.json` (mirrors),
@@ -1972,7 +1992,11 @@ A `link` process ends within 2 s of its daemon closing the link, even while its 
 the peer sees the link end and redials.
 A platform where children die with their parent overrides `daemon.spawn` (for example a phone whose Linux userland
 runs under proot, where the daemon must be its own proot session started from outside). `SHARED_COMPUTE_NO_AUTOSTART=1`
-turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. If the lock is held but its
+turns auto-start off. One daemon per state directory: `daemon.lock` (flock) decides. One daemon per identity key too:
+`identity.lock` beside it, which holds the state folder of the daemon that has it. Two daemons with one key and
+different state folders would take each other's links down, so the second one ends with an error that names the
+first one's folder (on Windows a locked file cannot be read, so there it says only that there is one). If
+`daemon.lock` is held but its
 socket does not answer, a new start waits for the lock to clear (4 s, or 12 s on Windows). It reports the socket
 and log paths if the wait expires; a held lock alone does not mean a daemon answers. A socket answers only when it
 replies to `Status` within 500 ms; a dying daemon can still accept a bare connect. `daemon --detach`, auto-starting
@@ -2759,9 +2783,18 @@ shutdown does not leave. Everything above holds except what follows.
   It refuses a plan over 60 s old or from an earlier run of the source, and says so.
 - **Staging** in the background leaves a session alone while its handover runs, so two senders never write one file.
 - **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
-  which step it stopped and why. It can be run again at once. One case is open: a target that took the `Plan` and was
-  not heard from for 60 s may have opened the session. The command then says to look there first.
-- **The record** also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
+  which step it stopped and why. It can be run again at once. Two cases are open, and the command then says to look
+  there first: a target that took the `Plan` and was not heard from for 60 s, and one whose daemon stopped while it
+  opened the session. The second has the folder but no `opened.json`: its `Done` has an empty `at` and `unsure`.
+- **Another move at the same time.** A move by battery, or the short way of `handoff now`, leaves out a session whose
+  handover runs, and a handover waits for such a move to end. A shutdown stops a handover that did not ask its target
+  yet, and moves the session the short way. Where the target was asked and did not answer, a `Go` could open the
+  session twice. So the source sends the same `Plan` once more and waits up to 3 s for the answer. Its identity makes it
+  open once. When that target refuses, the session goes the short way, to the best target then. When it does not
+  answer, no other node gets the session, whichever node is the best one: it may run there already. Its staged folder
+  stays there for a week, and nothing opens it.
+- **The record** says that it is as of the handover: the transcript ends before the rest of the turn that ran the
+  command. It also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
   over), how the folder got there, and the detached jobs that still run, with the commands that show them. The first
   prompt asks the successor to go on with the work the record describes. It is one fixed line of the target, the same
   for a fresh and a resumed one:
@@ -2771,7 +2804,9 @@ shutdown does not leave. Everything above holds except what follows.
   ```
 
 - **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
-  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file. Codex starts fresh. Its
+  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file; `handoff now` then
+  starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
+  answer names the record, which a person has to tell it to read. Codex starts fresh. Its
   CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
   for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
   could bring the source's. That must be ruled out first.
@@ -2781,12 +2816,27 @@ shutdown does not leave. Everything above holds except what follows.
   there, and its sender gets no `read` receipt for it. The source keeps the list in `STATE/handoff/follow.json`. The
   successor's id is known at once for Claude Code: a resumed one keeps it, and a fresh one is started with
   `--session-id`. Another agent's is known when its first hook reports from the pane it opened in; the target then sends
-  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. To another node a
-  message goes as one from the old node, so the target must allow this node `message`. Detached jobs stay with the
-  daemon that owns them, and their end message follows the same way.
+  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. The target keeps the
+  panes it waits for in `STATE/handoff/awaited.json`, for a day. To another node a message goes as one from the old
+  node, so the target must allow this node `message`. A message to every session of the node goes on only when it was
+  unread at the handover and not older than the old session (`started_ms`, kept in `follow.json`). Detached jobs stay
+  with the daemon that owns them, and their end message follows the same way.
+- **No message is lost or doubled on the way.** `Chat.passed_on` has the id of the message as the old node keeps it. The
+  target derives the id of its copy from that and the successor's address (`passed_id`), keeps the copy once, and sends
+  a `Delivered` receipt each time it comes, also when the successor is not live yet. The source marks the message read
+  only at that receipt. Without one it sends it again after 10 s, then 20 s, up to every 10 min. At most 16 are on their
+  way to one successor. A passed-on message goes without custody, since the old inbox holds it. The target takes them only
+  within half of `unread_per_node`, `chat_per_hour` and `chat_mb_per_hour`, so the old node's own messages still fit;
+  the rest waits, and a `Read` receipt makes the source try again at once or within 10 s. The target cuts a text over
+  its `chat_text_kb` and says so. Files go once; when they cannot go for 10 min, the message goes without them and says
+  so. What did not go in 7 days stays unread in the old inbox.
+- **Who may wake the successor.** `passed_on` also has the group the first sender came by (`group`), and `quiet` when
+  that sender may not wake a session on the old node. The target uses both only to narrow: a `quiet` message wakes
+  nothing, and one with a group only with the target's own `[wake] from_groups`. It takes `passed_on` only from an own
+  peer. `inbox --json` shows it.
 - **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
-  candidate when one refuses or does not answer. A target that is silent after the `Plan` ends it for that session,
-  since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
+  candidate when one refuses or does not answer. A target that is silent after the `Plan`, or `unsure`, ends it for
+  that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
   battery keep the short way above.
 - **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
   a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a

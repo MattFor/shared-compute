@@ -50,7 +50,7 @@ only at start (`shared-compute config get` shows which) still need `shared-compu
 | `max_download_mb`     | integer         | `2048`    | Most data one job brings back here, in MB, with at most `files.max_files` entries; files past either are skipped, and kept results (`--keep-remote`) over either are not recorded.                                                                                                                                                                                                |
 | `orphan_grace_s`      | integer         | `60`      | Kill a job whose origin has been unreachable this many seconds. The same time bounds a restart of the origin (DESIGN.md, Jobs, Restarts): how long an ended job keeps its slot here (from its end; no `max_runtime_s` covers it), how long a new daemon keeps a taken-up job for its client, and how long `run` and the MCP server wait for a new daemon.                         |
 | `detach_grace_s`      | integer         | `86400`   | The same for a detached job (`run --detach`) of a node outside groups, and how long its results wait here for that node.                                                                                                                                                                                                                                                          |
-| `detach_log_mb`       | integer         | `1024`    | Most output kept of one detached job, in MB, on the node that asked and on the one that runs it. Output past it is dropped, and the job goes on.                                                                                                                                                                                                                                  |
+| `detach_log_mb`       | integer         | `1024`    | Most output kept of one detached job, in MB, on the node that asked and on the one that runs it. Output past it is dropped, and the job goes on. In an array it is for each job: 100 jobs may keep 100 times as much.                                                                                                                                                             |
 | `detach_days`         | integer         | `14`      | Days a detached job that ended stays listed, with its output.                                                                                                                                                                                                                                                                                                                     |
 | `resume`              | boolean         | `true`    | Keep this node's jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts). Both nodes need it. A group peer's job is never kept. Takes effect after a restart.                                                                                                                                                                                                          |
 | `max_runtime_s`       | integer         | `21600`   | Hard ceiling on any job's command, in seconds; the return of its results does not count.                                                                                                                                                                                                                                                                                          |
@@ -183,7 +183,8 @@ together, until older ones expire (fixed limits).
 How a message wakes an idle agent session on this node: the session starts a turn by itself and sees it. A wake
 spends this machine's agent tokens with nobody watching, so the limits below always apply. Only a message from
 another session on this node or from a `[[peer]]` without `group` wakes a session, and with `from_groups` one from a
-member of this node's groups. A session's own message never wakes it, nor does one from a node known only by
+member of this node's groups. For a message that an own node passes on from a session that was handed over, its first
+sender counts. A session's own message never wakes it, nor does one from a node known only by
 introduction and in none of this node's groups. [agents.md](agents.md#wake) has the details.
 
 | key           | type    | default | meaning                                                                                                                                                                                                                        |
@@ -591,7 +592,8 @@ Keys marked "after a restart" are read when the daemon starts: run `shared-compu
 | `APPDATA`, `LOCALAPPDATA`                             | On Windows the config folder is `%APPDATA%\shared-compute` (it roams with the profile) and state and cache are `%LOCALAPPDATA%\shared-compute\state` and `\cache` (this machine only).                                 |
 | `SHARED_COMPUTE_NO_AUTOSTART=1`                       | The CLI does not start the daemon when it is not running.                                                                                                                                                              |
 
-- config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex).
+- config: `config.toml`, `identity.key` (mode 600: the private key's 32-byte seed in hex), `identity.lock` (held by the
+  daemon that runs on that key).
 - config also holds `prekeys/` (mode 700): the private halves of this node's encryption prekeys, deleted after 8
   days.
 - state: `daemon.sock`, `link.sock` (both in `daemon.socket_dir` when set), `daemon.lock`, `daemon.log`,
