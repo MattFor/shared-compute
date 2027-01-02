@@ -1094,7 +1094,7 @@ async fn follow(
 					JobEvent::Started { .. } => {
 						began.get_or_insert_with(Instant::now);
 					}
-					JobEvent::Known { node: Some(_), .. } => known = true,
+					JobEvent::Known { node, .. } => known = node.is_some(),
 					_ => {}
 				}
 				let out = match &ev {
@@ -1114,9 +1114,7 @@ async fn follow(
 				};
 				if send(w, &ev).await.is_err() {
 					gone = true;
-					if let Some(j) = job {
-						left = node.origin.leave(j);
-					}
+					left = node.origin.leave(id);
 				} else if out > 0 {
 					node.origin.shown(id, out);
 				}

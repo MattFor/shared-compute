@@ -120,6 +120,28 @@ fn the_same_job_is_followed_and_outlives_its_first_caller() {
 	until("the first output", || out("one") == "first\n");
 	let mut two = start("two");
 	until("the same output", || out("two") == "first\n");
+	let late = d.sc_in(
+		&copy(d, "late"),
+		&[
+			"run",
+			"--cache",
+			"--timeout",
+			"1",
+			"--on",
+			"b",
+			"--out",
+			"out.txt",
+			"--",
+			"sh",
+			"-c",
+			&script,
+		],
+	);
+	assert!(
+		late.stderr.contains("following it") && late.stderr.contains("timed out after 1 s"),
+		"{}",
+		late.stderr
+	);
 	one.kill().unwrap();
 	one.wait().unwrap();
 	std::fs::write(&gate, "").unwrap();

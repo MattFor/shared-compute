@@ -1407,7 +1407,10 @@ impl Shared {
 				}
 				Claim::Follow(mut f) => {
 					not.push(f.tape.job);
-					match self.follow_known(job, &mut f, &places, events, &mut kill).await? {
+					match self
+						.follow_known(job, &mut f, &places, req.timeout_s, events, &mut kill)
+						.await?
+					{
 						Ok(kept) => return self.take_result(job, req, plan, &kept, events, &mut kill).await,
 						Err(why) => {
 							let message = format!(
@@ -1440,15 +1443,18 @@ impl Shared {
 		}
 	}
 
-	/// Pass on what the job of `f` gives until it ends: its result, or why there is none.
+	/// Pass on what the job of `f` gives until it ends: its result, or why there is none. `limit_s` counts from now, or
+	/// from the start of that job's command when it comes later.
 	async fn follow_known(
 		&self,
 		job: JobId,
 		f: &mut Follower,
 		places: &Places,
+		limit_s: Option<u64>,
 		events: &mpsc::Sender<JobEvent>,
 		kill: &mut KillRx,
 	) -> Result<Result<Arc<Kept>, String>> {
+		let since = Instant::now();
 		let (mut file, mut from, mut told) = (f.output()?, 0, String::new());
 		loop {
 			let now = f.now();
@@ -1474,8 +1480,20 @@ impl Shared {
 			if let Some(end) = now.end {
 				return Ok(end);
 			}
-			if !run::or_kill(kill, f.more()).await.map_err(|_| anyhow!("cancelled"))? {
-				return Ok(Err("it stopped".into()));
+			let left = limit_s
+				.zip(now.began)
+				.map(|(s, b)| Duration::from_secs(s).saturating_sub(b.max(since).elapsed()));
+			let more = async {
+				match left {
+					Some(left) if left.is_zero() => None,
+					Some(left) => tokio::time::timeout(left, f.more()).await.ok(),
+					None => Some(f.more().await),
+				}
+			};
+			match run::or_kill(kill, more).await.map_err(|_| anyhow!("cancelled"))? {
+				Some(true) => {}
+				Some(false) => return Ok(Err("it stopped".into())),
+				None => bail!("timed out after {} s", limit_s.unwrap_or_default()),
 			}
 		}
 	}
