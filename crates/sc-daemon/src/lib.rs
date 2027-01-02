@@ -336,6 +336,7 @@ async fn serve(
 	let notify_slots = Arc::new(tokio::sync::Semaphore::new(cfg.limits.notify_commands.max(1) as usize));
 	let workspaces = Arc::new(sc_workspace::Workspaces::new(&cfg.name, paths.clone(), ws_tx));
 	let (ws_q, ws_q_rx) = mpsc::channel(64);
+	let handoff = Mutex::new(handoff::Handoff::started(&paths));
 	let node = Arc::new(Node {
 		me: cfg.name.clone(),
 		key: identity.public(),
@@ -358,7 +359,7 @@ async fn serve(
 		desktop: Mutex::new(desktop),
 		sessions: Default::default(),
 		wake: Mutex::new(wake::Wake::started()),
-		handoff: Mutex::new(handoff::Handoff::started()),
+		handoff,
 		touches: Default::default(),
 		traffic: Mutex::new(past_traffic),
 		group_refusal: Default::default(),
@@ -420,6 +421,7 @@ async fn serve(
 	tasks.spawn(wake::task(node.clone()));
 	tasks.spawn(handoff::task(node.clone()));
 	tasks.spawn(detached::task(node.clone()));
+	tasks.spawn(handoff::pass_on(node.clone()));
 	tasks.spawn(node.clone().paths_loop());
 	tasks.spawn(node.clone().desktop_loop());
 	tasks.spawn({

@@ -555,6 +555,33 @@ because nobody is there to answer. It needs only what any job needs there: the `
 CLI on that machine's job `PATH`, logged in. Without `--on`, placement picks the machine, as for `run`. MCP clients
 have the same as `run_agent`.
 
+## Handing a session over
+
+One command gives the work of an agent session to another one. An agent whose context is nearly full runs it with the
+name of its own node, and a fresh successor starts in the next tmux window:
+
+```sh
+shared-compute handoff to desktop --brief-file - <<'EOF'
+Task, in the user's words: ...
+State, decisions, what still runs, next steps, traps: ...
+EOF
+```
+
+With the name of another own machine the session moves there. Claude Code resumes its conversation; every other agent,
+and any with `--fresh`, starts new from the record and the brief. That machine needs `[handoff] enabled = true`, `jobs`
+for this one, tmux and the agent. The project folder goes in a workspace pass where both machines share it
+([One project on several machines](#one-project-on-several-machines)), else the uncommitted work goes as a patch that
+the record names.
+
+- Outside an agent session, `--session AGENT:ID` names the one to hand over (`shared-compute sessions`).
+- The old session keeps running: close it when it is no longer needed. Its unread and later messages go to the successor
+  for 7 days, until a person types in the old one.
+- When something fails, the command says at which step, the old session is as it was, and the command can run again.
+- `shared-compute handoff now` moves every live session to the best own machine the same way.
+
+The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the
+successor names it.
+
 ## Runners (VMs, containers, devices)
 
 A declared capability with a `runner` carries a job into another environment with your own commands:
@@ -671,7 +698,8 @@ CLI. The skill (`shared-compute skill`) tells an agent when and how to use the m
 
 - **Handoff** starts by itself only on Linux: at a low battery, and at a shutdown with runit, or with logind or elogind
   and `dbus-monitor`. The daemon's log says when the shutdown trigger is missing. `shared-compute handoff` works
-  everywhere.
+  everywhere, but a Windows node opens no sessions, since it has no tmux: `handoff to` itself prints the command that
+  starts the successor by hand there.
 
 ## Removal
 

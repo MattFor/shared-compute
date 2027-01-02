@@ -52,6 +52,8 @@ const WRITE_AGAIN: Duration = Duration::from_secs(5);
 const FOLLOW: Duration = Duration::from_millis(200);
 /// Bytes of a log in one answer.
 const PIECE: usize = 256 << 10;
+/// Most jobs of one session named to its successor.
+const OF_SESSION: usize = 50;
 /// Files a log names as not brought back, and failed items a message names.
 const NAMED: usize = 100;
 const TOLD: usize = 10;
@@ -635,6 +637,20 @@ impl Detached {
 			}
 		}
 		out
+	}
+
+	/// The jobs that session `s` started and that still run or wait, a line each, newest first, for its successor.
+	pub fn of(&self, node: &Node, s: &SessionAddr) -> Vec<String> {
+		let st = lock(&self.st);
+		let mine = |b: &Batch| b.head.tell.as_ref().is_some_and(|t| t.agent == s.agent && t.id == s.id);
+		let mut live: Vec<_> = st.batches.iter().filter(|(_, b)| !b.ended() && mine(b)).collect();
+		live.sort_by_key(|(_, b)| std::cmp::Reverse(b.head.created_ms));
+		let reach = |n: &str| node.mesh.reachable(n);
+		let line = |(id, b): (&JobId, &Batch)| {
+			let l = b.line(&node.me, *id, &reach);
+			format!("{} on {} ({}): {}", l.job, node.me, l.state, l.command)
+		};
+		live.into_iter().take(OF_SESSION).map(line).collect()
 	}
 
 	/// Whether `job` is one of these.

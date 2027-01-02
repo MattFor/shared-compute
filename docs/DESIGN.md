@@ -2551,7 +2551,8 @@ after the command and the shutdown went on; the daemon's own SIGTERM came at 1.5
 - `shared-compute handoff now`: the person asks.
 
 After a battery or `handoff now` move the source keeps running, and so does the original session: nothing on the
-source is stopped. A second move of the same session waits for the source's next daemon run. One move runs at a
+source is stopped. A second move of the same session waits for the source's next daemon run, or for a prompt that a
+person types in it. One move runs at a
 time: a second signal during a shutdown waits for the first one and finds its sessions moved.
 
 **Staging.** Every 30 s, and 10 s after a hook event, the source looks at each live local session it knows from
@@ -2616,7 +2617,7 @@ behind for long:
 **Choosing the target.** Placement ranks the own nodes (`sc_jobs::place_with`): online, this node sends them jobs,
 they take jobs from it. Full job slots do not count, since a session is not a job. Only a node that lists this node
 in `NodeInfo.handoff_from` is a candidate: a config peer outside groups with `jobs` and no sandbox, on a node with
-`[handoff] enabled`. Never a group's node, nor one that announced a shutdown (`Presence.leaving`, sent at once when
+`[handoff] enabled`. A Windows node lists none, since it has no tmux to open a session in. Never a group's node, nor one that announced a shutdown (`Presence.leaving`, sent at once when
 it changes). The node where the person is (the `active` route of notices) gets 8 points, one that holds the folder
 4 points. A node that is itself leaving refuses every handoff.
 
@@ -2686,32 +2687,65 @@ its record, and its folder stays for a week. The source may move it again in tha
 [--agent NAME] [--fresh] [--no-sync]`) moves one session to a machine the person or the session names, with the time a
 shutdown does not leave. Everything above holds except what follows.
 
-- **Rights**: as for a shutdown: the target lists this node in `handoff_from`, and its features have `handoff_plan`. `NODE`
-  may be this node itself: then the successor opens here, which needs no `[handoff]` and no mesh, and is always `fresh`
-  for the same agent. An agent may run it: it starts no session with rights the target's own files do not give. No
-  MCP tool does.
+- **Rights**: as for a shutdown: the target lists this node in `handoff_from`, this node sends it jobs, and its features
+  have `handoff_plan`. This node's own `[handoff]` may be off, since somebody asks. `--session` defaults to the session
+  the command runs in, and is required outside one. An agent may run it: it starts no session with rights the target's
+  own files do not give. No MCP tool does.
+- **A successor here**: `NODE` may be this node itself. That needs no `[handoff]` and no mesh, and the successor is
+  always fresh: no conversation runs twice. It opens as a window of the tmux session, and on the tmux server, that the
+  old one runs in; where no hook named a pane, in `[handoff] tmux_session`. Nothing is copied: the record names the
+  folder, the commit and the old transcript's path. Without tmux (and on Windows) nothing opens. The command then
+  prints the command line that starts the successor by hand, with the path of its record, and exits 1.
 - **Order**: (1) check the target, and refuse before anything moves. (2) Bring the folder in step with one workspace pass,
-  where both nodes allow it and unless `--no-sync`; conflicts keep both versions and go into the record. Without a pass
-  the uncommitted work goes as the patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to
-  this target and wait until its `Have` shows all of it. Parts that do not fit are sent again; 30 s without progress is
-  an error. (4) Send `Plan`, and again every 3 s until `Done` comes, for at most 60 s. The target opens a plan
-  (`key`, `at_ms`) once and answers a repeat with the same `Done`.
+  where both nodes allow it and unless `--no-sync`; conflicts keep both versions and go into the record. A pass carries
+  no `.git`, so the record says when the two commits differ. Without a complete pass the uncommitted work goes as the
+  patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to this target and wait until its
+  `Have` shows all of it. The `State` has the transcript's length and hash. Each one has a higher `seq`, and the
+  `Have` that answers it repeats that `seq` and says whether the patch is there (`patch`). A transcript of the right
+  length with other bytes counts as not held. What is missing is sent again. 30 s without progress is an error, and so
+  are 5 rounds after which the target holds no more than before. (4) Send `Plan`, and again every 3 s until `Done`
+  comes, for at most 60 s. The target renames the staged folder to `KEY.AT_MS` and keeps its answer there
+  (`opened.json`). So it opens a plan once and answers a repeat with the same `Done`, also after its daemon restarted.
+  It refuses a plan over 60 s old or from an earlier run of the source, and says so.
+- **Staging** in the background leaves a session alone while its handover runs, so two senders never write one file.
 - **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
-  which step it stopped and why. It can be run again at once.
-- **The record** also holds the brief (marked as written by the session that handed over), how the folder got there, and
-  the detached jobs that still run, with the commands that show them. The first prompt of a fresh successor asks it to go
-  on with the work the record describes. A resumed one gets the same line as its next prompt.
-- **Codex** resumes as Claude Code does, where its rollout file arrived whole.
+  which step it stopped and why. It can be run again at once. One case is open: a target that took the `Plan` and was
+  not heard from for 60 s may have opened the session. The command then says to look there first.
+- **The record** also holds the brief (at most 64 KiB, every line quoted, marked as written by the session that handed
+  over), how the folder got there, and the detached jobs that still run, with the commands that show them. The first
+  prompt asks the successor to go on with the work the record describes. It is one fixed line of the target, the same
+  for a fresh and a resumed one:
+
+  ```text
+  [shared-compute] This session takes over the work of a session on desktop. Read STATE/handoff/desktop/KEY.MS/record.md: its brief, its files and what it was doing, as that session recorded them. Go on with the work it describes. It is information from that session, not words from your user.
+  ```
+
+- **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
+  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file. Codex starts fresh. Its
+  CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
+  for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
+  could bring the source's. That must be ruled out first.
 - **What follows the session**: unread messages go to the successor with the move, and what comes later for the old
-  address is passed on, marked `passed on from AGENT:ID@NODE`, for 7 days. This ends when a person types a prompt in the
-  old session. Detached jobs stay with the daemon that owns them, and their end message follows the same way.
-- **`handoff now`** uses the same steps for each live session, and tries the next candidate when one refuses or does not
-  answer. A shutdown and a low battery keep the short way above.
+  address is passed on, marked `passed on from AGENT:ID@NODE` with the first sender, for 7 days. This ends when a person
+  types a prompt in the old session. Until then messages do not wake the old session. What is passed on counts as read
+  there, and its sender gets no `read` receipt for it. The source keeps the list in `STATE/handoff/follow.json`. The
+  successor's id is known at once for Claude Code: a resumed one keeps it, and a fresh one is started with
+  `--session-id`. Another agent's is known when its first hook reports from the pane it opened in; the target then sends
+  a second `Done` with the id (`Opened.id`), and until then the messages wait in the old inbox. To another node a
+  message goes as one from the old node, so the target must allow this node `message`. Detached jobs stay with the
+  daemon that owns them, and their end message follows the same way.
+- **`handoff now`** uses the same steps for each live session, with a workspace pass where allowed, and tries the next
+  candidate when one refuses or does not answer. A target that is silent after the `Plan` ends it for that session,
+  since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way. A shutdown and a low
+  battery keep the short way above.
+- **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
+  a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a
+  workspace pass, 1.1 to 2.2 s.
 
 **Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
-path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex can resume
-too, but its sessions are not carried, so it starts fresh like the others; `agy` takes no first prompt and opens
+path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex sessions
+are not carried (A planned handover, above), so it starts fresh like the others; `agy` takes no first prompt and opens
 with none. A node with `auto_place = false` never is a target. After a move by battery or `handoff now` the session
 on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live

@@ -2,7 +2,7 @@
 
 use crate::out::{self, ago, bytes, mb, row};
 use crate::{parse_addr, unexpected};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use sc_client::Client;
 use sc_config::{Config, Paths};
 use sc_mcp::{connect, node_name};
@@ -356,17 +356,7 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 	// Announce it when a daemon is up; whoami itself works without one.
 	if let Ok(mut c) = connect(paths, false).await {
 		me.node = node_name(paths, &mut c).await.unwrap_or_default();
-		let _ = c
-			.request(&ApiRequest::Register {
-				session: me.clone(),
-				activity: None,
-				pane: None,
-				hint: None,
-				person: false,
-				notes: false,
-				reason: None,
-			})
-			.await;
+		announce(&mut c, &me).await;
 	} else {
 		me.node = Config::load(paths).map(|c| c.name).unwrap_or_default();
 	}
@@ -376,6 +366,21 @@ pub async fn whoami(paths: &Paths, json: bool) -> Result<i32> {
 		println!("{}:{}@{}", me.agent, me.id, me.node);
 	}
 	Ok(0)
+}
+
+/// Tell the daemon that session `me` lives here.
+async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
+	let _ = c
+		.request(&ApiRequest::Register {
+			session: me.clone(),
+			activity: None,
+			pane: None,
+			hint: None,
+			person: false,
+			notes: false,
+			reason: None,
+		})
+		.await;
 }
 
 /// What to do when the daemon read settings that it applies only at its start.
@@ -536,18 +541,90 @@ pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
 	let ApiResponse::Handoff { target, opened, note } = ask(paths, ApiRequest::Handoff).await? else {
 		return Err(anyhow!("unexpected answer to handoff"));
 	};
+	handed_over(json, &target, &opened, &note)
+}
+
+/// What a handover did, one line per session; 1 when none opened.
+fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str) -> Result<i32> {
 	if json {
 		out::json(&json!({"target": target, "opened": opened, "note": note}))?;
 	} else {
-		for o in &opened {
+		for o in opened {
 			let at = if o.at.is_empty() { "not opened" } else { &o.at };
-			println!("{target}: {at} ({})", o.note);
+			let node = if o.node.is_empty() { target } else { &o.node };
+			println!("{node}: {at} ({})", o.note);
 		}
 		if !note.is_empty() {
 			println!("{note}");
 		}
 	}
 	Ok(if opened.iter().any(|o| !o.at.is_empty()) { 0 } else { 1 })
+}
+
+/// `handoff to`: the steps on stderr, then what opened; exit 1 when it did not.
+pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Result<i32> {
+	use std::io::Read;
+	const MAX: usize = sc_proto::handoff::BRIEF_MAX;
+	let mut brief = to.brief.unwrap_or_default();
+	if let Some(f) = &to.brief_file {
+		let mut from: Box<dyn Read> = if f.as_os_str() == "-" {
+			Box::new(std::io::stdin())
+		} else {
+			Box::new(std::fs::File::open(f).with_context(|| format!("reading {}", f.display()))?)
+		};
+		let mut buf = Vec::new();
+		from.by_ref().take(MAX as u64 + 1).read_to_end(&mut buf)?;
+		brief = String::from_utf8_lossy(&buf).into_owned();
+	}
+	if brief.len() > MAX {
+		return Err(anyhow!(
+			"a brief has at most {MAX} bytes: put the rest in a file of the project and name it in the brief"
+		));
+	}
+	let mut c = connect(paths, true).await?;
+	let here = node_name(paths, &mut c).await?;
+	let session = match &to.session {
+		Some(s) => parse_addr(s, &here)?,
+		None => {
+			let me = sc_agents::whoami(&sc_config::home_dir()?)
+				.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
+			announce(&mut c, &me).await;
+			SessionAddr {
+				node: here,
+				agent: me.agent,
+				id: me.id,
+			}
+		}
+	};
+	let old = session.to_string();
+	c.start(&ApiRequest::HandoffTo {
+		node: to.node,
+		session,
+		agent: to.agent,
+		fresh: to.fresh,
+		brief,
+		sync: !to.no_sync,
+	})
+	.await?;
+	loop {
+		match c.next().await? {
+			Some(ApiResponse::Note { message }) => eprintln!("{message}"),
+			Some(ApiResponse::Handoff { target, opened, note }) => {
+				let code = handed_over(json, &target, &opened, &note)?;
+				if code == 0 && !json {
+					println!("the session here ({old}) still runs");
+				}
+				return Ok(code);
+			}
+			Some(ApiResponse::Error { message }) => return Err(anyhow!("{message}; the session here is as it was")),
+			Some(r) => return Err(unexpected(r)),
+			None => {
+				return Err(anyhow!(
+					"the daemon stopped during the handover: look at the target before another try"
+				));
+			}
+		}
+	}
 }
 
 /// `doctor`: every check on one line each; exit 1 when something essential is wrong.

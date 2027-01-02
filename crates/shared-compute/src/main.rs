@@ -266,7 +266,7 @@ enum Cmd {
 		#[arg(long)]
 		active: bool,
 	},
-	/// Move this machine's live agent sessions to another own machine, as a shutdown does (`[handoff]`).
+	/// Hand agent sessions over to another own machine, or one to a successor here.
 	#[command(subcommand)]
 	Handoff(HandoffCmd),
 	/// Recent messages sent or delivered here.
@@ -354,8 +354,34 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum HandoffCmd {
-	/// Open every live session here on the best own machine now; the sessions here keep running.
+	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
 	Now,
+	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It keeps running here.
+	To(HandoffTo),
+}
+
+#[derive(Debug, clap::Args)]
+struct HandoffTo {
+	/// An own machine with `[handoff] enabled`, or this one.
+	node: String,
+	/// The session to hand over (AGENT:ID); default: the one this command runs in.
+	#[arg(long, value_name = "AGENT:ID")]
+	session: Option<String>,
+	/// What the successor must know: the task in the user's words, the state, decisions, next steps, traps.
+	#[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
+	brief: Option<String>,
+	/// Read the brief from FILE (`-`: stdin).
+	#[arg(long, value_name = "FILE")]
+	brief_file: Option<PathBuf>,
+	/// Agent to open; default: the session's own.
+	#[arg(long, value_name = "NAME")]
+	agent: Option<String>,
+	/// Start a new conversation from the record and the brief instead of resuming.
+	#[arg(long)]
+	fresh: bool,
+	/// Run no workspace pass first: the uncommitted work goes as a patch beside the record.
+	#[arg(long)]
+	no_sync: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -898,6 +924,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Presence { active } => return cmds::presence(&paths, active, json).await,
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
 		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
+		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
 		Cmd::Integrate {
 			agents: names,
 			write,

@@ -4128,3 +4128,7 @@ mod settings;
 #[cfg(unix)]
 #[path = "e2e/handoff.rs"]
 mod handoff;
+
+#[cfg(unix)]
+#[path = "e2e/handover.rs"]
+mod handover;
