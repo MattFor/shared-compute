@@ -36,8 +36,10 @@ pub type Notes = mpsc::Sender<String>;
 pub const CHUNK: usize = 64 << 10;
 /// `Data` frames a side may have in flight before the far side grants more.
 pub const WINDOW: usize = 64;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A program waits behind it: the far side's [`CONNECT_TIMEOUT`] and some slow round trips.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// The service is on the far node or near it: three lost packets in a row, no more.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest reason from the far side that is passed on.
 const REASON_CHARS: usize = 200;
 /// Connections one peer may have open through this node at once.

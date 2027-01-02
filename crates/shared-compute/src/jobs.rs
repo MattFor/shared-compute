@@ -54,11 +54,7 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 	}
 	if a.detach {
 		let mut c = connect(paths, true).await?;
-		let tell = if a.quiet {
-			None
-		} else {
-			sc_mcp::my_session(paths, &mut c).await
-		};
+		let tell = sc_mcp::my_session(paths, &mut c).await;
 		let mut after = Vec::new();
 		for j in &a.after {
 			after.push(sc_mcp::resolve_job(&mut c, j).await?);
@@ -71,6 +67,8 @@ pub async fn run(paths: &Paths, a: RunArgs, json: bool) -> Result<i32> {
 			tell,
 			lost_after_s: a.lost_after,
 			after,
+			quiet: a.quiet,
+			priority: a.priority,
 		});
 		let id = match c.request(&ApiRequest::Run(req)).await? {
 			ApiResponse::Detached { id, .. } => id,
@@ -157,6 +155,7 @@ pub async fn set(paths: &Paths, a: JobSetArgs, json: bool) -> Result<()> {
 		retries: a.retries,
 		lost_after_s: a.lost_after,
 		parallel: a.parallel,
+		priority: a.priority,
 		timeout_s: a.timeout,
 		tell: (a.tell || a.quiet).then_some(a.tell),
 		session: if a.tell {
@@ -188,6 +187,7 @@ fn show(j: &JobSummary) {
 /// A client once the daemon that went away is back, for up to [`AWAY`]. It starts none: a stop may be meant.
 async fn back(paths: &Paths, lost: anyhow::Error) -> Result<sc_client::Client> {
 	let until = tokio::time::Instant::now() + AWAY;
+	eprintln!("the daemon went away; waiting up to {} s for it", AWAY.as_secs());
 	while tokio::time::Instant::now() < until {
 		if let Ok(c) = connect(paths, false).await {
 			return Ok(c);
@@ -200,8 +200,9 @@ async fn back(paths: &Paths, lost: anyhow::Error) -> Result<sc_client::Client> {
 	)))
 }
 
-/// How long `jobs log --follow` and `jobs wait` wait for a daemon that went away.
-const AWAY: Duration = Duration::from_secs(120);
+/// How long `jobs log --follow` and `jobs wait` wait for a daemon that went away: a restart takes a few seconds, and
+/// the jobs go on without it.
+const AWAY: Duration = Duration::from_secs(30);
 
 /// `jobs wait`.
 pub async fn wait(paths: &Paths, jobs: &[String], timeout: Option<u64>, json: bool) -> Result<i32> {

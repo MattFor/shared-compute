@@ -11,10 +11,13 @@ use crate::node::{Node, lock};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use sc_jobs::{Extra, Files, NotNow, Unstarted};
-use sc_proto::api::{ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, RunRequest};
+use sc_proto::api::{
+	ARRAY_MAX, ApiResponse, Detach, JobChange, JobEvent, JobSummary, NodeStatus, PRIORITY_MAX, RunRequest,
+};
 use sc_proto::{ChatTarget, JobId, MsgId, SessionAddr, Slots, now_ms};
 use sc_transport::local::ServerWrite;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -142,6 +145,7 @@ struct Head {
 	items: Vec<String>,
 	retries: u32,
 	parallel: u32,
+	priority: i32,
 	queue_s: Option<u64>,
 	/// The session it belongs to.
 	tell: Option<SessionAddr>,
@@ -177,6 +181,9 @@ impl Head {
 			(Some(s), false) => format!("message to {}:{}", s.agent, s.id),
 			_ => "no message".into(),
 		});
+		if self.priority != 0 {
+			all.push(format!("priority {}", self.priority));
+		}
 		all.join(", ")
 	}
 
@@ -617,6 +624,31 @@ impl State {
 		self.batches.insert(id, b);
 	}
 
+	/// The batches with a job that may place now, the first to place first: by priority, then the session and then the
+	/// batch that got a place longest ago.
+	fn order(&self, now: u64) -> Vec<JobId> {
+		let session = |b: &Batch| b.head.tell.as_ref().map(|s| (s.agent.clone(), s.id.clone()));
+		let mut turns = HashMap::new();
+		for b in self.batches.values() {
+			let t = turns.entry(session(b)).or_insert(0);
+			*t = b.turn.max(*t);
+		}
+		let due = self.batches.iter().filter(|(_, b)| b.due(now));
+		let mut due: Vec<_> = due
+			.map(|(id, b)| {
+				(
+					Reverse(b.head.priority),
+					turns[&session(b)],
+					b.turn,
+					b.head.created_ms,
+					*id,
+				)
+			})
+			.collect();
+		due.sort_unstable();
+		due.into_iter().map(|d| d.4).collect()
+	}
+
 	/// The batches that one which did not end waits for, or waited for: the next daemon asks again.
 	fn awaited(&self) -> HashSet<JobId> {
 		let open = self.batches.values().filter(|b| b.req.is_some());
@@ -640,8 +672,8 @@ pub(crate) struct Detached {
 	placing: Arc<Semaphore>,
 	/// Most bytes of one log.
 	log_max: AtomicU64,
-	/// A folder did not read: a job that nothing here knows may be one of its.
-	unread: bool,
+	/// The folders that did not read: a job that nothing here knows may be one of theirs.
+	unread: Vec<String>,
 }
 
 fn private(o: &mut OpenOptions) -> &mut OpenOptions {
@@ -751,7 +783,7 @@ impl Detached {
 
 	/// Read what the daemon before this one left in `dir`.
 	pub fn load(dir: PathBuf, log_mb: u64) -> Self {
-		let (mut st, mut unread) = (State::default(), false);
+		let (mut st, mut unread) = (State::default(), Vec::new());
 		for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
 			let name = e.file_name().to_string_lossy().into_owned();
 			let Some(id) = name.parse::<JobId>().ok().filter(|i| i.to_string() == name) else {
@@ -761,7 +793,7 @@ impl Detached {
 				Ok(Some(b)) => st.add(id, b),
 				Ok(None) => drop(fs::remove_dir_all(e.path())),
 				Err(e) => {
-					unread = true;
+					unread.push(format!("detached/{name}"));
 					warn!("detached job {} left as it is: {e:#}", id.short());
 				}
 			}
@@ -777,6 +809,11 @@ impl Detached {
 			log_max: log_mb.saturating_mul(1 << 20).into(),
 			unread,
 		}
+	}
+
+	/// The folders of jobs that did not read, left as they are.
+	pub fn unread(&self) -> &[String] {
+		&self.unread
 	}
 
 	/// The daemon stops: what ends from now on without an end of its own is the next daemon's.
@@ -950,6 +987,7 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		)
 	}
 	lost_after(d.lost_after_s)?;
+	priority(d.priority)?;
 	let id = JobId::random();
 	let head = Head {
 		command: req.listed(),
@@ -961,6 +999,8 @@ pub(crate) async fn start(node: &Arc<Node>, mut req: RunRequest) -> Result<(JobI
 		},
 		retries: d.retries,
 		parallel: d.parallel,
+		priority: d.priority,
+		quiet: d.quiet,
 		// Waiting is this node's part: a node that is full now must not hold the job back from another.
 		queue_s: req.queue_s.take(),
 		tell: d.tell.map(|s| SessionAddr {
@@ -1011,12 +1051,20 @@ fn lost_after(s: Option<u64>) -> Result<()> {
 	Ok(())
 }
 
+fn priority(p: i32) -> Result<()> {
+	if !(-PRIORITY_MAX..=PRIORITY_MAX).contains(&p) {
+		bail!("a priority is -{PRIORITY_MAX} to {PRIORITY_MAX}, not {p}")
+	}
+	Ok(())
+}
+
 /// `JobSet`: written down, then in force. The job's line, whose note says what holds now.
 pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<JobSummary> {
 	if c == JobChange::default() {
 		bail!("nothing to change")
 	}
 	lost_after(c.lost_after_s)?;
+	priority(c.priority.unwrap_or(0))?;
 	let d = &node.detached;
 	let one = d.setting.lock().await;
 	let found = {
@@ -1053,6 +1101,7 @@ pub(crate) async fn set(node: &Arc<Node>, job: JobId, c: JobChange) -> Result<Jo
 	};
 	head.retries = c.retries.unwrap_or(head.retries);
 	head.parallel = c.parallel.unwrap_or(head.parallel);
+	head.priority = c.priority.unwrap_or(head.priority);
 	head.lost_after_s = c.lost_after_s.or(head.lost_after_s);
 	head.timeout_s = c.timeout_s.or(head.timeout_s);
 	if let Some(tell) = c.tell {
@@ -1367,7 +1416,7 @@ impl Detached {
 			for (id, after) in shut {
 				let (mut waits, mut never) = (Vec::new(), None);
 				for a in after {
-					match known.entry(a).or_insert_with(|| st.gate(a, self.unread)) {
+					match known.entry(a).or_insert_with(|| st.gate(a, !self.unread.is_empty())) {
 						Gate::Open => {}
 						Gate::Waits(w) => waits.push(w.clone()),
 						Gate::Never(w) => never = never.or(Some(w.clone())),
@@ -1441,14 +1490,7 @@ fn pick(node: &Arc<Node>) -> Option<Run> {
 		let mut guard = lock(&d.st);
 		let st = &mut *guard;
 		st.rooms.apply(&node.me, &mut nodes);
-		let mut order: Vec<(u64, u64, JobId)> = st
-			.batches
-			.iter()
-			.filter(|(_, b)| b.due(now))
-			.map(|(id, b)| (b.turn, b.head.created_ms, *id))
-			.collect();
-		order.sort();
-		for (.., id) in order {
+		for id in st.order(now) {
 			let Some(b) = st.batches.get_mut(&id) else { continue };
 			let (Some(&(at, i)), Some(base)) = (b.queue.first(), b.req.clone()) else {
 				continue;
@@ -1546,7 +1588,8 @@ pub(crate) async fn task(node: Arc<Node>) {
 		swept = swept || strays(d);
 		d.gates();
 		while let Some(r) = pick(&node) {
-			runs.spawn(run(node.clone(), r));
+			let id = (r.batch, r.i, r.job);
+			runs.spawn(whole(node.clone(), id, run(node.clone(), r)));
 		}
 		while let Some(r) = runs.try_join_next() {
 			if let Err(e) = r {
@@ -1593,7 +1636,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 	for job in node.origin.detached_waiting() {
 		let known = lock(&d.st).index.get(&job).copied();
 		let Some((batch, i)) = known else {
-			if !d.unread {
+			if d.unread.is_empty() {
 				node.origin.cancel(job);
 			}
 			continue;
@@ -1653,7 +1696,7 @@ fn take_up(node: &Arc<Node>, runs: &mut JoinSet<()>) {
 			files: None,
 			used: (None, None),
 		};
-		runs.spawn(follow(node.clone(), f, run, rx));
+		runs.spawn(whole(node.clone(), (batch, i, job), follow(node.clone(), f, run, rx)));
 	}
 }
 
@@ -1730,6 +1773,30 @@ fn tidy(node: &Arc<Node>) {
 			}
 		});
 	}
+}
+
+/// Run a task of a job to its end; a panic in it is the job's, which then failed.
+async fn whole(node: Arc<Node>, (batch, i, job): (JobId, usize, JobId), task: impl Future<Output = ()>) {
+	let Err(note) = sc_config::fault::caught(task).await else {
+		return;
+	};
+	node.origin.cancel(job);
+	let f = Following {
+		batch,
+		i,
+		job,
+		on: node
+			.detached
+			.item(batch, i, |b, i| b.items[i].node.clone())
+			.unwrap_or_default(),
+		since: Instant::now(),
+		permit: None,
+		taken_up: false,
+		files: None,
+		used: (None, None),
+	};
+	let (at, code) = (At::Failed, None);
+	over(&node, f, End::Over { at, code, note }).await;
 }
 
 /// One run from its placing to its end.
@@ -2405,11 +2472,11 @@ mod tests {
 		let (folder, journal) = (dir.path().join(&id), dir.path().join(&id).join("items.jsonl"));
 		fs::create_dir(&folder).unwrap();
 		batch(&folder, &["a"], 0);
-		assert!(!Detached::load(dir.path().into(), 1).unread, "no journal yet");
+		assert!(Detached::load(dir.path().into(), 1).unread.is_empty(), "no journal yet");
 		fs::create_dir(&journal).unwrap();
 		let d = Detached::load(dir.path().into(), 1);
 		assert!(
-			lock(&d.st).batches.is_empty() && d.unread,
+			lock(&d.st).batches.is_empty() && !d.unread.is_empty(),
 			"its jobs are not unknown ones"
 		);
 		assert!(folder.join("request.json").exists());
@@ -2697,13 +2764,53 @@ mod tests {
 		// A folder that does not read fails nothing that waits for it.
 		lock(&d.st).batches.remove(&a);
 		lock(&d.st).index.remove(&a);
-		d.unread = true;
+		d.unread = vec!["a folder".into()];
 		d.gates();
 		assert!(!due(&d) && !lock(&d.st).batches[&next].ended());
 		let d = Detached::load(dir.path().into(), 1);
 		fs::remove_file(dir.path().join(a.to_string()).join("request.json")).unwrap();
 		d.gates();
 		assert!(due(&d));
+	}
+
+	#[test]
+	fn jobs_place_by_priority_then_in_turns_of_their_sessions() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut ids = Vec::new();
+		for (n, session, priority) in [
+			(1, Some("big"), 0),
+			(2, Some("big"), 0),
+			(3, Some("big"), 0),
+			(4, Some("small"), 0),
+			(5, None, 0),
+			(6, Some("small"), -1),
+			(7, Some("big"), 2),
+		] {
+			let id = waiting(dir.path(), n, &["a", "b"], &[]);
+			let file = dir.path().join(id.to_string()).join("head.json");
+			let mut head: Head = read_json(&file).unwrap().unwrap();
+			(head.created_ms, head.priority) = (n.into(), priority);
+			head.tell = session.map(|s| SessionAddr {
+				agent: "claude".into(),
+				id: s.into(),
+				node: "me".into(),
+			});
+			put(&file, &head).unwrap();
+			ids.push(id);
+		}
+		let d = Detached::load(dir.path().into(), 1);
+		// Places one job after another, as `pick` does.
+		let mut placed = Vec::new();
+		let mut st = lock(&d.st);
+		while let Some(id) = st.order(now_ms()).first().copied() {
+			st.turn += 1;
+			let turn = st.turn;
+			let b = st.batches.get_mut(&id).unwrap();
+			b.turn = turn;
+			b.queue.pop_first();
+			placed.push(ids.iter().position(|i| *i == id).unwrap() + 1);
+		}
+		assert_eq!(placed, [7, 7, 4, 5, 1, 4, 5, 2, 3, 1, 2, 3, 6, 6]);
 	}
 
 	#[test]

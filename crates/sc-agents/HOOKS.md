@@ -180,6 +180,14 @@ marker gone: all three markers vanish once the composer holds text (measured).
   `startedAt` (ms).
 - Hook config: `~/.claude/settings.json`, `"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command":
   "..."}]}]}`. Tool events take a `matcher`.
+- Ending one (measured, 2.1.358): at SIGTERM an idle session completes its transcript, removes its record and ends in
+  0.5 s; the shell in its pane stays, and `claude --resume ID` goes on from it. The `Stop` input lists `background_tasks`
+  and `session_crons`; a waiter that ended is not among them. The record's `status` is `busy`, `idle`, or `shell` while a
+  background command runs after the turn.
+- A turn that failed (measured, 2.1.358, a model that does not exist): `UserPromptSubmit`, then `StopFailure` with
+  `error` (`model_not_found`) and no `Stop`. While Claude Code tries a request again (no network), no hook fires.
+- Composer (measured, 2.1.358): a line `❯` and a no-break space between two rules, `!` in its place for a shell command. A
+  suggestion is dim (SGR 2); the hint for a command's argument has a colour of its own.
 - Input: `session_id`, `cwd`, `hook_event_name`, `transcript_path`, plus fields for each event. A hook that fires
   inside a subagent also gets `agent_id` and `agent_type`, with the parent's `session_id` (the 2.1.346 binary's
   schema text). Measured on 2.1.346: two subagents each got the pressure hint from their first

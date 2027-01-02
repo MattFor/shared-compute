@@ -932,6 +932,20 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
 	})
 }
 
+/// A panic around a running command must not leave the command behind.
+struct KillOnPanic(Option<u32>, Option<PathBuf>);
+
+impl Drop for KillOnPanic {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			if let Some(dir) = &self.1 {
+				os::kill_cgroup(dir);
+			}
+			kill_group(self.0);
+		}
+	}
+}
+
 /// Run one command to its end, streaming its output. The whole process group is killed when the command ends
 /// (so a leftover background child cannot hold the pipes open). When `cgroup` is set, a kill writes `1` to
 /// `cgroup.kill` first so even double-forked, `setsid`, clean-environment processes die; the process group kill and
@@ -954,6 +968,7 @@ pub(crate) async fn run_cmd(
 	}
 	let mut child = cmd.spawn().map_err(|e| Stop::Fail(format!("cannot start: {e}")))?;
 	let pid = child.id();
+	let _panics = KillOnPanic(pid, cgroup.clone());
 	let (otx, mut orx) = mpsc::channel(8);
 	let readers = [
 		reader(child.stdout.take(), Stream::Stdout, otx.clone()),
@@ -967,6 +982,7 @@ pub(crate) async fn run_cmd(
 			() = meter.end(), if meter.sees_end() => meter.last(),
 			() = meter.due() => meter.read().await,
 			Some((stream, data)) = orx.recv() => {
+				sc_config::fault::inject("job");
 				let send = sink.send(JobMsg::Output { stream, data });
 				tokio::pin!(send);
 				// A reader that does not read must not hold back a kill: the next turn takes it.

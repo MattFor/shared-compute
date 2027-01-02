@@ -382,3 +382,85 @@ fn an_array_outlives_the_daemons_of_its_nodes() {
 		assert_eq!(got, want, "item {i}");
 	}
 }
+
+/// A fault in the daemon's half of a job ends that half only, where the job came from another node and where not.
+#[test]
+fn a_fault_in_the_daemon_does_not_end_a_kept_job() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |_| ());
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	for on in [&b, &a] {
+		let of = |name: &str| root.path().join(format!("{name}-{}", on.name));
+		let (ws, gate, ran) = (of("ws"), of("gate"), of("ran"));
+		std::fs::create_dir(&ws).unwrap();
+		let n = 2000;
+		let args = [
+			"--on",
+			on.name,
+			"--out",
+			"out.txt",
+			"--",
+			"sh",
+			"-c",
+			&numbers(n, &gate, &ran),
+		];
+		let id = detach(&a, &ws, &args);
+		until("half of its output", || {
+			a.ok(&["jobs", "log", &id]).stdout.lines().count() as u32 == n / 2
+		});
+		super::failure::fault(on, "follow");
+		std::fs::write(&gate, "").unwrap();
+		until("the fault", || !on.path("faults/follow").exists());
+		let o = wait(&a, &[&id]);
+		assert_eq!(o.code, Some(3), "{}: {}{}", on.name, o.stdout, o.stderr);
+		counted(&a.ok(&["jobs", "log", &id]).stdout, n);
+		assert_eq!(
+			std::fs::read_to_string(ws.join("out.txt")).unwrap(),
+			format!("made {n}\n")
+		);
+		assert_eq!(lines(&ran).len(), 1, "it ran once");
+		assert!(
+			on.json(&["status"])["failures"]["faults"]
+				.to_string()
+				.contains("follow")
+		);
+	}
+}
+
+/// A job without files has its folder until its end, also past a daemon that stops in good order, and its results wait
+/// there for an origin that is away.
+#[test]
+fn a_job_keeps_its_own_folder_past_a_restart() {
+	let root = scratch();
+	let (a, b) = pair(root.path(), |_| ());
+	let _stop = Stopping(vec![&a, &b]);
+	start(&a, &b);
+	resumes(&a, &["b"]);
+	let (ws, gate) = (a.path("ws"), root.path().join("gate"));
+	std::fs::create_dir(&ws).unwrap();
+	let script = format!("echo first > one; echo go; {}; cat one > two", hold(&gate));
+	let args = ["--on", "b", "--no-inputs", "--out", "two", "--", "sh", "-c", &script];
+	let id = detach(&a, &ws, &args);
+	until("it to run", || a.ok(&["jobs", "log", &id]).stdout == "go\n");
+	let o = b.sc(&["daemon", "--restart"]);
+	assert!(o.code == Some(0) && !o.stderr.contains("cancels"), "{}", o.stderr);
+	crash(&a);
+	std::fs::write(&gate, "").unwrap();
+	until("b to hold it", || {
+		let jobs = b.json(&["jobs"]);
+		jobs.as_array().unwrap().iter().any(|j| j["state"] == "held")
+	});
+	b.ok(&["daemon", "--restart"]);
+	a.start();
+	let o = wait(&a, &[&id]);
+	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert_eq!(std::fs::read_to_string(ws.join("two")).unwrap(), "first\n");
+	let left = || {
+		let all = std::fs::read_dir(b.path("cache/ws")).into_iter().flatten().flatten();
+		all.flat_map(|o| std::fs::read_dir(o.path()).into_iter().flatten().flatten())
+			.any(|e| e.file_name().to_string_lossy().starts_with(".scratch-"))
+	};
+	until("its folder to go", || spools(&b).is_empty() && !left());
+}

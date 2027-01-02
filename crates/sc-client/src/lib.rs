@@ -218,12 +218,12 @@ pub fn spawn_daemon(paths: &Paths) -> Result<()> {
 	} else {
 		sc_config::os::shell(std::path::Path::new("sh"), &spawn)
 	};
-	let log = std::fs::OpenOptions::new()
-		.create(true)
-		.append(true)
-		.open(paths.log())
-		.with_context(|| format!("opening {}", paths.log().display()))?;
-	cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+	// A log that does not open (a full disk) is no reason to run nothing.
+	let log = || {
+		let f = std::fs::OpenOptions::new().create(true).append(true).open(paths.log());
+		f.map_or_else(|_| Stdio::null(), Stdio::from)
+	};
+	cmd.stdin(Stdio::null()).stdout(log()).stderr(log());
 	let mut child = sc_config::os::spawn_detached(&mut cmd).context("starting the daemon")?;
 	// `daemon --detach` returns once the daemon answers; reap it so no zombie is left behind.
 	std::thread::spawn(move || child.wait());

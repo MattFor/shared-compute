@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use sc_config::{ALL_GRANTS, Config, DialSpec, Grant, Paths, PeerConfig, Permission};
 use sc_mcp::{connect, unexpected};
-use sc_proto::api::{ApiRequest, ApiResponse};
+use sc_proto::api::{ApiRequest, ApiResponse, PRIORITY_MAX};
 use sc_proto::{ChatTarget, Notice, SessionAddr};
 use std::path::{Path, PathBuf};
 
@@ -356,8 +356,15 @@ enum Cmd {
 enum HandoffCmd {
 	/// Open every live session here on the best own machine now; the sessions here keep running (`[handoff]`).
 	Now,
-	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It keeps running here.
+	/// Hand one session over to NODE, or with this machine's own name to a fresh successor here. It ends with its turn
+	/// once the successor works.
 	To(HandoffTo),
+	/// Leave a session open that was to end after its handover.
+	Keep {
+		/// The session (AGENT:ID); default: the one this command runs in.
+		#[arg(long, value_name = "AGENT:ID")]
+		session: Option<String>,
+	},
 }
 
 #[derive(Debug, clap::Args)]
@@ -376,12 +383,24 @@ struct HandoffTo {
 	/// Agent to open; default: the session's own.
 	#[arg(long, value_name = "NAME")]
 	agent: Option<String>,
+	/// Model the successor starts with, as its agent names it; default: the one this session runs on where that is
+	/// known (Claude Code, Codex), else that machine's default.
+	#[arg(long, value_name = "NAME")]
+	model: Option<String>,
+	/// Stop after SECS without a sign of life of the target; default: `[handoff] wait_s`.
+	#[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(
+		sc_config::HANDOFF_WAIT_S.0..=sc_config::HANDOFF_WAIT_S.1
+	))]
+	wait: Option<u64>,
 	/// Start a new conversation from the record and the brief instead of resuming.
 	#[arg(long)]
 	fresh: bool,
 	/// Run no workspace pass first: the uncommitted work goes as a patch beside the record.
 	#[arg(long)]
 	no_sync: bool,
+	/// Leave this session open after the handover.
+	#[arg(long)]
+	keep: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -594,6 +613,11 @@ struct RunArgs {
 	/// Most jobs of the array at once (default: as many as the machines take).
 	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0)]
 	parallel: u32,
+	/// Start it before this machine's waiting detached jobs with a lower one (-100 to 100); equal ones take turns by
+	/// session.
+	#[arg(long, value_name = "N", requires = "detach", default_value_t = 0, allow_negative_numbers = true,
+		value_parser = clap::value_parser!(i32).range(-PRIORITY_MAX as i64..=PRIORITY_MAX as i64))]
+	priority: i32,
 	/// Print the output of a job on a group's node as it is, escape sequences included.
 	#[arg(long)]
 	raw: bool,
@@ -651,6 +675,10 @@ struct JobSetArgs {
 	/// Most jobs of the array at once (0: as many as the machines take); what runs goes on.
 	#[arg(long, value_name = "N", group = "change")]
 	parallel: Option<u32>,
+	/// Start it before this machine's waiting detached jobs with a lower one (-100 to 100).
+	#[arg(long, value_name = "N", group = "change", allow_negative_numbers = true,
+		value_parser = clap::value_parser!(i32).range(-PRIORITY_MAX as i64..=PRIORITY_MAX as i64))]
+	priority: Option<i32>,
 	/// Time limit from the start of the command: 90s, 10m, 2h (0: the machine's own).
 	#[arg(long, value_name = "DUR", group = "change", value_parser = parse_duration_or_0)]
 	timeout: Option<u64>,
@@ -985,6 +1013,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 		Cmd::Traffic { since } => cmds::traffic(&paths, since, json).await?,
 		Cmd::Handoff(HandoffCmd::Now) => return cmds::handoff(&paths, json).await,
 		Cmd::Handoff(HandoffCmd::To(to)) => return cmds::handoff_to(&paths, to, json).await,
+		Cmd::Handoff(HandoffCmd::Keep { session }) => return cmds::handoff_keep(&paths, session).await,
 		Cmd::Integrate {
 			agents: names,
 			write,
@@ -1034,7 +1063,17 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 			}
 		}
 		Cmd::Daemon { reload: true, .. } => return Ok(if reload(&paths).await { 0 } else { 1 }),
-		Cmd::Daemon { detach, .. } => sc_daemon::run_with_keepers(paths, detach).await?,
+		Cmd::Daemon { detach: true, .. } => sc_daemon::run_with_keepers(paths, true).await?,
+		// Nobody else starts this one again after a crash.
+		Cmd::Daemon {
+			foreground, detached, ..
+		} if detached || !foreground => {
+			return sc_daemon::supervise(&paths).await;
+		}
+		Cmd::Daemon { .. } => {
+			sc_daemon::on_panic(&paths);
+			sc_daemon::run_with_keepers(paths, false).await?
+		}
 		Cmd::Link { from } => link(&paths, &from).await?,
 		Cmd::Mcp => sc_mcp::serve(paths).await?,
 		Cmd::Hook { .. } => {} // handled before parsing
@@ -1342,6 +1381,9 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 	let mut c = match tokio::time::timeout_at(deadline, connect(paths, false)).await {
 		Ok(Ok(c)) => c,
 		Ok(Err(_)) => {
+			if !restart {
+				sc_daemon::stay_stopped(paths);
+			}
 			println!("not running");
 			return Ok(false);
 		}
@@ -1384,6 +1426,7 @@ async fn stop_daemon_with_wait(paths: &Paths, wait: std::time::Duration, restart
 		}
 	}
 	if stop {
+		sc_daemon::stay_stopped(paths);
 		// Stopping cancels every job still running from or on this node: say so before it happens.
 		if let ApiResponse::JobList { jobs } = listed {
 			say_cancelled(&jobs, "stopping");

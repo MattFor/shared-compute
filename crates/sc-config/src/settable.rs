@@ -33,30 +33,46 @@ pub struct Key {
 	pub name: &'static str,
 	/// Its values.
 	pub kind: Kind,
+	/// 0 or `false` switches off what it bounds: no MCP tool switches that on again.
+	pub shuts: bool,
 }
 
+/// A key whose 0 or `false`, if it takes one, has another meaning than off.
 const fn key_of(name: &'static str, kind: Kind) -> Key {
-	Key { name, kind }
+	Key {
+		name,
+		kind,
+		shuts: false,
+	}
+}
+
+/// A key whose 0 or `false` means off.
+const fn shuts(name: &'static str, kind: Kind) -> Key {
+	Key {
+		name,
+		kind,
+		shuts: true,
+	}
 }
 
 const NOTES_CAP: i64 = NOTES_CAP_MAX as i64;
 
-/// Every settable key. A running daemon applies each one at once. A value that turns a protection off (a 0 that means no limit, a huge size) is outside the
-/// bounds, unless the docs give it a meaning of its own: `jobs.cpus_per_job`, `jobs.min_mem_mb`, `jobs.max_load` and
-/// `files.keep_days` take 0.
+/// Every settable key. A running daemon applies each one at once. A value that turns a protection off (a 0 that means
+/// no limit, a huge size) is outside the bounds, unless the docs give it a meaning of its own: `jobs.cpus_per_job`,
+/// `jobs.min_mem_mb`, `jobs.max_load` and `files.keep_days` take 0.
 pub const KEYS: &[Key] = &[
 	key_of("jobs.admit", Choice(&["slots", "load"])),
-	key_of("jobs.max_jobs", Int(0, 1024)),
-	key_of("jobs.pending_per_origin", Int(0, 1024)),
-	key_of("jobs.pending_jobs", Int(0, 4096)),
-	key_of("jobs.pending_manifest_mb", Int(0, 4096)),
+	shuts("jobs.max_jobs", Int(0, 1024)),
+	shuts("jobs.pending_per_origin", Int(0, 1024)),
+	shuts("jobs.pending_jobs", Int(0, 4096)),
+	shuts("jobs.pending_manifest_mb", Int(0, 4096)),
 	key_of("jobs.cpus_per_job", Int(0, 1024)),
 	key_of("jobs.max_cpus_per_job", Int(0, 1024)),
 	key_of("jobs.enforce_mem", Bool),
 	key_of("jobs.nice", Int(0, 19)),
-	key_of("jobs.auto_place", Bool),
-	key_of("jobs.max_upload_mb", Int(0, 65_536)),
-	key_of("jobs.max_download_mb", Int(0, 65_536)),
+	shuts("jobs.auto_place", Bool),
+	shuts("jobs.max_upload_mb", Int(0, 65_536)),
+	shuts("jobs.max_download_mb", Int(0, 65_536)),
 	key_of("jobs.orphan_grace_s", Int(10, 86_400)),
 	key_of("jobs.lost_after_s", Int(0, 604_800)),
 	key_of("jobs.detach_grace_s", Int(60, 604_800)),
@@ -64,46 +80,50 @@ pub const KEYS: &[Key] = &[
 	key_of("jobs.detach_held_jobs", Int(1, 65_536)),
 	key_of("jobs.detach_min_free_gb", Int(1, 65_536)),
 	key_of("jobs.detach_days", Int(1, 3650)),
-	key_of("jobs.resume", Bool),
+	shuts("jobs.resume", Bool),
 	key_of("jobs.max_runtime_s", Int(60, 604_800)),
 	key_of("jobs.weight", Float(0.1, 100.0)),
-	key_of("jobs.workspace_max_gb", Int(0, 16_384)),
+	shuts("jobs.workspace_max_gb", Int(0, 16_384)),
 	key_of("jobs.min_mem_mb", Int(0, 1_048_576)),
 	key_of("jobs.max_load", Float(0.0, 4096.0)),
-	key_of("limits.chat_per_hour", Int(0, 100_000)),
-	key_of("limits.chat_mb_per_hour", Int(0, 1024)),
+	shuts("limits.chat_per_hour", Int(0, 100_000)),
+	shuts("limits.chat_mb_per_hour", Int(0, 1024)),
 	key_of("limits.chat_text_kb", Int(1, 1024)),
-	key_of("limits.unread_per_node", Int(0, 100_000)),
-	key_of("limits.unread_per_group", Int(0, 100_000)),
-	key_of("limits.files_mb_per_node", Int(0, 65_536)),
-	key_of("limits.notices_per_minute", Int(0, 600)),
+	shuts("limits.unread_per_node", Int(0, 100_000)),
+	shuts("limits.unread_per_group", Int(0, 100_000)),
+	shuts("limits.files_mb_per_node", Int(0, 65_536)),
+	shuts("limits.notices_per_minute", Int(0, 600)),
 	key_of("limits.notify_commands", Int(1, 16)),
-	key_of("files.max_mb", Int(0, 65_536)),
-	key_of("files.max_files", Int(0, 1_000_000)),
+	shuts("handoff.battery_percent", Int(0, 100)),
+	key_of("handoff.wait_s", Int(5, 55)),
+	key_of("handoff.follow_days", Int(1, 90)),
+	key_of("handoff.transcript_mb", Int(1, 512)),
+	shuts("files.max_mb", Int(0, 65_536)),
+	shuts("files.max_files", Int(0, 1_000_000)),
 	key_of("files.keep_days", Int(0, 3650)),
-	key_of("stash.max_gb", Int(0, 65_536)),
+	shuts("stash.max_gb", Int(0, 65_536)),
 	key_of("stash.min_free_gb", Int(1, 65_536)),
-	key_of("notes.enabled", Bool),
-	key_of("notes.per_project", Int(0, NOTES_CAP)),
-	key_of("notes.total", Int(0, NOTES_CAP)),
+	shuts("notes.enabled", Bool),
+	shuts("notes.per_project", Int(0, NOTES_CAP)),
+	shuts("notes.total", Int(0, NOTES_CAP)),
 	key_of("notes.tombstones", Int(0, NOTES_CAP)),
 	key_of("notes.tombstone_days", Int(1, 3650)),
-	key_of("notes.per_peer_hour", Int(0, 100_000)),
-	key_of("workspace.hint", Bool),
+	shuts("notes.per_peer_hour", Int(0, 100_000)),
+	shuts("workspace.hint", Bool),
 	key_of("workspace.folders", Folders),
 	key_of("workspace.interval_s", Int(10, 86_400)),
-	key_of("workspace.max_file_mb", Int(0, 65_536)),
-	key_of("workspace.max_files", Int(0, 1_000_000)),
-	key_of("workspace.max_total_mb", Int(0, 1_048_576)),
+	shuts("workspace.max_file_mb", Int(0, 65_536)),
+	shuts("workspace.max_files", Int(0, 1_000_000)),
+	shuts("workspace.max_total_mb", Int(0, 1_048_576)),
 	key_of("workspace.bin_days", Int(1, 365)),
-	key_of("workspace.bin_mb", Int(0, 1_048_576)),
-	key_of("workspace.conflicts_max", Int(0, 10_000)),
-	key_of("wake.notice", Bool),
+	shuts("workspace.bin_mb", Int(0, 1_048_576)),
+	shuts("workspace.conflicts_max", Int(0, 10_000)),
+	shuts("wake.notice", Bool),
 	key_of("wake.min_gap_s", Int(10, 3600)),
-	key_of("wake.per_hour", Int(0, 120)),
+	shuts("wake.per_hour", Int(0, 120)),
 	key_of("wake.unattended", Int(1, 1000)),
-	key_of("hints.pressure", Bool),
-	key_of("notify.on_agent_finish", Bool),
+	shuts("hints.pressure", Bool),
+	shuts("notify.on_agent_finish", Bool),
 	key_of("presence.source", Choice(&["x11", "ioreg", "command", "none"])),
 	key_of("presence.active_s", Int(10, 86_400)),
 	key_of("presence.remote_clients", Words),
@@ -155,6 +175,15 @@ pub fn show(v: Option<&toml::Value>) -> String {
 }
 
 impl Key {
+	/// Whether `cfg` switches off what this key bounds.
+	pub fn is_off(&self, cfg: &Config) -> bool {
+		self.shuts
+			&& matches!(
+				current(cfg, self.name),
+				Some(toml::Value::Integer(0) | toml::Value::Boolean(false))
+			)
+	}
+
 	/// `text` as a value of this key: TOML (`4096`, `true`, `["~/src"]`) or a bare word; a list may also be given as
 	/// names joined by commas.
 	pub fn parse(&self, text: &str) -> Result<Value> {
@@ -350,6 +379,32 @@ mod tests {
 		}
 		let text = std::fs::read_to_string(&f).unwrap();
 		assert!(text.starts_with("# keep me\n"), "comments stay: {text}");
+	}
+
+	/// A new key that takes 0 or `false` has to say here, or in the table, what that means.
+	#[test]
+	fn only_these_keys_give_0_or_false_another_meaning_than_off() {
+		let zero = |k: &&Key| match k.kind {
+			Int(a, b) => (a..=b).contains(&0),
+			Float(a, b) => (a..=b).contains(&0.0),
+			k => k == Bool,
+		};
+		let open: Vec<&str> = KEYS.iter().filter(zero).filter(|k| !k.shuts).map(|k| k.name).collect();
+		let want = [
+			"jobs.cpus_per_job",
+			"jobs.max_cpus_per_job",
+			// On, it only holds jobs back.
+			"jobs.enforce_mem",
+			"jobs.nice",
+			"jobs.lost_after_s",
+			"jobs.min_mem_mb",
+			"jobs.max_load",
+			"files.keep_days",
+			"notes.tombstones",
+			"presence.priority",
+		];
+		assert_eq!(open, want);
+		assert!(KEYS.iter().filter(|k| k.shuts).all(|k| zero(&k)));
 	}
 
 	#[test]

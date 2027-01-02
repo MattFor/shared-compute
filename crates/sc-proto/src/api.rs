@@ -104,6 +104,15 @@ pub enum ApiRequest {
 		/// environment value.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		reason: Option<String>,
+		/// The model the session runs on, when the hook's input names it.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		model: Option<String>,
+		/// Background tasks and scheduled prompts the session still has, when a stop hook's input names them.
+		#[serde(default)]
+		background: u32,
+		/// The event shows that the session's model did something: a tool ran, or a turn ended with an answer.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		worked: bool,
 	},
 	/// A native wake waiter for `session` (DESIGN.md, Agents, Wake): answers `Woken` once the session may be woken
 	/// for a message, or `End` when it is replaced, its session ended, wake is off or `wait_s` passed.
@@ -120,6 +129,9 @@ pub enum ApiRequest {
 		/// Wall clock (ms) of the hook event that started the waiter: a hook report newer than it keeps its activity.
 		#[serde(default)]
 		at_ms: u64,
+		/// As in `Register`.
+		#[serde(default)]
+		background: u32,
 	},
 	/// A waiter found that its agent runs it in the foreground, where it would hold the session: it ends, and native
 	/// wake is off for this session (said in the log and in `Status`).
@@ -348,6 +360,20 @@ pub enum ApiRequest {
 		brief: String,
 		/// Bring the folder in step with a workspace pass first, where both nodes allow it.
 		sync: bool,
+		/// The model to start the agent with; `None`: the old session's, when known.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		model: Option<String>,
+		/// Seconds without a sign of life of the target after which it stops; `None`: `[handoff] wait_s`.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		wait_s: Option<u64>,
+		/// Leave the old session open.
+		#[serde(default)]
+		keep: bool,
+	},
+	/// Leave a session open that was to end after its handover; answers `Ok`.
+	HandoffKeep {
+		/// The session.
+		session: SessionAddr,
 	},
 	/// Take no new jobs here (`on`), or take them again; running ones go on. Until the daemon restarts.
 	Drain {
@@ -488,6 +514,9 @@ pub enum ApiResponse {
 		opened: Vec<crate::handoff::Opened>,
 		/// Why nothing moved, when nothing did.
 		note: String,
+		/// What becomes of the old session of a `HandoffTo`, in words; empty otherwise.
+		#[serde(default, skip_serializing_if = "String::is_empty")]
+		old: String,
 	},
 	/// One event of a stash operation.
 	StashEvent(StashEvent),
@@ -672,6 +701,59 @@ pub struct StatusInfo {
 	/// Parts of the config that the daemon read again and applies only after a restart.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub restart_for: Vec<String>,
+	/// What went wrong with the daemon itself; absent when nothing did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub failures: Option<Box<Failures>>,
+}
+
+/// What `status` and `doctor` tell of a daemon that failed, or of a part of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Failures {
+	/// How the last daemon that ended uncleanly did so, for a week.
+	pub crash: Option<Crash>,
+	/// Panics that ended only a job, a link or a request of this daemon, or made a part of it start again: the newest.
+	pub faults: Vec<String>,
+	/// State that did not read: files put aside, and detached jobs left as they are.
+	pub damaged: Vec<String>,
+}
+
+/// A daemon that ended without being asked to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crash {
+	/// When it started.
+	pub started_ms: u64,
+	/// The last sign of it on disk, or its end when its supervisor saw that.
+	pub ended_ms: u64,
+	/// Why, as far as anything says so.
+	pub why: String,
+	/// Jobs it ran or had asked for that no later daemon took up.
+	pub lost: Vec<String>,
+	/// Unclean ends in a row, each within an hour of the one before.
+	pub times: u32,
+	/// Its supervisor does not start it again.
+	pub gave_up: bool,
+}
+
+impl Crash {
+	/// Why, how often and what was lost, in words.
+	pub fn text(&self) -> String {
+		const NAMED: usize = 5;
+		let mut s = self.why.clone();
+		if self.times > 1 {
+			s += &format!("; {} times in a row", self.times);
+		}
+		if self.gave_up {
+			s += "; it ended too often, so nothing started it again";
+		}
+		if !self.lost.is_empty() {
+			let named = self.lost.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+			let more = if self.lost.len() > NAMED { ", …" } else { "" };
+			s += &format!("; {} jobs lost: {named}{more}", self.lost.len());
+		}
+		s
+	}
 }
 
 /// Whether peers on other networks can reach this node through its hub.
@@ -1001,7 +1083,14 @@ pub struct Detach {
 	pub lost_after_s: Option<u64>,
 	/// Detached jobs and arrays of this node that must end with exit code 0 before this one starts.
 	pub after: Vec<JobId>,
+	/// The session gets no message; the job still counts as its own.
+	pub quiet: bool,
+	/// Places before this node's waiting jobs with a lower one; at most [`PRIORITY_MAX`] either way.
+	pub priority: i32,
 }
+
+/// Highest `Detach.priority`; the lowest is its negative.
+pub const PRIORITY_MAX: i32 = 100;
 
 /// What `JobSet` changes of a job that did not end; `None` leaves it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1102,8 @@ pub struct JobChange {
 	pub lost_after_s: Option<u64>,
 	/// `Detach.parallel`.
 	pub parallel: Option<u32>,
+	/// `Detach.priority`.
+	pub priority: Option<i32>,
 	/// Seconds its command may run, from its start; 0: the node's own limit.
 	pub timeout_s: Option<u64>,
 	/// Whether its session gets a message when it ends.

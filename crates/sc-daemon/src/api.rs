@@ -84,13 +84,20 @@ pub(crate) async fn serve(node: Arc<Node>, stream: ServerStream) {
 			}
 			return;
 		}
-		if handle(&node, req, &mut r, &mut w).await.is_err() {
-			return;
+		match sc_config::fault::caught(handle(&node, req, &mut r, &mut w)).await {
+			Ok(Ok(())) => {}
+			Ok(Err(_)) => return,
+			Err(why) => {
+				// The answer may be half written: after this line, the connection ends.
+				let _ = send(&mut w, &error(why)).await;
+				return;
+			}
 		}
 	}
 }
 
 async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut OwnedWriteHalf) -> std::io::Result<()> {
+	sc_config::fault::inject("api");
 	let answer = match req {
 		ApiRequest::Status => ApiResponse::Status(node.status()),
 		ApiRequest::Nodes => ApiResponse::Nodes { nodes: node.nodes() },
@@ -168,6 +175,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			person,
 			notes,
 			reason,
+			model,
+			background,
+			worked,
 		} => {
 			if let Some(r) = reason {
 				tracing::debug!(agent = %session.agent, "hook found no agent process: {}", sc_config::text::one_line(&r, 200));
@@ -190,8 +200,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			crate::wake::ensure_started_ms(&mut session, existing.as_ref());
 			match node.register(session.clone()) {
 				Ok(()) => {
-					crate::handoff::seen(node, &session, pane.as_ref(), person);
+					crate::handoff::seen(node, &session, pane.as_ref(), worked, person);
 					crate::wake::report(node, &session, activity, pane, person);
+					{
+						let (mut w, key) = (lock(&node.wake), (session.agent.clone(), session.id.clone()));
+						w.set_background(&key, background);
+						if let Some(m) = model {
+							w.set_model(&key, m);
+						}
+					}
 					crate::handoff::poke(node);
 					let hint = hint.and_then(|sub| crate::hint::for_session(node, &session, &sub));
 					match hint {
@@ -213,7 +230,15 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			pane,
 			wait_s,
 			at_ms,
-		} => crate::wake::waiter(node, session, activity, pane, wait_s, at_ms, r).await,
+			background,
+		} => {
+			let event = crate::wake::WaiterEvent {
+				activity,
+				at_ms,
+				background,
+			};
+			crate::wake::waiter(node, session, event, pane, wait_s, r).await
+		}
 		ApiRequest::WaiterForeground { session, at_ms } => {
 			crate::wake::foreground(node, &session, at_ms);
 			ApiResponse::Ok
@@ -413,6 +438,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 			fresh,
 			brief,
 			sync,
+			model,
+			wait_s,
+			keep,
 		} => {
 			let session = match crate::handoff::session_here(node, &session) {
 				Ok(s) => s,
@@ -425,6 +453,9 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				fresh,
 				brief,
 				sync,
+				model,
+				wait_s,
+				keep,
 			};
 			let (tx, mut rx) = mpsc::channel(16);
 			// A task of its own: a client that goes away does not stop a handover half way.
@@ -434,10 +465,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				send(w, &ApiResponse::Note { message }).await?;
 			}
 			match task.await {
-				Ok(Ok(o)) => ApiResponse::Handoff {
+				Ok(Ok((o, old))) => ApiResponse::Handoff {
 					target: o.node.clone(),
 					opened: vec![o],
 					note: String::new(),
+					old,
 				},
 				Ok(Err(e)) => error(e.why),
 				Err(e) => error(format!("the handover stopped: {e}")),
@@ -449,7 +481,11 @@ async fn handle(node: &Arc<Node>, req: ApiRequest, r: &mut Reader, w: &mut Owned
 				target: m.target,
 				opened: m.opened,
 				note: m.note,
+				old: String::new(),
 			}
+		}
+		ApiRequest::HandoffKeep { session } => {
+			crate::handoff::keep_open(node, &session).map_or_else(error, |()| ApiResponse::Ok)
 		}
 		ApiRequest::Shutdown => {
 			send(w, &ApiResponse::Ok).await?;
@@ -1002,6 +1038,8 @@ async fn follow(
 		started,
 	} = seen;
 	let (mut code, mut used, mut gone) = (None, (None, None), false);
+	// A panic below leaves nobody to follow the job: it is cancelled.
+	let _panics = Followed(node, id);
 	loop {
 		tokio::select! {
 			ev = rx.recv() => {
@@ -1088,6 +1126,17 @@ async fn follow(
 	// The client has the end (or is gone) and the kept results are recorded: the executor may let the job go.
 	node.origin.ended(job, sent.is_ok()).await;
 	sent
+}
+
+/// Cancels its job when a panic ends the task of its client.
+struct Followed<'a>(&'a Node, JobId);
+
+impl Drop for Followed<'_> {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			self.0.origin.cancel(self.1);
+		}
+	}
 }
 
 /// Put what the executor of `job` kept for it into this node's stash records.

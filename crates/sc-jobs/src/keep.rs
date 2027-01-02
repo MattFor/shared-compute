@@ -11,7 +11,7 @@ use sc_proto::{JobId, JobMsg, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -482,6 +482,16 @@ impl View {
 		let cg = cg.map(|c| c.of_job(&job.to_string()));
 		// No child of this daemon: its lock says when it ended.
 		Self::of(dir, cg, control, limit, watch::channel(false).1)
+	}
+
+	/// Read the index again from its start.
+	pub(crate) fn rewind(&mut self) -> Result<()> {
+		let mut head = [0; HEAD as usize];
+		self.index.seek(SeekFrom::Start(0))?;
+		self.index.read_exact(&mut head)?;
+		(self.pos, self.out) = (HEAD, u64::from_le_bytes(head));
+		self.rest.clear();
+		Ok(())
 	}
 
 	/// Go on behind what a daemon before this one took of the index.

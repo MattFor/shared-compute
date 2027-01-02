@@ -33,6 +33,12 @@ then `shared-compute init`. To start the daemon at login, macOS uses the launchd
 [register-task.ps1](../packaging/windows/register-task.ps1) registers (also in the release archive). Without autostart
 the CLI starts the daemon the first time it is needed.
 
+A daemon that fails starts again by itself, whatever started it. `shared-compute status` and `doctor` then say for a
+week when it ended, why, and which jobs were lost. They also name state files that did not read: those are kept in
+`damaged/` in the state folder. After 6 failures in a row, each within a minute of its start, the daemon stays down;
+`doctor` and `daemon.log` say why. After an update of shared-compute, `doctor` warns when the installed systemd unit is
+older than the shipped one: `scripts/install PATH --autostart systemd` replaces it.
+
 ## Joining machines
 
 `shared-compute init` (or `shared-compute join-line` later) prints a machine's name and key. On each machine, list
@@ -437,8 +443,12 @@ for `jobs.lost_after_s` (5 minutes), or for the time `--lost-after` gives (`--lo
 comes back, also when its machine does. Without a retry left the job waits for its machine, up to `jobs.detach_grace_s`.
 Its session then gets one message with the command that runs the job elsewhere at once.
 
-`jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`, `--timeout` and
-`--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
+`jobs set ID` changes a job that did not end, without a stop: `--retries`, `--lost-after`, `--parallel`,
+`--priority`, `--timeout` and `--tell` or `--quiet`. It holds at once and prints what holds now. `--timeout` also takes a job that is not detached.
+
+Sessions take turns when their detached jobs wait for a slot, so a long array does not hold up another session's job.
+`--priority N` (-100 to 100, default 0) puts a job before all with a lower one, which wait as long as such jobs fill the
+slots. It stops nothing that runs, and counts only among the jobs of this machine.
 
 `--after ID` starts the job once job or array ID ended with 0, and may be given more than once. When ID ends otherwise,
 the job fails without a run.
@@ -605,9 +615,18 @@ for this one, tmux and the agent. The project folder goes in a workspace pass wh
 the record names.
 
 - Outside an agent session, `--session AGENT:ID` names the one to hand over (`shared-compute sessions`).
-- The old session keeps running: close it when it is no longer needed. Its unread and later messages go to the successor
-  for 7 days, until a person types in the old one.
+- The old session ends by itself once the successor has used a tool or answered, and its own turn is over. Its pane and
+  the shell in it stay, and `claude --resume ID` opens it again. `--keep` leaves it open, and so does
+  `shared-compute handoff keep` until it ends.
+- It stays open when a person types in it, when background work still runs in it, when the successor did nothing within 5
+  minutes or ended, or when the daemon here starts again before the end. A message in it and a notice then say why. Only
+  a Claude Code session in a tmux pane ends by itself, and none on Windows; the command says which it is.
+- Unread and later messages of the old session go to the successor for 7 days, until a person types in the old one.
 - When something fails, the command says at which step, the old session is as it was, and the command can run again.
+- `--model NAME` picks the model the successor starts with. Without it, a Claude Code or Codex session keeps the one it
+  runs on.
+- When the other machine stays silent for 15 s, the handover stops and says so: nothing here changed. `--wait SECS` (5 to
+  55) sets another time for one call, and `shared-compute config set handoff.wait_s SECS` for all.
 - `shared-compute handoff now` moves every live session to the best own machine the same way.
 
 The record is `record.md` in the folder of the handover under `handoff/` in the state folder. The first prompt of the

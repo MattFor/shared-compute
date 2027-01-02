@@ -44,6 +44,10 @@ struct Sess {
 	/// Its agent process.
 	pid: Option<u32>,
 	pane: Option<Pane>,
+	/// The model it runs on, as its hooks last named it.
+	model: Option<String>,
+	/// Background tasks and scheduled prompts it had at its last stop event.
+	background: u32,
 	/// The live waiter's number.
 	waiter: Option<u64>,
 	/// Wakes within the last hour, oldest first.
@@ -68,6 +72,8 @@ impl Sess {
 			at_ms: 0,
 			pid: None,
 			pane: None,
+			model: None,
+			background: 0,
 			waiter: None,
 			wakes: VecDeque::new(),
 			boot: None,
@@ -229,6 +235,32 @@ impl Wake {
 	/// A session's tmux pane and when its hooks last reported (wall clock, ms), as handoff stages it.
 	pub(crate) fn seen(&self, k: &Key) -> Option<(Option<Pane>, u64)> {
 		self.sessions.get(k).map(|s| (s.pane.clone(), s.at_ms))
+	}
+
+	/// When the session's last turn ended (wall clock, ms) and the background work it then had; `None` while one runs,
+	/// and when its hooks did not say. A start event is no end: a compaction in the middle of a turn fires one.
+	pub(crate) fn turn_over(&self, k: &Key) -> Option<(u64, u32)> {
+		let s = self.sessions.get(k).filter(|s| s.activity == Activity::Stopped)?;
+		Some((s.at_ms, s.background))
+	}
+
+	/// A hook event of session `k` named its background work.
+	pub(crate) fn set_background(&mut self, k: &Key, n: u32) {
+		if let Some(s) = self.sessions.get_mut(k) {
+			s.background = n;
+		}
+	}
+
+	/// The model a session runs on, when its hooks named it.
+	pub(crate) fn model(&self, k: &Key) -> Option<String> {
+		self.sessions.get(k)?.model.clone()
+	}
+
+	/// A hook of session `k` named its model.
+	pub(crate) fn set_model(&mut self, k: &Key, model: String) {
+		if let Some(s) = self.sessions.get_mut(k).filter(|_| sc_agents::plain_model(&model)) {
+			s.model = Some(model);
+		}
 	}
 
 	/// Why native wake was last found off here, for `status`.
@@ -437,22 +469,32 @@ fn last_note(cfg: &WakeConfig) -> String {
 	)
 }
 
-/// Serve one `Waiter`: wait until the session may be woken and answer `Woken`, or answer `End`. `at_ms`: when its
-/// hook event fired (wall clock).
+/// The hook event that started a waiter.
+pub(crate) struct WaiterEvent {
+	pub activity: Activity,
+	/// When it fired (wall clock).
+	pub at_ms: u64,
+	pub background: u32,
+}
+
+/// Serve one `Waiter`: wait until the session may be woken and answer `Woken`, or answer `End`.
 pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 	node: &Arc<Node>,
 	mut session: SessionInfo,
-	activity: Activity,
+	event: WaiterEvent,
 	pane: Option<Pane>,
 	wait_s: u64,
-	at_ms: u64,
 	r: &mut R,
 ) -> ApiResponse {
+	let WaiterEvent {
+		activity,
+		at_ms,
+		background,
+	} = event;
 	let has_native = sc_agents::adapter(&session.agent).is_some_and(|a| !a.wake_events().is_empty());
 	let cfg = node.cfg();
 	// Only for a live process of the agent whose own session record names this session.
-	if !cfg.wake.native
-		|| !has_native
+	if !has_native
 		|| activity == Activity::Working
 		|| !runs_agent(&session.agent, session.pid)
 		|| !session
@@ -470,6 +512,8 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 	if !lock(&node.wake).room_for_waiter(&key) || node.register(session.clone()).is_err() {
 		return ApiResponse::End;
 	}
+	// The stop hook of an agent with waiters is the waiter alone. Its turn ended with an answer (`sc_agents::worked`).
+	crate::handoff::seen(node, &session, pane.as_ref(), activity == Activity::Stopped, false);
 	let me = {
 		let mut w = lock(&node.wake);
 		let r = Report {
@@ -480,9 +524,14 @@ pub(crate) async fn waiter<R: AsyncBufRead + Unpin>(
 			person: false,
 			waiter: true,
 		};
-		// Reported even when this waiter ends below: a session woken too often in a row is idle, for its notice.
+		// Reported even when this waiter ends below: a session woken too often in a row is idle, for its notice, and
+		// one that was handed over ends with its turn.
 		w.report(key.clone(), r);
-		let capped = w.sessions.get(&key).is_none_or(|s| s.capped(&cfg.wake));
+		// Not what a later event said since.
+		if w.turn_over(&key).is_some_and(|(at, _)| at == at_ms) {
+			w.set_background(&key, background);
+		}
+		let capped = !cfg.wake.native || w.sessions.get(&key).is_none_or(|s| s.capped(&cfg.wake));
 		// A stop waiter in the background: its agent no longer runs waiters in the foreground.
 		if !capped && activity == Activity::Stopped && w.foreground.as_ref().is_some_and(|((a, _), _)| *a == key.0) {
 			w.foreground = None;
@@ -784,6 +833,21 @@ mod tests {
 			pane: None,
 			person: false,
 			waiter: false,
+		}
+	}
+
+	#[test]
+	fn a_compaction_within_a_turn_does_not_end_it() {
+		let (mut w, k) = (Wake::default(), ("claude".to_string(), "s".to_string()));
+		for (activity, over) in [
+			(Activity::Started, false),
+			(Activity::Working, false),
+			(Activity::Started, false),
+			(Activity::Working, false),
+			(Activity::Stopped, true),
+		] {
+			w.report(k.clone(), hook(activity, None));
+			assert_eq!(w.turn_over(&k).is_some(), over, "{activity:?}");
 		}
 	}
 

@@ -201,6 +201,9 @@ fn cbor_and_every_wire_body_handle_hostile_bytes() {
 			person: true,
 			notes: true,
 			reason: Some("no codex process above the hook".into()),
+			model: Some("opus[1m]".into()),
+			background: 0,
+			worked: false,
 		}),
 	];
 

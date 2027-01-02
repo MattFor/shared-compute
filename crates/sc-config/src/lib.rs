@@ -77,6 +77,26 @@ impl Paths {
 	pub fn socket(&self) -> PathBuf {
 		self.run_dir.join("daemon.sock")
 	}
+	/// What the running daemon writes of itself: read by the next one when this one ends uncleanly.
+	pub fn run_record(&self) -> PathBuf {
+		self.state_dir.join("daemon.run.json")
+	}
+	/// Why the daemon ended itself (`fault::vital`).
+	pub fn fault(&self) -> PathBuf {
+		self.state_dir.join("daemon.fault")
+	}
+	/// How the last daemon that ended uncleanly did so.
+	pub fn last_crash(&self) -> PathBuf {
+		self.state_dir.join("last-crash.json")
+	}
+	/// Touched by `daemon --stop`: no supervisor starts a daemon again after it.
+	pub fn stop_asked(&self) -> PathBuf {
+		self.state_dir.join("daemon.stop")
+	}
+	/// Files of the state folder that did not read, put aside.
+	pub fn damaged(&self) -> PathBuf {
+		self.state_dir.join("damaged")
+	}
 	/// Raw mesh links from other nodes on this machine (`DialSpec::Unix`).
 	pub fn link_socket(&self) -> PathBuf {
 		self.run_dir.join("link.sock")
@@ -177,6 +197,7 @@ pub fn home_dir() -> Result<PathBuf> {
 	os::home_dir().ok_or_else(|| anyhow!("HOME is not set"))
 }
 
+pub mod fault;
 pub mod os;
 
 pub use os::{check_owned, set_mode};
@@ -584,7 +605,16 @@ pub struct HandoffConfig {
 	/// The permission mode a moved Claude Code session starts in: `settings` (this machine's Claude Code default) or
 	/// one of [`CLAUDE_MODES`]. Claude Code would else take the mode its transcript recorded on the source.
 	pub claude_permission_mode: String,
+	/// How long `handoff to` goes on without a sign of life of the target ([`HANDOFF_WAIT_S`]).
+	pub wait_s: u64,
+	/// Days in which messages for a session that was handed over go to its successor.
+	pub follow_days: u64,
+	/// Longest transcript, in MB, that this node sends or takes.
+	pub transcript_mb: u64,
 }
+
+/// What `[handoff] wait_s` and `handoff to --wait` take: below the minute in which a target still acts on a plan.
+pub const HANDOFF_WAIT_S: (u64, u64) = (5, 55);
 
 impl Default for HandoffConfig {
 	fn default() -> Self {
@@ -596,6 +626,9 @@ impl Default for HandoffConfig {
 			session: String::new(),
 			command: String::new(),
 			claude_permission_mode: "settings".into(),
+			wait_s: 15,
+			follow_days: 7,
+			transcript_mb: 64,
 		}
 	}
 }
@@ -1231,6 +1264,15 @@ impl Config {
 		}
 		if h.battery_percent > 100 {
 			bail!("[handoff] battery_percent must be 0 to 100")
+		}
+		for (key, v, (min, max)) in [
+			("wait_s", h.wait_s, HANDOFF_WAIT_S),
+			("follow_days", h.follow_days, (1, 90)),
+			("transcript_mb", h.transcript_mb, (1, 512)),
+		] {
+			if !(min..=max).contains(&v) {
+				bail!("[handoff] {key} must be {min} to {max}")
+			}
 		}
 		if !is_tmux_session(&h.tmux_session) {
 			bail!("[handoff] tmux_session must be 1 to 64 letters, digits, '_', '-' or '.'")

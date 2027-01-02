@@ -124,7 +124,8 @@ shared-compute push NODE PATH...            # files into NODE's received folder
 shared-compute pull NODE PATH [DEST]        # a file or folder from NODE (a job there: needs `jobs`)
 shared-compute notify "title" "body"        # a notice on the machine the user sits at
 shared-compute presence --active            # `here`, the active node's name, or nothing (nobody, or not certain)
-shared-compute handoff to NODE --brief "text"   # this session's work to a successor there, or here (own name)
+shared-compute handoff to NODE --brief "text"   # this session's work to a successor there, or here (own name);
+                                                # this session then ends with its turn (--keep: it stays open)
 shared-compute note add "fact"              # a note for this folder's project (--global: the whole mesh)
 shared-compute note find TERM...            # notes of every project holding every term
 ```
@@ -181,13 +182,14 @@ when the agent closes it, the daemon stops the job.
 
 `run_job` with `detach: true` hands the job to the daemon instead ([guide.md](guide.md#detached-jobs-and-arrays)): the
 call returns its id at once, and the job outlives the server, the session and the daemon. `retries`, `lost_after_s`,
-`items` (an array: one job for each), `parallel` and `after` (ids of jobs that must end with 0 first) go with it. The
+`items` (an array: one job for each), `parallel`, `priority` and `after` (ids of jobs that must end with 0 first) go with it. The
 session gets one message at the end. `job_result`, `list_jobs`, `adjust_job` and `cancel_job` take its id from any
 session. Like every job of an MCP tool it never runs on this node, also after a daemon restart or a lost run.
 
 `settings` reads and sets what `config set` does, by the same table of keys and bounds, in the sections `jobs`,
-`handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list and every other section. The daemon logs
-each change with the old and the new value.
+`handoff`, `files`, `stash`, `notes` and `workspace`. It refuses a folder list, every other section, and a key that is
+off (`0` or `false`), which only `config set` switches on again. The daemon logs each change with the old and the new
+value.
 
 `send_message` with `group` sends to every machine of that group; `to` then names at most an agent. It first asks
 the daemon for its groups, so an unknown group, or a daemon from before groups, is refused instead of the message

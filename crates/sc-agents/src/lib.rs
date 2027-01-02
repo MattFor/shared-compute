@@ -7,7 +7,7 @@ use sc_proto::api::{Activity, InboxItem, Pane};
 use sc_proto::{SessionInfo, now_ms};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
-use std::io::{BufRead, Read, Seek};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// One coding agent.
@@ -135,15 +135,17 @@ pub fn agent_names() -> Vec<&'static str> {
 /// (a UUID) where the agent takes one (Claude Code). Claude Code starts in permission mode
 /// `claude_mode` (a value of this machine's config): resumed without it, it would take the mode its transcript
 /// recorded. The others get no permission flags and run with this machine's own defaults, since none resumes.
-/// `None` for an agent this does not know. Antigravity takes no first prompt.
+/// With `model`, a [`plain_model`], it runs on that one. `None` for an agent this does not know. Antigravity takes no
+/// first prompt.
 pub fn interactive_argv(
 	name: &str,
 	resume: Option<&str>,
 	new_id: Option<&str>,
 	prompt: &str,
 	claude_mode: &str,
+	model: Option<&str>,
 ) -> Option<Vec<String>> {
-	let v: Vec<&str> = match (name, resume) {
+	let mut v: Vec<&str> = match (name, resume) {
 		// An id that starts with a hex digit can never be read as an option.
 		("claude", Some(id)) if id.starts_with(|c: char| c.is_ascii_hexdigit()) => {
 			vec!["claude", "--permission-mode", claude_mode, "--resume", id, prompt]
@@ -161,7 +163,143 @@ pub fn interactive_argv(
 		("antigravity" | "agy", _) => vec!["agy"],
 		_ => return None,
 	};
+	if let Some(m) = model.filter(|m| plain_model(m)) {
+		// Every one of these takes it, before the prompt.
+		v.splice(1..1, ["--model", m]);
+	}
 	Some(v.into_iter().map(String::from).collect())
+}
+
+/// Whether `s` can be a model's name and nothing else on a command line: at most 100 letters, digits and `-_.:/@[]`,
+/// a letter or digit first.
+pub fn plain_model(s: &str) -> bool {
+	s.len() <= 100
+		&& s.starts_with(|c: char| c.is_ascii_alphanumeric())
+		&& s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/@[]".contains(&b))
+}
+
+/// The model the main thread of a session runs on, when its agent's hook `input` names it (Claude Code, with the tag
+/// of its context size, and Codex: HOOKS.md).
+pub fn hook_model(agent: &str, input: &Value) -> Option<String> {
+	let m = input.get("model")?.as_str()?;
+	(matches!(agent, "claude" | "codex") && subagent(input).is_none() && plain_model(m)).then(|| m.to_string())
+}
+
+/// How many background tasks and scheduled prompts a stop hook's `input` names (Claude Code); 0 when it names none.
+pub fn background_work(agent: &str, input: &Value) -> u32 {
+	let count = |k: &str| input.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+	match agent {
+		"claude" => u32::try_from(count("background_tasks") + count("session_crons")).unwrap_or(u32::MAX),
+		_ => 0,
+	}
+}
+
+/// Whether hook `event` of agent `a` shows that its model did something: a tool ran, or a turn ended with an answer. A
+/// prompt event shows nothing: it comes before the first request to the model, which may fail.
+pub fn worked(a: &dyn AgentAdapter, event: &str, input: &Value) -> bool {
+	let says = |k: &str, v: &str| input.get(k).and_then(Value::as_str) == Some(v);
+	if a.stop_events().iter().any(|e| e.eq_ignore_ascii_case(event)) {
+		return match a.name() {
+			// A turn that an API error ends fires `StopFailure` in its place (measured on 2.1.358).
+			"claude" => true,
+			"copilot" => says("stopReason", "end_turn"),
+			"cursor" => says("status", "completed"),
+			// Not known to tell an error from an answer.
+			_ => false,
+		};
+	}
+	event.to_ascii_lowercase().replace('_', "").starts_with("posttool")
+}
+
+/// The process that runs a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+	/// Process id.
+	pub pid: u32,
+	/// When it started, as the process table says.
+	pub started_ms: u64,
+}
+
+impl Owner {
+	/// Whether `other` is this same process.
+	pub fn is(&self, other: &Self) -> bool {
+		// The table counts from the boot time, which a clock step moves a little.
+		self.pid == other.pid && self.started_ms.abs_diff(other.started_ms) <= START_SLACK_MS
+	}
+}
+
+/// How far two readings of a process's start may differ.
+const START_SLACK_MS: u64 = 2000;
+
+/// What a session's own record says of it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Owned {
+	/// Its process.
+	pub by: Owner,
+	/// `busy`, `waiting`, `idle` or `shell` (a background command runs).
+	pub status: String,
+	/// Since when.
+	pub since_ms: u64,
+}
+
+/// The process of this user that surely runs interactive session `id` in a terminal, by the agent's own record of it
+/// and the process table alone; or why there is none. Only Claude Code's record was shown to prove it.
+pub fn owner(agent: &str, id: &str, home: &Path) -> Result<Owned, String> {
+	owner_in(&*procs::some(), agent, id, home)
+}
+
+fn owner_in(procs: &dyn Procs, agent: &str, id: &str, home: &Path) -> Result<Owned, String> {
+	let a = adapter(agent)
+		.filter(|a| a.name() == "claude")
+		.ok_or("only a Claude Code session ends by itself")?;
+	let mut found = agent_dirs(home, "claude", "CLAUDE_CONFIG_DIR", ".claude")
+		.into_iter()
+		.flat_map(|d| entries(&d.join("sessions")))
+		.filter_map(|f| {
+			let pid: u32 = f.file_stem()?.to_str()?.parse().ok()?;
+			let v = read_json(&f).filter(|v| str_at(v, "/sessionId").as_deref() == Some(id))?;
+			let p = procs.read(pid).filter(|p| a.owns(p))?;
+			// A record outlives a crash, and its number comes back: that process is younger than the record.
+			let started_ms = p.started_ms?;
+			let wrote = v.get("startedAt").and_then(Value::as_u64)?;
+			(started_ms <= wrote.saturating_add(START_SLACK_MS)).then_some((v, p, started_ms))
+		});
+	let (v, p, started_ms) = found.next().ok_or("no process here is surely its own")?;
+	if found.next().is_some() {
+		return Err("more than one process here runs it".into());
+	}
+	if p.user.is_none() || p.user != procs.me() {
+		return Err("its process is another user's".into());
+	}
+	let says = |k: &str, want: &str| v.get(k).and_then(Value::as_str) == Some(want);
+	let print = p.cmdline.split(' ').any(|a| matches!(a, "-p" | "--print"));
+	if print || !says("kind", "interactive") || !says("entrypoint", "cli") {
+		return Err("it does not run in a terminal of its own".into());
+	}
+	Ok(Owned {
+		by: Owner { pid: p.pid, started_ms },
+		status: str_at(&v, "/status").unwrap_or_default(),
+		since_ms: v.get("statusUpdatedAt").and_then(Value::as_u64).unwrap_or(0),
+	})
+}
+
+/// The model that wrote the last answer in the Claude Code transcript at `path`, when its last MiB has one.
+pub fn claude_model(path: &Path) -> Option<String> {
+	const LAST: u64 = 1 << 20;
+	let mut f = std::fs::File::open(path).ok()?;
+	let from = f.metadata().ok()?.len().saturating_sub(LAST);
+	f.seek(SeekFrom::Start(from)).ok()?;
+	let mut buf = Vec::new();
+	f.take(LAST).read_to_end(&mut buf).ok()?;
+	buf.rsplit(|b| *b == b'\n').find_map(|line| {
+		let v: Value = serde_json::from_slice(line).ok()?;
+		let own = v["type"] == "assistant" && v["isSidechain"] != true;
+		// An error that Claude Code itself wrote has the model `<synthetic>`.
+		v["message"]["model"]
+			.as_str()
+			.filter(|m| own && plain_model(m))
+			.map(String::from)
+	})
 }
 
 /// Where Claude Code keeps the transcript of session `id` started in folder `cwd` inside config folder `cfg_dir`.

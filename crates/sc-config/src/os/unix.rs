@@ -203,6 +203,23 @@ pub fn kill_tree(pid: u32) {
 	}
 }
 
+/// Whether [`ask_to_end`] can do anything on this OS.
+pub const CAN_ASK_TO_END: bool = true;
+
+/// Send process `pid` SIGTERM, when `same` says that it is the one meant. On Linux the process is held while `same`
+/// looks, so its number cannot pass to another one in between.
+pub fn ask_to_end(pid: u32, same: impl FnOnce() -> bool) -> bool {
+	use rustix::process::{Pid, Signal, kill_process};
+	let Some(p) = Pid::from_raw(pid as i32) else {
+		return false;
+	};
+	#[cfg(target_os = "linux")]
+	if let Ok(held) = rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()) {
+		return same() && rustix::process::pidfd_send_signal(&held, Signal::TERM).is_ok();
+	}
+	same() && kill_process(p, Signal::TERM).is_ok()
+}
+
 /// Whether group `pid` holds only processes that this user may not signal: what a job started as root. `None` when it
 /// is empty.
 pub fn group_is_foreign(pid: u32) -> Option<bool> {

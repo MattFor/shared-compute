@@ -510,6 +510,11 @@ impl Log {
 		std::mem::take(&mut lock(&self.st).differs)
 	}
 
+	/// Whether a later daemon goes on with the job.
+	pub(crate) fn stays(&self) -> bool {
+		self.spool.as_ref().is_some_and(|s| s.stays.load(Ordering::Relaxed))
+	}
+
 	/// The job is over, and no later daemon needs to know.
 	pub(crate) fn forget(&self) {
 		if let Some(sp) = &self.spool {

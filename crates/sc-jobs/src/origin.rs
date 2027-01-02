@@ -1,6 +1,6 @@
 //! The origin: jobs this node asked for, wherever they run.
 
-use crate::executor::{GpusHeld, Guards, LocalLocks, Owner, Refusal, RunnerInUse, WRITE_BYTES};
+use crate::executor::{FAULTS, GpusHeld, Guards, LocalLocks, Owner, Refusal, RunnerInUse, WRITE_BYTES};
 use crate::fsx::{self, HashCache, Incoming};
 use crate::given_up::GivenUp;
 use crate::keep::{self, Control, Orders, Said, View};
@@ -497,7 +497,8 @@ impl Origin {
 		extra: Extra<'_>,
 	) -> Result<()> {
 		self.begin(job, &req);
-		let r = self.s.run(job, &req, nodes, &events, extra).await;
+		let run = sc_config::fault::caught(self.s.run(job, &req, nodes, &events, extra)).await;
+		let r = run.unwrap_or_else(|why| Err(anyhow!(why)));
 		self.s.finish(job, r, &events).await
 	}
 
@@ -663,7 +664,7 @@ impl Origin {
 			};
 			let (mut kept, held) = *here;
 			let r = match s.kill_rx(job) {
-				Ok(mut kill) => s.follow_here(job, &mut kept, &events, &mut kill).await,
+				Ok(mut kill) => s.keep_following(job, &mut kept, &events, &mut kill).await,
 				Err(_) => Err(Stop::Kill(Kill::Cancel)),
 			};
 			drop(held);
@@ -708,6 +709,24 @@ impl Shared {
 		}
 	}
 
+	/// [`Shared::follow_here`], again from the start after a fault in this daemon: the keeper goes on.
+	async fn keep_following(
+		&self,
+		job: JobId,
+		kept: &mut View,
+		events: &mpsc::Sender<JobEvent>,
+		kill: &mut KillRx,
+	) -> Result<(), Stop> {
+		let mut faults = 0;
+		loop {
+			match sc_config::fault::caught(self.follow_here(job, kept, events, kill)).await {
+				Ok(r) => return r,
+				Err(why) if faults == FAULTS || kept.rewind().is_err() => return Err(Stop::Fail(why)),
+				Err(_) => faults += 1,
+			}
+		}
+	}
+
 	/// Pass on what the keeper of a job run here says, until the job is over. Each entry has the same number in every
 	/// daemon, so a reader knows what it has.
 	// shortcut: a new daemon reads it all again from the start; pass the number the log has when that takes long.
@@ -721,6 +740,7 @@ impl Shared {
 		let me = self.cfg().name.clone();
 		let mut seq = 0u32;
 		loop {
+			sc_config::fault::inject("follow");
 			for (said, _) in match kept.next(kill).await {
 				Ok(new) => new,
 				Err(how) => return how,
@@ -780,10 +800,10 @@ impl Shared {
 		let flow = self.flow(job)?;
 		let mut sink = Sink::paced(self.tx.clone(), &rec.executor, job, flow, None);
 		let acks = Acks::new(&self.paths, job, acked, shown, true);
-		let r = match self
-			.converse(&ctx, &rec.executor, &rec.spec(), frx, &mut sink, Some(acks))
-			.await
-		{
+		let spec = rec.spec();
+		let all = self.converse(&ctx, &rec.executor, &spec, frx, &mut sink, Some(acks));
+		let all = sc_config::fault::caught(all).await;
+		let r = match all.unwrap_or_else(|why| Err(anyhow!(why))) {
 			Ok(Outcome::Done) => Ok(()),
 			Ok(Outcome::Rejected(r)) => Err(NotNow {
 				why: format!("{}: {}", rec.executor, r.why),
@@ -1517,7 +1537,7 @@ impl Shared {
 				match kept {
 					Some(mut k) => {
 						timer.abort();
-						self.follow_here(ctx.job, &mut k, ctx.events, &mut kill).await
+						self.keep_following(ctx.job, &mut k, ctx.events, &mut kill).await
 					}
 					None => run::execute_with(&j, &mut sink, &mut kill, cg.as_ref()).await,
 				}

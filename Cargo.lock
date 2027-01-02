@@ -1538,6 +1538,7 @@ dependencies = [
  "shared-compute-transport",
  "shared-compute-tunnel",
  "shared-compute-workspace",
+ "sysinfo",
  "tempfile",
  "thiserror",
  "tokio",

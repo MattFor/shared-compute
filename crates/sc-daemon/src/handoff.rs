@@ -6,7 +6,8 @@ mod plan;
 
 use crate::node::{Node, lock};
 pub(crate) use plan::{
-	Ask, cut, follows, hand_over, handed_over, move_now, pass_on, received, seen, session_here, shut_down,
+	Ask, cut, end_old, follows, hand_over, handed_over, keep_open, move_now, pass_on, received, seen, session_here,
+	shut_down,
 };
 use sc_config::{Permission, is_name, is_tmux_session};
 use sc_proto::api::{Pane, RunRequest};
@@ -38,8 +39,6 @@ const STAGE_QUEUED: usize = 512 << 10;
 const STAGE_QUEUED_WAIT: Duration = Duration::from_secs(60);
 /// Transcript bytes sent per session and round.
 const ROUND_BYTES: u64 = 8 << 20;
-/// A longer transcript is not staged.
-const TRANSCRIPT_MAX: u64 = 64 << 20;
 /// A larger patch is not staged.
 const PATCH_MAX: usize = 16 << 20;
 /// Sessions staged from one node at most.
@@ -196,11 +195,14 @@ fn order(
 
 /// Background work while `[handoff] enabled`: staging every 30 s and the shutdown sensors.
 pub(crate) async fn task(node: Arc<Node>) {
+	// They go with this task, which starts new ones when it starts again.
+	#[cfg(target_os = "linux")]
+	let mut sensors = tokio::task::JoinSet::new();
 	#[cfg(target_os = "linux")]
 	{
-		tokio::spawn(sense::runit(node.clone()));
-		tokio::spawn(sense::battery(node.clone()));
-		tokio::spawn(sense::logind(node.clone()));
+		sensors.spawn(sense::runit(node.clone()));
+		sensors.spawn(sense::battery(node.clone()));
+		sensors.spawn(sense::logind(node.clone()));
 	}
 	#[cfg(not(target_os = "linux"))]
 	if node.cfg().handoff.enabled {
@@ -329,15 +331,16 @@ async fn stage(node: &Arc<Node>) {
 		}
 		let Some(best) = ranked.first() else { continue };
 		if let Some((from, p)) = patch
-			&& !send_parts(node, best, &key, StagedFile::Patch, from, &p, false).await
+			&& !send_parts(node, best, &key, StagedFile::Patch, from, &p, None).await
 			&& let Some(src) = lock(&node.handoff).staged.get_mut(&key)
 		{
 			src.patch_at = None;
 		}
 		if let (Some(home), "claude", Some(sent)) = (home.as_ref(), s.agent.as_str(), sent) {
 			let path = sc_agents::claude_transcript_of(home, &s.cwd, &s.id);
-			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES) {
-				send_parts(node, best, &key, StagedFile::Transcript, at, &tail, false).await;
+			let longest = node.cfg().handoff.transcript_mb << 20;
+			if let Some((at, tail)) = transcript_tail(&path, sent, ROUND_BYTES, longest) {
+				send_parts(node, best, &key, StagedFile::Transcript, at, &tail, None).await;
 			}
 		}
 	}
@@ -392,11 +395,11 @@ fn staged_of(s: &SessionInfo, home: Option<&Path>, boot_ms: u64, old: Staged) ->
 
 /// Where to go on in the transcript and its bytes from there, up to its last whole line and at most `max`: from
 /// `from`, or from the start when the file is shorter (it was written anew). `None` when there is nothing new or
-/// the file is over [`TRANSCRIPT_MAX`].
-fn transcript_tail(path: &Path, from: u64, max: u64) -> Option<(u64, Vec<u8>)> {
+/// the file is over `longest` (`[handoff] transcript_mb`).
+fn transcript_tail(path: &Path, from: u64, max: u64, longest: u64) -> Option<(u64, Vec<u8>)> {
 	let mut f = std::fs::File::open(path).ok()?;
 	let len = f.metadata().ok()?.len();
-	if len > TRANSCRIPT_MAX {
+	if len > longest {
 		return None;
 	}
 	let from = if len < from { 0 } else { from };
@@ -411,8 +414,8 @@ fn transcript_tail(path: &Path, from: u64, max: u64) -> Option<(u64, Vec<u8>)> {
 
 /// Send `data` as parts of `file` from `offset`; no data is one empty part, which cuts the file there. A part goes
 /// only while the link towards `to` holds at most [`STAGE_QUEUED`] bytes, so staging never has more than that plus
-/// one part queued ahead of a `Go`. False when it gave up; staging (not `planned`) also leaves a session whose planned
-/// handover begins.
+/// one part queued ahead of a `Go`. False when it gave up: after `planned` without a byte taken in a planned handover;
+/// staging (`None`) waits [`STAGE_QUEUED_WAIT`], and also leaves a session whose planned handover begins.
 async fn send_parts(
 	node: &Node,
 	to: &str,
@@ -420,9 +423,8 @@ async fn send_parts(
 	file: StagedFile,
 	offset: u64,
 	data: &[u8],
-	planned: bool,
+	planned: Option<Duration>,
 ) -> bool {
-	let wait = if planned { plan::NO_PROGRESS } else { STAGE_QUEUED_WAIT };
 	let mut at = offset;
 	let parts: Vec<&[u8]> = if data.is_empty() {
 		vec![data]
@@ -432,17 +434,21 @@ async fn send_parts(
 	for chunk in parts {
 		let stop = || {
 			let h = lock(&node.handoff);
-			h.leaving || !planned && h.plans.runs(key)
+			h.leaving || planned.is_none() && h.plans.runs(key)
 		};
 		if stop() {
 			return false;
 		}
-		let end = tokio::time::Instant::now() + wait;
-		while node.mesh.queued(to) > STAGE_QUEUED {
-			if tokio::time::Instant::now() > end || stop() {
+		let mut silence = plan::Silence::new(planned.unwrap_or(STAGE_QUEUED_WAIT));
+		loop {
+			let queued = node.mesh.queued(to);
+			if queued <= STAGE_QUEUED {
+				break;
+			}
+			if silence.too_long(queued) || stop() {
 				return false;
 			}
-			tokio::time::sleep(Duration::from_millis(if planned { 10 } else { 100 })).await;
+			tokio::time::sleep(Duration::from_millis(if planned.is_some() { 10 } else { 100 })).await;
 		}
 		let m = HandoffMsg::Part {
 			key: key.into(),
@@ -892,6 +898,7 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 	// The transcript lines since the latest round go with the records, ahead of the `Go` on the same fast lane.
 	let home = sc_config::home_dir().ok();
 	let mut budget = GO_TAIL;
+	let longest = node.cfg().handoff.transcript_mb << 20;
 	for (mut r, from) in records {
 		let path = home
 			.as_ref()
@@ -901,11 +908,11 @@ pub(crate) async fn move_all(node: &Arc<Node>, why: &str) -> Moved {
 			.as_ref()
 			.and_then(|p| std::fs::metadata(p).ok())
 			.map_or(0, |m| m.len());
-		let tail = path.as_ref().and_then(|p| transcript_tail(p, from, budget));
+		let tail = path.as_ref().and_then(|p| transcript_tail(p, from, budget, longest));
 		// The source's whole lines: all of them when the tail reached the end of the file.
 		r.transcript_len = match &tail {
 			Some((at, t)) if len - at <= budget => at + t.len() as u64,
-			None if len <= TRANSCRIPT_MAX => from.min(len),
+			None if len <= longest => from.min(len),
 			_ => len,
 		};
 		let key = r.key.clone();
@@ -1061,7 +1068,8 @@ pub(crate) async fn deliver(
 			data,
 		} => {
 			let dir = root(node).join(from).join(&key);
-			if let Err(held) = take_part(&dir, file, offset, &data) {
+			let longest = node.cfg().handoff.transcript_mb << 20;
+			if let Err(held) = take_part(&dir, file, offset, &data, longest) {
 				debug!(from = %from, ?file, offset, held, "a staged part did not fit");
 				let st = read_state(&dir);
 				let mut have = have_of(&dir, key, st.as_ref());
@@ -1183,10 +1191,10 @@ fn read_state(dir: &Path) -> Option<Staged> {
 	serde_json::from_slice(&std::fs::read(dir.join("state.json")).ok()?).ok()
 }
 
-/// Write a part where it fits on what is held; else `Err` with the bytes held.
-fn take_part(dir: &Path, file: StagedFile, offset: u64, data: &[u8]) -> Result<(), u64> {
+/// Write a part where it fits on what is held, a transcript up to `longest` bytes; else `Err` with the bytes held.
+fn take_part(dir: &Path, file: StagedFile, offset: u64, data: &[u8], longest: u64) -> Result<(), u64> {
 	let (name, max) = match file {
-		StagedFile::Transcript => ("transcript.jsonl", TRANSCRIPT_MAX),
+		StagedFile::Transcript => ("transcript.jsonl", longest),
 		StagedFile::Patch => ("work.patch", PATCH_MAX as u64),
 	};
 	if !dir.join("state.json").is_file() {
@@ -1409,6 +1417,8 @@ async fn open(
 	plan: Option<(&Planned, Option<&Pane>)>,
 ) -> Opened {
 	let (plan, beside) = plan.map_or((None, None), |(p, b)| (Some(p), b));
+	// Another node's word, for a command line.
+	let model = plan.map(|p| p.model.as_str()).filter(|m| !m.is_empty());
 	let agent = plan.map(|p| &p.agent).filter(|a| !a.is_empty()).unwrap_or(&st.agent);
 	let same = agent == &st.agent && plan.is_none_or(|p| !p.fresh);
 	let at_ms = plan.map_or(0, |p| p.at_ms);
@@ -1421,6 +1431,9 @@ async fn open(
 			..Default::default()
 		}
 	};
+	if model.is_some_and(|m| !sc_agents::plain_model(m)) {
+		return fail("the model it asks for is no plain name".into());
+	}
 	// Moved away from here by hand or on a low battery, and now back: the original still runs.
 	if same && node.sessions().iter().any(|s| s.agent == st.agent && s.id == st.id) {
 		return fail("this session still runs here".into());
@@ -1490,10 +1503,10 @@ async fn open(
 	let resume = resumed.then_some(st.id.as_str());
 	let new_id = (plan.is_some() && !resumed && agent == "claude").then(plan::new_id);
 	let first = match plan {
-		Some(_) => plan::prompt(from, &rec),
+		Some(p) => plan::prompt(from, &rec, p.stops),
 		None => prompt(from, &rec),
 	};
-	let Some(mut argv) = sc_agents::interactive_argv(agent, resume, new_id.as_deref(), &first, &mode) else {
+	let Some(mut argv) = sc_agents::interactive_argv(agent, resume, new_id.as_deref(), &first, &mode, model) else {
 		return fail(format!("{} is not an agent this node can open", one_line_name(agent)));
 	};
 	if !on_path(&node.path_env(), &argv[0]) {
@@ -1552,8 +1565,11 @@ async fn open(
 	if resumed {
 		// It lives here again, so it may move from here again and its messages stay.
 		plan::back(node, &st.key);
-	} else if let (Some(p), Some(pane), true) = (plan, pane, id.is_empty()) {
-		plan::await_id(node, from, agent, p, pane);
+	}
+	let mut begun = None;
+	if let (Some(p), Some(pane)) = (plan, pane) {
+		plan::await_turn(node, from, agent, &id, p, pane);
+		begun = told.then_some(false);
 	}
 	let how = match partial {
 		_ if other.is_some() => "resumed from one of two copies that differ; its record names the other".into(),
@@ -1586,6 +1602,8 @@ async fn open(
 		note: how,
 		id,
 		at_ms,
+		model: model.unwrap_or_default().into(),
+		begun,
 		..Default::default()
 	}
 }

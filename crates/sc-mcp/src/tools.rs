@@ -13,7 +13,9 @@ use crate::{Server, connect, find_root, my_session, reply_target, resolve_job, s
 use anyhow::{Result, anyhow, bail};
 use sc_config::settable::{self, Key, Kind};
 use sc_config::{Config, Paths};
-use sc_proto::api::{ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, RunRequest, StashEvent};
+use sc_proto::api::{
+	ApiRequest, ApiResponse, Detach, ELSEWHERE_NOTE, GroupStatus, JobChange, PRIORITY_MAX, RunRequest, StashEvent,
+};
 use sc_proto::{ChatTarget, Notice};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -161,6 +163,9 @@ pub(crate) fn list() -> Value {
 					SC_ITEM and in place of {} in `argv` and `outputs` (not in `command`). Files come back only through \
 					`outputs`."),
 				"parallel": {"type": "integer", "minimum": 1, "description": "Most jobs of the array at once."},
+				"priority": {"type": "integer", "minimum": -PRIORITY_MAX, "maximum": PRIORITY_MAX, "description": "With \
+					detach: starts before this machine's waiting detached jobs with a lower one (default 0). Equal ones \
+					take turns by session, so leave it out unless the order matters."},
 				"lost_after_s": {"type": "integer", "minimum": 0, "description": "With detach and retries: seconds \
 					its machine may be silent until the job runs again elsewhere (0: none)."},
 				"after": strings("With detach: ids of detached jobs or arrays that must end with exit code 0 before \
@@ -208,6 +213,8 @@ pub(crate) fn list() -> Value {
 					until a job with a retry left runs again elsewhere (0: none)."},
 				"parallel": {"type": "integer", "minimum": 0, "description": "Most jobs of the array at once (0: as \
 					many as the machines take); what runs goes on."},
+				"priority": {"type": "integer", "minimum": -PRIORITY_MAX, "maximum": PRIORITY_MAX, "description": "Starts \
+					before this machine's waiting detached jobs with a lower one."},
 				"timeout_s": {"type": "integer", "minimum": 0, "description": "Time limit in seconds from the start of \
 					the command (0: the machine's own)."},
 				"tell": boolean("true: this session gets the message at its end; false: nobody does."),
@@ -216,7 +223,7 @@ pub(crate) fn list() -> Value {
 			"The settings of this machine's node that an agent may change, in the sections jobs, handoff, files, stash, \
 			notes and workspace: without `key`, all with value, default and bounds; with `key`, that one; with `value` \
 			too, set it. A change holds at once and stays. Change one only when the work needs it, and say so to the \
-			user.",
+			user. What a 0 or false switched off, only the user switches on again.",
 			json!({
 				"key": string("SECTION.KEY, such as jobs.lost_after_s."),
 				"value": {"type": ["string", "number", "boolean"], "description": "The new value, inside its bounds."},
@@ -343,13 +350,25 @@ fn whole<T: TryFrom<u64>>(args: &Value, k: &str) -> Result<Option<T>> {
 	n.transpose()
 }
 
+/// The `priority` argument, when given; the daemon holds it to its bounds.
+fn priority(args: &Value) -> Result<Option<i32>> {
+	let p = args.get("priority").filter(|v| !v.is_null()).map(|v| {
+		let n = v.as_i64().and_then(|n| i32::try_from(n).ok());
+		n.ok_or_else(|| anyhow!("priority must be a whole number"))
+	});
+	p.transpose()
+}
+
 /// Sections of the config the `settings` tool reads and sets. The others bound what other nodes, and messages, may do
 /// to this one.
 const SECTIONS: [&str; 6] = ["jobs", "handoff", "files", "stash", "notes", "workspace"];
 
 /// Whether the `settings` tool has `k`: never a folder list, which says what this node shares.
 fn adjustable(k: &Key) -> bool {
-	k.name.split_once('.').is_some_and(|(s, _)| SECTIONS.contains(&s)) && k.kind != Kind::Folders
+	k.name.split_once('.').is_some_and(|(s, _)| SECTIONS.contains(&s))
+		&& k.kind != Kind::Folders
+		// On battery a high value moves every session at once, and no MCP tool starts a move.
+		&& k.name != "handoff.battery_percent"
 }
 
 /// `settings`: its text, and whether the config file changed.
@@ -373,7 +392,11 @@ fn settings(paths: &Paths, args: &Value) -> Result<(String, bool)> {
 	if value.is_some() && reset {
 		bail!("give a value or reset, not both");
 	}
-	let changed = (value.is_some() || reset) && Config::set_key(paths, k, value.as_deref())?;
+	let change = value.is_some() || reset;
+	if change && k.is_off(&Config::load(paths)?) {
+		bail!("{name} is off here, and only the person switches it on: `shared-compute config set {name} VALUE`");
+	}
+	let changed = change && Config::set_key(paths, k, value.as_deref())?;
 	Ok((setting(k, &Config::load(paths)?, &Config::default()), changed))
 }
 
@@ -588,6 +611,7 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 				retries: whole(args, "retries")?,
 				lost_after_s: whole(args, "lost_after_s")?,
 				parallel: whole(args, "parallel")?,
+				priority: priority(args)?,
 				timeout_s: whole(args, "timeout_s")?,
 				tell,
 				session: if tell == Some(true) {
@@ -639,17 +663,19 @@ pub(crate) async fn call(server: &Server, name: &str, args: &Value, progress: Op
 					retries: whole(args, "retries")?.unwrap_or(0),
 					items: strs(args, "items"),
 					parallel: whole(args, "parallel")?.unwrap_or(0),
+					priority: priority(args)?.unwrap_or(0),
+					quiet: false,
 					tell: my_session(paths, &mut c).await,
 					lost_after_s: whole(args, "lost_after_s")?,
 					after,
 				});
 				return jobs::detach(&mut c, req).await;
 			}
-			if ["retries", "items", "parallel", "lost_after_s", "after"]
+			if ["retries", "items", "parallel", "priority", "lost_after_s", "after"]
 				.iter()
 				.any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
 			{
-				bail!("retries, items, parallel, lost_after_s and after go with detach: true");
+				bail!("retries, items, parallel, priority, lost_after_s and after go with detach: true");
 			}
 			let what = short(req.shell.as_deref().unwrap_or(&req.argv.join(" ")), 60);
 			return jobs::run(server, c, req, what, background, progress, None).await;
@@ -1065,7 +1091,8 @@ mod tests {
 		let mut refused = 0;
 		for k in settable::KEYS {
 			let section = k.name.split('.').next().unwrap();
-			let open = ["jobs", "handoff", "files", "stash", "notes", "workspace"].contains(&section)
+			let open = k.name != "handoff.battery_percent"
+				&& ["jobs", "handoff", "files", "stash", "notes", "workspace"].contains(&section)
 				&& k.name != "workspace.folders";
 			assert_eq!(
 				list.lines().any(|l| l.starts_with(&format!("{} = ", k.name))),
@@ -1123,6 +1150,40 @@ mod tests {
 				.1
 		);
 		assert_eq!(Config::load(&paths).unwrap().jobs.lost_after_s, 300);
+	}
+
+	#[test]
+	fn settings_switches_nothing_on_that_is_off() {
+		let d = tempfile::tempdir().unwrap();
+		let paths = Paths::from_home(d.path());
+		sc_config::init(&paths, Some("alpha")).unwrap();
+		let now = |k: &Key| settable::current(&Config::load(&paths).unwrap(), k.name);
+		for k in settable::KEYS.iter().filter(|k| adjustable(k)) {
+			let zero = if k.kind == Kind::Bool { "false" } else { "0" };
+			if k.parse(zero).is_err() {
+				continue;
+			}
+			Config::set_key(&paths, k, Some(zero)).unwrap();
+			let off = now(k);
+			// As `k.other` gives it: another value inside its bounds.
+			let other = json!({"key": k.name, "value": k.other(off.as_ref())});
+			let changes = [other, json!({"key": k.name, "reset": true})];
+			for args in changes {
+				let done = settings(&paths, &args);
+				if k.shuts {
+					let e = done.unwrap_err().to_string();
+					assert!(
+						e.contains(&format!("`shared-compute config set {} VALUE`", k.name)),
+						"{e}"
+					);
+					assert_eq!(now(k), off, "{args}");
+				} else {
+					done.unwrap();
+				}
+			}
+			settings(&paths, &json!({"key": k.name})).unwrap();
+			Config::set_key(&paths, k, None).unwrap();
+		}
 	}
 
 	#[test]

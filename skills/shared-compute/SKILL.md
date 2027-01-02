@@ -20,7 +20,8 @@ permissions yourself; they are the user's. Add `--json` to any read command for 
 When a limit of this node stands in the way of the user's task (a download cap, a job count, a folder list), you may
 change it with `shared-compute config set KEY VALUE` (`config get` lists the keys and bounds). Change only what the
 task needs, and tell the user the key, the old and the new value. It refuses every other key: never work around that.
-MCP `settings` does the same for jobs, handoff, files, stash, notes and workspaces. For one job, use `jobs set` instead.
+MCP `settings` does the same for jobs, handoff, files, stash, notes and workspaces. What is off (0 or `false`) may be off
+because the user closed it: ask before you switch it on. For one job, use `jobs set` instead.
 
 `shared-compute doctor` shows which agents have the hooks and the MCP server. `shared-compute integrate --write
 AGENT` adds them; run it only when the user asks.
@@ -115,6 +116,8 @@ shared-compute agent --on NODE 'Restart the web service and say why it died.'  #
 - Change a job instead of stopping it: `jobs set ID` (MCP `adjust_job`) with `--timeout 6h` when it needs longer,
   `--parallel N` to speed an array up or make room, `--retries N --lost-after 0` to leave a silent machine now. A message
   that a machine went silent holds the exact command: run it only when the command bears running twice.
+- Sessions take turns for free slots. `--priority N` (also in `jobs set`) goes before all lower ones of this machine: use
+  a negative one for bulk work nobody waits for, and a positive one only when the user waits for the result.
 - Steps that follow each other: `run --detach --after ID -- CMD` starts once job or array ID ended with 0, and fails when
   it did not. Start the whole chain at once and do not wait in between.
 - What failed in an array runs again with `jobs items ID --failed | run --detach --each - -- CMD`, each command with
@@ -236,8 +239,11 @@ EOF
   and checked (with paths, branches, commits), the decisions and who made them, what still runs (jobs, servers,
   subagents), the next steps in order, and the traps you found. No secrets; at most 64 KiB.
 - Commit or save your work first, and start no new work after it: two sessions would edit one folder. Tell the user
-  where the successor runs (the command prints its tmux window). Your session keeps running; its messages now go to
-  the successor.
+  where the successor runs (the command prints its tmux window). Your session's messages now go to the successor.
+- The last line of the command says what becomes of your session. Mostly it ends with this turn, once the successor
+  works: write your last message and stop. `--keep`, or `shared-compute handoff keep` later, leaves it open; so does
+  work you still have in the background. Start what must go on with `run --detach`.
+- `--model NAME` picks the successor's model; without it a Claude Code or Codex successor keeps yours.
 - On an error nothing moved: read the step it names, and run it again. If it prints a command to start by hand, give
   that to the user.
 

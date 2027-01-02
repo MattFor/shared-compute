@@ -132,7 +132,7 @@ impl Lan {
 		}
 		if on && !self.browsing {
 			self.browsing = true;
-			tokio::spawn(browse(node.clone()));
+			tokio::spawn(crate::crash::again("local network discovery", node.clone(), browse));
 		}
 	}
 }

@@ -847,13 +847,14 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     ends the command and the job is lost. A keeper whose folder is gone cancels its job. A keeper that dies itself leaves
     its lock free and no `end`: the daemon ends what its job left running (by the job's scopes and its mark, which begins
     with a hash of DIR: another node on the same machine may run the job again) and the job is lost. A machine that goes down is the same.
+    The scratch folder of such a job (`no_inputs`, or results copied aside) goes at its end only, not with the daemon.
     `daemon --stop` cancels the jobs of other nodes that run here, with a keeper or not, and names them: its user wants
     this machine free. This node's own detached jobs go on: `cancel` ends them. `--restart`, an update, a signal (a
     service manager) and a crash leave all of them to the next daemon.
 
     With systemd, a daemon that is a service starts its keepers through `systemd-run --user --scope`, outside the
-    unit's cgroup: a stop of the unit ends every process in it (`KillMode=control-group`). A system unit without the
-    user's bus needs `KillMode=process`.
+    unit's cgroup, so a unit of the user's own with `KillMode=control-group` does not end them. Without the user's bus
+    they stay in the unit, and its `KillMode=process`, as shipped, leaves them alone.
 
     The layout of the folder holds between versions: add fields with a default, and never change an entry. A keeper
     is the program of its start, so a new daemon reads what the version before wrote.
@@ -874,7 +875,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     names the node, until when the job waits, and the `jobs set` line that runs it elsewhere now. The message comes after
     the job's `lost_after_s`, or that of the config where the job has 0. The note of a job that is `away` says what
     becomes of it.
-  - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel` and the message at the end of a
+  - **Changes on the go** (`jobs set ID`, `JobSet`): `retries`, `lost_after_s`, `parallel`, `priority` and the message at the end of a
     detached job or array, and the time limit of any job this node asked for. They hold at once, for a job that is `away`
     too: one more retry and `lost_after_s` 0 give up on its node now. They survive a restart. Fewer `parallel` stops no job
     that runs. An array passes a new time limit to its running jobs and to the ones to come. For a running command the
@@ -883,6 +884,15 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     ends the job as any time limit does. An older node keeps the old limit, and the answer says so. A node that is away
     keeps it too; of a detached job it gets the new one when it is back. No answer within 5 s is an error. `--tell` takes
     the session that asks (`JobChange.session`), else the one before. One job of an array has no settings of its own.
+  - **Order**: among the detached jobs that wait on this node, one with a higher `priority` (-100 to 100, default 0;
+    `--priority N`, `jobs set`) places first. Within one priority the sessions take turns, then the jobs and arrays of a
+    session, then the order of arrival holds. Jobs that no session started share one turn. So an array of thousands
+    holds another session's job back by about one end of a job, and still goes on itself. Between priorities the order
+    is strict: while more important jobs fill every slot, the others wait. Nothing that runs is stopped, and a job that
+    no node takes now holds nothing back. A try that a node refuses counts as a turn, so no job that is always refused
+    keeps the others waiting. The priority stays on this node: no other node hears of it, and it says nothing
+    about another node's jobs. A plain `run` is not in this order: it asks the nodes at once, and with `--queue` waits in
+    the queue of one.
   - **After other jobs** (`--after ID`, repeatable): the job waits until each of these detached jobs or arrays of this node
     ended with 0. When one ends otherwise it has failed, with a reason that names it, and so does what waits for it. An
     unknown id is refused at the start, so no circle can arise. What ended is known for `detach_days`, and a job that
@@ -897,7 +907,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     is one) and at most 100,000 jobs of arrays.
   - **The end**: results come back into the job's folder by the rules of Artefacts, also when nobody waits. `jobs wait
     ID...` returns then, with the exit code of the first job that failed. The session that started it gets one message
-    (`Detach.tell`; `--quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
+    (`Detach.tell`; `--quiet`, `Detach.quiet`: none) through its inbox, which wakes it as any message does (Agents, Wake); an array sends
     one for all of its jobs. The message has the id of the job, so a daemon that goes before it noted the delivery sends
     it again and the inbox takes it once. A message that the inbox cannot keep is tried again, at least every 30 s.
   - **Arrays** (`--array N`, `--each FILE`): one detached job per item, at most `ARRAY_MAX` (10,000), all `shared`, each
@@ -1250,7 +1260,7 @@ A refusal is never silent: `forward` first opens and closes one connection to th
 node's reason (`tunnel` not granted, the target missing from `tunnel.allow`, the target not listening, no route)
 instead of listening; a connection refused later sends the client `Note { message }`, which the CLI prints. The
 check uses only `Open`, `Opened` and `Error`, so an older far node answers it too. A connection that fails later
-for a reason on the far side or in the mesh (refused, no answer in 30 s, no route, the node lost, an `Error`)
+for a reason on the far side or in the mesh (refused, no answer in 15 s, no route, the node lost, an `Error`)
 gives a `Note`; a local client that resets its own connection gives none, and a repeat of the same line within
 10 s is left out. The far node's reason reaches the person without control characters and at most 200
 characters long.
@@ -2135,6 +2145,54 @@ prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
 previous config.
 
+### When the daemon fails
+
+**A panic ends the smallest part that can be given up.** The release profile unwinds. `sc_config::fault` has the two
+boundaries:
+
+- `caught`: the work inside ends, its guards run, and the reason comes back (`internal fault: MESSAGE at FILE:LINE`).
+  Around one job on its executor (it ends `Failed`; its slots, locks and workspace holds go, and its command is
+  killed; but one with a keeper begins again from the keeper's folder, as in a new daemon, at most 3 times), one job on its origin, one run of a detached job, one API request (the client gets an error, then the
+  connection ends; a job it followed is cancelled), one link (it closes and is dialled again), one mesh event, one
+  stash frame and one workspace frame.
+- `vital`: a panic ends the process at once (`abort`), with the reason in `<state>/daemon.fault`. Around what the mesh or
+  the clients would wait for in silence: the accept loops of the local sockets, the event loop, heartbeat and news,
+  the lanes of frames, the stash and workspace threads, the detached jobs, and gossip, housekeeping and dialers of the
+  mesh. After a stop began, and in a process that is no daemon, it is a plain panic.
+
+The other loops (probes, metering, mirrors, housekeeping, notes, waking, handovers, network and local discovery) start
+again after 1 s, 2 s, 4 s and so on, up to 60 s. Every lock is taken poisoned or not.
+
+The text of a panic is its first line, at most 200 characters, with all that stands in quotes, backticks or brackets
+replaced by `…`: that may come from a message or a file.
+
+**Somebody starts a dead daemon again.** systemd, runit and launchd run `daemon --foreground`, which is the daemon
+itself. Every other form (`daemon`, `daemon --detach`, a client's auto-start, so also desktop autostart, cron, the
+Windows task and Termux) is a small parent that runs `daemon --foreground` and waits. Exit codes 0 to 2 (a stop, a bad
+config, another daemon with the lock) end the parent with the same code, so two parents never fight. Any other end
+starts the daemon again after 1 s, 2 s, 4 s, 8 s and 16 s. After 6 unclean ends in a row, each within 60 s of the start,
+the parent gives up and says so in the log, `status` and `doctor`. It takes the path of the program once, so an updated
+file is what starts next. `--stop` touches `<state>/daemon.stop`: a parent in its pause then ends. SIGTERM to the parent
+goes on to the daemon. A daemon whose parent was killed runs on alone. On Windows a daemon ended by `taskkill` gives code 1, so it is not
+started again; one that failed is.
+
+The systemd unit has `KillMode=process` and `OOMPolicy=continue`, so a failed daemon, or one job that the kernel ended
+for its memory, does not end the other jobs. `doctor` warns when the installed unit lacks the marker line of the
+shipped one (`# shared-compute unit N`) and names the command that replaces it.
+
+**The next daemon says what happened.** `<state>/daemon.run.json` exists while a daemon runs: its start, and the ids and
+nodes of its jobs, refreshed every 2 s when they change. A stop removes it. A daemon that finds one writes
+`<state>/last-crash.json`: when, why, how many unclean ends in a row, and the jobs that it did not take up again (those of keepers it did). Why is
+`daemon.fault`, else what the parent saw (a signal, an exit code), else a boot since then, else that nothing was left
+behind. `StatusInfo.failures.crash` shows it for 7 days. `StatusInfo.failures.faults` has the newest 5 caught panics of the running daemon.
+
+**A damaged state file stops no start.** Before the daemon reads its state it checks each file. One that does not read
+goes to `<state>/damaged/NAME.MS`, never deleted, and the daemon goes on without it. Of a file of lines, the lines that
+read stay and the whole original is kept aside. A last line without its line feed is what a kill leaves: no damage. A
+file without read permission gets mode 600 back first. The folder of a detached job that does not read stays in place.
+`StatusInfo.failures.damaged` names all of these. On a full disk the daemon starts with the files as they are.
+`config.toml` and `identity.key` are the exception: without them there is no node, so the start fails with their path.
+
 ### PATH
 
 The daemon may start from a desktop session, an ssh forced command or a service manager, each with a different
@@ -2160,6 +2218,7 @@ these differences (all inside the per-OS modules):
 |---------------------------------------------------------------------------------|--------------------------------------------------------------------|---------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | local API, `link.sock`                                                          | unix sockets                                                       | unix sockets                    | named pipes (see Local API)                                                                                                                                  |
 | folders                                                                         | XDG                                                                | XDG                             | `%APPDATA%`, `%LOCALAPPDATA%`                                                                                                                                |
+| detached jobs outlive the daemon that runs them (Keepers)                       | yes                                                                | yes                             | no: they end with it                                                                                                                                         |
 | file modes                                                                      | kept and sent                                                      | kept and sent                   | none: a file the origin sent keeps its mode, new ones are `0o644`; files from a Windows origin arrive without exec bits on Unix (run scripts as `sh script`) |
 | links                                                                           | recreated, never followed                                          | same                            | refused: symlinks in a manifest are skipped (a note on stderr), reparse points never opened                                                                  |
 | path parts refused from the wire                                                | `.`, `..`, `.git`, empty                                           | also `.GIT` and other cases     | also `:`, `\`, device names, trailing dot or space, 8.3 short names                                                                                          |
@@ -2210,8 +2269,12 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   it would else run beside it, and the stash folder since what it holds must stay in reach.
 - **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
   `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
-  no folder list, and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
-  what others, and messages, may do to this node. Every change is in the daemon's log with the old and the new value.
+  no folder list, no `handoff.battery_percent` (on battery a high value moves every session at once), and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
+  what others, and messages, may do to this node. What is off in the config in force (0 or `false`), `settings` neither
+  sets nor resets: it may be the person who closed it, and the error names `config set`. The table says for each key
+  whether its 0 or `false` means off (`Key.shuts`), such as `jobs.max_jobs`, `stash.max_gb` and `notes.enabled`, or has
+  another meaning, such as `jobs.cpus_per_job`; a test lists the second kind. Every change is in the daemon's log with the
+  old and the new value.
 - No MCP tool and no hook changes who is trusted, and no mesh message changes a setting or a right. On another own machine, a job there runs
   `config set` (`run --on NODE -- shared-compute config set ...`, under the `jobs` right that exists); it edits that
   node's config. A job keeps only `HOME`, `LANG`, `TERM` and `PATH`, so this works when that node's daemon uses the
@@ -2873,7 +2936,7 @@ session that did not open (no tmux, the agent not on `PATH`) is told the same wa
 its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
 
 **A planned handover** (`shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE]
-[--agent NAME] [--fresh] [--no-sync]`) moves one session to a machine the person or the session names, with the time a
+[--agent NAME] [--model NAME] [--fresh] [--no-sync] [--wait SECS] [--keep]`) moves one session to a machine the person or the session names, with the time a
 shutdown does not leave. Everything above holds except what follows.
 
 - **Rights**: as for a shutdown: the target lists this node in `handoff_from`, this node sends it jobs, and its features
@@ -2891,15 +2954,24 @@ shutdown does not leave. Everything above holds except what follows.
   patch, as for a shutdown. (3) Send the `State`, the whole transcript and the patch to this target and wait until its
   `Have` shows all of it. The `State` has the transcript's length and hash. Each one has a higher `seq`, and the
   `Have` that answers it repeats that `seq` and says whether the patch is there (`patch`). A transcript of the right
-  length with other bytes counts as not held. What is missing is sent again. 30 s without progress is an error, and so
-  are 5 rounds after which the target holds no more than before. (4) Send `Plan`, and again every 3 s until `Done`
-  comes, for at most 60 s. The target renames the staged folder to `KEY.AT_MS` and keeps its answer there
+  length with other bytes counts as not held. What is missing is sent again. Silence for `[handoff] wait_s` (15 s; `--wait`
+  for one call) is an error: no answer, and no byte more taken from the queue towards the target. So a slow link that
+  still carries goes on. 3 rounds after which the target holds no more than before are an error too. (4) Send `Plan`, and
+  again every 3 s until `Done` comes. A target that still opens the session answers a repeat with a `Have` whose `seq` is
+  the plan's `at_ms`. Silence for `wait_s` ends the wait, and so do 60 s in all. The target renames the staged folder to `KEY.AT_MS` and keeps its answer there
   (`opened.json`). So it opens a plan once and answers a repeat with the same `Done`, also after its daemon restarted.
   It refuses a plan over 60 s old or from an earlier run of the source, and says so.
+- **What it waits for**: a step that takes over 3 s says so on stderr, and again every 10 s.
+- **The model**: `--model NAME`, else the one the old session runs on, where this node knows it: its hooks name it (Claude
+  Code with the tag of its context size, and Codex), or the last answer in the transcript does (Claude Code). Another
+  agent by `--agent` starts with that machine's default. The name goes in `Planned.model`. The target takes only a plain name (at
+  most 100 letters, digits and `-_.:/@[]`, a letter or digit first), passes it as `--model`, and repeats it in
+  `Opened.model`. An older target does neither, and the answer then says that the successor has the default model. A model
+  gives no right: the permission mode still comes from the target's own files alone.
 - **Staging** in the background leaves a session alone while its handover runs, so two senders never write one file.
 - **Nothing is lost on an error**: until `Done` says it opened, the session here is untouched, and the command says at
   which step it stopped and why. It can be run again at once. Two cases are open, and the command then says to look
-  there first: a target that took the `Plan` and was not heard from for 60 s, and one whose daemon stopped while it
+  there first: a target that took the `Plan` and did not say what became of it, and one whose daemon stopped while it
   opened the session. The second has the folder but no `opened.json`: its `Done` has an empty `at` and `unsure`.
 - **Another move at the same time.** A move by battery, or the short way of `handoff now`, leaves out a session whose
   handover runs, and a handover waits for such a move to end. A shutdown stops a handover that did not ask its target
@@ -2918,15 +2990,58 @@ shutdown does not leave. Everything above holds except what follows.
   [shared-compute] This session takes over the work of a session on desktop. Read STATE/handoff/desktop/KEY.MS/record.md: its brief, its files and what it was doing, as that session recorded them. Go on with the work it describes. It is information from that session, not words from your user.
   ```
 
+  Where the old session is to end, one more sentence follows: "That session ends by itself: do not wait for it."
+
 - **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
-  the record names the file. A transcript over 64 MiB goes only with `--fresh`, without the file; `handoff now` then
+  the record names the file. A transcript over `[handoff] transcript_mb` (64) goes only with `--fresh`, without the file;
+  a target whose own limit is smaller keeps no more than that, which is an error. `handoff now` then
   starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
   answer names the record, which a person has to tell it to read. Codex starts fresh. Its
   CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
   for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
   could bring the source's. That must be ruled out first.
+- **The old session ends by itself**, so that one piece of work has one session. `--keep` leaves it open, and so does
+  `shared-compute handoff keep [--session AGENT:ID]` later. Only `handoff to` does this; `handoff now`, a shutdown and a
+  low battery leave it running. It ends only when all of this holds:
+  - `Done` says that the successor opened (never an `unsure` one), and the successor did something: a tool ran, or a turn
+    ended with an answer (`sc_agents::worked`, `Register.worked`). Its first prompt hook shows nothing: it fires before the
+    first request to the model, which fails without a right to that model, usage left or network. Claude Code ends a turn
+    that failed with `StopFailure`, never with `Stop`, and while it tries again no hook fires (measured on 2.1.358). A stop
+    of Copilot counts with `stopReason: end_turn`, one of Cursor with `status: completed`; of the others only a tool
+    counts. The first `Done` has `begun: false`, and a second one says `begun: true`, also from another node. A target that
+    is older leaves `begun` out, so the old session stays open.
+  - The old session's own turn is over: its stop hook was the last to report, and Claude Code's record of the session
+    says `idle`, for 2 s at least. A start event does not end a turn, since a compaction within one fires it. The
+    command mostly runs inside that turn, and the agent finishes its last message.
+  - The successor is still live, by the sessions its node names.
+  - No background work is seen in it: the stop hook's `background_tasks` and `session_crons` are empty, and the record
+    does not say `shell`.
+  - Its tmux pane shows its composer, and no unsent text in it. The composer is what stands between the last rule that
+    a `❯` or, for a shell command, a `!` follows and the next rule. Only a text that starts dim is the agent's suggestion.
+- **It stays open** when a person types a prompt in it, when background work runs in it at the end of its turn, when the
+  successor did nothing within 5 min or ended, or when 30 s after the turn the successor's node is unreachable, a
+  text still waits in the composer or the pane shows no composer. A message in the old session and a notice (topic
+  `session-kept`) then say why, once. The message goes to no successor and wakes nobody. It stays open too when the daemon
+  here starts again before the end: no hook could tell of a prompt typed meanwhile. So `follow.json` loses every `stop`
+  at the start, and the message says so.
+- **`handoff keep` wins** until the signal goes: also while the successor still opens (`Run.keep`), and until the last
+  check, which takes the end out of the list as its last step.
+- **How it ends**: the process gets SIGTERM, which Claude Code answers by writing the rest of its transcript and ending
+  (measured on 2.1.358: 0.5 s; `claude --resume ID` then goes on from it). Nothing stronger follows: a process that is
+  there 15 s later stays. Its tmux pane and the shell in it stay; a window that a handover opened runs no shell, so it
+  closes. The process comes from the agent's own record on this node, never from a hook or another node: exactly one
+  live record names the session, it is an interactive one in a terminal, and the process has the agent's name, this
+  user, and a start no later than the record's. It is the same one as at the handover, by pid and start. All this is checked
+  again with the process held by a pidfd (Linux), right before the signal.
+- **Where it cannot**: only Claude Code sessions end. No other agent's record was shown to prove the same. A headless or
+  embedded session, one without such a process, one in no tmux pane, where nothing shows its composer, and every session
+  on Windows, which has no such signal, stay open. The answer of the command says so, with the reason.
+- **What is said**: the command's last line says that the session ends when its turn ends and how to keep it, or why it
+  stays open. `Planned.stops` tells the target, whose record and first prompt then say that the old session ends by itself,
+  so the successor does not wait for it.
 - **What follows the session**: unread messages go to the successor with the move, and what comes later for the old
-  address is passed on, marked `passed on from AGENT:ID@NODE` with the first sender, for 7 days. This ends when a person
+  address is passed on, marked `passed on from AGENT:ID@NODE` with the first sender, for `[handoff] follow_days` (7),
+  counted from the handover. This ends when a person
   types a prompt in the old session. Until then messages do not wake the old session. What is passed on counts as read
   there, and its sender gets no `read` receipt for it. The source keeps the list in `STATE/handoff/follow.json`. The
   successor's id is known at once for Claude Code: a resumed one keeps it, and a fresh one is started with
@@ -2939,12 +3054,12 @@ shutdown does not leave. Everything above holds except what follows.
 - **No message is lost or doubled on the way.** `Chat.passed_on` has the id of the message as the old node keeps it. The
   target derives the id of its copy from that and the successor's address (`passed_id`), keeps the copy once, and sends
   a `Delivered` receipt each time it comes, also when the successor is not live yet. The source marks the message read
-  only at that receipt. Without one it sends it again after 10 s, then 20 s, up to every 10 min. At most 16 are on their
+  only at that receipt. Without one it sends it again after 10 s, then 20 s, up to every 60 s. At most 16 are on their
   way to one successor. A passed-on message goes without custody, since the old inbox holds it. The target takes them only
   within half of `unread_per_node`, `chat_per_hour` and `chat_mb_per_hour`, so the old node's own messages still fit;
   the rest waits, and a `Read` receipt makes the source try again at once or within 10 s. The target cuts a text over
-  its `chat_text_kb` and says so. Files go once; when they cannot go for 10 min, the message goes without them and says
-  so. What did not go in 7 days stays unread in the old inbox.
+  its `chat_text_kb` and says so. Files go once; when they cannot go for 2 min, the message goes without them and says
+  so. What did not go in `follow_days` stays unread in the old inbox.
 - **Who may wake the successor.** `passed_on` also has the group the first sender came by (`group`), and `quiet` when
   that sender may not wake a session on the old node. The target uses both only to narrow: a `quiet` message wakes
   nothing, and one with a group only with the target's own `[wake] from_groups`. It takes `passed_on` only from an own
@@ -3017,14 +3132,15 @@ shared-compute run [--needs CAP]... [--on NODE] [--group NAME] [--mem SIZE] [--d
                    [--no-inputs] [--keep-remote] [--queue SECS] [--timeout SECS] [--dry-run] [--raw] [--hidden]
                    [--cpus N] [--gpus N] [--shared]
                    [--detach [--retries N [--lost-after DUR]] [--after ID]... [--quiet] [--array N | --each FILE]
-                    [--parallel N]] -- CMD...
+                    [--parallel N] [--priority N]] -- CMD...
 shared-compute agent [--on NODE] [--agent NAME] [--timeout SECS] [--raw] PROMPT...
                                                    headless coding agent in NODE's home folder; prints its answer
 shared-compute fetch URL [--on NODE] [--keep-remote] [-o NAME] [--hidden]
 shared-compute jobs | cancel JOB
 shared-compute jobs log JOB [--follow] | jobs wait JOB... [--timeout SECS]
                                                    output and end of a detached job (Jobs, Detached jobs)
-shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--timeout DUR] [--tell | --quiet]
+shared-compute jobs set JOB [--retries N] [--lost-after DUR] [--parallel N] [--priority N] [--timeout DUR]
+                   [--tell | --quiet]
 shared-compute jobs items JOB [--failed]           the items of an array, one to a line, for `run --each -`; a NUL after
                                                    each when one of them is empty or has a line break
 shared-compute drain [--off] [--wait SECS]         take no new jobs here, and wait for the running ones
@@ -3034,8 +3150,11 @@ shared-compute note add [--global] TEXT... | ls [--global | --all] | find TERM..
 shared-compute workspace status [NODE] | sync NODE [--dry-run] | conflicts
                                                    this folder's project on other own machines (Workspaces)
 shared-compute handoff now                         open every live session here on the best own machine now (Handoff)
-shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--fresh] [--no-sync]
-                                                   hand this session over to NODE, or to a successor here
+shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE] [--agent NAME] [--model NAME]
+                          [--fresh] [--no-sync] [--wait SECS] [--keep]
+                                                   hand this session over to NODE, or to a successor here; this
+                                                   one then ends with its turn, unless --keep
+shared-compute handoff keep [--session AGENT:ID]   leave a session open that was to end after its handover
 shared-compute workspace mirror NODE [--one-way] [--at PATH] | unmirror NODE | ls
                                                    keep it in step with NODE while both are online
 shared-compute forward NODE TARGET [--listen ADDR]

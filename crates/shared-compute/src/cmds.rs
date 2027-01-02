@@ -15,8 +15,9 @@ async fn ask(paths: &Paths, req: ApiRequest) -> Result<ApiResponse> {
 }
 
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
-	let ApiResponse::Status(s) = ask(paths, ApiRequest::Status).await? else {
-		return Err(anyhow!("unexpected answer to status"));
+	let s = match ask(paths, ApiRequest::Status).await? {
+		ApiResponse::Status(s) => s,
+		other => return Err(unexpected(other)),
 	};
 	if json {
 		return out::json(&s);
@@ -116,6 +117,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	}
 	if let Some(line) = restart_line(&s) {
 		rows.push(row(["config", &line]));
+	}
+	for (what, text) in failures(&s) {
+		rows.push(row([what, &text]));
 	}
 	out::table(&rows);
 	if let Some(h) = &s.hint {
@@ -380,8 +384,59 @@ async fn announce(c: &mut Client, me: &sc_proto::SessionInfo) {
 			person: false,
 			notes: false,
 			reason: None,
+			model: None,
+			background: 0,
+			worked: false,
 		})
 		.await;
+}
+
+/// The files that `scripts/install --autostart` copies and that changed since they first shipped: what, where, the
+/// line that only the newest has, and how to bring it up to date.
+fn old_units() -> Vec<String> {
+	let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+	let Some(config) = config.or_else(|| Some(sc_config::home_dir().ok()?.join(".config"))) else {
+		return Vec::new();
+	};
+	let unit = config.join("systemd/user/shared-compute.service");
+	let all = [(unit, UNIT, "scripts/install --autostart systemd")];
+	let old = all.into_iter().filter_map(|(p, mark, how)| {
+		let text = std::fs::read_to_string(&p).ok()?;
+		let old = !text.lines().any(|l| l == mark);
+		old.then(|| format!("{} is older than this version ships: run `{how}`", p.display()))
+	});
+	old.collect()
+}
+
+/// In packaging/systemd/shared-compute.service: count it up with each change that an installed unit needs.
+const UNIT: &str = "# shared-compute unit 2";
+
+/// Unclean ends, caught panics and damaged files, as `status` and `doctor` show them: what, and in words.
+fn failures(s: &sc_proto::api::StatusInfo) -> Vec<(&'static str, String)> {
+	let mut out = Vec::new();
+	let Some(f) = &s.failures else {
+		return out;
+	};
+	if let Some(c) = &f.crash {
+		let when = ago(c.ended_ms);
+		out.push((
+			"crash",
+			format!("the last daemon ended uncleanly {when} ago: {}", c.text()),
+		));
+	}
+	if !f.faults.is_empty() {
+		let text = format!("a part of this daemon failed and it went on: {}", f.faults.join("; "));
+		out.push(("faults", text));
+	}
+	if !f.damaged.is_empty() {
+		let state = s.paths.get("state").map_or("", String::as_str);
+		let text = format!(
+			"{} did not read (kept in {state}, files in damaged/; delete them when nothing in them is needed)",
+			f.damaged.join(", ")
+		);
+		out.push(("damaged", text));
+	}
+	out
 }
 
 /// What to do when the daemon read settings that it applies only at its start.
@@ -541,16 +596,50 @@ pub async fn traffic(paths: &Paths, since: Option<u64>, json: bool) -> Result<()
 
 /// `handoff now`: one line per moved session; exit 1 when none opened.
 pub async fn handoff(paths: &Paths, json: bool) -> Result<i32> {
-	let ApiResponse::Handoff { target, opened, note } = ask(paths, ApiRequest::Handoff).await? else {
+	let ApiResponse::Handoff {
+		target, opened, note, ..
+	} = ask(paths, ApiRequest::Handoff).await?
+	else {
 		return Err(anyhow!("unexpected answer to handoff"));
 	};
-	handed_over(json, &target, &opened, &note)
+	handed_over(json, &target, &opened, &note, "")
+}
+
+/// `handoff keep`.
+pub async fn handoff_keep(paths: &Paths, session: Option<String>) -> Result<i32> {
+	let mut c = connect(paths, true).await?;
+	let session = handed_session(paths, &mut c, session.as_deref()).await?;
+	let kept = session.to_string();
+	match c.request(&ApiRequest::HandoffKeep { session }).await? {
+		ApiResponse::Ok => {
+			println!("{kept} stays open");
+			Ok(0)
+		}
+		ApiResponse::Error { message } => Err(anyhow!("{message}")),
+		r => Err(unexpected(r)),
+	}
+}
+
+/// The session a handover is about: `named` (AGENT:ID), else the one this command runs in.
+async fn handed_session(paths: &Paths, c: &mut Client, named: Option<&str>) -> Result<SessionAddr> {
+	let node = node_name(paths, c).await?;
+	if let Some(s) = named {
+		return parse_addr(s, &node);
+	}
+	let me = sc_agents::whoami(&sc_config::home_dir()?)
+		.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
+	announce(c, &me).await;
+	Ok(SessionAddr {
+		node,
+		agent: me.agent,
+		id: me.id,
+	})
 }
 
 /// What a handover did, one line per session; 1 when none opened.
-fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str) -> Result<i32> {
+fn handed_over(json: bool, target: &str, opened: &[sc_proto::handoff::Opened], note: &str, old: &str) -> Result<i32> {
 	if json {
-		out::json(&json!({"target": target, "opened": opened, "note": note}))?;
+		out::json(&json!({"target": target, "opened": opened, "note": note, "old": old}))?;
 	} else {
 		for o in opened {
 			let at = if o.at.is_empty() { "not opened" } else { &o.at };
@@ -585,21 +674,8 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 		));
 	}
 	let mut c = connect(paths, true).await?;
-	let here = node_name(paths, &mut c).await?;
-	let session = match &to.session {
-		Some(s) => parse_addr(s, &here)?,
-		None => {
-			let me = sc_agents::whoami(&sc_config::home_dir()?)
-				.ok_or_else(|| anyhow!("not in an agent session: name one with --session AGENT:ID"))?;
-			announce(&mut c, &me).await;
-			SessionAddr {
-				node: here,
-				agent: me.agent,
-				id: me.id,
-			}
-		}
-	};
-	let old = session.to_string();
+	let session = handed_session(paths, &mut c, to.session.as_deref()).await?;
+	let addr = session.to_string();
 	c.start(&ApiRequest::HandoffTo {
 		node: to.node,
 		session,
@@ -607,15 +683,24 @@ pub async fn handoff_to(paths: &Paths, to: crate::HandoffTo, json: bool) -> Resu
 		fresh: to.fresh,
 		brief,
 		sync: !to.no_sync,
+		model: to.model,
+		wait_s: to.wait,
+		keep: to.keep,
 	})
 	.await?;
 	loop {
 		match c.next().await? {
 			Some(ApiResponse::Note { message }) => eprintln!("{message}"),
-			Some(ApiResponse::Handoff { target, opened, note }) => {
-				let code = handed_over(json, &target, &opened, &note)?;
+			Some(ApiResponse::Handoff {
+				target,
+				opened,
+				note,
+				old,
+			}) => {
+				let code = handed_over(json, &target, &opened, &note, &old)?;
 				if code == 0 && !json {
-					println!("the session here ({old}) still runs");
+					let old = if old.is_empty() { "still runs" } else { &old };
+					println!("the session here ({addr}) {old}");
 				}
 				return Ok(code);
 			}
@@ -686,8 +771,16 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 		Err(e) => line(false, "identity", format!("{}: {e}", idf.display())),
 	}
 	match connect(paths, false).await {
-		Err(e) => line(false, "daemon", format!("{e:#}")),
+		Err(e) => {
+			line(false, "daemon", format!("{e:#}"));
+			if let Some(c) = sc_daemon::last_crash(paths) {
+				println!("WARN  {:<10} {} ago: {}", "crash", ago(c.ended_ms), c.text());
+			}
+		}
 		Ok(mut c) => daemon_checks(&mut c, &mut line).await,
+	}
+	for l in old_units() {
+		println!("WARN  {:<10} {l}", "autostart");
 	}
 	for (label, state) in crate::agents::hook_report() {
 		println!("{:<5} {label:<17} {state}", "-");
@@ -707,6 +800,9 @@ async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)
 	}
 	if let Some(l) = restart_line(&st) {
 		println!("WARN  config: {l}");
+	}
+	for (what, text) in failures(&st) {
+		println!("WARN  {what:<10} {text}");
 	}
 	if let Some(reason) = &st.last_handoff_refusal {
 		println!("WARN  handoff {reason}");
