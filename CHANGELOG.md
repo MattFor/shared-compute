@@ -1,5 +1,83 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Detached jobs: `run --detach` hands a job to the daemon and returns at once.
+  - The job goes on when its terminal or agent session ends, when a daemon crashes, restarts or is updated, and while
+    the machine that asked for it sleeps or is off (up to a day, `jobs.detach_grace_s`). Podman and Windows jobs end
+    with the daemon of their machine.
+  - `jobs log JOB [--follow]` shows its output. `jobs wait JOB...` waits and returns its exit code.
+  - `cancel JOB` ends it. `daemon --stop` leaves the jobs of this machine that run on it alone.
+  - `--retries N` runs it again after a lost machine or a broken transfer, never after a failure of the command itself.
+  - `--after JOB` starts it when other jobs have succeeded.
+  - `--priority N` puts it before others. Within one priority, the agent sessions take turns.
+  - The agent session that started it gets a message when it ends. `--quiet` turns that off.
+- Job arrays: `run --detach --array N` or `--each FILE` starts up to 10,000 jobs, spread over every machine with room.
+  Each has `SC_ITEM`, `SC_INDEX` and `SC_COUNT`, and `{}` in the command stands for the item. `jobs items JOB --failed`
+  lists the items that failed, for another run.
+- `run --detach --machines N` runs one job on several own machines at once, for example a training over two GPU machines.
+  All start together or none does, and the first failure ends all. Each has its number in `SC_RANK`. Programs reach the
+  first one at `SC_MASTER_ADDR:SC_MASTER_PORT`, also from another network.
+- `run --cache` does not run a job whose result is known: same command, files and settings, and an exit code of 0 in the
+  last 7 days (`--cache=AGE` for another limit). The kept output and files come back at once. While the same job still
+  runs, the second one follows it. `jobs cache` lists the kept results, `jobs cache clear` removes them, and
+  `jobs.cache_gb` limits them.
+- `run --detach --checkpoint` lets a long job go on where it stopped, on any machine. The command saves its state in the
+  folder `$SC_CHECKPOINT`, and the next run gets the last copy. `--checkpoint-from JOB` starts a new job from the copy of
+  an older one. `jobs.checkpoint_s` and `jobs.checkpoint_max_mb` set how often and how much.
+- `jobs set JOB` changes a job while it runs: retries, priority, time limit, jobs at once, and how long it waits for a
+  silent machine.
+- `handoff to NODE` hands one agent session over to another own machine: transcript, uncommitted work, unread messages
+  and a brief for the successor. With the name of the machine itself it opens a fresh successor there.
+  - Until the successor has opened, nothing changes for the old session. An error names the step that failed.
+  - A Claude Code session in tmux ends by itself once its successor works. This holds for `handoff now` and the move at
+    a low battery too, unless the session works or a person types in it. `--keep`, `handoff keep` or
+    `handoff.end_old = false` leaves it open.
+  - `--model` picks the model of the successor. `--wait` sets how long a silent machine is waited for.
+  - For 7 days, messages to the old session go to the successor.
+  - A Codex session keeps its history when it moves.
+- `run --cpus N` and `--gpus N` give a job its share of a big machine. `jobs.max_cpus_per_job` sets the most.
+- `group set NAME --max-gpus N` limits the GPUs that all jobs of a group hold at once.
+- `usage` shows who used how much: jobs, run time, CPU time, GPU time and peak memory by session, machine, group,
+  command or day. `--all` asks the other own machines too.
+- `run --shared` runs jobs of the same files side by side in one copy of the folder.
+- `drain` stops a machine from taking new jobs before maintenance. `--wait SECS` waits for the running ones.
+- `jobs.enforce_mem` holds a job to its `--mem` on Linux with systemd. Off by default.
+- `run`, `jobs` and the MCP results show the CPU time and peak memory of a job on Linux.
+- A daemon that fails starts again by itself. `status` and `doctor` say when, why, and which jobs were lost.
+- MCP: `adjust_job` changes a running job, and `settings` reads and changes the limits and waiting times of this machine.
+  `usage` gives the report. `run_job` takes `detach`, `retries`, `items`, `parallel`, `after`, `lost_after_s`,
+  `priority`, `cpus`, `gpus`, `shared`, `cache`, `checkpoint` and `machines`.
+
+### Changed
+
+- `config set` applies every key at once. No key needs a restart of the daemon any more.
+- Large job inputs and outputs move about four times as fast on a fast link.
+- Plain output of a job arrives several times as fast.
+- A machine with several equal GPUs runs one GPU job on each. Before, it ran one at a time, or all on the same GPU.
+- A paused terminal or a slow disk slows a job down. Before, the job stopped at 64 MiB of waiting data.
+- `handoff now` waits until everything has arrived, and tries the next machine when one cannot open the session.
+- Tunnels and `jobs wait` give up on a silent machine sooner.
+- A member of a group can introduce 64 machines, up from 32.
+- `jobs` shows why a job waits or failed.
+- The systemd unit keeps jobs alive when the daemon fails. `scripts/install PATH --autostart systemd` updates it.
+
+### Fixed
+
+- `run` no longer waits without end when the daemon of the other machine restarts.
+- An internal error in one job or link no longer stops the daemon.
+- A damaged state file or a full disk no longer stops the daemon from starting. The file moves to `damaged` in the state
+  folder.
+- One slow machine no longer holds up the traffic to all others, and no longer blocks messages through a relay.
+- A second daemon on the same identity key stops with a clear error. Before, the two closed each other's links.
+- Windows machines no longer offer to take agent sessions, which they cannot open.
+- Large files of a job no longer block the other work of the daemon.
+- The daemon no longer keeps a little memory for each job without input files.
+- Jobs no longer fail with `taskset: failed to set pid's affinity` while a virtual machine or another program has some of
+  the CPUs for itself.
+
 ## [1.1.1] - 21:26 CET 27-12-2026
 
 ### Added
