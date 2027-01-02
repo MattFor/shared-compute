@@ -77,6 +77,8 @@ fn claim_devices(n: &Net) -> String {
 	)
 }
 
+// `nproc` is a command of Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_gets_the_cpus_it_asks_for_up_to_the_cap() {
 	if crate::run::ncpus() < 3 {

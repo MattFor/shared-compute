@@ -891,7 +891,7 @@ impl Executor {
 									true => format!("its daemon restarted before job {} began", job.short()),
 									false => crate::not_held(job),
 								},
-								later: Some(true),
+								later: Some(never),
 								never,
 							}
 						}

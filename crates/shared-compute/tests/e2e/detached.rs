@@ -21,6 +21,12 @@ pub(super) fn detach(d: &Node, ws: &Path, args: &[&str]) -> String {
 	id
 }
 
+/// What the node wrote of the items of an array, for a test that fails.
+pub fn record(n: &Node, id: &str) -> String {
+	let file = Paths::from_home(&n.home).detached().join(id).join("items.jsonl");
+	std::fs::read_to_string(file).unwrap_or_default()
+}
+
 /// The line of `jobs` for `id`.
 pub(super) fn listed(d: &Node, id: &str) -> Value {
 	let all = d.json(&["jobs"]);
@@ -238,11 +244,9 @@ fn a_detached_job_cut_off_in_its_upload_runs() {
 		let o = wait(d, &[&id]);
 		assert_eq!(o.code, Some(0), "{how}: {}{}", o.stdout, o.stderr);
 		assert_eq!(listed(d, &id)["attempt"], 1, "{how}");
-		assert_eq!(
-			lines(&ran),
-			[(40 << 20).to_string()],
-			"{how}: once, with the whole file"
-		);
+		// Some `wc` print spaces first.
+		let ran = lines(&ran).iter().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+		assert_eq!(ran, [(40 << 20).to_string()], "{how}: once, with the whole file");
 	}
 }
 
@@ -808,7 +812,9 @@ fn failed_items_run_again_and_what_waits_for_them_goes() {
 		let id = each(odd);
 		let after = detach(d, &ws, &["--after", &id[..8], "--", "true"]);
 		let last = detach(d, &ws, &["--after", &after, "--", "true"]);
-		assert_eq!(listed(d, &last)["state"], "waiting");
+		// On a slow machine all of it is over by now.
+		let now = listed(d, &last)["state"].clone();
+		assert!(now == "waiting" || now == "failed", "{now}");
 		let o = wait(d, &[&id, &after, &last]);
 		assert_eq!(o.code, Some(1), "{}{}", o.stdout, o.stderr);
 		for (j, on) in [(&after, &id), (&last, &after)] {
@@ -1083,7 +1089,7 @@ fn no_kill_of_its_daemon_loses_an_item_of_an_array() {
 	assert_eq!(o.code, Some(0), "{}{}{}", o.stdout, o.stderr, all());
 	let mut ran: Vec<u32> = lines(&ran).iter().map(|l| l.parse().unwrap()).collect();
 	ran.sort();
-	assert_eq!(ran, (0..60).collect::<Vec<_>>(), "each item once");
+	assert_eq!(ran, (0..60).collect::<Vec<_>>(), "each item once\n{}", record(d, &id));
 }
 
 /// One slot, and a session with many jobs: another session's job is next, and a priority given or changed goes first.

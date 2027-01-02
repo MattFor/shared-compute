@@ -1945,3 +1945,36 @@ async fn a_job_that_began_is_lost_though_its_origin_heard_nothing() {
 	let e = run.await.unwrap_err();
 	assert!(!e.is::<crate::NotNow>(), "{e:#}");
 }
+
+/// Two daemons went at once. The next origin asks twice whether the job goes on, and is told "never began here" of the new
+/// daemon each time: only the answer to its question about the daemon before says whether a run is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_final_answer_says_whether_a_run_is_lost() {
+	for never in [true, false] {
+		let home = tempfile::tempdir().unwrap();
+		let (o, paths, _out, req) = lone_origin(home.path());
+		let job = JobId::random();
+		let rec = crate::resume::Record {
+			executor: "beta".into(),
+			root: req.root.clone(),
+			cwd: req.cwd.clone(),
+			instance: 1,
+			detached: true,
+			..Default::default()
+		};
+		crate::resume::save(&paths, job, &rec).unwrap();
+		o.take_up();
+		let run = o.attach(job, mpsc::channel(64).0, None).unwrap();
+		o.node_instance("beta", 2);
+		let says = |later, never| {
+			let reason = "never began here".into();
+			let later = Some(later);
+			let msg = JobMsg::Rejected { reason, later, never };
+			o.deliver("beta", JobFrame { job, seq: 0, msg });
+		};
+		(0..3).for_each(|_| says(true, false));
+		says(never, never);
+		let e = run.await.unwrap_err();
+		assert_eq!(e.is::<crate::NotNow>() || e.is::<crate::Unstarted>(), never, "{e:#}");
+	}
+}

@@ -112,7 +112,7 @@ pub enum JobMsg {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		later: Option<bool>,
 		/// The answer to a `Window` with `to`: no command of this job ever began here, whichever daemon got it. It may
-		/// run again at once, and no run is lost.
+		/// run again at once, and no run is lost. The other answer to it is `later: Some(false)`.
 		#[serde(default)]
 		never: bool,
 	},

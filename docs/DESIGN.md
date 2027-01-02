@@ -836,7 +836,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     folder. The daemon adds its instance to that list at its start, and a job before its command begins without a keeper,
     or before its folder goes while its origin has not acknowledged the end. A list that does not read or cannot be
     written, or has 50,000 lines, begins again and says nothing of the daemons before. In every other case the answer is
-    `Rejected` without `never`, a lost run: twice is worse than a failure. An `Error` within 5 s of the question may be the
+    `Rejected` with `later: false`, a lost run: twice is worse than a failure. A refusal with `later: true`, as a
+    `Resume` gets it, does not answer the question. An `Error` within 5 s of the question may be the
     answer to an older one and is passed over. A job that got `never` three times failed: its inputs may be what ends the
     daemon. After `never` the executor refuses a `Submit` of the job up to that
     `ts_ms` for 30 s, since it may still be on its way, and takes a later one.
@@ -1257,7 +1258,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     answer comes after, must not run beside the next run elsewhere. Otherwise it is `Error`, a lost run. The executor remembers the last 50,000 jobs that
     began, or more. An origin that knows of a
     newer `instance` of the executor asks about a detached job again with `Window.sent` (Keepers, Never began here), and
-    takes the `Rejected` of any other for a lost run.
+    takes the final `Rejected` to that for a lost run.
   - **Old nodes**: `Got` and `Resume` go only to an executor whose `NodeInfo` says `job_resume`. An executor keeps
     nothing for a `Submit` without `resume`. Either way the job runs as before, and a restart cancels it.
 

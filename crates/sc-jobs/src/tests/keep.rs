@@ -126,6 +126,8 @@ async fn a_keeper_writes_down_what_its_command_says_and_how_it_ended() {
 	assert_eq!(left::<String>(&dir).as_deref(), Some("mine"));
 }
 
+// `setsid` is a command of Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_keeper_does_what_its_daemon_says() {
 	let home = tempfile::tempdir().unwrap();

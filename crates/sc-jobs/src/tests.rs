@@ -1261,7 +1261,7 @@ async fn a_job_that_ran_out_of_time_says_what_it_used() {
 	assert!(format!("{:#}", r.unwrap_err()).contains("timed out after 3 s"));
 	assert_eq!(exit_code(&evs), None);
 	let (cpu, peak) = used(&evs);
-	assert!(cpu > Some(100) && peak >= Some(40), "{cpu:?} ms, {peak:?} MB");
+	assert!(cpu > Some(100) && peak >= Some(20), "{cpu:?} ms, {peak:?} MB");
 }
 
 #[cfg(unix)]

@@ -28,9 +28,10 @@ use sc_proto::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -1091,6 +1092,10 @@ impl Origin {
 				JobMsg::Rejected { never, .. } => !never && e.moved.is_some(),
 				_ => false,
 			} {
+			// What answers each `Resume` of it is no answer to the question: that one does not change with time.
+			if e.doubt.is_some() && matches!(frame.msg, JobMsg::Rejected { later: Some(true), .. }) {
+				return true;
+			}
 			// The answer to an older question may come first, and it is an `Error` too. An older node says nothing else, and
 			// is asked again now and then.
 			let late = |t: &Instant| matches!(frame.msg, JobMsg::Error { .. }) && t.elapsed() < DOUBT;
@@ -2657,6 +2662,7 @@ impl Results {
 				self.inc.expect(e);
 				continue;
 			};
+			let _alone = alone(&self.target.join(&path));
 			let r = if tape.is_some_and(Tape::left) {
 				Err(anyhow!(LEFT))
 			} else if changed_locally(&self.target, was, cache) {
@@ -2725,6 +2731,7 @@ impl Results {
 			if let Some(t) = tape {
 				t.file(&path, a.tmp.path());
 			}
+			let _alone = alone(&self.target.join(&path));
 			let r = if tape.is_some_and(Tape::left) {
 				Err(anyhow!(LEFT))
 			} else if changed_locally(&self.target, self.was.get(&path), cache) {
@@ -3064,6 +3071,14 @@ fn submit_frames(spec: &JobSpec) -> Result<Vec<JobMsg>> {
 	Ok(std::iter::once(JobMsg::Submit(head))
 		.chain(parts.map(|files| JobMsg::ManifestPart { files }))
 		.collect())
+}
+
+/// Held from the look at the file at `abs` until a result replaced it: two jobs may bring the same one at once.
+fn alone(abs: &Path) -> MutexGuard<'static, ()> {
+	static LANDS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+	let mut h = std::hash::DefaultHasher::new();
+	abs.hash(&mut h);
+	lock(&LANDS[h.finish() as usize % LANDS.len()])
 }
 
 /// Whether a file that was in the manifest is no longer what the manifest says.

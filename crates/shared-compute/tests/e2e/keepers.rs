@@ -1,6 +1,6 @@
 //! Detached jobs outlive the daemon that runs them (DESIGN.md, Jobs, Keepers): a asks, b runs.
 
-use super::detached::{detach, hold, lines, listed, resumes, wait};
+use super::detached::{detach, hold, lines, listed, record, resumes, wait};
 use super::settings::{pair, start};
 use super::*;
 
@@ -406,7 +406,7 @@ fn an_array_outlives_the_daemons_of_its_nodes() {
 	b.start();
 	a.start();
 	let o = wait(&a, &[&id]);
-	assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+	assert_eq!(o.code, Some(0), "{}{}{}", o.stdout, o.stderr, record(&a, &id));
 	let log = a.ok(&["jobs", "log", &id]).stdout;
 	let mut began: Vec<usize> = lines(&ran).iter().map(|l| l.parse().unwrap()).collect();
 	began.sort_unstable();
