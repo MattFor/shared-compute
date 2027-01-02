@@ -1602,3 +1602,24 @@ fn a_start_removes_damaged_records() {
 	left.sort();
 	assert_eq!(left, [format!("{good}.cbor"), format!("{good}.got")]);
 }
+
+/// A plain client's jobs past the cap go; those of a big array stay, whatever order the folder has.
+#[test]
+fn a_start_takes_up_every_detached_job() {
+	let home = tempfile::tempdir().unwrap();
+	let paths = Paths::from_home(home.path());
+	let abs = home.path().to_string_lossy().into_owned();
+	for i in 0..2_400 {
+		let rec = crate::resume::Record {
+			executor: "beta".into(),
+			root: abs.clone(),
+			cwd: abs.clone(),
+			detached: i % 2 == 0,
+			..Default::default()
+		};
+		crate::resume::save(&paths, JobId::random(), &rec).unwrap();
+	}
+	let loaded = crate::resume::load(&paths);
+	let detached = loaded.iter().filter(|l| l.1.detached).count();
+	assert_eq!((detached, loaded.len() - detached), (1_200, 1_024));
+}

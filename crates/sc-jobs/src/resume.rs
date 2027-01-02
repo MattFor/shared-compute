@@ -486,13 +486,14 @@ pub(crate) fn remove(paths: &Paths, job: JobId) {
 
 /// Most bytes of one record: a manifest as big as an executor takes by default (`jobs.pending_manifest_mb`) fits.
 const MAX_RECORD: u64 = 256 << 20;
-/// Most records a start takes up; more are removed.
-const MAX_RECORDS: usize = 1024;
+/// Most records a start takes up, of plain jobs and of detached ones (a few arrays of `ARRAY_MAX`); more are removed.
+const MAX_RECORDS: [usize; 2] = [1_024, 100_000];
 
 /// Every record, with what it acknowledged. One that does not read, is too big or past [`MAX_RECORDS`] is removed,
 /// and so is what a crash left: a `.got` without its record, a file half written.
 pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 	let mut out = Vec::new();
+	let mut n = [0; 2];
 	for e in fs::read_dir(paths.running_jobs()).into_iter().flatten().flatten() {
 		let name = e.file_name().to_string_lossy().into_owned();
 		let orphan = name
@@ -506,11 +507,6 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 		let Some(job) = name.strip_suffix(".cbor").and_then(|j| j.parse::<JobId>().ok()) else {
 			continue;
 		};
-		if out.len() >= MAX_RECORDS {
-			tracing::warn!("more than {MAX_RECORDS} job records: removed job {}'s", job.short());
-			remove(paths, job);
-			continue;
-		}
 		let rec = read(&e.path(), MAX_RECORD).and_then(|b| from_cbor::<Record>(&b).ok());
 		let got = read(&file(paths, job, "got"), 16)
 			.and_then(|b| String::from_utf8(b).ok())
@@ -523,6 +519,13 @@ pub(crate) fn load(paths: &Paths) -> Vec<(JobId, Record, u32)> {
 					&& Path::new(&r.root).is_absolute()
 					&& Path::new(&r.cwd).is_absolute() =>
 			{
+				let kind = usize::from(r.detached);
+				if n[kind] >= MAX_RECORDS[kind] {
+					tracing::warn!("more than {} job records: removed job {}'s", n[kind], job.short());
+					remove(paths, job);
+					continue;
+				}
+				n[kind] += 1;
 				out.push((job, r, g))
 			}
 			_ => {

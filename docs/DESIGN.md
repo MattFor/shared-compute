@@ -889,8 +889,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     covers its last frame, for at most `jobs.orphan_grace_s` from its end (`jobs` there lists it `held`), even when
     `Done` waits to go out. The time limit (`max_runtime_s`, a group's too) does not cover that time. A job
     cancelled, rejected, failed or killed as an orphan is not kept.
-  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of at most 256 MiB each; one
-    that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
+  - **Taking up**: at start, before the mesh, a daemon reads the records (at most 1,024 of plain jobs and 100,000 of
+    detached ones, each of at most 256 MiB; one that does not read whole, holds a relative folder or a `.got` of 4294967295 is removed, and so is a `.got`
     without its record or a file half written), lists each job `resuming` and sends `Resume { after }` (in custody)
     with the `.got` value. The executor checks the origin of the signed envelope against the job's and the origin's
     `jobs` right, then sends every frame after `after` again, in order and with its `seq`, before any new frame. The
