@@ -412,6 +412,7 @@ impl Node {
 			wake_off: lock(&self.wake).foreground_line(),
 			last_group_refusal,
 			last_handoff_refusal: crate::handoff::refusal(self),
+			handed_over: crate::handoff::left_open(self),
 			cgroup_kills: self.executor.cgroup_kills(),
 			mem_unenforced: self.executor.mem_unenforced(),
 			draining: self.executor.slots().draining,

@@ -336,25 +336,9 @@ pub fn claude_transcript_of(home: &Path, cwd: &str, id: &str) -> PathBuf {
 	if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
 		return primary;
 	}
-	for dir in &dirs {
-		let cand = claude_transcript_in(dir, cwd, id);
-		if cand.is_file() {
-			return cand;
-		}
-	}
-	for dir in &dirs {
-		if let Some(found) = std::fs::read_dir(dir.join("projects"))
-			.ok()
-			.into_iter()
-			.flatten()
-			.flatten()
-			.map(|e| e.path().join(format!("{id}.jsonl")))
-			.find(|p| p.is_file())
-		{
-			return found;
-		}
-	}
-	primary
+	let projects = dirs.iter().flat_map(|d| entries(&d.join("projects")));
+	let all = projects.map(|p| p.join(format!("{id}.jsonl"))).filter(|p| p.is_file());
+	all.max_by_key(|p| (mtime_ms(p), *p == primary)).unwrap_or(primary)
 }
 
 /// Bytes of Claude Code's settings file read at most.

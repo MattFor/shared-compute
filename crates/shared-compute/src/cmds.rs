@@ -17,7 +17,7 @@ async fn ask(paths: &Paths, req: ApiRequest) -> Result<ApiResponse> {
 
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	let s = match ask(paths, ApiRequest::Status).await? {
-		ApiResponse::Status(s) => s,
+		ApiResponse::Status(s) => *s,
 		other => return Err(unexpected(other)),
 	};
 	if json {
@@ -115,6 +115,9 @@ pub async fn status(paths: &Paths, json: bool) -> Result<()> {
 	}
 	if let Some(reason) = &s.last_handoff_refusal {
 		rows.push(row(["recent handoff refusal", reason]));
+	}
+	for s in &s.handed_over {
+		rows.push(row(["handed over", s]));
 	}
 	if let Some(line) = restart_line(&s) {
 		rows.push(row(["config", &line]));
@@ -866,7 +869,7 @@ pub async fn doctor(paths: &Paths) -> Result<i32> {
 
 async fn daemon_checks(c: &mut Client, line: &mut impl FnMut(bool, &str, String)) {
 	let st = match c.request(&ApiRequest::Status).await {
-		Ok(ApiResponse::Status(s)) => s,
+		Ok(ApiResponse::Status(s)) => *s,
 		Ok(other) => return line(false, "daemon", format!("{:#}", unexpected(other))),
 		Err(e) => return line(false, "daemon", format!("{e:#}")),
 	};

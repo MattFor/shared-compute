@@ -56,6 +56,8 @@ pub(crate) struct Ask {
 	pub wait_s: Option<u64>,
 	/// The old session stays open.
 	pub keep: bool,
+	/// Nobody in the session asked: one at work stays open and is told to stop.
+	pub auto: bool,
 }
 
 /// How long the other side has shown nothing: no answer, and no byte more taken from the queue towards it.
@@ -127,7 +129,7 @@ impl From<String> for Stopped {
 
 /// A session handed over from here whose messages go to its successor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Follow {
+pub(super) struct Follow {
 	agent: String,
 	id: String,
 	#[serde(default)]
@@ -146,6 +148,9 @@ struct Follow {
 	/// The old session is to end.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	stop: Option<Ending>,
+	/// Why it stays open, once that is known.
+	#[serde(default)]
+	open: Option<String>,
 }
 
 impl Follow {
@@ -182,6 +187,8 @@ struct Run {
 	of: (String, String),
 	/// `handoff keep` came while it ran: the old session stays open.
 	keep: bool,
+	/// A person typed a prompt in the old session while it ran.
+	person: bool,
 	to: String,
 	/// Where the target's answers go.
 	tx: mpsc::Sender<HandoffMsg>,
@@ -241,6 +248,7 @@ impl Plans {
 		let run = Run {
 			of: ("claude".into(), key.into()),
 			keep: false,
+			person: false,
 			to: "laptop".into(),
 			tx: mpsc::channel(1).0,
 			asked: None,
@@ -360,7 +368,7 @@ pub(crate) async fn hand_over(
 	let (s, to) = (&ask.session, ask.to.as_str());
 	let local = to == node.me;
 	let agent = ask.agent.clone().unwrap_or_else(|| s.agent.clone());
-	let fresh = ask.fresh || local || agent != s.agent;
+	let mut fresh = ask.fresh || local || agent != s.agent;
 	if ask.brief.len() > BRIEF_MAX {
 		return Err(format!("the brief is {} bytes; at most {BRIEF_MAX} go", ask.brief.len()).into());
 	}
@@ -400,6 +408,7 @@ pub(crate) async fn hand_over(
 		let run = Run {
 			of: (s.agent.clone(), s.id.clone()),
 			keep: false,
+			person: false,
 			to: to.into(),
 			tx,
 			asked: None,
@@ -411,6 +420,10 @@ pub(crate) async fn hand_over(
 		node: node.clone(),
 		key: key.clone(),
 	};
+	// What a turn does from here on, the successor does not get.
+	let may_stop = ask.auto && !ask.keep && node.cfg().handoff.end_old;
+	let rested = may_stop.then(|| at_rest(node, s)).flatten();
+	let at_work = || may_stop && (rested.is_none() || at_rest(node, s) != rested);
 	// A staging round may be at this session now; it leaves it at its next step.
 	drop(step(&say, "the background copy of this session to stop", staging.lock()).await);
 
@@ -451,19 +464,24 @@ pub(crate) async fn hand_over(
 	let (tmux, git, transcript, kept) = read.map_err(|e| e.to_string())?;
 	// Why a fresh session gets no transcript, for its record and the person.
 	let mut without = String::new();
-	let transcript = match transcript {
-		Err(why) if !fresh && s.agent == "claude" => {
+	let stays = stays.unwrap_or_default().display().to_string();
+	// Who named the target is asked for a brief first.
+	let must_resume = !fresh && !ask.auto && s.agent == "claude";
+	let mut transcript = match transcript {
+		Err(why) if must_resume => {
 			return Err(format!("{why}: hand it over with --fresh and a brief").into());
 		}
 		Err(why) => {
 			without = format!("; {why}, so it stayed on {}", node.me);
-			files += &format!("{without}: {}", stays.unwrap_or_default().display());
+			files += &format!("{without}: {stays}");
+			// The target may hold the start of it, from when it was shorter.
+			fresh = true;
 			Vec::new()
 		}
 		Ok(t) => t,
 	};
 	let hash = |b: &[u8]| hex::encode(sc_proto::pq::sha3_256(b));
-	let st = Staged {
+	let mut st = Staged {
 		tmux: tmux.filter(|t| is_tmux_session(t)),
 		head: git.head,
 		branch: git.branch,
@@ -489,7 +507,43 @@ pub(crate) async fn hand_over(
 		agent: s.agent.clone(),
 		id: s.id.clone(),
 	};
-	let ends = ending::may_end(ask, &agent, pane.is_some(), node.cfg().handoff.end_old);
+	if !local {
+		let size = sc_config::text::human_bytes(st.transcript_len + st.patch_len);
+		let _ = say.send(format!("sending {size} to {to}")).await;
+		let what = format!("{to} to say that it has the session");
+		let sent = step(
+			&say,
+			&what,
+			ship(node, to, &mut st, &transcript, &git.patch, &mut rx, wait),
+		)
+		.await;
+		let sent = match sent {
+			Ok(None) => Ok(None),
+			Ok(Some(why)) if !must_resume => {
+				without = format!("; {why}, so it stayed on {}", node.me);
+				files += &format!("{without}: {stays}");
+				fresh = true;
+				transcript.clear();
+				(st.transcript_len, st.transcript_hash) = (0, String::new());
+				step(
+					&say,
+					&what,
+					ship(node, to, &mut st, &transcript, &git.patch, &mut rx, wait),
+				)
+				.await
+			}
+			other => other,
+		};
+		if let Some(why) = sent.transpose() {
+			let why = why.unwrap_or_else(|e| e);
+			return Err(format!("sending to {to}: {why}").into());
+		}
+	}
+	let ends = if at_work() {
+		Err(AT_WORK.to_string())
+	} else {
+		ending::may_end(ask, &agent, pane.is_some(), node.cfg().handoff.end_old)
+	};
 	let mut plan = Planned {
 		key: key.clone(),
 		boot_ms,
@@ -500,16 +554,9 @@ pub(crate) async fn hand_over(
 		jobs: node.detached.of(node, &old),
 		model: ask.model.clone().or(kept).unwrap_or_default(),
 		stops: ends.is_ok(),
+		stays: ends.as_ref().err().cloned().unwrap_or_default(),
 		..Default::default()
 	};
-	if !local {
-		let size = sc_config::text::human_bytes(st.transcript_len + st.patch_len);
-		let _ = say.send(format!("sending {size} to {to}")).await;
-		let ship = ship(node, to, st.clone(), &transcript, &git.patch, &mut rx, wait);
-		step(&say, &format!("{to} to say that it has the session"), ship)
-			.await
-			.map_err(|e| format!("sending to {to}: {e}"))?;
-	}
 
 	// Now, not when the command came: the target refuses a plan that is a minute old.
 	let at_ms = now_ms();
@@ -526,22 +573,23 @@ pub(crate) async fn hand_over(
 		}
 		(!h.moved.insert(key.clone()), h.plans.follow.get(&key).cloned())
 	};
+	let entry = Follow {
+		agent: s.agent.clone(),
+		id: s.id.clone(),
+		name: s.name.clone(),
+		started_ms: s.started_ms,
+		to: SessionAddr {
+			node: to.into(),
+			agent,
+			id: String::new(),
+		},
+		at_ms,
+		begun: false,
+		stop: None,
+		open: None,
+	};
 	follow(node, |f| {
-		let entry = Follow {
-			agent: s.agent.clone(),
-			id: s.id.clone(),
-			name: s.name.clone(),
-			started_ms: s.started_ms,
-			to: SessionAddr {
-				node: to.into(),
-				agent,
-				id: String::new(),
-			},
-			at_ms,
-			begun: false,
-			stop: None,
-		};
-		f.insert(key.clone(), entry);
+		f.insert(key.clone(), entry.clone());
 		true
 	});
 	let _ = say.send(format!("opening the successor on {to}")).await;
@@ -580,13 +628,28 @@ pub(crate) async fn hand_over(
 	{
 		lock(&node.handoff).forget(&key, to);
 		learn(node, to, o);
+		// Until the plan's `Follow` was there, only the mark says so; from then on a prompt removes it.
+		let person = lock(&node.handoff).plans.running.get(&key).is_some_and(|r| r.person);
+		let ends = match ends {
+			_ if person => {
+				back(node, &key);
+				Err(ending::PERSON.to_string())
+			}
+			_ if at_work() => Err(AT_WORK.to_string()),
+			Ok(_) if o.begun.is_none() => Err(format!("{to} cannot tell when the new session works")),
+			Ok(by) => ending::arm(node, &key, at_ms, by).map_err(String::from),
+			Err(why) => Err(why),
+		};
 		old = match ends {
-			Err(why) => format!("stays open: {why}"),
-			Ok(_) if o.begun.is_none() => format!("stays open: {to} cannot tell when the new session works"),
-			Ok(by) => match ending::arm(node, &key, at_ms, by) {
-				Ok(()) => "ends when its turn ends; --keep or `shared-compute handoff keep` leaves it open".into(),
-				Err(why) => format!("stays open: {why}"),
-			},
+			Ok(()) => "ends when its turn ends; --keep or `shared-compute handoff keep` leaves it open".into(),
+			Err(why) => {
+				match why.as_str() {
+					AT_WORK => ending::stop_now(node, &entry),
+					ending::PERSON => ending::stays(node, &entry, &why),
+					_ => ending::stays_open(node, &entry, &why),
+				}
+				format!("stays open: {why}")
+			}
 		};
 	} else {
 		let mut h = lock(&node.handoff);
@@ -604,6 +667,36 @@ pub(crate) async fn hand_over(
 		});
 	}
 	opened.map(|o| (o, old))
+}
+
+/// Why a session that an automatic move found at work stays open.
+const AT_WORK: &str = "its turn ran at the move";
+
+/// Since when session `s` here has no turn that runs; `None` while one does. Without a record of its own (any agent but
+/// Claude Code), its hooks say whether, not since when.
+fn at_rest(node: &Node, s: &SessionInfo) -> Option<u64> {
+	let home = sc_config::home_dir().ok()?;
+	match sc_agents::owner(&s.agent, &s.id, &home) {
+		Ok(o) => matches!(o.status.as_str(), "idle" | "shell").then_some(o.since_ms),
+		Err(_) => (!lock(&node.wake).working(&(s.agent.clone(), s.id.clone()))).then_some(0),
+	}
+}
+
+/// Live sessions here that were handed over and stay open, for `status`.
+pub(crate) fn left_open(node: &Node) -> Vec<String> {
+	let live = node.sessions();
+	let h = lock(&node.handoff);
+	let line = |s: &SessionInfo| {
+		let f = h.plans.follow.get(&key_of(&s.agent, &s.id))?;
+		let id = sc_proto::short_id(&s.id);
+		Some(format!(
+			"{}:{id} to {}, stays open: {}",
+			s.agent,
+			f.to.node,
+			f.open.as_ref()?
+		))
+	};
+	live.iter().filter_map(line).collect()
 }
 
 /// Where the transcript of `s` is, for an agent that resumes from one.
@@ -706,24 +799,25 @@ fn whole_lines(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 	Ok(transcript_tail(path, 0, max, max).map_or_else(Vec::new, |(_, t)| t))
 }
 
-/// Send `st` and its files to `to` until its answer shows that it holds all of them.
+/// Send `st` and its files to `to` until its answer shows that it holds all of them; else why it does not keep the
+/// transcript, when that alone is missing.
 async fn ship(
 	node: &Node,
 	to: &str,
-	mut st: Staged,
+	st: &mut Staged,
 	transcript: &[u8],
 	patch: &[u8],
 	rx: &mut mpsc::Receiver<HandoffMsg>,
 	wait: Duration,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
 	let (mut last, mut useless) = (None, 0);
 	let mut silence = Silence::new(wait);
 	loop {
 		st.seq += 1;
-		let (held, patch_held) = held(node, to, &st, rx, &mut silence).await?;
+		let (held, patch_held) = held(node, to, st, rx, &mut silence).await?;
 		let all = transcript.is_empty() || held == st.transcript_len;
 		if all && patch_held {
-			return Ok(());
+			return Ok(None);
 		}
 		useless = if last == Some((held, patch_held)) {
 			useless + 1
@@ -732,11 +826,12 @@ async fn ship(
 		};
 		last = Some((held, patch_held));
 		if useless == USELESS_ROUNDS {
-			return Err(format!(
-				"it does not keep what it gets ({held} of {} transcript bytes): its disk may be full, or its [handoff] \
-				 transcript_mb smaller",
+			let why = format!(
+				"{to} does not keep what it gets ({held} of {} transcript bytes): its disk may be full, or its \
+				 [handoff] transcript_mb smaller",
 				st.transcript_len
-			));
+			);
+			return if patch_held { Ok(Some(why)) } else { Err(why) };
 		}
 		silence.heard();
 		// A part that is lost or finds no link shows in the next answer.
@@ -859,22 +954,19 @@ pub(crate) async fn move_now(node: &Arc<Node>, keep: bool) -> Moved {
 				continue;
 			}
 		}
-		// Too long to go: better a new session that says so than none.
-		let long = transcript_of(&session)
-			.and_then(|p| std::fs::metadata(p).ok())
-			.is_some_and(|m| m.len() > node.cfg().handoff.transcript_mb << 20);
 		let mut last = None;
 		for to in rank(node, Some(&key)).into_iter().filter(plans) {
 			let ask = Ask {
 				to: to.clone(),
 				session: session.clone(),
 				agent: None,
-				fresh: long,
+				fresh: false,
 				brief: String::new(),
 				sync: true,
 				model: None,
 				wait_s: None,
 				keep,
+				auto: true,
 			};
 			// Nobody reads the steps.
 			let (say, _) = mpsc::channel(1);
@@ -1072,7 +1164,12 @@ pub(super) fn record(node: &Node, from: &str, st: &Staged, p: &Planned, staged: 
 			.ok()
 			.and_then(|h| sc_agents::transcript_of(&h, &st.agent, &st.cwd, &st.id))
 	} else {
-		staged.map(Path::to_path_buf)
+		// Without a length it stayed there, and what is here is an old start of it.
+		staged.filter(|_| st.transcript_len > 0).map(Path::to_path_buf)
+	};
+	let stays = match p.stays.as_str() {
+		"" => String::new(),
+		why => format!("stays open ({}) and ", one_line(why, 400)),
 	};
 	if let Some(t) = transcript.filter(|t| t.is_file()) {
 		l.push(format!("> transcript of that session: {}", t.display()));
@@ -1080,9 +1177,9 @@ pub(super) fn record(node: &Node, from: &str, st: &Staged, p: &Planned, staged: 
 	l.push(format!(
 		"> that session {} {}:{}@{from}; its unread and later messages come to this one",
 		if p.stops {
-			"ends by itself once this one works, unless a person goes on in it (do not wait for it). It is"
+			"ends by itself once this one works, unless a person goes on in it (do not wait for it). It is".into()
 		} else {
-			"still runs as"
+			format!("{stays}still runs as")
 		},
 		one_line(&st.agent, 64),
 		one_line(&st.id, 256)
@@ -1167,9 +1264,10 @@ pub(super) fn await_turn(node: &Node, from: &str, agent: &str, id: &str, p: &Pla
 pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, worked: bool, person: bool) {
 	if person {
 		let key = key_of(&s.agent, &s.id);
-		let was = lock(&node.handoff).plans.follow.get(&key).cloned();
-		back(node, &key);
-		if let Some(f) = was {
+		if let Some(r) = lock(&node.handoff).plans.running.get_mut(&key) {
+			r.person = true;
+		}
+		if let Some(f) = back(node, &key) {
 			ending::person_back(node, &f);
 		}
 	}
@@ -1207,10 +1305,15 @@ pub(crate) fn seen(node: &Arc<Node>, s: &SessionInfo, pane: Option<&Pane>, worke
 	}
 }
 
-/// Session `key` is worked in here again: its messages stay, and it may move again.
-pub(super) fn back(node: &Node, key: &str) {
+/// Session `key` is worked in here again: its messages stay, and it may move again. What it was followed by.
+pub(super) fn back(node: &Node, key: &str) -> Option<Follow> {
 	lock(&node.handoff).moved.remove(key);
-	follow(node, |f| f.remove(key).is_some());
+	let mut was = None;
+	follow(node, |f| {
+		was = f.remove(key);
+		was.is_some()
+	});
+	was
 }
 
 /// Whether the messages of local session `(agent, id)` go to its successor now.

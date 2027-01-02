@@ -2988,8 +2988,9 @@ candidate target, when it changed. To the best candidate only it also sends:
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. A session that changed its folder keeps its transcript under the folder it started
-  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Codex's is its session
-  file (`<Codex folder>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`), found by the id. Only bytes up to the
+  in, and another account folder may hold an older copy: the source takes the newest `<id>.jsonl` in all project folders
+  of all accounts. Codex's is its session file (`<Codex folder>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`), the
+  newest one with the whole id (a UUID). Only bytes up to the
   last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
   source goes on from what the target holds, not from the start.
@@ -3091,9 +3092,10 @@ session file into its own Codex folder (of the account that `agent-accounts` pic
 that session it has already, or under today's date. The file alone is enough: Codex finds it by the id, with no index.
 Nothing else of the source's Codex folder is read or sent. What the session may do here comes only from the target's own
 `config.toml` there, top level: `sandbox_mode`, `approval_policy` and `approvals_reviewer`, each when it is one of the
-fixed names, else `read-only`, `on-request` and `user`. `record.md` names the first two. This is needed (measured on
-0.180.0): a resumed Codex takes the recorded sandbox, policy, reviewer and writable folders over its own config. The
-flags overrule the first two. For the others the target appends one line to the copy, the last recorded settings
+fixed names, else `read-only`, `on-request` and `user`. A config with `default_permissions` or `profile` gets these three
+too, since either may allow less than the keys (0.180.0 does not start with `profile`). `record.md` names the first two.
+This is needed (measured on 0.180.0): a resumed Codex takes the recorded sandbox, policy, reviewer and writable folders
+over its own config. The flags overrule the first two, network access included. For the others the target appends one line to the copy, the last recorded settings
 (`thread_settings_applied`) with its own folder and reviewer. What came before stays as it was, so a session that moves
 back continues the file there. Codex starts new from the record, and the answer, the notice and the record say why, when:
 
@@ -3121,7 +3123,9 @@ server it opens in: the person's own server when it runs already, else one the d
 `push` (the `fallback` route: a push service), `session` (a message to the session address in `[handoff] session`),
 `command` (`[handoff] command` with the notice in `SC_*` variables). One per opened session, from the target. A
 session that did not open (no tmux, the agent not on `PATH`) is told the same ways, with the reason and the path of
-its record, and its folder stays for a week. The source may move it again in that run once it is staged anew.
+its record, and its folder stays for a week. The source may move it again in that run once it is staged anew. An agent that
+cannot resume ends by itself after its window opened, and the window closes. So the target looks 10 s later, and tells the
+person the same way when the window is gone. The source heard "resumed" by then, and an old session that was to end stays.
 
 **A planned handover** (`shared-compute handoff to NODE [--session AGENT:ID] [--brief TEXT | --brief-file FILE]
 [--agent NAME] [--model NAME] [--fresh] [--no-sync] [--wait SECS] [--keep]`) moves one session to a machine the person or the session names, with the time a
@@ -3181,11 +3185,11 @@ shutdown does not leave. Everything above holds except what follows.
   Where the old session is to end, one more sentence follows: "That session ends by itself: do not wait for it."
 
 - **Which agents resume**: Claude Code and Codex (Opening, above). With `--fresh`, or another agent by `--agent`, its transcript still goes, and
-  the record names the file. A transcript over `[handoff] transcript_mb` (64) goes only with `--fresh`, without the file;
-  a target whose own limit is smaller keeps no more than that, which is an error. `handoff now` then
-  starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
-  answer names the record, which a person has to tell it to read. A Codex session over this node's limit needs no
-  `--fresh`: it starts new from the brief, and the answer says so.
+  the record names the file. Where a transcript is over `[handoff] transcript_mb` (64) here, or the target does not keep
+  all of it (its own limit is smaller), the successor starts new without the file, and the answer and the record say so.
+  The plan then says `fresh`, since the target may hold the start of the file from before. Only `handoff to` of a
+  Claude Code session is an error then, so that it can run again with `--fresh` and a brief. Antigravity (`agy`) takes no
+  first prompt: the answer names the record, which a person has to tell it to read.
 - **The old session ends by itself**, so that one piece of work has one session: after `handoff to`, `handoff now` and a
   move at a low battery. `--keep` leaves it open, and so does
   `shared-compute handoff keep [--session AGENT:ID]` later. `[handoff] end_old = false` leaves every one open; switched
@@ -3211,7 +3215,12 @@ shutdown does not leave. Everything above holds except what follows.
     does not say `shell`.
   - Its tmux pane shows its composer, and no unsent text in it. The composer is what stands between the last rule that
     a `❯` or, for a shell command, a `!` follows and the next rule. Only a text that starts dim is the agent's suggestion.
-- **It stays open** when a person types a prompt in it, when background work runs in it at the end of its turn, when the
+- **At work at an automatic move**: `handoff now` and a low battery come without a word to the session. What its turn does
+  after that never reaches the successor. So a session whose turn runs when its handover begins, or begins before the
+  successor opened, stays open. Claude Code's record says so (`idle` since the same time at both ends), for other agents
+  the last hook. The plan's record and `status` give the reason, and a message in it says to stop, since its successor
+  does the same work. `handoff to` is mostly run by the session itself, so its turn may run.
+- **It stays open** when a person types a prompt in it, also while the handover still runs (`Run.person`), when background work runs in it at the end of its turn, when the
   successor did nothing within 5 min or ended, or when 30 s after the turn the successor's node is unreachable, a
   text still waits in the composer or the pane shows no composer. A message in the old session and a notice (topic
   `session-kept`) then say why, once. The message goes to no successor and wakes nobody. It stays open too when the daemon
@@ -3260,7 +3269,7 @@ shutdown does not leave. Everything above holds except what follows.
 - **`handoff now` and a low battery** use the same steps for each live session, with a workspace pass where allowed, and try the next
   candidate when one refuses or does not answer. A target that is silent after the `Plan`, or `unsure`, ends it for
   that session, since it may have opened there. Where no candidate has `handoff_plan`, sessions go the short way, as at a
-  shutdown. `handoff now` prints what becomes of each old session.
+  shutdown. `handoff now` prints what becomes of each old session, and `status` lists those that stay open.
 - **Time** from the command to its end, when the window is open (5 runs each; debug build, stand-in agent, a small folder,
   a machine with a load of 114): a successor here 0.16 to 0.33 s; to another node on the same machine, without a
   workspace pass, 1.1 to 2.2 s.

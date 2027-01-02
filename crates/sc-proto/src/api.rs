@@ -456,7 +456,7 @@ pub enum ApiResponse {
 		message: String,
 	},
 	/// `Status`.
-	Status(StatusInfo),
+	Status(Box<StatusInfo>),
 	/// `Nodes`.
 	Nodes {
 		/// Nodes.
@@ -727,6 +727,9 @@ pub struct StatusInfo {
 	/// Why this node recently refused a session another own node staged here (handoff).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub last_handoff_refusal: Option<String>,
+	/// Live sessions here that were handed over and stay open: to which node, and why they stay.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub handed_over: Vec<String>,
 	/// Why native wake was last found off for a session here (its agent ran the waiter in the foreground).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub wake_off: Option<String>,

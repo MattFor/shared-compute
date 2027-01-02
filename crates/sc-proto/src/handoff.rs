@@ -116,6 +116,8 @@ pub struct Planned {
 	pub model: String,
 	/// The old session ends by itself once the new one works: its record and first prompt say so.
 	pub stops: bool,
+	/// Why the old session stays open, for the record; empty when it is to end, and from an older source.
+	pub stays: String,
 }
 
 /// Longest `Planned::brief`, in bytes.
