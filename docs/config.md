@@ -258,6 +258,9 @@ transcript recorded on the source (tested with Claude Code 2.1.353). To approve 
 sessions, set `claude_permission_mode = "default"`. Any other named mode applies to every moved session. The other
 agents start fresh with no permission flags, so their own settings on this machine apply.
 
+A moved Codex session resumes with the `sandbox_mode`, `approval_policy` and `approvals_reviewer` at the top level of this
+machine's Codex `config.toml`. Without them it gets `read-only`, `on-request` and `user`, never what it had on the source.
+
 For example, a session that ran in tmux session `master` opens as a window in `master` on the target, plus a notice
 where the person is:
 

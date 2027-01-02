@@ -601,8 +601,9 @@ State, decisions, what still runs, next steps, traps: ...
 EOF
 ```
 
-With the name of another own machine the session moves there. Claude Code resumes its conversation; every other agent,
-and any with `--fresh`, starts new from the record and the brief. That machine needs `[handoff] enabled = true`, `jobs`
+With the name of another own machine the session moves there. Claude Code and Codex resume the conversation; every other
+agent, and any with `--fresh`, starts new from the record and the brief. So does Codex where it cannot resume (an older
+Codex there, a session file over the limit), and the command says why. That machine needs `[handoff] enabled = true`, `jobs`
 for this one, tmux and the agent. The project folder goes in a workspace pass where both machines share it
 ([One project on several machines](#one-project-on-several-machines)), else the uncommitted work goes as a patch that
 the record names.

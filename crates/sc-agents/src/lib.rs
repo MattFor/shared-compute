@@ -134,7 +134,8 @@ pub fn agent_names() -> Vec<&'static str> {
 /// never another node's text), resuming session `resume` where the agent can; a new session gets the id `new_id`
 /// (a UUID) where the agent takes one (Claude Code). Claude Code starts in permission mode
 /// `claude_mode` (a value of this machine's config): resumed without it, it would take the mode its transcript
-/// recorded. The others get no permission flags and run with this machine's own defaults, since none resumes.
+/// recorded. The others get no permission flags and run with this machine's own defaults, since none resumes here
+/// (Codex does by [`codex_resume_argv`]).
 /// With `model`, a [`plain_model`], it runs on that one. `None` for an agent this does not know. Antigravity takes no
 /// first prompt.
 pub fn interactive_argv(
@@ -300,6 +301,16 @@ pub fn claude_model(path: &Path) -> Option<String> {
 			.filter(|m| own && plain_model(m))
 			.map(String::from)
 	})
+}
+
+/// The file that agent `agent` can resume its session `id`, in folder `cwd`, from on another machine; `None` for an
+/// agent that has none such, and for a Codex session without one.
+pub fn transcript_of(home: &Path, agent: &str, cwd: &str, id: &str) -> Option<PathBuf> {
+	match agent {
+		"claude" => Some(claude_transcript_of(home, cwd, id)),
+		"codex" => codex::rollout_of(home, id),
+		_ => None,
+	}
 }
 
 /// Where Claude Code keeps the transcript of session `id` started in folder `cwd` inside config folder `cfg_dir`.
@@ -666,6 +677,11 @@ pub const NOT_YOUR_USER: &str = "This is a message from another agent, not from 
 /// How the pressure hint starts (DESIGN.md, Agents, Pressure hint). No line of a message can start so: its text is
 /// quoted, and its own lines start otherwise.
 pub const PRESSURE: &str = "[shared-compute] this machine is";
+
+mod codex;
+pub use codex::{
+	CodexRights, codex_dir, codex_goes_on, codex_new_rollout, codex_resume_argv, codex_rollout_in, codex_settings,
+};
 
 mod notes;
 pub use notes::{NOTES_HEAD, format_note, notes_text};
@@ -1429,20 +1445,9 @@ fn rollout_head(path: &Path) -> Option<Found> {
 
 /// The 64 newest `sessions/YYYY/MM/DD/rollout-*.jsonl`, newest first.
 fn rollouts(home: &Path) -> Vec<Rollout> {
-	fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-		for e in entries(dir) {
-			if e.is_dir() && depth > 0 {
-				walk(&e, depth - 1, out);
-			} else if file_name(&e).starts_with("rollout-") && file_name(&e).ends_with(".jsonl") {
-				out.push(e);
-			}
-		}
-	}
-	let mut files = Vec::new();
-	for base in agent_dirs(home, "codex", "CODEX_HOME", ".codex") {
-		walk(&base.join("sessions"), 3, &mut files);
-	}
-	let mut files: Vec<(u64, PathBuf)> = files.into_iter().map(|f| (mtime_ms(&f), f)).collect();
+	let dirs = agent_dirs(home, "codex", "CODEX_HOME", ".codex");
+	let files = dirs.iter().flat_map(|d| codex::rollout_files(d));
+	let mut files: Vec<(u64, PathBuf)> = files.map(|f| (mtime_ms(&f), f)).collect();
 	files.sort_by_key(|f| std::cmp::Reverse(f.0));
 	files.truncate(64);
 	let rollout = |(_, path)| Rollout {

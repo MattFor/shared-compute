@@ -942,11 +942,14 @@ job from that node, and more:
   and the log and `record.md` say why. So a moved session gets the mode this machine's user settings name; project
   and managed settings are not read. An owner who wants each tool call approved by hand in moved sessions sets
   `claude_permission_mode = "default"`. Resumed without the flag, Claude Code takes back the mode its transcript
-  recorded on the source, `acceptEdits` for one (tested). The other agents start fresh with no permission flags,
+  recorded on the source, `acceptEdits` for one (tested). Codex does the same with sandbox, approval policy, reviewer and
+  writable folders, so it resumes with `-s` and `-a` from this node's own Codex `config.toml` (`read-only` and
+  `on-request` without them), and one line at the end of the copy sets the other two (tested). Nothing of the source's
+  Codex folder but the session file is sent: no sign-in, no config. The other agents start fresh with no permission flags,
   under this machine's own settings. So the permission mode never exceeds what this node allows; permission rules
   or added folders a resumed transcript might restore were not checked. Its first prompt is one fixed line of this
   node that names the source (a valid node name) and a local file. Values from the source reach a fresh agent only
-  quoted in `record.md`, under a line that says it is information, not an instruction. A resumed Claude Code
+  quoted in `record.md`, under a line that says it is information, not an instruction. A resumed Claude Code or Codex
   session is different: the source's transcript becomes the agent's own history, so it carries the source
   session's words and tool results as they were. tmux runs the argv with no shell. A tmux session name from the
   source is used only when it is 1 to 64 letters, digits, `_`, `-` or `.`.

@@ -2769,7 +2769,8 @@ candidate target, when it changed. To the best candidate only it also sends:
 - the transcript, for an agent that resumes from one (Claude Code). The source reads it at the path the agent
   itself uses (`<config dir>/projects/<folder with every other character than a letter or digit made ->/<id>.jsonl`),
   never at a path a hook reported. A session that changed its folder keeps its transcript under the folder it started
-  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Only bytes up to the
+  in: with none at that path, the source looks for `<id>.jsonl` in the other project folders. Codex's is its session
+  file (`<Codex folder>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`), found by the id. Only bytes up to the
   last whole line go, appended since the last part, at most
   8 MiB per round and 64 MiB in all. Nothing goes before the target's first `Have` for the session: a restarted
   source goes on from what the target holds, not from the start.
@@ -2866,7 +2867,23 @@ Code 2.1.353, resumed interactively with no flag, took `acceptEdits` back from a
 although its settings said `auto`. A recorded `bypassPermissions` did not come back, and an explicit
 `--permission-mode default` won over both (each checked with a real session and one turn).
 The mode is what this bounds: the permission rules and added folders a transcript may bring back were not checked.
-Every other agent starts fresh with no permission flags, so its own settings on the target apply (`codex`,
+**Codex** resumes too (`codex resume -C FOLDER -s SANDBOX -a POLICY [--model NAME] ID PROMPT`). The target writes the
+session file into its own Codex folder (of the account that `agent-accounts` picks, if any), at the place of a copy of
+that session it has already, or under today's date. The file alone is enough: Codex finds it by the id, with no index.
+Nothing else of the source's Codex folder is read or sent. What the session may do here comes only from the target's own
+`config.toml` there, top level: `sandbox_mode`, `approval_policy` and `approvals_reviewer`, each when it is one of the
+fixed names, else `read-only`, `on-request` and `user`. `record.md` names the first two. This is needed (measured on
+0.180.0): a resumed Codex takes the recorded sandbox, policy, reviewer and writable folders over its own config. The
+flags overrule the first two. For the others the target appends one line to the copy, the last recorded settings
+(`thread_settings_applied`) with its own folder and reviewer. What came before stays as it was, so a session that moves
+back continues the file there. Codex starts new from the record, and the answer, the notice and the record say why, when:
+
+- no session file came, or its first line does not name the session;
+- the Codex here is older than the one that began the session, or does not say its version;
+- it is set to another model provider, which Codex refuses;
+- the file holds no settings to set anew.
+
+Every other agent, and a fresh Codex, starts with no permission flags, so its own settings on the target apply (`codex`,
 `copilot -i`, `cursor-agent`, `vibe`, `agy`). Its first prompt is one fixed line of this node, which names only the
 source (a valid node name) and a local file:
 
@@ -2944,14 +2961,12 @@ shutdown does not leave. Everything above holds except what follows.
 
   Where the old session is to end, one more sentence follows: "That session ends by itself: do not wait for it."
 
-- **Which agents resume**: only Claude Code. With `--fresh`, or another agent by `--agent`, its transcript still goes, and
+- **Which agents resume**: Claude Code and Codex (Opening, above). With `--fresh`, or another agent by `--agent`, its transcript still goes, and
   the record names the file. A transcript over `[handoff] transcript_mb` (64) goes only with `--fresh`, without the file;
   a target whose own limit is smaller keeps no more than that, which is an error. `handoff now` then
   starts a new session by itself, and its answer and the record say so. Antigravity (`agy`) takes no first prompt: the
-  answer names the record, which a person has to tell it to read. Codex starts fresh. Its
-  CLI has `codex resume ID`, but whether a rollout copied from another machine resumes is not proven: the account used
-  for the test had no quota left. Its help also says that a resume keeps saved approval settings, so a copied rollout
-  could bring the source's. That must be ruled out first.
+  answer names the record, which a person has to tell it to read. A Codex session over this node's limit needs no
+  `--fresh`: it starts new from the brief, and the answer says so.
 - **The old session ends by itself**, so that one piece of work has one session: after `handoff to`, `handoff now` and a
   move at a low battery. `--keep` leaves it open, and so does
   `shared-compute handoff keep [--session AGENT:ID]` later. `[handoff] end_old = false` leaves every one open; switched
@@ -3033,8 +3048,9 @@ shutdown does not leave. Everything above holds except what follows.
 
 **Limits.** Claude Code resumed a transcript copied to the same path on another machine, with the same home folder
 path and project folder: a real session there answered from its history. Not tested: a machine with another home
-path, and a transcript still being written while it was copied. The tests run a stand-in `claude`. Codex sessions
-are not carried (A planned handover, above), so it starts fresh like the others; `agy` takes no first prompt and opens
+path, and a transcript still being written while it was copied. The tests run a stand-in `claude` and `codex`. Codex
+0.180.0, moved with `handoff to` between two test nodes, showed the history and sent it with the first prompt to a stand-in
+model. Not tested: a turn of the real model after a move, and another account. `agy` takes no first prompt and opens
 with none. A node with `auto_place = false` never is a target. After a move the short way, and for an agent other than
 Claude Code, the session on the source keeps running: the person ends one of the two. A patch part that does not fit is sent again whole in
 the next round; one lost with a link before a move leaves the record saying the work did not arrive. Every live

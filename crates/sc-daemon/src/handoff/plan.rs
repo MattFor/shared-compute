@@ -431,14 +431,15 @@ pub(crate) async fn hand_over(
 		(w.seen(&key).and_then(|(pane, _)| pane), w.model(&key))
 	};
 	// Another agent has other models.
-	let kept = (agent == s.agent && ask.model.is_none()).then(|| transcript_of(s));
+	let kept = agent == s.agent && ask.model.is_none();
+	let wrote = transcript_of(s).filter(|_| s.agent == "claude");
 	let max = node.cfg().handoff.transcript_mb << 20;
 	let (p, path, cwd) = (pane.clone(), node.path_env(), s.cwd.clone());
 	let scratch = root(node).join(format!("{key}.tmp"));
 	let read = tokio::task::spawn_blocking(move || {
 		let tmux = p.and_then(|p| sc_agents::keys::session_of(&p, &path));
 		let git = git_state(Path::new(&cwd), &scratch, !in_step);
-		let model = kept.and_then(|t| hook_model.or_else(|| sc_agents::claude_model(&t?)));
+		let model = hook_model.or_else(|| sc_agents::claude_model(&wrote?)).filter(|_| kept);
 		(
 			tmux,
 			git,
@@ -451,7 +452,9 @@ pub(crate) async fn hand_over(
 	// Why a fresh session gets no transcript, for its record and the person.
 	let mut without = String::new();
 	let transcript = match transcript {
-		Err(why) if !fresh => return Err(format!("{why}: hand it over with --fresh and a brief").into()),
+		Err(why) if !fresh && s.agent == "claude" => {
+			return Err(format!("{why}: hand it over with --fresh and a brief").into());
+		}
 		Err(why) => {
 			without = format!("; {why}, so it stayed on {}", node.me);
 			files += &format!("{without}: {}", stays.unwrap_or_default().display());
@@ -605,8 +608,7 @@ pub(crate) async fn hand_over(
 
 /// Where the transcript of `s` is, for an agent that resumes from one.
 fn transcript_of(s: &SessionInfo) -> Option<PathBuf> {
-	let home = sc_config::home_dir().ok().filter(|_| s.agent == "claude")?;
-	Some(sc_agents::claude_transcript_of(&home, &s.cwd, &s.id))
+	sc_agents::transcript_of(&sc_config::home_dir().ok()?, &s.agent, &s.cwd, &s.id)
 }
 
 /// This machine shuts down: move what is here the short way. A planned handover whose target was asked and did not
@@ -1065,10 +1067,10 @@ pub(super) fn prompt(from: &str, record: &Path, ends: bool) -> String {
 pub(super) fn record(node: &Node, from: &str, st: &Staged, p: &Planned, staged: Option<&Path>) -> String {
 	use sc_config::text::one_line;
 	let mut l = vec![format!("> files: {}", one_line(&p.files, 2000))];
-	let transcript = if from == node.me && st.agent == "claude" {
+	let transcript = if from == node.me {
 		sc_config::home_dir()
 			.ok()
-			.map(|h| sc_agents::claude_transcript_of(&h, &st.cwd, &st.id))
+			.and_then(|h| sc_agents::transcript_of(&h, &st.agent, &st.cwd, &st.id))
 	} else {
 		staged.map(Path::to_path_buf)
 	};
