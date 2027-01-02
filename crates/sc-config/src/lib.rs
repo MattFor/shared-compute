@@ -329,6 +329,10 @@ pub struct JobsConfig {
 	pub detach_grace_s: u64,
 	/// Most output kept of one detached job, in MB, here and where it runs.
 	pub detach_log_mb: u64,
+	/// Most detached jobs that ended here and wait for their origin, before a new one is refused.
+	pub detach_held_jobs: u32,
+	/// While one waits so, refuse a detached job that finds less free disk than this, in GB.
+	pub detach_min_free_gb: u64,
 	/// Days a detached job that ended stays listed here, with its output.
 	pub detach_days: u32,
 	/// Keep jobs across a restart of either daemon (DESIGN.md, Jobs, Restarts); both nodes need it. On by default.
@@ -414,6 +418,8 @@ impl Default for JobsConfig {
 			lost_after_s: 300,
 			detach_grace_s: 86_400,
 			detach_log_mb: 1024,
+			detach_held_jobs: 256,
+			detach_min_free_gb: 5,
 			detach_days: 14,
 			resume: true,
 			max_runtime_s: 6 * 3600,

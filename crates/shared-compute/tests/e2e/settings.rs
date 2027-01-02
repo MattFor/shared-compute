@@ -86,13 +86,86 @@ fn a_restart_keeps_replies_working_and_a_reload_says_what_waits_for_one() {
 	assert_eq!(o.code, Some(0), "{}", o.stderr);
 	until("the answer", || a.sc(&["inbox"]).stdout.contains("pong"));
 
-	let o = b.sc(&["config", "set", "jobs.max_jobs", "3"]);
-	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	let p = Paths::from_home(&b.home);
+	let mut c = Config::load(&p).unwrap();
+	c.tunnel.allow.push("127.0.0.1:9".into());
+	c.save(&p).unwrap();
 	let o = b.sc(&["daemon", "--reload"]);
-	assert!(o.stderr.contains("[jobs] changed"), "{}", o.stderr);
-	assert!(b.sc(&["status"]).stdout.contains("[jobs] changed"));
+	assert!(o.stderr.contains("[tunnel] changed"), "{}", o.stderr);
+	assert!(b.sc(&["status"]).stdout.contains("[tunnel] changed"));
 	b.ok(&["daemon", "--restart"]);
-	assert!(!b.sc(&["status"]).stdout.contains("[jobs] changed"));
+	assert!(!b.sc(&["status"]).stdout.contains("[tunnel] changed"));
+}
+
+/// `config set` changes a running daemon without a restart: what it says of itself, how many jobs it starts, how much
+/// output of a running detached job its origin keeps, and the job goes on.
+#[cfg(unix)]
+#[test]
+fn a_running_daemon_applies_every_key_at_once() {
+	let root = tempfile::Builder::new().prefix("sc-e2e").tempdir_in("/tmp").unwrap();
+	let (shown, gate) = (root.path().join("shown"), root.path().join("gate"));
+	let (a, b) = pair(root.path(), |c| {
+		c.jobs.max_jobs = Some(1);
+		c.limits.notify_commands = 1;
+		c.notify.command = format!(
+			"echo \"$SC_TITLE\" >> '{}'; while [ ! -e '{}' ]; do sleep 0.1; done",
+			shown.display(),
+			gate.display()
+		);
+	});
+	let _stop = Stopping(vec![&a, &b]);
+	a.ok(&["config", "set", "jobs.detach_log_mb", "1"]);
+	start(&a, &b);
+	let ws = a.path("ws");
+	std::fs::create_dir(&ws).unwrap();
+	let go = a.path("go");
+	let some = "head -c 800000 /dev/zero";
+	let shell = format!("{some}; while [ ! -e '{}' ]; do sleep 0.1; done; {some}", go.display());
+	let o = a.sc_in(&ws, &["run", "--detach", "--on", "b", "--no-inputs", "--", &shell]);
+	assert_eq!(o.code, Some(0), "{}", o.stderr);
+	let id = o.stdout.trim();
+	until("the job to run", || {
+		b.json(&["nodes"])
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|n| n["info"]["slots"]["busy"] == 1)
+	});
+
+	for (n, key, value) in [
+		(&b, "jobs.max_jobs", "2"),
+		(&b, "stash.max_gb", "3"),
+		(&a, "jobs.detach_log_mb", "2"),
+	] {
+		let o = n.sc(&["config", "set", key, value]);
+		assert_eq!(o.code, Some(0), "{}", o.stderr);
+		assert!(!n.sc(&["status"]).stdout.contains("--restart"), "{key}");
+	}
+	until("a to see what b takes now", || {
+		a.json(&["nodes"]).as_array().unwrap().iter().any(|n| {
+			let i = &n["info"];
+			i["name"] == "b" && i["slots"]["max"] == 2 && i["stash_max_mb"] == 3072
+		})
+	});
+	let o = a.sc_in(
+		&ws,
+		&["run", "--on", "b", "--no-inputs", "--no-return", "--", "echo beside"],
+	);
+	assert_eq!((o.code, o.stdout.as_str()), (Some(0), "beside\n"), "{}", o.stderr);
+
+	let titles = || std::fs::read_to_string(&shown).unwrap_or_default();
+	b.ok(&["notify", "one", "--route", "b"]);
+	until("the first notice", || titles() == "one\n");
+	b.ok(&["notify", "two", "--route", "b"]);
+	b.ok(&["config", "set", "limits.notify_commands", "2"]);
+	b.ok(&["notify", "three", "--route", "b"]);
+	until("the third notice beside the first", || titles() == "one\nthree\n");
+	std::fs::write(&gate, "").unwrap();
+
+	std::fs::write(&go, "").unwrap();
+	a.ok(&["jobs", "wait", "--timeout", "60", id]);
+	let log = a.ok(&["jobs", "log", id]).stdout;
+	assert_eq!(log.len(), 1_600_000, "{}", &log[log.len().saturating_sub(200)..]);
 }
 
 /// A machine without a tool is named by `where`; a job installs it in the home folder, in a folder that did not exist

@@ -238,8 +238,8 @@ directly or kept by its executor, is bounded by `jobs.max_download_mb` and `file
 holds at most 64 MiB of frames from the other; more stops the job, and a running job takes no frame but
 `Cancel`, `Got`, `Resume` and `Window`, which are handled at once and never kept. The output of a detached job waits for
 its origin on the executor's disk, in a file of mode 600 that goes with the job: at most `jobs.detach_log_mb` for each,
-and never for a group peer. Its results wait there too, in a folder of mode 700. While 256 such jobs wait, or one does and
-less than 5 GB is free, no new one is taken.
+and never for a group peer. Its results wait there too, in a folder of mode 700. While `jobs.detach_held_jobs`
+such jobs wait, or one does and less than `jobs.detach_min_free_gb` is free, no new one is taken.
 Only `NodeInfo`, `Heartbeat`, `Chat` and `PresenceTouch` travel as broadcasts, and relays forward only sealed
 unicasts. A group's members also share that group's own limits (see below), one node's `chat_per_hour` and
 `chat_mb_per_hour`, and `limits.unread_per_group` (1000 unread chats from all of them together, and as many kept

@@ -64,11 +64,11 @@ Every key: [config.md](config.md). Examples: [examples/](../examples).
 ## Changing settings
 
 `shared-compute config get` lists the keys an agent may change: caps, intervals, switches of this node's own features,
-and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay) and reloads the daemon; `config unset KEY`
-goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
+and folder lists. `config set KEY VALUE` edits `config.toml` (comments stay), and a running daemon applies it at once; no
+job ends. `config unset KEY` goes back to the default. A value outside the bounds, or any other key, is refused; peers, groups, listeners and
 rights stay with you ([config.md](config.md#settings-on-the-go)). After editing `config.toml` by hand, run
 `shared-compute daemon --reload` to apply the file without stopping running jobs. If the file fails to load or changes
-the node name, the daemon prints the error and keeps its previous config. `config get` shows which keys need
+the node name, the daemon prints the error and keeps its previous config. `status` names the parts of the file that need
 `shared-compute daemon --restart`. On another of your machines, run `config set` as a job there:
 
 ```sh

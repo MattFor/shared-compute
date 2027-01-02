@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -631,7 +631,7 @@ pub(crate) struct Detached {
 	setting: tokio::sync::Mutex<()>,
 	placing: Arc<Semaphore>,
 	/// Most bytes of one log.
-	log_max: u64,
+	log_max: AtomicU64,
 	/// A folder did not read: a job that nothing here knows may be one of its.
 	unread: bool,
 }
@@ -736,6 +736,11 @@ fn read_batch(dir: &Path) -> Result<Option<Batch>> {
 }
 
 impl Detached {
+	/// `jobs.detach_log_mb` from now on, also for the logs being written.
+	pub fn set_log_mb(&self, mb: u64) {
+		self.log_max.store(mb.saturating_mul(1 << 20), Ordering::Relaxed);
+	}
+
 	/// Read what the daemon before this one left in `dir`.
 	pub fn load(dir: PathBuf, log_mb: u64) -> Self {
 		let (mut st, mut unread) = (State::default(), false);
@@ -761,7 +766,7 @@ impl Detached {
 			stopping: false.into(),
 			setting: tokio::sync::Mutex::default(),
 			placing: Arc::new(Semaphore::new(PLACING)),
-			log_max: log_mb.saturating_mul(1 << 20),
+			log_max: log_mb.saturating_mul(1 << 20).into(),
 			unread,
 		}
 	}
@@ -2125,12 +2130,14 @@ impl<'a> LogTask<'a> {
 		};
 		let mut waited = false;
 		loop {
-			let (log, f, dir, name, most) = (self.log.take(), f.clone(), dir.clone(), name.clone(), d.log_max);
+			let (log, f, dir, name) = (self.log.take(), f.clone(), dir.clone(), name.clone());
+			let most = d.log_max.load(Ordering::Relaxed);
 			let done = tokio::task::spawn_blocking(move || {
 				let mut l = match log.map_or_else(|| Log::open(&dir, &name, most), Ok) {
 					Ok(l) => l,
 					Err(e) => return (None, Err(e)),
 				};
+				l.most = most;
 				let r = f(&mut l);
 				(Some(l), r)
 			});

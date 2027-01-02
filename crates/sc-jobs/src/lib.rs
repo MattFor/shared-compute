@@ -17,6 +17,7 @@ mod given_up;
 mod gpu;
 #[cfg(test)]
 mod hostile;
+mod live;
 pub mod manifest;
 mod origin;
 mod place;

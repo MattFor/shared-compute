@@ -7,13 +7,13 @@ use crate::executor::HOLD;
 use sc_config::Admit;
 use std::sync::atomic::AtomicU64;
 
-fn load_cfg(name: &str, max_jobs: Option<u32>) -> Config {
+pub(super) fn load_cfg(name: &str, max_jobs: Option<u32>) -> Config {
 	let mut c = cfg(name, 0);
 	(c.jobs.admit, c.jobs.max_jobs) = (Admit::Load, max_jobs);
 	c
 }
 
-fn idle(cpus: u32) -> Reading {
+pub(super) fn idle(cpus: u32) -> Reading {
 	Reading {
 		cpus,
 		busy: Some(0.0),
@@ -33,18 +33,18 @@ fn fake_clock(n: &Net) -> Arc<AtomicU64> {
 }
 
 /// A job in a folder of its own that runs until `stop` exists.
-fn blocking(n: &Net, stop: &Path) -> RunRequest {
+pub(super) fn blocking(n: &Net, stop: &Path) -> RunRequest {
 	RunRequest {
 		no_inputs: true,
 		..n.req(&format!("while [ ! -e '{}' ]; do sleep 0.1; done", stop.display()))
 	}
 }
 
-fn in_state(states: Vec<sc_proto::api::JobSummary>, state: &str) -> usize {
+pub(super) fn in_state(states: Vec<sc_proto::api::JobSummary>, state: &str) -> usize {
 	states.iter().filter(|j| j.state == state).count()
 }
 
-async fn until_queued(rx: &mut mpsc::Receiver<JobEvent>) -> Vec<JobEvent> {
+pub(super) async fn until_queued(rx: &mut mpsc::Receiver<JobEvent>) -> Vec<JobEvent> {
 	let mut evs = Vec::new();
 	while let Some(e) = rx.recv().await {
 		let q = matches!(e, JobEvent::Queued { .. });
@@ -56,7 +56,7 @@ async fn until_queued(rx: &mut mpsc::Receiver<JobEvent>) -> Vec<JobEvent> {
 	panic!("never queued: {evs:?}");
 }
 
-async fn rest(rx: &mut mpsc::Receiver<JobEvent>, mut evs: Vec<JobEvent>) -> Vec<JobEvent> {
+pub(super) async fn rest(rx: &mut mpsc::Receiver<JobEvent>, mut evs: Vec<JobEvent>) -> Vec<JobEvent> {
 	while let Some(e) = rx.recv().await {
 		evs.push(e);
 	}

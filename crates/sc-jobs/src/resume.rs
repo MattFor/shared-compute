@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -58,20 +59,20 @@ pub(crate) struct Spool {
 	path: PathBuf,
 	/// The file and its length.
 	file: Arc<Mutex<(fs::File, u64)>>,
-	/// Most bytes of output kept (`jobs.detach_log_mb`).
-	max: u64,
+	/// Most output kept, in MB: `jobs.detach_log_mb` as it is now.
+	max_mb: Arc<AtomicU64>,
 	reach: Reachable,
 }
 
 impl Spool {
-	pub(crate) fn new(dir: &Path, job: JobId, max_mb: u64, reach: Reachable) -> Result<Self> {
+	pub(crate) fn new(dir: &Path, job: JobId, max_mb: Arc<AtomicU64>, reach: Reachable) -> Result<Self> {
 		fsx::private_dir(dir)?;
 		let path = dir.join(job.to_string());
 		let file = tempfile::NamedTempFile::new_in(dir)?.persist(&path)?;
 		Ok(Self {
 			path,
 			file: Arc::new(Mutex::new((file, 0))),
-			max: max_mb.saturating_mul(1 << 20),
+			max_mb,
 			reach,
 		})
 	}
@@ -289,11 +290,12 @@ impl Log {
 		if full {
 			return;
 		}
-		let room = sp.max.saturating_sub(sp.len());
+		let max_mb = sp.max_mb.load(Ordering::Relaxed);
+		let room = max_mb.saturating_mul(1 << 20).saturating_sub(sp.len());
 		let mut why = None;
 		if data.len() as u64 > room {
 			data.truncate(room as usize);
-			why = Some(format!("past {} MB (jobs.detach_log_mb)", sp.max >> 20));
+			why = Some(format!("past {max_mb} MB (jobs.detach_log_mb)"));
 		} else if bytes > RANGES_BYTES {
 			data.clear();
 			why = Some("in more pieces than this node holds for an origin that is away".into());

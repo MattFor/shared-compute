@@ -33,97 +33,84 @@ pub struct Key {
 	pub name: &'static str,
 	/// Its values.
 	pub kind: Kind,
-	/// A running daemon applies it only after a restart: jobs, stash and received files keep the config they started
-	/// with (`Node::reload` names them).
-	pub restart: bool,
 }
 
-const fn live(name: &'static str, kind: Kind) -> Key {
-	Key {
-		name,
-		kind,
-		restart: false,
-	}
-}
-
-const fn restart(name: &'static str, kind: Kind) -> Key {
-	Key {
-		name,
-		kind,
-		restart: true,
-	}
+const fn key_of(name: &'static str, kind: Kind) -> Key {
+	Key { name, kind }
 }
 
 const NOTES_CAP: i64 = NOTES_CAP_MAX as i64;
 
-/// Every settable key. A value that turns a protection off (a 0 that means no limit, a huge size) is outside the
+/// Every settable key. A running daemon applies each one at once. A value that turns a protection off (a 0 that means no limit, a huge size) is outside the
 /// bounds, unless the docs give it a meaning of its own: `jobs.cpus_per_job`, `jobs.min_mem_mb`, `jobs.max_load` and
 /// `files.keep_days` take 0.
 pub const KEYS: &[Key] = &[
-	live("jobs.admit", Choice(&["slots", "load"])),
-	restart("jobs.max_jobs", Int(0, 1024)),
-	restart("jobs.pending_per_origin", Int(0, 1024)),
-	restart("jobs.pending_jobs", Int(0, 4096)),
-	restart("jobs.pending_manifest_mb", Int(0, 4096)),
-	restart("jobs.cpus_per_job", Int(0, 1024)),
-	restart("jobs.max_cpus_per_job", Int(0, 1024)),
-	restart("jobs.enforce_mem", Bool),
-	restart("jobs.nice", Int(0, 19)),
-	restart("jobs.auto_place", Bool),
-	restart("jobs.max_upload_mb", Int(0, 65_536)),
-	restart("jobs.max_download_mb", Int(0, 65_536)),
-	restart("jobs.orphan_grace_s", Int(10, 86_400)),
-	live("jobs.lost_after_s", Int(0, 604_800)),
-	restart("jobs.detach_grace_s", Int(60, 604_800)),
-	restart("jobs.detach_log_mb", Int(1, 65_536)),
-	restart("jobs.detach_days", Int(1, 3650)),
-	restart("jobs.resume", Bool),
-	restart("jobs.max_runtime_s", Int(60, 604_800)),
-	restart("jobs.weight", Float(0.1, 100.0)),
-	restart("jobs.workspace_max_gb", Int(0, 16_384)),
-	restart("jobs.min_mem_mb", Int(0, 1_048_576)),
-	restart("jobs.max_load", Float(0.0, 4096.0)),
-	live("limits.chat_per_hour", Int(0, 100_000)),
-	live("limits.chat_mb_per_hour", Int(0, 1024)),
-	live("limits.chat_text_kb", Int(1, 1024)),
-	live("limits.unread_per_node", Int(0, 100_000)),
-	live("limits.unread_per_group", Int(0, 100_000)),
-	restart("limits.files_mb_per_node", Int(0, 65_536)),
-	live("limits.notices_per_minute", Int(0, 600)),
-	restart("limits.notify_commands", Int(1, 16)),
-	restart("files.max_mb", Int(0, 65_536)),
-	restart("files.max_files", Int(0, 1_000_000)),
-	restart("files.keep_days", Int(0, 3650)),
-	restart("stash.max_gb", Int(0, 65_536)),
-	restart("stash.min_free_gb", Int(1, 65_536)),
-	live("notes.enabled", Bool),
-	live("notes.per_project", Int(0, NOTES_CAP)),
-	live("notes.total", Int(0, NOTES_CAP)),
-	live("notes.tombstones", Int(0, NOTES_CAP)),
-	live("notes.tombstone_days", Int(1, 3650)),
-	live("notes.per_peer_hour", Int(0, 100_000)),
-	live("workspace.hint", Bool),
-	live("workspace.folders", Folders),
-	live("workspace.interval_s", Int(10, 86_400)),
-	live("workspace.max_file_mb", Int(0, 65_536)),
-	live("workspace.max_files", Int(0, 1_000_000)),
-	live("workspace.max_total_mb", Int(0, 1_048_576)),
-	live("workspace.bin_days", Int(1, 365)),
-	live("workspace.bin_mb", Int(0, 1_048_576)),
-	live("workspace.conflicts_max", Int(0, 10_000)),
-	live("wake.notice", Bool),
-	live("wake.min_gap_s", Int(10, 3600)),
-	live("wake.per_hour", Int(0, 120)),
-	live("wake.unattended", Int(1, 1000)),
-	live("hints.pressure", Bool),
-	live("notify.on_agent_finish", Bool),
-	live("presence.source", Choice(&["x11", "ioreg", "command", "none"])),
-	live("presence.active_s", Int(10, 86_400)),
-	live("presence.remote_clients", Words),
-	live("presence.priority", Int(-100, 100)),
-	live("network.metered", Choice(&["", "auto", "yes", "no"])),
-	live("network.cellular_ifaces", Words),
-	live("policy.node_info_kb", Int(16, 960)),
+	key_of("jobs.admit", Choice(&["slots", "load"])),
+	key_of("jobs.max_jobs", Int(0, 1024)),
+	key_of("jobs.pending_per_origin", Int(0, 1024)),
+	key_of("jobs.pending_jobs", Int(0, 4096)),
+	key_of("jobs.pending_manifest_mb", Int(0, 4096)),
+	key_of("jobs.cpus_per_job", Int(0, 1024)),
+	key_of("jobs.max_cpus_per_job", Int(0, 1024)),
+	key_of("jobs.enforce_mem", Bool),
+	key_of("jobs.nice", Int(0, 19)),
+	key_of("jobs.auto_place", Bool),
+	key_of("jobs.max_upload_mb", Int(0, 65_536)),
+	key_of("jobs.max_download_mb", Int(0, 65_536)),
+	key_of("jobs.orphan_grace_s", Int(10, 86_400)),
+	key_of("jobs.lost_after_s", Int(0, 604_800)),
+	key_of("jobs.detach_grace_s", Int(60, 604_800)),
+	key_of("jobs.detach_log_mb", Int(1, 65_536)),
+	key_of("jobs.detach_held_jobs", Int(1, 65_536)),
+	key_of("jobs.detach_min_free_gb", Int(1, 65_536)),
+	key_of("jobs.detach_days", Int(1, 3650)),
+	key_of("jobs.resume", Bool),
+	key_of("jobs.max_runtime_s", Int(60, 604_800)),
+	key_of("jobs.weight", Float(0.1, 100.0)),
+	key_of("jobs.workspace_max_gb", Int(0, 16_384)),
+	key_of("jobs.min_mem_mb", Int(0, 1_048_576)),
+	key_of("jobs.max_load", Float(0.0, 4096.0)),
+	key_of("limits.chat_per_hour", Int(0, 100_000)),
+	key_of("limits.chat_mb_per_hour", Int(0, 1024)),
+	key_of("limits.chat_text_kb", Int(1, 1024)),
+	key_of("limits.unread_per_node", Int(0, 100_000)),
+	key_of("limits.unread_per_group", Int(0, 100_000)),
+	key_of("limits.files_mb_per_node", Int(0, 65_536)),
+	key_of("limits.notices_per_minute", Int(0, 600)),
+	key_of("limits.notify_commands", Int(1, 16)),
+	key_of("files.max_mb", Int(0, 65_536)),
+	key_of("files.max_files", Int(0, 1_000_000)),
+	key_of("files.keep_days", Int(0, 3650)),
+	key_of("stash.max_gb", Int(0, 65_536)),
+	key_of("stash.min_free_gb", Int(1, 65_536)),
+	key_of("notes.enabled", Bool),
+	key_of("notes.per_project", Int(0, NOTES_CAP)),
+	key_of("notes.total", Int(0, NOTES_CAP)),
+	key_of("notes.tombstones", Int(0, NOTES_CAP)),
+	key_of("notes.tombstone_days", Int(1, 3650)),
+	key_of("notes.per_peer_hour", Int(0, 100_000)),
+	key_of("workspace.hint", Bool),
+	key_of("workspace.folders", Folders),
+	key_of("workspace.interval_s", Int(10, 86_400)),
+	key_of("workspace.max_file_mb", Int(0, 65_536)),
+	key_of("workspace.max_files", Int(0, 1_000_000)),
+	key_of("workspace.max_total_mb", Int(0, 1_048_576)),
+	key_of("workspace.bin_days", Int(1, 365)),
+	key_of("workspace.bin_mb", Int(0, 1_048_576)),
+	key_of("workspace.conflicts_max", Int(0, 10_000)),
+	key_of("wake.notice", Bool),
+	key_of("wake.min_gap_s", Int(10, 3600)),
+	key_of("wake.per_hour", Int(0, 120)),
+	key_of("wake.unattended", Int(1, 1000)),
+	key_of("hints.pressure", Bool),
+	key_of("notify.on_agent_finish", Bool),
+	key_of("presence.source", Choice(&["x11", "ioreg", "command", "none"])),
+	key_of("presence.active_s", Int(10, 86_400)),
+	key_of("presence.remote_clients", Words),
+	key_of("presence.priority", Int(-100, 100)),
+	key_of("network.metered", Choice(&["", "auto", "yes", "no"])),
+	key_of("network.cellular_ifaces", Words),
+	key_of("policy.node_info_kb", Int(16, 960)),
 ];
 
 /// Most entries in a list value.
@@ -423,13 +410,7 @@ mod tests {
 			.expect("a section Settings on the go");
 		let part = part.split("\n## ").next().unwrap();
 		let lines: Vec<&str> = part.lines().filter(|l| l.starts_with("- `")).collect();
-		let want: Vec<String> = KEYS
-			.iter()
-			.map(|k| {
-				let when = if k.restart { "; after a restart" } else { "" };
-				format!("- `{}`: {}{when}", k.name, k.bounds())
-			})
-			.collect();
+		let want: Vec<String> = KEYS.iter().map(|k| format!("- `{}`: {}", k.name, k.bounds())).collect();
 		assert_eq!(lines, want, "docs/config.md, Settings on the go");
 	}
 }

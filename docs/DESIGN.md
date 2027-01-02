@@ -666,7 +666,7 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
   without `exclusive = true` takes jobs side by side there. A job admitted in slots mode before a reload to load
   mode holds no runner or GPU lock, so one load-mode job can run beside it on that device until it ends.
 
-  A config reload switches `jobs.admit` (the rest of `[jobs]` waits for a restart). A job already running or
+  A config reload switches `jobs.admit`. A job already running or
   waiting keeps the mode it began in, and the new mode's ceiling does not count it.
 
   A load-mode node that fills up or gets room again sends a heartbeat at once instead of at the next interval: at
@@ -781,8 +781,8 @@ FileEntry { path: String, hash: [u8;32], size: u64, mode: u32, link: Option<Stri
     beside the workspaces (`.scratch-<job>`, mode 700), and sends them from there. While that copy fails (a full disk)
     the lock stays, and it tries again every 60 s. A command that failed or ran out of time is held the same way, so that
     its output and the reason arrive; one that was cancelled is not. Held jobs count as no job before its start
-    (`pending_*`), and `drain --wait` does not wait for them. While 256 ended detached jobs are held, or one is and less
-    than 5 GB of disk is free, the executor refuses new detached jobs; what it holds stays. The ranges may take 32 MiB of memory: output in
+    (`pending_*`), and `drain --wait` does not wait for them. While `jobs.detach_held_jobs` (256) ended detached jobs are held,
+    or one is and less than `jobs.detach_min_free_gb` (5) of disk is free, the executor refuses new detached jobs; what it holds stays. The ranges may take 32 MiB of memory: output in
     smaller pieces than that holds is dropped as past the cap. A frame goes out once the origin has room for it
     (Window), from the disk, and no replay bound counts it the first time. While a job is held and its origin is
     reachable, its last frame goes out again every 60 s, and an origin that no longer has the job answers `Got`: the one
@@ -2064,7 +2064,7 @@ its own and with no output, and waits for it: the stop ends that job, the copy s
 `StatusInfo.restart_for` names the parts of the file that the daemon read and applies only after a restart; the CLI
 prints them after a reload, in `status` and in `doctor`.
 If the edited `config.toml` fails to load or changes the node name, the daemon returns the error and keeps its
-previous config. `config get` shows which keys need `--restart`.
+previous config.
 
 ### PATH
 
@@ -2127,9 +2127,7 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
   or the file.
 - `config set KEY VALUE` and `config unset KEY` edit `config.toml` with `toml_edit` under its lock (comments and the old
   value's trailing comment stay). The new text must load before it is written (temporary file and rename). A running
-  daemon then reloads. Each key says whether a reload applies it: the keys of `[jobs]`, `[stash]`, `[files]`,
-  `limits.notify_commands` and `limits.files_mb_per_node` need a restart, as `Node::reload` reports them stale; a test
-  holds the table and that list together.
+  daemon then reloads.
 - `peer allow NAME +RIGHT -RIGHT` changes one peer's `allow` in place, with the rules of `peer add`: `notes` and
   `workspace` never for a group peer, `workspace` never for a sandboxed one, and a group peer only narrows its group.
   A group peer whose list equals its group's keeps none of its own, so it follows the group. It prints the list
@@ -2137,7 +2135,10 @@ Agents may change bounded tunables of their own node; who is trusted stays with 
 - **Every key holds at once.** `config set` never asks for a restart, since a restart ends the jobs that run here. Each part
   reads the config in force when it decides: a job that waits for a slot, memory or load is judged again, a wait under
   way takes the new time, counted from its beginning, and what already runs goes on under a smaller cap. The limits a job
-  started with (CPUs, memory, niceness) stay its own.
+  started with (CPUs, memory, niceness, time) stay its own; `Adjust` changes its time. `Node::reload` hands the config to
+  the executor, the origin and the stash. Only `[[capability]]`, `stash.dir`, `[tunnel]`, `[env]` and two limits of
+  `[listen]` wait for a restart, and a test holds that none of them is in the table. A runner stays since a job placed for
+  it would else run beside it, and the stash folder since what it holds must stay in reach.
 - **MCP**: `adjust_job` is `jobs set`. `settings` lists the keys of `[jobs]`, `[handoff]`, `[files]`, `[stash]`, `[notes]` and
   `[workspace]` with value, default and bounds, and sets one, by the same table and the same code as `config set`. It has
   no folder list, and nothing of `[wake]`, `[presence]`, `[notify]`, `[policy]`, `[network]` and `[limits]`: those bound
@@ -2178,6 +2179,8 @@ orphan_grace_s = 60
 lost_after_s = 300              # silence of its node, until a detached job with a retry left runs again elsewhere
 detach_grace_s = 86400          # the same for a detached job
 detach_log_mb = 1024
+detach_held_jobs = 256          # most ended detached jobs kept here for nodes that are away
+detach_min_free_gb = 5          # and the free disk below which no new one joins them
 detach_days = 14
 max_runtime_s = 21600
 weight = 1.0                    # relative per-CPU speed
